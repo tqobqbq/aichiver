@@ -6,11 +6,11 @@ from types import SimpleNamespace
 from sqlalchemy import create_engine, text
 from sqlalchemy.orm import sessionmaker
 
+from webarchiver.application.frontier_evidence import FrontierDecisionEvidence
 from webarchiver.db.enums import TopicPageLabel
 from webarchiver.db.models import (
     BranchYieldMetric,
     FrontierAttempt,
-    FrontierDecisionAudit,
     FrontierLearningEvent,
     TopicFrontierState,
     TopicLearningRun,
@@ -31,7 +31,7 @@ def _create_frontier_attempts_sqlite_table(connection: object) -> None:
                 crawl_job_id INTEGER NOT NULL,
                 url_id INTEGER NOT NULL,
                 topic_frontier_state_id INTEGER,
-                frontier_lease_id INTEGER,
+                claim_marker_id INTEGER,
                 status VARCHAR(64) NOT NULL,
                 selected_priority INTEGER NOT NULL,
                 selected_topic_score INTEGER NOT NULL,
@@ -1019,6 +1019,46 @@ class _FakeLearningDb:
 
     def commit(self) -> None:
         self.committed = True
+
+
+def _attempt_with_decision(
+    *,
+    decision_id: int,
+    selected_url_id: int | None,
+    status: str,
+    decision_kind: str = "run_next",
+    reason: str | None = None,
+    selected_status: str | None = None,
+    selected_url: str | None = None,
+    decision_json: dict[str, object] | None = None,
+    attempt_status: str | None = None,
+    attempt_result: dict[str, object] | None = None,
+    created_at: datetime | None = None,
+) -> FrontierAttempt:
+    result_json = dict(attempt_result or {})
+    audit_payload: dict[str, object] = {
+        "decision_kind": decision_kind,
+        "status": status,
+        "reason": reason,
+        "selected_status": selected_status,
+        "decision_json": dict(decision_json or {}),
+        "counts_json": {},
+        "result_json": {},
+    }
+    if selected_url_id is not None:
+        audit_payload["selected_url_id"] = selected_url_id
+    if selected_url is not None:
+        audit_payload["selected_url"] = selected_url
+    result_json["frontier_decision_audit"] = audit_payload
+    return FrontierAttempt(
+        id=decision_id,
+        crawl_job_id=1,
+        url_id=selected_url_id or decision_id,
+        status=attempt_status or status,
+        result_json=result_json,
+        started_at=created_at,
+        created_at=created_at,
+    )
 
 
 def _url(url_id: int, url: str) -> Url:
@@ -2151,9 +2191,9 @@ def test_scorer_promotion_risk_profile_combines_activation_and_branch_yield_with
 
 
 def test_frontier_exploration_policy_profile_summarizes_logged_decisions_without_raw_urls_or_branch_keys() -> None:
-    audits = [
-        FrontierDecisionAudit(
-            id=1,
+    decision_attempts = [
+        _attempt_with_decision(
+            decision_id=1,
             decision_kind="next_frontier_decision",
             status="selected",
             selected_url_id=11,
@@ -2174,8 +2214,8 @@ def test_frontier_exploration_policy_profile_summarizes_logged_decisions_without
                 },
             },
         ),
-        FrontierDecisionAudit(
-            id=2,
+        _attempt_with_decision(
+            decision_id=2,
             decision_kind="next_frontier_decision",
             status="selected",
             selected_url_id=12,
@@ -2188,8 +2228,8 @@ def test_frontier_exploration_policy_profile_summarizes_logged_decisions_without
                 "strategy": {"version": "single-topic-best-first-v1"},
             },
         ),
-        FrontierDecisionAudit(
-            id=3,
+        _attempt_with_decision(
+            decision_id=3,
             decision_kind="next_frontier_decision",
             status="selected",
             selected_url_id=13,
@@ -2225,7 +2265,7 @@ def test_frontier_exploration_policy_profile_summarizes_logged_decisions_without
     ]
     db = _FakeLearningDb(
         {
-            (FrontierDecisionAudit,): audits,
+            (FrontierAttempt,): decision_attempts,
             (BranchYieldMetric,): metrics,
         }
     )
@@ -2235,7 +2275,7 @@ def test_frontier_exploration_policy_profile_summarizes_logged_decisions_without
 
     assert profile == {
         "profile": "open-bandit-vowpal-inspired-frontier-exploration-policy-profile-v1",
-        "source": "frontier_decision_audits_and_branch_yield_metrics",
+        "source": "frontier_attempts_result_json_frontier_decision_audit_and_branch_yield_metrics",
         "limit": 50,
         "target_exploration_rate": 0.2,
         "decision_count": 3,
@@ -2296,7 +2336,7 @@ def test_frontier_exploration_policy_profile_summarizes_logged_decisions_without
     assert db.committed is False
 
 
-def test_frontier_decision_audits_reads_embedded_attempt_audits_with_real_session() -> None:
+def test_frontier_attempt_decision_evidence_reads_embedded_attempt_audits_with_real_session() -> None:
     engine = create_engine("sqlite+pysqlite:///:memory:", future=True)
     with engine.begin() as connection:
         _create_frontier_attempts_sqlite_table(connection)
@@ -2337,11 +2377,11 @@ def test_frontier_decision_audits_reads_embedded_attempt_audits_with_real_sessio
         )
         db.commit()
 
-        audits = TopicLearningService()._frontier_decision_audits(db, limit=10)
+        audits = TopicLearningService()._frontier_attempt_decision_evidence(db, limit=10)
 
         assert len(audits) == 1
         audit = audits[0]
-        assert isinstance(audit, FrontierDecisionAudit)
+        assert isinstance(audit, FrontierDecisionEvidence)
         assert audit.decision_kind == "run_next"
         assert audit.selected_url_id == 11
         assert audit.decision_json["selected"]["topic_score"] == 60
@@ -2351,13 +2391,15 @@ def test_frontier_decision_audits_reads_embedded_attempt_audits_with_real_sessio
 
 
 def test_frontier_ranking_feedback_readiness_profile_summarizes_event_join_readiness_without_raw_urls() -> None:
-    audits = [
-        FrontierDecisionAudit(
-            id=1,
+    attempts = [
+        _attempt_with_decision(
+            decision_id=1,
             decision_kind="next_frontier_decision",
             status="selected",
             selected_url_id=11,
             selected_url="https://private.example.com/secret",
+            attempt_status="captured",
+            attempt_result={"saved_information_summary": {"saved_record_count": 2}},
             decision_json={
                 "selected_topic_score": 88,
                 "selected_uncertainty_score": 20,
@@ -2373,38 +2415,17 @@ def test_frontier_ranking_feedback_readiness_profile_summarizes_event_join_readi
                 },
             },
         ),
-        FrontierDecisionAudit(
-            id=2,
+        _attempt_with_decision(
+            decision_id=2,
             decision_kind="next_frontier_decision",
             status="selected",
             selected_url_id=12,
             selected_url="https://private.example.com/failed",
+            attempt_status="failed",
             decision_json={
                 "selected_topic_score": 45,
                 "strategy_version": "single-topic-best-first-v2",
             },
-        ),
-        FrontierDecisionAudit(
-            id=3,
-            decision_kind="next_frontier_decision",
-            status="selected",
-            selected_url="https://private.example.com/no-id",
-            decision_json={"selected_topic_score": 15},
-        ),
-    ]
-    attempts = [
-        FrontierAttempt(
-            id=1,
-            crawl_job_id=1,
-            url_id=11,
-            status="captured",
-            result_json={"saved_information_summary": {"saved_record_count": 2}},
-        ),
-        FrontierAttempt(
-            id=2,
-            crawl_job_id=1,
-            url_id=12,
-            status="failed",
         ),
     ]
     labels = [
@@ -2428,7 +2449,6 @@ def test_frontier_ranking_feedback_readiness_profile_summarizes_event_join_readi
     ]
     db = _FakeLearningDb(
         {
-            (FrontierDecisionAudit,): audits,
             (FrontierAttempt,): attempts,
             (TopicPageLabelRecord,): labels,
             (BranchYieldMetric,): metrics,
@@ -2440,14 +2460,14 @@ def test_frontier_ranking_feedback_readiness_profile_summarizes_event_join_readi
 
     assert profile == {
         "profile": "metarank-inspired-frontier-ranking-feedback-readiness-profile-v1",
-        "source": "frontier_decision_audits_frontier_attempts_topic_labels_branch_yield_metrics",
-        "limit": 50,
-        "sample": {
-            "decision_count": 3,
-            "ranking_event_count": 3,
-            "ranking_event_with_action_probability_count": 1,
-            "ranking_event_with_strategy_version_count": 2,
-            "selected_url_id_count": 2,
+        "source": "frontier_attempts_embedded_decision_audit_frontier_attempts_topic_labels_branch_yield_metrics",
+            "limit": 50,
+            "sample": {
+                "decision_count": 2,
+                "ranking_event_count": 2,
+                "ranking_event_with_action_probability_count": 1,
+                "ranking_event_with_strategy_version_count": 2,
+                "selected_url_id_count": 2,
             "attempt_count": 2,
             "terminal_attempt_count": 2,
             "attempt_result_event_count": 2,
@@ -2466,21 +2486,21 @@ def test_frontier_ranking_feedback_readiness_profile_summarizes_event_join_readi
                 "branch_yield_metric_event_count": 1,
             },
             "readiness_status": "ready_for_offline_feedback_join",
-            "blockers": [],
-            "selected_url_id_missing": False,
-            "action_probability_coverage_rate": 0.3333,
-            "decision_to_attempt_join_coverage_rate": 1.0,
-            "decision_to_label_join_coverage_rate": 0.5,
-        },
+                "blockers": [],
+                "selected_url_id_missing": False,
+                "action_probability_coverage_rate": 0.5,
+                "decision_to_attempt_join_coverage_rate": 1.0,
+                "decision_to_label_join_coverage_rate": 0.5,
+            },
         "event_stream_contract": {
-            "ranking_event": "frontier_decision_audits",
+            "ranking_event": "frontier_attempts.result_json.frontier_decision_audit",
             "interaction_event": "frontier_attempts + topic_page_labels",
             "item_event": "topic_frontier_states/url_id metadata (not read here)",
             "reward_join_key": "selected_url_id/url_id",
             "action_probability_required": True,
         },
         "metarank_boundaries": {
-            "ranking_events": "frontier_decision_audits",
+            "ranking_events": "frontier_attempts.result_json.frontier_decision_audit",
             "interaction_events": "frontier_attempts_and_topic_page_labels",
             "feature_events": "compact_topic_feature_log",
             "feedback_join": "bounded_readiness_profile_only",
@@ -2522,13 +2542,15 @@ def test_frontier_ranking_feedback_readiness_profile_rejects_invalid_limit() -> 
 
 
 def test_frontier_reward_join_profile_returns_compact_reward_rows_without_raw_urls() -> None:
-    audits = [
-        FrontierDecisionAudit(
-            id=1,
+    attempts = [
+        _attempt_with_decision(
+            decision_id=10,
             decision_kind="run_next",
             status="captured",
             selected_url_id=11,
             selected_url="https://private.example.com/secret",
+            attempt_status="captured",
+            attempt_result={"saved_information_summary": {"saved_record_count": 2, "structured_field_count": 3}},
             decision_json={
                 "logged_bandit_feedback": {
                     "behavior_policy_id": "single-topic-best-first-v1",
@@ -2536,36 +2558,15 @@ def test_frontier_reward_join_profile_returns_compact_reward_rows_without_raw_ur
                 }
             },
         ),
-        FrontierDecisionAudit(
-            id=2,
+        _attempt_with_decision(
+            decision_id=11,
             decision_kind="run_next",
             status="failed",
             selected_url_id=12,
             selected_url="https://private.example.com/failed",
+            attempt_status="failed",
+            attempt_result={"error_kind": "runtime_error"},
             decision_json={"strategy": {"version": "single-topic-best-first-v1"}},
-        ),
-        FrontierDecisionAudit(
-            id=3,
-            decision_kind="run_next",
-            status="no_eligible",
-            selected_url="https://private.example.com/no-id",
-            decision_json={},
-        ),
-    ]
-    attempts = [
-        FrontierAttempt(
-            id=10,
-            crawl_job_id=1,
-            url_id=11,
-            status="captured",
-            result_json={"saved_information_summary": {"saved_record_count": 2, "structured_field_count": 3}},
-        ),
-        FrontierAttempt(
-            id=11,
-            crawl_job_id=1,
-            url_id=12,
-            status="failed",
-            result_json={"error_kind": "runtime_error"},
         ),
     ]
     labels = [
@@ -2586,7 +2587,6 @@ def test_frontier_reward_join_profile_returns_compact_reward_rows_without_raw_ur
     ]
     db = _FakeLearningDb(
         {
-            (FrontierDecisionAudit,): audits,
             (FrontierAttempt,): attempts,
             (TopicPageLabelRecord,): labels,
             (BranchYieldMetric,): metrics,
@@ -2598,10 +2598,10 @@ def test_frontier_reward_join_profile_returns_compact_reward_rows_without_raw_ur
 
     assert profile == {
         "profile": "feast-inspired-frontier-reward-join-profile-v1",
-        "source": "frontier_decision_audits_frontier_attempts_topic_labels_branch_yield_metrics",
+        "source": "frontier_attempts_embedded_decision_audit_frontier_attempts_topic_labels_branch_yield_metrics",
         "limit": 50,
         "sample": {
-            "decision_count": 3,
+            "decision_count": 2,
             "selected_decision_count": 2,
             "logged_feedback_decision_count": 1,
             "attempt_count": 2,
@@ -2636,7 +2636,7 @@ def test_frontier_reward_join_profile_returns_compact_reward_rows_without_raw_ur
         "reward_rows": [
             {
                 "profile": "feast-inspired-frontier-compact-reward-row-v1",
-                "decision_id": 1,
+                "decision_id": 10,
                 "selected_url_id": 11,
                 "attempt_id": 10,
                 "topic_label_id": 20,
@@ -2653,7 +2653,7 @@ def test_frontier_reward_join_profile_returns_compact_reward_rows_without_raw_ur
             },
             {
                 "profile": "feast-inspired-frontier-compact-reward-row-v1",
-                "decision_id": 2,
+                "decision_id": 11,
                 "selected_url_id": 12,
                 "attempt_id": 11,
                 "topic_label_id": 21,
@@ -2671,7 +2671,7 @@ def test_frontier_reward_join_profile_returns_compact_reward_rows_without_raw_ur
         ],
         "point_in_time_contract": {
             "entity_key": "selected_url_id",
-            "event_time": "frontier_decision_audits.created_at",
+            "event_time": "frontier_attempts.started_at_or_created_at",
             "attempt_join": "latest_frontier_attempt_for_selected_url_id_in_bounded_sample",
             "topic_label_join": "latest_topic_page_label_for_selected_url_id_in_bounded_sample",
             "reward_observed_after_decision": True,
@@ -2715,13 +2715,14 @@ def test_frontier_reward_join_profile_rejects_invalid_limit() -> None:
 
 
 def test_frontier_candidate_action_profile_returns_compact_rows_without_raw_urls() -> None:
-    audits = [
-        FrontierDecisionAudit(
-            id=1,
+    attempts = [
+        _attempt_with_decision(
+            decision_id=1,
             decision_kind="run_next",
             status="captured",
             selected_url_id=11,
             selected_url="https://private.example.com/secret",
+            attempt_status="captured",
             decision_json={
                 "candidate_snapshot": {
                     "profile": "compact-frontier-candidate-snapshot-v1",
@@ -2756,12 +2757,13 @@ def test_frontier_candidate_action_profile_returns_compact_rows_without_raw_urls
                 },
             },
         ),
-        FrontierDecisionAudit(
-            id=2,
+        _attempt_with_decision(
+            decision_id=2,
             decision_kind="run_next",
             status="captured",
             selected_url_id=21,
             selected_url="https://private.example.com/truncated",
+            attempt_status="captured",
             decision_json={
                 "candidate_snapshot": {
                     "profile": "compact-frontier-candidate-snapshot-v1",
@@ -2781,14 +2783,14 @@ def test_frontier_candidate_action_profile_returns_compact_rows_without_raw_urls
             },
         ),
     ]
-    db = _FakeLearningDb({(FrontierDecisionAudit,): audits})
+    db = _FakeLearningDb({(FrontierAttempt,): attempts})
     service = TopicLearningService()
 
     profile = service.frontier_candidate_action_profile(db, limit=50)
 
     assert profile == {
         "profile": "open-bandit-metarank-inspired-frontier-candidate-action-profile-v1",
-        "source": "frontier_decision_audits_candidate_snapshots_logged_feedback_metadata",
+        "source": "frontier_attempts_result_json_frontier_decision_audit_candidate_snapshots_logged_feedback_metadata",
         "limit": 50,
         "sample": {
             "decision_count": 2,
@@ -2877,8 +2879,11 @@ def test_frontier_candidate_action_profile_returns_compact_rows_without_raw_urls
             },
         ],
         "candidate_action_contract": {
-            "action_set_source": "frontier_decision_audits.decision_json.candidate_snapshot.items",
-            "candidate_set_digest_source": "decision_json.logged_bandit_feedback.candidate_set_hash_prefix",
+            "action_set_source": "frontier_attempts.result_json.frontier_decision_audit.decision_json.candidate_snapshot.items",
+            "candidate_set_digest_source": (
+                "frontier_attempts.result_json.frontier_decision_audit.decision_json."
+                "logged_bandit_feedback.candidate_set_hash_prefix"
+            ),
             "join_key": "decision_id_plus_candidate_url_id",
             "position_field": "candidate_rank",
             "selected_action_field": "selected",
@@ -2920,13 +2925,15 @@ def test_frontier_candidate_action_profile_rejects_invalid_limit() -> None:
 
 
 def test_frontier_reward_training_export_readiness_profile_returns_compact_rows_without_raw_urls() -> None:
-    audits = [
-        FrontierDecisionAudit(
-            id=1,
+    attempts = [
+        _attempt_with_decision(
+            decision_id=10,
             decision_kind="run_next",
             status="captured",
             selected_url_id=11,
             selected_url="https://private.example.com/secret",
+            attempt_status="captured",
+            attempt_result={"saved_information_summary": {"saved_record_count": 2}},
             created_at=datetime(2026, 5, 20, 12, 0, tzinfo=UTC),
             decision_json={
                 "candidate_snapshot": {
@@ -2949,25 +2956,17 @@ def test_frontier_reward_training_export_readiness_profile_returns_compact_rows_
                 },
             },
         ),
-        FrontierDecisionAudit(
-            id=2,
+        _attempt_with_decision(
+            decision_id=11,
             decision_kind="run_next",
             status="failed",
             selected_url_id=12,
             selected_url="https://private.example.com/failed",
+            attempt_status="failed",
+            attempt_result={"error_kind": "timeout"},
             created_at=datetime(2026, 5, 19, 12, 0, tzinfo=UTC),
             decision_json={"strategy": {"version": "single-topic-best-first-v1"}},
         ),
-    ]
-    attempts = [
-        FrontierAttempt(
-            id=10,
-            crawl_job_id=1,
-            url_id=11,
-            status="captured",
-            result_json={"saved_information_summary": {"saved_record_count": 2}},
-        ),
-        FrontierAttempt(id=11, crawl_job_id=1, url_id=12, status="failed", result_json={"error_kind": "timeout"}),
     ]
     labels = [
         TopicPageLabelRecord(id=20, url_id=11, label=TopicPageLabel.STRONG),
@@ -2975,7 +2974,6 @@ def test_frontier_reward_training_export_readiness_profile_returns_compact_rows_
     ]
     db = _FakeLearningDb(
         {
-            (FrontierDecisionAudit,): audits,
             (FrontierAttempt,): attempts,
             (TopicPageLabelRecord,): labels,
         }
@@ -3018,7 +3016,7 @@ def test_frontier_reward_training_export_readiness_profile_returns_compact_rows_
         "training_row_profiles": [
             {
                 "profile": "feast-open-bandit-inspired-frontier-compact-training-row-profile-v1",
-                "decision_id": 1,
+                    "decision_id": 10,
                 "selected_url_id": 11,
                 "decision_day": "2026-05-20",
                 "export_shard_id": 11,
@@ -3039,7 +3037,7 @@ def test_frontier_reward_training_export_readiness_profile_returns_compact_rows_
             },
             {
                 "profile": "feast-open-bandit-inspired-frontier-compact-training-row-profile-v1",
-                "decision_id": 2,
+                    "decision_id": 11,
                 "selected_url_id": 12,
                 "decision_day": "2026-05-19",
                 "export_shard_id": 12,
@@ -3061,7 +3059,7 @@ def test_frontier_reward_training_export_readiness_profile_returns_compact_rows_
         ],
         "training_export_contract": {
             "entity_key": "selected_url_id",
-            "event_time": "frontier_decision_audits.created_at",
+            "event_time": "frontier_attempts.started_at_or_created_at",
             "partition_key": "decision_day_plus_selected_url_id_mod_4096",
             "reward_join": "bounded_latest_frontier_attempt_and_topic_label_for_selected_url_id",
             "candidate_action_join": "decision_id_plus_selected_url_id_from_candidate_snapshot",
@@ -3110,9 +3108,9 @@ def test_frontier_reward_training_export_readiness_profile_rejects_invalid_limit
 
 
 def test_frontier_reward_training_snapshot_manifest_plan_returns_partition_metadata_without_raw_urls() -> None:
-    audits = [
-        FrontierDecisionAudit(
-            id=1,
+    attempts = [
+        _attempt_with_decision(
+            decision_id=1,
             decision_kind="run_next",
             status="captured",
             selected_url_id=11,
@@ -3127,8 +3125,8 @@ def test_frontier_reward_training_snapshot_manifest_plan_returns_partition_metad
                 },
             },
         ),
-        FrontierDecisionAudit(
-            id=2,
+        _attempt_with_decision(
+            decision_id=2,
             decision_kind="run_next",
             status="captured",
             selected_url_id=18,
@@ -3137,7 +3135,7 @@ def test_frontier_reward_training_snapshot_manifest_plan_returns_partition_metad
             decision_json={"strategy": {"version": "fallback-policy-v1"}},
         ),
     ]
-    db = _FakeLearningDb({(FrontierDecisionAudit,): audits})
+    db = _FakeLearningDb({(FrontierAttempt,): attempts})
     service = TopicLearningService()
 
     profile = service.frontier_reward_training_snapshot_manifest_plan(
@@ -3149,7 +3147,7 @@ def test_frontier_reward_training_snapshot_manifest_plan_returns_partition_metad
 
     assert profile == {
         "profile": "feast-delta-open-bandit-inspired-frontier-reward-training-snapshot-manifest-plan-v1",
-        "source": "frontier_decision_audits_training_export_partition_metadata",
+        "source": "frontier_attempts_result_json_frontier_decision_audit_training_export_partition_metadata",
         "limit": 50,
         "snapshot_manifest_plan": {
             "manifest_status": "snapshot_manifest_plan_ready",
@@ -3202,7 +3200,7 @@ def test_frontier_reward_training_snapshot_manifest_plan_returns_partition_metad
         "snapshot_manifest_contract": {
             "snapshot_key": "decision_day_plus_export_shard_id",
             "partition_key": "decision_day/selected_url_id_mod_export_shard_count",
-            "source_watermark": "max_frontier_decision_audit_event_time_per_partition",
+            "source_watermark": "max_frontier_attempt_decision_audit_event_time_per_partition",
             "point_in_time_cutoff": "decision_day_end_utc_before_training_export",
             "manifest_entry_shape": "partition_key_row_count_watermark_cutoff_policy_counts_content_digest",
             "checkpoint_interval_days": 3,
@@ -3351,7 +3349,7 @@ def test_frontier_logged_bandit_feedback_capacity_plan_sizes_compact_ope_rows() 
         },
         "runtime_mapping": {
             "current_sources": [
-                "frontier_decision_audits",
+                "frontier_attempts.result_json.frontier_decision_audit",
                 "frontier_attempts",
                 "topic_page_labels",
                 "branch_yield_metrics",

@@ -5,7 +5,7 @@ from alembic.config import Config
 from alembic.script import ScriptDirectory
 
 from webarchiver.db.enums import ScriptStatus
-from webarchiver.db.models import Base, FrontierDecisionAudit, FrontierLease
+from webarchiver.db.models import Base
 
 
 def test_core_tables_are_registered() -> None:
@@ -129,119 +129,50 @@ def test_non_core_tables_are_removed_from_final_schema() -> None:
     assert removed_tables.isdisjoint(Base.metadata.tables)
 
 
-def test_deleted_frontier_table_compat_rows_are_dynamic_non_dataclasses() -> None:
-    assert "__dataclass_fields__" not in FrontierDecisionAudit.__dict__
-    assert "__dataclass_fields__" not in FrontierLease.__dict__
-    assert (FrontierLease.expires_at <= object()).operator.__name__ == "le"
-    assert FrontierDecisionAudit().missing_runtime_field is None
+def test_removed_preservation_event_log_model_is_not_exported() -> None:
+    import webarchiver.db.models as models
+
+    assert not hasattr(models, "PreservationEventLog")
+    assert not hasattr(models, "GeneratedScriptBenchmarkDataset")
+    assert not hasattr(models, "GeneratedScriptBenchmarkUrl")
 
 
-def test_removed_compat_table_query_sites_are_explicitly_allowlisted() -> None:
+def test_deleted_frontier_table_application_records_module_is_removed() -> None:
+    root = Path(__file__).resolve().parents[2]
+
+    assert not (root / "src/webarchiver/application/frontier_records.py").exists()
+
+
+def test_removed_table_record_implementation_lives_outside_db_package() -> None:
+    import webarchiver.db.models as models
+
+    root = Path(__file__).resolve().parents[2]
+    models_source = (root / "src/webarchiver/db/models.py").read_text(encoding="utf-8")
+
+    assert "class CompatRow" not in models_source
+    assert "class DeletedTableCompatRow" not in models_source
+    assert "class FrontierDecisionAudit" not in models_source
+    assert not (root / "src/webarchiver/db/compat.py").exists()
+    assert not (root / "src/webarchiver/application/removed_table_records.py").exists()
+    assert not hasattr(models, "FrontierDecisionAudit")
+    assert not hasattr(models, "FrontierLease")
+    assert not (root / "src/webarchiver/application/generated_run_records.py").exists()
+    assert not (root / "src/webarchiver/application/generated_site_crawler_records.py").exists()
+    assert not (root / "src/webarchiver/application/storage_lifecycle_records.py").exists()
+    assert not (root / "src/webarchiver/application/removed_records_base.py").exists()
+    assert not (root / "src/webarchiver/application/frontier_records.py").exists()
+
+
+def test_removed_table_record_query_sites_are_explicitly_allowlisted() -> None:
     removed_model_names = {
-        "ArtifactStorageBillingReconciliation",
-        "ArtifactStorageCostAllocation",
-        "ArtifactStorageCostAllocationRule",
-        "ArtifactStorageDeletionApproval",
-        "ArtifactStorageFixityResult",
-        "ArtifactStorageInventoryManifestRun",
-        "ArtifactStorageInvoiceLineSummary",
-        "ArtifactStoragePriceVersion",
-        "GeneratedAiBudgetApproval",
-        "GeneratedAiCallQuotaLedger",
-        "GeneratedAiProviderBillingReconciliation",
-        "GeneratedAiProviderPriceVersion",
-        "GeneratedLearningSampleLabel",
-        "GeneratedLearningSnapshotExportResult",
-        "GeneratedLearningSnapshotExportWorkItem",
-        "GeneratedLearningSnapshotManifest",
-        "GeneratedScriptBenchmarkUrl",
-        "GeneratedSiteCrawlerSelectorMaterializationRequest",
-        "GeneratedSiteCrawlerSelectorPatchArtifact",
-        "GeneratedSiteCrawlerSelectorRepairApproval",
-        "GeneratedSiteCrawlerSelectorRepairTrial",
-        "GeneratedSiteCrawlerSelectorUpdateProposal",
     }
-    expected_sites = {
-        ("src/webarchiver/application/generated_site_crawlers.py", "approve_selector_drift_candidate_selector_trial", "GeneratedSiteCrawlerSelectorRepairApproval"),
-        ("src/webarchiver/application/generated_site_crawlers.py", "approve_selector_drift_candidate_selector_trial", "GeneratedSiteCrawlerSelectorRepairTrial"),
-        ("src/webarchiver/application/generated_site_crawlers.py", "apply_selector_drift_selector_patch_artifact", "GeneratedSiteCrawlerSelectorPatchArtifact"),
-        ("src/webarchiver/application/generated_site_crawlers.py", "materialize_selector_drift_deterministic_patch_artifact", "GeneratedSiteCrawlerSelectorMaterializationRequest"),
-        ("src/webarchiver/application/generated_site_crawlers.py", "materialize_selector_drift_deterministic_patch_artifact", "GeneratedSiteCrawlerSelectorPatchArtifact"),
-        ("src/webarchiver/application/generated_site_crawlers.py", "post_apply_live_payload_trial_selector_drift_selector_patch_artifact", "GeneratedSiteCrawlerSelectorPatchArtifact"),
-        ("src/webarchiver/application/generated_site_crawlers.py", "post_apply_source_trial_selector_drift_selector_patch_artifact", "GeneratedSiteCrawlerSelectorPatchArtifact"),
-        ("src/webarchiver/application/generated_site_crawlers.py", "post_apply_trial_selector_drift_selector_patch_artifact", "GeneratedSiteCrawlerSelectorPatchArtifact"),
-        ("src/webarchiver/application/generated_site_crawlers.py", "process_selector_drift_selector_materialization_request", "GeneratedSiteCrawlerSelectorMaterializationRequest"),
-        ("src/webarchiver/application/generated_site_crawlers.py", "record_selector_drift_candidate_selector_trials", "GeneratedSiteCrawlerSelectorRepairTrial"),
-        ("src/webarchiver/application/generated_site_crawlers.py", "record_selector_drift_selector_materialization_request", "GeneratedSiteCrawlerSelectorMaterializationRequest"),
-        ("src/webarchiver/application/generated_site_crawlers.py", "record_selector_drift_selector_materialization_request", "GeneratedSiteCrawlerSelectorUpdateProposal"),
-        ("src/webarchiver/application/generated_site_crawlers.py", "record_selector_drift_selector_patch_artifact", "GeneratedSiteCrawlerSelectorMaterializationRequest"),
-        ("src/webarchiver/application/generated_site_crawlers.py", "record_selector_drift_selector_patch_artifact", "GeneratedSiteCrawlerSelectorPatchArtifact"),
-        ("src/webarchiver/application/generated_site_crawlers.py", "record_selector_drift_selector_update_proposal", "GeneratedSiteCrawlerSelectorRepairApproval"),
-        ("src/webarchiver/application/generated_site_crawlers.py", "record_selector_drift_selector_update_proposal", "GeneratedSiteCrawlerSelectorUpdateProposal"),
-        ("src/webarchiver/application/generated_site_crawlers.py", "review_selector_drift_selector_patch_promotion", "GeneratedSiteCrawlerSelectorPatchArtifact"),
-        ("src/webarchiver/application/generated_site_crawlers.py", "rollback_selector_drift_selector_patch_artifact", "GeneratedSiteCrawlerSelectorPatchArtifact"),
-        ("src/webarchiver/application/generated_site_crawlers.py", "selector_patch_auto_promotion_controller", "GeneratedSiteCrawlerSelectorPatchArtifact"),
-        ("src/webarchiver/application/generated_site_crawlers.py", "selector_patch_deployment_rollout_controller", "GeneratedSiteCrawlerSelectorPatchArtifact"),
-        ("src/webarchiver/application/generated_site_crawlers.py", "selector_patch_health_rollback_controller", "GeneratedSiteCrawlerSelectorPatchArtifact"),
-        ("src/webarchiver/application/generated_site_crawlers.py", "selector_patch_holdout_profile", "GeneratedSiteCrawlerSelectorPatchArtifact"),
-        ("src/webarchiver/application/generated_site_crawlers.py", "selector_patch_registry_promotion_controller", "GeneratedSiteCrawlerSelectorPatchArtifact"),
-        ("src/webarchiver/application/generated_site_crawlers.py", "selector_patch_schedule_activation_controller", "GeneratedSiteCrawlerSelectorPatchArtifact"),
-        ("src/webarchiver/application/generated_site_crawlers.py", "selector_patch_schedule_request_enqueue_controller", "GeneratedSiteCrawlerSelectorPatchArtifact"),
-        ("src/webarchiver/application/generated_site_crawlers.py", "selector_patch_script_registry_activation_controller", "GeneratedSiteCrawlerSelectorPatchArtifact"),
-        ("src/webarchiver/application/generated_site_crawlers.py", "verify_selector_drift_selector_patch_artifact", "GeneratedSiteCrawlerSelectorPatchArtifact"),
-        ("src/webarchiver/application/storage_lifecycle.py", "_artifact_storage_cost_allocation_rules_for_reconciliation", "ArtifactStorageCostAllocationRule"),
-        ("src/webarchiver/application/storage_lifecycle.py", "_artifact_storage_deletion_plan_decisions", "ArtifactStorageDeletionApproval"),
-        ("src/webarchiver/application/storage_lifecycle.py", "_artifact_storage_invoice_line_summary_totals", "ArtifactStorageInvoiceLineSummary"),
-        ("src/webarchiver/application/storage_lifecycle.py", "_artifact_storage_price_rows_for_reconciliation", "ArtifactStoragePriceVersion"),
-        ("src/webarchiver/application/storage_lifecycle.py", "_select_artifact_storage_reconciliation_for_allocation", "ArtifactStorageBillingReconciliation"),
-        ("src/webarchiver/application/storage_lifecycle.py", "apply_artifact_storage_cost_allocation_rules", "ArtifactStorageCostAllocation"),
-        ("src/webarchiver/application/storage_lifecycle.py", "artifact_storage_billing_reconciliation_profile", "ArtifactStorageBillingReconciliation"),
-        ("src/webarchiver/application/storage_lifecycle.py", "artifact_storage_cost_allocation_profile", "ArtifactStorageCostAllocation"),
-        ("src/webarchiver/application/storage_lifecycle.py", "artifact_storage_cost_allocation_rule_profile", "ArtifactStorageCostAllocationRule"),
-        ("src/webarchiver/application/storage_lifecycle.py", "artifact_storage_cost_observation_profile", "ArtifactStorageFixityResult"),
-        ("src/webarchiver/application/storage_lifecycle.py", "artifact_storage_cost_observation_profile", "ArtifactStorageInventoryManifestRun"),
-        ("src/webarchiver/application/storage_lifecycle.py", "artifact_storage_inventory_manifest_ledger_reconciliation_profile", "ArtifactStorageInventoryManifestRun"),
-        ("src/webarchiver/application/storage_lifecycle.py", "artifact_storage_invoice_line_summary_profile", "ArtifactStorageInvoiceLineSummary"),
-        ("src/webarchiver/application/storage_lifecycle.py", "artifact_storage_price_table_profile", "ArtifactStoragePriceVersion"),
-        ("src/webarchiver/application/storage_lifecycle.py", "record_artifact_storage_billing_reconciliation", "ArtifactStorageBillingReconciliation"),
-        ("src/webarchiver/application/storage_lifecycle.py", "record_artifact_storage_cost_allocation", "ArtifactStorageCostAllocation"),
-        ("src/webarchiver/application/storage_lifecycle.py", "record_artifact_storage_cost_allocation_rule", "ArtifactStorageCostAllocationRule"),
-        ("src/webarchiver/application/storage_lifecycle.py", "record_artifact_storage_invoice_line_summary", "ArtifactStorageInvoiceLineSummary"),
-        ("src/webarchiver/application/storage_lifecycle.py", "record_artifact_storage_price_version", "ArtifactStoragePriceVersion"),
-        ("src/webarchiver/application/generated_runs.py", "_ai_budget_approval_profile", "GeneratedAiBudgetApproval"),
-        ("src/webarchiver/application/generated_runs.py", "_ai_provider_price_table_profile", "GeneratedAiProviderPriceVersion"),
-        ("src/webarchiver/application/generated_runs.py", "_enforce_ai_budget_approval", "GeneratedAiBudgetApproval"),
-        ("src/webarchiver/application/generated_runs.py", "_record_ai_budget_approval", "GeneratedAiBudgetApproval"),
-        ("src/webarchiver/application/generated_runs.py", "_record_ai_call_quota_ledger", "GeneratedAiCallQuotaLedger"),
-        ("src/webarchiver/application/generated_runs.py", "_record_ai_provider_billing_reconciliation", "GeneratedAiCallQuotaLedger"),
-        ("src/webarchiver/application/generated_runs.py", "_record_ai_provider_billing_reconciliation", "GeneratedAiProviderBillingReconciliation"),
-        ("src/webarchiver/application/generated_runs.py", "_record_ai_provider_billing_reconciliation", "GeneratedAiProviderPriceVersion"),
-        ("src/webarchiver/application/generated_runs.py", "_record_ai_provider_price_version", "GeneratedAiProviderPriceVersion"),
-        ("src/webarchiver/application/generated_runs.py", "_learning_holdout_dataset_package_profile", "GeneratedLearningSampleLabel"),
-        ("src/webarchiver/application/generated_runs.py", "_learning_holdout_label_readiness_profile", "GeneratedLearningSampleLabel"),
-        ("src/webarchiver/application/generated_runs.py", "_learning_label_studio_task_export_profile", "GeneratedLearningSampleLabel"),
-        ("src/webarchiver/application/generated_runs.py", "_learning_sample_label_profile", "GeneratedLearningSampleLabel"),
-        ("src/webarchiver/application/generated_runs.py", "_enqueue_learning_snapshot_export_work_items", "GeneratedLearningSnapshotExportWorkItem"),
-        ("src/webarchiver/application/generated_runs.py", "_enqueue_learning_snapshot_export_work_items", "GeneratedLearningSnapshotManifest"),
-        ("src/webarchiver/application/generated_runs.py", "_claim_next_learning_snapshot_export_work_item", "GeneratedLearningSnapshotExportWorkItem"),
-        ("src/webarchiver/application/generated_runs.py", "_learning_snapshot_export_artifact_fixity_profile", "GeneratedLearningSnapshotExportResult"),
-        ("src/webarchiver/application/generated_runs.py", "_learning_snapshot_export_result_profile", "GeneratedLearningSnapshotExportResult"),
-        ("src/webarchiver/application/generated_runs.py", "_learning_snapshot_export_work_item_by_id", "GeneratedLearningSnapshotExportWorkItem"),
-        ("src/webarchiver/application/generated_runs.py", "_learning_snapshot_export_work_item_profile", "GeneratedLearningSnapshotExportWorkItem"),
-        ("src/webarchiver/application/generated_runs.py", "_learning_snapshot_manifest_profile", "GeneratedLearningSnapshotManifest"),
-        ("src/webarchiver/application/generated_runs.py", "_reclaim_expired_learning_snapshot_export_work_items", "GeneratedLearningSnapshotExportWorkItem"),
-        ("src/webarchiver/application/generated_runs.py", "_record_learning_snapshot_export_artifact_fixity", "GeneratedLearningSnapshotExportResult"),
-        ("src/webarchiver/application/generated_runs.py", "_record_learning_snapshot_export_result", "GeneratedLearningSnapshotExportResult"),
-        ("src/webarchiver/application/generated_runs.py", "_record_learning_sample_label", "GeneratedLearningSampleLabel"),
-        ("src/webarchiver/application/generated_runs.py", "_record_learning_snapshot_manifest", "GeneratedLearningSnapshotManifest"),
-        ("src/webarchiver/application/generated_benchmarks.py", "_dataset_url_rows", "GeneratedScriptBenchmarkUrl"),
-    }
-    actual_sites = _removed_compat_table_query_sites(removed_model_names)
+    expected_sites: set[tuple[str, str, str]] = set()
+    actual_sites = _removed_table_record_query_sites(removed_model_names)
 
     assert actual_sites == expected_sites
 
 
-def _removed_compat_table_query_sites(removed_model_names: set[str]) -> set[tuple[str, str, str]]:
+def _removed_table_record_query_sites(removed_model_names: set[str]) -> set[tuple[str, str, str]]:
     root = Path(__file__).resolve().parents[2]
     relative_paths = [
         Path("src/webarchiver/application/generated_site_crawlers.py"),
@@ -386,17 +317,17 @@ def test_frontier_result_commit_table_columns_and_indexes() -> None:
 
     assert {
         "commit_key",
-        "frontier_lease_id",
+        "claim_marker_id",
         "frontier_attempt_id",
         "url_id",
         "attempt_status",
         "commit_status",
-        "lease_token_hash_prefix",
+        "claim_token_hash_prefix",
         "committed_at",
         "commit_json",
     }.issubset({column.name for column in table.c})
     assert table.c.commit_key.nullable is False
-    assert table.c.frontier_lease_id.nullable is False
+    assert table.c.claim_marker_id.nullable is False
     assert table.c.frontier_attempt_id.nullable is False
     assert table.c.url_id.nullable is False
     assert table.c.attempt_status.nullable is False
@@ -409,9 +340,9 @@ def test_frontier_result_commit_table_columns_and_indexes() -> None:
         for constraint in table.constraints
     )
     assert any(
-        index.name == "ix_frontier_result_commits_lease_attempt_url_status"
+        index.name == "ix_frontier_result_commits_claim_marker_attempt_url_status"
         and [column.name for column in index.columns]
-        == ["frontier_lease_id", "frontier_attempt_id", "url_id", "commit_status"]
+        == ["claim_marker_id", "frontier_attempt_id", "url_id", "commit_status"]
         for index in table.indexes
     )
     assert any(
@@ -1285,7 +1216,7 @@ def test_frontier_attempts_table_exposes_selected_url_execution_fact_columns() -
         "crawl_job_id",
         "url_id",
         "topic_frontier_state_id",
-        "frontier_lease_id",
+        "claim_marker_id",
         "status",
         "selected_priority",
         "selected_topic_score",

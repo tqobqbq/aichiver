@@ -13,7 +13,7 @@
 
 - WebArchiver 的 frontier ranking 后续如果要从人工 label、capture result、branch yield 和 generated crawler saved-information outcome 中学习，需要先证明事件流能拼成 ranking feedback，而不是直接训练或切换线上 ranker。
 - Metarank 的关键启发是把 item/user metadata、ranking events、interaction events、feature values 和 click-through training boundary 拆清楚；ranking request id / event id 是后续 interaction join 的核心。
-- 对 WebArchiver 来说，`frontier_decision_audits` 更像 ranking event，`frontier_attempts` / `topic_page_labels` 更像 interaction / judgment event，`TopicFrontierState.metadata_json.topic_feature_log` 是 feature event。当前最缺的不是模型，而是 bounded readiness surface。
+- 对 WebArchiver 来说，`frontier_attempts.result_json.frontier_decision_audit` 更像 ranking event，`frontier_attempts` / `topic_page_labels` 更像 interaction / judgment event，`TopicFrontierState.metadata_json.topic_feature_log` 是 feature event。当前最缺的不是模型，而是 bounded readiness surface。
 
 ## 公开资料里的实现框架细节
 
@@ -37,15 +37,15 @@
 ## 本轮落地
 
 - 新增 `TopicLearningService.frontier_ranking_feedback_readiness_profile()` 和 `GET /api/topic-review/frontier-ranking-feedback-readiness-profile`。
-- 响应 profile 为 `metarank-inspired-frontier-ranking-feedback-readiness-profile-v1`，source 为 `frontier_decision_audits_frontier_attempts_topic_labels_branch_yield_metrics`。
-- service 从 bounded recent `frontier_decision_audits`、`frontier_attempts`、`topic_page_labels` 和 `branch_yield_metrics` 汇总 ranking feedback readiness。
+- 响应 profile 为 `metarank-inspired-frontier-ranking-feedback-readiness-profile-v1`，source 为 `frontier_attempts_embedded_decision_audit_frontier_attempts_topic_labels_branch_yield_metrics`。
+- service 从 bounded recent `frontier_attempts.result_json.frontier_decision_audit`、`frontier_attempts`、`topic_page_labels` 和 `branch_yield_metrics` 汇总 ranking feedback readiness。
 - `sample` 输出 `ranking_event_count`、`ranking_event_with_action_probability_count`、`ranking_event_with_strategy_version_count`、`selected_url_id_count`、`terminal_attempt_count`、`attempt_result_event_count`、`topic_label_event_count` 和 `branch_yield_metric_count`。
 - `join_readiness` 输出 `decision_to_attempt_join_ready_count`、`decision_to_label_join_ready_count`、`reward_signal_event_count`、`readiness_status`、`blockers`、`action_probability_coverage_rate`、`decision_to_attempt_join_coverage_rate` 和 `decision_to_label_join_coverage_rate`。
 - readiness status 为 `ready_for_offline_feedback_join` 或 `needs_more_feedback_evidence`；blockers 包含 `action_probability_missing`、`selected_url_id_missing` 和 `reward_signal_missing`。
-- `event_stream_contract` 明确 `ranking_event=frontier_decision_audits`、`interaction_event=frontier_attempts + topic_page_labels`、`item_event=topic_frontier_states/url_id metadata (not read here)`、`reward_join_key=selected_url_id/url_id` 和 `action_probability_required=true`。
+- `event_stream_contract` 明确 `ranking_event=frontier_attempts.result_json.frontier_decision_audit`、`interaction_event=frontier_attempts + topic_page_labels`、`item_event=topic_frontier_states/url_id metadata (not read here)`、`reward_join_key=selected_url_id/url_id` 和 `action_probability_required=true`。
 - `metarank_boundaries` 明确 feature events 来自 `compact_topic_feature_log`，feedback join 只是 `bounded_readiness_profile_only`，ranker training 是 `not_runtime_ranker_training`。
 - limitations 包含 `compact_profile_only`、`bounded_recent_decisions_only`、`bounded_recent_attempts_only`、`bounded_recent_labels_only`、`bounded_branch_yield_metrics_only`、`not_runtime_ranker`、`not_feedback_join_job`、`not_model_training`、`not_counterfactual_policy_evaluation`、`not_automatic_strategy_activation`、`raw_urls_not_returned`、`raw_page_text_not_returned` 和 `raw_branch_scope_keys_not_returned`。
-- 新增 `TopicLearningService.frontier_candidate_action_profile()` 和 `GET /api/topic-review/frontier-candidate-action-profile`，响应 `open-bandit-metarank-inspired-frontier-candidate-action-profile-v1`，用于按 ranking event 的 action set / position 边界预览 candidate set。profile 从 `frontier_decision_audits_candidate_snapshots_logged_feedback_metadata` 输出 compact `candidate_action_rows`，包含 `candidate_url_id`、`candidate_frontier_id`、`candidate_rank`、`candidate_status`、`candidate_set_hash_prefix` 和 selected flag，不返回 raw URL；remaining limitations 是 `not_materialized_candidate_action_table`、`not_full_candidate_action_export_job`、`not_counterfactual_policy_evaluation` 和 `raw_urls_not_returned`。
+- 新增 `TopicLearningService.frontier_candidate_action_profile()` 和 `GET /api/topic-review/frontier-candidate-action-profile`，响应 `open-bandit-metarank-inspired-frontier-candidate-action-profile-v1`，用于按 ranking event 的 action set / position 边界预览 candidate set。profile 从 `frontier_attempts_result_json_frontier_decision_audit_candidate_snapshots_logged_feedback_metadata` 输出 compact `candidate_action_rows`，包含 `candidate_url_id`、`candidate_frontier_id`、`candidate_rank`、`candidate_status`、`candidate_set_hash_prefix` 和 selected flag，不返回 raw URL；remaining limitations 是 `not_materialized_candidate_action_table`、`not_full_candidate_action_export_job`、`not_counterfactual_policy_evaluation` 和 `raw_urls_not_returned`。
 
 ## 建议优先借鉴
 

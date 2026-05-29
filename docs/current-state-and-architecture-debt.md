@@ -166,7 +166,7 @@
 - 根级 orchestration 模块仍保留为兼容入口，不能假设外部旧导入已经消失。
 - 当前 API 现实以 `src/webarchiver/api/app.py` 为准。
 
-## 6. Frontier 执行证据已收敛到 attempts，旧表名只保留兼容形状
+## 6. Frontier 执行证据已收敛到 attempts，旧表名只作为已删除表名
 
 ### 目标结构
 
@@ -175,22 +175,24 @@ Frontier 调度运行证据优先落在 `frontier_attempts`、`frontier_result_c
 ### 当前实现
 
 - `FrontierAttempt.result_json.frontier_decision_audit` 保存 bounded candidate snapshot、selected decision、logged feedback metadata 和 counts
-- `TopicLearningService` 的 ranking / reward / candidate action profiles 从上述嵌入审计读取真实运行证据；真实 SQLAlchemy session 不再查询旧 `FrontierDecisionAudit` 兼容行
-- `routes_frontier.decision-audits` 对真实 SQLAlchemy session 直接读取 `frontier_attempts.result_json.frontier_decision_audit`；只有 mock / 旧测试 session 继续读兼容测试形状
-- readiness 的 stale claimed lease count 已改为从 `frontier_ready_queue.row_key_json.claim.claim_expires_at` 的 bounded claimed-row sample 推导，不再查询旧 `FrontierLease` 兼容行
-- `record_frontier_attempt_cold_export_manifest` 对真实 SQLAlchemy session 只从 `frontier_attempts` 生成 bounded manifest evidence，返回 `removed_table=frontier_attempt_cold_export_manifests`、`ledger_status=not_persisted_removed_ledger` 和顶层 `removed_ledger_table_query=false`，不查询或写入旧 manifest ledger；依赖该 ledger 的 artifact / fixity / hot-row delete / restore helpers 在真实 session 中显式 skipped 或返回清晰错误，并同样带顶层 `removed_ledger_table_query=false` evidence
-- frontier ready-queue lag / worker-lease liveness notification helpers 对真实 SQLAlchemy session 不再查询或写入旧通知队列表；queue profile / claim 返回顶层 `removed_queue_table_query=false` 和 `skipped_removed_queue`，reclaim 返回 `skipped_removed_queue`，delivery-result 返回清晰 removed-table 错误，旧 notification class 只保留 mock 兼容
-- search index alert notification helpers 对真实 SQLAlchemy session 不再查询或写入旧 `search_index_alert_notifications`；enqueue / deliver-next / queue-profile 返回顶层 `removed_queue_table_query=false` removed queue evidence，真实告警仍可用 stateless webhook payload / explicit send path
-- search worker fleet recommendation / target helpers 对真实 SQLAlchemy session 不再查询或写入旧 `search_index_worker_fleet_recommendations`、`search_index_worker_fleet_targets`；fleet profile 仍从 work-item queue 和 worker lease liveness 推导，recommendation / target ledgers、claim、completion、reclaim 返回顶层 `removed_ledger_table_query=false` removed ledger evidence
-- generated site crawler payload-quality notification helpers 对真实 SQLAlchemy session 不再查询或写入旧 `generated_site_crawler_payload_quality_alert_notifications`；payload quality trend / alert / runbook / webhook payload profiles 保持 stateless 可用，queue lifecycle 返回顶层 `removed_queue_table_query=false` removed queue evidence 或清晰错误
-- generated site crawler LSH / similarity verification helpers 对真实 SQLAlchemy session 不再查询或写入旧 `generated_site_crawler_payload_lsh_bands`、`generated_site_crawler_payload_similarity_verifications`；payload writer 仍保存 compact content-signature evidence，LSH candidate / verification / storage-gate preview 返回顶层 `removed_ledger_table_query=false` removed ledger evidence
+- `TopicLearningService` 的 ranking / reward / candidate action profiles 从上述嵌入审计读取真实运行证据；不再查询旧 `FrontierDecisionAudit` 行或 fake-session 兼容行
+- `routes_frontier.attempt-decision-evidence` 直接读取 `frontier_attempts.result_json.frontier_decision_audit`；`routes_frontier.ready-queue/claim-markers` 直接从 claimed `frontier_ready_queue.row_key_json.claim` 派生 claim marker 视图
+- readiness 的 stale claimed lease count 已改为从 `frontier_ready_queue.row_key_json.claim.claim_expires_at` 的 bounded claimed-row sample 推导，不再查询旧 `FrontierLease` 行或 fake-session 兼容行
+- `application/frontier_records.py` 已删除；`FrontierDecisionAudit`、`FrontierLease`、`FrontierAttemptColdExportManifest` 和 frontier notification 旧 fake-row 形状都不再保留
+- `record_frontier_attempt_cold_export_manifest` 对所有 session 都只从 `frontier_attempts` 生成 bounded manifest evidence，返回 `removed_table=frontier_attempt_cold_export_manifests`、`ledger_status=not_persisted_removed_ledger` 和顶层 `removed_ledger_table_query=false`，不查询或写入旧 manifest ledger；依赖该 ledger 的 artifact / fixity / hot-row delete / restore helpers 对所有 session 都显式 skipped 或返回清晰错误，并同样带顶层 `removed_ledger_table_query=false` evidence
+- frontier ready-queue lag / worker-lease liveness notification helpers 对所有 session 都不再查询或写入旧通知队列表；enqueue 在需要投递时返回 removed-queue evidence，queue profile / claim 返回顶层 `removed_queue_table_query=false` 和 `skipped_removed_queue`，reclaim 返回 `skipped_removed_queue`，delivery-result 返回清晰 removed-table 错误
+- search index alert notification helpers 对所有 session 都不再查询或写入旧 `search_index_alert_notifications`；enqueue / deliver-next / queue-profile 返回顶层 `removed_queue_table_query=false` removed queue evidence，真实告警仍可用 stateless webhook payload / explicit send path；旧 fake-row 类名已从 `application.removed_table_records` 删除
+- search worker fleet recommendation / target helpers 对所有 session 都不再查询或写入旧 `search_index_worker_fleet_recommendations`、`search_index_worker_fleet_targets`；fleet profile 仍从 work-item queue 和 worker lease liveness 推导，recommendation / target ledgers、claim、completion、reclaim 返回顶层 `removed_ledger_table_query=false` removed ledger evidence；旧 fake-row 类名已从 `application.removed_table_records` 删除
+- generated site crawler payload-quality notification helpers 对所有 session 不再查询或写入旧 `generated_site_crawler_payload_quality_alert_notifications`；旧 fake-row 类名已从 `application.removed_table_records` 删除；payload quality trend / alert / runbook / webhook payload profiles 保持 stateless 可用，queue lifecycle 返回顶层 `removed_queue_table_query=false` removed queue evidence 或清晰错误
+- generated site crawler LSH / similarity verification helpers 不再查询或写入旧 `generated_site_crawler_payload_lsh_bands`、`generated_site_crawler_payload_similarity_verifications`；旧 fake-row 类名也已从 `application.removed_table_records` 删除；payload writer 仍保存 compact content-signature evidence，但 `minhash_lsh_index_enabled`、`similarity_storage_skip_enabled` 和 `cross_crawler_similarity_storage_skip_enabled` policy flags fail fast，LSH candidate / verification / storage-gate preview 返回顶层 `removed_ledger_table_query=false` removed ledger evidence
 - generated site crawler selector repair trial recorder 对真实 SQLAlchemy session 不再查询或写入旧 `generated_site_crawler_selector_repair_trials`，并在顶层返回 `removed_ledger_table_query=false` evidence；candidate selector trial profile 仍从 repair request、crawler schema、stored payload source captures 推导 compact evidence
 - generated site crawler selector repair approval / proposal / materialization request helpers 对真实 SQLAlchemy session 不再查询或写入旧 `generated_site_crawler_selector_repair_approvals`、`generated_site_crawler_selector_update_proposals`、`generated_site_crawler_selector_materialization_requests`；这些下游 gate 在缺少旧 ledger 时 fail closed，返回顶层 `removed_ledger_table_query=false` removed ledger evidence 且不执行 selector update
 - generated site crawler selector patch artifact materialize / record / verify / apply helpers 对真实 SQLAlchemy session 不再查询或写入旧 `generated_site_crawler_selector_patch_artifacts`；patch artifact body 不写入、不读取，crawler schema 不更新，返回顶层 `removed_ledger_table_query=false` removed ledger evidence
 - generated site crawler selector patch post-apply trial / source trial / live payload trial / promotion review / rollback helpers 对真实 SQLAlchemy session 不再查询或写入旧 `generated_site_crawler_selector_patch_artifacts`；不会读取 patch body、不会写 payload、不会 promotion 或 rollback schema，返回顶层 `removed_ledger_table_query=false` removed ledger evidence
 - generated site crawler selector patch holdout / auto-promotion / registry promotion / script activation / deployment / schedule / health rollback controllers 对真实 SQLAlchemy session 不再查询旧 `generated_site_crawler_selector_patch_artifacts`；controller fail closed，不改 crawler/script/request 状态，返回顶层 `removed_ledger_table_query=false` removed ledger evidence
-- generated AI quota / budget / provider price / billing reconciliation helpers 对真实 SQLAlchemy session 不再查询或写入旧 `generated_ai_call_quota_ledgers`、`generated_ai_budget_approvals`、`generated_ai_provider_price_versions`、`generated_ai_provider_billing_reconciliations`；quota / budget enforcement fail closed，record / profile 返回顶层 `removed_ledger_table_query=false` removed ledger evidence，旧类名只保留 fake session 兼容测试形状
-- generated script benchmark dataset helpers 对真实 SQLAlchemy session 不再查询或写入旧 `generated_script_benchmark_datasets`、`generated_script_benchmark_urls`；inline trial URL / benchmark case scoring 仍可用，持久 reusable dataset id lookup fail closed，旧类名只保留 fake session 兼容测试形状
+- generated AI quota / budget / provider price / billing reconciliation helpers 对真实 SQLAlchemy session 不再查询或写入旧 `generated_ai_call_quota_ledgers`、`generated_ai_budget_approvals`、`generated_ai_provider_price_versions`、`generated_ai_provider_billing_reconciliations`；record / profile 只返回顶层 `removed_ledger_table_query=false` removed ledger evidence，相关旧类名已从 `webarchiver.application.removed_table_records` 删除，quota / budget enforcement 仍 fail closed
+- generated script benchmark dataset helpers 不再查询或写入旧 `generated_script_benchmark_datasets`、`generated_script_benchmark_urls`；inline trial URL / benchmark case scoring 仍可用，持久 reusable dataset id lookup fail closed，`GeneratedScriptBenchmarkDataset` / `GeneratedScriptBenchmarkUrl` 旧类名不再从 `webarchiver.db.models` 暴露
+- generated script run benchmark / prompt 子表 fake-row 路径已删除；`record_generated_script_run()` 只构造 `GeneratedScriptRun` 内存摘要，benchmark evidence 从 `evaluation_json.trial_results` 派生，prompt evidence 从 profile / generation / evaluation / registration / sample summary JSON 派生，旧 `GeneratedScriptRunBenchmark` / `GeneratedScriptRunPrompt` 类名已从 `application.removed_table_records` 删除
 - generated learning sample label helpers 对真实 SQLAlchemy session 不再查询或写入旧 `generated_learning_sample_labels`；sample manifest 仍从 recent generated run evidence 生成，label record / profile 返回顶层 `removed_ledger_table_query=false` removed ledger evidence，holdout readiness / Label Studio task export / holdout package profile 把 label ledger 视为 unavailable 而不是查询兼容行，并同样返回顶层 `removed_ledger_table_query=false`
 - generated learning snapshot manifest / export work item / export result helpers 对真实 SQLAlchemy session 不再查询或写入旧 `generated_learning_snapshot_manifests`、`generated_learning_snapshot_export_work_items`、`generated_learning_snapshot_export_results`；manifest record / profile、export enqueue / queue profile、claim / heartbeat / complete / reclaim / process / worker tick、result profile / result record / artifact fixity profile / fixity record 都返回顶层 `removed_ledger_table_query=false` removed ledger / removed queue evidence，不生成 claim token、不写 compact snapshot artifact、不读取 artifact storage
 - artifact storage deletion approval helpers 对真实 SQLAlchemy session 不再查询或写入旧 `artifact_storage_deletion_approvals`，并在顶层返回 `removed_ledger_table_query=false` evidence；删除计划仍可生成 deterministic plan / digest，approval record / status 只返回 removed ledger evidence，实际删除 gate 不会因缺少旧 approval ledger 被打开
@@ -199,21 +201,21 @@ Frontier 调度运行证据优先落在 `frontier_attempts`、`frontier_result_c
 - artifact storage price / invoice summary helpers 对真实 SQLAlchemy session 不再查询或写入旧 `artifact_storage_price_versions`、`artifact_storage_invoice_line_summaries`；price 和 invoice record / profile 返回顶层 `removed_ledger_table_query=false` removed ledger evidence，provider invoice identifiers 仍只返回 hash prefix
 - artifact storage cost observation 对真实 SQLAlchemy session 不再查询旧 `artifact_storage_fixity_work_items`、`artifact_storage_fixity_results`、`artifact_storage_inventory_manifest_runs`；仍从 active artifact references 和 generated payload metadata 推导 storage pressure，fixity / inventory cost evidence 返回顶层 `removed_ledger_table_query=false` removed ledger evidence
 - artifact storage inventory manifest run record / reconciliation 对真实 SQLAlchemy session 不再查询或写入旧 `artifact_storage_inventory_manifest_runs`，并在顶层返回 `removed_ledger_table_query=false` evidence；manifest profile 仍可直接读取 bounded manifest 并和 active references 做 metadata-only join
-- `webarchiver.db.models` 中 `FrontierDecisionAudit`、`FrontierLease`、`FrontierAttemptColdExportManifest`、frontier notification 相关类是非 ORM 兼容行形状，不注册到 `Base.metadata.tables`
+- 用户已明确要求不追求旧数据兼容，过往数据可以删除；`webarchiver.db.models` 已不再 re-export 已删除表旧类名，`webarchiver.db.compat` 已删除。search alert / worker-fleet 与 generated script run benchmark / prompt 旧 fake-row 形状已清除；剩余 generated/storage 旧 ledger 行形状只保留在 `webarchiver.application.removed_table_records`，属于待删除过渡层，不应继续作为新增代码或测试的依赖
 
 ### 偏差说明
 
-旧测试和少量 runtime helper 仍使用旧类名表达查询或序列化契约，但这些类不代表数据库表。它们只用于过渡期保持导入、mock query 和诊断序列化稳定。
+旧测试和少量 runtime helper 仍使用 generated/storage 应用层记录旧类名表达查询、序列化或 removed-ledger 契约，但这些类不代表数据库表，也不再是需要长期保护的兼容 API。
 
 ### 对后续实现的影响
 
 - 新运行证据不要写回旧表；需要审计时读取 `frontier_attempts.result_json.frontier_decision_audit`
 - 新迁移不要重新创建 `frontier_decision_audits` 或 `frontier_leases`
-- capacity plan / distribution plan 文档不要再把 `frontier_leases` 列为 hot table；只可把 `frontier_lease_id` 描述为 attempts / ready queue / result commit 里的兼容 claim marker
-- 后续清理可逐步把旧类名测试改成 attempts 嵌入证据测试，再删除非 ORM 兼容行
+- capacity plan / distribution plan 文档不要再把 `frontier_leases` 列为 hot table；`claim_marker_id` 是 attempts / ready queue / result commit 的当前 claim marker identity
+- 后续清理必须把剩余旧类名测试改成 attempts 嵌入证据、应用层 DTO 或 removed-ledger 响应测试，然后删除对应非 ORM 兼容行
 
 ### 建议收敛顺序
 
 1. 新代码只使用 attempts 嵌入审计和 result commit ledger
 2. 把旧类名测试迁到 `FrontierAttempt.result_json.frontier_decision_audit`
-3. 删除非 ORM 兼容行和旧 `/api/frontier/leases` 兼容端点
+3. 继续清理 frontier 内部残留的旧 lease 命名方法，把公共面保持在 ready-queue claim marker 语义上

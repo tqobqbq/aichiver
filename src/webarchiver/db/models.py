@@ -1,7 +1,6 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
-from types import SimpleNamespace
 from datetime import datetime
 
 from sqlalchemy import (
@@ -162,356 +161,6 @@ class GeneratedScriptRun:
     registration_json: dict | None = None
     lineage_json: dict | None = None
     created_at: datetime | None = None
-
-
-class _CompatColumn:
-    def __init__(self, name: str) -> None:
-        self.name = name
-        self.key = name
-
-    def asc(self) -> "_CompatColumn":
-        return self
-
-    def desc(self) -> "_CompatColumn":
-        return self
-
-    def nullslast(self) -> "_CompatColumn":
-        return self
-
-    def _comparison(self, operator_name: str, other: object) -> SimpleNamespace:
-        return SimpleNamespace(
-            left=self,
-            operator=SimpleNamespace(__name__=operator_name),
-            right=SimpleNamespace(value=other),
-        )
-
-    def in_(self, values: object) -> SimpleNamespace:
-        return self._comparison("in", values)
-
-    def __eq__(self, other: object) -> SimpleNamespace:  # type: ignore[override]
-        return self._comparison("eq", other)
-
-    def __le__(self, other: object) -> SimpleNamespace:
-        return self._comparison("le", other)
-
-    def __ge__(self, other: object) -> SimpleNamespace:
-        return self._comparison("ge", other)
-
-    def __lt__(self, other: object) -> SimpleNamespace:
-        return self._comparison("lt", other)
-
-    def __gt__(self, other: object) -> SimpleNamespace:
-        return self._comparison("gt", other)
-
-
-class _CompatRowMeta(type):
-    def __getattr__(cls, name: str) -> _CompatColumn:
-        column = _CompatColumn(name)
-        setattr(cls, name, column)
-        return column
-
-
-class _CompatRow(metaclass=_CompatRowMeta):
-    _defaults: dict[str, object] = {}
-    _columns: tuple[str, ...] = ()
-
-    def __init_subclass__(cls) -> None:
-        for name in cls._columns:
-            setattr(cls, name, _CompatColumn(name))
-
-    def __init__(self, **kwargs: object) -> None:
-        for name, value in self._defaults.items():
-            setattr(self, name, value() if callable(value) else value)
-        for name in self._columns:
-            if name not in self.__dict__:
-                setattr(self, name, None)
-        for name, value in kwargs.items():
-            setattr(self, name, value)
-
-    def __getattr__(self, name: str) -> None:
-        if name.startswith("__"):
-            raise AttributeError(name)
-        return None
-
-
-class FrontierDecisionAudit(_CompatRow):
-    _columns = ("id", "decision_kind", "status", "created_at")
-    _defaults = {"decision_json": dict, "counts_json": dict, "result_json": dict}
-
-
-class FrontierLease(_CompatRow):
-    _columns = ("id", "url_id", "url", "lease_token", "status", "expires_at", "created_at")
-    _defaults = {"status": "claimed", "result_json": dict}
-
-
-class FrontierAttemptColdExportManifest(_CompatRow):
-    _columns = (
-        "id",
-        "export_key",
-        "partition_key",
-        "status",
-        "source_watermark_finished_at",
-        "created_at",
-        "updated_at",
-    )
-    _defaults = {"attempt_count": 0, "manifest_json": dict, "storage_json": dict, "metadata_json": dict}
-
-
-class FrontierReadyQueueLagNotification(_CompatRow):
-    _columns = ("id", "notification_key", "target_key", "status", "next_attempt_at", "lease_expires_at")
-    _defaults = {"status": "pending", "attempt_count": 0, "max_attempts": 3, "payload_json": dict, "delivery_json": dict}
-
-
-class FrontierWorkerLeaseLivenessNotification(_CompatRow):
-    _columns = ("id", "notification_key", "target_key", "status", "next_attempt_at", "lease_expires_at")
-    _defaults = {"status": "pending", "attempt_count": 0, "max_attempts": 3, "payload_json": dict, "delivery_json": dict}
-
-
-for _compat_notification_cls in (FrontierReadyQueueLagNotification, FrontierWorkerLeaseLivenessNotification):
-    _compat_notification_cls._defaults = {
-        **_compat_notification_cls._defaults,
-        "claimed_by": None,
-        "claimed_by_hash_prefix": None,
-        "claim_token_hash": None,
-        "claim_token_hash_prefix": None,
-        "claimed_at": None,
-        "last_attempt_at": None,
-        "last_http_status": None,
-        "last_error_kind": None,
-        "last_error_message": None,
-    }
-
-
-_COMMON_COMPAT_COLUMNS = (
-    "id",
-    "status",
-    "created_at",
-    "updated_at",
-    "completed_at",
-    "finished_at",
-    "requested_at",
-    "claimed_at",
-    "claim_expires_at",
-    "lease_expires_at",
-    "next_attempt_at",
-    "run_key",
-    "queue_key",
-    "request_key",
-    "trial_key",
-    "approval_key",
-    "proposal_key",
-    "patch_artifact_key",
-    "notification_key",
-    "target_key",
-    "recommendation_key",
-    "price_version_key",
-    "reconciliation_key",
-    "invoice_line_key",
-    "rule_key",
-    "allocation_key",
-    "manifest_key",
-    "verification_key",
-    "worker_group",
-    "provider",
-    "storage_backend",
-    "storage_class",
-    "region",
-    "request_status",
-    "automation_kind",
-    "automation_status",
-    "deployment_status",
-    "review_status",
-    "schedule_status",
-    "reconciliation_status",
-    "invoice_line_kind",
-    "cost_scope_kind",
-    "rule_status",
-    "site_crawler_id",
-    "generated_run_id",
-    "payload_id",
-    "artifact_id",
-    "capture_id",
-    "capture_kind",
-    "url_id",
-    "script_id",
-    "band_index",
-    "band_hash",
-    "plan_id",
-    "work_item_id",
-    "queue_status",
-    "claimed_by",
-    "claim_token_hash",
-    "claim_token_hash_prefix",
-)
-
-_COMMON_COMPAT_DEFAULTS = {
-    "status": "pending",
-    "request_status": "pending",
-    "attempt_count": 0,
-    "claim_count": 0,
-    "max_attempts": 3,
-    "payload_json": dict,
-    "request_json": dict,
-    "result_json": dict,
-    "metadata_json": dict,
-    "report_json": dict,
-    "manifest_json": dict,
-    "evaluation_json": dict,
-    "deployment_json": dict,
-    "billing_json": dict,
-    "cost_json": dict,
-    "approval_json": dict,
-    "delivery_json": dict,
-}
-
-
-class _DeletedTableCompatRow(_CompatRow):
-    _columns = _COMMON_COMPAT_COLUMNS
-    _defaults = _COMMON_COMPAT_DEFAULTS
-
-
-class PreservationEventLog(_DeletedTableCompatRow):
-    pass
-
-
-class GeneratedAiBudgetApproval(_DeletedTableCompatRow):
-    pass
-
-
-class GeneratedAiProviderBillingReconciliation(_DeletedTableCompatRow):
-    pass
-
-
-class GeneratedAiCallQuotaLedger(_DeletedTableCompatRow):
-    pass
-
-
-class GeneratedAiProviderPriceVersion(_DeletedTableCompatRow):
-    pass
-
-
-class GeneratedLearningSampleLabel(_DeletedTableCompatRow):
-    pass
-
-
-class GeneratedLearningSnapshotExportResult(_DeletedTableCompatRow):
-    pass
-
-
-class GeneratedLearningSnapshotExportWorkItem(_DeletedTableCompatRow):
-    pass
-
-
-class GeneratedLearningSnapshotManifest(_DeletedTableCompatRow):
-    pass
-
-
-class GeneratedPromptModelOfflineReplayResult(_DeletedTableCompatRow):
-    pass
-
-
-class GeneratedPromptModelOfflineReplayWorkItem(_DeletedTableCompatRow):
-    pass
-
-
-class GeneratedPromptModelRolloutDecision(_DeletedTableCompatRow):
-    pass
-
-
-class GeneratedScriptRunBenchmark(_DeletedTableCompatRow):
-    pass
-
-
-class GeneratedScriptRunPrompt(_DeletedTableCompatRow):
-    pass
-
-
-class GeneratedScriptBenchmarkDataset(_DeletedTableCompatRow):
-    pass
-
-
-class GeneratedScriptBenchmarkUrl(_DeletedTableCompatRow):
-    pass
-
-
-class GeneratedSiteCrawlerPayloadQualityAlertNotification(_DeletedTableCompatRow):
-    pass
-
-
-class GeneratedSiteCrawlerPayloadLshBand(_DeletedTableCompatRow):
-    pass
-
-
-class GeneratedSiteCrawlerPayloadSimilarityVerification(_DeletedTableCompatRow):
-    pass
-
-
-class GeneratedSiteCrawlerSelectorMaterializationRequest(_DeletedTableCompatRow):
-    pass
-
-
-class GeneratedSiteCrawlerSelectorPatchArtifact(_DeletedTableCompatRow):
-    pass
-
-
-class GeneratedSiteCrawlerSelectorRepairApproval(_DeletedTableCompatRow):
-    pass
-
-
-class GeneratedSiteCrawlerSelectorRepairTrial(_DeletedTableCompatRow):
-    pass
-
-
-class GeneratedSiteCrawlerSelectorUpdateProposal(_DeletedTableCompatRow):
-    pass
-
-
-class SearchIndexAlertNotification(_DeletedTableCompatRow):
-    pass
-
-
-class SearchIndexWorkerFleetRecommendation(_DeletedTableCompatRow):
-    pass
-
-
-class SearchIndexWorkerFleetTarget(_DeletedTableCompatRow):
-    pass
-
-
-class ArtifactStorageDeletionApproval(_DeletedTableCompatRow):
-    pass
-
-
-class ArtifactStorageBillingReconciliation(_DeletedTableCompatRow):
-    pass
-
-
-class ArtifactStorageCostAllocation(_DeletedTableCompatRow):
-    pass
-
-
-class ArtifactStorageCostAllocationRule(_DeletedTableCompatRow):
-    pass
-
-
-class ArtifactStorageFixityResult(_DeletedTableCompatRow):
-    pass
-
-
-class ArtifactStorageFixityWorkItem(_DeletedTableCompatRow):
-    pass
-
-
-class ArtifactStorageInventoryManifestRun(_DeletedTableCompatRow):
-    pass
-
-
-class ArtifactStorageInvoiceLineSummary(_DeletedTableCompatRow):
-    pass
-
-
-class ArtifactStoragePriceVersion(_DeletedTableCompatRow):
-    pass
 
 
 class GeneratedCrawlerAutomationRequest(Base):
@@ -1085,7 +734,7 @@ class FrontierAttempt(TimestampMixin, Base):
         ForeignKey("topic_frontier_states.id"),
         nullable=True,
     )
-    frontier_lease_id: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    claim_marker_id: Mapped[int | None] = mapped_column(Integer, nullable=True)
     status: Mapped[str] = mapped_column(String(64), default="selected", nullable=False)
     selected_priority: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
     selected_topic_score: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
@@ -1105,8 +754,8 @@ class FrontierResultCommit(TimestampMixin, Base):
     __table_args__ = (
         UniqueConstraint("commit_key", name="uq_frontier_result_commits_commit_key"),
         Index(
-            "ix_frontier_result_commits_lease_attempt_url_status",
-            "frontier_lease_id",
+            "ix_frontier_result_commits_claim_marker_attempt_url_status",
+            "claim_marker_id",
             "frontier_attempt_id",
             "url_id",
             "commit_status",
@@ -1116,12 +765,12 @@ class FrontierResultCommit(TimestampMixin, Base):
 
     id: Mapped[int] = mapped_column(primary_key=True)
     commit_key: Mapped[str] = mapped_column(String(255), nullable=False)
-    frontier_lease_id: Mapped[int] = mapped_column(Integer, nullable=False)
+    claim_marker_id: Mapped[int] = mapped_column(Integer, nullable=False)
     frontier_attempt_id: Mapped[int] = mapped_column(ForeignKey("frontier_attempts.id"), nullable=False)
     url_id: Mapped[int] = mapped_column(ForeignKey("urls.id"), nullable=False)
     attempt_status: Mapped[str] = mapped_column(String(64), nullable=False)
     commit_status: Mapped[str] = mapped_column(String(32), default="committed", nullable=False)
-    lease_token_hash_prefix: Mapped[str | None] = mapped_column(String(16), nullable=True)
+    claim_token_hash_prefix: Mapped[str | None] = mapped_column(String(16), nullable=True)
     committed_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
     commit_json: Mapped[dict] = mapped_column(JSONB, nullable=False)
 

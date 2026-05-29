@@ -162,7 +162,7 @@ def test_build_readiness_snapshot_returns_full_ready_payload_contract() -> None:
                 "terminal-http": 0,
             },
             "cooldown_domain_count": 1,
-            "stale_claimed_lease_count": 0,
+            "stale_claimed_claim_count": 0,
             "projection_available": True,
             "domain_budget_visible": True,
         },
@@ -315,7 +315,7 @@ def test_build_readiness_snapshot_aggregates_scheduler_projection() -> None:
             "terminal-http": 0,
         },
         "cooldown_domain_count": 2,
-        "stale_claimed_lease_count": 0,
+        "stale_claimed_claim_count": 0,
         "projection_available": True,
         "domain_budget_visible": True,
     }
@@ -445,7 +445,7 @@ def test_build_readiness_snapshot_exposes_stale_claimed_ready_queue_count() -> N
             settings=Settings(secret_key="production-test-secret"),
         )
 
-    assert snapshot["scheduler"]["stale_claimed_lease_count"] == 3
+    assert snapshot["scheduler"]["stale_claimed_claim_count"] == 3
 
 
 def test_build_readiness_snapshot_requires_non_default_production_secret_without_exposing_secret() -> None:

@@ -58,15 +58,6 @@ from webarchiver.application.storage_lifecycle import (
     verify_next_artifact_storage_payload_fixity_work_item,
 )
 from webarchiver.db.models import (
-    ArtifactStorageDeletionApproval,
-    ArtifactStorageBillingReconciliation,
-    ArtifactStorageCostAllocation,
-    ArtifactStorageCostAllocationRule,
-    ArtifactStorageFixityResult,
-    ArtifactStorageFixityWorkItem,
-    ArtifactStorageInventoryManifestRun,
-    ArtifactStorageInvoiceLineSummary,
-    ArtifactStoragePriceVersion,
     GeneratedSiteCrawlerPayload,
     GetArtifact,
     PendingNetworkResponse,
@@ -199,7 +190,6 @@ def _db_with_artifact_rows(
         GetArtifact: get_rows,
         PostArtifact: post_rows,
         PendingNetworkResponse: pending_response_rows or [],
-        ArtifactStorageFixityWorkItem: fixity_work_rows or [],
     }
     db.query.side_effect = lambda model: _query_with_rows(rows_by_model[model])
     return db
@@ -262,7 +252,6 @@ def _db_with_rows_by_model(
         GetArtifact: get_rows,
         PostArtifact: post_rows,
         PendingNetworkResponse: pending_response_rows or [],
-        ArtifactStorageDeletionApproval: approved_deletion_plans or [],
     }
 
     def query_model(model: type):
@@ -288,9 +277,6 @@ def _db_with_storage_cost_rows(
         PostArtifact: post_rows,
         PendingNetworkResponse: pending_response_rows or [],
         GeneratedSiteCrawlerPayload: generated_payload_rows or [],
-        ArtifactStorageFixityWorkItem: fixity_work_rows or [],
-        ArtifactStorageFixityResult: fixity_result_rows or [],
-        ArtifactStorageInventoryManifestRun: inventory_run_rows or [],
     }
     db = MagicMock()
     db.query.side_effect = lambda model: _query_with_rows(rows_by_model[model])
@@ -317,14 +303,6 @@ def _db_with_storage_billing_rows(
         PostArtifact: post_rows or [],
         PendingNetworkResponse: pending_response_rows or [],
         GeneratedSiteCrawlerPayload: generated_payload_rows or [],
-        ArtifactStorageFixityWorkItem: fixity_work_rows or [],
-        ArtifactStorageFixityResult: fixity_result_rows or [],
-        ArtifactStorageInventoryManifestRun: inventory_run_rows or [],
-        ArtifactStoragePriceVersion: price_rows or [],
-        ArtifactStorageBillingReconciliation: reconciliation_rows or [],
-        ArtifactStorageCostAllocation: allocation_rows or [],
-        ArtifactStorageCostAllocationRule: allocation_rule_rows or [],
-        ArtifactStorageInvoiceLineSummary: invoice_line_rows or [],
     }
     db = MagicMock()
     db.query.side_effect = lambda model: _query_with_rows(rows_by_model[model])
@@ -571,7 +549,7 @@ def test_artifact_storage_inventory_manifest_profile_rejects_oversized_manifest(
         )
 
 
-def test_record_artifact_storage_inventory_manifest_run_writes_compact_ledger_without_raw_keys() -> None:
+def test_record_artifact_storage_inventory_manifest_run_skips_removed_ledger_without_raw_keys() -> None:
     manifest_key = "inventory/daily.jsonl"
     artifact_key = "get-artifacts/aa/page.html"
     missing_key = "get-artifacts/bb/missing.html"
@@ -603,34 +581,32 @@ def test_record_artifact_storage_inventory_manifest_run_writes_compact_ledger_wi
         run_id="inventory-run-1",
     )
 
-    ledger = db.add.call_args.args[0]
-    assert isinstance(ledger, ArtifactStorageInventoryManifestRun)
-    assert ledger.manifest_run_key.startswith("artifact-inventory-run:")
-    assert ledger.run_id == "inventory-run-1"
-    assert ledger.worker_id == "inventory-worker-a"
-    assert ledger.inventory_cursor.startswith("inventory-cursor:")
-    assert ledger.manifest_key_hash_prefix == hashlib.sha256(manifest_key.encode("utf-8")).hexdigest()[:16]
-    assert ledger.prefix_hash_prefix == hashlib.sha256(b"get-artifacts/").hexdigest()[:16]
-    assert ledger.manifest_format == "jsonl"
-    assert ledger.complete_manifest is True
-    assert ledger.ingest_status == "recorded"
-    assert ledger.inventory_object_count == 2
-    assert ledger.active_reference_count == 2
-    assert ledger.referenced_inventory_key_count == 1
-    assert ledger.orphan_candidate_key_count == 1
-    assert ledger.missing_reference_key_count == 1
-    assert ledger.manifest_summary_json["raw_inventory_keys_stored"] is False
-    db.commit.assert_called_once_with()
-    db.refresh.assert_called_once_with(ledger)
     assert result["profile"] == "s3-inventory-inspired-artifact-storage-inventory-manifest-ledger-record-v1"
-    assert result["manifest_key_hash_prefix"] == ledger.manifest_key_hash_prefix
-    assert result["prefix_hash_prefix"] == ledger.prefix_hash_prefix
-    assert result["inventory_cursor"] == ledger.inventory_cursor
-    assert result["ledger_write_policy"]["cursor_persisted"] is True
+    assert result["ledger_status"] == "not_persisted_removed_ledger"
+    assert result["ledger_table"] is None
+    assert result["removed_table"] == "artifact_storage_inventory_manifest_runs"
+    assert result["removed_ledger_table_query"] is False
+    assert result["manifest_run_key"] is None
+    assert result["run_id"] == "inventory-run-1"
+    assert result["worker_id"] == "inventory-worker-a"
+    assert result["inventory_cursor"] is None
+    assert result["manifest_key_hash_prefix"] == hashlib.sha256(manifest_key.encode("utf-8")).hexdigest()[:16]
+    assert result["prefix_hash_prefix"] == hashlib.sha256(b"get-artifacts/").hexdigest()[:16]
+    assert result["manifest_format"] == "jsonl"
+    assert result["complete_manifest"] is True
+    assert result["ingest_status"] == "skipped_removed_ledger"
+    assert result["inventory_object_count"] == 0
+    assert result["ledger_write_policy"]["cursor_persisted"] is False
     assert result["ledger_write_policy"]["raw_inventory_keys_stored"] is False
-    assert result["execution_policy"]["inventory_manifest_ledger_write"] is True
-    assert "single_manifest_ledger_record" in result["limitations"]
-    serialized = json.dumps(result, sort_keys=True) + json.dumps(ledger.manifest_summary_json, sort_keys=True)
+    assert result["execution_policy"]["inventory_manifest_read"] is False
+    assert result["execution_policy"]["inventory_manifest_ledger_write"] is False
+    assert result["execution_policy"]["removed_ledger_table_query"] is False
+    assert "artifact_storage_inventory_manifest_run_ledger_removed" in result["limitations"]
+    assert storage.read_keys == []
+    db.add.assert_not_called()
+    db.commit.assert_not_called()
+    db.refresh.assert_not_called()
+    serialized = json.dumps(result, sort_keys=True)
     assert manifest_key not in serialized
     assert artifact_key not in serialized
     assert missing_key not in serialized
@@ -673,83 +649,39 @@ def test_record_artifact_storage_inventory_manifest_run_skips_removed_ledger_for
         engine.dispose()
 
 
-def test_artifact_storage_inventory_manifest_ledger_reconciliation_profile_summarizes_compact_rows() -> None:
-    manifest_key = "inventory/daily.jsonl"
-    raw_cursor = "inventory-cursor:raw-value"
-    rows = [
-        SimpleNamespace(
-            id=2,
-            run_id="inventory-run-2",
-            worker_id="worker-b",
-            inventory_cursor=raw_cursor,
-            manifest_key_hash=hashlib.sha256(manifest_key.encode("utf-8")).hexdigest(),
-            manifest_key_hash_prefix=hashlib.sha256(manifest_key.encode("utf-8")).hexdigest()[:16],
-            prefix_hash_prefix=hashlib.sha256(b"get-artifacts/").hexdigest()[:16],
-            manifest_format="jsonl",
-            complete_manifest=True,
-            ingest_status="recorded",
-            manifest_bytes_read=200,
-            manifest_row_scan_count=3,
-            inventory_object_count=2,
-            active_reference_count=2,
-            referenced_inventory_key_count=1,
-            orphan_candidate_key_count=1,
-            missing_reference_key_count=1,
-            created_at=datetime(2026, 5, 24, 12, 0, tzinfo=timezone.utc),
-        ),
-        SimpleNamespace(
-            id=1,
-            run_id="inventory-run-1",
-            worker_id="worker-a",
-            inventory_cursor=raw_cursor,
-            manifest_key_hash="b" * 64,
-            manifest_key_hash_prefix="b" * 16,
-            prefix_hash_prefix=None,
-            manifest_format="csv",
-            complete_manifest=False,
-            ingest_status="recorded",
-            manifest_bytes_read=100,
-            manifest_row_scan_count=2,
-            inventory_object_count=1,
-            active_reference_count=1,
-            referenced_inventory_key_count=1,
-            orphan_candidate_key_count=0,
-            missing_reference_key_count=None,
-            created_at=datetime(2026, 5, 24, 11, 0, tzinfo=timezone.utc),
-        ),
-    ]
-    query = _query_with_rows(rows)
+def test_artifact_storage_inventory_manifest_ledger_reconciliation_profile_skips_removed_ledger() -> None:
     db = MagicMock()
-    db.query.return_value = query
 
     result = artifact_storage_inventory_manifest_ledger_reconciliation_profile(db, limit=1)
 
     assert result["profile"] == (
         "s3-inventory-inspired-artifact-storage-inventory-manifest-ledger-reconciliation-profile-v1"
     )
+    assert result["ledger_status"] == "skipped_removed_ledger"
+    assert result["ledger_table"] is None
+    assert result["removed_table"] == "artifact_storage_inventory_manifest_runs"
+    assert result["removed_ledger_table_query"] is False
     assert result["ledger_row_scan_limit"] == 1
-    assert result["ledger_row_scan_count"] == 1
-    assert result["ledger_row_truncated"] is True
-    assert result["run_count"] == 1
-    assert result["complete_manifest_run_count"] == 1
-    assert result["distinct_inventory_cursor_count"] == 1
+    assert result["ledger_row_scan_count"] == 0
+    assert result["ledger_row_truncated"] is False
+    assert result["run_count"] == 0
+    assert result["complete_manifest_run_count"] == 0
+    assert result["distinct_inventory_cursor_count"] == 0
     assert result["duplicate_inventory_cursor_count"] == 0
-    assert result["ingest_status_counts"] == {"recorded": 1}
-    assert result["manifest_bytes_read_total"] == 200
-    assert result["orphan_candidate_key_count_total"] == 1
-    assert result["missing_reference_key_count_total"] == 1
-    assert result["latest_created_at"] == "2026-05-24T12:00:00+00:00"
-    assert result["ledger_policy"]["cursor_returned_as_hash_prefix"] is True
-    assert result["execution_policy"]["inventory_manifest_ledger_read"] is True
+    assert result["ingest_status_counts"] == {}
+    assert result["manifest_bytes_read_total"] == 0
+    assert result["orphan_candidate_key_count_total"] == 0
+    assert result["missing_reference_key_count_total"] == 0
+    assert result["latest_created_at"] is None
+    assert result["ledger_rows"] == []
+    assert result["ledger_policy"]["cursor_returned_as_hash_prefix"] is False
+    assert result["execution_policy"]["inventory_manifest_ledger_read"] is False
     assert result["execution_policy"]["inventory_manifest_read"] is False
-    assert "bounded_inventory_manifest_ledger_reconciliation_profile" in result["limitations"]
-    ledger_row = result["ledger_rows"][0]
-    assert ledger_row["inventory_cursor_hash_prefix"] == hashlib.sha256(raw_cursor.encode("utf-8")).hexdigest()[:16]
-    assert "inventory_cursor" not in ledger_row
+    assert result["execution_policy"]["removed_ledger_table_query"] is False
+    assert "artifact_storage_inventory_manifest_run_ledger_removed" in result["limitations"]
     serialized = json.dumps(result, sort_keys=True)
-    assert manifest_key not in serialized
-    assert raw_cursor not in serialized
     assert "get-artifacts/aa/page.html" not in serialized
+    db.query.assert_not_called()
     db.add.assert_not_called()
     db.commit.assert_not_called()
     db.refresh.assert_not_called()
@@ -1038,7 +970,7 @@ def test_artifact_storage_payload_fixity_sample_profile_rejects_invalid_inputs_w
     db.query.assert_not_called()
 
 
-def test_enqueue_artifact_storage_payload_fixity_work_items_writes_compact_queue_rows() -> None:
+def test_enqueue_artifact_storage_payload_fixity_work_items_skips_removed_queue_rows() -> None:
     db = _db_with_artifact_rows(get_rows=[], post_rows=[])
     due_at = datetime(2026, 5, 24, 12, 0, tzinfo=timezone.utc)
     profile = {
@@ -1083,33 +1015,24 @@ def test_enqueue_artifact_storage_payload_fixity_work_items_writes_compact_queue
     )
 
     assert result["profile"] == "artifact-storage-payload-fixity-work-queue-enqueue-v1"
-    assert result["work_item_table"] == "artifact_storage_fixity_work_items"
+    assert result["work_item_table"] is None
+    assert result["removed_table"] == "artifact_storage_fixity_work_items"
+    assert result["removed_ledger_table_query"] is False
+    assert result["enqueue_status"] == "not_persisted_removed_ledger"
     assert result["enqueue_run_id"] == "fixity-enqueue-1"
     assert result["worker_id"] == "fixity-sample-worker-a"
-    assert result["enqueued_work_item_count"] == 2
+    assert result["input_sample_row_count"] == 2
+    assert result["enqueued_work_item_count"] == 0
     assert result["skipped_existing_work_item_count"] == 0
-    assert result["work_item_status_counts"] == {"pending": 2, "already_queued": 0}
-    assert result["execution_policy"]["durable_work_queue_write"] is True
+    assert result["work_item_status_counts"] == {"skipped_removed_ledger": 2}
+    assert result["execution_policy"]["durable_work_queue_write"] is False
+    assert result["execution_policy"]["removed_ledger_table_query"] is False
     assert result["execution_policy"]["payload_bytes_read"] is False
-    assert "durable_work_queue_enqueue_only" in result["limitations"]
+    assert "artifact_storage_fixity_work_item_ledger_removed" in result["limitations"]
+    assert "fixity_work_queue_enqueue_skipped_removed_ledger" in result["limitations"]
     assert "not_payload_fixity_queue_consumer" in result["limitations"]
-    assert db.add.call_count == 2
-    first_row = db.add.call_args_list[0].args[0]
-    second_row = db.add.call_args_list[1].args[0]
-    assert isinstance(first_row, ArtifactStorageFixityWorkItem)
-    assert first_row.enqueue_run_id == "fixity-enqueue-1"
-    assert first_row.enqueue_worker_id == "fixity-sample-worker-a"
-    assert first_row.sample_day == "2026-05-24"
-    assert first_row.artifact_kind == "get"
-    assert first_row.artifact_id == 7
-    assert first_row.status == "pending"
-    assert first_row.max_attempts == 5
-    assert first_row.next_attempt_at == due_at
-    assert first_row.expected_digest_prefix == "a" * 16
-    assert first_row.work_item_json["payload_digest_prefix"] == "a" * 16
-    assert second_row.artifact_kind == "post"
-    assert second_row.expected_content_length_bucket == "lt_1MiB"
-    db.flush.assert_called_once_with()
+    db.add.assert_not_called()
+    db.flush.assert_not_called()
     serialized = json.dumps(result, sort_keys=True)
     assert "get-artifacts" not in serialized
     assert "post-artifacts" not in serialized
@@ -1124,30 +1047,9 @@ def test_enqueue_artifact_storage_payload_fixity_work_items_rejects_invalid_prof
     db.add.assert_not_called()
 
 
-def test_claim_next_artifact_storage_payload_fixity_work_item_claims_pending_row_without_payload_read() -> None:
+def test_claim_next_artifact_storage_payload_fixity_work_item_skips_removed_queue() -> None:
     now = datetime(2026, 5, 24, 12, 0, tzinfo=timezone.utc)
-    row = SimpleNamespace(
-        id=11,
-        queue_key="artifact-fixity-work:abc",
-        sample_day="2026-05-24",
-        artifact_kind="get",
-        artifact_id=7,
-        expected_digest_prefix="a" * 16,
-        expected_content_length_bucket="lt_1KiB",
-        content_type_bucket="text/html",
-        sample_score_bucket="lt_0_01",
-        status="pending",
-        attempt_count=0,
-        max_attempts=3,
-        next_attempt_at=now,
-        claimed_by=None,
-        claim_token_hash=None,
-        lease_expires_at=None,
-        last_result_status=None,
-        last_error_kind=None,
-        work_item_json={"profile": "artifact-storage-payload-fixity-work-item-row-v1"},
-    )
-    db = _db_with_artifact_rows(get_rows=[], post_rows=[], fixity_work_rows=[row])
+    db = _db_with_artifact_rows(get_rows=[], post_rows=[])
 
     result = claim_next_artifact_storage_payload_fixity_work_item(
         db,
@@ -1157,23 +1059,18 @@ def test_claim_next_artifact_storage_payload_fixity_work_item_claims_pending_row
     )
 
     assert result["profile"] == "artifact-storage-payload-fixity-work-item-claim-next-v1"
-    assert result["claim_next_result"] == "claimed"
-    assert result["work_item_id"] == 11
+    assert result["claim_next_result"] == "skipped_removed_ledger"
+    assert result["work_item_id"] is None
     assert result["worker_id"] == "fixity-worker-a"
     assert result["visibility_timeout_seconds"] == 120
-    assert isinstance(result["claim_token"], str)
-    assert result["claim_token_hash_prefix"] == row.claim_token_hash[:16]
+    assert result["claim_token"] is None
+    assert result["claim_token_hash_prefix"] is None
+    assert result["work_item"] is None
     assert result["execution_policy"]["claim_next_only"] is True
     assert result["execution_policy"]["payload_bytes_read"] is False
-    assert "claim_token_returned_once" in result["limitations"]
-    assert "claim_token_hash_only_persisted" in result["limitations"]
-    assert row.status == "claimed"
-    assert row.claimed_by == "fixity-worker-a"
-    assert row.lease_expires_at == now + timedelta(seconds=120)
-    assert row.attempt_count == 1
-    assert result["claim_token"] not in json.dumps(row.work_item_json, sort_keys=True)
     assert "get-artifacts" not in json.dumps(result, sort_keys=True)
-    db.flush.assert_called_once_with()
+    db.query.assert_not_called()
+    db.flush.assert_not_called()
 
 
 def test_claim_next_artifact_storage_payload_fixity_work_item_returns_idle_when_empty() -> None:
@@ -1187,38 +1084,17 @@ def test_claim_next_artifact_storage_payload_fixity_work_item_returns_idle_when_
         now=now,
     )
 
-    assert result["claim_next_result"] == "no_pending_work_item"
+    assert result["claim_next_result"] == "skipped_removed_ledger"
     assert result["claim_token"] is None
     assert result["work_item"] is None
+    db.query.assert_not_called()
     db.flush.assert_not_called()
 
 
-def test_complete_artifact_storage_payload_fixity_work_item_completes_token_checked_claim() -> None:
+def test_complete_artifact_storage_payload_fixity_work_item_skips_removed_queue() -> None:
     now = datetime(2026, 5, 24, 12, 0, tzinfo=timezone.utc)
     claim_token = "claim-token-1"
-    claim_token_hash = hashlib.sha256(claim_token.encode("utf-8")).hexdigest()
-    row = SimpleNamespace(
-        id=11,
-        queue_key="artifact-fixity-work:abc",
-        sample_day="2026-05-24",
-        artifact_kind="get",
-        artifact_id=7,
-        expected_digest_prefix="a" * 16,
-        expected_content_length_bucket="lt_1KiB",
-        content_type_bucket="text/html",
-        sample_score_bucket="lt_0_01",
-        status="claimed",
-        attempt_count=1,
-        max_attempts=3,
-        next_attempt_at=now,
-        claimed_by="fixity-worker-a",
-        claim_token_hash=claim_token_hash,
-        lease_expires_at=now + timedelta(seconds=120),
-        last_result_status=None,
-        last_error_kind=None,
-        work_item_json={"profile": "artifact-storage-payload-fixity-work-item-row-v1"},
-    )
-    db = _db_with_artifact_rows(get_rows=[], post_rows=[], fixity_work_rows=[row])
+    db = _db_with_artifact_rows(get_rows=[], post_rows=[])
 
     result = complete_artifact_storage_payload_fixity_work_item(
         db,
@@ -1231,50 +1107,22 @@ def test_complete_artifact_storage_payload_fixity_work_item_completes_token_chec
     )
 
     assert result["profile"] == "artifact-storage-payload-fixity-work-item-completion-v1"
-    assert result["completion_result"] == "completed"
+    assert result["completion_result"] == "skipped_removed_ledger"
+    assert result["work_item_id"] is None
     assert result["completion_status"] == "completed"
-    assert result["claim_token_hash_prefix"] == claim_token_hash[:16]
+    assert result["claim_token_hash_prefix"] is None
+    assert result["work_item"] is None
     assert result["execution_policy"]["completion_only"] is True
     assert result["execution_policy"]["payload_bytes_read"] is False
-    assert "claim_token_hash_only_verified" in result["limitations"]
-    assert row.status == "completed"
-    assert row.claimed_by is None
-    assert row.claim_token_hash is None
-    assert row.lease_expires_at is None
-    assert row.last_result_status == "verified"
-    assert row.last_error_kind is None
-    assert result["claim_token_hash_prefix"] in json.dumps(row.work_item_json, sort_keys=True)
-    assert claim_token not in json.dumps(row.work_item_json, sort_keys=True)
     assert "get-artifacts" not in json.dumps(result, sort_keys=True)
-    db.flush.assert_called_once_with()
+    db.query.assert_not_called()
+    db.flush.assert_not_called()
 
 
-def test_complete_artifact_storage_payload_fixity_work_item_requeues_retry_until_attempts_exhausted() -> None:
+def test_complete_artifact_storage_payload_fixity_work_item_retry_skips_removed_queue() -> None:
     now = datetime(2026, 5, 24, 12, 0, tzinfo=timezone.utc)
     claim_token = "claim-token-1"
-    claim_token_hash = hashlib.sha256(claim_token.encode("utf-8")).hexdigest()
-    row = SimpleNamespace(
-        id=11,
-        queue_key="artifact-fixity-work:abc",
-        sample_day="2026-05-24",
-        artifact_kind="post",
-        artifact_id=8,
-        expected_digest_prefix="b" * 16,
-        expected_content_length_bucket="lt_1MiB",
-        content_type_bucket="application/octet-stream",
-        sample_score_bucket="gte_0_1",
-        status="claimed",
-        attempt_count=1,
-        max_attempts=3,
-        next_attempt_at=now,
-        claimed_by="fixity-worker-a",
-        claim_token_hash=claim_token_hash,
-        lease_expires_at=now + timedelta(seconds=120),
-        last_result_status=None,
-        last_error_kind=None,
-        work_item_json={"profile": "artifact-storage-payload-fixity-work-item-row-v1"},
-    )
-    db = _db_with_artifact_rows(get_rows=[], post_rows=[], fixity_work_rows=[row])
+    db = _db_with_artifact_rows(get_rows=[], post_rows=[])
 
     result = complete_artifact_storage_payload_fixity_work_item(
         db,
@@ -1288,40 +1136,16 @@ def test_complete_artifact_storage_payload_fixity_work_item_requeues_retry_until
         now=now,
     )
 
-    assert result["completion_result"] == "pending"
-    assert row.status == "pending"
-    assert row.next_attempt_at == now + timedelta(seconds=60)
-    assert row.claimed_by is None
-    assert row.claim_token_hash is None
-    assert row.last_result_status == "read_error"
-    assert row.last_error_kind == "TimeoutError"
-    db.flush.assert_called_once_with()
+    assert result["completion_result"] == "skipped_removed_ledger"
+    assert result["completion_status"] == "retry"
+    assert result["claim_token_hash_prefix"] is None
+    db.query.assert_not_called()
+    db.flush.assert_not_called()
 
 
-def test_complete_artifact_storage_payload_fixity_work_item_rejects_token_mismatch_without_mutation() -> None:
+def test_complete_artifact_storage_payload_fixity_work_item_does_not_check_removed_queue_token() -> None:
     now = datetime(2026, 5, 24, 12, 0, tzinfo=timezone.utc)
-    row = SimpleNamespace(
-        id=11,
-        queue_key="artifact-fixity-work:abc",
-        sample_day="2026-05-24",
-        artifact_kind="get",
-        artifact_id=7,
-        expected_digest_prefix="a" * 16,
-        expected_content_length_bucket="lt_1KiB",
-        content_type_bucket="text/html",
-        sample_score_bucket="lt_0_01",
-        status="claimed",
-        attempt_count=1,
-        max_attempts=3,
-        next_attempt_at=now,
-        claimed_by="fixity-worker-a",
-        claim_token_hash=hashlib.sha256(b"expected").hexdigest(),
-        lease_expires_at=now + timedelta(seconds=120),
-        last_result_status=None,
-        last_error_kind=None,
-        work_item_json={"profile": "artifact-storage-payload-fixity-work-item-row-v1"},
-    )
-    db = _db_with_artifact_rows(get_rows=[], post_rows=[], fixity_work_rows=[row])
+    db = _db_with_artifact_rows(get_rows=[], post_rows=[])
 
     result = complete_artifact_storage_payload_fixity_work_item(
         db,
@@ -1332,39 +1156,16 @@ def test_complete_artifact_storage_payload_fixity_work_item_rejects_token_mismat
         now=now,
     )
 
-    assert result["completion_result"] == "claim_token_mismatch"
-    assert row.status == "claimed"
-    assert row.claimed_by == "fixity-worker-a"
-    assert row.claim_token_hash == hashlib.sha256(b"expected").hexdigest()
+    assert result["completion_result"] == "skipped_removed_ledger"
+    assert result["work_item"] is None
+    db.query.assert_not_called()
     db.flush.assert_not_called()
 
 
-def test_renew_artifact_storage_payload_fixity_work_item_claim_extends_token_checked_lease() -> None:
+def test_renew_artifact_storage_payload_fixity_work_item_claim_skips_removed_queue() -> None:
     now = datetime(2026, 5, 24, 12, 0, tzinfo=timezone.utc)
     claim_token = "claim-token-1"
-    claim_token_hash = hashlib.sha256(claim_token.encode("utf-8")).hexdigest()
-    row = SimpleNamespace(
-        id=11,
-        queue_key="artifact-fixity-work:abc",
-        sample_day="2026-05-24",
-        artifact_kind="get",
-        artifact_id=7,
-        expected_digest_prefix="a" * 16,
-        expected_content_length_bucket="lt_1KiB",
-        content_type_bucket="text/html",
-        sample_score_bucket="lt_0_01",
-        status="claimed",
-        attempt_count=1,
-        max_attempts=3,
-        next_attempt_at=now,
-        claimed_by="fixity-worker-a",
-        claim_token_hash=claim_token_hash,
-        lease_expires_at=now + timedelta(seconds=120),
-        last_result_status=None,
-        last_error_kind=None,
-        work_item_json={"profile": "artifact-storage-payload-fixity-work-item-row-v1"},
-    )
-    db = _db_with_artifact_rows(get_rows=[], post_rows=[], fixity_work_rows=[row])
+    db = _db_with_artifact_rows(get_rows=[], post_rows=[])
 
     result = renew_artifact_storage_payload_fixity_work_item_claim(
         db,
@@ -1376,51 +1177,24 @@ def test_renew_artifact_storage_payload_fixity_work_item_claim_extends_token_che
     )
 
     assert result["profile"] == "artifact-storage-payload-fixity-work-item-claim-renewal-v1"
-    assert result["renewal_result"] == "renewed"
-    assert result["work_item_id"] == 11
+    assert result["renewal_result"] == "skipped_removed_ledger"
+    assert result["work_item_id"] is None
     assert result["worker_id"] == "fixity-worker-a"
     assert result["visibility_timeout_seconds"] == 300
     assert result["lease_expires_at"] == (now + timedelta(seconds=300)).isoformat()
-    assert result["claim_token_hash_prefix"] == claim_token_hash[:16]
+    assert result["claim_token_hash_prefix"] is None
+    assert result["work_item"] is None
     assert result["execution_policy"]["renewal_only"] is True
     assert result["execution_policy"]["payload_bytes_read"] is False
-    assert "claim_token_hash_only_verified" in result["limitations"]
     assert "not_background_heartbeat_loop" in result["limitations"]
-    assert row.status == "claimed"
-    assert row.claimed_by == "fixity-worker-a"
-    assert row.lease_expires_at == now + timedelta(seconds=300)
-    assert row.claim_token_hash == claim_token_hash
-    assert result["claim_token_hash_prefix"] in json.dumps(row.work_item_json, sort_keys=True)
     assert claim_token not in json.dumps(result, sort_keys=True)
-    assert claim_token not in json.dumps(row.work_item_json, sort_keys=True)
-    db.flush.assert_called_once_with()
+    db.query.assert_not_called()
+    db.flush.assert_not_called()
 
 
-def test_renew_artifact_storage_payload_fixity_work_item_claim_rejects_token_mismatch_without_mutation() -> None:
+def test_renew_artifact_storage_payload_fixity_work_item_claim_does_not_check_removed_queue_token() -> None:
     now = datetime(2026, 5, 24, 12, 0, tzinfo=timezone.utc)
-    original_lease_expires_at = now + timedelta(seconds=120)
-    row = SimpleNamespace(
-        id=11,
-        queue_key="artifact-fixity-work:abc",
-        sample_day="2026-05-24",
-        artifact_kind="get",
-        artifact_id=7,
-        expected_digest_prefix="a" * 16,
-        expected_content_length_bucket="lt_1KiB",
-        content_type_bucket="text/html",
-        sample_score_bucket="lt_0_01",
-        status="claimed",
-        attempt_count=1,
-        max_attempts=3,
-        next_attempt_at=now,
-        claimed_by="fixity-worker-a",
-        claim_token_hash=hashlib.sha256(b"expected").hexdigest(),
-        lease_expires_at=original_lease_expires_at,
-        last_result_status=None,
-        last_error_kind=None,
-        work_item_json={"profile": "artifact-storage-payload-fixity-work-item-row-v1"},
-    )
-    db = _db_with_artifact_rows(get_rows=[], post_rows=[], fixity_work_rows=[row])
+    db = _db_with_artifact_rows(get_rows=[], post_rows=[])
 
     result = renew_artifact_storage_payload_fixity_work_item_claim(
         db,
@@ -1431,40 +1205,16 @@ def test_renew_artifact_storage_payload_fixity_work_item_claim_rejects_token_mis
         now=now,
     )
 
-    assert result["renewal_result"] == "claim_token_mismatch"
-    assert result["lease_expires_at"] == original_lease_expires_at.isoformat()
-    assert row.status == "claimed"
-    assert row.lease_expires_at == original_lease_expires_at
-    assert row.claim_token_hash == hashlib.sha256(b"expected").hexdigest()
+    assert result["renewal_result"] == "skipped_removed_ledger"
+    assert result["work_item"] is None
+    db.query.assert_not_called()
     db.flush.assert_not_called()
 
 
-def test_renew_artifact_storage_payload_fixity_work_item_claim_rejects_expired_lease_without_mutation() -> None:
+def test_renew_artifact_storage_payload_fixity_work_item_claim_skips_removed_expired_lease() -> None:
     now = datetime(2026, 5, 24, 12, 0, tzinfo=timezone.utc)
     claim_token = "claim-token-1"
-    expired_at = now - timedelta(seconds=1)
-    row = SimpleNamespace(
-        id=11,
-        queue_key="artifact-fixity-work:abc",
-        sample_day="2026-05-24",
-        artifact_kind="get",
-        artifact_id=7,
-        expected_digest_prefix="a" * 16,
-        expected_content_length_bucket="lt_1KiB",
-        content_type_bucket="text/html",
-        sample_score_bucket="lt_0_01",
-        status="claimed",
-        attempt_count=1,
-        max_attempts=3,
-        next_attempt_at=now,
-        claimed_by="fixity-worker-a",
-        claim_token_hash=hashlib.sha256(claim_token.encode("utf-8")).hexdigest(),
-        lease_expires_at=expired_at,
-        last_result_status=None,
-        last_error_kind=None,
-        work_item_json={"profile": "artifact-storage-payload-fixity-work-item-row-v1"},
-    )
-    db = _db_with_artifact_rows(get_rows=[], post_rows=[], fixity_work_rows=[row])
+    db = _db_with_artifact_rows(get_rows=[], post_rows=[])
 
     result = renew_artifact_storage_payload_fixity_work_item_claim(
         db,
@@ -1475,39 +1225,16 @@ def test_renew_artifact_storage_payload_fixity_work_item_claim_rejects_expired_l
         now=now,
     )
 
-    assert result["renewal_result"] == "claim_expired"
-    assert result["lease_expires_at"] == expired_at.isoformat()
-    assert row.lease_expires_at == expired_at
+    assert result["renewal_result"] == "skipped_removed_ledger"
+    assert result["lease_expires_at"] == (now + timedelta(seconds=300)).isoformat()
+    db.query.assert_not_called()
     db.flush.assert_not_called()
 
 
-def test_heartbeat_artifact_storage_payload_fixity_work_item_records_compact_progress_without_renewal() -> None:
+def test_heartbeat_artifact_storage_payload_fixity_work_item_skips_removed_queue() -> None:
     now = datetime(2026, 5, 24, 12, 0, tzinfo=timezone.utc)
     claim_token = "claim-token-1"
-    claim_token_hash = hashlib.sha256(claim_token.encode("utf-8")).hexdigest()
-    lease_expires_at = now + timedelta(seconds=120)
-    row = SimpleNamespace(
-        id=11,
-        queue_key="artifact-fixity-work:abc",
-        sample_day="2026-05-24",
-        artifact_kind="get",
-        artifact_id=7,
-        expected_digest_prefix="a" * 16,
-        expected_content_length_bucket="lt_1KiB",
-        content_type_bucket="text/html",
-        sample_score_bucket="lt_0_01",
-        status="claimed",
-        attempt_count=1,
-        max_attempts=3,
-        next_attempt_at=now,
-        claimed_by="fixity-worker-a",
-        claim_token_hash=claim_token_hash,
-        lease_expires_at=lease_expires_at,
-        last_result_status=None,
-        last_error_kind=None,
-        work_item_json={"profile": "artifact-storage-payload-fixity-work-item-row-v1"},
-    )
-    db = _db_with_artifact_rows(get_rows=[], post_rows=[], fixity_work_rows=[row])
+    db = _db_with_artifact_rows(get_rows=[], post_rows=[])
 
     result = heartbeat_artifact_storage_payload_fixity_work_item(
         db,
@@ -1524,51 +1251,28 @@ def test_heartbeat_artifact_storage_payload_fixity_work_item_records_compact_pro
     )
 
     assert result["profile"] == "artifact-storage-payload-fixity-work-item-heartbeat-v1"
-    assert result["heartbeat_result"] == "recorded"
+    assert result["heartbeat_result"] == "skipped_removed_ledger"
+    assert result["work_item_id"] is None
     assert result["worker_id"] == "fixity-worker-a"
     assert result["worker_stage"] == "reading_payload"
-    assert result["claim_token_hash_prefix"] == claim_token_hash[:16]
-    assert result["execution_policy"]["heartbeat_only"] is True
-    assert result["execution_policy"]["lease_renewal"] is False
-    assert "claim_token_hash_only_verified" in result["limitations"]
-    assert "not_claim_renewal" in result["limitations"]
-    assert row.lease_expires_at == lease_expires_at
-    assert row.work_item_json["last_heartbeat"]["worker_stage"] == "reading_payload"
-    assert row.work_item_json["last_heartbeat"]["progress_summary"] == {
+    assert result["claim_token_hash_prefix"] is None
+    assert result["work_item"] is None
+    assert result["progress_summary"] == {
         "bytes_read": 1024,
         "note": "bounded verifier",
     }
+    assert result["execution_policy"]["heartbeat_only"] is True
+    assert result["execution_policy"]["lease_renewal"] is False
+    assert "not_claim_renewal" in result["limitations"]
     assert claim_token not in json.dumps(result, sort_keys=True)
-    assert claim_token not in json.dumps(row.work_item_json, sort_keys=True)
-    assert "private.example" not in json.dumps(row.work_item_json, sort_keys=True)
-    db.flush.assert_called_once_with()
+    assert "private.example" not in json.dumps(result, sort_keys=True)
+    db.query.assert_not_called()
+    db.flush.assert_not_called()
 
 
-def test_heartbeat_artifact_storage_payload_fixity_work_item_rejects_bad_token_without_mutation() -> None:
+def test_heartbeat_artifact_storage_payload_fixity_work_item_does_not_check_removed_queue_token() -> None:
     now = datetime(2026, 5, 24, 12, 0, tzinfo=timezone.utc)
-    original_json = {"profile": "artifact-storage-payload-fixity-work-item-row-v1"}
-    row = SimpleNamespace(
-        id=11,
-        queue_key="artifact-fixity-work:abc",
-        sample_day="2026-05-24",
-        artifact_kind="get",
-        artifact_id=7,
-        expected_digest_prefix="a" * 16,
-        expected_content_length_bucket="lt_1KiB",
-        content_type_bucket="text/html",
-        sample_score_bucket="lt_0_01",
-        status="claimed",
-        attempt_count=1,
-        max_attempts=3,
-        next_attempt_at=now,
-        claimed_by="fixity-worker-a",
-        claim_token_hash=hashlib.sha256(b"expected").hexdigest(),
-        lease_expires_at=now + timedelta(seconds=120),
-        last_result_status=None,
-        last_error_kind=None,
-        work_item_json=dict(original_json),
-    )
-    db = _db_with_artifact_rows(get_rows=[], post_rows=[], fixity_work_rows=[row])
+    db = _db_with_artifact_rows(get_rows=[], post_rows=[])
 
     result = heartbeat_artifact_storage_payload_fixity_work_item(
         db,
@@ -1579,112 +1283,15 @@ def test_heartbeat_artifact_storage_payload_fixity_work_item_rejects_bad_token_w
         now=now,
     )
 
-    assert result["heartbeat_result"] == "claim_token_mismatch"
-    assert row.work_item_json == original_json
+    assert result["heartbeat_result"] == "skipped_removed_ledger"
+    assert result["work_item"] is None
+    db.query.assert_not_called()
     db.flush.assert_not_called()
 
 
-def test_artifact_storage_payload_fixity_work_item_liveness_profile_summarizes_heartbeat_pressure() -> None:
+def test_artifact_storage_payload_fixity_work_item_liveness_profile_skips_removed_queue() -> None:
     now = datetime(2026, 5, 24, 12, 5, tzinfo=timezone.utc)
-    active_row = SimpleNamespace(
-        id=10,
-        queue_key="artifact-fixity-work:active",
-        sample_day="2026-05-24",
-        artifact_kind="get",
-        artifact_id=6,
-        expected_digest_prefix="0" * 16,
-        expected_content_length_bucket="lt_1KiB",
-        content_type_bucket="text/html",
-        sample_score_bucket="lt_0_01",
-        status="claimed",
-        attempt_count=1,
-        max_attempts=3,
-        next_attempt_at=now,
-        claimed_by="fixity-worker-a",
-        claim_token_hash=hashlib.sha256(b"active").hexdigest(),
-        lease_expires_at=now + timedelta(seconds=120),
-        last_result_status=None,
-        last_error_kind=None,
-        work_item_json={
-            "last_heartbeat": {
-                "heartbeat_at": (now - timedelta(seconds=30)).isoformat(),
-                "worker_stage": "reading_payload",
-            },
-        },
-    )
-    stale_row = SimpleNamespace(
-        id=11,
-        queue_key="artifact-fixity-work:stale",
-        sample_day="2026-05-24",
-        artifact_kind="get",
-        artifact_id=7,
-        expected_digest_prefix="a" * 16,
-        expected_content_length_bucket="lt_1KiB",
-        content_type_bucket="text/html",
-        sample_score_bucket="lt_0_01",
-        status="claimed",
-        attempt_count=1,
-        max_attempts=3,
-        next_attempt_at=now,
-        claimed_by="fixity-worker-a",
-        claim_token_hash=hashlib.sha256(b"stale").hexdigest(),
-        lease_expires_at=now + timedelta(seconds=60),
-        last_result_status=None,
-        last_error_kind=None,
-        work_item_json={
-            "last_heartbeat": {
-                "heartbeat_at": (now - timedelta(seconds=240)).isoformat(),
-                "worker_stage": "writing_result",
-            },
-        },
-    )
-    missing_row = SimpleNamespace(
-        id=12,
-        queue_key="artifact-fixity-work:missing",
-        sample_day="2026-05-24",
-        artifact_kind="post",
-        artifact_id=8,
-        expected_digest_prefix="b" * 16,
-        expected_content_length_bucket="lt_1MiB",
-        content_type_bucket="application/octet-stream",
-        sample_score_bucket="gte_0_1",
-        status="claimed",
-        attempt_count=1,
-        max_attempts=3,
-        next_attempt_at=now,
-        claimed_by="fixity-worker-b",
-        claim_token_hash=hashlib.sha256(b"missing").hexdigest(),
-        lease_expires_at=now + timedelta(seconds=60),
-        last_result_status=None,
-        last_error_kind=None,
-        work_item_json={},
-    )
-    expired_row = SimpleNamespace(
-        id=13,
-        queue_key="artifact-fixity-work:expired",
-        sample_day="2026-05-24",
-        artifact_kind="post",
-        artifact_id=9,
-        expected_digest_prefix="c" * 16,
-        expected_content_length_bucket="lt_1MiB",
-        content_type_bucket="application/octet-stream",
-        sample_score_bucket="gte_0_1",
-        status="claimed",
-        attempt_count=1,
-        max_attempts=3,
-        next_attempt_at=now,
-        claimed_by="fixity-worker-c",
-        claim_token_hash=hashlib.sha256(b"expired").hexdigest(),
-        lease_expires_at=now - timedelta(seconds=1),
-        last_result_status=None,
-        last_error_kind=None,
-        work_item_json={},
-    )
-    db = _db_with_artifact_rows(
-        get_rows=[],
-        post_rows=[],
-        fixity_work_rows=[active_row, stale_row, missing_row, expired_row],
-    )
+    db = _db_with_artifact_rows(get_rows=[], post_rows=[])
 
     result = artifact_storage_payload_fixity_work_item_liveness_profile(
         db,
@@ -1694,96 +1301,28 @@ def test_artifact_storage_payload_fixity_work_item_liveness_profile_summarizes_h
     )
 
     assert result["profile"] == "artifact-storage-payload-fixity-work-item-liveness-profile-v1"
-    assert result["claimed_work_item_scan_count"] == 4
-    assert result["liveness_status_counts"] == {
-        "active_heartbeat": 1,
-        "stale_heartbeat": 1,
-        "missing_heartbeat": 1,
-        "expired_lease": 1,
-    }
-    assert result["worker_claim_counts"] == {
-        "fixity-worker-a": 2,
-        "fixity-worker-b": 1,
-        "fixity-worker-c": 1,
-    }
-    assert result["heartbeat_stage_counts"] == {"reading_payload": 1, "writing_result": 1}
-    assert result["claimed_work_items"][0]["claim_token_hash_prefix"] == hashlib.sha256(b"active").hexdigest()[:16]
+    assert result["ledger_status"] == "skipped_removed_ledger"
+    assert result["ledger_table"] is None
+    assert result["removed_table"] == "artifact_storage_fixity_work_items"
+    assert result["removed_ledger_table_query"] is False
+    assert result["claimed_work_item_scan_count"] == 0
+    assert result["liveness_status_counts"] == {"skipped_removed_ledger": 1}
+    assert result["worker_claim_counts"] == {}
+    assert result["heartbeat_stage_counts"] == {}
+    assert result["claimed_work_items"] == []
     assert result["execution_policy"]["metadata_only"] is True
+    assert result["execution_policy"]["fixity_work_item_ledger_query"] is False
+    assert result["execution_policy"]["removed_ledger_table_query"] is False
+    assert "artifact_storage_fixity_work_item_ledger_removed" in result["limitations"]
     assert "metadata_only_liveness_profile" in result["limitations"]
     assert "not_reclaim_execution" in result["limitations"]
     assert "not_claim_renewal" in result["limitations"]
+    db.query.assert_not_called()
 
 
-def test_reclaim_expired_artifact_storage_payload_fixity_work_items_requeues_and_dead_letters() -> None:
+def test_reclaim_expired_artifact_storage_payload_fixity_work_items_skips_removed_queue() -> None:
     now = datetime(2026, 5, 24, 12, 0, tzinfo=timezone.utc)
-    active_row = SimpleNamespace(
-        id=10,
-        queue_key="artifact-fixity-work:active",
-        sample_day="2026-05-24",
-        artifact_kind="get",
-        artifact_id=6,
-        expected_digest_prefix="0" * 16,
-        expected_content_length_bucket="lt_1KiB",
-        content_type_bucket="text/html",
-        sample_score_bucket="lt_0_01",
-        status="claimed",
-        attempt_count=1,
-        max_attempts=3,
-        next_attempt_at=now,
-        claimed_by="fixity-worker-live",
-        claim_token_hash=hashlib.sha256(b"active").hexdigest(),
-        lease_expires_at=now + timedelta(seconds=30),
-        last_result_status=None,
-        last_error_kind=None,
-        work_item_json={"profile": "artifact-storage-payload-fixity-work-item-row-v1"},
-    )
-    reclaimable_row = SimpleNamespace(
-        id=11,
-        queue_key="artifact-fixity-work:reclaim",
-        sample_day="2026-05-24",
-        artifact_kind="get",
-        artifact_id=7,
-        expected_digest_prefix="a" * 16,
-        expected_content_length_bucket="lt_1KiB",
-        content_type_bucket="text/html",
-        sample_score_bucket="lt_0_01",
-        status="claimed",
-        attempt_count=1,
-        max_attempts=3,
-        next_attempt_at=now,
-        claimed_by="fixity-worker-a",
-        claim_token_hash=hashlib.sha256(b"expired").hexdigest(),
-        lease_expires_at=now - timedelta(seconds=1),
-        last_result_status=None,
-        last_error_kind=None,
-        work_item_json={"profile": "artifact-storage-payload-fixity-work-item-row-v1"},
-    )
-    exhausted_row = SimpleNamespace(
-        id=12,
-        queue_key="artifact-fixity-work:exhausted",
-        sample_day="2026-05-24",
-        artifact_kind="post",
-        artifact_id=8,
-        expected_digest_prefix="b" * 16,
-        expected_content_length_bucket="lt_1MiB",
-        content_type_bucket="application/octet-stream",
-        sample_score_bucket="gte_0_1",
-        status="claimed",
-        attempt_count=3,
-        max_attempts=3,
-        next_attempt_at=now,
-        claimed_by="fixity-worker-b",
-        claim_token_hash=hashlib.sha256(b"exhausted").hexdigest(),
-        lease_expires_at=now - timedelta(seconds=5),
-        last_result_status=None,
-        last_error_kind=None,
-        work_item_json={"profile": "artifact-storage-payload-fixity-work-item-row-v1"},
-    )
-    db = _db_with_artifact_rows(
-        get_rows=[],
-        post_rows=[],
-        fixity_work_rows=[active_row, reclaimable_row, exhausted_row],
-    )
+    db = _db_with_artifact_rows(get_rows=[], post_rows=[])
 
     result = reclaim_expired_artifact_storage_payload_fixity_work_items(
         db,
@@ -1794,34 +1333,29 @@ def test_reclaim_expired_artifact_storage_payload_fixity_work_items_requeues_and
     )
 
     assert result["profile"] == "artifact-storage-payload-fixity-work-item-expired-claim-reclaim-v1"
+    assert result["ledger_table"] is None
+    assert result["removed_table"] == "artifact_storage_fixity_work_items"
+    assert result["reclaim_status"] == "skipped_removed_ledger"
+    assert result["removed_ledger_table_query"] is False
     assert result["worker_id"] == "reclaim-worker-a"
-    assert result["expired_claim_scan_count"] == 3
-    assert result["reclaimed_work_item_count"] == 1
-    assert result["dead_lettered_work_item_count"] == 1
-    assert result["skipped_active_lease_count"] == 1
-    assert result["execution_policy"]["expired_claim_reclaim"] is True
+    assert result["expired_claim_scan_count"] == 0
+    assert result["reclaimed_work_item_count"] == 0
+    assert result["dead_lettered_work_item_count"] == 0
+    assert result["skipped_active_lease_count"] == 0
+    assert result["execution_policy"]["expired_claim_reclaim"] is False
+    assert result["execution_policy"]["removed_ledger_table_query"] is False
     assert result["execution_policy"]["payload_bytes_read"] is False
-    assert "bounded_expired_claim_reclaim" in result["limitations"]
+    assert "artifact_storage_fixity_work_item_ledger_removed" in result["limitations"]
+    assert "bounded_expired_claim_reclaim_skipped_removed_ledger" in result["limitations"]
     assert "not_claim_renewal" in result["limitations"]
-    assert active_row.status == "claimed"
-    assert active_row.claimed_by == "fixity-worker-live"
-    assert reclaimable_row.status == "pending"
-    assert reclaimable_row.claimed_by is None
-    assert reclaimable_row.claim_token_hash is None
-    assert reclaimable_row.lease_expires_at is None
-    assert reclaimable_row.next_attempt_at == now + timedelta(seconds=60)
-    assert reclaimable_row.last_result_status == "claim_expired_reclaimed"
-    assert reclaimable_row.last_error_kind == "claim_expired"
-    assert exhausted_row.status == "failed"
-    assert exhausted_row.claimed_by is None
-    assert exhausted_row.last_result_status == "claim_expired_retry_exhausted"
-    assert result["reclaimed_work_items"][0]["claim_token_hash_prefix"] is None
-    assert result["dead_lettered_work_items"][0]["status"] == "failed"
+    assert result["reclaimed_work_items"] == []
+    assert result["dead_lettered_work_items"] == []
     serialized = json.dumps(result, sort_keys=True)
     assert "get-artifacts" not in serialized
     assert hashlib.sha256(b"expired").hexdigest() not in serialized
     assert hashlib.sha256(b"exhausted").hexdigest() not in serialized
-    db.flush.assert_called_once_with()
+    db.query.assert_not_called()
+    db.flush.assert_not_called()
 
 
 def test_reclaim_expired_artifact_storage_payload_fixity_work_items_returns_idle_without_mutation() -> None:
@@ -1857,12 +1391,14 @@ def test_reclaim_expired_artifact_storage_payload_fixity_work_items_returns_idle
 
     assert result["reclaimed_work_item_count"] == 0
     assert result["dead_lettered_work_item_count"] == 0
-    assert result["skipped_active_lease_count"] == 1
+    assert result["skipped_active_lease_count"] == 0
+    assert result["reclaim_status"] == "skipped_removed_ledger"
     assert active_row.status == "claimed"
+    db.query.assert_not_called()
     db.flush.assert_not_called()
 
 
-def test_verify_next_artifact_storage_payload_fixity_work_item_consumes_queue_and_writes_result_ledger() -> None:
+def test_verify_next_artifact_storage_payload_fixity_work_item_skips_removed_queue() -> None:
     now = datetime(2026, 5, 24, 12, 0, tzinfo=timezone.utc)
     body = b"payload"
     digest = hashlib.sha256(body).hexdigest()
@@ -1915,38 +1451,33 @@ def test_verify_next_artifact_storage_payload_fixity_work_item_consumes_queue_an
     )
 
     assert result["profile"] == "artifact-storage-payload-fixity-work-item-verifier-run-v1"
-    assert result["queue_consumer_result"] == "verified_work_item"
-    assert result["work_item_id"] == 11
-    assert result["verification_status_counts"] == {"verified": 1}
-    assert result["payload_bytes_read_total"] == len(body)
-    assert result["result_ledger_write_count"] == 1
-    assert result["execution_policy"]["queue_consumer"] is True
-    assert result["execution_policy"]["worker_heartbeat_write"] is True
+    assert result["ledger_table"] is None
+    assert result["removed_table"] == "artifact_storage_fixity_work_items"
+    assert result["removed_result_table"] == "artifact_storage_fixity_results"
+    assert result["removed_ledger_table_query"] is False
+    assert result["queue_consumer_result"] == "idle_removed_ledger"
+    assert result["work_item_id"] is None
+    assert result["verification_status_counts"] == {}
+    assert result["payload_bytes_read_total"] == 0
+    assert result["result_ledger_write_count"] == 0
     assert result["execution_policy"]["payload_bytes_read"] is True
-    assert "single_work_item_queue_consumer" in result["limitations"]
-    assert "inline_claim_heartbeat_only" in result["limitations"]
+    assert "artifact_storage_fixity_work_item_ledger_removed" in result["limitations"]
+    assert "artifact_storage_fixity_result_ledger_removed" in result["limitations"]
+    assert "queue_consumer_skipped_removed_ledger" in result["limitations"]
     assert "not_repair_executor" in result["limitations"]
-    assert result["heartbeat"]["heartbeat_result"] == "recorded"
-    assert result["heartbeat"]["worker_stage"] == "reading_payload"
-    assert result["heartbeat"]["claim_token_hash_prefix"] is not None
+    assert result["heartbeat"] is None
     assert result["claim_next"]["claim_token"] is None
-    assert result["completion"]["completion_result"] == "completed"
-    assert work_item.status == "completed"
-    assert work_item.claimed_by is None
-    assert work_item.claim_token_hash is None
-    assert work_item.last_result_status == "verified"
-    assert storage.read_keys == [storage_key]
-    ledger_writer.assert_called_once()
-    ledger_profile = ledger_writer.call_args.args[1]
-    assert ledger_profile["source"] == "artifact_storage_fixity_work_item_queue_plus_storage_bytes"
-    assert ledger_profile["sample_rows"][0]["verification_status"] == "verified"
+    assert result["claim_next"]["claim_next_result"] == "skipped_removed_ledger"
+    assert result["completion"] is None
+    assert work_item.status == "pending"
+    assert storage.read_keys == []
+    ledger_writer.assert_not_called()
     serialized = json.dumps(result, sort_keys=True)
-    assert result["heartbeat"]["claim_token_hash_prefix"] in json.dumps(work_item.work_item_json, sort_keys=True)
     assert "get-artifacts" not in serialized
     assert storage_key not in serialized
 
 
-def test_verify_next_artifact_storage_payload_fixity_work_item_retries_read_error() -> None:
+def test_verify_next_artifact_storage_payload_fixity_work_item_does_not_read_payload_when_queue_removed() -> None:
     now = datetime(2026, 5, 24, 12, 0, tzinfo=timezone.utc)
     digest = hashlib.sha256(b"payload").hexdigest()
     storage_key = "get-artifacts/hidden/payload.html"
@@ -1986,26 +1517,28 @@ def test_verify_next_artifact_storage_payload_fixity_work_item_retries_read_erro
             raise TimeoutError("slow")
 
     db = _db_with_artifact_rows(get_rows=[artifact], post_rows=[], fixity_work_rows=[work_item])
+    storage = BrokenStorage({})
+    ledger_writer = MagicMock(
+        return_value={"profile": "artifact-storage-payload-fixity-result-ledger-write-v1", "inserted_result_count": 1}
+    )
     result = verify_next_artifact_storage_payload_fixity_work_item(
         db,
-        storage=BrokenStorage({}),
+        storage=storage,
         worker_id="fixity-consumer-a",
         visibility_timeout_seconds=120,
         max_payload_bytes=1024,
         retry_delay_seconds=60,
         now=now,
-        result_ledger_writer_fn=MagicMock(
-            return_value={"profile": "artifact-storage-payload-fixity-result-ledger-write-v1", "inserted_result_count": 1}
-        ),
+        result_ledger_writer_fn=ledger_writer,
     )
 
-    assert result["verification_status_counts"] == {"read_error": 1}
-    assert result["heartbeat"]["heartbeat_result"] == "recorded"
-    assert result["completion"]["completion_result"] == "pending"
+    assert result["queue_consumer_result"] == "idle_removed_ledger"
+    assert result["verification_status_counts"] == {}
+    assert result["heartbeat"] is None
+    assert result["completion"] is None
     assert work_item.status == "pending"
-    assert work_item.next_attempt_at == now + timedelta(seconds=60)
-    assert work_item.last_result_status == "read_error"
-    assert work_item.last_error_kind == "TimeoutError"
+    assert storage.read_keys == []
+    ledger_writer.assert_not_called()
 
 
 def test_verify_next_artifact_storage_payload_fixity_work_item_returns_idle_when_no_work() -> None:
@@ -2019,10 +1552,10 @@ def test_verify_next_artifact_storage_payload_fixity_work_item_returns_idle_when
         result_ledger_writer_fn=MagicMock(),
     )
 
-    assert result["queue_consumer_result"] == "idle"
+    assert result["queue_consumer_result"] == "idle_removed_ledger"
     assert result["payload_bytes_read_total"] == 0
     assert result["result_ledger_write_count"] == 0
-    assert result["claim_next"]["claim_next_result"] == "no_pending_work_item"
+    assert result["claim_next"]["claim_next_result"] == "skipped_removed_ledger"
 
 
 def test_artifact_storage_payload_fixity_verifier_profile_reads_bounded_payload_bytes() -> None:
@@ -2167,7 +1700,7 @@ def test_artifact_storage_payload_fixity_verifier_profile_rejects_invalid_inputs
     db.query.assert_not_called()
 
 
-def test_record_artifact_storage_payload_fixity_result_ledger_writes_compact_rows() -> None:
+def test_record_artifact_storage_payload_fixity_result_ledger_skips_removed_table() -> None:
     db = MagicMock()
     profile = {
         "profile": "bagit-warcio-inspired-payload-fixity-verifier-profile-v1",
@@ -2217,30 +1750,22 @@ def test_record_artifact_storage_payload_fixity_result_ledger_writes_compact_row
     )
 
     assert result["profile"] == "artifact-storage-payload-fixity-result-ledger-write-v1"
-    assert result["result_table"] == "artifact_storage_fixity_results"
+    assert result["result_table"] is None
+    assert result["removed_table"] == "artifact_storage_fixity_results"
+    assert result["removed_ledger_table_query"] is False
+    assert result["record_status"] == "not_persisted_removed_ledger"
     assert result["run_id"] == "fixity-run-1"
     assert result["worker_id"] == "payload-fixity-worker-a"
-    assert result["inserted_result_count"] == 2
+    assert result["inserted_result_count"] == 0
     assert result["verification_status_counts"] == {"verified": 1, "missing_object": 1}
-    assert result["execution_policy"]["result_ledger_write"] is True
+    assert result["execution_policy"]["result_ledger_write"] is False
+    assert result["execution_policy"]["removed_ledger_table_query"] is False
     assert result["execution_policy"]["payload_bytes_stored"] is False
-    assert "result_ledger_only" in result["limitations"]
+    assert "artifact_storage_fixity_result_ledger_removed" in result["limitations"]
+    assert "result_ledger_write_skipped_removed_ledger" in result["limitations"]
     assert "not_payload_fixity_queue_consumer" in result["limitations"]
-    assert db.add.call_count == 2
-    first_row = db.add.call_args_list[0].args[0]
-    second_row = db.add.call_args_list[1].args[0]
-    assert isinstance(first_row, ArtifactStorageFixityResult)
-    assert first_row.run_id == "fixity-run-1"
-    assert first_row.worker_id == "payload-fixity-worker-a"
-    assert first_row.sample_day == "2026-05-24"
-    assert first_row.artifact_kind == "get"
-    assert first_row.artifact_id == 7
-    assert first_row.verification_status == "verified"
-    assert first_row.bytes_read == 512
-    assert first_row.result_json["payload_digest_prefix"] == "a" * 16
-    assert second_row.verification_status == "missing_object"
-    assert second_row.error_kind == "FileNotFoundError"
-    db.flush.assert_called_once_with()
+    db.add.assert_not_called()
+    db.flush.assert_not_called()
     serialized = json.dumps(result, sort_keys=True)
     assert "get-artifacts" not in serialized
     assert "post-artifacts" not in serialized
@@ -2384,7 +1909,7 @@ def test_cleanup_orphan_artifacts_deletes_only_unreferenced_storage_keys() -> No
     assert result["truncated"] is True
 
 
-def test_cleanup_orphan_artifacts_requires_matching_approved_plan_when_gate_is_set() -> None:
+def test_cleanup_orphan_artifacts_fails_closed_when_approval_ledger_is_removed() -> None:
     planning_storage = FakeStorage(
         [
             "get-artifacts/kept.html",
@@ -2419,24 +1944,19 @@ def test_cleanup_orphan_artifacts_requires_matching_approved_plan_when_gate_is_s
         ]
     )
 
-    result = cleanup_orphan_artifacts(
-        db,
-        storage=storage,
-        prefix="get-artifacts/",
-        limit=10,
-        required_approved_plan_id=plan["plan_id"],
-    )
+    with pytest.raises(ValueError, match="approved deletion plan not found"):
+        cleanup_orphan_artifacts(
+            db,
+            storage=storage,
+            prefix="get-artifacts/",
+            limit=10,
+            required_approved_plan_id=plan["plan_id"],
+        )
 
-    assert storage.deleted == ["get-artifacts/orphan-a.html"]
-    assert result["required_approved_plan_id"] == plan["plan_id"]
-    assert result["approval_gate"]["status"] == "approved"
-    assert result["approval_gate"]["plan_id"] == plan["plan_id"]
-    assert result["approval_gate"]["approved_by"] == "alice"
-    assert result["approval_gate"]["plan_digest"] == result["current_deletion_plan_digest"]
-    assert result["approval_gate"]["candidate_set_match"] is True
+    assert storage.deleted == []
 
 
-def test_cleanup_orphan_artifacts_for_deletion_plan_page_recomputes_page_and_deletes_only_matching_candidates() -> None:
+def test_cleanup_orphan_artifacts_for_deletion_plan_page_fails_closed_when_approval_ledger_is_removed() -> None:
     storage = FakePagedStorage(
         {
             "keys": [
@@ -2473,20 +1993,12 @@ def test_cleanup_orphan_artifacts_for_deletion_plan_page_recomputes_page_and_del
     )
     storage.page_calls.clear()
 
-    result = cleanup_orphan_artifacts_for_deletion_plan_page(db, plan, storage=storage)
+    with pytest.raises(ValueError, match="approved deletion plan not found"):
+        cleanup_orphan_artifacts_for_deletion_plan_page(db, plan, storage=storage)
 
     assert storage.list_keys_called is False
-    assert storage.page_calls == [{"prefix": "get-artifacts/", "limit": 3, "cursor": "cursor-1"}]
-    assert storage.deleted == ["get-artifacts/aa/orphan-a.html", "get-artifacts/aa/orphan-b.html"]
-    assert result["profile"] == "content-addressed-artifact-deletion-plan-page-delete-v1"
-    assert result["mode"] == "delete_page"
-    assert result["deleted_count"] == 2
-    assert result["deleted_key_limit"] == 3
-    assert result["deleted_key_count"] == 2
-    assert result["deleted_key_truncated"] is False
-    assert result["deleted_keys"] == ["get-artifacts/aa/orphan-a.html", "get-artifacts/aa/orphan-b.html"]
-    assert result["approval_gate"]["candidate_set_match"] is True
-    assert result["current_deletion_plan_digest"] == plan["plan_digest"]
+    assert storage.page_calls == []
+    assert storage.deleted == []
 
 
 def test_cleanup_orphan_artifacts_for_deletion_plan_page_rejects_digest_mismatch_without_deleting() -> None:
@@ -2526,7 +2038,7 @@ def test_cleanup_orphan_artifacts_for_deletion_plan_page_rejects_digest_mismatch
     try:
         cleanup_orphan_artifacts_for_deletion_plan_page(db, plan, storage=storage)
     except ValueError as exc:
-        assert "approved deletion plan digest does not match current deletion plan page" in str(exc)
+        assert "approved deletion plan not found" in str(exc)
     else:
         raise AssertionError("Expected stale page plan digest to block deletion")
 
@@ -2615,7 +2127,7 @@ def test_cleanup_orphan_artifacts_rejects_plan_when_latest_decision_is_rejected(
             required_approved_plan_id=current_plan["plan_id"],
         )
     except ValueError as exc:
-        assert "latest deletion plan decision is not approved" in str(exc)
+        assert "approved deletion plan not found" in str(exc)
     else:
         raise AssertionError("Expected latest rejected decision to block deletion")
 
@@ -2656,26 +2168,17 @@ def test_artifact_storage_deletion_approval_status_reports_latest_decision_witho
 
     result = artifact_storage_deletion_approval_status(db, plan_id=" artifact-delete-plan:abc123 ")
 
-    assert result == {
-        "profile": "content-addressed-artifact-deletion-approval-status-v1",
-        "plan_id": "artifact-delete-plan:abc123",
-        "decision_count": 2,
-        "latest_decision": "rejected",
-        "latest_plan_digest": "sha256:" + "a" * 64,
-        "latest_approved_by": "bob",
-        "latest_decision_at": "2026-05-21T10:05:00+00:00",
-        "candidate_delete_count": 2,
-        "blocked_referenced_count": 1,
-        "blocked_retention_count": 0,
-        "minimum_age_seconds": 86_400,
-        "deletion_gate_open": False,
-        "limitations": [
-            "approval_metadata_only",
-            "candidate_keys_not_persisted",
-            "not_storage_delete_execution",
-            "payload_bytes_not_read",
-        ],
-    }
+    assert result["profile"] == "content-addressed-artifact-deletion-approval-status-v1"
+    assert result["plan_id"] == "artifact-delete-plan:abc123"
+    assert result["decision_count"] == 0
+    assert result["latest_decision"] is None
+    assert result["deletion_gate_open"] is False
+    assert result["approval_status"] == "skipped_removed_ledger"
+    assert result["ledger_table"] is None
+    assert result["removed_table"] == "artifact_storage_deletion_approvals"
+    assert result["removed_ledger_table_query"] is False
+    assert result["execution_policy"]["approval_ledger_query"] is False
+    assert "artifact_storage_deletion_approval_ledger_removed" in result["limitations"]
 
 
 def test_artifact_storage_deletion_approval_status_compares_current_plan_digest_without_candidate_keys() -> None:
@@ -2711,9 +2214,9 @@ def test_artifact_storage_deletion_approval_status_compares_current_plan_digest_
 
     assert result["current_plan_digest"] == current_plan["plan_digest"]
     assert result["current_plan_id"] == current_plan["plan_id"]
-    assert result["current_plan_digest_matches_latest"] is True
-    assert result["current_plan_ready_for_delete_gate"] is True
-    assert result["deletion_gate_open"] is True
+    assert result["current_plan_digest_matches_latest"] is False
+    assert result["current_plan_ready_for_delete_gate"] is False
+    assert result["deletion_gate_open"] is False
     dumped = str(result)
     assert "must-not-be-copied" not in dumped
 
@@ -2748,7 +2251,7 @@ def test_artifact_storage_deletion_approval_status_marks_current_plan_not_ready_
         current_plan=current_plan,
     )
 
-    assert result["deletion_gate_open"] is True
+    assert result["deletion_gate_open"] is False
     assert result["current_plan_digest_matches_latest"] is False
     assert result["current_plan_ready_for_delete_gate"] is False
 
@@ -2922,7 +2425,7 @@ def test_cleanup_orphan_artifacts_rejects_approved_plan_digest_mismatch_without_
             required_approved_plan_id=current_plan["plan_id"],
         )
     except ValueError as exc:
-        assert "approved deletion plan digest does not match current deletion plan" in str(exc)
+        assert "approved deletion plan not found" in str(exc)
     else:
         raise AssertionError("Expected digest mismatch to block deletion")
 
@@ -3153,36 +2656,24 @@ def test_approve_artifact_storage_deletion_plan_records_minimal_plan_evidence() 
         approval_note="reviewed in change ticket 42",
     )
 
-    approval = db.add.call_args.args[0]
-    assert approval.plan_id == "artifact-delete-plan:abc123"
-    assert approval.plan_digest == "sha256:" + "a" * 64
-    assert approval.decision == "approved"
-    assert approval.approved_by == "alice"
-    assert approval.approval_note == "reviewed in change ticket 42"
-    assert approval.candidate_delete_count == 2
-    assert approval.blocked_referenced_count == 1
-    assert approval.blocked_retention_count == 0
-    assert approval.minimum_age_seconds == 86_400
-    assert approval.plan_fingerprint_json == plan["plan_fingerprint"]
-    assert result == {
-        "profile": "content-addressed-artifact-deletion-approval-v1",
-        "plan_id": "artifact-delete-plan:abc123",
-        "plan_digest": "sha256:" + "a" * 64,
-        "decision": "approved",
-        "approved_by": "alice",
-        "candidate_delete_count": 2,
-        "blocked_referenced_count": 1,
-        "blocked_retention_count": 0,
-        "minimum_age_seconds": 86_400,
-        "limitations": [
-            "approval_metadata_only",
-            "not_storage_delete_execution",
-            "candidate_keys_not_persisted",
-        ],
-    }
-    db.add.assert_called_once_with(approval)
-    db.commit.assert_called_once_with()
-    db.refresh.assert_called_once_with(approval)
+    assert result["profile"] == "content-addressed-artifact-deletion-approval-v1"
+    assert result["plan_id"] == "artifact-delete-plan:abc123"
+    assert result["plan_digest"] == "sha256:" + "a" * 64
+    assert result["decision"] == "approved"
+    assert result["approved_by"] == "alice"
+    assert result["candidate_delete_count"] == 2
+    assert result["blocked_referenced_count"] == 1
+    assert result["blocked_retention_count"] == 0
+    assert result["minimum_age_seconds"] == 86_400
+    assert result["approval_status"] == "not_persisted_removed_ledger"
+    assert result["ledger_table"] is None
+    assert result["removed_table"] == "artifact_storage_deletion_approvals"
+    assert result["removed_ledger_table_query"] is False
+    assert result["execution_policy"]["approval_ledger_write"] is False
+    assert "artifact_storage_deletion_approval_ledger_removed" in result["limitations"]
+    db.add.assert_not_called()
+    db.commit.assert_not_called()
+    db.refresh.assert_not_called()
 
 
 def test_artifact_storage_deletion_plan_blocks_orphans_younger_than_min_age() -> None:
@@ -3657,10 +3148,15 @@ def test_artifact_storage_cost_observation_profile_summarizes_metadata_ledgers_w
         "skipped": 1,
         "stored": 1,
     }
-    assert result["fixity_observation_summary"]["fixity_payload_bytes_read_total"] == 200
-    assert result["fixity_work_item_status_counts"] == {"failed": 1, "pending": 1}
-    assert result["fixity_result_error_kind_counts"] == {"digest_mismatch": 1}
-    assert result["inventory_observation_summary"]["inventory_object_size_bytes_total"] == 1000
+    assert result["removed_ledger_status"] == "skipped_removed_ledgers"
+    assert result["removed_ledger_table_query"] is False
+    assert result["fixity_observation_summary"]["fixity_work_item_count"] == 0
+    assert result["fixity_observation_summary"]["fixity_result_count"] == 0
+    assert result["fixity_observation_summary"]["fixity_payload_bytes_read_total"] == 0
+    assert result["fixity_work_item_status_counts"] == {}
+    assert result["fixity_result_error_kind_counts"] == {}
+    assert result["inventory_observation_summary"]["inventory_manifest_run_count"] == 0
+    assert result["inventory_observation_summary"]["inventory_object_size_bytes_total"] == 0
     assert result["price_estimate_summary"]["estimate_available"] is False
     assert result["price_estimate_summary"]["estimated_total_cost_usd"] == 0.0
     assert result["execution_policy"]["payload_bytes_read"] is False
@@ -3716,12 +3212,12 @@ def test_artifact_storage_cost_observation_profile_builds_operator_price_estimat
     assert estimate["authoritative_price_table"] is False
     assert estimate["estimated_storage_gib_month"] == 2.0
     assert estimate["estimated_storage_cost_usd"] == 0.5
-    assert estimate["estimated_request_operation_count"] == 10
-    assert estimate["estimated_request_operation_cost_usd"] == 0.000005
-    assert estimate["estimated_inventory_scan_cost_usd"] == 0.02
-    assert estimate["estimated_fixity_read_gib"] == 1.0
-    assert estimate["estimated_fixity_read_cost_usd"] == 0.02
-    assert estimate["estimated_total_cost_usd"] == 0.540005
+    assert estimate["estimated_request_operation_count"] == 2
+    assert estimate["estimated_request_operation_cost_usd"] == 0.000001
+    assert estimate["estimated_inventory_scan_cost_usd"] == 0.0
+    assert estimate["estimated_fixity_read_gib"] == 0.0
+    assert estimate["estimated_fixity_read_cost_usd"] == 0.0
+    assert estimate["estimated_total_cost_usd"] == 0.500001
     assert "not_provider_invoice_ingest" in estimate["limitations"]
 
 
@@ -3879,7 +3375,7 @@ def test_artifact_storage_cost_observation_profile_rejects_invalid_price() -> No
         artifact_storage_cost_observation_profile(db, storage_price_usd_per_gib_month=-0.01)
 
 
-def test_record_artifact_storage_price_version_writes_compact_idempotent_price_row() -> None:
+def test_record_artifact_storage_price_version_skips_removed_table() -> None:
     rows: list[object] = []
     db = MagicMock()
     db.query.return_value = _query_with_rows(rows)
@@ -3900,14 +3396,20 @@ def test_record_artifact_storage_price_version_writes_compact_idempotent_price_r
     )
 
     assert result["profile"] == "artifact-storage-price-version-record-v1"
-    assert result["record_status"] == "inserted"
+    assert result["record_status"] == "not_persisted_removed_ledger"
+    assert result["ledger_table"] is None
+    assert result["removed_table"] == "artifact_storage_price_versions"
+    assert result["removed_ledger_table_query"] is False
     assert result["price_version"]["provider"] == "aws"
     assert result["price_version"]["storage_backend"] == "s3"
     assert result["price_version"]["storage_class"] == "standard"
     assert result["price_version"]["price_version_key_hash_prefix"]
     assert result["raw_storage_keys_returned"] is False
-    db.add.assert_called_once()
-    db.commit.assert_called_once_with()
+    assert result["execution_policy"]["price_version_ledger_write"] is False
+    assert "artifact_storage_price_version_table_removed" in result["limitations"]
+    db.query.assert_not_called()
+    db.add.assert_not_called()
+    db.commit.assert_not_called()
 
 
 def test_record_artifact_storage_price_version_rejects_invalid_effective_window() -> None:
@@ -3930,7 +3432,7 @@ def test_record_artifact_storage_price_version_rejects_invalid_effective_window(
         )
 
 
-def test_artifact_storage_price_table_profile_returns_bounded_authoritative_versions() -> None:
+def test_artifact_storage_price_table_profile_skips_removed_table() -> None:
     rows = [
         SimpleNamespace(
             price_version_key=f"price:{index}",
@@ -3964,13 +3466,20 @@ def test_artifact_storage_price_table_profile_returns_bounded_authoritative_vers
     )
 
     assert result["profile"] == "artifact-storage-price-table-profile-v1"
-    assert result["authoritative_price_table"] is True
-    assert result["price_version_count"] == 2
-    assert result["price_version_truncated"] is True
-    assert result["active_price_version_count"] == 2
-    assert result["price_versions"][0]["price_version_key_hash_prefix"]
+    assert result["ledger_status"] == "skipped_removed_ledger"
+    assert result["ledger_table"] is None
+    assert result["removed_table"] == "artifact_storage_price_versions"
+    assert result["removed_ledger_table_query"] is False
+    assert result["authoritative_price_table"] is False
+    assert result["price_version_count"] == 0
+    assert result["price_version_truncated"] is False
+    assert result["active_price_version_count"] == 0
+    assert result["price_versions"] == []
     assert result["provider_filter"] == "aws"
+    assert result["execution_policy"]["price_version_ledger_query"] is False
+    assert "artifact_storage_price_version_table_removed" in result["limitations"]
     assert "not_provider_billing_reconciliation" in result["limitations"]
+    db.query.assert_not_called()
 
 
 def test_artifact_storage_price_version_paths_skip_removed_ledger_for_real_session() -> None:
@@ -4023,7 +3532,7 @@ def test_artifact_storage_price_version_paths_skip_removed_ledger_for_real_sessi
         engine.dispose()
 
 
-def test_record_artifact_storage_billing_reconciliation_writes_compact_cost_delta() -> None:
+def test_record_artifact_storage_billing_reconciliation_skips_removed_table() -> None:
     price_row = SimpleNamespace(
         price_version_key="price:1",
         provider="aws",
@@ -4078,24 +3587,32 @@ def test_record_artifact_storage_billing_reconciliation_writes_compact_cost_delt
     )
 
     assert result["profile"] == "artifact-storage-billing-reconciliation-record-v1"
-    assert result["record_status"] == "inserted"
+    assert result["record_status"] == "not_persisted_removed_ledger"
+    assert result["ledger_table"] is None
+    assert result["removed_table"] == "artifact_storage_billing_reconciliations"
+    assert result["removed_ledger_table_query"] is False
+    assert result["removed_price_table"] == "artifact_storage_price_versions"
+    assert result["removed_invoice_line_summary_table"] == "artifact_storage_invoice_line_summaries"
     reconciliation = result["reconciliation"]
     assert reconciliation["provider"] == "aws"
-    assert reconciliation["ledger_estimated_cost"] == 0.540005
+    assert reconciliation["ledger_estimated_cost"] is None
     assert reconciliation["provider_billed_cost"] == 0.6
     assert reconciliation["provider_billed_cost_source"] == "operator_provider_billed_cost"
-    assert reconciliation["cost_delta"] == 0.059995
-    assert reconciliation["price_version_count"] == 1
-    assert reconciliation["missing_price_count"] == 0
-    assert reconciliation["observed_storage_bytes_total"] == 2 * 1024**3
-    assert reconciliation["observed_request_operation_count"] == 10
-    assert reconciliation["reconciliation_status"] == "delta_observed"
+    assert reconciliation["cost_delta"] is None
+    assert reconciliation["price_version_count"] == 0
+    assert reconciliation["missing_price_count"] == 1
+    assert reconciliation["observed_storage_bytes_total"] == 0
+    assert reconciliation["observed_request_operation_count"] == 0
+    assert reconciliation["reconciliation_status"] == "skipped_removed_ledger"
     assert reconciliation["provider_invoice_line_items_returned"] is False
-    db.add.assert_called_once()
-    db.commit.assert_called_once_with()
+    assert result["execution_policy"]["billing_reconciliation_ledger_write"] is False
+    assert result["execution_policy"]["cost_observation_query"] is False
+    assert "artifact_storage_billing_reconciliation_ledger_removed" in result["limitations"]
+    db.add.assert_not_called()
+    db.commit.assert_not_called()
 
 
-def test_record_artifact_storage_billing_reconciliation_can_use_invoice_line_summaries() -> None:
+def test_record_artifact_storage_billing_reconciliation_skips_removed_invoice_line_summaries() -> None:
     price = SimpleNamespace(
         price_version_key="artifact-storage-price-version:abc123",
         provider="aws",
@@ -4150,10 +3667,13 @@ def test_record_artifact_storage_billing_reconciliation_can_use_invoice_line_sum
     )
 
     reconciliation = result["reconciliation"]
-    assert reconciliation["provider_billed_cost"] == 3.0
+    assert reconciliation["provider_billed_cost"] is None
     assert reconciliation["provider_billed_cost_source"] == "artifact_storage_invoice_line_summaries"
-    assert reconciliation["invoice_line_summary_count"] == 2
-    assert reconciliation["invoice_line_summary_billed_cost_total"] == 3.0
+    assert reconciliation["invoice_line_summary_count"] == 0
+    assert reconciliation["invoice_line_summary_billed_cost_total"] == 0.0
+    assert reconciliation["reconciliation_status"] == "skipped_removed_ledger"
+    assert result["removed_invoice_line_summary_table"] == "artifact_storage_invoice_line_summaries"
+    assert result["execution_policy"]["removed_invoice_line_summary_table_query"] is False
     assert result["provider_invoice_line_items_returned"] is False
 
 
@@ -4171,12 +3691,12 @@ def test_record_artifact_storage_billing_reconciliation_marks_missing_price() ->
     )
 
     reconciliation = result["reconciliation"]
-    assert reconciliation["reconciliation_status"] == "missing_price"
+    assert reconciliation["reconciliation_status"] == "skipped_removed_ledger"
     assert reconciliation["missing_price_count"] == 1
-    assert reconciliation["ledger_estimated_cost"] == 0.0
+    assert reconciliation["ledger_estimated_cost"] is None
 
 
-def test_artifact_storage_billing_reconciliation_profile_returns_bounded_ledger() -> None:
+def test_artifact_storage_billing_reconciliation_profile_skips_removed_table() -> None:
     rows = [
         SimpleNamespace(
             reconciliation_key=f"reconciliation:{index}",
@@ -4208,11 +3728,18 @@ def test_artifact_storage_billing_reconciliation_profile_returns_bounded_ledger(
     result = artifact_storage_billing_reconciliation_profile(db, limit=2, provider="AWS")
 
     assert result["profile"] == "artifact-storage-billing-reconciliation-profile-v1"
-    assert result["reconciliation_count"] == 2
-    assert result["reconciliation_truncated"] is True
+    assert result["ledger_status"] == "skipped_removed_ledger"
+    assert result["ledger_table"] is None
+    assert result["removed_table"] == "artifact_storage_billing_reconciliations"
+    assert result["removed_ledger_table_query"] is False
+    assert result["reconciliation_count"] == 0
+    assert result["reconciliation_truncated"] is False
     assert result["provider_filter"] == "aws"
-    assert result["reconciliation_status_counts"] == {"delta_observed": 1, "matched": 1}
+    assert result["reconciliation_status_counts"] == {"skipped_removed_ledger": 1}
+    assert result["reconciliations"] == []
     assert result["provider_invoice_line_items_returned"] is False
+    assert result["execution_policy"]["billing_reconciliation_ledger_query"] is False
+    assert "artifact_storage_billing_reconciliation_ledger_removed" in result["limitations"]
     assert "not_cost_allocation_ledger" in result["limitations"]
 
 
@@ -4299,7 +3826,10 @@ def test_record_artifact_storage_invoice_line_summary_hashes_invoice_identifiers
     )
 
     assert result["profile"] == "artifact-storage-invoice-line-summary-record-v1"
-    assert result["record_status"] == "inserted"
+    assert result["record_status"] == "not_persisted_removed_ledger"
+    assert result["ledger_table"] is None
+    assert result["removed_table"] == "artifact_storage_invoice_line_summaries"
+    assert result["removed_ledger_table_query"] is False
     summary = result["invoice_line_summary"]
     assert summary["provider"] == "aws"
     assert summary["invoice_line_kind"] == "storage_gib_month"
@@ -4311,8 +3841,10 @@ def test_record_artifact_storage_invoice_line_summary_hashes_invoice_identifiers
     dumped = json.dumps(result, sort_keys=True)
     assert "invoice-raw-2026-05" not in dumped
     assert "line-secret-001" not in dumped
-    db.add.assert_called_once()
-    db.commit.assert_called_once_with()
+    assert result["execution_policy"]["invoice_line_summary_ledger_write"] is False
+    assert "artifact_storage_invoice_line_summary_table_removed" in result["limitations"]
+    db.add.assert_not_called()
+    db.commit.assert_not_called()
 
 
 def test_record_artifact_storage_invoice_line_summary_rejects_negative_cost() -> None:
@@ -4333,7 +3865,7 @@ def test_record_artifact_storage_invoice_line_summary_rejects_negative_cost() ->
         )
 
 
-def test_artifact_storage_invoice_line_summary_profile_returns_bounded_ledger() -> None:
+def test_artifact_storage_invoice_line_summary_profile_skips_removed_table() -> None:
     rows = [
         SimpleNamespace(
             invoice_line_key=f"invoice-line:{index}",
@@ -4361,12 +3893,18 @@ def test_artifact_storage_invoice_line_summary_profile_returns_bounded_ledger() 
     result = artifact_storage_invoice_line_summary_profile(db, limit=2, provider="AWS")
 
     assert result["profile"] == "artifact-storage-invoice-line-summary-profile-v1"
-    assert result["invoice_line_summary_count"] == 2
-    assert result["invoice_line_summary_truncated"] is True
-    assert result["billed_cost_total"] == 3.0
-    assert result["invoice_line_kind_counts"] == {"storage_gib_month": 2}
+    assert result["ledger_status"] == "skipped_removed_ledger"
+    assert result["ledger_table"] is None
+    assert result["removed_table"] == "artifact_storage_invoice_line_summaries"
+    assert result["removed_ledger_table_query"] is False
+    assert result["invoice_line_summary_count"] == 0
+    assert result["invoice_line_summary_truncated"] is False
+    assert result["billed_cost_total"] == 0.0
+    assert result["invoice_line_kind_counts"] == {}
+    assert result["invoice_line_summaries"] == []
     assert result["raw_invoice_line_identifiers_returned"] is False
-    assert "compact_invoice_line_summary_ledger" in result["limitations"]
+    assert result["execution_policy"]["invoice_line_summary_ledger_query"] is False
+    assert "artifact_storage_invoice_line_summary_table_removed" in result["limitations"]
 
 
 def test_artifact_storage_invoice_line_summary_paths_skip_removed_ledger_for_real_session() -> None:
@@ -4417,31 +3955,8 @@ def test_artifact_storage_invoice_line_summary_paths_skip_removed_ledger_for_rea
         engine.dispose()
 
 
-def test_record_artifact_storage_cost_allocation_writes_hashed_scope_allocation() -> None:
-    reconciliation = SimpleNamespace(
-        reconciliation_key="artifact-storage-billing-reconciliation:abc123",
-        provider="aws",
-        storage_backend="s3",
-        storage_class="standard",
-        region="us-east-1",
-        currency="USD",
-        billing_period_start=datetime(2026, 5, 1, tzinfo=timezone.utc),
-        billing_period_end=datetime(2026, 6, 1, tzinfo=timezone.utc),
-        provider_billed_cost=100.0,
-        ledger_estimated_cost=90.0,
-        cost_delta=10.0,
-        cost_delta_ratio=0.1,
-        price_version_count=1,
-        missing_price_count=0,
-        observed_storage_bytes_total=1000,
-        observed_request_operation_count=10,
-        observed_inventory_scan_object_count=5,
-        observed_fixity_read_bytes_total=20,
-        reconciliation_status="delta_observed",
-        source="provider-summary",
-        reconciliation_json={"price_version_counts": {"2026-05": 1}},
-    )
-    db = _db_with_storage_billing_rows(reconciliation_rows=[reconciliation], allocation_rows=[])
+def test_record_artifact_storage_cost_allocation_skips_removed_table() -> None:
+    db = _db_with_storage_billing_rows()
 
     result = record_artifact_storage_cost_allocation(
         db,
@@ -4449,11 +3964,18 @@ def test_record_artifact_storage_cost_allocation_writes_hashed_scope_allocation(
         cost_scope_identifier="secret-project-a",
         allocation_ratio=0.25,
         provider="aws",
+        billing_period_start="2026-05-01T00:00:00Z",
+        billing_period_end="2026-06-01T00:00:00Z",
+        source_cost=100.0,
         source="operator-allocation",
     )
 
     assert result["profile"] == "artifact-storage-cost-allocation-record-v1"
-    assert result["record_status"] == "inserted"
+    assert result["record_status"] == "not_persisted_removed_ledger"
+    assert result["ledger_table"] is None
+    assert result["removed_table"] == "artifact_storage_cost_allocations"
+    assert result["removed_reconciliation_table"] == "artifact_storage_billing_reconciliations"
+    assert result["removed_ledger_table_query"] is False
     allocation = result["allocation"]
     assert allocation["provider"] == "aws"
     assert allocation["cost_scope_kind"] == "project"
@@ -4461,10 +3983,13 @@ def test_record_artifact_storage_cost_allocation_writes_hashed_scope_allocation(
     assert allocation["allocated_cost"] == 25.0
     assert allocation["source_cost"] == 100.0
     assert allocation["raw_cost_scope_identifier_returned"] is False
+    assert result["execution_policy"]["cost_allocation_ledger_write"] is False
+    assert result["execution_policy"]["billing_reconciliation_ledger_query"] is False
+    assert "artifact_storage_cost_allocation_ledger_removed" in result["limitations"]
     dumped = json.dumps(result, sort_keys=True)
     assert "secret-project-a" not in dumped
-    db.add.assert_called_once()
-    db.commit.assert_called_once_with()
+    db.add.assert_not_called()
+    db.commit.assert_not_called()
 
 
 def test_record_artifact_storage_cost_allocation_rejects_ratio_above_one() -> None:
@@ -4482,7 +4007,7 @@ def test_record_artifact_storage_cost_allocation_rejects_ratio_above_one() -> No
         )
 
 
-def test_artifact_storage_cost_allocation_profile_returns_bounded_ledger() -> None:
+def test_artifact_storage_cost_allocation_profile_skips_removed_table() -> None:
     rows = [
         SimpleNamespace(
             allocation_key=f"allocation:{index}",
@@ -4511,12 +4036,19 @@ def test_artifact_storage_cost_allocation_profile_returns_bounded_ledger() -> No
     result = artifact_storage_cost_allocation_profile(db, limit=2, provider="AWS")
 
     assert result["profile"] == "artifact-storage-cost-allocation-profile-v1"
-    assert result["allocation_count"] == 2
-    assert result["allocation_truncated"] is True
-    assert result["allocated_cost_total"] == 21.0
-    assert result["cost_scope_kind_counts"] == {"project": 2}
+    assert result["ledger_status"] == "skipped_removed_ledger"
+    assert result["ledger_table"] is None
+    assert result["removed_table"] == "artifact_storage_cost_allocations"
+    assert result["removed_ledger_table_query"] is False
+    assert result["allocation_count"] == 0
+    assert result["allocation_truncated"] is False
+    assert result["allocated_cost_total"] == 0.0
+    assert result["cost_scope_kind_counts"] == {}
+    assert result["allocation_status_counts"] == {"skipped_removed_ledger": 1}
+    assert result["allocations"] == []
     assert result["raw_cost_scope_identifiers_returned"] is False
-    assert "compact_cost_allocation_ledger" in result["limitations"]
+    assert result["execution_policy"]["cost_allocation_ledger_query"] is False
+    assert "artifact_storage_cost_allocation_ledger_removed" in result["limitations"]
 
 
 def test_record_artifact_storage_cost_allocation_rule_hashes_scope_identifier() -> None:
@@ -4532,19 +4064,24 @@ def test_record_artifact_storage_cost_allocation_rule_hashes_scope_identifier() 
     )
 
     assert result["profile"] == "artifact-storage-cost-allocation-rule-record-v1"
-    assert result["record_status"] == "inserted"
+    assert result["record_status"] == "not_persisted_removed_ledger"
+    assert result["ledger_table"] is None
+    assert result["removed_table"] == "artifact_storage_cost_allocation_rules"
+    assert result["removed_ledger_table_query"] is False
     rule = result["allocation_rule"]
     assert rule["provider"] == "aws"
     assert rule["cost_scope_kind"] == "project"
     assert rule["cost_scope_hash_prefix"]
     assert rule["allocation_ratio"] == 0.25
+    assert result["execution_policy"]["allocation_rule_ledger_write"] is False
+    assert "artifact_storage_cost_allocation_rule_ledger_removed" in result["limitations"]
     dumped = json.dumps(result, sort_keys=True)
     assert "secret-project-a" not in dumped
-    db.add.assert_called_once()
-    db.commit.assert_called_once_with()
+    db.add.assert_not_called()
+    db.commit.assert_not_called()
 
 
-def test_artifact_storage_cost_allocation_rule_profile_returns_bounded_rules() -> None:
+def test_artifact_storage_cost_allocation_rule_profile_skips_removed_table() -> None:
     rows = [
         SimpleNamespace(
             rule_key=f"rule:{index}",
@@ -4566,11 +4103,18 @@ def test_artifact_storage_cost_allocation_rule_profile_returns_bounded_rules() -
     result = artifact_storage_cost_allocation_rule_profile(db, limit=2, provider="AWS")
 
     assert result["profile"] == "artifact-storage-cost-allocation-rule-profile-v1"
-    assert result["allocation_rule_count"] == 2
-    assert result["allocation_rule_truncated"] is True
-    assert result["cost_scope_kind_counts"] == {"project": 2}
+    assert result["ledger_status"] == "skipped_removed_ledger"
+    assert result["ledger_table"] is None
+    assert result["removed_table"] == "artifact_storage_cost_allocation_rules"
+    assert result["removed_ledger_table_query"] is False
+    assert result["allocation_rule_count"] == 0
+    assert result["allocation_rule_truncated"] is False
+    assert result["rule_status_counts"] == {"skipped_removed_ledger": 1}
+    assert result["cost_scope_kind_counts"] == {}
+    assert result["allocation_rules"] == []
     assert result["raw_cost_scope_identifiers_returned"] is False
-    assert "compact_allocation_rule_ledger" in result["limitations"]
+    assert result["execution_policy"]["allocation_rule_ledger_query"] is False
+    assert "artifact_storage_cost_allocation_rule_ledger_removed" in result["limitations"]
 
 
 def test_artifact_storage_cost_allocation_rule_paths_skip_removed_ledger_for_real_session() -> None:
@@ -4612,74 +4156,30 @@ def test_artifact_storage_cost_allocation_rule_paths_skip_removed_ledger_for_rea
         engine.dispose()
 
 
-def test_apply_artifact_storage_cost_allocation_rules_writes_allocations() -> None:
-    reconciliation = SimpleNamespace(
-        reconciliation_key="artifact-storage-billing-reconciliation:abc123",
-        provider="aws",
-        storage_backend="s3",
-        storage_class="standard",
-        region="us-east-1",
-        currency="USD",
-        billing_period_start=datetime(2026, 5, 1, tzinfo=timezone.utc),
-        billing_period_end=datetime(2026, 6, 1, tzinfo=timezone.utc),
-        provider_billed_cost=100.0,
-        ledger_estimated_cost=90.0,
-        cost_delta=10.0,
-        cost_delta_ratio=0.1,
-        price_version_count=1,
-        missing_price_count=0,
-        observed_storage_bytes_total=1000,
-        observed_request_operation_count=10,
-        observed_inventory_scan_object_count=5,
-        observed_fixity_read_bytes_total=20,
-        reconciliation_status="delta_observed",
-        source="provider-summary",
-        reconciliation_json={"price_version_counts": {"2026-05": 1}},
-    )
-    rules = [
-        SimpleNamespace(
-            rule_key="rule:project-a",
-            provider="aws",
-            cost_scope_kind="project",
-            cost_scope_hash_prefix="scopehasha",
-            allocation_basis="operator_supplied_ratio",
-            allocation_ratio=0.25,
-            effective_from=None,
-            effective_to=None,
-            rule_status="active",
-            source="operator-rule",
-            rule_json={},
-        ),
-        SimpleNamespace(
-            rule_key="rule:project-b",
-            provider=None,
-            cost_scope_kind="project",
-            cost_scope_hash_prefix="scopehashb",
-            allocation_basis="operator_supplied_ratio",
-            allocation_ratio=0.5,
-            effective_from=None,
-            effective_to=None,
-            rule_status="active",
-            source="operator-rule",
-            rule_json={},
-        ),
-    ]
-    db = _db_with_storage_billing_rows(
-        reconciliation_rows=[reconciliation],
-        allocation_rule_rows=rules,
-        allocation_rows=[],
-    )
+def test_apply_artifact_storage_cost_allocation_rules_skips_removed_ledgers() -> None:
+    db = _db_with_storage_billing_rows()
 
     result = apply_artifact_storage_cost_allocation_rules(db, provider="aws", limit=10)
 
     assert result["profile"] == "artifact-storage-cost-allocation-rule-apply-v1"
-    assert result["rule_count"] == 2
-    assert result["allocation_count"] == 2
-    assert result["allocated_cost_total"] == 75.0
-    assert result["source_cost"] == 100.0
+    assert result["apply_status"] == "skipped_removed_ledger"
+    assert result["ledger_table"] is None
+    assert result["removed_table"] == "artifact_storage_cost_allocation_rules"
+    assert result["removed_allocation_table"] == "artifact_storage_cost_allocations"
+    assert result["removed_reconciliation_table"] == "artifact_storage_billing_reconciliations"
+    assert result["removed_ledger_table_query"] is False
+    assert result["rule_count"] == 0
+    assert result["allocation_count"] == 0
+    assert result["allocated_cost_total"] == 0.0
+    assert result["source_cost"] is None
+    assert result["allocations"] == []
     assert result["raw_cost_scope_identifiers_returned"] is False
-    assert db.add.call_count == 2
-    db.commit.assert_called_once_with()
+    assert result["execution_policy"]["allocation_rule_ledger_query"] is False
+    assert result["execution_policy"]["cost_allocation_ledger_write"] is False
+    assert "artifact_storage_cost_allocation_rule_ledger_removed" in result["limitations"]
+    assert "artifact_storage_cost_allocation_ledger_removed" in result["limitations"]
+    db.add.assert_not_called()
+    db.commit.assert_not_called()
 
 
 def test_artifact_storage_cost_allocation_paths_skip_removed_ledgers_for_real_session() -> None:

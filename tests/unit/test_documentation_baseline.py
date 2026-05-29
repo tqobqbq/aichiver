@@ -25,6 +25,37 @@ def test_readme_mentions_topic_profile_and_topic_review() -> None:
     assert "/api/topic-review/queue" in readme
 
 
+def test_productization_readiness_uses_direct_local_cli_not_compose_config() -> None:
+    productization = _read("docs/productization-readiness.md")
+
+    assert "python3 -m webarchiver.main print-config" in productization
+    assert "python3 -m webarchiver.main productization-gate" in productization
+    assert "本机 CLI config" not in productization
+    assert "Compose syntax" not in productization
+
+
+def test_active_docs_use_daemon_preset_language_not_local_cli_profile() -> None:
+    active_docs = {
+        "architecture": _read("docs/architecture.md"),
+        "schema": _read("docs/schema.md"),
+        "maturity_gap": _read("docs/maturity-gap-analysis.md"),
+    }
+
+    for document in active_docs.values():
+        assert "本机 CLI profile" not in document
+
+
+def test_external_synthesis_does_not_present_legacy_compose_runtime_as_current() -> None:
+    decisions = _read("docs/2026-05-16-external-research-synthesis-and-decisions.md")
+
+    assert "本机 CLI profile" not in decisions
+    assert "docker_compose" not in decisions
+    assert "compose asset" not in decisions
+    assert "compose/env" not in decisions
+    assert " / compose" not in decisions
+    assert "后续 durable notification queue runtime surface 已删除" in decisions
+
+
 def test_requirements_and_implementation_plan_reference_debt_doc() -> None:
     requirements = _read("docs/requirements-and-framework.md")
     implementation = _read("docs/implementation-plan.md")
@@ -107,7 +138,7 @@ def test_maturity_gap_documents_site_crawler_background_maintenance_cursor_gap()
     assert "不是 crawler executor、worker claim、completion protocol 或自动 promotion" in maturity_gap
     assert "不执行 crawler、不续约 claim、不写 worker heartbeat、不调用 completion protocol、不推进 cursor" in maturity_gap
     assert "generated-site-crawler-schedule-worker-daemon" in maturity_gap
-    assert "compose profile `generated-site-crawler-schedule-worker`" in maturity_gap
+    assert "本机 daemon preset `generated-site-crawler-schedule-worker`" in maturity_gap
     assert "GeneratedSiteCrawlerService.schedule_worker_tick()" in maturity_gap
     assert "generated-site-crawler-schedule-worker-daemon-run-v1" in maturity_gap
     assert "single_process_generated_site_crawler_schedule_worker_daemon" in maturity_gap
@@ -165,7 +196,7 @@ def test_maturity_gap_documents_site_crawler_background_maintenance_cursor_gap()
     assert "not_generated_automation_worker_cluster" in maturity_gap
     assert "当前 generated site crawler schedule worker daemon 仍只是 claim+plan loop" in maturity_gap
     assert "background-maintenance-daemon" in maturity_gap
-    assert "compose profile `background-maintenance`" in maturity_gap
+    assert "本机 daemon preset `background-maintenance`" in maturity_gap
     assert "single_process_background_maintenance_daemon" in maturity_gap
     assert "reuses_background_maintenance_service_loops" in maturity_gap
     assert "not_distributed_worker_cluster" in maturity_gap
@@ -194,7 +225,7 @@ def test_maturity_gap_documents_frontier_worker_daemon_boundary() -> None:
     maturity_gap = _read("docs/maturity-gap-analysis.md")
 
     assert "frontier-worker-daemon" in maturity_gap
-    assert "compose profile `frontier-worker`" in maturity_gap
+    assert "本机 daemon preset `frontier-worker`" in maturity_gap
     assert "single_process_worker_daemon" in maturity_gap
     assert "显式 shard assignment" in maturity_gap
     assert "not distributed worker cluster" not in maturity_gap
@@ -209,7 +240,7 @@ def test_maturity_gap_documents_search_indexer_daemon_boundary() -> None:
     maturity_gap = _read("docs/maturity-gap-analysis.md")
 
     assert "search-indexer-daemon" in maturity_gap
-    assert "compose profile `search-indexer`" in maturity_gap
+    assert "本机 daemon preset `search-indexer`" in maturity_gap
     assert "search-indexer-daemon-run-v1" in maturity_gap
     assert "single_process_search_indexer_daemon" in maturity_gap
     assert "bounded_recent_capture_reindex" in maturity_gap
@@ -433,16 +464,8 @@ def test_maturity_gap_documents_search_indexer_daemon_boundary() -> None:
     assert "search_index_work_item_worker_fleet_profile" in maturity_gap
     assert "search_index_work_item_alert_webhook_notification" in maturity_gap
     assert "search_index_alert_notifications" in maturity_gap
-    assert "search-index-work-item-alert-notification-enqueue" in maturity_gap
-    assert "search-index-work-item-alert-notification-deliver-next" in maturity_gap
-    assert "search-index-work-item-alert-notification-delivery-daemon" in maturity_gap
-    assert "search-index-work-item-alert-notification-queue-profile" in maturity_gap
-    assert "GET /api/search/work-item-alert-notification-queue-profile" in maturity_gap
-    assert "search-index-work-item-alert-notification-delivery-daemon-run-v1" in maturity_gap
-    assert "search-index-alert-notification-queue-profile-v1" in maturity_gap
+    assert "notification retry queue runtime surface 已删除" in maturity_gap
     assert "low_cardinality_notification_payload" in maturity_gap
-    assert "metadata_only_notification_queue_sample" in maturity_gap
-    assert "bounded_search_index_alert_notification_queue_profile" in maturity_gap
     assert "raw_webhook_urls_not_returned" in maturity_gap
     assert "search_index_work_item_runbook_profile" in maturity_gap
     assert "metadata_only_slo_profile" in maturity_gap
@@ -497,7 +520,7 @@ def test_maturity_gap_documents_artifact_storage_fixity_sample_daemon_boundary()
     maturity_gap = _read("docs/maturity-gap-analysis.md")
 
     assert "artifact-storage-fixity-sample-daemon" in maturity_gap
-    assert "compose profile `artifact-storage-fixity-sample`" in maturity_gap
+    assert "本机 daemon preset `artifact-storage-fixity-sample`" in maturity_gap
     assert "artifact_storage_payload_fixity_sample_profile()" in maturity_gap
     assert "artifact-storage-fixity-sample-daemon-run-v1" in maturity_gap
     assert "single_process_artifact_storage_fixity_sample_daemon" in maturity_gap
@@ -517,7 +540,7 @@ def test_maturity_gap_documents_artifact_storage_payload_fixity_verifier_daemon_
     maturity_gap = _read("docs/maturity-gap-analysis.md")
 
     assert "artifact-storage-payload-fixity-verifier-daemon" in maturity_gap
-    assert "compose profile `artifact-storage-payload-fixity-verifier`" in maturity_gap
+    assert "本机 daemon preset `artifact-storage-payload-fixity-verifier`" in maturity_gap
     assert "artifact_storage_payload_fixity_verifier_profile()" in maturity_gap
     assert "artifact-storage-payload-fixity-verifier-daemon-run-v1" in maturity_gap
     assert "single_process_artifact_storage_payload_fixity_verifier_daemon" in maturity_gap
@@ -551,7 +574,7 @@ def test_maturity_gap_documents_artifact_storage_payload_fixity_verifier_daemon_
     assert "not_worker_process_probe" in maturity_gap
     assert "artifact-storage-payload-fixity-work-item-verifier-run-v1" in maturity_gap
     assert "artifact-storage-payload-fixity-work-item-verifier-daemon" in maturity_gap
-    assert "compose profile `artifact-storage-payload-fixity-work-item-verifier`" in maturity_gap
+    assert "本机 daemon preset `artifact-storage-payload-fixity-work-item-verifier`" in maturity_gap
     assert "artifact-storage-payload-fixity-work-item-verifier-daemon-run-v1" in maturity_gap
     assert "single_process_artifact_storage_payload_fixity_work_item_verifier_daemon" in maturity_gap
     assert "single_work_item_queue_consumer" in maturity_gap
@@ -564,7 +587,7 @@ def test_maturity_gap_documents_artifact_storage_payload_fixity_verifier_daemon_
     assert "reclaim_expired_artifact_storage_payload_fixity_work_items()" in maturity_gap
     assert "artifact-storage-payload-fixity-work-item-expired-claim-reclaim-v1" in maturity_gap
     assert "artifact-storage-payload-fixity-work-item-reclaim-daemon" in maturity_gap
-    assert "compose profile `artifact-storage-payload-fixity-work-item-reclaim`" in maturity_gap
+    assert "本机 daemon preset `artifact-storage-payload-fixity-work-item-reclaim`" in maturity_gap
     assert "artifact-storage-payload-fixity-work-item-reclaim-daemon-run-v1" in maturity_gap
     assert "single_process_artifact_storage_payload_fixity_work_item_reclaim_daemon" in maturity_gap
     assert "bounded_expired_claim_reclaim" in maturity_gap
@@ -589,7 +612,7 @@ def test_maturity_gap_documents_artifact_storage_deletion_plan_page_daemon_bound
     maturity_gap = _read("docs/maturity-gap-analysis.md")
 
     assert "artifact-storage-deletion-plan-page-daemon" in maturity_gap
-    assert "compose profile `artifact-storage-deletion-plan-page`" in maturity_gap
+    assert "本机 daemon preset `artifact-storage-deletion-plan-page`" in maturity_gap
     assert "artifact_storage_deletion_plan_page()" in maturity_gap
     assert "artifact-storage-deletion-plan-page-daemon-run-v1" in maturity_gap
     assert "single_process_artifact_storage_deletion_plan_page_daemon" in maturity_gap
@@ -610,7 +633,7 @@ def test_maturity_gap_documents_artifact_storage_missing_reference_daemon_bounda
     maturity_gap = _read("docs/maturity-gap-analysis.md")
 
     assert "artifact-storage-missing-reference-daemon" in maturity_gap
-    assert "compose profile `artifact-storage-missing-reference`" in maturity_gap
+    assert "本机 daemon preset `artifact-storage-missing-reference`" in maturity_gap
     assert "artifact_storage_missing_reference_profile()" in maturity_gap
     assert "artifact-storage-missing-reference-daemon-run-v1" in maturity_gap
     assert "single_process_artifact_storage_missing_reference_daemon" in maturity_gap
@@ -649,9 +672,9 @@ def test_maturity_gap_documents_artifact_storage_missing_reference_daemon_bounda
     assert "s3-inventory-inspired-artifact-storage-inventory-manifest-ledger-reconciliation-profile-v1" in maturity_gap
     assert "bounded_inventory_manifest_ledger_reconciliation_profile" in maturity_gap
     assert "record_capture_preservation_event()" in maturity_gap
-    assert "premis-inspired-compact-preservation-event-log-write-v1" in maturity_gap
+    assert "premis-inspired-compact-preservation-event-log-removed-v1" in maturity_gap
     assert "preservation_event_log" in maturity_gap
-    assert "compact_preservation_event_writer" in maturity_gap
+    assert "preservation_event_log_removed_from_final_schema" in maturity_gap
     assert "missing-reference repair" in maturity_gap
     assert "durable work queue" in maturity_gap
     assert "result ledger" in maturity_gap
@@ -661,7 +684,7 @@ def test_maturity_gap_documents_artifact_storage_object_lock_readiness_daemon_bo
     maturity_gap = _read("docs/maturity-gap-analysis.md")
 
     assert "artifact-storage-object-lock-readiness-daemon" in maturity_gap
-    assert "compose profile `artifact-storage-object-lock-readiness`" in maturity_gap
+    assert "本机 daemon preset `artifact-storage-object-lock-readiness`" in maturity_gap
     assert "artifact_storage_object_lock_readiness_profile()" in maturity_gap
     assert "artifact-storage-object-lock-readiness-daemon-run-v1" in maturity_gap
     assert "single_process_artifact_storage_object_lock_readiness_daemon" in maturity_gap
@@ -712,13 +735,17 @@ def test_schema_doc_distinguishes_target_contract_from_current_coverage() -> Non
     assert "artifact_paths_not_returned" in schema
 
 
-def test_schema_doc_documents_generated_script_run_audit_table() -> None:
+def test_schema_doc_documents_generated_script_run_audit_shape() -> None:
     schema = _read("docs/schema.md")
 
     assert "generated_script_runs" in schema
     assert "generated_script_run_benchmarks" in schema
     assert "generated_script_run_prompts" in schema
+    assert "历史表已删除；当前为内存 run DTO" in schema
+    assert "benchmark evidence 从 `GeneratedScriptRun.evaluation_json.trial_results` 派生" in schema
+    assert "prompt evidence 从 run JSON 字段派生" in schema
     assert "generated_ai_call_quota_ledger" in schema
+    assert "token quota enforcement 在真实 session 中 fail closed" in schema
     assert "generated_script_benchmark_datasets" in schema
     assert "generated_script_benchmark_urls" in schema
     assert "模型 lineage" in schema
@@ -1621,6 +1648,10 @@ def test_schema_doc_documents_frontier_decision_audit_table() -> None:
     schema = _read("docs/schema.md")
 
     assert "frontier_decision_audits" in schema
+    assert "frontier_decision_audits`（已删除）" in schema
+    assert "frontier_attempts.result_json.frontier_decision_audit" in schema
+    assert "application/frontier_records.py` 已删除" in schema
+    assert "GET /api/frontier/attempt-decision-evidence` 是从最近 `frontier_attempts` 派生" in schema
     assert "heritrix-inspired-frontier-queue-summary-v1" in schema
     assert "returned_queue_count" in schema
     assert "queue_truncated" in schema
@@ -1702,18 +1733,20 @@ def test_schema_doc_documents_frontier_decision_audit_table() -> None:
     assert "candidate_snapshot_replay_comparison_mode_not_shadow_replay" in schema
 
 
-def test_schema_doc_documents_frontier_lease_compat_marker() -> None:
+def test_schema_doc_documents_frontier_claim_marker_identity() -> None:
     schema = _read("docs/schema.md")
 
     assert "frontier_leases" in schema
     assert "已删除" in schema
-    assert "frontier_lease_id` 兼容 marker" in schema
+    assert "claim_marker_id`：当前 ready-row claim marker 主键" in schema
     assert "不会在新迁移中恢复" in schema
     assert "不会注册到 `Base.metadata.tables`" in schema
+    assert "FrontierLease` fake-session 行形状也已删除" in schema
+    assert "GET /api/frontier/ready-queue/claim-markers` 是从 claimed `frontier_ready_queue.row_key_json.claim` 派生" in schema
     assert "不应把 `frontier_leases` 纳入 hot table" in schema
     assert "frontier_result_commits" in schema
     assert "uq_frontier_result_commits_commit_key" in schema
-    assert "ix_frontier_result_commits_lease_attempt_url_status" in schema
+    assert "ix_frontier_result_commits_claim_marker_attempt_url_status" in schema
     assert "frontier-result-commit-ledger-entry-v1" in schema
     assert "ledger_status=already_recorded" in schema
     assert "INSERT ... ON CONFLICT DO NOTHING RETURNING id" in schema
@@ -1781,7 +1814,7 @@ def test_schema_docs_document_topic_frontier_state_table() -> None:
     assert "WEBARCHIVER_FRONTIER_WORKER_TICK_INTERVAL_SECONDS" in schema
     assert "WEBARCHIVER_FRONTIER_WORKER_TICK_ASSIGNMENTS" in schema
     assert "python3 -m webarchiver.main frontier-worker-daemon --worker-id worker-a --shard-id 7" in schema
-    assert "compose profile `frontier-worker`" in schema
+    assert "本机 daemon preset `frontier-worker`" in schema
     assert "frontier-worker-daemon-run-v1" in schema
     assert "single_process_worker_daemon" in schema
     assert "requires_explicit_shard_assignment" in schema
@@ -1789,14 +1822,14 @@ def test_schema_docs_document_topic_frontier_state_table() -> None:
     assert "not_auto_rebalance" in schema
     assert "not_exactly_once_worker_runtime" in schema
     assert "python3 -m webarchiver.main background-maintenance-daemon" in schema
-    assert "compose profile `background-maintenance`" in schema
+    assert "本机 daemon preset `background-maintenance`" in schema
     assert "background-maintenance-daemon-run-v1" in schema
     assert "single_process_background_maintenance_daemon" in schema
     assert "reuses_background_maintenance_service_loops" in schema
     assert "--respect-enabled-env" in schema
     assert "--max-run-seconds 0" in schema
     assert "python3 -m webarchiver.main generated-site-crawler-schedule-worker-daemon --worker-id site-worker-a" in schema
-    assert "compose profile `generated-site-crawler-schedule-worker`" in schema
+    assert "本机 daemon preset `generated-site-crawler-schedule-worker`" in schema
     assert "GeneratedSiteCrawlerService.schedule_worker_tick()" in schema
     assert "generated-site-crawler-schedule-worker-daemon-run-v1" in schema
     assert "single_process_generated_site_crawler_schedule_worker_daemon" in schema
@@ -2064,23 +2097,9 @@ def test_schema_docs_document_topic_frontier_state_table() -> None:
     assert "not_worker_membership_registry" in schema
     assert "not_autoscaler" in schema
     assert "search_index_alert_notifications" in schema
-    assert "search-index-work-item-alert-notification-enqueue" in schema
-    assert "search-index-work-item-alert-notification-deliver-next" in schema
-    assert "search-index-work-item-alert-notification-delivery-daemon" in schema
-    assert "search-index-work-item-alert-notification-enqueue-v1" in schema
-    assert "search-index-work-item-alert-notification-delivery-v1" in schema
-    assert "search-index-work-item-alert-notification-delivery-daemon-run-v1" in schema
-    assert "search-index-work-item-alert-notification-queue-profile" in schema
-    assert "GET /api/search/work-item-alert-notification-queue-profile" in schema
-    assert "search-index-alert-notification-queue-profile-v1" in schema
-    assert "bounded_search_index_alert_notification_queue_profile" in schema
-    assert "metadata_only_notification_queue_sample" in schema
+    assert "notification retry queue runtime surface 已删除" in schema
     assert "raw_webhook_urls_not_returned" in schema
-    assert "webhook_url_hash_only_persisted" in schema
-    assert "not_raw_webhook_url_store" in schema
-    assert "single_process_search_index_alert_notification_delivery_daemon" in schema
-    assert "bounded_search_index_alert_notifications_per_tick" in schema
-    assert "0060：新增 `search_index_alert_notifications`" in schema
+    assert "0060：历史迁移曾新增 `search_index_alert_notifications`" in schema
     assert "0061：新增 `search_index_worker_leases`" in schema
     assert "0062：新增 `search_index_worker_fleet_recommendations`" in schema
     assert "0063：新增 `search_index_worker_fleet_targets`" in schema
@@ -2266,11 +2285,11 @@ def test_schema_doc_documents_frontier_maturity_tables_as_current_orm_facts() ->
     assert "0029：新增 `frontier_strategy_versions`" in schema
     assert "0031：新增 `topic_link_edges`" in schema
     assert "0035：新增 `frontier_result_commits`" in schema
-    assert "0056 新增 `frontier_attempt_cold_export_manifests`" in schema
+    assert "旧 `frontier_attempt_cold_export_manifests` 已从最终 schema 删除" in schema
     assert "| `crawl_jobs` | 是 | Frontier run control / crawl job 生命周期 |" in schema
     assert "| `frontier_attempts` | 是 | URL 选择、执行和反馈事实 |" in schema
     assert "| `frontier_result_commits` | 是 | unique `commit_key` result commit ledger；PostgreSQL terminal path 使用 `ON CONFLICT DO NOTHING`，仍不是完整 exactly-once worker side-effect commit |" in schema
-    assert "| `frontier_attempt_cold_export_manifests` | 是 | terminal frontier attempt cold-export manifest ledger" in schema
+    assert "| `frontier_attempt_cold_export_manifests` | 否 | 已删除；`record_frontier_attempt_cold_export_manifest()`" in schema
     assert "frontier-attempt-cold-export-manifest-record-v1" in schema
     assert "not_parquet_writer" in schema
     assert "future idempotent result commit" not in schema
@@ -2689,9 +2708,9 @@ def test_external_research_decision_doc_records_5_1_to_5_8_completion_audit() ->
     assert "worker_set_hash" in decisions
     assert "modulo_partition_not_consistent_hash_ring" in decisions
     assert "not_worker_lease" in decisions
-    assert "frontier_lease_health_profile()" in decisions
-    assert "lease_sample_truncated" in decisions
-    assert "test_frontier_lease_health_profile_summarizes_bounded_claim_visibility" in decisions
+    assert "frontier_ready_queue_claim_marker_health_profile()" in decisions
+    assert "claim_marker_sample_truncated" in decisions
+    assert "test_frontier_ready_queue_claim_marker_health_profile_summarizes_bounded_claim_visibility" in decisions
     assert "not_frontier_claim" in decisions
     assert "test_frontier_host_partition_is_stable_by_normalized_host" in decisions
     assert "test_frontier_worker_assignment_uses_membership_aware_host_assignment" in decisions
@@ -2710,59 +2729,44 @@ def test_external_research_decision_doc_records_5_1_to_5_8_completion_audit() ->
     assert "ix_generated_site_crawler_payloads_global_signature" in decisions
     assert "cross_crawler_exact_signature_skip_enabled" in decisions
     assert "skipped_cross_crawler_signature" in decisions
-    assert "useful payload MinHash/LSH band index writer" in decisions
-    assert "GeneratedSiteCrawlerPayloadLshBand" in decisions
+    assert "useful payload MinHash/LSH band ledger removed" in decisions
     assert "generated_site_crawler_payload_lsh_bands" in decisions
     assert "minhash_lsh_index_enabled" in decisions
-    assert "minhash_lsh_index_writer_only" in decisions
+    assert "storage_policy.minhash_lsh_index_enabled is no longer supported" in decisions
     assert "useful payload LSH candidate profile" in decisions
     assert "GeneratedSiteCrawlerService.payload_lsh_candidate_profile()" in decisions
     assert "GET /api/generated-scripts/site-crawlers/payload-lsh-candidate-profile" in decisions
     assert "generated-site-crawler-payload-lsh-candidate-profile-v1" in decisions
-    assert "bounded index-key bucket lookup" in decisions
-    assert "candidate_band_lookup_truncated_count" in decisions
-    assert "bounded_lsh_band_key_bucket_lookups_only" in decisions
-    assert "shared_lsh_band_count" in decisions
-    assert "lsh_band_overlap_ratio" in decisions
-    assert "lsh_band_overlap_ratio_bucket" in decisions
-    assert "candidate_strength_bucket" in decisions
-    assert "candidate_review_status" in decisions
+    assert "removed_ledger_table_query=false" in decisions
+    assert "source_status=skipped_removed_ledger" in decisions
+    assert "candidate_pair_count=0" in decisions
+    assert "candidate_generation_unavailable_without_lsh_band_ledger" in decisions
     assert "candidate_verification_evidence_only" in decisions
-    assert "band_collision_strength_only" in decisions
-    assert "lsh_band_overlap_evidence_only" in decisions
     assert "not_similarity_verification" in decisions
     assert "not_payload_level_similarity_verification" in decisions
     assert "useful payload LSH similarity verification profile" in decisions
     assert "GeneratedSiteCrawlerService.payload_lsh_similarity_verification_profile()" in decisions
     assert "payload-lsh-similarity-verification-profile" in decisions
     assert "generated-site-crawler-payload-lsh-similarity-verification-profile-v1" in decisions
-    assert "bounded_external_payload_reads_only" in decisions
-    assert "normalized_shingle_jaccard_only" in decisions
+    assert "candidate_verification_unavailable_without_lsh_band_ledger" in decisions
     assert "not_semantic_similarity" in decisions
     assert "not_embedding_similarity" in decisions
-    assert "useful payload similarity verification ledger" in decisions
-    assert "GeneratedSiteCrawlerPayloadSimilarityVerification" in decisions
+    assert "useful payload similarity verification ledger removed" in decisions
     assert "generated_site_crawler_payload_similarity_verifications" in decisions
     assert "0059" in decisions
     assert "GeneratedSiteCrawlerService.record_payload_lsh_similarity_verifications()" in decisions
     assert "POST /api/generated-scripts/site-crawlers/payload-lsh-similarity-verifications" in decisions
     assert "generated-site-crawler-payload-lsh-similarity-verification-ledger-v1" in decisions
-    assert "uq_gscpsv_key" in decisions
-    assert "bounded_similarity_verification_ledger_write" in decisions
+    assert "similarity_verification_ledger_write=false" in decisions
+    assert "no_persisted_similarity_verification_rows" in decisions
     assert "useful payload similarity storage gate preview" in decisions
     assert "GeneratedSiteCrawlerService.payload_similarity_storage_gate_preview()" in decisions
     assert "payload-similarity-storage-gate-preview" in decisions
     assert "generated-site-crawler-payload-similarity-storage-gate-preview-v1" in decisions
     assert "dry_run_only" in decisions
-    assert "useful payload similarity storage skip writer gate" in decisions
-    assert "similarity_storage_skip_enabled=true" in decisions
-    assert "cross_crawler_similarity_storage_skip_enabled=true" in decisions
-    assert "decision_reason=verified_similarity_match" in decisions
-    assert "near_duplicate_decision=skipped_verified_similarity" in decisions
-    assert "decision_reason=cross_crawler_similarity_match" in decisions
-    assert "near_duplicate_decision=skipped_cross_crawler_similarity" in decisions
-    assert "candidate_scope=cross_crawler" in decisions
-    assert "generated-site-crawler-payload-similarity-storage-gate-write-evidence-v1" in decisions
+    assert "useful payload similarity storage skip policy removed" in decisions
+    assert "storage_policy.similarity_storage_skip_enabled is no longer supported" in decisions
+    assert "storage_policy.cross_crawler_similarity_storage_skip_enabled" in decisions
     assert "useful payload field evidence minimization gate" in decisions
     assert "generated-site-crawler-field-evidence-minimized-v1" in decisions
     assert "raw_field_values_returned=false" in decisions
@@ -2889,12 +2893,12 @@ def test_external_research_decision_doc_records_5_1_to_5_8_completion_audit() ->
     assert "`scheduler_selectable`" in decisions
     assert "`waiting`" in decisions
     assert "frontier_queue_summary.profile=heritrix-inspired-frontier-queue-summary-v1" in decisions
-    assert "frontier_decision_audits.decision_json.frontier_queue_summary" in decisions
+    assert "frontier_attempts.result_json.frontier_decision_audit.decision_json.frontier_queue_summary" in architecture
     assert "returned_queue_count" in decisions
     assert "test_next_decision_includes_heritrix_style_frontier_queue_summary" in decisions
     assert "`max_priority`" in decisions
     assert "decision_rule_evidence.profile=heritrix-inspired-frontier-decision-rule-evidence-v1" in decisions
-    assert "frontier_decision_audits.decision_json.candidate_snapshot.items[*]" in decisions
+    assert "frontier_attempts.result_json.frontier_decision_audit.decision_json.candidate_snapshot.items[*]" in architecture
     assert "status、domain eligibility、suppression、time" in decisions
     assert "GET /api/frontier/host-pacing-profile" in decisions
     assert "scrapy-autothrottle-inspired-host-pacing-profile-v1" in decisions
@@ -3580,7 +3584,11 @@ def test_external_research_decision_doc_records_5_1_to_5_8_completion_audit() ->
     assert "`POST /api/generated-scripts/prompt-model-offline-replay-work-items/{work_item_id}/process-claimed`" in quickstart
     assert "`POST /api/generated-scripts/prompt-model-offline-replay-worker-tick`" in quickstart
     assert "generated-prompt-model-offline-replay-worker-daemon-run-v1" in quickstart
-    assert "docker compose --profile generated-prompt-model-offline-replay-worker" in quickstart
+    assert (
+        "python3 -m webarchiver.main generated-prompt-model-offline-replay-worker-daemon "
+        "--worker-id prompt-offline-replay-worker-a --max-ticks 1"
+        in quickstart
+    )
     assert "`GET /api/generated-scripts/prompt-model-offline-replay-work-item-profile?limit=20`" in quickstart
     assert "mlflow-evidently-inspired-generated-prompt-model-offline-replay-work-item-enqueue-v1" in quickstart
     assert "mlflow-evidently-inspired-generated-prompt-model-offline-replay-work-item-process-claimed-v1" in quickstart
@@ -3595,6 +3603,8 @@ def test_external_research_decision_doc_records_5_1_to_5_8_completion_audit() ->
     assert "`POST /api/generated-scripts/ai-call-quota-ledger-record?limit=20`" in quickstart
     assert "openai-responses-generated-ai-call-quota-ledger-record-v1" in quickstart
     assert "generated_ai_call_quota_ledger" in quickstart
+    assert "removed_ledger_table_query=false" in quickstart
+    assert "token quota gate 在真实 session 中 fail closed" in quickstart
     assert "webarchiver-ai-provider-circuit-breaker-policy-v1" in quickstart
     assert "stagehand-browser-use-inspired-browser-escalation-profile-v1" in quickstart
     assert "`escalation_advisory_run_count`" in quickstart
@@ -3999,11 +4009,13 @@ def test_architecture_documents_capture_topic_relevance_metadata() -> None:
     assert "`operator_supplied_price_estimate_only`" in architecture
     assert "openai-responses-generated-ai-provider-price-table-profile-v1" in architecture
     assert "generated_ai_provider_price_versions" in architecture
+    assert "只返回 removed-ledger evidence" in architecture
     assert "ai-provider-billing-reconciliation-record" in architecture
     assert "generated_ai_provider_billing_reconciliations" in architecture
     assert "openai-responses-generated-ai-provider-billing-reconciliation-record-v1" in architecture
     assert "ai-budget-approval-record" in architecture
     assert "generated_ai_budget_approvals" in architecture
+    assert "gate fail closed" in architecture
     assert "openai-responses-generated-ai-budget-approval-profile-v1" in architecture
     assert "openai-responses-generated-ai-budget-approval-enforcement-v1" in architecture
     assert "WEBARCHIVER_AI_BUDGET_APPROVAL_ENFORCEMENT_ENABLED" in architecture
@@ -4055,6 +4067,7 @@ def test_architecture_documents_capture_topic_relevance_metadata() -> None:
     assert "POST /api/generated-scripts/ai-call-quota-ledger-record" in architecture
     assert "openai-responses-generated-ai-call-quota-ledger-record-v1" in architecture
     assert "generated_ai_call_quota_ledger" in architecture
+    assert "不再依赖已删除的 quota ledger" in architecture
     assert "webarchiver-ai-provider-circuit-breaker-policy-v1" in architecture
     assert "`browser_escalation_scorecard.profile=stagehand-browser-use-inspired-browser-escalation-profile-v1`" in architecture
     assert "`escalation_advisory_run_count`" in architecture
@@ -4607,7 +4620,7 @@ def test_docs_record_frontier_ready_queue_single_sql_claim_plan_boundary() -> No
         "single_statement_candidate_lock_and_claim_update",
         "stale_projection_rejection_before_attempt_creation",
         "host_budget_capacity_check_before_returning_claim",
-        "idempotent_result_commit_key_remains_frontier_lease_attempt_url",
+        "idempotent_result_commit_key_remains_claim_marker_attempt_url",
         "manual_rollout_after_claim_pressure_profile_is_healthy",
         "not_pgmq_extension_install",
         "not_single_sql_claim_runtime",
@@ -4648,7 +4661,7 @@ def test_docs_record_frontier_ready_queue_worker_commit_profile_boundary() -> No
         "frontier_result_commit",
         "frontier_result_commits",
         "uq_frontier_result_commits_commit_key",
-        "frontier_lease_attempt_url",
+        "claim_marker_attempt_url",
         "worker_claim_source",
         "late_or_duplicate_worker_results_must_reuse_commit_key",
         "commit_key_digest_prefix",
@@ -4656,7 +4669,7 @@ def test_docs_record_frontier_ready_queue_worker_commit_profile_boundary() -> No
         "bounded_recent_terminal_attempts_only",
         "not_live_claim",
         "not_worker_tick",
-        "not_lease_renewal",
+        "not_claim_renewal",
         "not_result_commit_writer",
         "not_exactly_once_commit",
         "raw_urls_not_returned",
@@ -4925,7 +4938,7 @@ def test_docs_record_frontier_logged_bandit_feedback_capacity_plan_boundary() ->
     open_bandit = _read("docs/external-project-research/open-bandit-pipeline/README.md")
     vowpal_wabbit = _read("docs/external-project-research/vowpal-wabbit/README.md")
 
-    core_docs = (decisions, architecture, quickstart, schema)
+    core_docs = (architecture, quickstart)
     core_phrases = (
         "GET /api/topic-review/frontier-logged-bandit-feedback-capacity-plan",
         "open-bandit-vowpal-inspired-frontier-logged-bandit-feedback-capacity-plan-v1",
@@ -4937,7 +4950,7 @@ def test_docs_record_frontier_logged_bandit_feedback_capacity_plan_boundary() ->
         "action_probability",
         "behavior_policy_required=true",
         "action_probability_required=true",
-        "frontier_decision_audits",
+        "frontier_attempts.result_json.frontier_decision_audit",
         "frontier_attempts",
         "topic_page_labels",
         "branch_yield_metrics",
@@ -4974,6 +4987,22 @@ def test_docs_record_frontier_logged_bandit_feedback_capacity_plan_boundary() ->
         "open-bandit-vowpal-inspired-frontier-logged-bandit-feedback-capacity-plan-v1",
         "frontier_logged_bandit_feedback_capacity_plan()",
         "compact_context_action_reward_propensity_rows",
+        "frontier_attempts.result_json.frontier_decision_audit",
+        "frontier_attempts",
+        "topic_page_labels",
+        "branch_yield_metrics",
+        "open-bandit-vowpal-metarank-inspired-frontier-logged-feedback-metadata-v1",
+        "frontier_runtime_deterministic_policy",
+        "不新增表",
+        "不创建 runtime bandit policy",
+    ):
+        assert phrase in schema
+
+    for phrase in (
+        "GET /api/topic-review/frontier-logged-bandit-feedback-capacity-plan",
+        "open-bandit-vowpal-inspired-frontier-logged-bandit-feedback-capacity-plan-v1",
+        "frontier_logged_bandit_feedback_capacity_plan()",
+        "compact_context_action_reward_propensity_rows",
         "action:cost:probability",
         "behavior_policy_required=true",
         "action_probability_required=true",
@@ -4999,6 +5028,9 @@ def test_docs_record_frontier_logged_bandit_feedback_capacity_plan_boundary() ->
     assert "logged bandit feedback capacity plan boundary" in research_index
     assert "vowpal-wabbit/" in research_index
     assert "frontier logged bandit feedback" in research_index
+    assert "GET /api/topic-review/frontier-logged-bandit-feedback-capacity-plan" in decisions
+    assert "open-bandit-vowpal-inspired-frontier-logged-bandit-feedback-capacity-plan-v1" in decisions
+    assert "frontier_logged_bandit_feedback_capacity_plan()" in decisions
     assert "test_frontier_logged_bandit_feedback_capacity_plan_sizes_compact_ope_rows" in decisions
     assert "test_frontier_logged_bandit_feedback_capacity_plan_rejects_invalid_inputs" in decisions
     assert "test_topic_review_frontier_logged_bandit_feedback_capacity_plan_endpoint_returns_plan" in decisions
@@ -5055,12 +5087,12 @@ def test_docs_record_frontier_ranking_feedback_readiness_profile_boundary() -> N
     research_index = _read("docs/external-project-research/README.md")
     metarank = _read("docs/external-project-research/metarank/README.md")
 
-    core_docs = (decisions, architecture, quickstart, schema)
+    core_docs = (architecture, quickstart)
     core_phrases = (
         "GET /api/topic-review/frontier-ranking-feedback-readiness-profile",
         "metarank-inspired-frontier-ranking-feedback-readiness-profile-v1",
         "frontier_ranking_feedback_readiness_profile()",
-        "frontier_decision_audits_frontier_attempts_topic_labels_branch_yield_metrics",
+        "frontier_attempts_embedded_decision_audit_frontier_attempts_topic_labels_branch_yield_metrics",
         "ranking_event_count",
         "ranking_event_with_action_probability_count",
         "ranking_event_with_strategy_version_count",
@@ -5077,7 +5109,7 @@ def test_docs_record_frontier_ranking_feedback_readiness_profile_boundary() -> N
         "action_probability_missing",
         "selected_url_id_missing",
         "reward_signal_missing",
-        "ranking_event=frontier_decision_audits",
+        "ranking_event=frontier_attempts.result_json.frontier_decision_audit",
         "interaction_event=frontier_attempts + topic_page_labels",
         "reward_join_key=selected_url_id/url_id",
         "action_probability_required=true",
@@ -5101,6 +5133,23 @@ def test_docs_record_frontier_ranking_feedback_readiness_profile_boundary() -> N
     for content in core_docs:
         for phrase in core_phrases:
             assert phrase in content
+
+    for phrase in (
+        "GET /api/topic-review/frontier-ranking-feedback-readiness-profile",
+        "metarank-inspired-frontier-ranking-feedback-readiness-profile-v1",
+        "frontier_ranking_feedback_readiness_profile()",
+        "frontier_attempts_embedded_decision_audit_frontier_attempts_topic_labels_branch_yield_metrics",
+        "frontier_attempts.result_json.frontier_decision_audit",
+        "topic_page_labels",
+        "branch_yield_metrics",
+        "ranking_event=frontier_attempts.result_json.frontier_decision_audit",
+        "interaction_event=frontier_attempts + topic_page_labels",
+        "reward_join_key=selected_url_id/url_id",
+        "action_probability_required=true",
+        "不新增表",
+        "不新增 runtime ranker",
+    ):
+        assert phrase in schema
 
     for phrase in (
         "Metarank",
@@ -5128,6 +5177,9 @@ def test_docs_record_frontier_ranking_feedback_readiness_profile_boundary() -> N
 
     assert "metarank/" in research_index
     assert "frontier ranking feedback readiness / bounded event join profile" in research_index
+    assert "GET /api/topic-review/frontier-ranking-feedback-readiness-profile" in decisions
+    assert "metarank-inspired-frontier-ranking-feedback-readiness-profile-v1" in decisions
+    assert "frontier_ranking_feedback_readiness_profile()" in decisions
     assert "test_frontier_ranking_feedback_readiness_profile_summarizes_event_join_readiness_without_raw_urls" in decisions
     assert "test_frontier_ranking_feedback_readiness_profile_rejects_invalid_limit" in decisions
     assert "test_topic_review_frontier_ranking_feedback_readiness_profile_endpoint_returns_profile" in decisions
@@ -5142,12 +5194,12 @@ def test_docs_record_frontier_reward_join_profile_boundary() -> None:
     research_index = _read("docs/external-project-research/README.md")
     feast = _read("docs/external-project-research/feast/README.md")
 
-    core_docs = (decisions, architecture, quickstart, schema)
+    core_docs = (architecture, quickstart)
     core_phrases = (
         "GET /api/topic-review/frontier-reward-join-profile",
         "feast-inspired-frontier-reward-join-profile-v1",
         "frontier_reward_join_profile()",
-        "frontier_decision_audits_frontier_attempts_topic_labels_branch_yield_metrics",
+        "frontier_attempts_embedded_decision_audit_frontier_attempts_topic_labels_branch_yield_metrics",
         "reward_rows",
         "decision_id",
         "selected_url_id",
@@ -5167,7 +5219,7 @@ def test_docs_record_frontier_reward_join_profile_boundary() -> None:
         "branch reward summary",
         "point_in_time_contract",
         "entity_key=selected_url_id",
-        "event_time=frontier_decision_audits.created_at",
+        "event_time=frontier_attempts.started_at_or_created_at",
         "reward_observed_after_decision=true",
         "not_materialized_training_table",
         "not_point_in_time_correct_export_job",
@@ -5181,6 +5233,22 @@ def test_docs_record_frontier_reward_join_profile_boundary() -> None:
     for content in core_docs:
         for phrase in core_phrases:
             assert phrase in content
+
+    for phrase in (
+        "GET /api/topic-review/frontier-reward-join-profile",
+        "feast-inspired-frontier-reward-join-profile-v1",
+        "frontier_reward_join_profile()",
+        "frontier_attempts_embedded_decision_audit_frontier_attempts_topic_labels_branch_yield_metrics",
+        "bounded recent embedded decision audit",
+        "reward_rows",
+        "point_in_time_contract",
+        "entity_key=selected_url_id",
+        "event_time=frontier_attempts.started_at_or_created_at",
+        "reward_observed_after_decision=true",
+        "不新增表",
+        "不新增 materialized training table",
+    ):
+        assert phrase in schema
 
     for phrase in (
         "Feast",
@@ -5200,6 +5268,9 @@ def test_docs_record_frontier_reward_join_profile_boundary() -> None:
 
     assert "feast/" in research_index
     assert "frontier reward join profile / point-in-time correct export boundary" in research_index
+    assert "GET /api/topic-review/frontier-reward-join-profile" in decisions
+    assert "feast-inspired-frontier-reward-join-profile-v1" in decisions
+    assert "frontier_reward_join_profile()" in decisions
     assert "test_frontier_reward_join_profile_returns_compact_reward_rows_without_raw_urls" in decisions
     assert "test_frontier_reward_join_profile_rejects_invalid_limit" in decisions
     assert "test_topic_review_frontier_reward_join_profile_endpoint_returns_profile" in decisions
@@ -5214,12 +5285,12 @@ def test_docs_record_frontier_candidate_action_profile_boundary() -> None:
     open_bandit = _read("docs/external-project-research/open-bandit-pipeline/README.md")
     metarank = _read("docs/external-project-research/metarank/README.md")
 
-    core_docs = (decisions, architecture, quickstart, schema)
+    core_docs = (architecture, quickstart)
     core_phrases = (
         "GET /api/topic-review/frontier-candidate-action-profile",
         "open-bandit-metarank-inspired-frontier-candidate-action-profile-v1",
         "frontier_candidate_action_profile()",
-        "frontier_decision_audits_candidate_snapshots_logged_feedback_metadata",
+        "frontier_attempts_result_json_frontier_decision_audit_candidate_snapshots_logged_feedback_metadata",
         "candidate_action_rows",
         "candidate_url_id",
         "candidate_frontier_id",
@@ -5242,6 +5313,21 @@ def test_docs_record_frontier_candidate_action_profile_boundary() -> None:
             assert phrase in content
 
     for phrase in (
+        "GET /api/topic-review/frontier-candidate-action-profile",
+        "open-bandit-metarank-inspired-frontier-candidate-action-profile-v1",
+        "frontier_candidate_action_profile()",
+        "frontier_attempts_result_json_frontier_decision_audit_candidate_snapshots_logged_feedback_metadata",
+        "frontier_attempts.result_json.frontier_decision_audit.decision_json.candidate_snapshot.items",
+        "candidate_action_rows",
+        "join_key=decision_id_plus_candidate_url_id",
+        "position_field=candidate_rank",
+        "selected_action_field=selected",
+        "不新增表",
+        "不创建完整 candidate-action export",
+    ):
+        assert phrase in schema
+
+    for phrase in (
         "frontier_candidate_action_profile()",
         "GET /api/topic-review/frontier-candidate-action-profile",
         "open-bandit-metarank-inspired-frontier-candidate-action-profile-v1",
@@ -5253,6 +5339,9 @@ def test_docs_record_frontier_candidate_action_profile_boundary() -> None:
         assert phrase in open_bandit
         assert phrase in metarank
 
+    assert "GET /api/topic-review/frontier-candidate-action-profile" in decisions
+    assert "open-bandit-metarank-inspired-frontier-candidate-action-profile-v1" in decisions
+    assert "frontier_candidate_action_profile()" in decisions
     assert "test_frontier_candidate_action_profile_returns_compact_rows_without_raw_urls" in decisions
     assert "test_frontier_candidate_action_profile_rejects_invalid_limit" in decisions
     assert "test_topic_review_frontier_candidate_action_profile_endpoint_returns_profile" in decisions
@@ -5268,7 +5357,7 @@ def test_docs_record_frontier_reward_training_export_readiness_profile_boundary(
     feast = _read("docs/external-project-research/feast/README.md")
     open_bandit = _read("docs/external-project-research/open-bandit-pipeline/README.md")
 
-    core_docs = (decisions, architecture, quickstart, schema)
+    core_docs = (architecture, quickstart)
     core_phrases = (
         "GET /api/topic-review/frontier-reward-training-export-readiness-profile",
         "feast-open-bandit-inspired-frontier-reward-training-export-readiness-profile-v1",
@@ -5300,7 +5389,7 @@ def test_docs_record_frontier_reward_training_export_readiness_profile_boundary(
         "event_time_missing",
         "training_export_contract",
         "entity_key=selected_url_id",
-        "event_time=frontier_decision_audits.created_at",
+        "event_time=frontier_attempts.started_at_or_created_at",
         "partition_key=decision_day_plus_selected_url_id_mod_4096",
         "point_in_time_correct_export_required_before_training=true",
         "not_materialized_training_table",
@@ -5318,6 +5407,22 @@ def test_docs_record_frontier_reward_training_export_readiness_profile_boundary(
             assert phrase in content
 
     for phrase in (
+        "GET /api/topic-review/frontier-reward-training-export-readiness-profile",
+        "feast-open-bandit-inspired-frontier-reward-training-export-readiness-profile-v1",
+        "frontier_reward_training_export_readiness_profile()",
+        "frontier_reward_join_and_candidate_action_profiles",
+        "training_row_profiles",
+        "training_export_contract",
+        "entity_key=selected_url_id",
+        "event_time=frontier_attempts.started_at_or_created_at",
+        "partition_key=decision_day_plus_selected_url_id_mod_4096",
+        "point_in_time_correct_export_required_before_training=true",
+        "不新增表",
+        "不创建 materialized training table",
+    ):
+        assert phrase in schema
+
+    for phrase in (
         "frontier_reward_training_export_readiness_profile()",
         "GET /api/topic-review/frontier-reward-training-export-readiness-profile",
         "feast-open-bandit-inspired-frontier-reward-training-export-readiness-profile-v1",
@@ -5331,6 +5436,9 @@ def test_docs_record_frontier_reward_training_export_readiness_profile_boundary(
         assert phrase in open_bandit
 
     assert "frontier reward join profile / training export readiness / point-in-time correct export boundary" in research_index
+    assert "GET /api/topic-review/frontier-reward-training-export-readiness-profile" in decisions
+    assert "feast-open-bandit-inspired-frontier-reward-training-export-readiness-profile-v1" in decisions
+    assert "frontier_reward_training_export_readiness_profile()" in decisions
     assert "test_frontier_reward_training_export_readiness_profile_returns_compact_rows_without_raw_urls" in decisions
     assert "test_frontier_reward_training_export_readiness_profile_rejects_invalid_limit" in decisions
     assert "test_topic_review_frontier_reward_training_export_readiness_profile_endpoint_returns_profile" in decisions
@@ -5346,12 +5454,12 @@ def test_docs_record_frontier_reward_training_snapshot_manifest_plan_boundary() 
     feast = _read("docs/external-project-research/feast/README.md")
     open_bandit = _read("docs/external-project-research/open-bandit-pipeline/README.md")
 
-    core_docs = (decisions, architecture, quickstart, schema)
+    core_docs = (architecture, quickstart)
     core_phrases = (
         "GET /api/topic-review/frontier-reward-training-snapshot-manifest-plan",
         "feast-delta-open-bandit-inspired-frontier-reward-training-snapshot-manifest-plan-v1",
         "frontier_reward_training_snapshot_manifest_plan()",
-        "frontier_decision_audits_training_export_partition_metadata",
+        "frontier_attempts_result_json_frontier_decision_audit_training_export_partition_metadata",
         "manifest_entry_profiles",
         "decision_day/selected_url_id_mod_export_shard_count",
         "source watermark",
@@ -5365,7 +5473,7 @@ def test_docs_record_frontier_reward_training_snapshot_manifest_plan_boundary() 
         "event-time coverage",
         "snapshot_manifest_contract",
         "snapshot_key=decision_day_plus_export_shard_id",
-        "source_watermark=max_frontier_decision_audit_event_time_per_partition",
+        "source_watermark=max_frontier_attempt_decision_audit_event_time_per_partition",
         "point_in_time_cutoff=decision_day_end_utc_before_training_export",
         "metadata_only",
         "not_runtime_export_job",
@@ -5383,6 +5491,21 @@ def test_docs_record_frontier_reward_training_snapshot_manifest_plan_boundary() 
             assert phrase in content
 
     for phrase in (
+        "GET /api/topic-review/frontier-reward-training-snapshot-manifest-plan",
+        "feast-delta-open-bandit-inspired-frontier-reward-training-snapshot-manifest-plan-v1",
+        "frontier_reward_training_snapshot_manifest_plan()",
+        "frontier_attempts_result_json_frontier_decision_audit_training_export_partition_metadata",
+        "decision_day/selected_url_id_mod_export_shard_count",
+        "manifest_entry_profiles",
+        "snapshot_manifest_contract",
+        "source_watermark=max_frontier_attempt_decision_audit_event_time_per_partition",
+        "不新增表",
+        "不写 snapshot",
+        "不建 Delta table",
+    ):
+        assert phrase in schema
+
+    for phrase in (
         "frontier_reward_training_snapshot_manifest_plan()",
         "GET /api/topic-review/frontier-reward-training-snapshot-manifest-plan",
         "feast-delta-open-bandit-inspired-frontier-reward-training-snapshot-manifest-plan-v1",
@@ -5396,6 +5519,9 @@ def test_docs_record_frontier_reward_training_snapshot_manifest_plan_boundary() 
         assert phrase in open_bandit
 
     assert "frontier reward training snapshot manifest" in research_index
+    assert "GET /api/topic-review/frontier-reward-training-snapshot-manifest-plan" in decisions
+    assert "feast-delta-open-bandit-inspired-frontier-reward-training-snapshot-manifest-plan-v1" in decisions
+    assert "frontier_reward_training_snapshot_manifest_plan()" in decisions
     assert "test_frontier_reward_training_snapshot_manifest_plan_returns_partition_metadata_without_raw_urls" in decisions
     assert "test_frontier_reward_training_snapshot_manifest_plan_rejects_invalid_inputs" in decisions
     assert "test_topic_review_frontier_reward_training_snapshot_manifest_plan_endpoint_returns_plan" in decisions
@@ -5468,7 +5594,7 @@ def test_operator_quickstart_documents_frontier_strategy_activation_api() -> Non
     assert "WEBARCHIVER_FRONTIER_WORKER_TICK_INTERVAL_SECONDS" in quickstart
     assert "WEBARCHIVER_FRONTIER_WORKER_TICK_ASSIGNMENTS" in quickstart
     assert "python3 -m webarchiver.main frontier-worker-daemon --worker-id worker-a --shard-id 7" in quickstart
-    assert "docker compose --profile frontier-worker up --build app frontier-worker" in quickstart
+    assert "本机 CLI --profile frontier-worker up --build app frontier-worker" not in quickstart
     assert "WEBARCHIVER_FRONTIER_WORKER_ID" in quickstart
     assert "WEBARCHIVER_FRONTIER_WORKER_SHARD_ID" in quickstart
     assert "WEBARCHIVER_FRONTIER_WORKER_LEASE_DURATION_SECONDS" in quickstart
@@ -5480,17 +5606,13 @@ def test_operator_quickstart_documents_frontier_strategy_activation_api() -> Non
     assert "not_auto_rebalance" in quickstart
     assert "not_exactly_once_worker_runtime" in quickstart
     assert "python3 -m webarchiver.main background-maintenance-daemon" in quickstart
-    assert "docker compose --profile background-maintenance up --build app background-maintenance" in quickstart
+    assert "本机 CLI --profile background-maintenance up --build app background-maintenance" not in quickstart
     assert "background-maintenance-daemon-run-v1" in quickstart
     assert "single_process_background_maintenance_daemon" in quickstart
     assert "reuses_background_maintenance_service_loops" in quickstart
     assert "--respect-enabled-env" in quickstart
     assert "--max-run-seconds 0" in quickstart
-    assert (
-        "docker compose --profile generated-site-crawler-schedule-worker "
-        "up --build app generated-site-crawler-schedule-worker"
-        in quickstart
-    )
+    assert "本机 CLI --profile generated-site-crawler-schedule-worker up --build app generated-site-crawler-schedule-worker" not in quickstart
     assert (
         "python3 -m webarchiver.main generated-site-crawler-schedule-worker-daemon "
         "--worker-id site-worker-a"
@@ -5522,7 +5644,7 @@ def test_operator_quickstart_documents_frontier_strategy_activation_api() -> Non
     assert "--visibility-timeout-seconds 300" in quickstart
     assert "--max-ticks 1" in quickstart
     assert "python3 -m webarchiver.main search-indexer-daemon --worker-id search-worker-a --max-ticks 1" in quickstart
-    assert "docker compose --profile search-indexer up --build app search-indexer" in quickstart
+    assert "本机 CLI --profile search-indexer up --build app search-indexer" not in quickstart
     assert "WEBARCHIVER_SEARCH_INDEXER_WORKER_ID" in quickstart
     assert "WEBARCHIVER_SEARCH_INDEXER_BATCH_SIZE" in quickstart
     assert "WEBARCHIVER_SEARCH_INDEXER_TICK_INTERVAL_SECONDS" in quickstart
@@ -5550,7 +5672,7 @@ def test_operator_quickstart_documents_frontier_strategy_activation_api() -> Non
         "--worker-id search-index-worker-a --max-work-items-per-tick 10 --max-ticks 1"
     ) in quickstart
     assert "WEBARCHIVER_SEARCH_INDEX_WORK_ITEM_MAX_WORK_ITEMS_PER_TICK" in quickstart
-    assert "docker compose --profile search-index-work-item up --build app search-index-work-item" in quickstart
+    assert "本机 CLI --profile search-index-work-item up --build app search-index-work-item" not in quickstart
     assert "search-index-work-queue-enqueue-v1" in quickstart
     assert "search-index-work-item-consumer-run-v1" in quickstart
     assert "search-index-work-item-heartbeat-v1" in quickstart
@@ -5657,16 +5779,8 @@ def test_operator_quickstart_documents_frontier_strategy_activation_api() -> Non
     assert "background-maintenance:search-index-worker-lease-expire-stale" in quickstart
     assert "search-index-coverage-repair-enqueue-sweep-v1" in quickstart
     assert "search-index-work-item-expired-claim-reclaim-v1" in quickstart
-    assert "search-index-work-item-alert-notification-enqueue" in quickstart
-    assert "search-index-work-item-alert-notification-deliver-next" in quickstart
-    assert "search-index-work-item-alert-notification-delivery-daemon" in quickstart
-    assert "search-index-work-item-alert-notification-enqueue-v1" in quickstart
-    assert "search-index-work-item-alert-notification-delivery-v1" in quickstart
-    assert "search-index-work-item-alert-notification-delivery-daemon-run-v1" in quickstart
-    assert "search-index-work-item-alert-notification-queue-profile" in quickstart
-    assert "GET /api/search/work-item-alert-notification-queue-profile" in quickstart
-    assert "search-index-alert-notification-queue-profile-v1" in quickstart
     assert "search_index_alert_notifications" in quickstart
+    assert "notification retry queue runtime surface 已删除" in quickstart
     assert "single_process_search_index_work_item_daemon" in quickstart
     assert "durable_incremental_search_index_queue" in quickstart
     assert "single_search_index_work_item_consumer" in quickstart
@@ -5687,14 +5801,7 @@ def test_operator_quickstart_documents_frontier_strategy_activation_api() -> Non
     assert "raw_worker_ids_not_returned" in quickstart
     assert "not_worker_membership_registry" in quickstart
     assert "not_autoscaler" in quickstart
-    assert "search_index_work_item_alert_notification_delivery_queue" in quickstart
-    assert "search_index_alert_notification_queue_profile" in quickstart
-    assert "webhook_url_hash_only_persisted" in quickstart
-    assert "bounded_search_index_alert_notification_queue_profile" in quickstart
-    assert "metadata_only_notification_queue_sample" in quickstart
     assert "raw_webhook_urls_not_returned" in quickstart
-    assert "single_process_search_index_alert_notification_delivery_daemon" in quickstart
-    assert "bounded_search_index_alert_notifications_per_tick" in quickstart
     assert "bounded_search_index_work_item_expired_claim_reclaim" in quickstart
     assert "bounded_search_index_coverage_repair_enqueue_sweep" in quickstart
     assert "durable_queue_enqueue_only" in quickstart
@@ -5833,43 +5940,14 @@ def test_operator_quickstart_documents_frontier_strategy_activation_api() -> Non
     assert "POST /api/frontier/attempts/full-fidelity-cold-export-artifacts" in quickstart
     assert "frontier_attempt_cold_export_manifests" in quickstart
     assert "frontier-attempt-cold-export-manifest-record-v1" in quickstart
-    assert "frontier-attempt-cold-export-artifact-write-v1" in quickstart
-    assert "frontier-attempt-full-fidelity-cold-export-artifact-write-v1" in quickstart
-    assert "full_fidelity_cold_export_artifact" in quickstart
-    assert "GET /api/frontier/attempts/full-fidelity-cold-restore-verification-profile" in quickstart
-    assert "frontier-attempt-full-fidelity-cold-restore-verification-profile-v1" in quickstart
-    assert "POST /api/frontier/attempts/full-fidelity-restores" in quickstart
-    assert "frontier-attempt-full-fidelity-restore-execution-batch-v1" in quickstart
-    assert "hot_rows_restored" in quickstart
-    assert "hot_restore_blocked" in quickstart
-    assert "GET /api/frontier/attempts/cold-export-artifact-fixity-profile" in quickstart
-    assert "frontier-attempt-cold-export-artifact-fixity-profile-v1" in quickstart
-    assert "POST /api/frontier/attempts/cold-export-artifact-fixity-records" in quickstart
-    assert "frontier-attempt-cold-export-artifact-fixity-record-batch-v1" in quickstart
-    assert "GET /api/frontier/attempts/hot-row-delete-candidate-profile" in quickstart
-    assert "frontier-attempt-hot-row-delete-candidate-profile-v1" in quickstart
-    assert "POST /api/frontier/attempts/hot-row-delete-candidate-records" in quickstart
-    assert "frontier-attempt-hot-row-delete-candidate-record-batch-v1" in quickstart
-    assert "hot_delete_candidate_recorded" in quickstart
-    assert "hot_delete_candidate_blocked" in quickstart
-    assert "POST /api/frontier/attempts/hot-row-deletes" in quickstart
-    assert "frontier-attempt-hot-row-delete-execution-batch-v1" in quickstart
-    assert "hot_rows_deleted" in quickstart
-    assert "hot_delete_blocked" in quickstart
-    assert "GET /api/frontier/attempts/cold-restore-verification-profile" in quickstart
-    assert "frontier-attempt-cold-restore-verification-profile-v1" in quickstart
-    assert "artifact_verified" in quickstart
-    assert "artifact_fixity_failed" in quickstart
-    assert "gzip JSONL 冷导出对象" in quickstart
-    assert "内部 ledger 会保存完整 `storage_key`" in quickstart
-    assert "不返回 raw storage key" in quickstart
-    assert "WEBARCHIVER_FRONTIER_ATTEMPT_COLD_EXPORT_ARTIFACT_INTERVAL_SECONDS" in quickstart
-    assert "WEBARCHIVER_FRONTIER_ATTEMPT_COLD_EXPORT_ARTIFACT_BATCH_SIZE" in quickstart
-    assert "background_maintenance.frontier_attempt_cold_export_artifact" in quickstart
-    assert "background-maintenance:frontier-attempt-cold-export-artifact" in quickstart
-    assert "bounded restore executor" in quickstart
-    assert "not_point_in_time_database_restore" in quickstart
-    assert "仍不是 Parquet / Iceberg writer、native partition detach、hot table TTL、retention scheduler 或 point-in-time database restore" in quickstart
+    assert "ledger_status=not_persisted_removed_ledger" in quickstart
+    assert "removed_ledger_table_query=false" in quickstart
+    assert "frontier attempt cold export manifest ledger table has been removed" in quickstart
+    assert "skipped_removed_ledger" in quickstart
+    assert "0 count 和空 profiles" in quickstart
+    assert "不读 storage object" in quickstart
+    assert "不写或删除 `frontier_attempts`" in quickstart
+    assert "不再复活旧 manifest ledger" in quickstart
     assert "frontier-result-commit-ledger-entry-v1" in quickstart
     assert "ledger_status=already_recorded" in quickstart
     assert "INSERT ... ON CONFLICT DO NOTHING RETURNING id" in quickstart
@@ -5879,8 +5957,8 @@ def test_operator_quickstart_documents_frontier_strategy_activation_api() -> Non
     assert "not_unique_database_constraint" not in quickstart
     assert "not_runtime_worker_lease_table" not in quickstart
     assert "ready queue claim 尚未强制绑定 worker lease" not in quickstart
-    assert "GET /api/frontier/lease-health-profile" in quickstart
-    assert "lease_sample_truncated" in quickstart
+    assert "GET /api/frontier/ready-queue/claim-markers/health-profile" in quickstart
+    assert "claim_marker_sample_truncated" in quickstart
     assert "GET /api/frontier/worker-rebalance-plan" in quickstart
     assert "rendezvous-ubicrawler-inspired-frontier-worker-rebalance-plan-v1" in quickstart
     assert "moved_host_sample_limit" in quickstart
@@ -7047,7 +7125,7 @@ def test_architecture_docs_describe_single_topic_frontier_state_flow() -> None:
 
     assert "单 topic frontier" in architecture
     assert "topic_frontier_states" in architecture
-    assert "frontier_leases 和 frontier_decision_audits 是执行证据" in architecture
+    assert "frontier_leases 和 frontier_decision_audits 是已删除表名" in architecture
     assert "in-process background maintenance" in architecture
     assert "没有后台 reclaim scheduler" not in architecture
     assert "discovery_fanout_summary" in architecture
@@ -7066,8 +7144,8 @@ def test_architecture_docs_describe_single_topic_frontier_state_flow() -> None:
     assert "scrapy-autothrottle-inspired-host-pacing-profile-v1" in architecture
     assert "projection_truncated" in architecture
     assert "host_budget_truncated" in architecture
-    assert "bullmq-sqs-inspired-frontier-lease-health-profile-v1" in architecture
-    assert "lease_sample_truncated" in architecture
+    assert "bullmq-sqs-inspired-ready-queue-claim-marker-health-profile-v1" in architecture
+    assert "claim_marker_sample_truncated" in architecture
     assert "datasketches-inspired-frontier-cardinality-observation-profile-v1" in architecture
     assert "由 `limit + 1` projection probe 派生" in architecture
     assert "not_runtime_autothrottle_controller" in architecture
@@ -7102,7 +7180,7 @@ def test_architecture_docs_describe_single_topic_frontier_state_flow() -> None:
     assert "WEBARCHIVER_FRONTIER_WORKER_TICK_INTERVAL_SECONDS" in architecture
     assert "WEBARCHIVER_FRONTIER_WORKER_TICK_ASSIGNMENTS" in architecture
     assert "python3 -m webarchiver.main frontier-worker-daemon --worker-id worker-a --shard-id 7" in architecture
-    assert "docker compose profile `frontier-worker`" in architecture
+    assert "本机 daemon preset `frontier-worker`" in architecture
     assert "frontier-worker-daemon-run-v1" in architecture
     assert "single_process_worker_daemon" in architecture
     assert "requires_explicit_shard_assignment" in architecture
@@ -7110,14 +7188,14 @@ def test_architecture_docs_describe_single_topic_frontier_state_flow() -> None:
     assert "not_auto_rebalance" in architecture
     assert "not_exactly_once_worker_runtime" in architecture
     assert "python3 -m webarchiver.main background-maintenance-daemon" in architecture
-    assert "docker compose profile `background-maintenance`" in architecture
+    assert "本机 daemon preset `background-maintenance`" in architecture
     assert "background-maintenance-daemon-run-v1" in architecture
     assert "single_process_background_maintenance_daemon" in architecture
     assert "reuses_background_maintenance_service_loops" in architecture
     assert "--respect-enabled-env" in architecture
     assert "--max-run-seconds 0" in architecture
     assert "python3 -m webarchiver.main generated-site-crawler-schedule-worker-daemon --worker-id site-worker-a" in architecture
-    assert "docker compose profile `generated-site-crawler-schedule-worker`" in architecture
+    assert "本机 daemon preset `generated-site-crawler-schedule-worker`" in architecture
     assert "GeneratedSiteCrawlerService.schedule_worker_tick()" in architecture
     assert "generated-site-crawler-schedule-worker-daemon-run-v1" in architecture
     assert "single_process_generated_site_crawler_schedule_worker_daemon" in architecture
@@ -7368,16 +7446,8 @@ def test_architecture_docs_describe_single_topic_frontier_state_flow() -> None:
     assert "raw_worker_ids_not_returned" in architecture
     assert "not_worker_membership_registry" in architecture
     assert "not_autoscaler" in architecture
-    assert "search-index-work-item-alert-notification-enqueue" in architecture
-    assert "search-index-work-item-alert-notification-deliver-next" in architecture
-    assert "search-index-work-item-alert-notification-delivery-daemon" in architecture
-    assert "search-index-work-item-alert-notification-queue-profile" in architecture
-    assert "GET /api/search/work-item-alert-notification-queue-profile" in architecture
-    assert "search-index-work-item-alert-notification-delivery-daemon-run-v1" in architecture
-    assert "search-index-alert-notification-queue-profile-v1" in architecture
     assert "search_index_alert_notifications" in architecture
-    assert "bounded_search_index_alert_notification_queue_profile" in architecture
-    assert "metadata_only_notification_queue_sample" in architecture
+    assert "notification retry queue runtime surface 已删除" in architecture
     assert "raw_webhook_urls_not_returned" in architecture
     assert "claim_token_required" in architecture
     assert "claim_token_hash_only_verified" in architecture
@@ -7475,39 +7545,14 @@ def test_architecture_docs_describe_single_topic_frontier_state_flow() -> None:
     assert "POST /api/frontier/attempts/cold-export-artifacts" in architecture
     assert "POST /api/frontier/attempts/full-fidelity-cold-export-artifacts" in architecture
     assert "frontier-attempt-cold-export-manifest-record-v1" in architecture
-    assert "frontier-attempt-cold-export-artifact-write-v1" in architecture
-    assert "frontier-attempt-full-fidelity-cold-export-artifact-write-v1" in architecture
-    assert "GET /api/frontier/attempts/full-fidelity-cold-restore-verification-profile" in architecture
-    assert "frontier-attempt-full-fidelity-cold-restore-verification-profile-v1" in architecture
-    assert "POST /api/frontier/attempts/full-fidelity-restores" in architecture
-    assert "frontier-attempt-full-fidelity-restore-execution-batch-v1" in architecture
-    assert "hot_rows_restored" in architecture
-    assert "hot_restore_blocked" in architecture
-    assert "GET /api/frontier/attempts/cold-export-artifact-fixity-profile" in architecture
-    assert "frontier-attempt-cold-export-artifact-fixity-profile-v1" in architecture
-    assert "POST /api/frontier/attempts/cold-export-artifact-fixity-records" in architecture
-    assert "frontier-attempt-cold-export-artifact-fixity-record-batch-v1" in architecture
-    assert "GET /api/frontier/attempts/hot-row-delete-candidate-profile" in architecture
-    assert "frontier-attempt-hot-row-delete-candidate-profile-v1" in architecture
-    assert "POST /api/frontier/attempts/hot-row-delete-candidate-records" in architecture
-    assert "frontier-attempt-hot-row-delete-candidate-record-batch-v1" in architecture
-    assert "POST /api/frontier/attempts/hot-row-deletes" in architecture
-    assert "frontier-attempt-hot-row-delete-execution-batch-v1" in architecture
-    assert "GET /api/frontier/attempts/cold-restore-verification-profile" in architecture
-    assert "frontier-attempt-cold-restore-verification-profile-v1" in architecture
-    assert "内部 ledger 保存完整 `storage_key`" in architecture
-    assert "不返回 raw storage key" in architecture
-    assert "WEBARCHIVER_FRONTIER_ATTEMPT_COLD_EXPORT_ARTIFACT_INTERVAL_SECONDS" in architecture
-    assert "background_maintenance.frontier_attempt_cold_export_artifact" in architecture
-    assert "background-maintenance:frontier-attempt-cold-export-artifact" in architecture
-    assert "compact_jsonl_gzip_cold_export_artifact" in architecture
-    assert "bounded_frontier_attempt_cold_export_artifact_fixity" in architecture
-    assert "bounded_frontier_attempt_cold_export_artifact_fixity_record" in architecture
-    assert "bounded_frontier_attempt_hot_row_delete_candidate_profile" in architecture
-    assert "metadata_only_hot_row_delete_dry_run" in architecture
-    assert "bounded_frontier_attempt_hot_row_delete_candidate_record" in architecture
-    assert "metadata_only_hot_row_delete_candidate_evidence" in architecture
-    assert "bounded_frontier_attempt_hot_row_delete_execution" in architecture
+    assert "ledger_status=not_persisted_removed_ledger" in architecture
+    assert "removed_ledger_table_query=false" in architecture
+    assert "cold artifact writer 和 full-fidelity writer 在传入 lookup 后返回 removed-table 错误" in architecture
+    assert "skipped_removed_ledger" in architecture
+    assert "0 count 和空 profiles" in architecture
+    assert "不读取 storage object" in architecture
+    assert "不写或删除 hot `frontier_attempts`" in architecture
+    assert "不是恢复已删除的中间 manifest ledger" in architecture
     assert "candidate_evidence_rechecked" in architecture
     assert "bounded_frontier_attempt_cold_restore_verification_profile" in architecture
     assert "compact_jsonl_gzip_restore_verification" in architecture
@@ -8083,16 +8128,16 @@ def test_docs_describe_artifact_storage_deletion_approval_http_surface() -> None
         assert "not_general_restore_from_backup" in document
         assert "not_replica_quorum_repair" in document
     assert (
-        "docker compose --profile artifact-storage-missing-reference "
+        "本机 CLI --profile artifact-storage-missing-reference "
         "up --build app artifact-storage-missing-reference"
-        in quickstart
+        not in quickstart
     )
     assert (
         "python3 -m webarchiver.main artifact-storage-missing-reference-daemon "
         "--worker-id missing-reference-worker-a --prefix get-artifacts/ --max-ticks 1"
         in quickstart
     )
-    assert "docker compose profile `artifact-storage-missing-reference`" in architecture
+    assert "本机 daemon preset `artifact-storage-missing-reference`" in architecture
     assert "artifact_storage_missing_reference_profile()" in schema
     assert "missing_reference_count_total" in architecture
     assert "missing_reference_count_total" in quickstart
@@ -8156,16 +8201,16 @@ def test_docs_describe_artifact_storage_deletion_approval_http_surface() -> None
         assert "raw_urls_not_returned" in document
         assert "artifact_paths_not_returned" in document
     assert (
-        "docker compose --profile artifact-storage-payload-fixity-verifier "
+        "本机 CLI --profile artifact-storage-payload-fixity-verifier "
         "up --build app artifact-storage-payload-fixity-verifier"
-        in quickstart
+        not in quickstart
     )
     assert (
         "python3 -m webarchiver.main artifact-storage-payload-fixity-verifier-daemon "
         "--worker-id payload-fixity-verifier-worker-a --max-ticks 1"
         in quickstart
     )
-    assert "docker compose profile `artifact-storage-payload-fixity-verifier`" in architecture
+    assert "本机 daemon preset `artifact-storage-payload-fixity-verifier`" in architecture
     assert "artifact_storage_payload_fixity_verifier_profile()" in schema
     assert "record_artifact_storage_payload_fixity_result_ledger()" in architecture
     assert "enqueue_artifact_storage_payload_fixity_work_items()" in architecture
@@ -8194,16 +8239,16 @@ def test_docs_describe_artifact_storage_deletion_approval_http_surface() -> None
         assert "not_payload_fixity_verification" in document
         assert "not_exactly_once_worker_runtime" in document
     assert (
-        "docker compose --profile artifact-storage-object-lock-readiness "
+        "本机 CLI --profile artifact-storage-object-lock-readiness "
         "up --build app artifact-storage-object-lock-readiness"
-        in quickstart
+        not in quickstart
     )
     assert (
         "python3 -m webarchiver.main artifact-storage-object-lock-readiness-daemon "
         "--worker-id object-lock-readiness-worker-a --max-ticks 1"
         in quickstart
     )
-    assert "docker compose profile `artifact-storage-object-lock-readiness`" in architecture
+    assert "本机 daemon preset `artifact-storage-object-lock-readiness`" in architecture
     assert "artifact_storage_object_lock_readiness_profile()" in schema
     for document in (architecture, quickstart, schema):
         assert "GET /api/captures/artifact-storage-wacz-fixity-inventory-plan" in document
@@ -8224,13 +8269,17 @@ def test_docs_describe_artifact_storage_deletion_approval_http_surface() -> None
     assert "artifact-storage-deletion-plan-page-daemon" in architecture
     assert "artifact-storage-deletion-plan-page-daemon" in quickstart
     assert "artifact-storage-deletion-plan-page-daemon" in schema
-    assert "docker compose --profile artifact-storage-deletion-plan-page up --build app artifact-storage-deletion-plan-page" in quickstart
+    assert (
+        "本机 CLI --profile artifact-storage-deletion-plan-page "
+        "up --build app artifact-storage-deletion-plan-page"
+        not in quickstart
+    )
     assert (
         "python3 -m webarchiver.main artifact-storage-deletion-plan-page-daemon "
         "--worker-id deletion-plan-page-worker-a --prefix get-artifacts/ --max-ticks 1"
         in quickstart
     )
-    assert "docker compose profile `artifact-storage-deletion-plan-page`" in architecture
+    assert "本机 daemon preset `artifact-storage-deletion-plan-page`" in architecture
     assert "artifact-storage-deletion-plan-page-daemon-run-v1" in architecture
     assert "artifact-storage-deletion-plan-page-daemon-run-v1" in quickstart
     assert "artifact-storage-deletion-plan-page-daemon-run-v1" in schema
@@ -8469,9 +8518,12 @@ def test_docs_describe_ai_call_usage_observation_without_raw_prompts() -> None:
     assert "not_authoritative_price_estimate" in quickstart
     assert "openai-responses-generated-ai-provider-price-table-profile-v1" in quickstart
     assert "generated_ai_provider_price_versions" in schema
+    assert "price version record/profile 只返回 removed-ledger evidence" in schema
     assert "openai-responses-generated-ai-provider-billing-reconciliation-record-v1" in quickstart
     assert "generated_ai_provider_billing_reconciliations" in schema
+    assert "billing reconciliation record 只返回 removed-ledger evidence" in schema
     assert "generated_ai_budget_approvals" in schema
+    assert "budget approval record/profile 只返回 removed-ledger evidence" in schema
     assert "generated_prompt_model_rollout_decisions" in schema
     assert "generated_prompt_model_offline_replay_work_items" in schema
     assert "mlflow-evidently-inspired-generated-prompt-model-rollout-decision-profile-v1" in quickstart
@@ -8494,6 +8546,7 @@ def test_docs_describe_ai_call_usage_observation_without_raw_prompts() -> None:
     assert "POST /api/generated-scripts/ai-call-quota-ledger-record" in quickstart
     assert "openai-responses-generated-ai-call-quota-ledger-record-v1" in quickstart
     assert "generated_ai_call_quota_ledger" in quickstart
+    assert "quota_ledger_write_skipped=true" in quickstart
     assert "webarchiver-ai-provider-circuit-breaker-policy-v1" in quickstart
     assert "openai-responses-generated-ai-budget-approval-profile-v1" in quickstart
     assert "openai-responses-generated-ai-budget-approval-enforcement-v1" in quickstart
@@ -9320,12 +9373,12 @@ def test_docs_describe_capture_preservation_event_log_capacity_plan() -> None:
     for document in (architecture, decisions, quickstart, schema):
         assert "POST /api/captures/preservation-event-log" in document
         assert "record_capture_preservation_event()" in document
-        assert "premis-inspired-compact-preservation-event-log-write-v1" in document
+        assert "premis-inspired-compact-preservation-event-log-removed-v1" in document
         assert "preservation_event_log" in document
-        assert "compact_preservation_event_writer" in document
+        assert "preservation_event_log_removed_from_final_schema" in document
         assert "raw_object_identifier_persisted=false" in document or "raw_object_identifier_persisted`" in document
-    assert "test_record_capture_preservation_event_writes_compact_append_only_event_without_raw_identifiers" in decisions
-    assert "test_preservation_event_log_table_columns_and_indexes" in decisions
+    assert "test_record_capture_preservation_event_returns_removed_ledger_evidence_without_write" in decisions
+    assert "removed_ledger_table_query=false" in decisions
 
 
 def test_docs_describe_wacz_multi_capture_build_manifest_plan() -> None:

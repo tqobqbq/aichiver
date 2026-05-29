@@ -12,9 +12,6 @@ from webarchiver.db.models import (
     GetArtifact,
     GetCapture,
     PostCapture,
-    SearchIndexAlertNotification,
-    SearchIndexWorkerFleetRecommendation,
-    SearchIndexWorkerFleetTarget,
     SearchIndexWorkerLease,
     SearchIndexWorkItem,
     TopicFrontierState,
@@ -1328,13 +1325,7 @@ def test_record_search_index_work_item_worker_fleet_recommendation_writes_compac
         lease_expires_at=None,
         work_item_json={},
     )
-    db = _FakeDb(
-        {
-            SearchIndexWorkItem: [pending_due],
-            SearchIndexWorkerLease: [],
-            SearchIndexWorkerFleetRecommendation: [],
-        }
-    )
+    db = _FakeDb({SearchIndexWorkItem: [pending_due], SearchIndexWorkerLease: []})
 
     result = record_search_index_work_item_worker_fleet_recommendation(
         db,
@@ -1345,38 +1336,28 @@ def test_record_search_index_work_item_worker_fleet_recommendation_writes_compac
     )
 
     assert result["profile"] == "search-index-work-item-worker-fleet-recommendation-record-v1"
-    assert result["recommendation_result"] == "recorded"
-    assert result["recorded_recommendation_count"] == 1
+    assert result["recommendation_result"] == "skipped_removed_ledger"
+    assert result["recorded_recommendation_count"] == 0
     assert result["worker_group"] == "primary"
     assert result["readiness_status"] == "critical"
     assert result["recommended_action"] == "start_search_index_work_item_workers"
     assert result["recommended_worker_count"] == 1
-    assert result["execution_policy"]["recommendation_ledger_write"] is True
-    assert result["execution_policy"]["external_autoscaler_invoked"] is False
-    assert "durable_recommendation_only" in result["limitations"]
-    assert "not_autoscaler" in result["limitations"]
-    assert len(db.added) == 1
-    row = db.added[0]
-    assert row.worker_group == "primary"
-    assert row.recommended_action == "start_search_index_work_item_workers"
-    assert row.recommended_worker_count == 1
-    assert row.ready_backlog_count == 1
-    assert row.recommendation_json["profile"] == "search-index-worker-fleet-recommendation-compact-v1"
-    assert row.recommendation_json["raw_worker_ids_persisted"] is False
-    assert db.flushed is True
+    assert result["recommendation"]["profile"] == "search-index-worker-fleet-recommendation-compact-v1"
+    assert result["recommendation"]["raw_worker_ids_persisted"] is False
+    assert result["removed_table"] == "search_index_worker_fleet_recommendations"
+    assert result["removed_ledger_table_query"] is False
+    assert result["execution_policy"]["recommendation_ledger_write"] is False
+    assert result["execution_policy"]["removed_ledger_table_query"] is False
+    assert "search_index_worker_fleet_recommendation_ledger_removed" in result["limitations"]
+    assert db.added == []
+    assert db.flushed is False
 
 
 def test_record_search_index_work_item_worker_fleet_recommendation_skips_no_change_by_default() -> None:
     from webarchiver.search.indexing import record_search_index_work_item_worker_fleet_recommendation
 
     now = datetime(2026, 5, 24, 12, 0, tzinfo=UTC)
-    db = _FakeDb(
-        {
-            SearchIndexWorkItem: [],
-            SearchIndexWorkerLease: [],
-            SearchIndexWorkerFleetRecommendation: [],
-        }
-    )
+    db = _FakeDb({SearchIndexWorkItem: [], SearchIndexWorkerLease: []})
 
     result = record_search_index_work_item_worker_fleet_recommendation(db, now=now)
 
@@ -1392,21 +1373,7 @@ def test_search_index_worker_fleet_recommendation_profile_summarizes_ledger_with
     from webarchiver.search.indexing import search_index_worker_fleet_recommendation_profile
 
     now = datetime(2026, 5, 24, 12, 0, tzinfo=UTC)
-    row = SimpleNamespace(
-        id=7,
-        recommendation_key="search-worker-fleet:secret-key",
-        worker_group="primary",
-        status="recorded",
-        readiness_status="warning",
-        recommended_action="scale_search_index_work_item_workers",
-        recommended_worker_count=5,
-        healthy_worker_count=2,
-        worker_gap_count=3,
-        ready_backlog_count=200,
-        observed_workload_count=240,
-        created_at=datetime(2026, 5, 24, 11, 58, tzinfo=UTC),
-    )
-    db = _FakeDb({SearchIndexWorkerFleetRecommendation: [row]})
+    db = _FakeDb({})
 
     result = search_index_worker_fleet_recommendation_profile(
         db,
@@ -1416,44 +1383,20 @@ def test_search_index_worker_fleet_recommendation_profile_summarizes_ledger_with
     )
 
     assert result["profile"] == "search-index-worker-fleet-recommendation-ledger-profile-v1"
-    assert result["recommendation_summary"]["recommendation_count"] == 1
-    assert result["status_counts"] == {"recorded": 1}
-    assert result["readiness_counts"] == {"warning": 1}
-    assert result["recommended_action_counts"] == {"scale_search_index_work_item_workers": 1}
-    assert result["recommendation_rows"][0]["recommendation_key_hash_prefix"]
-    assert "secret-key" not in json.dumps(result, sort_keys=True)
-    assert "metadata_only_worker_fleet_recommendation_ledger_scan" in result["limitations"]
+    assert result["ledger_status"] == "skipped_removed_ledger"
+    assert result["removed_table"] == "search_index_worker_fleet_recommendations"
+    assert result["removed_ledger_table_query"] is False
+    assert result["sample_coverage"]["sampled_recommendation_count"] == 0
+    assert result["status_counts"] == {"skipped_removed_ledger": 1}
+    assert result["recommendation_rows"] == []
+    assert "search_index_worker_fleet_recommendation_ledger_removed" in result["limitations"]
 
 
 def test_record_search_index_worker_fleet_target_writes_clamped_orchestrator_handoff() -> None:
     from webarchiver.search.indexing import record_search_index_worker_fleet_target
 
     now = datetime(2026, 5, 24, 12, 0, tzinfo=UTC)
-    recommendation = SimpleNamespace(
-        id=9,
-        recommendation_key="search-worker-fleet:abc",
-        worker_group="primary",
-        status="recorded",
-        readiness_status="critical",
-        recommended_action="scale_out_search_index_workers",
-        recommended_worker_count=6,
-        healthy_worker_count=2,
-        worker_gap_count=4,
-        ready_backlog_count=240,
-        recommendation_json={
-            "profile": "search-index-worker-fleet-recommendation-compact-v1",
-            "source_as_of": now.isoformat(),
-            "readiness_status": "critical",
-            "scaling_recommendation": {"recommended_action": "scale_out_search_index_workers"},
-        },
-        created_at=now,
-    )
-    db = _FakeDb(
-        {
-            SearchIndexWorkerFleetRecommendation: [recommendation],
-            SearchIndexWorkerFleetTarget: [],
-        }
-    )
+    db = _FakeDb({})
 
     result = record_search_index_worker_fleet_target(
         db,
@@ -1465,60 +1408,30 @@ def test_record_search_index_worker_fleet_target_writes_clamped_orchestrator_han
     )
 
     assert result["profile"] == "search-index-worker-fleet-target-record-v1"
-    assert result["target_result"] == "recorded"
-    assert result["orchestration_action"] == "scale_out"
-    assert result["desired_worker_count"] == 5
-    assert result["current_worker_count"] == 2
-    assert result["target"]["external_orchestrator_handoff"] is True
-    assert result["target"]["external_orchestrator_invoked"] is False
-    assert result["target"]["kubernetes_api_called"] is False
-    assert "orchestrator_handoff_only" in result["limitations"]
-    assert "not_kubernetes_api_call" in result["limitations"]
-    row = db.added[0]
-    assert isinstance(row, SearchIndexWorkerFleetTarget)
-    assert row.worker_group == "primary"
-    assert row.status == "pending"
-    assert row.orchestration_action == "scale_out"
-    assert row.desired_worker_count == 5
-    assert row.current_worker_count == 2
-    assert row.source_recommendation_id == 9
-    assert row.source_recommendation_key_hash_prefix == hashlib.sha256(
-        b"search-worker-fleet:abc"
-    ).hexdigest()[:16]
-    assert row.target_json["worker_process_mutation"] is False
-    assert db.flushed is True
+    assert result["target_result"] == "skipped_removed_recommendation_ledger"
+    assert result["recorded_target_count"] == 0
+    assert result["removed_table"] == "search_index_worker_fleet_recommendations"
+    assert result["removed_target_table"] == "search_index_worker_fleet_targets"
+    assert result["removed_ledger_table_query"] is False
+    assert result["execution_policy"]["removed_recommendation_ledger_table_query"] is False
+    assert result["execution_policy"]["removed_target_ledger_table_query"] is False
+    assert "search_index_worker_fleet_recommendation_ledger_removed" in result["limitations"]
+    assert "search_index_worker_fleet_target_ledger_removed" in result["limitations"]
+    assert db.added == []
+    assert db.flushed is False
 
 
 def test_record_search_index_worker_fleet_target_skips_hold_steady_by_default() -> None:
     from webarchiver.search.indexing import record_search_index_worker_fleet_target
 
     now = datetime(2026, 5, 24, 12, 0, tzinfo=UTC)
-    recommendation = SimpleNamespace(
-        id=9,
-        recommendation_key="search-worker-fleet:steady",
-        worker_group="default",
-        status="recorded",
-        readiness_status="ok",
-        recommended_action="no_worker_fleet_change",
-        recommended_worker_count=2,
-        healthy_worker_count=2,
-        worker_gap_count=0,
-        ready_backlog_count=10,
-        recommendation_json={},
-        created_at=now,
-    )
-    db = _FakeDb(
-        {
-            SearchIndexWorkerFleetRecommendation: [recommendation],
-            SearchIndexWorkerFleetTarget: [],
-        }
-    )
+    db = _FakeDb({})
 
     result = record_search_index_worker_fleet_target(db, now=now)
 
-    assert result["target_result"] == "skipped_no_orchestration_change"
+    assert result["target_result"] == "skipped_removed_recommendation_ledger"
     assert result["recorded_target_count"] == 0
-    assert result["orchestration_action"] == "hold_steady"
+    assert result["removed_table"] == "search_index_worker_fleet_recommendations"
     assert db.added == []
 
 
@@ -1526,26 +1439,7 @@ def test_search_index_worker_fleet_target_profile_summarizes_target_ledger_witho
     from webarchiver.search.indexing import search_index_worker_fleet_target_profile
 
     created_at = datetime(2026, 5, 24, 12, 5, tzinfo=UTC)
-    row = SimpleNamespace(
-        id=4,
-        target_key="target-key",
-        worker_group="primary",
-        status="pending",
-        orchestration_action="scale_out",
-        desired_worker_count=5,
-        current_worker_count=2,
-        min_worker_count=1,
-        max_worker_count=10,
-        source_recommendation_id=9,
-        source_recommendation_key_hash_prefix="abc123",
-        recommended_action="scale_out_search_index_workers",
-        recommended_worker_count=5,
-        healthy_worker_count=2,
-        worker_gap_count=3,
-        ready_backlog_count=200,
-        created_at=created_at,
-    )
-    db = _FakeDb({SearchIndexWorkerFleetTarget: [row]})
+    db = _FakeDb({})
 
     result = search_index_worker_fleet_target_profile(
         db,
@@ -1555,45 +1449,20 @@ def test_search_index_worker_fleet_target_profile_summarizes_target_ledger_witho
     )
 
     assert result["profile"] == "search-index-worker-fleet-target-profile-v1"
-    assert result["source"] == "search_index_worker_fleet_targets"
-    assert result["target_summary"]["target_count"] == 1
-    assert result["status_counts"] == {"pending": 1}
-    assert result["orchestration_action_counts"] == {"scale_out": 1}
-    assert result["target_rows"][0]["target_key_hash_prefix"] == hashlib.sha256(
-        b"target-key"
-    ).hexdigest()[:16]
-    assert result["target_rows"][0]["source_recommendation_key_hash_prefix"] == "abc123"
-    assert "metadata_only_worker_fleet_target_ledger_scan" in result["limitations"]
-    assert "not_worker_process_mutation" in result["limitations"]
+    assert result["source"] == "search_index_worker_fleet_recommendations"
+    assert result["removed_table"] == "search_index_worker_fleet_targets"
+    assert result["removed_ledger_table_query"] is False
+    assert result["target_summary"]["target_count"] == 0
+    assert result["status_counts"] == {"skipped_removed_ledger": 1}
+    assert result["target_rows"] == []
+    assert "search_index_worker_fleet_target_ledger_removed" in result["limitations"]
 
 
 def test_claim_next_search_index_worker_fleet_target_returns_one_time_token() -> None:
     from webarchiver.search.indexing import claim_next_search_index_worker_fleet_target
 
     now = datetime(2026, 5, 24, 12, 10, tzinfo=UTC)
-    row = SimpleNamespace(
-        id=41,
-        target_key="target-key",
-        worker_group="primary",
-        status="pending",
-        orchestration_action="scale_out",
-        desired_worker_count=6,
-        current_worker_count=2,
-        min_worker_count=1,
-        max_worker_count=10,
-        source_recommendation_id=9,
-        source_recommendation_key_hash_prefix="abc123",
-        recommended_action="scale_out_search_index_workers",
-        recommended_worker_count=6,
-        healthy_worker_count=2,
-        worker_gap_count=4,
-        ready_backlog_count=240,
-        attempt_count=0,
-        max_attempts=3,
-        target_json={"profile": "search-index-worker-fleet-target-compact-v1"},
-        created_at=now,
-    )
-    db = _FakeDb({SearchIndexWorkerFleetTarget: [row]})
+    db = _FakeDb({})
 
     result = claim_next_search_index_worker_fleet_target(
         db,
@@ -1604,117 +1473,49 @@ def test_claim_next_search_index_worker_fleet_target_returns_one_time_token() ->
     )
 
     assert result["profile"] == "search-index-worker-fleet-target-claim-next-v1"
-    assert result["claim_result"] == "claimed"
-    assert result["claim_token"]
-    assert result["claim_token_returned_once"] is True
-    assert result["claim_token_hash_prefix"] == row.claim_token_hash[:16]
-    assert result["target"]["desired_worker_count"] == 6
-    assert row.status == "claimed"
-    assert row.orchestrator_id_hash_prefix == hashlib.sha256(b"orchestrator-a").hexdigest()[:16]
-    assert row.claimed_at == now
-    assert row.claim_expires_at.isoformat() == "2026-05-24T12:12:00+00:00"
-    assert row.attempt_count == 1
-    assert row.target_json["last_claim"]["claim_token_hash_only_persisted"] is True
-    assert "orchestrator-a" not in json.dumps(row.target_json, sort_keys=True)
-    assert "claim_token_hash_only_persisted" in result["limitations"]
-    assert "not_kubernetes_api_call" in result["limitations"]
-    assert db.flushed is True
+    assert result["claim_result"] == "skipped_removed_ledger"
+    assert result["claim_token"] is None
+    assert result["claim_token_returned_once"] is False
+    assert result["target"] is None
+    assert result["removed_table"] == "search_index_worker_fleet_targets"
+    assert result["removed_ledger_table_query"] is False
+    assert "search_index_worker_fleet_target_ledger_removed" in result["limitations"]
+    assert db.flushed is False
 
 
 def test_complete_search_index_worker_fleet_target_records_external_result() -> None:
     from webarchiver.search.indexing import (
-        claim_next_search_index_worker_fleet_target,
         complete_search_index_worker_fleet_target,
     )
 
     claimed_at = datetime(2026, 5, 24, 12, 10, tzinfo=UTC)
     completed_at = datetime(2026, 5, 24, 12, 11, tzinfo=UTC)
-    row = SimpleNamespace(
-        id=41,
-        target_key="target-key",
-        worker_group="primary",
-        status="pending",
-        orchestration_action="scale_out",
-        desired_worker_count=6,
-        current_worker_count=2,
-        min_worker_count=1,
-        max_worker_count=10,
-        source_recommendation_id=9,
-        source_recommendation_key_hash_prefix="abc123",
-        recommended_action="scale_out_search_index_workers",
-        recommended_worker_count=6,
-        healthy_worker_count=2,
-        worker_gap_count=4,
-        ready_backlog_count=240,
-        attempt_count=0,
-        max_attempts=3,
-        target_json={"profile": "search-index-worker-fleet-target-compact-v1"},
-        created_at=claimed_at,
-    )
-    db = _FakeDb({SearchIndexWorkerFleetTarget: [row]})
-    claim = claim_next_search_index_worker_fleet_target(
-        db,
-        orchestrator_id="orchestrator-a",
-        worker_group="primary",
-        now=claimed_at,
-    )
+    db = _FakeDb({})
 
     result = complete_search_index_worker_fleet_target(
         db,
         target_id=41,
         orchestrator_id="orchestrator-a",
-        claim_token=str(claim["claim_token"]),
+        claim_token="claim-token",
         completion_status="applied",
         observed_worker_count=6,
         now=completed_at,
     )
 
     assert result["profile"] == "search-index-worker-fleet-target-completion-v1"
-    assert result["completion_result"] == "completed"
-    assert result["completion_status"] == "applied"
-    assert result["claim_token_hash_only_verified"] is True
-    assert row.status == "applied"
-    assert row.result_status == "applied"
-    assert row.completed_at == completed_at
-    assert row.applied_at == completed_at
-    assert row.target_json["last_completion"]["observed_worker_count"] == 6
-    assert row.target_json["last_completion"]["kubernetes_api_called_by_webarchiver"] is False
-    assert "orchestrator-a" not in json.dumps(result, sort_keys=True)
-    assert "external_orchestrator_result_recorded" in result["limitations"]
-    assert "not_worker_process_mutation" in result["limitations"]
+    assert result["completion_result"] == "skipped_removed_ledger"
+    assert result["completion_status"] is None
+    assert result["claim_token_hash_only_verified"] is False
+    assert result["removed_table"] == "search_index_worker_fleet_targets"
+    assert result["removed_ledger_table_query"] is False
+    assert result["execution_policy"]["removed_target_ledger_table_query"] is False
+    assert "search_index_worker_fleet_target_ledger_removed" in result["limitations"]
 
 
 def test_complete_search_index_worker_fleet_target_rejects_bad_token() -> None:
-    from webarchiver.search.indexing import (
-        claim_next_search_index_worker_fleet_target,
-        complete_search_index_worker_fleet_target,
-    )
+    from webarchiver.search.indexing import complete_search_index_worker_fleet_target
 
-    now = datetime(2026, 5, 24, 12, 10, tzinfo=UTC)
-    row = SimpleNamespace(
-        id=41,
-        target_key="target-key",
-        worker_group="primary",
-        status="pending",
-        orchestration_action="scale_out",
-        desired_worker_count=6,
-        current_worker_count=2,
-        min_worker_count=1,
-        max_worker_count=10,
-        source_recommendation_id=9,
-        source_recommendation_key_hash_prefix="abc123",
-        recommended_action="scale_out_search_index_workers",
-        recommended_worker_count=6,
-        healthy_worker_count=2,
-        worker_gap_count=4,
-        ready_backlog_count=240,
-        attempt_count=0,
-        max_attempts=3,
-        target_json={},
-        created_at=now,
-    )
-    db = _FakeDb({SearchIndexWorkerFleetTarget: [row]})
-    claim_next_search_index_worker_fleet_target(db, orchestrator_id="orchestrator-a", now=now)
+    db = _FakeDb({})
 
     result = complete_search_index_worker_fleet_target(
         db,
@@ -1722,42 +1523,18 @@ def test_complete_search_index_worker_fleet_target_rejects_bad_token() -> None:
         orchestrator_id="orchestrator-a",
         claim_token="wrong-token",
         completion_status="applied",
-        now=now,
+        now=datetime(2026, 5, 24, 12, 10, tzinfo=UTC),
     )
 
-    assert result["completion_result"] == "claim_token_mismatch"
-    assert row.status == "claimed"
+    assert result["completion_result"] == "skipped_removed_ledger"
+    assert result["claim_token_hash_only_verified"] is False
 
 
 def test_reclaim_expired_search_index_worker_fleet_targets_returns_target_to_pending() -> None:
     from webarchiver.search.indexing import reclaim_expired_search_index_worker_fleet_targets
 
-    expired_at = datetime(2026, 5, 24, 12, 9, tzinfo=UTC)
     now = datetime(2026, 5, 24, 12, 10, tzinfo=UTC)
-    claim_token_hash = hashlib.sha256(b"claim-token").hexdigest()
-    orchestrator_hash = hashlib.sha256(b"orchestrator-a").hexdigest()
-    row = SimpleNamespace(
-        id=41,
-        target_key="target-key",
-        worker_group="primary",
-        status="claimed",
-        orchestration_action="scale_out",
-        desired_worker_count=6,
-        current_worker_count=2,
-        attempt_count=1,
-        max_attempts=3,
-        claim_expires_at=expired_at,
-        claimed_at=datetime(2026, 5, 24, 12, 7, tzinfo=UTC),
-        claim_token_hash=claim_token_hash,
-        orchestrator_id_hash=orchestrator_hash,
-        orchestrator_id_hash_prefix=orchestrator_hash[:16],
-        result_status="claimed",
-        last_error_kind=None,
-        completed_at=None,
-        applied_at=None,
-        target_json={"profile": "search-index-worker-fleet-target-compact-v1"},
-    )
-    db = _FakeDb({SearchIndexWorkerFleetTarget: [row]})
+    db = _FakeDb({})
 
     result = reclaim_expired_search_index_worker_fleet_targets(
         db,
@@ -1767,60 +1544,29 @@ def test_reclaim_expired_search_index_worker_fleet_targets_returns_target_to_pen
     )
 
     assert result["profile"] == "search-index-worker-fleet-target-expired-claim-reclaim-v1"
-    assert result["reclaim_result"] == "reclaimed"
-    assert result["reclaimed_target_count"] == 1
+    assert result["reclaim_result"] == "skipped_removed_ledger"
+    assert result["reclaimed_target_count"] == 0
     assert result["failed_target_count"] == 0
-    assert result["target_rows"][0]["claim_token_hash_prefix"] == claim_token_hash[:16]
-    assert row.status == "pending"
-    assert row.result_status == "reclaimed"
-    assert row.last_error_kind == "target_claim_expired"
-    assert row.claim_token_hash is None
-    assert row.orchestrator_id_hash is None
-    assert row.claim_expires_at is None
-    assert row.target_json["last_reclaim"]["claim_token_hash_prefix"] == claim_token_hash[:16]
-    assert "target_claim_reclaim_only" in result["limitations"]
-    assert "not_kubernetes_api_call" in result["limitations"]
-    assert db.flushed is True
+    assert result["removed_table"] == "search_index_worker_fleet_targets"
+    assert result["removed_ledger_table_query"] is False
+    assert result["target_rows"] == []
+    assert "search_index_worker_fleet_target_ledger_removed" in result["limitations"]
+    assert db.flushed is False
 
 
 def test_reclaim_expired_search_index_worker_fleet_targets_fails_after_max_attempts() -> None:
     from webarchiver.search.indexing import reclaim_expired_search_index_worker_fleet_targets
 
-    expired_at = datetime(2026, 5, 24, 12, 9, tzinfo=UTC)
     now = datetime(2026, 5, 24, 12, 10, tzinfo=UTC)
-    row = SimpleNamespace(
-        id=42,
-        target_key="target-key-2",
-        worker_group="primary",
-        status="claimed",
-        orchestration_action="scale_in",
-        desired_worker_count=2,
-        current_worker_count=6,
-        attempt_count=3,
-        max_attempts=3,
-        claim_expires_at=expired_at,
-        claimed_at=datetime(2026, 5, 24, 12, 7, tzinfo=UTC),
-        claim_token_hash=hashlib.sha256(b"claim-token").hexdigest(),
-        orchestrator_id_hash=hashlib.sha256(b"orchestrator-a").hexdigest(),
-        orchestrator_id_hash_prefix=hashlib.sha256(b"orchestrator-a").hexdigest()[:16],
-        result_status="claimed",
-        last_error_kind=None,
-        completed_at=None,
-        applied_at=None,
-        target_json={},
-    )
-    db = _FakeDb({SearchIndexWorkerFleetTarget: [row]})
+    db = _FakeDb({})
 
     result = reclaim_expired_search_index_worker_fleet_targets(db, now=now)
 
-    assert result["reclaim_result"] == "failed"
+    assert result["reclaim_result"] == "skipped_removed_ledger"
     assert result["reclaimed_target_count"] == 0
-    assert result["failed_target_count"] == 1
-    assert row.status == "failed"
-    assert row.result_status == "failed"
-    assert row.last_error_kind == "target_claim_expired_max_attempts"
-    assert row.completed_at == now
-    assert row.target_json["last_reclaim"]["reclaim_result"] == "failed_max_attempts"
+    assert result["failed_target_count"] == 0
+    assert result["removed_table"] == "search_index_worker_fleet_targets"
+    assert result["removed_ledger_table_query"] is False
 
 
 def test_record_search_index_work_item_worker_fleet_recommendation_skips_removed_ledger_for_real_session() -> None:
@@ -2776,74 +2522,6 @@ def test_deliver_search_index_work_item_alert_webhook_rejects_insecure_http_by_d
         raise AssertionError("expected insecure webhook URL to be rejected")
 
 
-def test_enqueue_search_index_work_item_alert_notification_persists_hash_only_payload() -> None:
-    from webarchiver.search.indexing import enqueue_search_index_work_item_alert_notification
-
-    now = datetime(2026, 5, 24, 12, 0, tzinfo=UTC)
-    pending_due = SimpleNamespace(
-        id=1,
-        queue_key="search-index:pending",
-        capture_kind="get",
-        capture_id=7,
-        source="capture_committed",
-        status="pending",
-        attempt_count=0,
-        max_attempts=3,
-        next_attempt_at=datetime(2026, 5, 24, 11, 50, tzinfo=UTC),
-        claimed_by=None,
-        lease_expires_at=None,
-        last_result_status=None,
-        last_error_kind=None,
-        work_item_json={},
-    )
-    db = _FakeDb({SearchIndexWorkItem: [pending_due], SearchIndexAlertNotification: []})
-
-    result = enqueue_search_index_work_item_alert_notification(
-        db,
-        webhook_url="https://alerts.example.test/search",
-        target_key="primary-alert-target",
-        limit=10,
-        now=now,
-    )
-
-    assert result["profile"] == "search-index-work-item-alert-notification-enqueue-v1"
-    assert result["enqueue_result"] == "enqueued"
-    assert result["enqueued_notification_count"] == 1
-    assert result["target_url_hash_prefix"]
-    assert "alerts.example.test" not in str(result)
-    assert "webhook_url_hash_only_persisted" in result["limitations"]
-    row = db.added[0]
-    assert isinstance(row, SearchIndexAlertNotification)
-    assert row.notification_key.startswith("search-alert:")
-    assert row.target_key == "primary-alert-target"
-    assert row.status == "pending"
-    assert row.payload_json["profile"] == "search-index-work-item-alert-webhook-payload-v1"
-    assert row.payload_json["delivery_boundaries"]["webhook_url_included"] is False
-    assert row.delivery_json["webhook_url_persisted"] is False
-    assert "alerts.example.test" not in json.dumps(row.payload_json, sort_keys=True)
-    assert "alerts.example.test" not in json.dumps(row.delivery_json, sort_keys=True)
-    assert db.flushed is True
-
-
-def test_enqueue_search_index_work_item_alert_notification_skips_below_threshold() -> None:
-    from webarchiver.search.indexing import enqueue_search_index_work_item_alert_notification
-
-    db = _FakeDb({SearchIndexWorkItem: [], SearchIndexAlertNotification: []})
-
-    result = enqueue_search_index_work_item_alert_notification(
-        db,
-        webhook_url="https://alerts.example.test/search",
-        min_status="warning",
-        now=datetime(2026, 5, 24, 12, 0, tzinfo=UTC),
-    )
-
-    assert result["enqueue_result"] == "skipped_below_threshold"
-    assert result["notification_required"] is False
-    assert db.added == []
-    assert db.flushed is False
-    assert "alerts.example.test" not in str(result)
-
-
 def _create_search_index_work_items_sqlite_table(connection: object) -> None:
     connection.execute(
         text(
@@ -2895,331 +2573,6 @@ def _create_search_index_worker_leases_sqlite_table(connection: object) -> None:
             """
         )
     )
-
-
-def test_enqueue_search_index_work_item_alert_notification_skips_removed_queue_for_real_session() -> None:
-    from webarchiver.search.indexing import enqueue_search_index_work_item_alert_notification
-
-    engine = create_engine("sqlite+pysqlite:///:memory:", future=True)
-    with engine.begin() as connection:
-        _create_search_index_work_items_sqlite_table(connection)
-    factory = sessionmaker(bind=engine, future=True)
-    db = factory()
-    now = datetime(2026, 5, 24, 12, 0, tzinfo=UTC)
-    try:
-        db.add(
-            SearchIndexWorkItem(
-                queue_key="search-index:pending",
-                capture_kind="get",
-                capture_id=7,
-                source="capture_committed",
-                status="pending",
-                attempt_count=0,
-                max_attempts=3,
-                next_attempt_at=datetime(2026, 5, 24, 11, 50, tzinfo=UTC),
-                work_item_json={},
-            )
-        )
-        db.commit()
-
-        result = enqueue_search_index_work_item_alert_notification(
-            db,
-            webhook_url="https://alerts.example.test/search",
-            target_key="primary-alert-target",
-            limit=10,
-            now=now,
-        )
-
-        assert result["enqueue_result"] == "skipped_removed_queue"
-        assert result["enqueued_notification_count"] == 0
-        assert result["notification_required"] is True
-        assert result["queue_table"] is None
-        assert result["removed_table"] == "search_index_alert_notifications"
-        assert result["removed_queue_table_query"] is False
-        assert result["execution_policy"]["durable_notification_queue"] is False
-        assert result["execution_policy"]["removed_queue_table_query"] is False
-        assert "search_index_alert_notification_queue_removed" in result["limitations"]
-        assert "alerts.example.test" not in str(result)
-    finally:
-        db.close()
-        engine.dispose()
-
-
-def test_deliver_next_search_index_work_item_alert_notification_dry_run_does_not_mutate() -> None:
-    from webarchiver.search.indexing import deliver_next_search_index_work_item_alert_notification
-
-    webhook_url = "https://alerts.example.test/search"
-    now = datetime(2026, 5, 24, 12, 0, tzinfo=UTC)
-    row = SimpleNamespace(
-        id=9,
-        target_key="primary-alert-target",
-        target_url_hash_prefix=hashlib.sha256(webhook_url.encode("utf-8")).hexdigest()[:16],
-        status="pending",
-        next_attempt_at=datetime(2026, 5, 24, 11, 59, tzinfo=UTC),
-        attempt_count=0,
-        max_attempts=3,
-        payload_json={"profile": "search-index-work-item-alert-webhook-payload-v1"},
-        delivery_json=None,
-    )
-    db = _FakeDb({SearchIndexAlertNotification: [row]})
-
-    result = deliver_next_search_index_work_item_alert_notification(
-        db,
-        webhook_url=webhook_url,
-        target_key="primary-alert-target",
-        dry_run=True,
-        now=now,
-    )
-
-    assert result["delivery_result"] == "dry_run"
-    assert result["sent"] is False
-    assert result["notification_status"] == "pending"
-    assert row.status == "pending"
-    assert row.attempt_count == 0
-    assert db.flushed is False
-    assert "alerts.example.test" not in str(result)
-
-
-def test_deliver_next_search_index_work_item_alert_notification_sends_and_updates_ledger(monkeypatch) -> None:
-    from webarchiver.search import indexing as indexing_module
-    from webarchiver.search.indexing import deliver_next_search_index_work_item_alert_notification
-
-    class _FakeResponse:
-        status = 202
-
-        def __enter__(self) -> "_FakeResponse":
-            return self
-
-        def __exit__(self, *args: object) -> None:
-            return None
-
-    captured: dict[str, object] = {}
-
-    def fake_urlopen(request: object, timeout: int) -> _FakeResponse:
-        captured["request"] = request
-        captured["timeout"] = timeout
-        return _FakeResponse()
-
-    monkeypatch.setattr(indexing_module.urllib_request, "urlopen", fake_urlopen)
-    webhook_url = "https://alerts.example.test/search"
-    now = datetime(2026, 5, 24, 12, 0, tzinfo=UTC)
-    row = SimpleNamespace(
-        id=9,
-        target_key="primary-alert-target",
-        target_url_hash_prefix=hashlib.sha256(webhook_url.encode("utf-8")).hexdigest()[:16],
-        status="pending",
-        next_attempt_at=datetime(2026, 5, 24, 11, 59, tzinfo=UTC),
-        attempt_count=0,
-        max_attempts=3,
-        payload_json={"profile": "search-index-work-item-alert-webhook-payload-v1", "alert_status": "warning"},
-        delivery_json=None,
-    )
-    db = _FakeDb({SearchIndexAlertNotification: [row]})
-
-    result = deliver_next_search_index_work_item_alert_notification(
-        db,
-        webhook_url=webhook_url,
-        target_key="primary-alert-target",
-        dry_run=False,
-        timeout_seconds=9,
-        now=now,
-    )
-
-    request = captured["request"]
-    body = json.loads(request.data.decode("utf-8"))
-    assert captured["timeout"] == 9
-    assert request.full_url == webhook_url
-    assert body["profile"] == "search-index-work-item-alert-webhook-payload-v1"
-    assert result["delivery_result"] == "sent"
-    assert result["sent"] is True
-    assert result["http_status"] == 202
-    assert row.status == "sent"
-    assert row.attempt_count == 1
-    assert row.delivered_at == now
-    assert row.last_http_status == 202
-    assert row.delivery_json["webhook_url_persisted"] is False
-    assert db.flushed is True
-    assert "alerts.example.test" not in str(result)
-    assert "alerts.example.test" not in json.dumps(row.delivery_json, sort_keys=True)
-
-
-def test_deliver_next_search_index_work_item_alert_notification_rejects_target_hash_mismatch() -> None:
-    from webarchiver.search.indexing import deliver_next_search_index_work_item_alert_notification
-
-    row = SimpleNamespace(
-        id=9,
-        target_key="primary-alert-target",
-        target_url_hash_prefix="0" * 16,
-        status="pending",
-        next_attempt_at=datetime(2026, 5, 24, 11, 59, tzinfo=UTC),
-        attempt_count=0,
-        max_attempts=3,
-        payload_json={"profile": "search-index-work-item-alert-webhook-payload-v1"},
-        delivery_json=None,
-    )
-    db = _FakeDb({SearchIndexAlertNotification: [row]})
-
-    result = deliver_next_search_index_work_item_alert_notification(
-        db,
-        webhook_url="https://alerts.example.test/search",
-        target_key="primary-alert-target",
-        dry_run=False,
-        now=datetime(2026, 5, 24, 12, 0, tzinfo=UTC),
-    )
-
-    assert result["delivery_result"] == "target_url_hash_mismatch"
-    assert result["sent"] is False
-    assert row.status == "pending"
-    assert row.attempt_count == 0
-    assert db.flushed is False
-    assert "alerts.example.test" not in str(result)
-
-
-def test_deliver_next_search_index_work_item_alert_notification_skips_removed_queue_for_real_session() -> None:
-    from webarchiver.search.indexing import deliver_next_search_index_work_item_alert_notification
-
-    engine = create_engine("sqlite+pysqlite:///:memory:", future=True)
-    factory = sessionmaker(bind=engine, future=True)
-    db = factory()
-    try:
-        result = deliver_next_search_index_work_item_alert_notification(
-            db,
-            webhook_url="https://alerts.example.test/search",
-            target_key="primary-alert-target",
-            dry_run=True,
-            now=datetime(2026, 5, 24, 12, 0, tzinfo=UTC),
-        )
-
-        assert result["delivery_result"] == "skipped_removed_queue"
-        assert result["sent"] is False
-        assert result["queue_table"] is None
-        assert result["removed_table"] == "search_index_alert_notifications"
-        assert result["removed_queue_table_query"] is False
-        assert result["execution_policy"]["durable_notification_queue"] is False
-        assert result["execution_policy"]["removed_queue_table_query"] is False
-        assert "search_index_alert_notification_queue_removed" in result["limitations"]
-        assert "alerts.example.test" not in str(result)
-    finally:
-        db.close()
-        engine.dispose()
-
-
-def test_search_index_alert_notification_queue_profile_summarizes_delivery_state_without_payload_body() -> None:
-    from webarchiver.search.indexing import search_index_alert_notification_queue_profile
-
-    now = datetime(2026, 5, 24, 12, 0, tzinfo=UTC)
-    due = SimpleNamespace(
-        id=1,
-        notification_key="search-alert:due",
-        target_key="primary-alert-target",
-        target_url_hash_prefix="a" * 16,
-        notification_kind="search_work_item_slo",
-        status="pending",
-        min_status="warning",
-        alert_status="critical",
-        attempt_count=1,
-        max_attempts=3,
-        next_attempt_at=datetime(2026, 5, 24, 11, 55, tzinfo=UTC),
-        created_at=datetime(2026, 5, 24, 11, 30, tzinfo=UTC),
-        last_http_status=503,
-        last_error_kind="HTTPError",
-        payload_json={
-            "profile": "search-index-work-item-alert-webhook-payload-v1",
-            "secret_like_payload_body": "do-not-return",
-        },
-        delivery_json={"profile": "search-index-work-item-alert-notification-delivery-result-v1"},
-    )
-    delayed = SimpleNamespace(
-        id=2,
-        notification_key="search-alert:delayed",
-        target_key="primary-alert-target",
-        target_url_hash_prefix="b" * 16,
-        notification_kind="search_work_item_slo",
-        status="pending",
-        min_status="critical",
-        alert_status="critical",
-        attempt_count=0,
-        max_attempts=3,
-        next_attempt_at=datetime(2026, 5, 24, 12, 5, tzinfo=UTC),
-        created_at=datetime(2026, 5, 24, 11, 45, tzinfo=UTC),
-        last_http_status=None,
-        last_error_kind=None,
-        payload_json={"profile": "search-index-work-item-alert-webhook-payload-v1"},
-        delivery_json=None,
-    )
-    sent = SimpleNamespace(
-        id=3,
-        notification_key="search-alert:sent",
-        target_key="secondary-alert-target",
-        target_url_hash_prefix="c" * 16,
-        notification_kind="search_work_item_slo",
-        status="sent",
-        min_status="warning",
-        alert_status="warning",
-        attempt_count=1,
-        max_attempts=3,
-        next_attempt_at=datetime(2026, 5, 24, 11, 0, tzinfo=UTC),
-        created_at=datetime(2026, 5, 24, 10, 0, tzinfo=UTC),
-        last_http_status=204,
-        last_error_kind=None,
-        payload_json={"profile": "search-index-work-item-alert-webhook-payload-v1"},
-        delivery_json={"profile": "search-index-work-item-alert-notification-delivery-result-v1"},
-    )
-    db = _FakeDb({SearchIndexAlertNotification: [due, delayed, sent]})
-
-    result = search_index_alert_notification_queue_profile(
-        db,
-        limit=10,
-        target_key="primary-alert-target",
-        now=now,
-    )
-
-    assert result["profile"] == "search-index-alert-notification-queue-profile-v1"
-    assert result["source"] == "search_index_alert_notifications"
-    assert result["target_key_filter"] == "primary-alert-target"
-    assert result["sample_coverage"]["sampled_notification_count"] == 2
-    assert result["notification_status_counts"] == {"pending": 2}
-    assert result["alert_status_counts"] == {"critical": 2}
-    assert result["error_kind_counts"] == {"HTTPError": 1}
-    assert result["http_status_counts"] == {"503": 1}
-    assert result["delivery_summary"]["pending_due_count"] == 1
-    assert result["delivery_summary"]["pending_delayed_count"] == 1
-    assert result["delivery_summary"]["retry_pending_count"] == 1
-    assert result["delivery_summary"]["oldest_due_age_seconds"] == 300
-    assert result["delivery_summary"]["oldest_pending_created_age_seconds"] == 1800
-    assert result["execution_policy"]["notification_delivery"] is False
-    assert "bounded_search_index_alert_notification_queue_profile" in result["limitations"]
-    assert "raw_webhook_urls_not_returned" in result["limitations"]
-    assert result["notification_profiles"][0]["payload_profile"] == "search-index-work-item-alert-webhook-payload-v1"
-    assert result["notification_profiles"][0]["webhook_url_returned"] is False
-    assert "do-not-return" not in str(result)
-    assert "alerts.example.test" not in str(result)
-
-
-def test_search_index_alert_notification_queue_profile_skips_removed_queue_for_real_session() -> None:
-    from webarchiver.search.indexing import search_index_alert_notification_queue_profile
-
-    engine = create_engine("sqlite+pysqlite:///:memory:", future=True)
-    factory = sessionmaker(bind=engine, future=True)
-    db = factory()
-    try:
-        result = search_index_alert_notification_queue_profile(
-            db,
-            target_key="primary-alert-target",
-            now=datetime(2026, 5, 24, 12, 0, tzinfo=UTC),
-        )
-
-        assert result["queue_table"] is None
-        assert result["removed_table"] == "search_index_alert_notifications"
-        assert result["removed_queue_table_query"] is False
-        assert result["queue_status"] == "skipped_removed_queue"
-        assert result["sample_coverage"]["sampled_notification_count"] == 0
-        assert result["notification_status_counts"] == {"skipped_removed_queue": 1}
-        assert result["execution_policy"]["removed_queue_table_query"] is False
-        assert "search_index_alert_notification_queue_removed" in result["limitations"]
-    finally:
-        db.close()
-        engine.dispose()
 
 
 def test_reclaim_expired_search_index_work_items_resets_or_dead_letters_claims() -> None:

@@ -8,6 +8,23 @@ def test_operator_quickstart_doc_exists() -> None:
     assert (ROOT / "docs/operator-quickstart.md").exists()
 
 
+def test_operator_quickstart_uses_direct_local_daemon_commands_not_compose_profile_shape() -> None:
+    quickstart = (ROOT / "docs/operator-quickstart.md").read_text(encoding="utf-8")
+
+    assert "up --build app" not in quickstart
+    assert "本机 CLI --profile" not in quickstart
+    assert (
+        "python3 -m webarchiver.main generated-prompt-model-offline-replay-worker-daemon "
+        "--worker-id prompt-offline-replay-worker-a --max-ticks 1"
+        in quickstart
+    )
+    assert (
+        "python3 -m webarchiver.main generated-learning-snapshot-export-worker-daemon "
+        "--worker-id learning-snapshot-export-worker-a --max-ticks 1"
+        in quickstart
+    )
+
+
 def test_operator_quickstart_documents_generated_payload_extraction_worker_leases() -> None:
     quickstart = (ROOT / "docs/operator-quickstart.md").read_text(encoding="utf-8")
 
@@ -113,7 +130,7 @@ def test_operator_quickstart_documents_real_entrypoints_and_trial_role_setup() -
     assert "content-addressed-artifact-deletion-approval-v1" in quickstart
     assert "不能和 `--delete` 同时使用" in quickstart
     assert "python3 -m webarchiver.main search-reindex" in quickstart
-    assert "docker compose --profile search-indexer up --build app search-indexer" in quickstart
+    assert "本机 CLI --profile search-indexer up --build app search-indexer" not in quickstart
     assert "python3 -m webarchiver.main search-indexer-daemon --worker-id search-worker-a --max-ticks 1" in quickstart
     assert "WEBARCHIVER_SEARCH_INDEXER_WORKER_ID" in quickstart
     assert "WEBARCHIVER_SEARCH_INDEXER_BATCH_SIZE" in quickstart
@@ -158,7 +175,7 @@ def test_operator_quickstart_documents_real_entrypoints_and_trial_role_setup() -
         "--worker-id search-index-worker-a --max-work-items-per-tick 10 --max-ticks 1"
     ) in quickstart
     assert "WEBARCHIVER_SEARCH_INDEX_WORK_ITEM_MAX_WORK_ITEMS_PER_TICK" in quickstart
-    assert "docker compose --profile search-index-work-item up --build app search-index-work-item" in quickstart
+    assert "本机 CLI --profile search-index-work-item up --build app search-index-work-item" not in quickstart
     assert "search-index-work-queue-enqueue-v1" in quickstart
     assert "search-index-work-item-claim-next-v1" in quickstart
     assert "search-index-work-item-consumer-run-v1" in quickstart
@@ -269,16 +286,8 @@ def test_operator_quickstart_documents_real_entrypoints_and_trial_role_setup() -
     assert "search-index-work-item-alert-webhook-notify" in quickstart
     assert "search-index-work-item-alert-webhook-notification-v1" in quickstart
     assert "search-index-work-item-alert-webhook-payload-v1" in quickstart
-    assert "search-index-work-item-alert-notification-enqueue" in quickstart
-    assert "search-index-work-item-alert-notification-deliver-next" in quickstart
-    assert "search-index-work-item-alert-notification-delivery-daemon" in quickstart
-    assert "search-index-work-item-alert-notification-queue-profile" in quickstart
-    assert "GET /api/search/work-item-alert-notification-queue-profile" in quickstart
-    assert "search-index-work-item-alert-notification-enqueue-v1" in quickstart
-    assert "search-index-work-item-alert-notification-delivery-v1" in quickstart
-    assert "search-index-work-item-alert-notification-delivery-daemon-run-v1" in quickstart
-    assert "search-index-alert-notification-queue-profile-v1" in quickstart
     assert "search_index_alert_notifications" in quickstart
+    assert "notification retry queue runtime surface 已删除" in quickstart
     assert "search-index-work-item-runbook-profile-v1" in quickstart
     assert "search-index-coverage-repair-enqueue-sweep-v1" in quickstart
     assert "search-index-work-item-expired-claim-reclaim-v1" in quickstart
@@ -294,11 +303,7 @@ def test_operator_quickstart_documents_real_entrypoints_and_trial_role_setup() -
     assert "search_index_work_item_prometheus_alert_rules" in quickstart
     assert "search_index_work_item_worker_fleet_profile" in quickstart
     assert "search_index_work_item_alert_webhook_notification" in quickstart
-    assert "search_index_work_item_alert_notification_delivery_queue" in quickstart
-    assert "search_index_alert_notification_queue_profile" in quickstart
-    assert "single_process_search_index_alert_notification_delivery_daemon" in quickstart
     assert "low_cardinality_notification_payload" in quickstart
-    assert "webhook_url_hash_only_persisted" in quickstart
     assert "bounded_search_index_work_item_worker_fleet_profile" in quickstart
     assert "search_index_worker_fleet_recommendation_ledger" in quickstart
     assert "bounded_search_index_worker_fleet_recommendation" in quickstart
@@ -396,10 +401,7 @@ def test_operator_quickstart_documents_real_entrypoints_and_trial_role_setup() -
     assert "raw_worker_ids_not_returned" in quickstart
     assert "not_worker_membership_registry" in quickstart
     assert "not_autoscaler" in quickstart
-    assert "bounded_search_index_alert_notification_queue_profile" in quickstart
-    assert "metadata_only_notification_queue_sample" in quickstart
     assert "raw_webhook_urls_not_returned" in quickstart
-    assert "bounded_search_index_alert_notifications_per_tick" in quickstart
     assert "search_index_work_item_runbook_profile" in quickstart
     assert "metadata_only_slo_profile" in quickstart
     assert "metadata_only_runbook_profile" in quickstart
@@ -428,7 +430,7 @@ def test_operator_quickstart_documents_real_entrypoints_and_trial_role_setup() -
     assert "not_worker_process_probe" in quickstart
     assert "postgres_fts_capture_search_documents_only" in quickstart
     assert "not_distributed_search_backend" in quickstart
-    assert "docker compose --profile artifact-storage-fixity-sample up --build app artifact-storage-fixity-sample" in quickstart
+    assert "本机 CLI --profile artifact-storage-fixity-sample up --build app artifact-storage-fixity-sample" not in quickstart
     assert (
         "python3 -m webarchiver.main artifact-storage-fixity-sample-daemon "
         "--worker-id fixity-sample-worker-a --max-ticks 1"
@@ -446,9 +448,9 @@ def test_operator_quickstart_documents_real_entrypoints_and_trial_role_setup() -
     assert "not_repair_executor" in quickstart
     assert "not_object_lock_verification" in quickstart
     assert (
-        "docker compose --profile artifact-storage-payload-fixity-work-item-verifier "
+        "本机 CLI --profile artifact-storage-payload-fixity-work-item-verifier "
         "up --build app artifact-storage-payload-fixity-work-item-verifier"
-        in quickstart
+        not in quickstart
     )
     assert (
         "python3 -m webarchiver.main artifact-storage-payload-fixity-work-item-verifier-daemon "
@@ -503,9 +505,9 @@ def test_operator_quickstart_documents_real_entrypoints_and_trial_role_setup() -
     assert "retried_work_item_count_total" in quickstart
     assert "failed_work_item_count_total" in quickstart
     assert (
-        "docker compose --profile artifact-storage-payload-fixity-work-item-reclaim "
+        "本机 CLI --profile artifact-storage-payload-fixity-work-item-reclaim "
         "up --build app artifact-storage-payload-fixity-work-item-reclaim"
-        in quickstart
+        not in quickstart
     )
     assert (
         "python3 -m webarchiver.main artifact-storage-payload-fixity-work-item-reclaim-daemon "
@@ -524,9 +526,9 @@ def test_operator_quickstart_documents_real_entrypoints_and_trial_role_setup() -
     assert "dead_lettered_work_item_count_total" in quickstart
     assert "skipped_active_lease_count_total" in quickstart
     assert (
-        "docker compose --profile artifact-storage-payload-fixity-verifier "
+        "本机 CLI --profile artifact-storage-payload-fixity-verifier "
         "up --build app artifact-storage-payload-fixity-verifier"
-        in quickstart
+        not in quickstart
     )
     assert (
         "python3 -m webarchiver.main artifact-storage-payload-fixity-verifier-daemon "
@@ -560,9 +562,9 @@ def test_operator_quickstart_documents_real_entrypoints_and_trial_role_setup() -
     assert "not_payload_fixity_queue_consumer" in quickstart
     assert "not_delete_execution" in quickstart
     assert (
-        "docker compose --profile artifact-storage-deletion-plan-page "
+        "本机 CLI --profile artifact-storage-deletion-plan-page "
         "up --build app artifact-storage-deletion-plan-page"
-        in quickstart
+        not in quickstart
     )
     assert (
         "python3 -m webarchiver.main artifact-storage-deletion-plan-page-daemon "
@@ -585,9 +587,9 @@ def test_operator_quickstart_documents_real_entrypoints_and_trial_role_setup() -
     assert "not_cross_page_consistent_snapshot" in quickstart
     assert "not_storage_inventory_manifest_reader" in quickstart
     assert (
-        "docker compose --profile artifact-storage-missing-reference "
+        "本机 CLI --profile artifact-storage-missing-reference "
         "up --build app artifact-storage-missing-reference"
-        in quickstart
+        not in quickstart
     )
     assert (
         "python3 -m webarchiver.main artifact-storage-missing-reference-daemon "
@@ -637,9 +639,9 @@ def test_operator_quickstart_documents_real_entrypoints_and_trial_role_setup() -
     assert "not_general_restore_from_backup" in quickstart
     assert "not_replica_quorum_repair" in quickstart
     assert (
-        "docker compose --profile artifact-storage-object-lock-readiness "
+        "本机 CLI --profile artifact-storage-object-lock-readiness "
         "up --build app artifact-storage-object-lock-readiness"
-        in quickstart
+        not in quickstart
     )
     assert (
         "python3 -m webarchiver.main artifact-storage-object-lock-readiness-daemon "
@@ -658,7 +660,7 @@ def test_operator_quickstart_documents_real_entrypoints_and_trial_role_setup() -
     assert "not_legal_hold_writer" in quickstart
     assert "not_retention_policy_enforcement" in quickstart
     assert "not_payload_fixity_verification" in quickstart
-    assert "python3 -m webarchiver.main frontier-expire-leases" in quickstart
+    assert "python3 -m webarchiver.main frontier-reclaim-expired-claims" in quickstart
     assert "WEBARCHIVER_ENABLE_TRIAL_DB_ROLE_ISOLATION=true" in quickstart
     assert "WEBARCHIVER_TRIAL_DATABASE_URL" in quickstart
     assert "WEBARCHIVER_TRIAL_DB_ROLE_NAME" in quickstart
@@ -724,7 +726,7 @@ def test_operator_quickstart_documents_real_entrypoints_and_trial_role_setup() -
     assert "WEBARCHIVER_FRONTIER_WORKER_SHARD_ID" in quickstart
     assert "WEBARCHIVER_FRONTIER_WORKER_LEASE_DURATION_SECONDS" in quickstart
     assert "WEBARCHIVER_FRONTIER_WORKER_HEARTBEAT_INTERVAL_SECONDS" in quickstart
-    assert "docker compose --profile frontier-worker up --build app frontier-worker" in quickstart
+    assert "本机 CLI --profile frontier-worker up --build app frontier-worker" not in quickstart
     assert "python3 -m webarchiver.main frontier-worker-daemon --worker-id worker-a --shard-id 7" in quickstart
     assert "frontier-worker-daemon-run-v1" in quickstart
     assert "single_process_worker_daemon" in quickstart
@@ -732,7 +734,7 @@ def test_operator_quickstart_documents_real_entrypoints_and_trial_role_setup() -
     assert "not_distributed_worker_cluster" in quickstart
     assert "not_auto_rebalance" in quickstart
     assert "not_exactly_once_worker_runtime" in quickstart
-    assert "docker compose --profile background-maintenance up --build app background-maintenance" in quickstart
+    assert "本机 CLI --profile background-maintenance up --build app background-maintenance" not in quickstart
     assert "python3 -m webarchiver.main background-maintenance-daemon" in quickstart
     assert "background-maintenance-daemon-run-v1" in quickstart
     assert "single_process_background_maintenance_daemon" in quickstart
@@ -804,14 +806,14 @@ def test_operator_quickstart_documents_real_entrypoints_and_trial_role_setup() -
     assert "default capability_policy" in quickstart
     assert "capability_policy must be allowed" in quickstart
     assert "requested_capabilities" in quickstart
-    assert "GET /api/frontier/decision-audits" in quickstart
-    assert "GET /api/frontier/leases" in quickstart
-    assert "POST /api/frontier/leases/expire-stale" in quickstart
-    assert "background_maintenance.lease_reclaim" in quickstart
+    assert "GET /api/frontier/attempt-decision-evidence" in quickstart
+    assert "GET /api/frontier/ready-queue/claim-markers" in quickstart
+    assert "POST /api/frontier/ready-queue/reclaim-expired-claims" in quickstart
+    assert "background_maintenance.claim_reclaim" in quickstart
     assert "它不是后台 reclaim scheduler" not in quickstart
     assert "GET /api/route-packages/{package_id}/trial-runs" in quickstart
     assert "route_package_service_error" in quickstart
-    assert "stale_claimed_lease_count" in quickstart
+    assert "stale_claimed_claim_count" in quickstart
     assert "route_package_status_counts" in quickstart
     assert "route_package_trial_runs" in quickstart
     assert "frontier_decision_audits" in quickstart

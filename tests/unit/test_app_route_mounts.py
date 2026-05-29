@@ -39,7 +39,7 @@ def test_health_status_ok_when_background_maintenance_has_no_current_errors() ->
     service = _FakeBackgroundMaintenanceService(
         {
             "enabled": True,
-            "lease_reclaim": _background_task_snapshot(name="lease_reclaim"),
+            "claim_reclaim": _background_task_snapshot(name="claim_reclaim"),
             "ready_queue_sync": _background_task_snapshot(name="ready_queue_sync"),
             "branch_yield_recompute": _background_task_snapshot(name="branch_yield_recompute"),
             "generated_site_crawler_schedule_enqueue": _background_task_snapshot(
@@ -66,7 +66,7 @@ def test_health_status_degraded_when_background_maintenance_has_current_error() 
     service = _FakeBackgroundMaintenanceService(
         {
             "enabled": True,
-            "lease_reclaim": _background_task_snapshot(name="lease_reclaim"),
+            "claim_reclaim": _background_task_snapshot(name="claim_reclaim"),
             "ready_queue_sync": _background_task_snapshot(name="ready_queue_sync"),
             "branch_yield_recompute": _background_task_snapshot(
                 name="branch_yield_recompute",
@@ -101,8 +101,8 @@ def test_health_includes_low_cardinality_operations_profile_without_raw_runtime_
     service = _FakeBackgroundMaintenanceService(
         {
             "enabled": True,
-            "lease_reclaim": _background_task_snapshot(
-                name="lease_reclaim",
+            "claim_reclaim": _background_task_snapshot(
+                name="claim_reclaim",
                 last_error="RuntimeError: failed https://secret.example/private/path\nstack",
             ),
             "ready_queue_sync": _background_task_snapshot(name="ready_queue_sync"),
@@ -188,7 +188,8 @@ def test_app_routes_include_router_domains_frontier_generated_executions_overvie
     assert '/api/frontier/scope-profile' in paths
     assert '/api/frontier/crawl-trap-pressure-profile' in paths
     assert '/api/frontier/generate-readiness-profile' in paths
-    assert '/api/frontier/lease-health-profile' in paths
+    assert '/api/frontier/ready-queue/claim-markers/health-profile' in paths
+    assert '/api/frontier/lease-health-profile' not in paths
     assert '/api/frontier/cardinality-observation-profile' in paths
     assert '/api/frontier/seen-filter-observation-profile' in paths
     assert '/api/frontier/tiered-seen-filter-plan' in paths
@@ -203,13 +204,13 @@ def test_app_routes_include_router_domains_frontier_generated_executions_overvie
     assert '/api/frontier/ready-queue/lag-prometheus-metrics' in paths
     assert '/api/frontier/ready-queue/lag-prometheus-alert-rules' in paths
     assert '/api/frontier/ready-queue/lag-webhook-payload-profile' in paths
-    assert '/api/frontier/ready-queue/lag-notification-enqueue-preview' in paths
-    assert '/api/frontier/ready-queue/lag-notifications-enqueue' in paths
-    assert '/api/frontier/ready-queue/lag-notification-queue-profile' in paths
-    assert '/api/frontier/ready-queue/lag-notification-claim-next' in paths
-    assert '/api/frontier/ready-queue/lag-notifications/{notification_id}/delivery-result' in paths
-    assert '/api/frontier/ready-queue/lag-notification-reclaim-expired' in paths
-    assert '/api/frontier/ready-queue/lag-notification-worker-tick' in paths
+    assert '/api/frontier/ready-queue/lag-notification-enqueue-preview' not in paths
+    assert '/api/frontier/ready-queue/lag-notifications-enqueue' not in paths
+    assert '/api/frontier/ready-queue/lag-notification-queue-profile' not in paths
+    assert '/api/frontier/ready-queue/lag-notification-claim-next' not in paths
+    assert '/api/frontier/ready-queue/lag-notifications/{notification_id}/delivery-result' not in paths
+    assert '/api/frontier/ready-queue/lag-notification-reclaim-expired' not in paths
+    assert '/api/frontier/ready-queue/lag-notification-worker-tick' not in paths
     assert '/api/frontier/ready-queue/claim-pressure-profile' in paths
     assert '/api/frontier/ready-queue/worker-commit-profile' in paths
     assert '/api/frontier/ready-queue/reconcile' in paths
@@ -226,13 +227,13 @@ def test_app_routes_include_router_domains_frontier_generated_executions_overvie
     assert '/api/frontier/worker-leases/liveness-prometheus-metrics' in paths
     assert '/api/frontier/worker-leases/liveness-prometheus-alert-rules' in paths
     assert '/api/frontier/worker-leases/liveness-webhook-payload-profile' in paths
-    assert '/api/frontier/worker-leases/liveness-notification-enqueue-preview' in paths
-    assert '/api/frontier/worker-leases/liveness-notifications-enqueue' in paths
-    assert '/api/frontier/worker-leases/liveness-notification-queue-profile' in paths
-    assert '/api/frontier/worker-leases/liveness-notification-claim-next' in paths
-    assert '/api/frontier/worker-leases/liveness-notifications/{notification_id}/delivery-result' in paths
-    assert '/api/frontier/worker-leases/liveness-notification-reclaim-expired' in paths
-    assert '/api/frontier/worker-leases/liveness-notification-worker-tick' in paths
+    assert '/api/frontier/worker-leases/liveness-notification-enqueue-preview' not in paths
+    assert '/api/frontier/worker-leases/liveness-notifications-enqueue' not in paths
+    assert '/api/frontier/worker-leases/liveness-notification-queue-profile' not in paths
+    assert '/api/frontier/worker-leases/liveness-notification-claim-next' not in paths
+    assert '/api/frontier/worker-leases/liveness-notifications/{notification_id}/delivery-result' not in paths
+    assert '/api/frontier/worker-leases/liveness-notification-reclaim-expired' not in paths
+    assert '/api/frontier/worker-leases/liveness-notification-worker-tick' not in paths
     assert '/api/frontier/worker-leases/{shard_id}/renew' in paths
     assert '/api/frontier/worker-tick' in paths
     assert '/api/frontier/host-budgets/{budget_id}/policy' in paths
@@ -241,10 +242,10 @@ def test_app_routes_include_router_domains_frontier_generated_executions_overvie
     assert '/api/frontier/strategy-comparison' in paths
     assert '/api/frontier/strategy-versions/{strategy_version_id}/activate' in paths
     assert '/api/frontier/learning-events' in paths
-    assert '/api/frontier/decision-audits' in paths
-    assert '/api/frontier/leases' in paths
-    assert '/api/frontier/leases/expire-stale' in paths
-    assert '/api/frontier/leases/{lease_id}/renew' in paths
+    assert '/api/frontier/attempt-decision-evidence' in paths
+    assert '/api/frontier/ready-queue/claim-markers' in paths
+    assert '/api/frontier/ready-queue/reclaim-expired-claims' in paths
+    assert '/api/frontier/ready-queue/claim-markers/{claim_marker_id}/renew' in paths
     assert '/api/frontier/{frontier_id}/retry' in paths
     assert '/api/frontier/{frontier_id}/revisit' in paths
     assert '/api/frontier/{frontier_id}/retire' in paths
@@ -307,12 +308,12 @@ def test_app_routes_include_router_domains_frontier_generated_executions_overvie
     assert '/api/generated-scripts/site-crawlers/payload-quality-prometheus-metrics' in paths
     assert '/api/generated-scripts/site-crawlers/payload-quality-prometheus-alert-rules' in paths
     assert '/api/generated-scripts/site-crawlers/payload-quality-webhook-payload-profile' in paths
-    assert '/api/generated-scripts/site-crawlers/payload-quality-alert-notifications-enqueue' in paths
-    assert '/api/generated-scripts/site-crawlers/payload-quality-alert-notification-queue-profile' in paths
-    assert '/api/generated-scripts/site-crawlers/payload-quality-alert-notification-queue-alert-profile' in paths
-    assert '/api/generated-scripts/site-crawlers/payload-quality-alert-notification-claim-next' in paths
-    assert '/api/generated-scripts/site-crawlers/payload-quality-alert-notification-reclaim-expired' in paths
-    assert '/api/generated-scripts/site-crawlers/payload-quality-alert-notifications/{notification_id}/delivery-result' in paths
+    assert '/api/generated-scripts/site-crawlers/payload-quality-alert-notifications-enqueue' not in paths
+    assert '/api/generated-scripts/site-crawlers/payload-quality-alert-notification-queue-profile' not in paths
+    assert '/api/generated-scripts/site-crawlers/payload-quality-alert-notification-queue-alert-profile' not in paths
+    assert '/api/generated-scripts/site-crawlers/payload-quality-alert-notification-claim-next' not in paths
+    assert '/api/generated-scripts/site-crawlers/payload-quality-alert-notification-reclaim-expired' not in paths
+    assert '/api/generated-scripts/site-crawlers/payload-quality-alert-notifications/{notification_id}/delivery-result' not in paths
     assert '/api/generated-scripts/site-crawlers/payload-selector-drift-repair-profile' in paths
     assert '/api/generated-scripts/site-crawlers/{crawler_id}/selector-drift-repair-requests' in paths
     assert '/api/generated-scripts/site-crawlers/selector-drift-repair-requests/{request_id}/process-claimed' in paths
@@ -393,6 +394,7 @@ def test_app_routes_include_router_domains_frontier_generated_executions_overvie
     assert '/api/search/work-item-prometheus-metrics' in paths
     assert '/api/search/work-item-prometheus-alert-rules' in paths
     assert '/api/search/work-item-runbook-profile' in paths
+    assert '/api/search/work-item-alert-notification-queue-profile' not in paths
     assert '/api/search/coverage-repair-enqueue-sweep' in paths
     assert '/api/search/work-item-reclaim' in paths
     assert '/api/captures/payload-dedupe-plan' in paths

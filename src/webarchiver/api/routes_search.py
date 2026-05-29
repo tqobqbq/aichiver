@@ -24,7 +24,6 @@ from webarchiver.search.indexing import (
     record_search_index_worker_fleet_target,
     search_index_worker_fleet_recommendation_profile,
     search_index_worker_fleet_target_profile,
-    search_index_alert_notification_queue_profile,
     search_index_worker_lease_liveness_profile,
     search_index_work_item_prometheus_alert_rules,
     search_index_work_item_prometheus_metrics,
@@ -616,22 +615,6 @@ def search_work_item_runbook_profile(
             limit=limit,
             expiring_soon_seconds=expiring_soon_seconds,
             heartbeat_stale_after_seconds=heartbeat_stale_after_seconds,
-        )
-    except ValueError as exc:
-        raise HTTPException(status_code=400, detail=str(exc)) from exc
-
-
-@router.get("/work-item-alert-notification-queue-profile")
-def search_work_item_alert_notification_queue_profile(
-    limit: int = 100,
-    target_key: str | None = None,
-    db: Session = Depends(db_session),
-) -> dict[str, object]:
-    try:
-        return search_index_alert_notification_queue_profile(
-            db,
-            limit=limit,
-            target_key=target_key,
         )
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc

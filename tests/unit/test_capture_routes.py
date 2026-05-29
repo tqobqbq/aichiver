@@ -745,9 +745,9 @@ def test_preservation_event_log_capacity_plan_route_rejects_invalid_inputs() -> 
     raise AssertionError("expected HTTPException")
 
 
-def test_preservation_event_log_record_route_writes_compact_event() -> None:
+def test_preservation_event_log_record_route_returns_removed_ledger_evidence() -> None:
     db = MagicMock()
-    expected = {"profile": "premis-inspired-compact-preservation-event-log-write-v1"}
+    expected = {"profile": "premis-inspired-compact-preservation-event-log-removed-v1"}
 
     with patch(
         "webarchiver.api.routes_captures.record_capture_preservation_event",

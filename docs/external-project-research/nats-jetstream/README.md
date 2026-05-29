@@ -23,7 +23,7 @@ JetStream 是 NATS 内置的 streaming subsystem，单二进制即可提供 Kafk
 
 - **Work queue stream**：`STREAM frontier-fetch RETENTION workqueue` 中的消息被任一 consumer ack 后立即删除；这是 SQS / pgmq 语义在 NATS 里的实现。
 - **Stream subjects**：消息按 subject 路由（`frontier.fetch.host.<apex_id>`）；不同 subject 可以走不同 consumer group。WebArchiver 可以按 apex 分发 fetch 任务，让 per-host consumer 自然成为 owner。
-- **Ack wait + max deliver**：消费者必须在 `AckWait`（visibility timeout）内 ack；超时消息自动重发，达到 `MaxDeliver` 后进入 DLQ stream。和 WebArchiver `frontier_leases` 的 visibility timeout 模型一致。
+- **Ack wait + max deliver**：消费者必须在 `AckWait`（visibility timeout）内 ack；超时消息自动重发，达到 `MaxDeliver` 后进入 DLQ stream。和 WebArchiver ready-row claim marker 的 visibility timeout 模型一致。
 - **Consumer pending / lag view**：JetStream consumer 视角会把 ack pending、redelivery 和待消费 backlog 作为 operator 观察面。WebArchiver 可借鉴这个 shape，为 Postgres hot queue 暴露 compact lag profile，但不把它误报成精确 queue depth 或 worker liveness。
 - **KV store**：`nats kv add frontier-host-state --history=10 --ttl=24h` 提供版本化、TTL、watch 的 KV；适合 worker shard lease、robots cache、host token bucket。
 - **Object store**：`nats object add capture-staging --max-bytes=10gb` 提供 chunked 大 blob 存储；适合 trial run artifact 临时 buffer。
@@ -33,7 +33,7 @@ JetStream 是 NATS 内置的 streaming subsystem，单二进制即可提供 Kafk
 ## 与 WebArchiver 的差异
 
 - WebArchiver 当前 frontier state、lease、attempt 都在 Postgres 中；JetStream 是事件流，不能替代 SQL state machine。引入 JetStream 应作为"派发层"，state truth 仍在 Postgres。
-- JetStream 是 at-least-once；exactly-once 需要应用层 idempotency key。WebArchiver 已经有 `frontier_lease_attempt_url` 作为 commit key，可以直接用作 JetStream message dedup key (`Nats-Msg-Id` header)。
+- JetStream 是 at-least-once；exactly-once 需要应用层 idempotency key。WebArchiver 已经有 `claim_marker_attempt_url` 作为 commit key，可以直接用作 JetStream message dedup key (`Nats-Msg-Id` header)。
 - JetStream 的 KV store 不支持复杂查询（只有 get/put/delete/watch）；不能替代 `host_budget_states`、`topic_frontier_states` 这种需要范围扫描 / 条件 update 的表。
 - JetStream binary 是 Go；运维需要单独学习 NATS CLI / monitor。
 

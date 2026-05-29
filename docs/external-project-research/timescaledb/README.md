@@ -9,7 +9,7 @@
 
 ## 为什么纳入
 
-WebArchiver 的 `frontier_attempts`、`frontier_decision_audits`、`capture_search_documents`、`topic_link_observations`、`discovery_observations` 都是 append-heavy、按时间访问、查询窗口集中在最近 N 小时/N 天的表。在 10^11 capture 规模下，这些表需要：
+WebArchiver 的 `frontier_attempts`、`capture_search_documents`、`topic_link_observations`、`discovery_observations` 都是 append-heavy、按时间访问、查询窗口集中在最近 N 小时/N 天的表；decision audit 现在嵌入 `frontier_attempts.result_json.frontier_decision_audit`。在 10^11 capture 规模下，这些表需要：
 
 - 时间分区（避免单表 B-tree 退化）
 - 老分区压缩（10x-100x 空间节约）
@@ -22,7 +22,7 @@ TimescaleDB 把这四件事打包成 hypertable + retention policy + compression
 
 - **Hypertable**：`SELECT create_hypertable('frontier_attempts', 'created_at', chunk_time_interval => INTERVAL '1 day')` 把表自动按 day 分块，每个 chunk 是独立 PG 表，查询时 planner 做 chunk pruning。
 - **Compression policy**：`SELECT add_compression_policy('frontier_attempts', INTERVAL '7 days')` 把超过 7 天的 chunk 自动用 columnar compression（gorilla / simple-8b / dictionary）压缩，典型节省 10-20x 空间。压缩后 chunk 仍可读，但不可 UPDATE。
-- **Retention policy**：`SELECT add_retention_policy('frontier_decision_audits', INTERVAL '90 days')` 自动 drop 老 chunk，避免人工 archive job。
+- **Retention policy**：`SELECT add_retention_policy('frontier_attempts', INTERVAL '90 days')` 自动 drop 老 chunk，避免人工 archive job。
 - **Continuous aggregate**：`CREATE MATERIALIZED VIEW host_attempt_hourly_v1 WITH (timescaledb.continuous) AS SELECT time_bucket('1 hour', created_at) AS hour, apex_domain_id, count(*) FILTER (...), ...` 自动增量刷新；hour 级 host stats 不再需要按 attempts 表全表 group by。
 - **Real-time aggregate**：continuous aggregate 默认 union 最新（未物化的）数据，所以最新 hour 的统计也是准确的。
 - **Reorder policy**：把 hot chunk 按 `(apex_domain_id, created_at DESC)` 重排，让最常见的 "本 host 最近 attempts" query 变成顺序读。
@@ -45,7 +45,7 @@ TimescaleDB 把这四件事打包成 hypertable + retention policy + compression
 
 1. 在 staging 环境装 TimescaleDB extension，把 `frontier_attempts` 转成 hypertable（`chunk_time_interval => '1 day'`），测试老 chunk 自动压缩后的查询性能。
 2. 把 `host_attempt_hourly_v1`、`topic_label_daily_v1`、`scorer_version_daily_kpi_v1` 实现为 continuous aggregate，scorecard endpoint 改读这些视图。
-3. 把 `add_retention_policy` 设置为 `frontier_decision_audits` 90 天、`topic_link_observations` 180 天，把人工 archive 移除。
+3. 把 `add_retention_policy` 设置为 `frontier_attempts` 90 天、`topic_link_observations` 180 天，把人工 archive 移除。
 4. 评估 Citus + TimescaleDB 二选一：Citus 提供水平 sharding，TimescaleDB 提供时间分区 + 压缩。如果优先 sharding，则 TimescaleDB 让步；如果优先压缩 + 时间分区，TimescaleDB 优先，Citus 仅作为远期目标。
 
 ## 参考资料

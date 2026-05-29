@@ -27,14 +27,14 @@ Generated crawler 自动化也需要同一类身份边界：Temporal schedules �
 
 - Temporal 是完整 durable workflow runtime；WebArchiver 当前只是应用内 frontier service。
 - Temporal 的 heartbeat 与 retry 由服务端 runtime 管理；WebArchiver 当前新增的是手动 lease renewal endpoint，不是后台 heartbeat loop。
-- Temporal 可在 workflow history 中记录 timeout / retry；WebArchiver 当前把 compact evidence 写入 `frontier_leases.result_json`。
+- Temporal 可在 workflow history 中记录 timeout / retry；WebArchiver 当前把 compact claim/result evidence 写入 `frontier_attempts.result_json` 和 `frontier_ready_queue.row_key_json.claim`。
 - WebArchiver 的 `generated_crawler_automation_requests` 只是 request ledger；它没有 workflow history、Schedule ID registry、ScheduleOverlapPolicy executor、workflow id conflict resolver 或 worker task queue。
 
 ## 本轮落地
 
-- 新增 `FrontierRunner.renew_frontier_lease()`，只允许 matching `lease_token` 更新 `claimed` lease 的 `expires_at`。
-- 新增 `POST /api/frontier/leases/{lease_id}/renew`。
-- renewal result 写入 `frontier_lease_renewal.profile=bullmq-temporal-inspired-lease-renewal-v1`，记录 visibility timeout、renewed/expires 时间、token requirement 和 limitations。
+- 新增 ready-row claim marker renewal primitive；service 仍由 `FrontierRunner.renew_ready_queue_claim_marker()` 背后执行，但公共入口已经收敛为 claim marker 命名。
+- 新增 `POST /api/frontier/ready-queue/claim-markers/{claim_marker_id}/renew`，只允许 matching `claim_token` 续期 `claimed` ready-row claim。
+- renewal evidence 写入 `frontier_ready_queue.row_key_json.claim.frontier_lease_renewal.profile=bullmq-temporal-inspired-lease-renewal-v1`，记录 visibility timeout、renewed/expires 时间、token requirement 和 limitations。
 - 新增 `generated_crawler_automation_requests`，用 `uq_generated_crawler_automation_requests_run_key` 把 generated crawler automation run key 变成 durable dedupe key。
 - 新增 `POST /api/generated-scripts/automation-requests?limit=20`，从 automation plan 写入 `temporal-inspired-generated-crawler-automation-request-ledger-v1` request ledger，返回 `request_status_counts`、`inserted_request_count` 和 `already_recorded_request_count`。
 - 新增 `GET /api/generated-scripts/automation-requests?limit=20&status=pending`，返回 `temporal-inspired-generated-crawler-automation-request-list-v1` read-only bounded preview，用于查看 pending / claimed 等 request status；可选 `automation_kind=schedule|sensor|repair` 会只预览对应 worker queue kind，并暴露 `automation_kind_filter`、`request_truncated`、bounded `request_status_counts` 和 `automation_kind_counts`。limitations 包含 `read_only_ledger_view`、`bounded_preview`、`not_request_claim`、`not_worker_lease`、`not_workflow_runtime`、`not_schedule_daemon`、`not_crawler_execution`、`not_persistent_cursor_store`、`not_auto_script_promotion`、`request_json_not_returned`、`raw_urls_not_returned` 和 `raw_script_source_not_returned`，不返回 `request_json`。
@@ -58,8 +58,8 @@ Generated crawler 自动化也需要同一类身份边界：Temporal schedules �
 ## 后续建议
 
 1. 真实 worker runtime 应把 renewal 从手动 endpoint 升级为 worker heartbeat loop，并记录 worker id、stage name 和 compact progress details。
-2. 抓取结果提交前应校验 lease token / attempt id / idempotency key，避免 expired worker 后续提交覆盖 retry worker 的结果。
-3. 如果 route package trial 或 browser capture 会长期运行，应把 progress details 接入 `frontier_lease_renewal` 或新的 attempt progress event。
+2. 抓取结果提交前应校验 claim token / attempt id / idempotency key，避免 expired worker 后续提交覆盖 retry worker 的结果。
+3. 如果 route package trial 或 browser capture 会长期运行，应把 progress details 接入 ready-row claim renewal evidence 或新的 attempt progress event。
 4. Generated crawler worker 后续应消费 `generated_crawler_automation_requests` 的 pending rows，并在真正执行前定义 ScheduleOverlapPolicy-like overlap handling、workflow id conflict policy 和 cursor advance protocol。
 
 ## 参考资料

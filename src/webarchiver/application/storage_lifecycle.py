@@ -8,21 +8,17 @@ import io
 import json
 import math
 import re
-import secrets
+from types import SimpleNamespace
 from typing import Protocol
 
 from sqlalchemy.orm import Session
 
+from webarchiver.application.work_queue_lifecycle import (
+    claim_expires_at as _work_queue_claim_expires_at,
+    validate_retry_delay_seconds as _validate_work_queue_retry_delay_seconds,
+    validate_visibility_timeout_seconds as _validate_work_queue_visibility_timeout_seconds,
+)
 from webarchiver.db.models import (
-    ArtifactStorageBillingReconciliation,
-    ArtifactStorageCostAllocation,
-    ArtifactStorageCostAllocationRule,
-    ArtifactStorageDeletionApproval,
-    ArtifactStorageFixityResult,
-    ArtifactStorageFixityWorkItem,
-    ArtifactStorageInventoryManifestRun,
-    ArtifactStorageInvoiceLineSummary,
-    ArtifactStoragePriceVersion,
     GeneratedSiteCrawlerPayload,
     GetArtifact,
     PendingNetworkResponse,
@@ -466,68 +462,30 @@ def enqueue_artifact_storage_payload_fixity_work_items(
     )
     sample_day = _ledger_text(sample_profile.get("sample_day"), max_length=10)
     due_at = _normalize_queue_due_at(next_attempt_at)
-    prepared_rows: list[tuple[str, dict[str, object]]] = []
     for row in rows:
         if not isinstance(row, dict):
             raise ValueError("sample_profile.sample_rows must contain dict rows")
-        prepared_rows.append((_payload_fixity_work_queue_key(sample_profile, row), row))
-
-    existing_queue_keys = _existing_fixity_work_queue_keys(db, [queue_key for queue_key, _ in prepared_rows])
-    queued_queue_keys = set(existing_queue_keys)
-    status_counts: dict[str, int] = {"pending": 0, "already_queued": 0}
-    enqueued_work_item_count = 0
-    skipped_existing_count = 0
-    for index, (queue_key, row) in enumerate(prepared_rows):
-        if queue_key in queued_queue_keys:
-            skipped_existing_count += 1
-            status_counts["already_queued"] += 1
-            continue
-        artifact_kind = _ledger_text(row.get("artifact_kind"), max_length=16, default="unknown")
-        artifact_id = _ledger_int(row.get("artifact_id"))
-        if artifact_id is None:
+        if _ledger_int(row.get("artifact_id")) is None:
             raise ValueError("sample row artifact_id must be an integer")
-        item = ArtifactStorageFixityWorkItem(
-            queue_key=queue_key,
-            enqueue_run_id=normalized_enqueue_run_id,
-            enqueue_worker_id=normalized_worker_id,
-            source_profile=str(sample_profile.get("profile")),
-            sample_day=sample_day,
-            artifact_kind=artifact_kind,
-            artifact_id=artifact_id,
-            expected_digest_prefix=_ledger_text(row.get("payload_digest_prefix"), max_length=64),
-            expected_content_length_bucket=_ledger_text(row.get("content_length_bucket"), max_length=32),
-            content_type_bucket=_ledger_text(row.get("content_type_bucket"), max_length=64),
-            sample_score_bucket=_ledger_text(row.get("sample_score_bucket"), max_length=32),
-            status="pending",
-            attempt_count=0,
-            max_attempts=max_attempts,
-            next_attempt_at=due_at,
-            claimed_by=None,
-            claim_token_hash=None,
-            lease_expires_at=None,
-            last_result_status=None,
-            last_error_kind=None,
-            work_item_json=_compact_fixity_work_item_metadata(row, row_index=index),
-        )
-        db.add(item)
-        queued_queue_keys.add(queue_key)
-        enqueued_work_item_count += 1
-        status_counts["pending"] += 1
-    if enqueued_work_item_count:
-        db.flush()
     return {
         "profile": "artifact-storage-payload-fixity-work-queue-enqueue-v1",
+        "source": "removed_artifact_storage_fixity_work_item_queue",
         "source_profile": sample_profile.get("profile"),
-        "work_item_table": "artifact_storage_fixity_work_items",
+        "work_item_table": None,
+        "removed_table": "artifact_storage_fixity_work_items",
+        "removed_ledger_table_query": False,
         "enqueue_run_id": normalized_enqueue_run_id,
         "worker_id": normalized_worker_id,
         "sample_day": sample_day,
+        "next_attempt_at": due_at.isoformat(),
         "input_sample_row_count": len(rows),
-        "enqueued_work_item_count": enqueued_work_item_count,
-        "skipped_existing_work_item_count": skipped_existing_count,
-        "work_item_status_counts": status_counts,
+        "enqueued_work_item_count": 0,
+        "skipped_existing_work_item_count": 0,
+        "work_item_status_counts": {"skipped_removed_ledger": len(rows)},
+        "enqueue_status": "not_persisted_removed_ledger",
         "execution_policy": {
-            "durable_work_queue_write": True,
+            "durable_work_queue_write": False,
+            "removed_ledger_table_query": False,
             "payload_bytes_read": False,
             "payload_bytes_stored": False,
             "raw_urls_stored": False,
@@ -536,7 +494,9 @@ def enqueue_artifact_storage_payload_fixity_work_items(
             "delete_execution": False,
         },
         "limitations": [
-            "durable_work_queue_enqueue_only",
+            "artifact_storage_fixity_work_item_ledger_removed",
+            "no_persisted_fixity_work_item_rows",
+            "fixity_work_queue_enqueue_skipped_removed_ledger",
             "bounded_sample_rows_only",
             "not_payload_fixity_queue_consumer",
             "not_repair_executor",
@@ -558,65 +518,16 @@ def claim_next_artifact_storage_payload_fixity_work_item(
     now: datetime | None = None,
 ) -> dict[str, object]:
     normalized_worker_id = _required_fixity_worker_id(worker_id)
-    timeout_seconds = _bounded_fixity_visibility_timeout_seconds(visibility_timeout_seconds)
+    timeout_seconds = _validate_work_queue_visibility_timeout_seconds(visibility_timeout_seconds)
     claim_now = now or datetime.now(timezone.utc)
-    claim_expires_at = claim_now + timedelta(seconds=timeout_seconds)
-    rows = (
-        db.query(ArtifactStorageFixityWorkItem)
-        .filter(
-            ArtifactStorageFixityWorkItem.status == "pending",
-            ArtifactStorageFixityWorkItem.next_attempt_at <= claim_now,
-            ArtifactStorageFixityWorkItem.attempt_count < ArtifactStorageFixityWorkItem.max_attempts,
-        )
-        .order_by(ArtifactStorageFixityWorkItem.next_attempt_at.asc(), ArtifactStorageFixityWorkItem.id.asc())
-        .with_for_update(skip_locked=True)
-        .limit(1)
-        .all()
-    )
-    row = rows[0] if rows else None
-    if row is None:
-        return _fixity_work_item_claim_next_response(
-            row=None,
-            claim_next_result="no_pending_work_item",
-            worker_id=normalized_worker_id,
-            visibility_timeout_seconds=timeout_seconds,
-            claim_token=None,
-            claim_token_hash_prefix=None,
-            claimed_at=claim_now,
-            lease_expires_at=claim_expires_at,
-        )
-
-    claim_token = secrets.token_urlsafe(32)
-    claim_token_hash = hashlib.sha256(claim_token.encode("utf-8")).hexdigest()
-    claim_token_hash_prefix = claim_token_hash[:16]
-    attempt_count = (_ledger_int(getattr(row, "attempt_count", None), default=0) or 0) + 1
-    row.status = "claimed"
-    row.claimed_by = normalized_worker_id
-    row.claim_token_hash = claim_token_hash
-    row.lease_expires_at = claim_expires_at
-    row.attempt_count = attempt_count
-    row.work_item_json = _fixity_work_item_metadata_with_event(
-        getattr(row, "work_item_json", None),
-        event_name="last_claim",
-        event_metadata={
-            "profile": "artifact-storage-payload-fixity-work-item-claim-metadata-v1",
-            "worker_id": normalized_worker_id,
-            "claimed_at": claim_now.isoformat(),
-            "lease_expires_at": claim_expires_at.isoformat(),
-            "visibility_timeout_seconds": timeout_seconds,
-            "claim_token_hash_prefix": claim_token_hash_prefix,
-            "attempt_count": attempt_count,
-            "execution_policy": {"payload_bytes_read": False},
-        },
-    )
-    db.flush()
+    claim_expires_at = _work_queue_claim_expires_at(claim_now, timeout_seconds)
     return _fixity_work_item_claim_next_response(
-        row=row,
-        claim_next_result="claimed",
+        row=None,
+        claim_next_result="skipped_removed_ledger",
         worker_id=normalized_worker_id,
         visibility_timeout_seconds=timeout_seconds,
-        claim_token=claim_token,
-        claim_token_hash_prefix=claim_token_hash_prefix,
+        claim_token=None,
+        claim_token_hash_prefix=None,
         claimed_at=claim_now,
         lease_expires_at=claim_expires_at,
     )
@@ -637,90 +548,15 @@ def complete_artifact_storage_payload_fixity_work_item(
     normalized_worker_id = _required_fixity_worker_id(worker_id)
     normalized_claim_token = _required_fixity_claim_token(claim_token)
     normalized_completion_status = _required_fixity_completion_status(completion_status)
-    retry_delay = _bounded_fixity_retry_delay_seconds(retry_delay_seconds)
+    retry_delay = _validate_work_queue_retry_delay_seconds(retry_delay_seconds)
     completed_at = now or datetime.now(timezone.utc)
-    row = (
-        db.query(ArtifactStorageFixityWorkItem)
-        .filter(ArtifactStorageFixityWorkItem.id == int(work_item_id))
-        .with_for_update()
-        .one_or_none()
-    )
-    if row is None:
-        return _fixity_work_item_completion_response(
-            row=None,
-            completion_result="not_found",
-            worker_id=normalized_worker_id,
-            completion_status=None,
-            completed_at=completed_at,
-            claim_token_hash_prefix=None,
-        )
-
-    claim_token_hash_prefix = _claim_token_hash_prefix(getattr(row, "claim_token_hash", None))
-    completion_guard_result = _fixity_work_item_completion_guard(
-        row,
-        worker_id=normalized_worker_id,
-        claim_token=normalized_claim_token,
-        now=completed_at,
-    )
-    if completion_guard_result is not None:
-        return _fixity_work_item_completion_response(
-            row=row,
-            completion_result=completion_guard_result,
-            worker_id=normalized_worker_id,
-            completion_status=None,
-            completed_at=completed_at,
-            claim_token_hash_prefix=claim_token_hash_prefix,
-        )
-
-    compact_result_status = _ledger_text(result_status, max_length=32) or normalized_completion_status
-    compact_error_kind = _ledger_text(error_kind, max_length=120)
-    next_attempt_at = completed_at
-    if normalized_completion_status == "completed":
-        next_status = "completed"
-    elif normalized_completion_status == "failed":
-        next_status = "failed"
-    else:
-        max_attempts = _ledger_int(getattr(row, "max_attempts", None), default=3) or 3
-        attempt_count = _ledger_int(getattr(row, "attempt_count", None), default=0) or 0
-        if attempt_count >= max_attempts:
-            next_status = "failed"
-            compact_result_status = "retry_exhausted"
-        else:
-            next_status = "pending"
-            next_attempt_at = completed_at + timedelta(seconds=retry_delay)
-
-    row.status = next_status
-    row.claimed_by = None
-    row.claim_token_hash = None
-    row.lease_expires_at = None
-    row.next_attempt_at = next_attempt_at
-    row.last_result_status = compact_result_status
-    row.last_error_kind = compact_error_kind
-    row.work_item_json = _fixity_work_item_metadata_with_event(
-        getattr(row, "work_item_json", None),
-        event_name="last_completion",
-        event_metadata={
-            "profile": "artifact-storage-payload-fixity-work-item-completion-metadata-v1",
-            "worker_id": normalized_worker_id,
-            "completion_status": normalized_completion_status,
-            "next_status": next_status,
-            "completed_at": completed_at.isoformat(),
-            "next_attempt_at": next_attempt_at.isoformat(),
-            "claim_token_hash_prefix": claim_token_hash_prefix,
-            "result_status": compact_result_status,
-            "error_kind": compact_error_kind,
-            "attempt_count": _ledger_int(getattr(row, "attempt_count", None), default=0) or 0,
-            "execution_policy": {"payload_bytes_read": False},
-        },
-    )
-    db.flush()
     return _fixity_work_item_completion_response(
-        row=row,
-        completion_result=next_status,
+        row=None,
+        completion_result="skipped_removed_ledger",
         worker_id=normalized_worker_id,
         completion_status=normalized_completion_status,
         completed_at=completed_at,
-        claim_token_hash_prefix=claim_token_hash_prefix,
+        claim_token_hash_prefix=None,
     )
 
 
@@ -735,73 +571,17 @@ def renew_artifact_storage_payload_fixity_work_item_claim(
 ) -> dict[str, object]:
     normalized_worker_id = _required_fixity_worker_id(worker_id)
     normalized_claim_token = _required_fixity_claim_token(claim_token)
-    timeout_seconds = _bounded_fixity_visibility_timeout_seconds(visibility_timeout_seconds)
+    timeout_seconds = _validate_work_queue_visibility_timeout_seconds(visibility_timeout_seconds)
     renewed_at = now or datetime.now(timezone.utc)
-    next_lease_expires_at = renewed_at + timedelta(seconds=timeout_seconds)
-    row = (
-        db.query(ArtifactStorageFixityWorkItem)
-        .filter(ArtifactStorageFixityWorkItem.id == int(work_item_id))
-        .with_for_update()
-        .one_or_none()
-    )
-    if row is None:
-        return _fixity_work_item_renewal_response(
-            row=None,
-            renewal_result="not_found",
-            worker_id=normalized_worker_id,
-            visibility_timeout_seconds=timeout_seconds,
-            renewed_at=renewed_at,
-            lease_expires_at=None,
-            claim_token_hash_prefix=None,
-        )
-
-    claim_token_hash_prefix = _claim_token_hash_prefix(getattr(row, "claim_token_hash", None))
-    guard_result = _fixity_work_item_completion_guard(
-        row,
-        worker_id=normalized_worker_id,
-        claim_token=normalized_claim_token,
-        now=renewed_at,
-    )
-    if guard_result is not None:
-        return _fixity_work_item_renewal_response(
-            row=row,
-            renewal_result=guard_result,
-            worker_id=normalized_worker_id,
-            visibility_timeout_seconds=timeout_seconds,
-            renewed_at=renewed_at,
-            lease_expires_at=getattr(row, "lease_expires_at", None),
-            claim_token_hash_prefix=claim_token_hash_prefix,
-        )
-
-    previous_lease_expires_at = getattr(row, "lease_expires_at", None)
-    row.lease_expires_at = next_lease_expires_at
-    row.work_item_json = _fixity_work_item_metadata_with_event(
-        getattr(row, "work_item_json", None),
-        event_name="last_renewal",
-        event_metadata={
-            "profile": "artifact-storage-payload-fixity-work-item-renewal-metadata-v1",
-            "worker_id": normalized_worker_id,
-            "renewed_at": renewed_at.isoformat(),
-            "previous_lease_expires_at": (
-                previous_lease_expires_at.isoformat()
-                if isinstance(previous_lease_expires_at, datetime)
-                else None
-            ),
-            "lease_expires_at": next_lease_expires_at.isoformat(),
-            "visibility_timeout_seconds": timeout_seconds,
-            "claim_token_hash_prefix": claim_token_hash_prefix,
-            "execution_policy": {"payload_bytes_read": False},
-        },
-    )
-    db.flush()
+    next_lease_expires_at = _work_queue_claim_expires_at(renewed_at, timeout_seconds)
     return _fixity_work_item_renewal_response(
-        row=row,
-        renewal_result="renewed",
+        row=None,
+        renewal_result="skipped_removed_ledger",
         worker_id=normalized_worker_id,
         visibility_timeout_seconds=timeout_seconds,
         renewed_at=renewed_at,
         lease_expires_at=next_lease_expires_at,
-        claim_token_hash_prefix=claim_token_hash_prefix,
+        claim_token_hash_prefix=None,
     )
 
 
@@ -820,70 +600,14 @@ def heartbeat_artifact_storage_payload_fixity_work_item(
     normalized_worker_stage = _required_fixity_worker_stage(worker_stage)
     compact_progress = _compact_fixity_progress_summary(progress_summary)
     heartbeat_at = now or datetime.now(timezone.utc)
-    row = (
-        db.query(ArtifactStorageFixityWorkItem)
-        .filter(ArtifactStorageFixityWorkItem.id == int(work_item_id))
-        .with_for_update()
-        .one_or_none()
-    )
-    if row is None:
-        return _fixity_work_item_heartbeat_response(
-            row=None,
-            heartbeat_result="not_found",
-            worker_id=normalized_worker_id,
-            worker_stage=normalized_worker_stage,
-            heartbeat_at=heartbeat_at,
-            progress_summary=compact_progress,
-            claim_token_hash_prefix=None,
-        )
-
-    claim_token_hash_prefix = _claim_token_hash_prefix(getattr(row, "claim_token_hash", None))
-    guard_result = _fixity_work_item_completion_guard(
-        row,
-        worker_id=normalized_worker_id,
-        claim_token=normalized_claim_token,
-        now=heartbeat_at,
-    )
-    if guard_result is not None:
-        return _fixity_work_item_heartbeat_response(
-            row=row,
-            heartbeat_result=guard_result,
-            worker_id=normalized_worker_id,
-            worker_stage=normalized_worker_stage,
-            heartbeat_at=heartbeat_at,
-            progress_summary=compact_progress,
-            claim_token_hash_prefix=claim_token_hash_prefix,
-        )
-
-    row.work_item_json = _fixity_work_item_metadata_with_event(
-        getattr(row, "work_item_json", None),
-        event_name="last_heartbeat",
-        event_metadata={
-            "profile": "artifact-storage-payload-fixity-work-item-heartbeat-metadata-v1",
-            "worker_id": normalized_worker_id,
-            "worker_stage": normalized_worker_stage,
-            "heartbeat_at": heartbeat_at.isoformat(),
-            "lease_expires_at": (
-                row.lease_expires_at.isoformat() if isinstance(getattr(row, "lease_expires_at", None), datetime) else None
-            ),
-            "claim_token_hash_prefix": claim_token_hash_prefix,
-            "progress_summary": compact_progress,
-            "execution_policy": {
-                "heartbeat_only": True,
-                "payload_bytes_read": False,
-                "lease_renewal": False,
-            },
-        },
-    )
-    db.flush()
     return _fixity_work_item_heartbeat_response(
-        row=row,
-        heartbeat_result="recorded",
+        row=None,
+        heartbeat_result="skipped_removed_ledger",
         worker_id=normalized_worker_id,
         worker_stage=normalized_worker_stage,
         heartbeat_at=heartbeat_at,
         progress_summary=compact_progress,
-        claim_token_hash_prefix=claim_token_hash_prefix,
+        claim_token_hash_prefix=None,
     )
 
 
@@ -899,77 +623,27 @@ def artifact_storage_payload_fixity_work_item_liveness_profile(
     if isinstance(limit, bool) or limit < 1 or limit > 10_000:
         raise ValueError("limit must be between 1 and 10000")
     observed_at = now or datetime.now(timezone.utc)
-    rows = (
-        db.query(ArtifactStorageFixityWorkItem)
-        .filter(ArtifactStorageFixityWorkItem.status == "claimed")
-        .order_by(ArtifactStorageFixityWorkItem.lease_expires_at.asc(), ArtifactStorageFixityWorkItem.id.asc())
-        .limit(limit)
-        .all()
-    )
-    worker_counts: dict[str, int] = {}
-    heartbeat_stage_counts: dict[str, int] = {}
-    liveness_status_counts: dict[str, int] = {
-        "active_heartbeat": 0,
-        "stale_heartbeat": 0,
-        "missing_heartbeat": 0,
-        "expired_lease": 0,
-    }
-    claimed_work_item_rows: list[dict[str, object]] = []
-    latest_heartbeat_at: datetime | None = None
-    for row in rows:
-        worker_id = _ledger_text(getattr(row, "claimed_by", None), max_length=255, default="unknown") or "unknown"
-        worker_counts[worker_id] = worker_counts.get(worker_id, 0) + 1
-        heartbeat = _fixity_work_item_last_heartbeat_metadata(row)
-        heartbeat_at = heartbeat.get("heartbeat_at") if isinstance(heartbeat, dict) else None
-        worker_stage = _ledger_text(heartbeat.get("worker_stage") if isinstance(heartbeat, dict) else None, max_length=32)
-        if worker_stage is not None:
-            heartbeat_stage_counts[worker_stage] = heartbeat_stage_counts.get(worker_stage, 0) + 1
-        lease_expired = _fixity_work_item_claim_expired(getattr(row, "lease_expires_at", None), observed_at)
-        heartbeat_age_seconds = (
-            max(0, int((observed_at - heartbeat_at).total_seconds())) if isinstance(heartbeat_at, datetime) else None
-        )
-        if lease_expired:
-            liveness_status = "expired_lease"
-        elif heartbeat_age_seconds is None:
-            liveness_status = "missing_heartbeat"
-        elif heartbeat_age_seconds > heartbeat_stale_after_seconds:
-            liveness_status = "stale_heartbeat"
-        else:
-            liveness_status = "active_heartbeat"
-        liveness_status_counts[liveness_status] = liveness_status_counts.get(liveness_status, 0) + 1
-        if isinstance(heartbeat_at, datetime) and (latest_heartbeat_at is None or heartbeat_at > latest_heartbeat_at):
-            latest_heartbeat_at = heartbeat_at
-        claimed_work_item_rows.append(
-            {
-                "work_item_id": _ledger_int(getattr(row, "id", None)),
-                "worker_id": worker_id,
-                "liveness_status": liveness_status,
-                "worker_stage": worker_stage,
-                "heartbeat_age_seconds_bucket": _seconds_age_bucket(heartbeat_age_seconds),
-                "lease_expires_at": (
-                    row.lease_expires_at.isoformat()
-                    if isinstance(getattr(row, "lease_expires_at", None), datetime)
-                    else None
-                ),
-                "heartbeat_at": heartbeat_at.isoformat() if isinstance(heartbeat_at, datetime) else None,
-                "claim_token_hash_prefix": _claim_token_hash_prefix(getattr(row, "claim_token_hash", None)),
-            }
-        )
     return {
         "profile": "artifact-storage-payload-fixity-work-item-liveness-profile-v1",
-        "source": "artifact_storage_fixity_work_items",
+        "source": "removed_artifact_storage_fixity_work_item_queue",
+        "ledger_table": None,
+        "removed_table": "artifact_storage_fixity_work_items",
+        "ledger_status": "skipped_removed_ledger",
+        "removed_ledger_table_query": False,
         "observed_at": observed_at.isoformat(),
         "heartbeat_stale_after_seconds": heartbeat_stale_after_seconds,
         "claimed_work_item_scan_limit": limit,
-        "claimed_work_item_scan_count": len(rows),
-        "claimed_work_item_truncated": len(rows) >= limit,
-        "liveness_status_counts": liveness_status_counts,
-        "worker_claim_counts": worker_counts,
-        "heartbeat_stage_counts": heartbeat_stage_counts,
-        "latest_heartbeat_at": latest_heartbeat_at.isoformat() if latest_heartbeat_at is not None else None,
-        "claimed_work_items": claimed_work_item_rows,
+        "claimed_work_item_scan_count": 0,
+        "claimed_work_item_truncated": False,
+        "liveness_status_counts": {"skipped_removed_ledger": 1},
+        "worker_claim_counts": {},
+        "heartbeat_stage_counts": {},
+        "latest_heartbeat_at": None,
+        "claimed_work_items": [],
         "execution_policy": {
             "metadata_only": True,
+            "fixity_work_item_ledger_query": False,
+            "removed_ledger_table_query": False,
             "payload_bytes_read": False,
             "lease_renewal": False,
             "reclaim_execution": False,
@@ -977,8 +651,10 @@ def artifact_storage_payload_fixity_work_item_liveness_profile(
             "delete_execution": False,
         },
         "limitations": [
+            "artifact_storage_fixity_work_item_ledger_removed",
+            "no_persisted_fixity_work_item_rows",
             "metadata_only_liveness_profile",
-            "bounded_claimed_work_item_scan",
+            "bounded_claimed_work_item_scan_skipped_removed_ledger",
             "heartbeat_metadata_only",
             "not_background_heartbeat_loop",
             "not_worker_process_probe",
@@ -1003,86 +679,28 @@ def reclaim_expired_artifact_storage_payload_fixity_work_items(
     normalized_worker_id = _required_fixity_worker_id(worker_id)
     if isinstance(limit, bool) or limit < 1 or limit > 10_000:
         raise ValueError("limit must be between 1 and 10000")
-    retry_delay = _bounded_fixity_retry_delay_seconds(retry_delay_seconds)
+    retry_delay = _validate_work_queue_retry_delay_seconds(retry_delay_seconds)
     reclaim_now = now or datetime.now(timezone.utc)
-    rows = (
-        db.query(ArtifactStorageFixityWorkItem)
-        .filter(
-            ArtifactStorageFixityWorkItem.status == "claimed",
-            ArtifactStorageFixityWorkItem.lease_expires_at <= reclaim_now,
-        )
-        .order_by(ArtifactStorageFixityWorkItem.lease_expires_at.asc(), ArtifactStorageFixityWorkItem.id.asc())
-        .with_for_update(skip_locked=True)
-        .limit(limit)
-        .all()
-    )
-    reclaimed_rows: list[dict[str, object]] = []
-    dead_lettered_rows: list[dict[str, object]] = []
-    skipped_active_lease_count = 0
-    for row in rows:
-        if _ledger_text(getattr(row, "status", None), max_length=32) != "claimed":
-            continue
-        if not _fixity_work_item_claim_expired(getattr(row, "lease_expires_at", None), reclaim_now):
-            skipped_active_lease_count += 1
-            continue
-        previous_claimed_by = _ledger_text(getattr(row, "claimed_by", None), max_length=255)
-        previous_claim_token_hash_prefix = _claim_token_hash_prefix(getattr(row, "claim_token_hash", None))
-        attempt_count = _ledger_int(getattr(row, "attempt_count", None), default=0) or 0
-        max_attempts = _ledger_int(getattr(row, "max_attempts", None), default=3) or 3
-        if attempt_count >= max_attempts:
-            next_status = "failed"
-            result_status = "claim_expired_retry_exhausted"
-            next_attempt_at = reclaim_now
-        else:
-            next_status = "pending"
-            result_status = "claim_expired_reclaimed"
-            next_attempt_at = reclaim_now + timedelta(seconds=retry_delay)
-        row.status = next_status
-        row.claimed_by = None
-        row.claim_token_hash = None
-        row.lease_expires_at = None
-        row.next_attempt_at = next_attempt_at
-        row.last_result_status = result_status
-        row.last_error_kind = "claim_expired"
-        row.work_item_json = _fixity_work_item_metadata_with_event(
-            getattr(row, "work_item_json", None),
-            event_name="last_reclaim",
-            event_metadata={
-                "profile": "artifact-storage-payload-fixity-work-item-reclaim-metadata-v1",
-                "worker_id": normalized_worker_id,
-                "previous_claimed_by": previous_claimed_by,
-                "previous_claim_token_hash_prefix": previous_claim_token_hash_prefix,
-                "reclaimed_at": reclaim_now.isoformat(),
-                "next_status": next_status,
-                "next_attempt_at": next_attempt_at.isoformat(),
-                "attempt_count": attempt_count,
-                "max_attempts": max_attempts,
-                "execution_policy": {"payload_bytes_read": False},
-            },
-        )
-        serialized = _serialize_fixity_work_item(row)
-        if next_status == "failed":
-            dead_lettered_rows.append(serialized or {})
-        else:
-            reclaimed_rows.append(serialized or {})
-    mutated_count = len(reclaimed_rows) + len(dead_lettered_rows)
-    if mutated_count:
-        db.flush()
     return {
         "profile": "artifact-storage-payload-fixity-work-item-expired-claim-reclaim-v1",
-        "source": "artifact_storage_fixity_work_items",
+        "source": "removed_artifact_storage_fixity_work_item_queue",
+        "ledger_table": None,
+        "removed_table": "artifact_storage_fixity_work_items",
+        "reclaim_status": "skipped_removed_ledger",
+        "removed_ledger_table_query": False,
         "worker_id": normalized_worker_id,
         "limit": limit,
         "retry_delay_seconds": retry_delay,
-        "expired_claim_scan_count": len(rows),
-        "reclaimed_work_item_count": len(reclaimed_rows),
-        "dead_lettered_work_item_count": len(dead_lettered_rows),
-        "skipped_active_lease_count": skipped_active_lease_count,
-        "reclaim_truncated": len(rows) >= limit,
-        "reclaimed_work_items": reclaimed_rows,
-        "dead_lettered_work_items": dead_lettered_rows,
+        "expired_claim_scan_count": 0,
+        "reclaimed_work_item_count": 0,
+        "dead_lettered_work_item_count": 0,
+        "skipped_active_lease_count": 0,
+        "reclaim_truncated": False,
+        "reclaimed_work_items": [],
+        "dead_lettered_work_items": [],
         "execution_policy": {
-            "expired_claim_reclaim": True,
+            "expired_claim_reclaim": False,
+            "removed_ledger_table_query": False,
             "payload_bytes_read": False,
             "result_ledger_write": False,
             "repair_execution": False,
@@ -1091,7 +709,9 @@ def reclaim_expired_artifact_storage_payload_fixity_work_items(
             "object_lock_verified": False,
         },
         "limitations": [
-            "bounded_expired_claim_reclaim",
+            "artifact_storage_fixity_work_item_ledger_removed",
+            "no_persisted_fixity_work_item_rows",
+            "bounded_expired_claim_reclaim_skipped_removed_ledger",
             "single_process_reclaim_tick",
             "payload_bytes_not_read",
             "not_payload_byte_verifier_runtime",
@@ -1122,105 +742,45 @@ def verify_next_artifact_storage_payload_fixity_work_item(
         raise ValueError("max_payload_bytes must be positive")
     if isinstance(digest_prefix_length, bool) or digest_prefix_length < 8 or digest_prefix_length > 64:
         raise ValueError("digest_prefix_length must be between 8 and 64")
-    retry_delay = _bounded_fixity_retry_delay_seconds(retry_delay_seconds)
     run_now = now or datetime.now(timezone.utc)
-    storage = storage or _build_storage()
-    result_ledger_writer_fn = result_ledger_writer_fn or record_artifact_storage_payload_fixity_result_ledger
     claim = claim_next_artifact_storage_payload_fixity_work_item(
         db,
         worker_id=normalized_worker_id,
         visibility_timeout_seconds=visibility_timeout_seconds,
         now=run_now,
     )
-    if claim.get("claim_next_result") != "claimed":
-        return {
-            "profile": "artifact-storage-payload-fixity-work-item-verifier-run-v1",
-            "source": "artifact_storage_fixity_work_items",
-            "worker_id": normalized_worker_id,
-            "queue_consumer_result": "idle",
-            "claim_next": _fixity_without_claim_token(claim),
-            "verification_status_counts": {},
-            "payload_bytes_read_total": 0,
-            "result_ledger_write_count": 0,
-            "execution_policy": _fixity_work_item_verifier_execution_policy(result_ledger_writer_fn),
-            "limitations": _fixity_work_item_verifier_limitations(),
-        }
-
-    claim_token = _required_fixity_claim_token(claim.get("claim_token"))
-    work_item = claim.get("work_item") if isinstance(claim.get("work_item"), dict) else {}
-    work_item_id = _ledger_int(claim.get("work_item_id"))
-    if work_item_id is None:
-        raise ValueError("claimed work item id missing")
-    heartbeat = heartbeat_artifact_storage_payload_fixity_work_item(
-        db,
-        work_item_id=work_item_id,
-        worker_id=normalized_worker_id,
-        claim_token=claim_token,
-        worker_stage="reading_payload",
-        progress_summary={
-            "work_item_id": work_item_id,
-            "artifact_kind": work_item.get("artifact_kind"),
-            "artifact_id": work_item.get("artifact_id"),
-        },
-        now=run_now,
-    )
-    verifier_row = _verify_fixity_work_item_payload(
-        db,
-        storage=storage,
-        work_item=work_item,
-        max_payload_bytes=max_payload_bytes,
-        digest_prefix_length=digest_prefix_length,
-    )
-    verifier_profile = _fixity_work_item_verifier_profile(
-        claim=claim,
-        verifier_row=verifier_row,
-        digest_prefix_length=digest_prefix_length,
-        max_payload_bytes=max_payload_bytes,
-    )
-    result_ledger = (
-        result_ledger_writer_fn(
-            db,
-            verifier_profile,
-            worker_id=normalized_worker_id,
-            run_id=f"artifact-fixity-work-item:{work_item_id}",
-        )
-        if result_ledger_writer_fn is not None
-        else None
-    )
-    completion_status = _fixity_work_item_completion_status_for_verification(verifier_row["verification_status"])
-    completion = complete_artifact_storage_payload_fixity_work_item(
-        db,
-        work_item_id=work_item_id,
-        worker_id=normalized_worker_id,
-        claim_token=claim_token,
-        completion_status=completion_status,
-        result_status=str(verifier_row["verification_status"]),
-        error_kind=verifier_row.get("error_kind") if isinstance(verifier_row.get("error_kind"), str) else None,
-        retry_delay_seconds=retry_delay,
-        now=run_now,
-    )
     return {
         "profile": "artifact-storage-payload-fixity-work-item-verifier-run-v1",
-        "source": "artifact_storage_fixity_work_items",
+        "source": "removed_artifact_storage_fixity_work_item_queue",
+        "ledger_table": None,
+        "removed_table": "artifact_storage_fixity_work_items",
+        "removed_result_table": "artifact_storage_fixity_results",
+        "removed_ledger_table_query": False,
         "worker_id": normalized_worker_id,
-        "queue_consumer_result": "verified_work_item",
-        "work_item_id": work_item_id,
-        "verification_status_counts": {
-            str(verifier_row["verification_status"]): 1,
-        },
-        "payload_bytes_read_total": _ledger_int(verifier_row.get("bytes_read"), default=0) or 0,
-        "result_ledger_write_count": (
-            result_ledger.get("inserted_result_count")
-            if isinstance(result_ledger, dict) and isinstance(result_ledger.get("inserted_result_count"), int)
-            else 0
-        ),
-        "heartbeat": heartbeat,
+        "queue_consumer_result": "idle_removed_ledger",
+        "work_item_id": None,
+        "verification_status_counts": {},
+        "payload_bytes_read_total": 0,
+        "result_ledger_write_count": 0,
+        "heartbeat": None,
         "claim_next": _fixity_without_claim_token(claim),
-        "verifier_profile": verifier_profile,
-        "result_ledger": result_ledger,
-        "completion": completion,
-        "execution_policy": _fixity_work_item_verifier_execution_policy(result_ledger_writer_fn),
-        "limitations": _fixity_work_item_verifier_limitations(),
+        "verifier_profile": None,
+        "result_ledger": None,
+        "completion": None,
+        "execution_policy": _fixity_work_item_verifier_execution_policy(None),
+        "limitations": [
+            "artifact_storage_fixity_work_item_ledger_removed",
+            "artifact_storage_fixity_result_ledger_removed",
+            "no_persisted_fixity_work_item_rows",
+            "queue_consumer_skipped_removed_ledger",
+            "payload_bytes_not_read",
+            "not_storage_inventory_reader",
+            "not_repair_executor",
+            "not_delete_execution",
+            "not_object_lock_verification",
+            "raw_urls_not_returned",
+            "artifact_paths_not_returned",
+        ],
     }
 
 
@@ -1403,7 +963,6 @@ def record_artifact_storage_payload_fixity_result_ledger(
         rows = []
     if not isinstance(rows, list):
         raise ValueError("verifier_profile.sample_rows must be a list")
-
     normalized_worker_id = _ledger_text(worker_id, max_length=255)
     normalized_run_id = _ledger_text(run_id, max_length=96) or _payload_fixity_result_run_id(
         verifier_profile,
@@ -1411,48 +970,30 @@ def record_artifact_storage_payload_fixity_result_ledger(
     )
     sample_day = _ledger_text(verifier_profile.get("sample_day"), max_length=10)
     status_counts: dict[str, int] = {}
-    inserted_result_count = 0
-    for index, row in enumerate(rows):
+    for row in rows:
         if not isinstance(row, dict):
             raise ValueError("verifier_profile.sample_rows must contain dict rows")
-        artifact_kind = _ledger_text(row.get("artifact_kind"), max_length=16, default="unknown")
         artifact_id = _ledger_int(row.get("artifact_id"))
         if artifact_id is None:
             raise ValueError("verifier row artifact_id must be an integer")
         verification_status = _ledger_text(row.get("verification_status"), max_length=32, default="unknown")
-        bytes_read = _ledger_int(row.get("bytes_read"), default=0) or 0
-        result = ArtifactStorageFixityResult(
-            run_id=normalized_run_id,
-            worker_id=normalized_worker_id,
-            sample_day=sample_day,
-            artifact_kind=artifact_kind,
-            artifact_id=artifact_id,
-            expected_digest_prefix=_ledger_text(row.get("expected_digest_prefix"), max_length=64),
-            actual_digest_prefix=_ledger_text(row.get("actual_digest_prefix"), max_length=64),
-            expected_content_length_bucket=_ledger_text(row.get("expected_content_length_bucket"), max_length=32),
-            actual_content_length_bucket=_ledger_text(row.get("actual_content_length_bucket"), max_length=32),
-            content_type_bucket=_ledger_text(row.get("content_type_bucket"), max_length=64),
-            verification_status=verification_status,
-            error_kind=_ledger_text(row.get("error_kind"), max_length=120),
-            bytes_read=bytes_read,
-            result_json=_compact_fixity_result_metadata(row, row_index=index),
-        )
-        db.add(result)
-        inserted_result_count += 1
         status_counts[verification_status] = status_counts.get(verification_status, 0) + 1
-    if inserted_result_count:
-        db.flush()
     return {
         "profile": "artifact-storage-payload-fixity-result-ledger-write-v1",
+        "source": "removed_artifact_storage_fixity_result_ledger",
         "source_profile": verifier_profile.get("profile"),
-        "result_table": "artifact_storage_fixity_results",
+        "result_table": None,
+        "removed_table": "artifact_storage_fixity_results",
+        "removed_ledger_table_query": False,
         "run_id": normalized_run_id,
         "worker_id": normalized_worker_id,
         "sample_day": sample_day,
-        "inserted_result_count": inserted_result_count,
+        "inserted_result_count": 0,
+        "record_status": "not_persisted_removed_ledger",
         "verification_status_counts": status_counts,
         "execution_policy": {
-            "result_ledger_write": True,
+            "result_ledger_write": False,
+            "removed_ledger_table_query": False,
             "payload_bytes_stored": False,
             "raw_urls_stored": False,
             "artifact_paths_stored": False,
@@ -1460,7 +1001,9 @@ def record_artifact_storage_payload_fixity_result_ledger(
             "delete_execution": False,
         },
         "limitations": [
-            "result_ledger_only",
+            "artifact_storage_fixity_result_ledger_removed",
+            "no_persisted_fixity_result_rows",
+            "result_ledger_write_skipped_removed_ledger",
             "bounded_verifier_results_only",
             "not_payload_fixity_queue_consumer",
             "not_repair_executor",
@@ -1486,35 +1029,6 @@ def _payload_fixity_work_queue_run_id(profile: dict[str, object], *, worker_id: 
     return f"artifact-fixity-enqueue:{digest}"
 
 
-def _payload_fixity_work_queue_key(profile: dict[str, object], row: dict[str, object]) -> str:
-    source = {
-        "profile": "artifact-storage-payload-fixity-work-item-v1",
-        "sample_day": profile.get("sample_day"),
-        "sample_seed_hash_prefix": profile.get("sample_seed_hash_prefix"),
-        "artifact_kind": _ledger_text(row.get("artifact_kind"), max_length=16, default="unknown"),
-        "artifact_id": _ledger_int(row.get("artifact_id")),
-        "payload_digest_prefix": _ledger_text(row.get("payload_digest_prefix"), max_length=64),
-    }
-    digest = hashlib.sha256(json.dumps(source, sort_keys=True, default=str).encode("utf-8")).hexdigest()[:32]
-    return f"artifact-fixity-work:{digest}"
-
-
-def _existing_fixity_work_queue_keys(db: Session, queue_keys: list[str]) -> set[str]:
-    unique_queue_keys = sorted({key for key in queue_keys if isinstance(key, str) and key})
-    if not unique_queue_keys:
-        return set()
-    rows = (
-        db.query(ArtifactStorageFixityWorkItem)
-        .filter(ArtifactStorageFixityWorkItem.queue_key.in_(unique_queue_keys))
-        .all()
-    )
-    return {
-        row.queue_key
-        for row in rows
-        if isinstance(getattr(row, "queue_key", None), str) and getattr(row, "queue_key")
-    }
-
-
 def _normalize_queue_due_at(value: datetime | None) -> datetime:
     if value is None:
         return datetime.now(timezone.utc)
@@ -1523,21 +1037,6 @@ def _normalize_queue_due_at(value: datetime | None) -> datetime:
     if value.tzinfo is None:
         return value.replace(tzinfo=timezone.utc)
     return value
-
-
-def _compact_fixity_work_item_metadata(row: dict[str, object], *, row_index: int) -> dict[str, object]:
-    sample_reasons = row.get("sample_reasons")
-    if not isinstance(sample_reasons, list):
-        sample_reasons = []
-    return {
-        "profile": "artifact-storage-payload-fixity-work-item-row-v1",
-        "row_index": row_index,
-        "payload_digest_prefix": _ledger_text(row.get("payload_digest_prefix"), max_length=64),
-        "sample_reasons": [reason for reason in sample_reasons if isinstance(reason, str)][:8],
-        "sample_score_bucket": _ledger_text(row.get("sample_score_bucket"), max_length=32),
-        "fixity_status": _ledger_text(row.get("fixity_status"), max_length=64),
-        "storage_backend": _ledger_text(row.get("storage_backend"), max_length=64),
-    }
 
 
 def _required_fixity_worker_id(value: object) -> str:
@@ -1568,98 +1067,6 @@ def _required_fixity_worker_stage(value: object) -> str:
     return normalized
 
 
-def _bounded_fixity_visibility_timeout_seconds(value: object) -> int:
-    if isinstance(value, bool) or not isinstance(value, int):
-        raise ValueError("visibility_timeout_seconds must be an integer")
-    if not 1 <= value <= 3600:
-        raise ValueError("visibility_timeout_seconds must be between 1 and 3600")
-    return value
-
-
-def _bounded_fixity_retry_delay_seconds(value: object) -> int:
-    if isinstance(value, bool) or not isinstance(value, int):
-        raise ValueError("retry_delay_seconds must be an integer")
-    if not 0 <= value <= 86_400:
-        raise ValueError("retry_delay_seconds must be between 0 and 86400")
-    return value
-
-
-def _claim_token_hash_prefix(value: object) -> str | None:
-    normalized = _ledger_text(value, max_length=64)
-    return normalized[:16] if normalized is not None else None
-
-
-def _fixity_work_item_claim_expired(value: object, now: datetime) -> bool:
-    if not isinstance(value, datetime):
-        return True
-    lease_expires_at = value if value.tzinfo is not None else value.replace(tzinfo=timezone.utc)
-    return lease_expires_at <= now
-
-
-def _fixity_work_item_completion_guard(
-    row: object,
-    *,
-    worker_id: str,
-    claim_token: str,
-    now: datetime,
-) -> str | None:
-    if _ledger_text(getattr(row, "status", None), max_length=32) != "claimed":
-        return "not_completable"
-    if _ledger_text(getattr(row, "claimed_by", None), max_length=255) != worker_id:
-        return "worker_mismatch"
-    if _fixity_work_item_claim_expired(getattr(row, "lease_expires_at", None), now):
-        return "claim_expired"
-    expected_claim_token_hash = _ledger_text(getattr(row, "claim_token_hash", None), max_length=64)
-    submitted_claim_token_hash = hashlib.sha256(claim_token.encode("utf-8")).hexdigest()
-    if expected_claim_token_hash is None or not secrets.compare_digest(
-        submitted_claim_token_hash,
-        expected_claim_token_hash,
-    ):
-        return "claim_token_mismatch"
-    return None
-
-
-def _fixity_work_item_metadata_with_event(
-    metadata: object,
-    *,
-    event_name: str,
-    event_metadata: dict[str, object],
-) -> dict[str, object]:
-    base = dict(metadata) if isinstance(metadata, dict) else {}
-    base[event_name] = event_metadata
-    return base
-
-
-def _serialize_fixity_work_item(row: object | None, *, status: str | None = None) -> dict[str, object] | None:
-    if row is None:
-        return None
-    next_attempt_at = getattr(row, "next_attempt_at", None)
-    lease_expires_at = getattr(row, "lease_expires_at", None)
-    return {
-        "work_item_id": _ledger_int(getattr(row, "id", None)),
-        "queue_key": _ledger_text(getattr(row, "queue_key", None), max_length=96),
-        "status": status or _ledger_text(getattr(row, "status", None), max_length=32),
-        "sample_day": _ledger_text(getattr(row, "sample_day", None), max_length=10),
-        "artifact_kind": _ledger_text(getattr(row, "artifact_kind", None), max_length=16),
-        "artifact_id": _ledger_int(getattr(row, "artifact_id", None)),
-        "expected_digest_prefix": _ledger_text(getattr(row, "expected_digest_prefix", None), max_length=64),
-        "expected_content_length_bucket": _ledger_text(
-            getattr(row, "expected_content_length_bucket", None),
-            max_length=32,
-        ),
-        "content_type_bucket": _ledger_text(getattr(row, "content_type_bucket", None), max_length=64),
-        "sample_score_bucket": _ledger_text(getattr(row, "sample_score_bucket", None), max_length=32),
-        "attempt_count": _ledger_int(getattr(row, "attempt_count", None), default=0) or 0,
-        "max_attempts": _ledger_int(getattr(row, "max_attempts", None), default=0) or 0,
-        "next_attempt_at": next_attempt_at.isoformat() if isinstance(next_attempt_at, datetime) else None,
-        "claimed_by": _ledger_text(getattr(row, "claimed_by", None), max_length=255),
-        "lease_expires_at": lease_expires_at.isoformat() if isinstance(lease_expires_at, datetime) else None,
-        "claim_token_hash_prefix": _claim_token_hash_prefix(getattr(row, "claim_token_hash", None)),
-        "last_result_status": _ledger_text(getattr(row, "last_result_status", None), max_length=32),
-        "last_error_kind": _ledger_text(getattr(row, "last_error_kind", None), max_length=120),
-    }
-
-
 def _fixity_work_item_claim_next_response(
     *,
     row: object | None,
@@ -1682,7 +1089,7 @@ def _fixity_work_item_claim_next_response(
         "lease_expires_at": lease_expires_at.isoformat(),
         "claim_token": claim_token,
         "claim_token_hash_prefix": claim_token_hash_prefix,
-        "work_item": _serialize_fixity_work_item(row, status="claimed" if row is not None else None),
+        "work_item": None,
         "execution_policy": {
             "claim_next_only": True,
             "payload_bytes_read": False,
@@ -1725,7 +1132,7 @@ def _fixity_work_item_completion_response(
         "completion_status": completion_status,
         "completed_at": completed_at.isoformat(),
         "claim_token_hash_prefix": claim_token_hash_prefix,
-        "work_item": _serialize_fixity_work_item(row),
+        "work_item": None,
         "execution_policy": {
             "completion_only": True,
             "payload_bytes_read": False,
@@ -1769,7 +1176,7 @@ def _fixity_work_item_renewal_response(
         "renewed_at": renewed_at.isoformat(),
         "lease_expires_at": lease_expires_at.isoformat() if isinstance(lease_expires_at, datetime) else None,
         "claim_token_hash_prefix": claim_token_hash_prefix,
-        "work_item": _serialize_fixity_work_item(row),
+        "work_item": None,
         "execution_policy": {
             "renewal_only": True,
             "claim_token_required": True,
@@ -1813,7 +1220,7 @@ def _fixity_work_item_heartbeat_response(
         "heartbeat_at": heartbeat_at.isoformat(),
         "claim_token_hash_prefix": claim_token_hash_prefix,
         "progress_summary": progress_summary,
-        "work_item": _serialize_fixity_work_item(row),
+        "work_item": None,
         "execution_policy": {
             "heartbeat_only": True,
             "claim_token_required": True,
@@ -2251,46 +1658,6 @@ def _compact_fixity_progress_summary(value: object) -> dict[str, object]:
     return compact
 
 
-def _fixity_work_item_last_heartbeat_metadata(row: object) -> dict[str, object] | None:
-    metadata = getattr(row, "work_item_json", None)
-    if not isinstance(metadata, dict):
-        return None
-    heartbeat = metadata.get("last_heartbeat")
-    if not isinstance(heartbeat, dict):
-        return None
-    heartbeat_at = _parse_fixity_iso_datetime(heartbeat.get("heartbeat_at"))
-    if heartbeat_at is None:
-        return None
-    return {
-        "heartbeat_at": heartbeat_at,
-        "worker_stage": _ledger_text(heartbeat.get("worker_stage"), max_length=32),
-    }
-
-
-def _parse_fixity_iso_datetime(value: object) -> datetime | None:
-    if not isinstance(value, str):
-        return None
-    try:
-        parsed = datetime.fromisoformat(value)
-    except ValueError:
-        return None
-    return parsed if parsed.tzinfo is not None else parsed.replace(tzinfo=timezone.utc)
-
-
-def _seconds_age_bucket(value: int | None) -> str:
-    if value is None:
-        return "unknown"
-    if value < 60:
-        return "lt_1m"
-    if value < 300:
-        return "lt_5m"
-    if value < 900:
-        return "lt_15m"
-    if value < 3600:
-        return "lt_1h"
-    return "gte_1h"
-
-
 def _compact_fixity_result_metadata(row: dict[str, object], *, row_index: int) -> dict[str, object]:
     sample_reasons = row.get("sample_reasons")
     if not isinstance(sample_reasons, list):
@@ -2656,62 +2023,30 @@ def approve_artifact_storage_deletion_plan(
     fingerprint = plan.get("plan_fingerprint")
     if not isinstance(fingerprint, dict):
         raise ValueError("plan_fingerprint is required")
-    if _is_sqlalchemy_session(db):
-        return {
-            "profile": "content-addressed-artifact-deletion-approval-v1",
-            "plan_id": plan_id,
-            "plan_digest": plan_digest,
-            "decision": normalized_decision,
-            "approved_by": reviewer,
-            "candidate_delete_count": _int_plan_value(plan, "candidate_delete_count"),
-            "blocked_referenced_count": _int_plan_value(plan, "blocked_referenced_count"),
-            "blocked_retention_count": _int_plan_value(plan, "blocked_retention_count", default=0),
-            "minimum_age_seconds": _int_plan_value(plan, "minimum_age_seconds", default=0),
-            "approval_status": "not_persisted_removed_ledger",
-            "ledger_table": None,
-            "removed_table": "artifact_storage_deletion_approvals",
-            "removed_ledger_table_query": False,
-            "execution_policy": {
-                "metadata_only": True,
-                "approval_ledger_write": False,
-                "removed_ledger_table_query": False,
-                "not_storage_delete_execution": True,
-                "candidate_keys_persisted": False,
-            },
-            "limitations": [
-                "artifact_storage_deletion_approval_ledger_removed",
-                "no_persisted_deletion_approval_rows",
-                "approval_metadata_only",
-                "not_storage_delete_execution",
-                "candidate_keys_not_persisted",
-            ],
-        }
-    approval = ArtifactStorageDeletionApproval(
-        plan_id=plan_id,
-        plan_digest=plan_digest,
-        decision=normalized_decision,
-        approved_by=reviewer,
-        approval_note=approval_note.strip() if isinstance(approval_note, str) and approval_note.strip() else None,
-        candidate_delete_count=_int_plan_value(plan, "candidate_delete_count"),
-        blocked_referenced_count=_int_plan_value(plan, "blocked_referenced_count"),
-        blocked_retention_count=_int_plan_value(plan, "blocked_retention_count", default=0),
-        minimum_age_seconds=_int_plan_value(plan, "minimum_age_seconds", default=0),
-        plan_fingerprint_json=dict(fingerprint),
-    )
-    db.add(approval)
-    db.commit()
-    db.refresh(approval)
     return {
         "profile": "content-addressed-artifact-deletion-approval-v1",
-        "plan_id": approval.plan_id,
-        "plan_digest": approval.plan_digest,
-        "decision": approval.decision,
-        "approved_by": approval.approved_by,
-        "candidate_delete_count": approval.candidate_delete_count,
-        "blocked_referenced_count": approval.blocked_referenced_count,
-        "blocked_retention_count": approval.blocked_retention_count,
-        "minimum_age_seconds": approval.minimum_age_seconds,
+        "plan_id": plan_id,
+        "plan_digest": plan_digest,
+        "decision": normalized_decision,
+        "approved_by": reviewer,
+        "candidate_delete_count": _int_plan_value(plan, "candidate_delete_count"),
+        "blocked_referenced_count": _int_plan_value(plan, "blocked_referenced_count"),
+        "blocked_retention_count": _int_plan_value(plan, "blocked_retention_count", default=0),
+        "minimum_age_seconds": _int_plan_value(plan, "minimum_age_seconds", default=0),
+        "approval_status": "not_persisted_removed_ledger",
+        "ledger_table": None,
+        "removed_table": "artifact_storage_deletion_approvals",
+        "removed_ledger_table_query": False,
+        "execution_policy": {
+            "metadata_only": True,
+            "approval_ledger_write": False,
+            "removed_ledger_table_query": False,
+            "not_storage_delete_execution": True,
+            "candidate_keys_persisted": False,
+        },
         "limitations": [
+            "artifact_storage_deletion_approval_ledger_removed",
+            "no_persisted_deletion_approval_rows",
             "approval_metadata_only",
             "not_storage_delete_execution",
             "candidate_keys_not_persisted",
@@ -2728,89 +2063,40 @@ def artifact_storage_deletion_approval_status(
     normalized_plan_id = plan_id.strip()
     if not normalized_plan_id:
         raise ValueError("plan_id is required")
-    if _is_sqlalchemy_session(db):
-        payload: dict[str, object] = {
-            "profile": "content-addressed-artifact-deletion-approval-status-v1",
-            "plan_id": normalized_plan_id,
-            "decision_count": 0,
-            "latest_decision": None,
-            "deletion_gate_open": False,
-            "approval_status": "skipped_removed_ledger",
-            "ledger_table": None,
-            "removed_table": "artifact_storage_deletion_approvals",
-            "removed_ledger_table_query": False,
-            "execution_policy": {
-                "metadata_only": True,
-                "approval_ledger_query": False,
-                "removed_ledger_table_query": False,
-                "not_storage_delete_execution": True,
-                "payload_bytes_read": False,
-            },
-            "limitations": [
-                "artifact_storage_deletion_approval_ledger_removed",
-                "no_persisted_deletion_approval_rows",
-                "approval_metadata_only",
-                "candidate_keys_not_persisted",
-                "not_storage_delete_execution",
-                "payload_bytes_not_read",
-            ],
-        }
-        if current_plan is not None:
-            current_plan_id = _required_plan_text(current_plan, "plan_id")
-            current_plan_digest = _required_plan_text(current_plan, "plan_digest")
-            payload["current_plan_id"] = current_plan_id
-            payload["current_plan_digest"] = current_plan_digest
-            payload["current_plan_id_matches_requested"] = current_plan_id == normalized_plan_id
-            payload["current_plan_digest_matches_latest"] = False
-            payload["current_plan_ready_for_delete_gate"] = False
-        return payload
-    decisions = _artifact_storage_deletion_plan_decisions(db, normalized_plan_id)
-    latest = (
-        max(enumerate(decisions), key=lambda item: _approval_decision_order_key(item[0], item[1]))[1]
-        if decisions
-        else None
-    )
     payload: dict[str, object] = {
         "profile": "content-addressed-artifact-deletion-approval-status-v1",
         "plan_id": normalized_plan_id,
-        "decision_count": len(decisions),
-        "latest_decision": getattr(latest, "decision", None) if latest is not None else None,
-        "deletion_gate_open": bool(latest is not None and getattr(latest, "decision", None) == "approved"),
+        "decision_count": 0,
+        "latest_decision": None,
+        "deletion_gate_open": False,
+        "approval_status": "skipped_removed_ledger",
+        "ledger_table": None,
+        "removed_table": "artifact_storage_deletion_approvals",
+        "removed_ledger_table_query": False,
+        "execution_policy": {
+            "metadata_only": True,
+            "approval_ledger_query": False,
+            "removed_ledger_table_query": False,
+            "not_storage_delete_execution": True,
+            "payload_bytes_read": False,
+        },
         "limitations": [
+            "artifact_storage_deletion_approval_ledger_removed",
+            "no_persisted_deletion_approval_rows",
             "approval_metadata_only",
             "candidate_keys_not_persisted",
             "not_storage_delete_execution",
             "payload_bytes_not_read",
         ],
     }
-    if latest is not None:
-        payload.update(
-            {
-                "latest_plan_digest": getattr(latest, "plan_digest", None),
-                "latest_approved_by": getattr(latest, "approved_by", None),
-                "latest_decision_at": _approval_decision_at(latest),
-                "candidate_delete_count": getattr(latest, "candidate_delete_count", 0),
-                "blocked_referenced_count": getattr(latest, "blocked_referenced_count", 0),
-                "blocked_retention_count": getattr(latest, "blocked_retention_count", 0),
-                "minimum_age_seconds": getattr(latest, "minimum_age_seconds", 0),
-            }
-        )
     if current_plan is not None:
         current_plan_id = _required_plan_text(current_plan, "plan_id")
         current_plan_digest = _required_plan_text(current_plan, "plan_digest")
         payload["current_plan_id"] = current_plan_id
         payload["current_plan_digest"] = current_plan_digest
-        current_plan_id_matches_requested = current_plan_id == normalized_plan_id
-        current_plan_digest_matches_latest = bool(
-            latest is not None and current_plan_digest == getattr(latest, "plan_digest", None)
-        )
-        payload["current_plan_id_matches_requested"] = current_plan_id_matches_requested
-        payload["current_plan_digest_matches_latest"] = current_plan_digest_matches_latest
-        payload["current_plan_ready_for_delete_gate"] = bool(
-            payload["deletion_gate_open"]
-            and current_plan_id_matches_requested
-            and current_plan_digest_matches_latest
-        )
+        payload["current_plan_id_matches_requested"] = current_plan_id == normalized_plan_id
+        payload["current_plan_digest_matches_latest"] = False
+        payload["current_plan_ready_for_delete_gate"] = False
     return payload
 
 
@@ -2941,20 +2227,14 @@ def artifact_storage_cost_observation_profile(
 
     reference_profile = artifact_storage_reference_profile(db, limit=0)
     generated_payload_rows = _generated_site_crawler_payload_rows(db)
-    removed_cost_observation_ledgers: list[str] = []
-    if _is_sqlalchemy_session(db):
-        fixity_work_rows = []
-        fixity_result_rows = []
-        inventory_run_rows = []
-        removed_cost_observation_ledgers = [
-            "artifact_storage_fixity_work_items",
-            "artifact_storage_fixity_results",
-            "artifact_storage_inventory_manifest_runs",
-        ]
-    else:
-        fixity_work_rows = db.query(ArtifactStorageFixityWorkItem).all()
-        fixity_result_rows = db.query(ArtifactStorageFixityResult).all()
-        inventory_run_rows = db.query(ArtifactStorageInventoryManifestRun).all()
+    fixity_work_rows: list[object] = []
+    fixity_result_rows: list[object] = []
+    inventory_run_rows: list[object] = []
+    removed_cost_observation_ledgers = [
+        "artifact_storage_fixity_work_items",
+        "artifact_storage_fixity_results",
+        "artifact_storage_inventory_manifest_runs",
+    ]
 
     generated_decision_counts: dict[str, int] = {}
     generated_stored_key_count = 0
@@ -3183,70 +2463,7 @@ def record_artifact_storage_price_version(
         effective_from=effective_from_value,
         effective_to=effective_to_value,
     )
-    if _is_sqlalchemy_session(db):
-        row = ArtifactStoragePriceVersion(
-            price_version_key=price_version_key,
-            provider=provider_value,
-            storage_backend=backend_value,
-            storage_class=storage_class_value,
-            region=region_value,
-            price_version=price_version_value,
-            currency=currency_value,
-            storage_price_usd_per_gib_month=storage_price,
-            request_price_usd_per_million_operations=request_price,
-            inventory_scan_price_usd_per_million_objects=inventory_price,
-            fixity_read_price_usd_per_gib=fixity_read_price,
-            effective_from=effective_from_value,
-            effective_to=effective_to_value,
-            status=status_value,
-            source=source_value,
-            price_json={
-                "profile": "artifact-storage-price-version-entry-v1",
-                "operator_recorded": True,
-                "provider_billing_reconciled": False,
-                "provider_invoice_line_item_ingest": False,
-                "raw_storage_keys_returned": False,
-            },
-        )
-        return {
-            "profile": "artifact-storage-price-version-record-v1",
-            "record_status": "not_persisted_removed_ledger",
-            "price_version": _serialize_artifact_storage_price_version(row),
-            "ledger_table": None,
-            "removed_table": "artifact_storage_price_versions",
-            "removed_ledger_table_query": False,
-            "raw_storage_keys_returned": False,
-            "provider_invoice_line_items_returned": False,
-            "execution_policy": {
-                "metadata_only": True,
-                "price_version_ledger_write": False,
-                "removed_ledger_table_query": False,
-                "provider_invoice_line_items_returned": False,
-                "raw_storage_keys_returned": False,
-            },
-            "limitations": [
-                "artifact_storage_price_version_table_removed",
-                "no_persisted_price_version_rows",
-                "operator_recorded_storage_price_versions",
-                "not_automatic_provider_price_sync",
-                "not_provider_billing_reconciliation",
-                "not_cost_allocation_ledger",
-            ],
-        }
-    existing = (
-        db.query(ArtifactStoragePriceVersion)
-        .filter(ArtifactStoragePriceVersion.price_version_key == price_version_key)
-        .one_or_none()
-    )
-    if existing is not None:
-        return {
-            "profile": "artifact-storage-price-version-record-v1",
-            "record_status": "existing",
-            "price_version": _serialize_artifact_storage_price_version(existing),
-            "raw_storage_keys_returned": False,
-            "provider_invoice_line_items_returned": False,
-        }
-    row = ArtifactStoragePriceVersion(
+    row = SimpleNamespace(
         price_version_key=price_version_key,
         provider=provider_value,
         storage_backend=backend_value,
@@ -3270,14 +2487,30 @@ def record_artifact_storage_price_version(
             "raw_storage_keys_returned": False,
         },
     )
-    db.add(row)
-    db.commit()
     return {
         "profile": "artifact-storage-price-version-record-v1",
-        "record_status": "inserted",
+        "record_status": "not_persisted_removed_ledger",
         "price_version": _serialize_artifact_storage_price_version(row),
+        "ledger_table": None,
+        "removed_table": "artifact_storage_price_versions",
+        "removed_ledger_table_query": False,
         "raw_storage_keys_returned": False,
         "provider_invoice_line_items_returned": False,
+        "execution_policy": {
+            "metadata_only": True,
+            "price_version_ledger_write": False,
+            "removed_ledger_table_query": False,
+            "provider_invoice_line_items_returned": False,
+            "raw_storage_keys_returned": False,
+        },
+        "limitations": [
+            "artifact_storage_price_version_table_removed",
+            "no_persisted_price_version_rows",
+            "operator_recorded_storage_price_versions",
+            "not_automatic_provider_price_sync",
+            "not_provider_billing_reconciliation",
+            "not_cost_allocation_ledger",
+        ],
     }
 
 
@@ -3296,73 +2529,36 @@ def artifact_storage_price_table_profile(
     backend_value = _optional_compact_text(storage_backend, max_length=64)
     storage_class_value = _optional_compact_text(storage_class, max_length=64)
     region_value = _optional_compact_text(region, max_length=64)
-    if _is_sqlalchemy_session(db):
-        return {
-            "profile": "artifact-storage-price-table-profile-v1",
-            "price_source": "operator_supplied_price_inputs",
-            "ledger_table": None,
-            "removed_table": "artifact_storage_price_versions",
-            "ledger_status": "skipped_removed_ledger",
-            "removed_ledger_table_query": False,
-            "authoritative_price_table": False,
-            "provider_filter": provider_value.lower() if provider_value is not None else None,
-            "storage_backend_filter": backend_value.lower() if backend_value is not None else None,
-            "storage_class_filter": storage_class_value.lower() if storage_class_value is not None else None,
-            "region_filter": region_value,
-            "price_version_count": 0,
-            "active_price_version_count": 0,
-            "price_version_limit": limit,
-            "price_version_total_count_in_sample": 0,
-            "price_version_truncated": False,
-            "price_versions": [],
-            "raw_storage_keys_returned": False,
-            "provider_invoice_line_items_returned": False,
-            "execution_policy": {
-                "metadata_only": True,
-                "price_version_ledger_query": False,
-                "removed_ledger_table_query": False,
-                "provider_invoice_line_items_returned": False,
-                "raw_storage_keys_returned": False,
-            },
-            "limitations": [
-                "artifact_storage_price_version_table_removed",
-                "no_persisted_price_version_rows",
-                "operator_recorded_storage_price_versions",
-                "not_automatic_provider_price_sync",
-                "not_provider_billing_reconciliation",
-                "not_cost_allocation_ledger",
-                "bounded_price_version_sample",
-            ],
-        }
-    query = db.query(ArtifactStoragePriceVersion)
-    if provider_value is not None:
-        query = query.filter(ArtifactStoragePriceVersion.provider == provider_value.lower())
-    if backend_value is not None:
-        query = query.filter(ArtifactStoragePriceVersion.storage_backend == backend_value.lower())
-    if storage_class_value is not None:
-        query = query.filter(ArtifactStoragePriceVersion.storage_class == storage_class_value.lower())
-    if region_value is not None:
-        query = query.filter(ArtifactStoragePriceVersion.region == region_value)
-    rows = query.order_by(ArtifactStoragePriceVersion.created_at.desc()).limit(limit + 1).all()
-    truncated = len(rows) > limit
-    rows = rows[:limit]
     return {
         "profile": "artifact-storage-price-table-profile-v1",
-        "price_source": "artifact_storage_price_versions",
-        "authoritative_price_table": True,
+        "price_source": "operator_supplied_price_inputs",
+        "ledger_table": None,
+        "removed_table": "artifact_storage_price_versions",
+        "ledger_status": "skipped_removed_ledger",
+        "removed_ledger_table_query": False,
+        "authoritative_price_table": False,
         "provider_filter": provider_value.lower() if provider_value is not None else None,
         "storage_backend_filter": backend_value.lower() if backend_value is not None else None,
         "storage_class_filter": storage_class_value.lower() if storage_class_value is not None else None,
         "region_filter": region_value,
-        "price_version_count": len(rows),
-        "active_price_version_count": sum(1 for row in rows if getattr(row, "status", None) == "active"),
+        "price_version_count": 0,
+        "active_price_version_count": 0,
         "price_version_limit": limit,
-        "price_version_total_count_in_sample": len(rows) + (1 if truncated else 0),
-        "price_version_truncated": truncated,
-        "price_versions": [_serialize_artifact_storage_price_version(row) for row in rows],
+        "price_version_total_count_in_sample": 0,
+        "price_version_truncated": False,
+        "price_versions": [],
         "raw_storage_keys_returned": False,
         "provider_invoice_line_items_returned": False,
+        "execution_policy": {
+            "metadata_only": True,
+            "price_version_ledger_query": False,
+            "removed_ledger_table_query": False,
+            "provider_invoice_line_items_returned": False,
+            "raw_storage_keys_returned": False,
+        },
         "limitations": [
+            "artifact_storage_price_version_table_removed",
+            "no_persisted_price_version_rows",
             "operator_recorded_storage_price_versions",
             "not_automatic_provider_price_sync",
             "not_provider_billing_reconciliation",
@@ -3399,160 +2595,11 @@ def record_artifact_storage_billing_reconciliation(
     period_end = _required_iso_datetime(billing_period_end, field_name="billing_period_end")
     if period_end <= period_start:
         raise ValueError("billing_period_end must be after billing_period_start")
-    if _is_sqlalchemy_session(db):
-        billed_cost = None
-        billed_cost_source = "artifact_storage_invoice_line_summaries"
-        if not use_invoice_line_summaries:
-            billed_cost = _required_non_negative_float(provider_billed_cost, field_name="provider_billed_cost")
-            billed_cost_source = "operator_provider_billed_cost"
-        reconciliation_key = _artifact_storage_billing_reconciliation_key(
-            provider=provider_value,
-            storage_backend=backend_value,
-            storage_class=storage_class_value,
-            region=region_value,
-            currency=currency_value,
-            billing_period_start=period_start,
-            billing_period_end=period_end,
-            provider_billed_cost=billed_cost or 0.0,
-            ledger_estimated_cost=0.0,
-            price_version_counts={},
-            observed_storage_bytes_total=0,
-            observed_request_operation_count=0,
-            observed_inventory_scan_object_count=0,
-            observed_fixity_read_bytes_total=0,
-        )
-        reconciliation = {
-            "reconciliation_key_hash_prefix": hashlib.sha256(reconciliation_key.encode("utf-8")).hexdigest()[:16],
-            "provider": provider_value,
-            "storage_backend": backend_value,
-            "storage_class": storage_class_value,
-            "region": region_value,
-            "currency": currency_value,
-            "billing_period_start": period_start.isoformat(),
-            "billing_period_end": period_end.isoformat(),
-            "provider_billed_cost": billed_cost,
-            "ledger_estimated_cost": None,
-            "cost_delta": None,
-            "cost_delta_ratio": None,
-            "price_version_count": 0,
-            "missing_price_count": 1,
-            "observed_storage_bytes_total": 0,
-            "observed_request_operation_count": 0,
-            "observed_inventory_scan_object_count": 0,
-            "observed_fixity_read_bytes_total": 0,
-            "reconciliation_status": "skipped_removed_ledger",
-            "source": source_value,
-            "price_version_counts": {},
-            "provider_billed_cost_source": billed_cost_source,
-            "invoice_line_summary_count": 0,
-            "invoice_line_summary_billed_cost_total": 0.0,
-            "provider_invoice_line_items_returned": False,
-            "raw_storage_keys_returned": False,
-        }
-        return {
-            "profile": "artifact-storage-billing-reconciliation-record-v1",
-            "record_status": "not_persisted_removed_ledger",
-            "reconciliation": reconciliation,
-            "ledger_table": None,
-            "removed_table": "artifact_storage_billing_reconciliations",
-            "removed_ledger_table_query": False,
-            "removed_price_table": "artifact_storage_price_versions",
-            "removed_invoice_line_summary_table": "artifact_storage_invoice_line_summaries",
-            "provider_invoice_line_items_returned": False,
-            "raw_storage_keys_returned": False,
-            "execution_policy": {
-                "metadata_only": True,
-                "billing_reconciliation_ledger_write": False,
-                "removed_ledger_table_query": False,
-                "removed_price_table_query": False,
-                "removed_invoice_line_summary_table_query": False,
-                "cost_observation_query": False,
-                "cost_allocation_ledger_write": False,
-                "provider_invoice_line_items_returned": False,
-                "raw_storage_keys_returned": False,
-            },
-            "limitations": [
-                "artifact_storage_billing_reconciliation_ledger_removed",
-                "artifact_storage_price_version_table_removed",
-                "artifact_storage_invoice_line_summary_table_removed",
-                "no_persisted_billing_reconciliation_rows",
-                "provider_billing_summary_only",
-                "metadata_observation_cost_estimate_skipped_removed_ledgers",
-                "not_cost_allocation_ledger",
-                "raw_storage_keys_not_returned",
-            ],
-        }
-    invoice_summary = None
-    if use_invoice_line_summaries:
-        invoice_summary = _artifact_storage_invoice_line_summary_totals(
-            db,
-            provider=provider_value,
-            storage_backend=backend_value,
-            storage_class=storage_class_value,
-            region=region_value,
-            period_start=period_start,
-            period_end=period_end,
-            limit=limit,
-        )
-        if invoice_summary["invoice_line_summary_count"] < 1:
-            raise ValueError("no matching artifact storage invoice line summaries found")
-        billed_cost = float(invoice_summary["billed_cost_total"])
-        billed_cost_source = "artifact_storage_invoice_line_summaries"
-    else:
+    billed_cost = None
+    billed_cost_source = "artifact_storage_invoice_line_summaries"
+    if not use_invoice_line_summaries:
         billed_cost = _required_non_negative_float(provider_billed_cost, field_name="provider_billed_cost")
         billed_cost_source = "operator_provider_billed_cost"
-
-    price_rows = _artifact_storage_price_rows_for_reconciliation(
-        db,
-        provider=provider_value,
-        storage_backend=backend_value,
-        storage_class=storage_class_value,
-        region=region_value,
-        period_start=period_start,
-        limit=limit,
-    )
-    selected_price = price_rows[0] if price_rows else None
-    observation = artifact_storage_cost_observation_profile(
-        db,
-        limit=0,
-        storage_price_usd_per_gib_month=(
-            float(selected_price.storage_price_usd_per_gib_month) if selected_price is not None else None
-        ),
-        request_price_usd_per_million_operations=(
-            float(selected_price.request_price_usd_per_million_operations) if selected_price is not None else None
-        ),
-        inventory_scan_price_usd_per_million_objects=(
-            float(selected_price.inventory_scan_price_usd_per_million_objects) if selected_price is not None else None
-        ),
-        fixity_read_price_usd_per_gib=(
-            float(selected_price.fixity_read_price_usd_per_gib) if selected_price is not None else None
-        ),
-    )
-    price_estimate = observation.get("price_estimate_summary") if isinstance(observation, dict) else {}
-    if not isinstance(price_estimate, dict):
-        price_estimate = {}
-    storage_summary = observation.get("storage_observation_summary") if isinstance(observation, dict) else {}
-    fixity_summary = observation.get("fixity_observation_summary") if isinstance(observation, dict) else {}
-    inventory_summary = observation.get("inventory_observation_summary") if isinstance(observation, dict) else {}
-    if not isinstance(storage_summary, dict):
-        storage_summary = {}
-    if not isinstance(fixity_summary, dict):
-        fixity_summary = {}
-    if not isinstance(inventory_summary, dict):
-        inventory_summary = {}
-    estimated_cost = float(price_estimate.get("estimated_total_cost_usd") or 0.0)
-    cost_delta = _round_cost(billed_cost - estimated_cost)
-    cost_delta_ratio = _round_cost(cost_delta / billed_cost) if billed_cost > 0 else None
-    missing_price_count = 0 if selected_price is not None else 1
-    reconciliation_status = "missing_price" if missing_price_count else ("matched" if abs(cost_delta) < 0.000001 else "delta_observed")
-    observed_storage_bytes = _ledger_int(storage_summary.get("observed_storage_bytes_total"), default=0) or 0
-    observed_request_operations = int(price_estimate.get("estimated_request_operation_count") or 0)
-    observed_inventory_objects = _ledger_int(inventory_summary.get("inventory_object_count_total"), default=0) or 0
-    observed_fixity_read_bytes = _ledger_int(fixity_summary.get("fixity_payload_bytes_read_total"), default=0) or 0
-    price_version_counts: dict[str, int] = {}
-    for row in price_rows:
-        version = _ledger_text(getattr(row, "price_version", None), max_length=64, default="unknown") or "unknown"
-        _increment_count(price_version_counts, version)
     reconciliation_key = _artifact_storage_billing_reconciliation_key(
         provider=provider_value,
         storage_backend=backend_value,
@@ -3561,82 +2608,74 @@ def record_artifact_storage_billing_reconciliation(
         currency=currency_value,
         billing_period_start=period_start,
         billing_period_end=period_end,
-        provider_billed_cost=billed_cost,
-        ledger_estimated_cost=estimated_cost,
-        price_version_counts=price_version_counts,
-        observed_storage_bytes_total=observed_storage_bytes,
-        observed_request_operation_count=observed_request_operations,
-        observed_inventory_scan_object_count=observed_inventory_objects,
-        observed_fixity_read_bytes_total=observed_fixity_read_bytes,
+        provider_billed_cost=billed_cost or 0.0,
+        ledger_estimated_cost=0.0,
+        price_version_counts={},
+        observed_storage_bytes_total=0,
+        observed_request_operation_count=0,
+        observed_inventory_scan_object_count=0,
+        observed_fixity_read_bytes_total=0,
     )
-    compact_reconciliation = {
-        "profile": "artifact-storage-billing-reconciliation-compact-v1",
-        "price_source": "artifact_storage_price_versions",
-        "observation_source": observation.get("source") if isinstance(observation, dict) else None,
-        "price_version_counts": dict(sorted(price_version_counts.items())),
-        "price_version_hash_prefix": (
-            _serialize_artifact_storage_price_version(selected_price).get("price_version_key_hash_prefix")
-            if selected_price is not None
-            else None
-        ),
-        "provider_billing_summary_only": True,
+    reconciliation = {
+        "reconciliation_key_hash_prefix": hashlib.sha256(reconciliation_key.encode("utf-8")).hexdigest()[:16],
+        "provider": provider_value,
+        "storage_backend": backend_value,
+        "storage_class": storage_class_value,
+        "region": region_value,
+        "currency": currency_value,
+        "billing_period_start": period_start.isoformat(),
+        "billing_period_end": period_end.isoformat(),
+        "provider_billed_cost": billed_cost,
+        "ledger_estimated_cost": None,
+        "cost_delta": None,
+        "cost_delta_ratio": None,
+        "price_version_count": 0,
+        "missing_price_count": 1,
+        "observed_storage_bytes_total": 0,
+        "observed_request_operation_count": 0,
+        "observed_inventory_scan_object_count": 0,
+        "observed_fixity_read_bytes_total": 0,
+        "reconciliation_status": "skipped_removed_ledger",
+        "source": source_value,
+        "price_version_counts": {},
         "provider_billed_cost_source": billed_cost_source,
-        "invoice_line_summary_count": (
-            invoice_summary["invoice_line_summary_count"] if isinstance(invoice_summary, dict) else 0
-        ),
-        "invoice_line_summary_billed_cost_total": (
-            invoice_summary["billed_cost_total"] if isinstance(invoice_summary, dict) else 0.0
-        ),
-        "provider_invoice_line_summary_ingest": bool(use_invoice_line_summaries),
-        "provider_invoice_line_item_ingest": bool(use_invoice_line_summaries),
-        "raw_provider_invoice_archive": False,
-        "raw_storage_keys_returned": False,
-        "cost_allocation_ledger_write": False,
-    }
-    existing = (
-        db.query(ArtifactStorageBillingReconciliation)
-        .filter(ArtifactStorageBillingReconciliation.reconciliation_key == reconciliation_key)
-        .one_or_none()
-    )
-    if existing is not None:
-        return {
-            "profile": "artifact-storage-billing-reconciliation-record-v1",
-            "record_status": "existing",
-            "reconciliation": _serialize_artifact_storage_billing_reconciliation(existing),
-            "provider_invoice_line_items_returned": False,
-            "raw_storage_keys_returned": False,
-        }
-    row = ArtifactStorageBillingReconciliation(
-        reconciliation_key=reconciliation_key,
-        provider=provider_value,
-        storage_backend=backend_value,
-        storage_class=storage_class_value,
-        region=region_value,
-        currency=currency_value,
-        billing_period_start=period_start,
-        billing_period_end=period_end,
-        provider_billed_cost=billed_cost,
-        ledger_estimated_cost=estimated_cost,
-        cost_delta=cost_delta,
-        cost_delta_ratio=cost_delta_ratio,
-        price_version_count=len(price_rows),
-        missing_price_count=missing_price_count,
-        observed_storage_bytes_total=observed_storage_bytes,
-        observed_request_operation_count=observed_request_operations,
-        observed_inventory_scan_object_count=observed_inventory_objects,
-        observed_fixity_read_bytes_total=observed_fixity_read_bytes,
-        reconciliation_status=reconciliation_status,
-        source=source_value,
-        reconciliation_json=compact_reconciliation,
-    )
-    db.add(row)
-    db.commit()
-    return {
-        "profile": "artifact-storage-billing-reconciliation-record-v1",
-        "record_status": "inserted",
-        "reconciliation": _serialize_artifact_storage_billing_reconciliation(row),
+        "invoice_line_summary_count": 0,
+        "invoice_line_summary_billed_cost_total": 0.0,
         "provider_invoice_line_items_returned": False,
         "raw_storage_keys_returned": False,
+    }
+    return {
+        "profile": "artifact-storage-billing-reconciliation-record-v1",
+        "record_status": "not_persisted_removed_ledger",
+        "reconciliation": reconciliation,
+        "ledger_table": None,
+        "removed_table": "artifact_storage_billing_reconciliations",
+        "removed_ledger_table_query": False,
+        "removed_price_table": "artifact_storage_price_versions",
+        "removed_invoice_line_summary_table": "artifact_storage_invoice_line_summaries",
+        "provider_invoice_line_items_returned": False,
+        "raw_storage_keys_returned": False,
+        "execution_policy": {
+            "metadata_only": True,
+            "billing_reconciliation_ledger_write": False,
+            "removed_ledger_table_query": False,
+            "removed_price_table_query": False,
+            "removed_invoice_line_summary_table_query": False,
+            "cost_observation_query": False,
+            "cost_allocation_ledger_write": False,
+            "provider_invoice_line_items_returned": False,
+            "raw_storage_keys_returned": False,
+        },
+        "limitations": [
+            "artifact_storage_billing_reconciliation_ledger_removed",
+            "artifact_storage_price_version_table_removed",
+            "artifact_storage_invoice_line_summary_table_removed",
+            "no_persisted_billing_reconciliation_rows",
+            "provider_billing_summary_only",
+            "metadata_observation_cost_estimate_skipped_removed_ledgers",
+            "not_cost_allocation_ledger",
+            "raw_storage_keys_not_returned",
+        ],
     }
 
 
@@ -3651,71 +2690,35 @@ def artifact_storage_billing_reconciliation_profile(
         raise ValueError("limit must be a positive integer")
     provider_value = _optional_compact_text(provider, max_length=64)
     status_value = _optional_compact_text(status, max_length=32)
-    if _is_sqlalchemy_session(db):
-        return {
-            "profile": "artifact-storage-billing-reconciliation-profile-v1",
-            "reconciliation_source": "artifact_storage_cost_observation_profile",
-            "ledger_table": None,
-            "removed_table": "artifact_storage_billing_reconciliations",
-            "ledger_status": "skipped_removed_ledger",
-            "removed_ledger_table_query": False,
-            "provider_filter": provider_value.lower() if provider_value is not None else None,
-            "status_filter": status_value.lower() if status_value is not None else None,
-            "reconciliation_count": 0,
-            "reconciliation_limit": limit,
-            "reconciliation_total_count_in_sample": 0,
-            "reconciliation_truncated": False,
-            "reconciliation_status_counts": {"skipped_removed_ledger": 1},
-            "provider_counts": {},
-            "reconciliations": [],
-            "provider_invoice_line_items_returned": False,
-            "raw_storage_keys_returned": False,
-            "execution_policy": {
-                "metadata_only": True,
-                "billing_reconciliation_ledger_query": False,
-                "removed_ledger_table_query": False,
-                "provider_invoice_line_items_returned": False,
-                "raw_storage_keys_returned": False,
-            },
-            "limitations": [
-                "artifact_storage_billing_reconciliation_ledger_removed",
-                "no_persisted_billing_reconciliation_rows",
-                "provider_billing_summary_only",
-                "metadata_observation_cost_estimate_only",
-                "not_cost_allocation_ledger",
-                "bounded_reconciliation_sample",
-            ],
-        }
-    query = db.query(ArtifactStorageBillingReconciliation)
-    if provider_value is not None:
-        query = query.filter(ArtifactStorageBillingReconciliation.provider == provider_value.lower())
-    if status_value is not None:
-        query = query.filter(ArtifactStorageBillingReconciliation.reconciliation_status == status_value.lower())
-    rows = query.order_by(ArtifactStorageBillingReconciliation.created_at.desc()).limit(limit + 1).all()
-    truncated = len(rows) > limit
-    rows = rows[:limit]
-    status_counts: dict[str, int] = {}
-    provider_counts: dict[str, int] = {}
-    for row in rows:
-        _increment_count(status_counts, getattr(row, "reconciliation_status", "unknown") or "unknown")
-        _increment_count(provider_counts, getattr(row, "provider", "unknown") or "unknown")
     return {
         "profile": "artifact-storage-billing-reconciliation-profile-v1",
-        "reconciliation_source": "artifact_storage_billing_reconciliations",
+        "reconciliation_source": "artifact_storage_cost_observation_profile",
+        "ledger_table": None,
+        "removed_table": "artifact_storage_billing_reconciliations",
+        "ledger_status": "skipped_removed_ledger",
+        "removed_ledger_table_query": False,
         "provider_filter": provider_value.lower() if provider_value is not None else None,
         "status_filter": status_value.lower() if status_value is not None else None,
-        "reconciliation_count": len(rows),
+        "reconciliation_count": 0,
         "reconciliation_limit": limit,
-        "reconciliation_total_count_in_sample": len(rows) + (1 if truncated else 0),
-        "reconciliation_truncated": truncated,
-        "reconciliation_status_counts": dict(sorted(status_counts.items())),
-        "provider_counts": dict(sorted(provider_counts.items())),
-        "reconciliations": [_serialize_artifact_storage_billing_reconciliation(row) for row in rows],
+        "reconciliation_total_count_in_sample": 0,
+        "reconciliation_truncated": False,
+        "reconciliation_status_counts": {"skipped_removed_ledger": 1},
+        "provider_counts": {},
+        "reconciliations": [],
         "provider_invoice_line_items_returned": False,
         "raw_storage_keys_returned": False,
+        "execution_policy": {
+            "metadata_only": True,
+            "billing_reconciliation_ledger_query": False,
+            "removed_ledger_table_query": False,
+            "provider_invoice_line_items_returned": False,
+            "raw_storage_keys_returned": False,
+        },
         "limitations": [
+            "artifact_storage_billing_reconciliation_ledger_removed",
+            "no_persisted_billing_reconciliation_rows",
             "provider_billing_summary_only",
-            "not_provider_invoice_line_item_ingest",
             "metadata_observation_cost_estimate_only",
             "not_cost_allocation_ledger",
             "bounded_reconciliation_sample",
@@ -3774,83 +2777,7 @@ def record_artifact_storage_invoice_line_summary(
         invoice_source_hash_prefix=invoice_source_hash_prefix,
         invoice_line_identifier_hash_prefix=invoice_line_identifier_hash_prefix,
     )
-    if _is_sqlalchemy_session(db):
-        row = ArtifactStorageInvoiceLineSummary(
-            invoice_line_key=invoice_line_key,
-            invoice_source_hash_prefix=invoice_source_hash_prefix,
-            invoice_line_identifier_hash_prefix=invoice_line_identifier_hash_prefix,
-            provider=provider_value,
-            storage_backend=backend_value,
-            storage_class=storage_class_value,
-            region=region_value,
-            currency=currency_value,
-            billing_period_start=period_start,
-            billing_period_end=period_end,
-            invoice_line_kind=line_kind_value,
-            usage_unit=usage_unit_value,
-            usage_quantity=quantity_value,
-            billed_cost=billed_cost_value,
-            line_status=line_status_value,
-            source=source_value,
-            invoice_line_json={
-                "profile": "artifact-storage-invoice-line-summary-compact-v1",
-                "invoice_source_hash_prefix": invoice_source_hash_prefix,
-                "invoice_line_identifier_hash_prefix": invoice_line_identifier_hash_prefix,
-                "invoice_line_summary_only": True,
-                "raw_invoice_line_identifier_returned": False,
-                "raw_invoice_source_identifier_returned": False,
-                "provider_sku_returned": False,
-                "raw_storage_keys_returned": False,
-                "artifact_paths_returned": False,
-                "raw_urls_returned": False,
-            },
-        )
-        return {
-            "profile": "artifact-storage-invoice-line-summary-record-v1",
-            "record_status": "not_persisted_removed_ledger",
-            "invoice_line_summary": _serialize_artifact_storage_invoice_line_summary(row),
-            "ledger_table": None,
-            "removed_table": "artifact_storage_invoice_line_summaries",
-            "removed_ledger_table_query": False,
-            "raw_invoice_line_identifier_returned": False,
-            "raw_invoice_source_identifier_returned": False,
-            "raw_storage_keys_returned": False,
-            "raw_urls_returned": False,
-            "execution_policy": {
-                "metadata_only": True,
-                "invoice_line_summary_ledger_write": False,
-                "removed_ledger_table_query": False,
-                "raw_invoice_line_identifier_returned": False,
-                "raw_invoice_source_identifier_returned": False,
-                "raw_storage_keys_returned": False,
-                "raw_urls_returned": False,
-            },
-            "limitations": [
-                "artifact_storage_invoice_line_summary_table_removed",
-                "no_persisted_invoice_line_summary_rows",
-                "invoice_line_identifier_hash_only",
-                "invoice_source_identifier_hash_only",
-                "provider_sku_not_returned",
-                "not_raw_provider_invoice_archive",
-                "not_authoritative_cloud_billing",
-            ],
-        }
-    existing = (
-        db.query(ArtifactStorageInvoiceLineSummary)
-        .filter(ArtifactStorageInvoiceLineSummary.invoice_line_key == invoice_line_key)
-        .one_or_none()
-    )
-    if existing is not None:
-        return {
-            "profile": "artifact-storage-invoice-line-summary-record-v1",
-            "record_status": "existing",
-            "invoice_line_summary": _serialize_artifact_storage_invoice_line_summary(existing),
-            "raw_invoice_line_identifier_returned": False,
-            "raw_invoice_source_identifier_returned": False,
-            "raw_storage_keys_returned": False,
-            "raw_urls_returned": False,
-        }
-    row = ArtifactStorageInvoiceLineSummary(
+    row = SimpleNamespace(
         invoice_line_key=invoice_line_key,
         invoice_source_hash_prefix=invoice_source_hash_prefix,
         invoice_line_identifier_hash_prefix=invoice_line_identifier_hash_prefix,
@@ -3880,16 +2807,35 @@ def record_artifact_storage_invoice_line_summary(
             "raw_urls_returned": False,
         },
     )
-    db.add(row)
-    db.commit()
     return {
         "profile": "artifact-storage-invoice-line-summary-record-v1",
-        "record_status": "inserted",
+        "record_status": "not_persisted_removed_ledger",
         "invoice_line_summary": _serialize_artifact_storage_invoice_line_summary(row),
+        "ledger_table": None,
+        "removed_table": "artifact_storage_invoice_line_summaries",
+        "removed_ledger_table_query": False,
         "raw_invoice_line_identifier_returned": False,
         "raw_invoice_source_identifier_returned": False,
         "raw_storage_keys_returned": False,
         "raw_urls_returned": False,
+        "execution_policy": {
+            "metadata_only": True,
+            "invoice_line_summary_ledger_write": False,
+            "removed_ledger_table_query": False,
+            "raw_invoice_line_identifier_returned": False,
+            "raw_invoice_source_identifier_returned": False,
+            "raw_storage_keys_returned": False,
+            "raw_urls_returned": False,
+        },
+        "limitations": [
+            "artifact_storage_invoice_line_summary_table_removed",
+            "no_persisted_invoice_line_summary_rows",
+            "invoice_line_identifier_hash_only",
+            "invoice_source_identifier_hash_only",
+            "provider_sku_not_returned",
+            "not_raw_provider_invoice_archive",
+            "not_authoritative_cloud_billing",
+        ],
     }
 
 
@@ -3904,92 +2850,42 @@ def artifact_storage_invoice_line_summary_profile(
         raise ValueError("limit must be a positive integer")
     provider_value = _optional_compact_text(provider, max_length=64)
     line_kind_value = _optional_compact_text(invoice_line_kind, max_length=64)
-    if _is_sqlalchemy_session(db):
-        return {
-            "profile": "artifact-storage-invoice-line-summary-profile-v1",
-            "invoice_line_summary_source": "provider_invoice_summary_inputs",
-            "ledger_table": None,
-            "removed_table": "artifact_storage_invoice_line_summaries",
-            "ledger_status": "skipped_removed_ledger",
-            "removed_ledger_table_query": False,
-            "provider_filter": provider_value.lower() if provider_value is not None else None,
-            "invoice_line_kind_filter": line_kind_value.lower() if line_kind_value is not None else None,
-            "invoice_line_summary_count": 0,
-            "invoice_line_summary_limit": limit,
-            "invoice_line_summary_total_count_in_sample": 0,
-            "invoice_line_summary_truncated": False,
-            "billed_cost_total": 0.0,
-            "usage_quantity_total": 0.0,
-            "provider_counts": {},
-            "invoice_line_kind_counts": {},
-            "usage_unit_counts": {},
-            "invoice_line_summaries": [],
-            "raw_invoice_line_identifiers_returned": False,
-            "raw_invoice_source_identifiers_returned": False,
-            "provider_skus_returned": False,
-            "raw_storage_keys_returned": False,
-            "raw_urls_returned": False,
-            "execution_policy": {
-                "metadata_only": True,
-                "invoice_line_summary_ledger_query": False,
-                "removed_ledger_table_query": False,
-                "raw_invoice_line_identifiers_returned": False,
-                "raw_invoice_source_identifiers_returned": False,
-                "raw_storage_keys_returned": False,
-                "raw_urls_returned": False,
-            },
-            "limitations": [
-                "artifact_storage_invoice_line_summary_table_removed",
-                "no_persisted_invoice_line_summary_rows",
-                "invoice_line_identifier_hash_only",
-                "invoice_source_identifier_hash_only",
-                "provider_sku_not_returned",
-                "not_raw_provider_invoice_archive",
-                "not_authoritative_cloud_billing",
-                "bounded_invoice_line_summary_sample",
-            ],
-        }
-    query = db.query(ArtifactStorageInvoiceLineSummary)
-    if provider_value is not None:
-        query = query.filter(ArtifactStorageInvoiceLineSummary.provider == provider_value.lower())
-    if line_kind_value is not None:
-        query = query.filter(ArtifactStorageInvoiceLineSummary.invoice_line_kind == line_kind_value.lower())
-    rows = query.order_by(ArtifactStorageInvoiceLineSummary.created_at.desc()).limit(limit + 1).all()
-    truncated = len(rows) > limit
-    rows = rows[:limit]
-    provider_counts: dict[str, int] = {}
-    line_kind_counts: dict[str, int] = {}
-    usage_unit_counts: dict[str, int] = {}
-    billed_cost_total = 0.0
-    usage_quantity_total = 0.0
-    for row in rows:
-        _increment_count(provider_counts, getattr(row, "provider", "unknown") or "unknown")
-        _increment_count(line_kind_counts, getattr(row, "invoice_line_kind", "unknown") or "unknown")
-        _increment_count(usage_unit_counts, getattr(row, "usage_unit", "unknown") or "unknown")
-        billed_cost_total += float(getattr(row, "billed_cost", 0.0) or 0.0)
-        usage_quantity_total += float(getattr(row, "usage_quantity", 0.0) or 0.0)
     return {
         "profile": "artifact-storage-invoice-line-summary-profile-v1",
-        "invoice_line_summary_source": "artifact_storage_invoice_line_summaries",
+        "invoice_line_summary_source": "provider_invoice_summary_inputs",
+        "ledger_table": None,
+        "removed_table": "artifact_storage_invoice_line_summaries",
+        "ledger_status": "skipped_removed_ledger",
+        "removed_ledger_table_query": False,
         "provider_filter": provider_value.lower() if provider_value is not None else None,
         "invoice_line_kind_filter": line_kind_value.lower() if line_kind_value is not None else None,
-        "invoice_line_summary_count": len(rows),
+        "invoice_line_summary_count": 0,
         "invoice_line_summary_limit": limit,
-        "invoice_line_summary_total_count_in_sample": len(rows) + (1 if truncated else 0),
-        "invoice_line_summary_truncated": truncated,
-        "billed_cost_total": _round_cost(billed_cost_total),
-        "usage_quantity_total": round(usage_quantity_total, 6),
-        "provider_counts": dict(sorted(provider_counts.items())),
-        "invoice_line_kind_counts": dict(sorted(line_kind_counts.items())),
-        "usage_unit_counts": dict(sorted(usage_unit_counts.items())),
-        "invoice_line_summaries": [_serialize_artifact_storage_invoice_line_summary(row) for row in rows],
+        "invoice_line_summary_total_count_in_sample": 0,
+        "invoice_line_summary_truncated": False,
+        "billed_cost_total": 0.0,
+        "usage_quantity_total": 0.0,
+        "provider_counts": {},
+        "invoice_line_kind_counts": {},
+        "usage_unit_counts": {},
+        "invoice_line_summaries": [],
         "raw_invoice_line_identifiers_returned": False,
         "raw_invoice_source_identifiers_returned": False,
         "provider_skus_returned": False,
         "raw_storage_keys_returned": False,
         "raw_urls_returned": False,
+        "execution_policy": {
+            "metadata_only": True,
+            "invoice_line_summary_ledger_query": False,
+            "removed_ledger_table_query": False,
+            "raw_invoice_line_identifiers_returned": False,
+            "raw_invoice_source_identifiers_returned": False,
+            "raw_storage_keys_returned": False,
+            "raw_urls_returned": False,
+        },
         "limitations": [
-            "compact_invoice_line_summary_ledger",
+            "artifact_storage_invoice_line_summary_table_removed",
+            "no_persisted_invoice_line_summary_rows",
             "invoice_line_identifier_hash_only",
             "invoice_source_identifier_hash_only",
             "provider_sku_not_returned",
@@ -4011,48 +2907,14 @@ def _artifact_storage_invoice_line_summary_totals(
     period_end: datetime,
     limit: int,
 ) -> dict[str, object]:
-    query = db.query(ArtifactStorageInvoiceLineSummary).filter(
-        ArtifactStorageInvoiceLineSummary.provider == provider,
-        ArtifactStorageInvoiceLineSummary.storage_backend == storage_backend,
-        ArtifactStorageInvoiceLineSummary.storage_class == storage_class,
-        ArtifactStorageInvoiceLineSummary.billing_period_start == period_start,
-        ArtifactStorageInvoiceLineSummary.billing_period_end == period_end,
-    )
-    if region is not None:
-        query = query.filter(ArtifactStorageInvoiceLineSummary.region == region)
-    rows = query.order_by(ArtifactStorageInvoiceLineSummary.created_at.desc()).limit(limit + 1).all()
-    selected_rows = []
-    for row in rows:
-        if getattr(row, "provider", None) != provider:
-            continue
-        if getattr(row, "storage_backend", None) != storage_backend:
-            continue
-        if getattr(row, "storage_class", None) != storage_class:
-            continue
-        if region is not None and getattr(row, "region", None) != region:
-            continue
-        row_period_start = getattr(row, "billing_period_start", None)
-        row_period_end = getattr(row, "billing_period_end", None)
-        if not isinstance(row_period_start, datetime) or not isinstance(row_period_end, datetime):
-            continue
-        if _normalize_datetime(row_period_start) != period_start or _normalize_datetime(row_period_end) != period_end:
-            continue
-        selected_rows.append(row)
-    truncated = len(selected_rows) > limit
-    selected_rows = selected_rows[:limit]
-    line_kind_counts: dict[str, int] = {}
-    billed_cost_total = 0.0
-    usage_quantity_total = 0.0
-    for row in selected_rows:
-        _increment_count(line_kind_counts, getattr(row, "invoice_line_kind", "unknown") or "unknown")
-        billed_cost_total += float(getattr(row, "billed_cost", 0.0) or 0.0)
-        usage_quantity_total += float(getattr(row, "usage_quantity", 0.0) or 0.0)
     return {
-        "invoice_line_summary_count": len(selected_rows),
-        "invoice_line_summary_truncated": truncated,
-        "billed_cost_total": _round_cost(billed_cost_total),
-        "usage_quantity_total": round(usage_quantity_total, 6),
-        "invoice_line_kind_counts": dict(sorted(line_kind_counts.items())),
+        "invoice_line_summary_count": 0,
+        "invoice_line_summary_truncated": False,
+        "billed_cost_total": 0.0,
+        "usage_quantity_total": 0.0,
+        "invoice_line_kind_counts": {},
+        "removed_table": "artifact_storage_invoice_line_summaries",
+        "removed_ledger_table_query": False,
     }
 
 
@@ -4097,64 +2959,7 @@ def record_artifact_storage_cost_allocation_rule(
         effective_from=effective_from_value,
         effective_to=effective_to_value,
     )
-    if _is_sqlalchemy_session(db):
-        row = ArtifactStorageCostAllocationRule(
-            rule_key=rule_key,
-            provider=provider_value,
-            cost_scope_kind=scope_kind_value,
-            cost_scope_hash_prefix=scope_hash_prefix,
-            allocation_basis=basis_value,
-            allocation_ratio=ratio,
-            effective_from=effective_from_value,
-            effective_to=effective_to_value,
-            rule_status=status_value,
-            source=source_value,
-            rule_json={
-                "profile": "artifact-storage-cost-allocation-rule-compact-v1",
-                "cost_scope_identifier_hash_prefix": scope_hash_prefix,
-                "raw_cost_scope_identifier_returned": False,
-                "raw_storage_keys_returned": False,
-                "provider_invoice_line_items_returned": False,
-            },
-        )
-        return {
-            "profile": "artifact-storage-cost-allocation-rule-record-v1",
-            "record_status": "not_persisted_removed_ledger",
-            "allocation_rule": _serialize_artifact_storage_cost_allocation_rule(row),
-            "ledger_table": None,
-            "removed_table": "artifact_storage_cost_allocation_rules",
-            "removed_ledger_table_query": False,
-            "raw_cost_scope_identifier_returned": False,
-            "raw_storage_keys_returned": False,
-            "execution_policy": {
-                "metadata_only": True,
-                "allocation_rule_ledger_write": False,
-                "removed_ledger_table_query": False,
-                "raw_cost_scope_identifier_returned": False,
-                "raw_storage_keys_returned": False,
-            },
-            "limitations": [
-                "artifact_storage_cost_allocation_rule_ledger_removed",
-                "no_persisted_cost_allocation_rule_rows",
-                "operator_supplied_allocation_ratio",
-                "raw_cost_scope_identifiers_not_returned",
-                "not_chargeback_enforcement",
-            ],
-        }
-    existing = (
-        db.query(ArtifactStorageCostAllocationRule)
-        .filter(ArtifactStorageCostAllocationRule.rule_key == rule_key)
-        .one_or_none()
-    )
-    if existing is not None:
-        return {
-            "profile": "artifact-storage-cost-allocation-rule-record-v1",
-            "record_status": "existing",
-            "allocation_rule": _serialize_artifact_storage_cost_allocation_rule(existing),
-            "raw_cost_scope_identifier_returned": False,
-            "raw_storage_keys_returned": False,
-        }
-    row = ArtifactStorageCostAllocationRule(
+    row = SimpleNamespace(
         rule_key=rule_key,
         provider=provider_value,
         cost_scope_kind=scope_kind_value,
@@ -4173,14 +2978,29 @@ def record_artifact_storage_cost_allocation_rule(
             "provider_invoice_line_items_returned": False,
         },
     )
-    db.add(row)
-    db.commit()
     return {
         "profile": "artifact-storage-cost-allocation-rule-record-v1",
-        "record_status": "inserted",
+        "record_status": "not_persisted_removed_ledger",
         "allocation_rule": _serialize_artifact_storage_cost_allocation_rule(row),
+        "ledger_table": None,
+        "removed_table": "artifact_storage_cost_allocation_rules",
+        "removed_ledger_table_query": False,
         "raw_cost_scope_identifier_returned": False,
         "raw_storage_keys_returned": False,
+        "execution_policy": {
+            "metadata_only": True,
+            "allocation_rule_ledger_write": False,
+            "removed_ledger_table_query": False,
+            "raw_cost_scope_identifier_returned": False,
+            "raw_storage_keys_returned": False,
+        },
+        "limitations": [
+            "artifact_storage_cost_allocation_rule_ledger_removed",
+            "no_persisted_cost_allocation_rule_rows",
+            "operator_supplied_allocation_ratio",
+            "raw_cost_scope_identifiers_not_returned",
+            "not_chargeback_enforcement",
+        ],
     }
 
 
@@ -4197,74 +3017,35 @@ def artifact_storage_cost_allocation_rule_profile(
     scope_kind_value = _optional_compact_text(cost_scope_kind, max_length=64)
     provider_value = _optional_compact_text(provider, max_length=64)
     status_value = _optional_compact_text(status, max_length=32)
-    if _is_sqlalchemy_session(db):
-        return {
-            "profile": "artifact-storage-cost-allocation-rule-profile-v1",
-            "allocation_rule_source": "operator_supplied_allocation_ratio",
-            "ledger_table": None,
-            "removed_table": "artifact_storage_cost_allocation_rules",
-            "ledger_status": "skipped_removed_ledger",
-            "removed_ledger_table_query": False,
-            "cost_scope_kind_filter": scope_kind_value.lower() if scope_kind_value is not None else None,
-            "provider_filter": provider_value.lower() if provider_value is not None else None,
-            "status_filter": status_value.lower() if status_value is not None else None,
-            "allocation_rule_count": 0,
-            "allocation_rule_limit": limit,
-            "allocation_rule_total_count_in_sample": 0,
-            "allocation_rule_truncated": False,
-            "rule_status_counts": {"skipped_removed_ledger": 1},
-            "cost_scope_kind_counts": {},
-            "allocation_rules": [],
-            "raw_cost_scope_identifiers_returned": False,
-            "raw_storage_keys_returned": False,
-            "execution_policy": {
-                "metadata_only": True,
-                "allocation_rule_ledger_query": False,
-                "removed_ledger_table_query": False,
-                "raw_cost_scope_identifiers_returned": False,
-                "raw_storage_keys_returned": False,
-            },
-            "limitations": [
-                "artifact_storage_cost_allocation_rule_ledger_removed",
-                "no_persisted_cost_allocation_rule_rows",
-                "operator_supplied_allocation_ratio",
-                "raw_cost_scope_identifiers_not_returned",
-                "not_chargeback_enforcement",
-                "bounded_allocation_rule_sample",
-            ],
-        }
-    query = db.query(ArtifactStorageCostAllocationRule)
-    if scope_kind_value is not None:
-        query = query.filter(ArtifactStorageCostAllocationRule.cost_scope_kind == scope_kind_value.lower())
-    if provider_value is not None:
-        query = query.filter(ArtifactStorageCostAllocationRule.provider == provider_value.lower())
-    if status_value is not None:
-        query = query.filter(ArtifactStorageCostAllocationRule.rule_status == status_value.lower())
-    rows = query.order_by(ArtifactStorageCostAllocationRule.created_at.desc()).limit(limit + 1).all()
-    truncated = len(rows) > limit
-    rows = rows[:limit]
-    status_counts: dict[str, int] = {}
-    scope_kind_counts: dict[str, int] = {}
-    for row in rows:
-        _increment_count(status_counts, getattr(row, "rule_status", "unknown") or "unknown")
-        _increment_count(scope_kind_counts, getattr(row, "cost_scope_kind", "unknown") or "unknown")
     return {
         "profile": "artifact-storage-cost-allocation-rule-profile-v1",
-        "allocation_rule_source": "artifact_storage_cost_allocation_rules",
+        "allocation_rule_source": "operator_supplied_allocation_ratio",
+        "ledger_table": None,
+        "removed_table": "artifact_storage_cost_allocation_rules",
+        "ledger_status": "skipped_removed_ledger",
+        "removed_ledger_table_query": False,
         "cost_scope_kind_filter": scope_kind_value.lower() if scope_kind_value is not None else None,
         "provider_filter": provider_value.lower() if provider_value is not None else None,
         "status_filter": status_value.lower() if status_value is not None else None,
-        "allocation_rule_count": len(rows),
+        "allocation_rule_count": 0,
         "allocation_rule_limit": limit,
-        "allocation_rule_total_count_in_sample": len(rows) + (1 if truncated else 0),
-        "allocation_rule_truncated": truncated,
-        "rule_status_counts": dict(sorted(status_counts.items())),
-        "cost_scope_kind_counts": dict(sorted(scope_kind_counts.items())),
-        "allocation_rules": [_serialize_artifact_storage_cost_allocation_rule(row) for row in rows],
+        "allocation_rule_total_count_in_sample": 0,
+        "allocation_rule_truncated": False,
+        "rule_status_counts": {"skipped_removed_ledger": 1},
+        "cost_scope_kind_counts": {},
+        "allocation_rules": [],
         "raw_cost_scope_identifiers_returned": False,
         "raw_storage_keys_returned": False,
+        "execution_policy": {
+            "metadata_only": True,
+            "allocation_rule_ledger_query": False,
+            "removed_ledger_table_query": False,
+            "raw_cost_scope_identifiers_returned": False,
+            "raw_storage_keys_returned": False,
+        },
         "limitations": [
-            "compact_allocation_rule_ledger",
+            "artifact_storage_cost_allocation_rule_ledger_removed",
+            "no_persisted_cost_allocation_rule_rows",
             "operator_supplied_allocation_ratio",
             "raw_cost_scope_identifiers_not_returned",
             "not_chargeback_enforcement",
@@ -4283,139 +3064,42 @@ def apply_artifact_storage_cost_allocation_rules(
 ) -> dict[str, object]:
     if isinstance(limit, bool) or limit < 1:
         raise ValueError("limit must be a positive integer")
-    source_value = _optional_compact_text(source, max_length=120) or "allocation-rule-apply"
-    if _is_sqlalchemy_session(db):
-        provider_value = _optional_compact_text(provider, max_length=64)
-        return {
-            "profile": "artifact-storage-cost-allocation-rule-apply-v1",
-            "allocation_rule_source": "operator_supplied_allocation_ratio",
-            "ledger_table": None,
-            "removed_table": "artifact_storage_cost_allocation_rules",
-            "removed_allocation_table": "artifact_storage_cost_allocations",
-            "removed_reconciliation_table": "artifact_storage_billing_reconciliations",
-            "removed_ledger_table_query": False,
-            "apply_status": "skipped_removed_ledger",
-            "reconciliation_key_hash_prefix": _optional_compact_text(reconciliation_key_hash_prefix, max_length=16),
-            "provider": provider_value.lower() if provider_value is not None else None,
-            "rule_count": 0,
-            "allocation_count": 0,
-            "allocated_cost_total": 0.0,
-            "source_cost": None,
-            "allocations": [],
-            "raw_cost_scope_identifiers_returned": False,
-            "raw_storage_keys_returned": False,
-            "execution_policy": {
-                "metadata_only": True,
-                "allocation_rule_ledger_query": False,
-                "billing_reconciliation_ledger_query": False,
-                "cost_allocation_ledger_write": False,
-                "removed_ledger_table_query": False,
-                "raw_cost_scope_identifiers_returned": False,
-                "raw_storage_keys_returned": False,
-            },
-            "limitations": [
-                "artifact_storage_cost_allocation_rule_ledger_removed",
-                "artifact_storage_cost_allocation_ledger_removed",
-                "artifact_storage_billing_reconciliation_ledger_removed",
-                "no_persisted_cost_allocation_rule_rows",
-                "no_persisted_cost_allocation_rows",
-                "operator_supplied_allocation_rules",
-                "not_chargeback_enforcement",
-                "not_authoritative_cloud_billing",
-                "bounded_rule_apply",
-            ],
-        }
-    reconciliation = _select_artifact_storage_reconciliation_for_allocation(
-        db,
-        reconciliation_key_hash_prefix=reconciliation_key_hash_prefix,
-        provider=provider,
-    )
-    if reconciliation is None:
-        raise ValueError("matching artifact storage billing reconciliation not found")
-    period_start = _normalize_datetime(reconciliation.billing_period_start)
-    period_end = _normalize_datetime(reconciliation.billing_period_end)
-    reconciliation_hash_prefix = hashlib.sha256(str(reconciliation.reconciliation_key).encode("utf-8")).hexdigest()[:16]
-    rules = _artifact_storage_cost_allocation_rules_for_reconciliation(
-        db,
-        provider=reconciliation.provider,
-        period_start=period_start,
-        limit=limit,
-    )
-    allocation_results: list[dict[str, object]] = []
-    allocated_cost_total = 0.0
-    for rule in rules:
-        source_cost_value = float(reconciliation.provider_billed_cost)
-        ratio = float(getattr(rule, "allocation_ratio", 0.0) or 0.0)
-        allocated_cost = _round_cost(source_cost_value * ratio)
-        allocation_key = _artifact_storage_cost_allocation_key(
-            reconciliation_key_hash_prefix=reconciliation_hash_prefix,
-            provider=reconciliation.provider,
-            cost_scope_kind=rule.cost_scope_kind,
-            cost_scope_hash_prefix=rule.cost_scope_hash_prefix,
-            allocation_basis=rule.allocation_basis,
-            allocation_ratio=ratio,
-            billing_period_start=period_start,
-            billing_period_end=period_end,
-            source_cost=source_cost_value,
-        )
-        existing = (
-            db.query(ArtifactStorageCostAllocation)
-            .filter(ArtifactStorageCostAllocation.allocation_key == allocation_key)
-            .one_or_none()
-        )
-        if existing is not None:
-            allocation_results.append(_serialize_artifact_storage_cost_allocation(existing) | {"record_status": "existing"})
-            allocated_cost_total += float(getattr(existing, "allocated_cost", 0.0) or 0.0)
-            continue
-        row = ArtifactStorageCostAllocation(
-            allocation_key=allocation_key,
-            reconciliation_key_hash_prefix=reconciliation_hash_prefix,
-            provider=reconciliation.provider,
-            storage_backend=reconciliation.storage_backend,
-            storage_class=reconciliation.storage_class,
-            region=reconciliation.region,
-            currency=reconciliation.currency,
-            billing_period_start=period_start,
-            billing_period_end=period_end,
-            cost_scope_kind=rule.cost_scope_kind,
-            cost_scope_hash_prefix=rule.cost_scope_hash_prefix,
-            allocation_basis=rule.allocation_basis,
-            allocation_ratio=ratio,
-            allocated_cost=allocated_cost,
-            source_cost=source_cost_value,
-            allocation_status="allocated",
-            source=source_value,
-            allocation_json={
-                "profile": "artifact-storage-cost-allocation-rule-apply-compact-v1",
-                "rule_key_hash_prefix": _serialize_artifact_storage_cost_allocation_rule(rule)["rule_key_hash_prefix"],
-                "reconciliation_key_hash_prefix": reconciliation_hash_prefix,
-                "raw_cost_scope_identifier_returned": False,
-                "provider_invoice_line_items_returned": False,
-                "raw_storage_keys_returned": False,
-            },
-        )
-        db.add(row)
-        allocation_results.append(_serialize_artifact_storage_cost_allocation(row) | {"record_status": "inserted"})
-        allocated_cost_total += allocated_cost
-    if allocation_results:
-        db.commit()
+    _optional_compact_text(source, max_length=120)
+    provider_value = _optional_compact_text(provider, max_length=64)
     return {
         "profile": "artifact-storage-cost-allocation-rule-apply-v1",
-        "allocation_rule_source": "artifact_storage_cost_allocation_rules",
-        "reconciliation_key_hash_prefix": reconciliation_hash_prefix,
-        "provider": reconciliation.provider,
-        "billing_period_start": period_start.isoformat(),
-        "billing_period_end": period_end.isoformat(),
-        "rule_count": len(rules),
-        "allocation_count": len(allocation_results),
-        "allocated_cost_total": _round_cost(allocated_cost_total),
-        "source_cost": float(reconciliation.provider_billed_cost),
-        "allocations": allocation_results,
+        "allocation_rule_source": "operator_supplied_allocation_ratio",
+        "ledger_table": None,
+        "removed_table": "artifact_storage_cost_allocation_rules",
+        "removed_allocation_table": "artifact_storage_cost_allocations",
+        "removed_reconciliation_table": "artifact_storage_billing_reconciliations",
+        "removed_ledger_table_query": False,
+        "apply_status": "skipped_removed_ledger",
+        "reconciliation_key_hash_prefix": _optional_compact_text(reconciliation_key_hash_prefix, max_length=16),
+        "provider": provider_value.lower() if provider_value is not None else None,
+        "rule_count": 0,
+        "allocation_count": 0,
+        "allocated_cost_total": 0.0,
+        "source_cost": None,
+        "allocations": [],
         "raw_cost_scope_identifiers_returned": False,
         "raw_storage_keys_returned": False,
+        "execution_policy": {
+            "metadata_only": True,
+            "allocation_rule_ledger_query": False,
+            "billing_reconciliation_ledger_query": False,
+            "cost_allocation_ledger_write": False,
+            "removed_ledger_table_query": False,
+            "raw_cost_scope_identifiers_returned": False,
+            "raw_storage_keys_returned": False,
+        },
         "limitations": [
+            "artifact_storage_cost_allocation_rule_ledger_removed",
+            "artifact_storage_cost_allocation_ledger_removed",
+            "artifact_storage_billing_reconciliation_ledger_removed",
+            "no_persisted_cost_allocation_rule_rows",
+            "no_persisted_cost_allocation_rows",
             "operator_supplied_allocation_rules",
-            "compact_allocation_rule_apply",
             "not_chargeback_enforcement",
             "not_authoritative_cloud_billing",
             "bounded_rule_apply",
@@ -4449,118 +3133,17 @@ def record_artifact_storage_cost_allocation(
     if ratio > 1:
         raise ValueError("allocation_ratio must be between 0 and 1")
 
-    if _is_sqlalchemy_session(db):
-        period_start = _required_iso_datetime(billing_period_start, field_name="billing_period_start")
-        period_end = _required_iso_datetime(billing_period_end, field_name="billing_period_end")
-        if period_end <= period_start:
-            raise ValueError("billing_period_end must be after billing_period_start")
-        provider_value = _optional_compact_text(provider, max_length=64) or "unknown"
-        source_cost_value = _required_non_negative_float(source_cost, field_name="source_cost")
-        if source_cost_value < 0 or not math.isfinite(source_cost_value):
-            raise ValueError("source_cost must be a non-negative finite number")
-        allocated_cost = _round_cost(source_cost_value * ratio)
-        scope_hash_prefix = hashlib.sha256(scope_identifier_value.encode("utf-8")).hexdigest()[:16]
-        reconciliation_hash_prefix = _optional_compact_text(reconciliation_key_hash_prefix, max_length=16)
-        allocation_key = _artifact_storage_cost_allocation_key(
-            reconciliation_key_hash_prefix=reconciliation_hash_prefix,
-            provider=provider_value,
-            cost_scope_kind=scope_kind_value,
-            cost_scope_hash_prefix=scope_hash_prefix,
-            allocation_basis=basis_value,
-            allocation_ratio=ratio,
-            billing_period_start=period_start,
-            billing_period_end=period_end,
-            source_cost=source_cost_value,
-        )
-        row = ArtifactStorageCostAllocation(
-            allocation_key=allocation_key,
-            reconciliation_key_hash_prefix=reconciliation_hash_prefix,
-            provider=provider_value,
-            storage_backend="unknown",
-            storage_class="unknown",
-            region=None,
-            currency="USD",
-            billing_period_start=period_start,
-            billing_period_end=period_end,
-            cost_scope_kind=scope_kind_value,
-            cost_scope_hash_prefix=scope_hash_prefix,
-            allocation_basis=basis_value,
-            allocation_ratio=ratio,
-            allocated_cost=allocated_cost,
-            source_cost=source_cost_value,
-            allocation_status="allocated",
-            source=source_value,
-            allocation_json={
-                "profile": "artifact-storage-cost-allocation-compact-v1",
-                "allocation_basis": basis_value,
-                "cost_scope_identifier_hash_prefix": scope_hash_prefix,
-                "reconciliation_key_hash_prefix": reconciliation_hash_prefix,
-                "raw_cost_scope_identifier_returned": False,
-                "provider_invoice_line_items_returned": False,
-                "raw_storage_keys_returned": False,
-            },
-        )
-        return {
-            "profile": "artifact-storage-cost-allocation-record-v1",
-            "record_status": "not_persisted_removed_ledger",
-            "allocation": _serialize_artifact_storage_cost_allocation(row),
-            "ledger_table": None,
-            "removed_table": "artifact_storage_cost_allocations",
-            "removed_reconciliation_table": "artifact_storage_billing_reconciliations",
-            "removed_ledger_table_query": False,
-            "raw_cost_scope_identifier_returned": False,
-            "provider_invoice_line_items_returned": False,
-            "raw_storage_keys_returned": False,
-            "execution_policy": {
-                "metadata_only": True,
-                "cost_allocation_ledger_write": False,
-                "billing_reconciliation_ledger_query": False,
-                "removed_ledger_table_query": False,
-                "raw_cost_scope_identifier_returned": False,
-                "raw_storage_keys_returned": False,
-            },
-            "limitations": [
-                "artifact_storage_cost_allocation_ledger_removed",
-                "artifact_storage_billing_reconciliation_ledger_removed",
-                "no_persisted_cost_allocation_rows",
-                "operator_supplied_allocation_ratio",
-                "raw_cost_scope_identifiers_not_returned",
-                "not_provider_invoice_line_item_ingest",
-                "not_authoritative_cloud_billing",
-            ],
-        }
-
-    reconciliation = _select_artifact_storage_reconciliation_for_allocation(
-        db,
-        reconciliation_key_hash_prefix=reconciliation_key_hash_prefix,
-        provider=provider,
-    )
-    if reconciliation is not None:
-        period_start = _normalize_datetime(reconciliation.billing_period_start)
-        period_end = _normalize_datetime(reconciliation.billing_period_end)
-        provider_value = reconciliation.provider
-        backend_value = reconciliation.storage_backend
-        storage_class_value = reconciliation.storage_class
-        region_value = reconciliation.region
-        currency_value = reconciliation.currency
-        source_cost_value = float(source_cost) if source_cost is not None else float(reconciliation.provider_billed_cost)
-        reconciliation_hash_prefix = hashlib.sha256(str(reconciliation.reconciliation_key).encode("utf-8")).hexdigest()[:16]
-    else:
-        period_start = _required_iso_datetime(billing_period_start, field_name="billing_period_start")
-        period_end = _required_iso_datetime(billing_period_end, field_name="billing_period_end")
-        if period_end <= period_start:
-            raise ValueError("billing_period_end must be after billing_period_start")
-        provider_value = _optional_compact_text(provider, max_length=64) or "unknown"
-        backend_value = "unknown"
-        storage_class_value = "unknown"
-        region_value = None
-        currency_value = "USD"
-        source_cost_value = _required_non_negative_float(source_cost, field_name="source_cost")
-        reconciliation_hash_prefix = _optional_compact_text(reconciliation_key_hash_prefix, max_length=16)
+    period_start = _required_iso_datetime(billing_period_start, field_name="billing_period_start")
+    period_end = _required_iso_datetime(billing_period_end, field_name="billing_period_end")
+    if period_end <= period_start:
+        raise ValueError("billing_period_end must be after billing_period_start")
+    provider_value = _optional_compact_text(provider, max_length=64) or "unknown"
+    source_cost_value = _required_non_negative_float(source_cost, field_name="source_cost")
     if source_cost_value < 0 or not math.isfinite(source_cost_value):
         raise ValueError("source_cost must be a non-negative finite number")
     allocated_cost = _round_cost(source_cost_value * ratio)
     scope_hash_prefix = hashlib.sha256(scope_identifier_value.encode("utf-8")).hexdigest()[:16]
+    reconciliation_hash_prefix = _optional_compact_text(reconciliation_key_hash_prefix, max_length=16)
     allocation_key = _artifact_storage_cost_allocation_key(
         reconciliation_key_hash_prefix=reconciliation_hash_prefix,
         provider=provider_value,
@@ -4572,28 +3155,14 @@ def record_artifact_storage_cost_allocation(
         billing_period_end=period_end,
         source_cost=source_cost_value,
     )
-    existing = (
-        db.query(ArtifactStorageCostAllocation)
-        .filter(ArtifactStorageCostAllocation.allocation_key == allocation_key)
-        .one_or_none()
-    )
-    if existing is not None:
-        return {
-            "profile": "artifact-storage-cost-allocation-record-v1",
-            "record_status": "existing",
-            "allocation": _serialize_artifact_storage_cost_allocation(existing),
-            "raw_cost_scope_identifier_returned": False,
-            "provider_invoice_line_items_returned": False,
-            "raw_storage_keys_returned": False,
-        }
-    row = ArtifactStorageCostAllocation(
+    row = SimpleNamespace(
         allocation_key=allocation_key,
         reconciliation_key_hash_prefix=reconciliation_hash_prefix,
         provider=provider_value,
-        storage_backend=backend_value,
-        storage_class=storage_class_value,
-        region=region_value,
-        currency=currency_value,
+        storage_backend="unknown",
+        storage_class="unknown",
+        region=None,
+        currency="USD",
         billing_period_start=period_start,
         billing_period_end=period_end,
         cost_scope_kind=scope_kind_value,
@@ -4614,15 +3183,34 @@ def record_artifact_storage_cost_allocation(
             "raw_storage_keys_returned": False,
         },
     )
-    db.add(row)
-    db.commit()
     return {
         "profile": "artifact-storage-cost-allocation-record-v1",
-        "record_status": "inserted",
+        "record_status": "not_persisted_removed_ledger",
         "allocation": _serialize_artifact_storage_cost_allocation(row),
+        "ledger_table": None,
+        "removed_table": "artifact_storage_cost_allocations",
+        "removed_reconciliation_table": "artifact_storage_billing_reconciliations",
+        "removed_ledger_table_query": False,
         "raw_cost_scope_identifier_returned": False,
         "provider_invoice_line_items_returned": False,
         "raw_storage_keys_returned": False,
+        "execution_policy": {
+            "metadata_only": True,
+            "cost_allocation_ledger_write": False,
+            "billing_reconciliation_ledger_query": False,
+            "removed_ledger_table_query": False,
+            "raw_cost_scope_identifier_returned": False,
+            "raw_storage_keys_returned": False,
+        },
+        "limitations": [
+            "artifact_storage_cost_allocation_ledger_removed",
+            "artifact_storage_billing_reconciliation_ledger_removed",
+            "no_persisted_cost_allocation_rows",
+            "operator_supplied_allocation_ratio",
+            "raw_cost_scope_identifiers_not_returned",
+            "not_provider_invoice_line_item_ingest",
+            "not_authoritative_cloud_billing",
+        ],
     }
 
 
@@ -4637,78 +3225,37 @@ def artifact_storage_cost_allocation_profile(
         raise ValueError("limit must be a positive integer")
     scope_kind_value = _optional_compact_text(cost_scope_kind, max_length=64)
     provider_value = _optional_compact_text(provider, max_length=64)
-    if _is_sqlalchemy_session(db):
-        return {
-            "profile": "artifact-storage-cost-allocation-profile-v1",
-            "allocation_source": "operator_supplied_allocation_ratio",
-            "ledger_table": None,
-            "removed_table": "artifact_storage_cost_allocations",
-            "ledger_status": "skipped_removed_ledger",
-            "removed_ledger_table_query": False,
-            "cost_scope_kind_filter": scope_kind_value.lower() if scope_kind_value is not None else None,
-            "provider_filter": provider_value.lower() if provider_value is not None else None,
-            "allocation_count": 0,
-            "allocation_limit": limit,
-            "allocation_total_count_in_sample": 0,
-            "allocation_truncated": False,
-            "allocated_cost_total": 0.0,
-            "cost_scope_kind_counts": {},
-            "allocation_status_counts": {"skipped_removed_ledger": 1},
-            "allocations": [],
-            "raw_cost_scope_identifiers_returned": False,
-            "provider_invoice_line_items_returned": False,
-            "raw_storage_keys_returned": False,
-            "execution_policy": {
-                "metadata_only": True,
-                "cost_allocation_ledger_query": False,
-                "removed_ledger_table_query": False,
-                "raw_cost_scope_identifiers_returned": False,
-                "raw_storage_keys_returned": False,
-            },
-            "limitations": [
-                "artifact_storage_cost_allocation_ledger_removed",
-                "no_persisted_cost_allocation_rows",
-                "operator_supplied_allocation_ratio",
-                "raw_cost_scope_identifiers_not_returned",
-                "not_provider_invoice_line_item_ingest",
-                "not_authoritative_cloud_billing",
-                "bounded_allocation_sample",
-            ],
-        }
-    query = db.query(ArtifactStorageCostAllocation)
-    if scope_kind_value is not None:
-        query = query.filter(ArtifactStorageCostAllocation.cost_scope_kind == scope_kind_value.lower())
-    if provider_value is not None:
-        query = query.filter(ArtifactStorageCostAllocation.provider == provider_value.lower())
-    rows = query.order_by(ArtifactStorageCostAllocation.created_at.desc()).limit(limit + 1).all()
-    truncated = len(rows) > limit
-    rows = rows[:limit]
-    scope_kind_counts: dict[str, int] = {}
-    status_counts: dict[str, int] = {}
-    allocated_cost_total = 0.0
-    for row in rows:
-        _increment_count(scope_kind_counts, getattr(row, "cost_scope_kind", "unknown") or "unknown")
-        _increment_count(status_counts, getattr(row, "allocation_status", "unknown") or "unknown")
-        allocated_cost_total += float(getattr(row, "allocated_cost", 0.0) or 0.0)
     return {
         "profile": "artifact-storage-cost-allocation-profile-v1",
-        "allocation_source": "artifact_storage_cost_allocations",
+        "allocation_source": "operator_supplied_allocation_ratio",
+        "ledger_table": None,
+        "removed_table": "artifact_storage_cost_allocations",
+        "ledger_status": "skipped_removed_ledger",
+        "removed_ledger_table_query": False,
         "cost_scope_kind_filter": scope_kind_value.lower() if scope_kind_value is not None else None,
         "provider_filter": provider_value.lower() if provider_value is not None else None,
-        "allocation_count": len(rows),
+        "allocation_count": 0,
         "allocation_limit": limit,
-        "allocation_total_count_in_sample": len(rows) + (1 if truncated else 0),
-        "allocation_truncated": truncated,
-        "allocated_cost_total": _round_cost(allocated_cost_total),
-        "cost_scope_kind_counts": dict(sorted(scope_kind_counts.items())),
-        "allocation_status_counts": dict(sorted(status_counts.items())),
-        "allocations": [_serialize_artifact_storage_cost_allocation(row) for row in rows],
+        "allocation_total_count_in_sample": 0,
+        "allocation_truncated": False,
+        "allocated_cost_total": 0.0,
+        "cost_scope_kind_counts": {},
+        "allocation_status_counts": {"skipped_removed_ledger": 1},
+        "allocations": [],
         "raw_cost_scope_identifiers_returned": False,
         "provider_invoice_line_items_returned": False,
         "raw_storage_keys_returned": False,
+        "execution_policy": {
+            "metadata_only": True,
+            "cost_allocation_ledger_query": False,
+            "removed_ledger_table_query": False,
+            "raw_cost_scope_identifiers_returned": False,
+            "raw_storage_keys_returned": False,
+        },
         "limitations": [
+            "artifact_storage_cost_allocation_ledger_removed",
+            "no_persisted_cost_allocation_rows",
             "operator_supplied_allocation_ratio",
-            "compact_cost_allocation_ledger",
             "raw_cost_scope_identifiers_not_returned",
             "not_provider_invoice_line_item_ingest",
             "not_authoritative_cloud_billing",
@@ -5042,146 +3589,46 @@ def record_artifact_storage_inventory_manifest_run(
     normalized_format = _required_inventory_manifest_format(manifest_format)
     normalized_worker_id = _ledger_text(worker_id, max_length=255)
     normalized_run_id = _ledger_text(run_id, max_length=96)
-    if _is_sqlalchemy_session(db):
-        return {
-            "profile": "s3-inventory-inspired-artifact-storage-inventory-manifest-ledger-record-v1",
-            "source": "removed_artifact_storage_inventory_manifest_run_ledger",
-            "ledger_id": None,
-            "ledger_status": "not_persisted_removed_ledger",
-            "ledger_table": None,
-            "removed_table": "artifact_storage_inventory_manifest_runs",
-            "removed_ledger_table_query": False,
-            "manifest_run_key": None,
-            "run_id": normalized_run_id,
-            "worker_id": normalized_worker_id,
-            "inventory_cursor": None,
-            "manifest_key_hash_prefix": hashlib.sha256(normalized_manifest_key.encode("utf-8")).hexdigest()[:16],
-            "prefix_hash_prefix": hashlib.sha256(prefix.encode("utf-8")).hexdigest()[:16]
-            if isinstance(prefix, str)
-            else None,
-            "manifest_format": normalized_format,
-            "complete_manifest": bool(complete_manifest),
-            "ingest_status": "skipped_removed_ledger",
-            "manifest_bytes_read": 0,
-            "manifest_row_scan_count": 0,
-            "inventory_object_count": 0,
-            "active_reference_count": 0,
-            "referenced_inventory_key_count": 0,
-            "orphan_candidate_key_count": 0,
-            "missing_reference_key_count": None,
-            "manifest_row_truncated": False,
-            "orphan_candidate_key_truncated": False,
-            "missing_reference_key_truncated": None,
-            "ledger_write_policy": {
-                "manifest_key_stored_as_hash": True,
-                "prefix_stored_as_hash": isinstance(prefix, str),
-                "raw_inventory_keys_stored": False,
-                "raw_urls_stored": False,
-                "payload_bytes_stored": False,
-                "cursor_persisted": False,
-                "cross_manifest_consistent_snapshot": False,
-            },
-            "execution_policy": {
-                "inventory_manifest_read": False,
-                "inventory_manifest_ledger_write": False,
-                "removed_ledger_table_query": False,
-                "live_storage_listing_read": False,
-                "payload_bytes_read": False,
-                "delete_execution": False,
-                "repair_execution": False,
-                "object_lock_verified": False,
-            },
-            "limitations": [
-                "artifact_storage_inventory_manifest_run_ledger_removed",
-                "inventory_manifest_run_not_persisted",
-                "inventory_manifest_not_read_for_removed_ledger",
-                "not_inventory_ledger_reconciler",
-                "not_delete_execution",
-                "not_repair_execution",
-                "not_object_lock_verification",
-                "payload_bytes_not_read",
-                "raw_inventory_keys_not_stored",
-                "raw_urls_not_returned",
-                "artifact_paths_not_returned",
-            ],
-        }
-    profile = artifact_storage_inventory_manifest_profile(
-        db,
-        storage=storage,
-        manifest_key=normalized_manifest_key,
-        manifest_format=normalized_format,
-        prefix=prefix,
-        limit=limit,
-        max_manifest_bytes=max_manifest_bytes,
-        max_inventory_rows=max_inventory_rows,
-        complete_manifest=complete_manifest,
-    )
-    manifest_key_text = str(profile["inventory_manifest_key"])
-    manifest_hash = hashlib.sha256(manifest_key_text.encode("utf-8")).hexdigest()
-    prefix_hash_prefix = hashlib.sha256(prefix.encode("utf-8")).hexdigest()[:16] if isinstance(prefix, str) else None
-    if normalized_run_id is None:
-        normalized_run_id = _inventory_manifest_run_id(profile, worker_id=normalized_worker_id)
-    inventory_cursor = _inventory_manifest_cursor(profile)
-    manifest_run_key = _inventory_manifest_run_key(profile, run_id=normalized_run_id, worker_id=normalized_worker_id)
-    summary_json = _inventory_manifest_ledger_summary(profile)
-    ledger = ArtifactStorageInventoryManifestRun(
-        manifest_run_key=manifest_run_key,
-        run_id=normalized_run_id,
-        worker_id=normalized_worker_id,
-        inventory_cursor=inventory_cursor,
-        manifest_key_hash=manifest_hash,
-        manifest_key_hash_prefix=manifest_hash[:16],
-        manifest_format=str(profile["inventory_manifest_format"]),
-        prefix_hash_prefix=prefix_hash_prefix,
-        complete_manifest=bool(profile["complete_manifest"]),
-        ingest_status="recorded",
-        manifest_bytes_read=int(profile["manifest_bytes_read"]),
-        manifest_row_scan_count=int(profile["manifest_row_scan_count"]),
-        inventory_object_count=int(profile["inventory_object_count"]),
-        active_reference_count=int(profile["active_reference_count"]),
-        referenced_inventory_key_count=int(profile["referenced_inventory_key_count"]),
-        orphan_candidate_key_count=int(profile["orphan_candidate_key_count"]),
-        missing_reference_key_count=_ledger_int(profile.get("missing_reference_key_count")),
-        manifest_summary_json=summary_json,
-    )
-    db.add(ledger)
-    db.commit()
-    db.refresh(ledger)
     return {
         "profile": "s3-inventory-inspired-artifact-storage-inventory-manifest-ledger-record-v1",
-        "source": "artifact_storage_inventory_manifest_profile_compact_ledger",
-        "ledger_id": getattr(ledger, "id", None),
-        "manifest_run_key": manifest_run_key,
+        "source": "removed_artifact_storage_inventory_manifest_run_ledger",
+        "ledger_id": None,
+        "ledger_status": "not_persisted_removed_ledger",
+        "ledger_table": None,
+        "removed_table": "artifact_storage_inventory_manifest_runs",
+        "removed_ledger_table_query": False,
+        "manifest_run_key": None,
         "run_id": normalized_run_id,
         "worker_id": normalized_worker_id,
-        "inventory_cursor": inventory_cursor,
-        "manifest_key_hash_prefix": manifest_hash[:16],
-        "prefix_hash_prefix": prefix_hash_prefix,
-        "manifest_format": profile["inventory_manifest_format"],
-        "complete_manifest": bool(profile["complete_manifest"]),
-        "ingest_status": "recorded",
-        "manifest_bytes_read": int(profile["manifest_bytes_read"]),
-        "manifest_row_scan_count": int(profile["manifest_row_scan_count"]),
-        "inventory_object_count": int(profile["inventory_object_count"]),
-        "active_reference_count": int(profile["active_reference_count"]),
-        "referenced_inventory_key_count": int(profile["referenced_inventory_key_count"]),
-        "orphan_candidate_key_count": int(profile["orphan_candidate_key_count"]),
-        "missing_reference_key_count": _ledger_int(profile.get("missing_reference_key_count")),
-        "manifest_row_truncated": bool(profile["manifest_row_truncated"]),
-        "orphan_candidate_key_truncated": bool(profile["orphan_candidate_key_truncated"]),
-        "missing_reference_key_truncated": profile.get("missing_reference_key_truncated"),
+        "inventory_cursor": None,
+        "manifest_key_hash_prefix": hashlib.sha256(normalized_manifest_key.encode("utf-8")).hexdigest()[:16],
+        "prefix_hash_prefix": hashlib.sha256(prefix.encode("utf-8")).hexdigest()[:16] if isinstance(prefix, str) else None,
+        "manifest_format": normalized_format,
+        "complete_manifest": bool(complete_manifest),
+        "ingest_status": "skipped_removed_ledger",
+        "manifest_bytes_read": 0,
+        "manifest_row_scan_count": 0,
+        "inventory_object_count": 0,
+        "active_reference_count": 0,
+        "referenced_inventory_key_count": 0,
+        "orphan_candidate_key_count": 0,
+        "missing_reference_key_count": None,
+        "manifest_row_truncated": False,
+        "orphan_candidate_key_truncated": False,
+        "missing_reference_key_truncated": None,
         "ledger_write_policy": {
             "manifest_key_stored_as_hash": True,
-            "prefix_stored_as_hash": prefix_hash_prefix is not None,
+            "prefix_stored_as_hash": isinstance(prefix, str),
             "raw_inventory_keys_stored": False,
             "raw_urls_stored": False,
             "payload_bytes_stored": False,
-            "cursor_persisted": True,
+            "cursor_persisted": False,
             "cross_manifest_consistent_snapshot": False,
         },
         "execution_policy": {
-            "inventory_manifest_read": True,
-            "inventory_manifest_ledger_write": True,
+            "inventory_manifest_read": False,
+            "inventory_manifest_ledger_write": False,
+            "removed_ledger_table_query": False,
             "live_storage_listing_read": False,
             "payload_bytes_read": False,
             "delete_execution": False,
@@ -5189,10 +3636,9 @@ def record_artifact_storage_inventory_manifest_run(
             "object_lock_verified": False,
         },
         "limitations": [
-            "single_manifest_ledger_record",
-            "bounded_inventory_manifest_reader",
-            "cursor_persisted_for_manifest_sequence_only",
-            "not_cross_manifest_consistent_snapshot",
+            "artifact_storage_inventory_manifest_run_ledger_removed",
+            "inventory_manifest_run_not_persisted",
+            "inventory_manifest_not_read_for_removed_ledger",
             "not_inventory_ledger_reconciler",
             "not_delete_execution",
             "not_repair_execution",
@@ -5201,7 +3647,6 @@ def record_artifact_storage_inventory_manifest_run(
             "raw_inventory_keys_not_stored",
             "raw_urls_not_returned",
             "artifact_paths_not_returned",
-            "not_exactly_once_worker_runtime",
         ],
     }
 
@@ -5256,121 +3701,43 @@ def artifact_storage_inventory_manifest_ledger_reconciliation_profile(
 ) -> dict[str, object]:
     if isinstance(limit, bool) or limit < 0 or limit > 10_000:
         raise ValueError("limit must be between 0 and 10000")
-    if _is_sqlalchemy_session(db):
-        return {
-            "profile": "s3-inventory-inspired-artifact-storage-inventory-manifest-ledger-reconciliation-profile-v1",
-            "source": "removed_artifact_storage_inventory_manifest_run_ledger",
-            "ledger_table": None,
-            "removed_table": "artifact_storage_inventory_manifest_runs",
-            "ledger_status": "skipped_removed_ledger",
-            "removed_ledger_table_query": False,
-            "ledger_row_scan_limit": limit,
-            "ledger_row_scan_count": 0,
-            "ledger_row_truncated": False,
-            "run_count": 0,
-            "complete_manifest_run_count": 0,
-            "distinct_inventory_cursor_count": 0,
-            "duplicate_inventory_cursor_count": 0,
-            "ingest_status_counts": {},
-            "manifest_bytes_read_total": 0,
-            "manifest_row_scan_count_total": 0,
-            "inventory_object_count_total": 0,
-            "active_reference_count_total": 0,
-            "referenced_inventory_key_count_total": 0,
-            "orphan_candidate_key_count_total": 0,
-            "missing_reference_key_count_total": 0,
-            "latest_created_at": None,
-            "ledger_rows": [],
-            "ledger_policy": {
-                "raw_manifest_keys_returned": False,
-                "raw_inventory_keys_returned": False,
-                "raw_urls_returned": False,
-                "artifact_paths_returned": False,
-                "payload_bytes_returned": False,
-                "cursor_returned_as_hash_prefix": False,
-            },
-            "execution_policy": {
-                "metadata_only": True,
-                "inventory_manifest_read": False,
-                "inventory_manifest_ledger_read": False,
-                "removed_ledger_table_query": False,
-                "live_storage_listing_read": False,
-                "payload_bytes_read": False,
-                "delete_execution": False,
-                "repair_execution": False,
-                "object_lock_verified": False,
-            },
-            "limitations": [
-                "artifact_storage_inventory_manifest_run_ledger_removed",
-                "inventory_manifest_ledger_reconciliation_skipped",
-                "metadata_only_removed_ledger_evidence",
-                "not_inventory_manifest_reader",
-                "not_delete_execution",
-                "not_repair_execution",
-                "not_object_lock_verification",
-                "payload_bytes_not_read",
-                "raw_inventory_keys_not_returned",
-                "raw_urls_not_returned",
-                "artifact_paths_not_returned",
-            ],
-        }
-    rows = (
-        db.query(ArtifactStorageInventoryManifestRun)
-        .order_by(
-            ArtifactStorageInventoryManifestRun.created_at.desc(),
-            ArtifactStorageInventoryManifestRun.id.desc(),
-        )
-        .limit(limit + 1)
-        .all()
-    )
-    bounded_rows = list(rows[:limit])
-    ledger_rows = [_inventory_manifest_ledger_row(row, row_index=index) for index, row in enumerate(bounded_rows)]
-    cursor_counts: dict[str, int] = {}
-    status_counts: dict[str, int] = {}
-    complete_manifest_count = 0
-    for row in bounded_rows:
-        cursor = _ledger_text(getattr(row, "inventory_cursor", None), max_length=255)
-        if cursor is not None:
-            cursor_counts[cursor] = cursor_counts.get(cursor, 0) + 1
-        status = _ledger_text(getattr(row, "ingest_status", None), max_length=32, default="unknown") or "unknown"
-        status_counts[status] = status_counts.get(status, 0) + 1
-        if getattr(row, "complete_manifest", False) is True:
-            complete_manifest_count += 1
-    latest_created_at = ledger_rows[0]["created_at"] if ledger_rows else None
     return {
         "profile": "s3-inventory-inspired-artifact-storage-inventory-manifest-ledger-reconciliation-profile-v1",
-        "source": "artifact_storage_inventory_manifest_runs_compact_ledger",
+        "source": "removed_artifact_storage_inventory_manifest_run_ledger",
+        "ledger_table": None,
+        "removed_table": "artifact_storage_inventory_manifest_runs",
+        "ledger_status": "skipped_removed_ledger",
+        "removed_ledger_table_query": False,
         "ledger_row_scan_limit": limit,
-        "ledger_row_scan_count": len(bounded_rows),
-        "ledger_row_truncated": len(rows) > limit,
-        "run_count": len(bounded_rows),
-        "complete_manifest_run_count": complete_manifest_count,
-        "distinct_inventory_cursor_count": len(cursor_counts),
-        "duplicate_inventory_cursor_count": sum(1 for count in cursor_counts.values() if count > 1),
-        "ingest_status_counts": status_counts,
-        "manifest_bytes_read_total": sum(int(row["manifest_bytes_read"]) for row in ledger_rows),
-        "manifest_row_scan_count_total": sum(int(row["manifest_row_scan_count"]) for row in ledger_rows),
-        "inventory_object_count_total": sum(int(row["inventory_object_count"]) for row in ledger_rows),
-        "active_reference_count_total": sum(int(row["active_reference_count"]) for row in ledger_rows),
-        "referenced_inventory_key_count_total": sum(
-            int(row["referenced_inventory_key_count"]) for row in ledger_rows
-        ),
-        "orphan_candidate_key_count_total": sum(int(row["orphan_candidate_key_count"]) for row in ledger_rows),
-        "missing_reference_key_count_total": sum(int(row["missing_reference_key_count"]) for row in ledger_rows),
-        "latest_created_at": latest_created_at,
-        "ledger_rows": ledger_rows,
+        "ledger_row_scan_count": 0,
+        "ledger_row_truncated": False,
+        "run_count": 0,
+        "complete_manifest_run_count": 0,
+        "distinct_inventory_cursor_count": 0,
+        "duplicate_inventory_cursor_count": 0,
+        "ingest_status_counts": {},
+        "manifest_bytes_read_total": 0,
+        "manifest_row_scan_count_total": 0,
+        "inventory_object_count_total": 0,
+        "active_reference_count_total": 0,
+        "referenced_inventory_key_count_total": 0,
+        "orphan_candidate_key_count_total": 0,
+        "missing_reference_key_count_total": 0,
+        "latest_created_at": None,
+        "ledger_rows": [],
         "ledger_policy": {
             "raw_manifest_keys_returned": False,
             "raw_inventory_keys_returned": False,
             "raw_urls_returned": False,
             "artifact_paths_returned": False,
             "payload_bytes_returned": False,
-            "cursor_returned_as_hash_prefix": True,
+            "cursor_returned_as_hash_prefix": False,
         },
         "execution_policy": {
             "metadata_only": True,
             "inventory_manifest_read": False,
-            "inventory_manifest_ledger_read": True,
+            "inventory_manifest_ledger_read": False,
+            "removed_ledger_table_query": False,
             "live_storage_listing_read": False,
             "payload_bytes_read": False,
             "delete_execution": False,
@@ -5378,10 +3745,10 @@ def artifact_storage_inventory_manifest_ledger_reconciliation_profile(
             "object_lock_verified": False,
         },
         "limitations": [
-            "bounded_inventory_manifest_ledger_reconciliation_profile",
-            "metadata_only_ledger_scan",
+            "artifact_storage_inventory_manifest_run_ledger_removed",
+            "inventory_manifest_ledger_reconciliation_skipped",
+            "metadata_only_removed_ledger_evidence",
             "not_inventory_manifest_reader",
-            "not_cross_manifest_consistent_snapshot",
             "not_delete_execution",
             "not_repair_execution",
             "not_object_lock_verification",
@@ -5389,7 +3756,6 @@ def artifact_storage_inventory_manifest_ledger_reconciliation_profile(
             "raw_inventory_keys_not_returned",
             "raw_urls_not_returned",
             "artifact_paths_not_returned",
-            "not_exactly_once_worker_runtime",
         ],
     }
 
@@ -6478,29 +4844,8 @@ def _artifact_storage_cost_allocation_rules_for_reconciliation(
     provider: str,
     period_start: datetime,
     limit: int,
-) -> list[ArtifactStorageCostAllocationRule]:
-    rows = (
-        db.query(ArtifactStorageCostAllocationRule)
-        .filter(ArtifactStorageCostAllocationRule.rule_status == "active")
-        .order_by(ArtifactStorageCostAllocationRule.created_at.desc())
-        .limit(limit + 1)
-        .all()
-    )
-    selected: list[ArtifactStorageCostAllocationRule] = []
-    for row in rows:
-        row_provider = getattr(row, "provider", None)
-        if row_provider is not None and row_provider != provider:
-            continue
-        effective_from = getattr(row, "effective_from", None)
-        effective_to = getattr(row, "effective_to", None)
-        if isinstance(effective_from, datetime) and _normalize_datetime(effective_from) > period_start:
-            continue
-        if isinstance(effective_to, datetime) and _normalize_datetime(effective_to) <= period_start:
-            continue
-        selected.append(row)
-        if len(selected) >= limit:
-            break
-    return selected
+) -> list[object]:
+    return []
 
 
 def _artifact_storage_invoice_line_summary_key(
@@ -6550,19 +4895,9 @@ def _select_artifact_storage_reconciliation_for_allocation(
     *,
     reconciliation_key_hash_prefix: str | None,
     provider: str | None,
-) -> ArtifactStorageBillingReconciliation | None:
-    query = db.query(ArtifactStorageBillingReconciliation)
-    provider_value = _optional_compact_text(provider, max_length=64)
-    if provider_value is not None:
-        query = query.filter(ArtifactStorageBillingReconciliation.provider == provider_value.lower())
-    rows = query.order_by(ArtifactStorageBillingReconciliation.created_at.desc()).limit(100).all()
-    hash_prefix_value = _optional_compact_text(reconciliation_key_hash_prefix, max_length=16)
-    if hash_prefix_value is None:
-        return rows[0] if rows else None
-    for row in rows:
-        key = getattr(row, "reconciliation_key", "") or ""
-        if hashlib.sha256(str(key).encode("utf-8")).hexdigest()[:16] == hash_prefix_value:
-            return row
+) -> object | None:
+    _optional_compact_text(provider, max_length=64)
+    _optional_compact_text(reconciliation_key_hash_prefix, max_length=16)
     return None
 
 
@@ -6575,29 +4910,11 @@ def _artifact_storage_price_rows_for_reconciliation(
     region: str | None,
     period_start: datetime,
     limit: int,
-) -> list[ArtifactStoragePriceVersion]:
-    query = db.query(ArtifactStoragePriceVersion).filter(
-        ArtifactStoragePriceVersion.provider == provider,
-        ArtifactStoragePriceVersion.storage_backend == storage_backend,
-        ArtifactStoragePriceVersion.storage_class == storage_class,
-        ArtifactStoragePriceVersion.status == "active",
-    )
-    if region is not None:
-        query = query.filter(ArtifactStoragePriceVersion.region == region)
-    rows = query.order_by(ArtifactStoragePriceVersion.created_at.desc()).limit(limit).all()
-    selected: list[ArtifactStoragePriceVersion] = []
-    for row in rows:
-        effective_from = getattr(row, "effective_from", None)
-        effective_to = getattr(row, "effective_to", None)
-        if isinstance(effective_from, datetime) and _normalize_datetime(effective_from) > period_start:
-            continue
-        if isinstance(effective_to, datetime) and _normalize_datetime(effective_to) <= period_start:
-            continue
-        selected.append(row)
-    return selected
+) -> list[object]:
+    return []
 
 
-def _serialize_artifact_storage_price_version(row: ArtifactStoragePriceVersion) -> dict[str, object]:
+def _serialize_artifact_storage_price_version(row: object) -> dict[str, object]:
     key = getattr(row, "price_version_key", "") or ""
     effective_from = getattr(row, "effective_from", None)
     effective_to = getattr(row, "effective_to", None)
@@ -6625,7 +4942,7 @@ def _serialize_artifact_storage_price_version(row: ArtifactStoragePriceVersion) 
 
 
 def _serialize_artifact_storage_billing_reconciliation(
-    row: ArtifactStorageBillingReconciliation,
+    row: object,
 ) -> dict[str, object]:
     key = getattr(row, "reconciliation_key", "") or ""
     period_start = getattr(row, "billing_period_start", None)
@@ -6669,7 +4986,7 @@ def _serialize_artifact_storage_billing_reconciliation(
     }
 
 
-def _serialize_artifact_storage_invoice_line_summary(row: ArtifactStorageInvoiceLineSummary) -> dict[str, object]:
+def _serialize_artifact_storage_invoice_line_summary(row: object) -> dict[str, object]:
     key = getattr(row, "invoice_line_key", "") or ""
     period_start = getattr(row, "billing_period_start", None)
     period_end = getattr(row, "billing_period_end", None)
@@ -6698,7 +5015,7 @@ def _serialize_artifact_storage_invoice_line_summary(row: ArtifactStorageInvoice
     }
 
 
-def _serialize_artifact_storage_cost_allocation_rule(row: ArtifactStorageCostAllocationRule) -> dict[str, object]:
+def _serialize_artifact_storage_cost_allocation_rule(row: object) -> dict[str, object]:
     key = getattr(row, "rule_key", "") or ""
     effective_from = getattr(row, "effective_from", None)
     effective_to = getattr(row, "effective_to", None)
@@ -6718,7 +5035,7 @@ def _serialize_artifact_storage_cost_allocation_rule(row: ArtifactStorageCostAll
     }
 
 
-def _serialize_artifact_storage_cost_allocation(row: ArtifactStorageCostAllocation) -> dict[str, object]:
+def _serialize_artifact_storage_cost_allocation(row: object) -> dict[str, object]:
     key = getattr(row, "allocation_key", "") or ""
     period_start = getattr(row, "billing_period_start", None)
     period_end = getattr(row, "billing_period_end", None)
@@ -7069,15 +5386,7 @@ def _find_latest_artifact_storage_deletion_plan_decision(db: Session, plan_id: s
 
 
 def _artifact_storage_deletion_plan_decisions(db: Session, plan_id: str) -> list[object]:
-    if _is_sqlalchemy_session(db):
-        return []
-    return (
-        db.query(ArtifactStorageDeletionApproval)
-        .filter(
-            ArtifactStorageDeletionApproval.plan_id == plan_id,
-        )
-        .all()
-    )
+    return []
 
 
 def _approval_decision_order_key(index: int, approval: object) -> tuple[datetime, int]:

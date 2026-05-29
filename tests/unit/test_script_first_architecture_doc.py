@@ -30,9 +30,9 @@ def test_architecture_describes_platform_kernel_and_script_packages() -> None:
     assert "frontier_decision_audits" in architecture
     assert "run-next decision audit" in architecture
     assert "frontier_leases" in architecture
-    assert "synchronous lease lifecycle" in architecture
-    assert "manual stale lease expiry" in architecture
-    assert "lease_expired" in architecture
+    assert "synchronous claim lifecycle" in architecture
+    assert "manual claim expiry" in architecture
+    assert "claim_expired" in architecture
 
 
 def test_security_describes_trial_to_trusted_generated_packages() -> None:

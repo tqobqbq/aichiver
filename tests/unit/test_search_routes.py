@@ -28,7 +28,6 @@ from webarchiver.api.routes_search import (
     search_work_item_process_claimed,
     search_work_item_reclaim,
     search_work_item_renew,
-    search_work_item_alert_notification_queue_profile,
     search_work_item_worker_fleet_recommendation_profile,
     search_work_item_worker_fleet_recommendation_record,
     search_work_item_runbook_profile,
@@ -71,7 +70,6 @@ def test_search_route_exists() -> None:
     assert callable(search_work_item_process_claimed)
     assert callable(search_work_item_reclaim)
     assert callable(search_work_item_renew)
-    assert callable(search_work_item_alert_notification_queue_profile)
     assert callable(search_work_item_worker_fleet_recommendation_profile)
     assert callable(search_work_item_worker_fleet_recommendation_record)
     assert callable(search_work_item_runbook_profile)
@@ -1089,40 +1087,6 @@ def test_search_work_item_runbook_profile_route_delegates_limit() -> None:
         expiring_soon_seconds=90,
         heartbeat_stale_after_seconds=120,
     )
-
-
-def test_search_work_item_alert_notification_queue_profile_route_delegates_filter() -> None:
-    db = MagicMock()
-    payload = {"profile": "search-index-alert-notification-queue-profile-v1"}
-
-    with patch(
-        "webarchiver.api.routes_search.search_index_alert_notification_queue_profile",
-        return_value=payload,
-    ) as profile:
-        result = search_work_item_alert_notification_queue_profile(
-            limit=25,
-            target_key="primary-alert-target",
-            db=db,
-        )
-
-    assert result == payload
-    profile.assert_called_once_with(db, limit=25, target_key="primary-alert-target")
-
-
-def test_search_work_item_alert_notification_queue_profile_route_rejects_invalid_limit() -> None:
-    db = MagicMock()
-
-    with patch(
-        "webarchiver.api.routes_search.search_index_alert_notification_queue_profile",
-        side_effect=ValueError("limit must be between 1 and 1000"),
-    ):
-        try:
-            search_work_item_alert_notification_queue_profile(limit=0, db=db)
-        except Exception as exc:
-            assert getattr(exc, "status_code") == 400
-            assert "limit must be between 1 and 1000" in str(getattr(exc, "detail"))
-        else:
-            raise AssertionError("expected HTTPException")
 
 
 def test_search_work_item_reclaim_route_rejects_invalid_limit_and_rolls_back() -> None:

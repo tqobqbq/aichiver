@@ -1,11 +1,11 @@
 """Tests for the FastAPI background maintenance service.
 
 A long-running web archiver cannot rely on operators hitting maintenance
-endpoints by hand. Stale frontier leases need to be reclaimed so worker
-crashes don't permanently hold ``HostBudgetState.in_flight_count`` capacity,
-and the ready queue needs periodic projection sync as new URLs land. This
-test suite pins the contract for the in-process background loop that drives
-those tasks.
+endpoints by hand. Stale frontier ready-queue claims need to be reclaimed so
+worker crashes don't permanently hold ``HostBudgetState.in_flight_count``
+capacity, and the ready queue needs periodic projection sync as new URLs land.
+This test suite pins the contract for the in-process background loop that
+drives those tasks.
 """
 
 from __future__ import annotations
@@ -46,8 +46,8 @@ def _make_service(
     session_factory = MagicMock(return_value=session)
     config = BackgroundMaintenanceConfig(**{
         "enabled": True,
-        "lease_reclaim_interval_seconds": 0.01,
-        "lease_reclaim_batch_size": 50,
+        "claim_reclaim_interval_seconds": 0.01,
+        "claim_reclaim_batch_size": 50,
         "ready_queue_sync_interval_seconds": 0.01,
         "ready_queue_sync_batch_size": 75,
         "frontier_worker_tick_interval_seconds": 0.01,
@@ -73,49 +73,49 @@ def _make_service(
     )
 
 
-def test_tick_lease_reclaim_calls_expire_stale_leases_and_closes_session() -> None:
+def test_tick_claim_reclaim_calls_reclaim_expired_ready_queue_claims_and_closes_session() -> None:
     runner = MagicMock()
     service = _make_service(frontier_runner=runner)
 
-    service.tick_lease_reclaim()
+    service.tick_claim_reclaim()
 
-    runner.expire_stale_leases.assert_called_once()
+    runner.reclaim_expired_ready_queue_claims.assert_called_once()
     session = service._session_factory.return_value
     session.close.assert_called_once()
-    args, kwargs = runner.expire_stale_leases.call_args
+    args, kwargs = runner.reclaim_expired_ready_queue_claims.call_args
     assert args[0] is session
     assert kwargs == {"limit": 50}
 
 
-def test_tick_lease_reclaim_swallows_exceptions_and_closes_session() -> None:
+def test_tick_claim_reclaim_swallows_exceptions_and_closes_session() -> None:
     """A transient DB error must not crash the background loop."""
 
     runner = MagicMock()
-    runner.expire_stale_leases.side_effect = RuntimeError("transient db hiccup")
+    runner.reclaim_expired_ready_queue_claims.side_effect = RuntimeError("transient db hiccup")
     service = _make_service(frontier_runner=runner)
 
     # Must not raise.
-    service.tick_lease_reclaim()
+    service.tick_claim_reclaim()
 
     session = service._session_factory.return_value
     session.close.assert_called_once()
 
 
-def test_tick_lease_reclaim_records_last_error_on_failure() -> None:
+def test_tick_claim_reclaim_records_last_error_on_failure() -> None:
     runner = MagicMock()
-    runner.expire_stale_leases.side_effect = RuntimeError("planned failure")
+    runner.reclaim_expired_ready_queue_claims.side_effect = RuntimeError("planned failure")
     service = _make_service(frontier_runner=runner)
 
-    service.tick_lease_reclaim()
+    service.tick_claim_reclaim()
 
     snapshot = service.status_snapshot()
-    assert snapshot["lease_reclaim"]["last_error"] == "RuntimeError: planned failure"
-    assert snapshot["lease_reclaim"]["tick_count"] == 1
+    assert snapshot["claim_reclaim"]["last_error"] == "RuntimeError: planned failure"
+    assert snapshot["claim_reclaim"]["tick_count"] == 1
     session = service._session_factory.return_value
     session.rollback.assert_called_once()
 
 
-def test_tick_lease_reclaim_records_session_factory_error_without_raising() -> None:
+def test_tick_claim_reclaim_records_session_factory_error_without_raising() -> None:
     runner = MagicMock()
     session_factory = MagicMock(side_effect=RuntimeError("pool exhausted"))
     service = BackgroundMaintenanceService(
@@ -124,15 +124,15 @@ def test_tick_lease_reclaim_records_session_factory_error_without_raising() -> N
         config=BackgroundMaintenanceConfig(enabled=True),
     )
 
-    service.tick_lease_reclaim()
+    service.tick_claim_reclaim()
 
-    runner.expire_stale_leases.assert_not_called()
+    runner.reclaim_expired_ready_queue_claims.assert_not_called()
     snapshot = service.status_snapshot()
-    assert snapshot["lease_reclaim"]["last_error"] == "RuntimeError: pool exhausted"
-    assert snapshot["lease_reclaim"]["tick_count"] == 1
+    assert snapshot["claim_reclaim"]["last_error"] == "RuntimeError: pool exhausted"
+    assert snapshot["claim_reclaim"]["tick_count"] == 1
 
 
-def test_tick_lease_reclaim_skips_when_advisory_lock_is_busy() -> None:
+def test_tick_claim_reclaim_skips_when_advisory_lock_is_busy() -> None:
     runner = MagicMock()
     lock_result = MagicMock()
     lock_result.scalar_one.return_value = False
@@ -145,23 +145,23 @@ def test_tick_lease_reclaim_skips_when_advisory_lock_is_busy() -> None:
         config=BackgroundMaintenanceConfig(enabled=True, advisory_locks_enabled=True),
     )
 
-    service.tick_lease_reclaim()
+    service.tick_claim_reclaim()
 
-    runner.expire_stale_leases.assert_not_called()
+    runner.reclaim_expired_ready_queue_claims.assert_not_called()
     session.close.assert_called_once()
     session.rollback.assert_called_once()
     lock_sql = str(session.execute.call_args.args[0])
     assert "pg_try_advisory_xact_lock" in lock_sql
-    snapshot = service.status_snapshot()["lease_reclaim"]
+    snapshot = service.status_snapshot()["claim_reclaim"]
     assert snapshot["tick_count"] == 1
     assert snapshot["last_error"] is None
     assert snapshot["advisory_lock"]["enabled"] is True
     assert snapshot["advisory_lock"]["skipped_count"] == 1
     assert snapshot["advisory_lock"]["last_acquired"] is False
-    assert snapshot["advisory_lock"]["last_key"] == "background-maintenance:lease-reclaim"
+    assert snapshot["advisory_lock"]["last_key"] == "background-maintenance:claim-reclaim"
 
 
-def test_tick_lease_reclaim_releases_acquired_advisory_lock() -> None:
+def test_tick_claim_reclaim_releases_acquired_advisory_lock() -> None:
     runner = MagicMock()
     lock_result = MagicMock()
     lock_result.scalar_one.return_value = True
@@ -175,23 +175,23 @@ def test_tick_lease_reclaim_releases_acquired_advisory_lock() -> None:
         config=BackgroundMaintenanceConfig(enabled=True, advisory_locks_enabled=True),
     )
 
-    service.tick_lease_reclaim()
+    service.tick_claim_reclaim()
 
-    runner.expire_stale_leases.assert_called_once_with(work_session, limit=100)
+    runner.reclaim_expired_ready_queue_claims.assert_called_once_with(work_session, limit=100)
     assert lock_session.execute.call_count == 1
     lock_sql = str(lock_session.execute.call_args.args[0])
     assert "pg_try_advisory_xact_lock" in lock_sql
     lock_session.rollback.assert_called_once()
     lock_session.close.assert_called_once()
     work_session.close.assert_called_once()
-    snapshot = service.status_snapshot()["lease_reclaim"]
+    snapshot = service.status_snapshot()["claim_reclaim"]
     assert snapshot["advisory_lock"]["last_acquired"] is True
     assert snapshot["advisory_lock"]["skipped_count"] == 0
 
 
-def test_tick_lease_reclaim_releases_transaction_advisory_lock_after_work_failure() -> None:
+def test_tick_claim_reclaim_releases_transaction_advisory_lock_after_work_failure() -> None:
     runner = MagicMock()
-    runner.expire_stale_leases.side_effect = RuntimeError("reclaim failed")
+    runner.reclaim_expired_ready_queue_claims.side_effect = RuntimeError("reclaim failed")
     lock_result = MagicMock()
     lock_result.scalar_one.return_value = True
     lock_session = MagicMock()
@@ -204,7 +204,7 @@ def test_tick_lease_reclaim_releases_transaction_advisory_lock_after_work_failur
         config=BackgroundMaintenanceConfig(enabled=True, advisory_locks_enabled=True),
     )
 
-    service.tick_lease_reclaim()
+    service.tick_claim_reclaim()
 
     work_session.rollback.assert_called_once()
     work_session.close.assert_called_once()
@@ -213,7 +213,7 @@ def test_tick_lease_reclaim_releases_transaction_advisory_lock_after_work_failur
     assert "pg_try_advisory_xact_lock" in lock_sql
     lock_session.rollback.assert_called_once()
     lock_session.close.assert_called_once()
-    snapshot = service.status_snapshot()["lease_reclaim"]
+    snapshot = service.status_snapshot()["claim_reclaim"]
     assert snapshot["last_error"] == "RuntimeError: reclaim failed"
     assert snapshot["advisory_lock"]["last_acquired"] is True
 
@@ -928,88 +928,6 @@ def test_tick_generated_payload_work_item_reclaim_skips_when_advisory_lock_is_bu
     )
 
 
-def test_tick_generated_payload_quality_notification_reclaim_reclaims_expired_claims_and_commits() -> None:
-    site_crawlers = MagicMock()
-    service = _make_service(
-        generated_site_crawler_service=site_crawlers,
-        generated_payload_quality_notification_reclaim_batch_size=42,
-        generated_payload_quality_notification_reclaim_retry_delay_seconds=91,
-    )
-
-    service.tick_generated_payload_quality_notification_reclaim()
-
-    session = service._session_factory.return_value
-    site_crawlers.reclaim_expired_payload_quality_alert_notification_claims.assert_called_once_with(
-        session,
-        limit=42,
-        retry_delay_seconds=91,
-    )
-    session.commit.assert_called_once()
-    session.close.assert_called_once()
-    snapshot = service.status_snapshot()["generated_payload_quality_notification_reclaim"]
-    assert snapshot["status"] == "active"
-    assert snapshot["tick_count"] == 1
-    assert snapshot["last_error"] is None
-
-
-def test_tick_generated_payload_quality_notification_reclaim_is_noop_without_service() -> None:
-    service = _make_service(generated_site_crawler_service=None)
-
-    service.tick_generated_payload_quality_notification_reclaim()
-
-    service._session_factory.assert_not_called()
-    snapshot = service.status_snapshot()["generated_payload_quality_notification_reclaim"]
-    assert snapshot["status"] == "disabled"
-    assert snapshot["tick_count"] == 1
-    assert snapshot["last_error"] is None
-
-
-def test_tick_generated_payload_quality_notification_reclaim_records_last_error_on_failure() -> None:
-    site_crawlers = MagicMock()
-    site_crawlers.reclaim_expired_payload_quality_alert_notification_claims.side_effect = RuntimeError("reclaim failed")
-    service = _make_service(generated_site_crawler_service=site_crawlers)
-
-    service.tick_generated_payload_quality_notification_reclaim()
-
-    snapshot = service.status_snapshot()["generated_payload_quality_notification_reclaim"]
-    assert snapshot["last_error"] == "RuntimeError: reclaim failed"
-    assert snapshot["tick_count"] == 1
-    session = service._session_factory.return_value
-    session.rollback.assert_called_once()
-    session.commit.assert_not_called()
-    session.close.assert_called_once()
-
-
-def test_tick_generated_payload_quality_notification_reclaim_skips_when_advisory_lock_is_busy() -> None:
-    site_crawlers = MagicMock()
-    lock_result = MagicMock()
-    lock_result.scalar_one.return_value = False
-    session = MagicMock()
-    session.execute.return_value = lock_result
-    session_factory = MagicMock(return_value=session)
-    service = BackgroundMaintenanceService(
-        frontier_runner=MagicMock(),
-        generated_site_crawler_service=site_crawlers,
-        session_factory=session_factory,
-        config=BackgroundMaintenanceConfig(enabled=True, advisory_locks_enabled=True),
-    )
-
-    service.tick_generated_payload_quality_notification_reclaim()
-
-    site_crawlers.reclaim_expired_payload_quality_alert_notification_claims.assert_not_called()
-    session.close.assert_called_once()
-    session.rollback.assert_called_once()
-    snapshot = service.status_snapshot()["generated_payload_quality_notification_reclaim"]
-    assert snapshot["tick_count"] == 1
-    assert snapshot["last_error"] is None
-    assert snapshot["advisory_lock"]["enabled"] is True
-    assert snapshot["advisory_lock"]["skipped_count"] == 1
-    assert snapshot["advisory_lock"]["last_acquired"] is False
-    assert snapshot["advisory_lock"]["last_key"] == (
-        "background-maintenance:generated-payload-quality-notification-reclaim"
-    )
-
-
 def test_tick_search_index_worker_fleet_recommendation_record_writes_recommendation_and_commits() -> None:
     record = MagicMock(return_value={"profile": "search-index-work-item-worker-fleet-recommendation-record-v1"})
     service = _make_service(
@@ -1535,7 +1453,7 @@ def test_status_snapshot_reports_disabled_when_disabled() -> None:
     service = _make_service(enabled=False)
     snapshot = service.status_snapshot()
     assert snapshot["enabled"] is False
-    assert snapshot["lease_reclaim"]["status"] == "disabled"
+    assert snapshot["claim_reclaim"]["status"] == "disabled"
     assert snapshot["ready_queue_sync"]["status"] == "disabled"
     assert snapshot["branch_yield_recompute"]["status"] == "disabled"
     assert snapshot["generated_site_crawler_schedule_enqueue"]["status"] == "disabled"
@@ -1543,7 +1461,6 @@ def test_status_snapshot_reports_disabled_when_disabled() -> None:
     assert snapshot["generated_crawler_automation_stale_reclaim"]["status"] == "disabled"
     assert snapshot["generated_payload_worker_lease_expire_stale"]["status"] == "disabled"
     assert snapshot["generated_payload_work_item_reclaim"]["status"] == "disabled"
-    assert snapshot["generated_payload_quality_notification_reclaim"]["status"] == "disabled"
     assert snapshot["search_index_coverage_repair"]["status"] == "disabled"
     assert snapshot["search_index_work_item_reclaim"]["status"] == "disabled"
     assert snapshot["search_index_worker_lease_expire_stale"]["status"] == "disabled"
@@ -1566,7 +1483,7 @@ def test_disabled_service_start_is_a_noop() -> None:
 
     asyncio.run(run())
 
-    runner.expire_stale_leases.assert_not_called()
+    runner.reclaim_expired_ready_queue_claims.assert_not_called()
 
 
 def test_enabled_service_loop_invokes_tick_until_stop_signal() -> None:
@@ -1581,7 +1498,7 @@ def test_enabled_service_loop_invokes_tick_until_stop_signal() -> None:
 
     asyncio.run(run())
 
-    assert runner.expire_stale_leases.call_count >= 1
+    assert runner.reclaim_expired_ready_queue_claims.call_count >= 1
     assert runner.sync_frontier_ready_queue.call_count >= 1
     runner.frontier_worker_tick.assert_not_called()
 
@@ -1608,7 +1525,6 @@ def test_enabled_service_loop_invokes_generated_site_crawler_schedule_enqueue_wh
         generated_site_crawler_schedule_cursor_advance_interval_seconds=0.01,
         generated_payload_worker_lease_expire_stale_interval_seconds=0.01,
         generated_payload_work_item_reclaim_interval_seconds=0.01,
-        generated_payload_quality_notification_reclaim_interval_seconds=0.01,
     )
 
     async def run() -> None:
@@ -1622,7 +1538,6 @@ def test_enabled_service_loop_invokes_generated_site_crawler_schedule_enqueue_wh
     assert site_crawlers.advance_terminal_schedule_cursors.call_count >= 1
     assert site_crawlers.expire_stale_payload_extraction_worker_leases.call_count >= 1
     assert site_crawlers.reclaim_expired_payload_extraction_work_items.call_count >= 1
-    assert site_crawlers.reclaim_expired_payload_quality_alert_notification_claims.call_count >= 1
 
 
 def test_enabled_service_loop_invokes_generated_crawler_automation_stale_reclaim_when_service_configured() -> None:
@@ -1819,8 +1734,8 @@ def test_background_maintenance_config_defaults_to_disabled() -> None:
 
     config = BackgroundMaintenanceConfig()
     assert config.enabled is False
-    assert config.lease_reclaim_interval_seconds > 0
-    assert config.lease_reclaim_batch_size >= 1
+    assert config.claim_reclaim_interval_seconds > 0
+    assert config.claim_reclaim_batch_size >= 1
     assert config.ready_queue_sync_interval_seconds > 0
     assert config.ready_queue_sync_batch_size >= 1
     assert config.branch_yield_recompute_interval_seconds > 0
@@ -1838,9 +1753,6 @@ def test_background_maintenance_config_defaults_to_disabled() -> None:
     assert config.generated_payload_work_item_reclaim_interval_seconds > 0
     assert config.generated_payload_work_item_reclaim_batch_size >= 1
     assert config.generated_payload_work_item_reclaim_retry_delay_seconds >= 0
-    assert config.generated_payload_quality_notification_reclaim_interval_seconds > 0
-    assert config.generated_payload_quality_notification_reclaim_batch_size >= 1
-    assert config.generated_payload_quality_notification_reclaim_retry_delay_seconds >= 0
     assert config.search_index_coverage_repair_interval_seconds > 0
     assert config.search_index_coverage_repair_batch_size >= 1
     assert config.search_index_work_item_reclaim_interval_seconds > 0
@@ -1885,6 +1797,8 @@ def test_background_worker_tick_assignment_rejects_invalid_values() -> None:
 def test_build_default_background_maintenance_service_parses_worker_tick_assignments(monkeypatch) -> None:
     from webarchiver.api.background_maintenance import build_default_background_maintenance_service
 
+    monkeypatch.setenv("WEBARCHIVER_CLAIM_RECLAIM_INTERVAL_SECONDS", "11.5")
+    monkeypatch.setenv("WEBARCHIVER_CLAIM_RECLAIM_BATCH_SIZE", "23")
     monkeypatch.setenv("WEBARCHIVER_BRANCH_YIELD_RECOMPUTE_INTERVAL_SECONDS", "17.5")
     monkeypatch.setenv("WEBARCHIVER_FRONTIER_WORKER_TICK_INTERVAL_SECONDS", "2.5")
     monkeypatch.setenv("WEBARCHIVER_FRONTIER_WORKER_TICK_ASSIGNMENTS", "worker-a:7:4,worker-b:8:5:30")
@@ -1900,9 +1814,6 @@ def test_build_default_background_maintenance_service_parses_worker_tick_assignm
     monkeypatch.setenv("WEBARCHIVER_GENERATED_PAYLOAD_WORK_ITEM_RECLAIM_INTERVAL_SECONDS", "34.5")
     monkeypatch.setenv("WEBARCHIVER_GENERATED_PAYLOAD_WORK_ITEM_RECLAIM_BATCH_SIZE", "46")
     monkeypatch.setenv("WEBARCHIVER_GENERATED_PAYLOAD_WORK_ITEM_RECLAIM_RETRY_DELAY_SECONDS", "62")
-    monkeypatch.setenv("WEBARCHIVER_GENERATED_PAYLOAD_QUALITY_NOTIFICATION_RECLAIM_INTERVAL_SECONDS", "35.5")
-    monkeypatch.setenv("WEBARCHIVER_GENERATED_PAYLOAD_QUALITY_NOTIFICATION_RECLAIM_BATCH_SIZE", "48")
-    monkeypatch.setenv("WEBARCHIVER_GENERATED_PAYLOAD_QUALITY_NOTIFICATION_RECLAIM_RETRY_DELAY_SECONDS", "64")
     monkeypatch.setenv("WEBARCHIVER_SEARCH_INDEX_COVERAGE_REPAIR_INTERVAL_SECONDS", "31.5")
     monkeypatch.setenv("WEBARCHIVER_SEARCH_INDEX_COVERAGE_REPAIR_BATCH_SIZE", "47")
     monkeypatch.setenv("WEBARCHIVER_SEARCH_INDEX_WORK_ITEM_RECLAIM_INTERVAL_SECONDS", "37.5")
@@ -1936,6 +1847,8 @@ def test_build_default_background_maintenance_service_parses_worker_tick_assignm
 
     service = build_default_background_maintenance_service()
 
+    assert service.config.claim_reclaim_interval_seconds == 11.5
+    assert service.config.claim_reclaim_batch_size == 23
     assert service.config.frontier_worker_tick_interval_seconds == 2.5
     assert service.config.branch_yield_recompute_interval_seconds == 17.5
     assert service.config.generated_site_crawler_schedule_enqueue_interval_seconds == 19.5
@@ -1950,9 +1863,6 @@ def test_build_default_background_maintenance_service_parses_worker_tick_assignm
     assert service.config.generated_payload_work_item_reclaim_interval_seconds == 34.5
     assert service.config.generated_payload_work_item_reclaim_batch_size == 46
     assert service.config.generated_payload_work_item_reclaim_retry_delay_seconds == 62
-    assert service.config.generated_payload_quality_notification_reclaim_interval_seconds == 35.5
-    assert service.config.generated_payload_quality_notification_reclaim_batch_size == 48
-    assert service.config.generated_payload_quality_notification_reclaim_retry_delay_seconds == 64
     assert service.config.search_index_coverage_repair_interval_seconds == 31.5
     assert service.config.search_index_coverage_repair_batch_size == 47
     assert service.config.search_index_work_item_reclaim_interval_seconds == 37.5
@@ -2000,12 +1910,12 @@ def test_background_maintenance_advisory_lock_uses_transaction_scope_in_postgres
         session_factory=session_factory,
         config=BackgroundMaintenanceConfig(enabled=True, advisory_locks_enabled=True),
     )
-    lock_key = "background-maintenance:lease-reclaim"
+    lock_key = "background-maintenance:claim-reclaim"
     lock_id = service._advisory_lock_id(lock_key)
     observed: dict[str, bool] = {}
 
     class Runner:
-        def expire_stale_leases(self, db, *, limit: int) -> None:
+        def reclaim_expired_ready_queue_claims(self, db, *, limit: int) -> None:
             observed["contender_acquired_while_tick_running"] = bool(
                 db.execute(
                     text("SELECT pg_try_advisory_xact_lock(:lock_id)"),
@@ -2020,7 +1930,7 @@ def test_background_maintenance_advisory_lock_uses_transaction_scope_in_postgres
     )
 
     try:
-        service.tick_lease_reclaim()
+        service.tick_claim_reclaim()
         with session_factory() as db:
             observed["acquired_after_tick"] = bool(
                 db.execute(

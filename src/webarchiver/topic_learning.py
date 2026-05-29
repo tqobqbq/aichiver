@@ -13,7 +13,6 @@ from webarchiver.db.enums import TopicPageLabel
 from webarchiver.db.models import (
     BranchYieldMetric,
     FrontierAttempt,
-    FrontierDecisionAudit,
     FrontierLearningEvent,
     TopicFrontierState,
     TopicLearningRun,
@@ -22,6 +21,7 @@ from webarchiver.db.models import (
     TopicScorerVersion,
     Url,
 )
+from webarchiver.application.frontier_evidence import FrontierDecisionEvidence
 from webarchiver.scoring.topic_scorer_versions import (
     DEFAULT_TOPIC_SCORER_PARAMETERS,
     scorer_parameters_from_json,
@@ -34,29 +34,21 @@ class TopicLearningService:
     threshold_delta_limit = 20
     weight_delta_limit = 30
 
-    def _frontier_decision_audits(self, db: Session, *, limit: int) -> list[object]:
-        if not isinstance(db, Session):
-            try:
-                legacy_rows = db.query(FrontierDecisionAudit).order_by().limit(limit).all()
-            except Exception:
-                legacy_rows = []
-            if legacy_rows:
-                return [self._normalized_frontier_decision_audit(row) for row in legacy_rows]
-
+    def _frontier_attempt_decision_evidence(self, db: Session, *, limit: int) -> list[FrontierDecisionEvidence]:
         attempts = (
             db.query(FrontierAttempt)
             .order_by(FrontierAttempt.created_at.desc(), FrontierAttempt.id.desc())
             .limit(limit)
             .all()
         )
-        audits: list[object] = []
+        audits: list[FrontierDecisionEvidence] = []
         for attempt in attempts:
-            audit = self._frontier_attempt_decision_audit_row(attempt)
+            audit = self._frontier_attempt_decision_evidence_row(attempt)
             if audit is not None:
                 audits.append(audit)
         return audits
 
-    def _frontier_attempt_decision_audit_row(self, attempt: FrontierAttempt) -> FrontierDecisionAudit | None:
+    def _frontier_attempt_decision_evidence_row(self, attempt: FrontierAttempt) -> FrontierDecisionEvidence | None:
         result = getattr(attempt, "result_json", None)
         if not isinstance(result, dict):
             return None
@@ -69,7 +61,7 @@ class TopicLearningService:
         if not isinstance(selected_url, str) and isinstance(selected, dict):
             candidate_url = selected.get("url")
             selected_url = candidate_url if isinstance(candidate_url, str) else None
-        return FrontierDecisionAudit(
+        return FrontierDecisionEvidence(
             id=getattr(attempt, "id", None),
             decision_kind=str(payload.get("decision_kind") or "") or None,
             status=str(payload.get("status") or getattr(attempt, "status", "") or "") or None,
@@ -84,7 +76,7 @@ class TopicLearningService:
             created_at=getattr(attempt, "started_at", None) or getattr(attempt, "created_at", None),
         )
 
-    def _normalized_frontier_decision_audit(self, audit: object) -> FrontierDecisionAudit:
+    def _normalized_frontier_decision_audit(self, audit: object) -> FrontierDecisionEvidence:
         decision_json = getattr(audit, "decision_json", None) if isinstance(getattr(audit, "decision_json", None), dict) else {}
         result_json = getattr(audit, "result_json", None) if isinstance(getattr(audit, "result_json", None), dict) else {}
         selected = decision_json.get("selected")
@@ -94,7 +86,7 @@ class TopicLearningService:
                 decision_json["selected_topic_score"] = selected.get("topic_score")
             if "selected_uncertainty_score" not in decision_json and selected.get("uncertainty_score") is not None:
                 decision_json["selected_uncertainty_score"] = selected.get("uncertainty_score")
-        return FrontierDecisionAudit(
+        return FrontierDecisionEvidence(
             id=getattr(audit, "id", None),
             decision_kind=getattr(audit, "decision_kind", None),
             status=getattr(audit, "status", None),
@@ -1286,7 +1278,7 @@ class TopicLearningService:
         bounded_limit = min(max(int(limit), 1), 500)
         if isinstance(target_exploration_rate, bool) or target_exploration_rate <= 0 or target_exploration_rate > 1:
             raise ValueError("target_exploration_rate must be > 0 and <= 1")
-        audits = self._frontier_decision_audits(db, limit=bounded_limit)
+        audits = self._frontier_attempt_decision_evidence(db, limit=bounded_limit)
         metrics = (
             db.query(BranchYieldMetric)
             .order_by(BranchYieldMetric.updated_at.desc(), BranchYieldMetric.id.desc())
@@ -1339,7 +1331,7 @@ class TopicLearningService:
         )
         return {
             "profile": "open-bandit-vowpal-inspired-frontier-exploration-policy-profile-v1",
-            "source": "frontier_decision_audits_and_branch_yield_metrics",
+            "source": "frontier_attempts_result_json_frontier_decision_audit_and_branch_yield_metrics",
             "limit": bounded_limit,
             "target_exploration_rate": target_exploration_rate,
             "decision_count": len(audits),
@@ -1383,7 +1375,7 @@ class TopicLearningService:
         limit: int = 500,
     ) -> dict[str, object]:
         bounded_limit = self._bounded_positive_limit(limit, maximum=5_000)
-        audits = self._frontier_decision_audits(db, limit=bounded_limit)
+        audits = self._frontier_attempt_decision_evidence(db, limit=bounded_limit)
         attempts = (
             db.query(FrontierAttempt)
             .order_by(FrontierAttempt.created_at.desc(), FrontierAttempt.id.desc())
@@ -1450,7 +1442,7 @@ class TopicLearningService:
 
         return {
             "profile": "metarank-inspired-frontier-ranking-feedback-readiness-profile-v1",
-            "source": "frontier_decision_audits_frontier_attempts_topic_labels_branch_yield_metrics",
+            "source": "frontier_attempts_embedded_decision_audit_frontier_attempts_topic_labels_branch_yield_metrics",
             "limit": bounded_limit,
             "sample": {
                 "decision_count": len(audits),
@@ -1501,14 +1493,14 @@ class TopicLearningService:
                 ),
             },
             "event_stream_contract": {
-                "ranking_event": "frontier_decision_audits",
+                "ranking_event": "frontier_attempts.result_json.frontier_decision_audit",
                 "interaction_event": "frontier_attempts + topic_page_labels",
                 "item_event": "topic_frontier_states/url_id metadata (not read here)",
                 "reward_join_key": "selected_url_id/url_id",
                 "action_probability_required": True,
             },
             "metarank_boundaries": {
-                "ranking_events": "frontier_decision_audits",
+                "ranking_events": "frontier_attempts.result_json.frontier_decision_audit",
                 "interaction_events": "frontier_attempts_and_topic_page_labels",
                 "feature_events": "compact_topic_feature_log",
                 "feedback_join": "bounded_readiness_profile_only",
@@ -1538,7 +1530,7 @@ class TopicLearningService:
         limit: int = 500,
     ) -> dict[str, object]:
         bounded_limit = self._bounded_positive_limit(limit, maximum=5_000)
-        audits = self._frontier_decision_audits(db, limit=bounded_limit)
+        audits = self._frontier_attempt_decision_evidence(db, limit=bounded_limit)
         attempts = (
             db.query(FrontierAttempt)
             .order_by(FrontierAttempt.created_at.desc(), FrontierAttempt.id.desc())
@@ -1605,7 +1597,7 @@ class TopicLearningService:
         join_status = "reward_join_preview_ready" if not blockers else "needs_more_reward_evidence"
         return {
             "profile": "feast-inspired-frontier-reward-join-profile-v1",
-            "source": "frontier_decision_audits_frontier_attempts_topic_labels_branch_yield_metrics",
+            "source": "frontier_attempts_embedded_decision_audit_frontier_attempts_topic_labels_branch_yield_metrics",
             "limit": bounded_limit,
             "sample": {
                 "decision_count": len(audits),
@@ -1640,7 +1632,7 @@ class TopicLearningService:
             "reward_rows": reward_rows[:bounded_limit],
             "point_in_time_contract": {
                 "entity_key": "selected_url_id",
-                "event_time": "frontier_decision_audits.created_at",
+                "event_time": "frontier_attempts.started_at_or_created_at",
                 "attempt_join": "latest_frontier_attempt_for_selected_url_id_in_bounded_sample",
                 "topic_label_join": "latest_topic_page_label_for_selected_url_id_in_bounded_sample",
                 "reward_observed_after_decision": True,
@@ -1672,7 +1664,7 @@ class TopicLearningService:
         limit: int = 500,
     ) -> dict[str, object]:
         bounded_limit = self._bounded_positive_limit(limit, maximum=5_000)
-        audits = self._frontier_decision_audits(db, limit=bounded_limit)
+        audits = self._frontier_attempt_decision_evidence(db, limit=bounded_limit)
 
         candidate_rows: list[dict[str, object]] = []
         decision_with_snapshot_count = 0
@@ -1731,7 +1723,7 @@ class TopicLearningService:
 
         return {
             "profile": "open-bandit-metarank-inspired-frontier-candidate-action-profile-v1",
-            "source": "frontier_decision_audits_candidate_snapshots_logged_feedback_metadata",
+            "source": "frontier_attempts_result_json_frontier_decision_audit_candidate_snapshots_logged_feedback_metadata",
             "limit": bounded_limit,
             "sample": {
                 "decision_count": len(audits),
@@ -1761,8 +1753,13 @@ class TopicLearningService:
             },
             "candidate_action_rows": candidate_rows[:bounded_limit],
             "candidate_action_contract": {
-                "action_set_source": "frontier_decision_audits.decision_json.candidate_snapshot.items",
-                "candidate_set_digest_source": "decision_json.logged_bandit_feedback.candidate_set_hash_prefix",
+                "action_set_source": (
+                    "frontier_attempts.result_json.frontier_decision_audit.decision_json.candidate_snapshot.items"
+                ),
+                "candidate_set_digest_source": (
+                    "frontier_attempts.result_json.frontier_decision_audit.decision_json."
+                    "logged_bandit_feedback.candidate_set_hash_prefix"
+                ),
                 "join_key": "decision_id_plus_candidate_url_id",
                 "position_field": "candidate_rank",
                 "selected_action_field": "selected",
@@ -1792,7 +1789,7 @@ class TopicLearningService:
         limit: int = 500,
     ) -> dict[str, object]:
         bounded_limit = self._bounded_positive_limit(limit, maximum=5_000)
-        audits = self._frontier_decision_audits(db, limit=bounded_limit)
+        audits = self._frontier_attempt_decision_evidence(db, limit=bounded_limit)
         attempts = (
             db.query(FrontierAttempt)
             .order_by(FrontierAttempt.created_at.desc(), FrontierAttempt.id.desc())
@@ -1948,7 +1945,7 @@ class TopicLearningService:
             "training_row_profiles": training_row_profiles[:bounded_limit],
             "training_export_contract": {
                 "entity_key": "selected_url_id",
-                "event_time": "frontier_decision_audits.created_at",
+                "event_time": "frontier_attempts.started_at_or_created_at",
                 "partition_key": "decision_day_plus_selected_url_id_mod_4096",
                 "reward_join": "bounded_latest_frontier_attempt_and_topic_label_for_selected_url_id",
                 "candidate_action_join": "decision_id_plus_selected_url_id_from_candidate_snapshot",
@@ -1992,7 +1989,7 @@ class TopicLearningService:
         if isinstance(checkpoint_interval_days, bool) or checkpoint_interval_days < 1:
             raise ValueError("checkpoint_interval_days must be >= 1")
 
-        audits = self._frontier_decision_audits(db, limit=bounded_limit)
+        audits = self._frontier_attempt_decision_evidence(db, limit=bounded_limit)
 
         partition_counts: Counter[str] = Counter()
         shard_counts: Counter[int] = Counter()
@@ -2060,7 +2057,7 @@ class TopicLearningService:
 
         return {
             "profile": "feast-delta-open-bandit-inspired-frontier-reward-training-snapshot-manifest-plan-v1",
-            "source": "frontier_decision_audits_training_export_partition_metadata",
+            "source": "frontier_attempts_result_json_frontier_decision_audit_training_export_partition_metadata",
             "limit": bounded_limit,
             "snapshot_manifest_plan": {
                 "manifest_status": manifest_status,
@@ -2088,7 +2085,7 @@ class TopicLearningService:
             "snapshot_manifest_contract": {
                 "snapshot_key": "decision_day_plus_export_shard_id",
                 "partition_key": "decision_day/selected_url_id_mod_export_shard_count",
-                "source_watermark": "max_frontier_decision_audit_event_time_per_partition",
+                "source_watermark": "max_frontier_attempt_decision_audit_event_time_per_partition",
                 "point_in_time_cutoff": "decision_day_end_utc_before_training_export",
                 "manifest_entry_shape": "partition_key_row_count_watermark_cutoff_policy_counts_content_digest",
                 "checkpoint_interval_days": checkpoint_interval_days,
@@ -2254,7 +2251,7 @@ class TopicLearningService:
             },
             "runtime_mapping": {
                 "current_sources": [
-                    "frontier_decision_audits",
+                    "frontier_attempts.result_json.frontier_decision_audit",
                     "frontier_attempts",
                     "topic_page_labels",
                     "branch_yield_metrics",

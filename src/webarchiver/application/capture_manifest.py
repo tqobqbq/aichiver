@@ -22,7 +22,6 @@ from webarchiver.db.models import (
     GetCapture,
     PostArtifact,
     PostCapture,
-    PreservationEventLog,
     TopicFrontierState,
     Url,
 )
@@ -804,33 +803,10 @@ def record_capture_preservation_event(
         "artifact_path_persisted": False,
         "raw_event_detail_persisted": False,
     }
-    row = PreservationEventLog(
-        event_key=event_key,
-        preservation_event_id=normalized_event_id,
-        event_day=event_day,
-        event_type=normalized_event_type,
-        event_outcome=normalized_event_outcome,
-        event_detail_bucket=normalized_event_detail_bucket,
-        object_identifier_hash=object_identifier_hash,
-        object_identifier_hash_prefix=object_identifier_hash[:16],
-        object_digest_prefix=object_digest_prefix,
-        payload_digest_prefix=payload_digest_prefix,
-        object_size_bucket=object_size_bucket,
-        linking_agent_identifier_hash_prefix=agent_hash_prefix,
-        linking_object_identifier_hash_prefix=linking_object_hash_prefix,
-        related_capture_kind=normalized_related_capture_kind,
-        related_capture_id=normalized_related_capture_id,
-        artifact_kind=normalized_artifact_kind,
-        artifact_id=normalized_artifact_id,
-        event_json=event_json,
-    )
-    db.add(row)
-    db.commit()
-    db.refresh(row)
     return {
-        "profile": "premis-inspired-compact-preservation-event-log-write-v1",
-        "source": "preservation_event_log",
-        "event_log_id": getattr(row, "id", None),
+        "profile": "premis-inspired-compact-preservation-event-log-removed-v1",
+        "source": "removed_preservation_event_log",
+        "event_log_id": None,
         "event_key": event_key,
         "preservation_event_id": normalized_event_id,
         "event_day": event_day,
@@ -847,8 +823,11 @@ def record_capture_preservation_event(
         "related_capture_id": normalized_related_capture_id,
         "artifact_kind": normalized_artifact_kind,
         "artifact_id": normalized_artifact_id,
+        "event_json": event_json,
+        "removed_ledger_table_query": False,
+        "event_log_write_skipped": True,
         "event_log_policy": {
-            "append_only": True,
+            "append_only": False,
             "object_identifier_stored_as_hash": True,
             "agent_identifier_stored_as_hash": agent_hash_prefix is not None,
             "raw_url_persisted": False,
@@ -858,8 +837,9 @@ def record_capture_preservation_event(
             "raw_event_detail_persisted": False,
         },
         "limitations": [
-            "compact_preservation_event_writer",
-            "single_event_append_only",
+            "preservation_event_log_removed_from_final_schema",
+            "removed_ledger_table_query_false",
+            "no_preservation_event_row_written",
             "not_full_premis_store",
             "not_mets_writer",
             "not_format_registry",

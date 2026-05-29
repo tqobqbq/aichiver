@@ -17,7 +17,7 @@ WebArchiver 当前 `frontier_ready_queue` 已 materialize 为 row 表，单行 c
 - `pgmq.send(queue_name, msg, delay)` 与 `pgmq.archive(queue_name, msg_id)` / `pgmq.delete(queue_name, msg_id)` 明确分开 ack-and-delete 与 archive-on-completion。WebArchiver 当前是 ready row 直接改 status，没有 archive 表；archive 表能在 trillion-scale crawl 下显著降低 hot row 体积。
 - pgmq 用 `pg_partman` 按时间分区 archive 表。这是 WebArchiver 后续做 attempt log + capture log 长期保留的最直接 Postgres 原生路径，避免引入 columnar 仓库。
 - pgmq 0.34+ 把 partitioned queue 作为一等对象（`pgmq.create_partitioned`），按 `interval` 自动分区。这给 `frontier_ready_queue` / `frontier_attempts` 设计提供了 partition cadence + retention policy 的现成模板。
-- visibility timeout 与 archive 是 server-side enforcement，不依赖外部 worker。WebArchiver 当前 `expire_stale_leases` 是 manual API；引入 pgmq 风格的 server-side `pgmq.read_with_poll(vt_expire=true)` 可以让 visibility 过期与 reclaim 在同一 SQL transaction 完成。
+- visibility timeout 与 archive 是 server-side enforcement，不依赖外部 worker。WebArchiver 当前 `reclaim_expired_ready_queue_claims` 是 manual API；引入 pgmq 风格的 server-side `pgmq.read_with_poll(vt_expire=true)` 可以让 visibility 过期与 reclaim 在同一 SQL transaction 完成。
 
 ## 与 WebArchiver 的差异
 
@@ -36,12 +36,12 @@ WebArchiver 当前 `frontier_ready_queue` 已 materialize 为 row 表，单行 c
 - 新增 `FrontierRunner.frontier_ready_queue_single_sql_claim_plan()` 和 `GET /api/frontier/ready-queue/single-sql-claim-plan`，返回 `pgmq-inspired-ready-queue-single-sql-claim-plan-v1`。
 - plan 把 pgmq `read()` 的 `SELECT ... FOR UPDATE SKIP LOCKED` + `UPDATE visibility timeout RETURNING` 映射为 future `frontier_ready_queue` claim migration contract；`claim_model=select_for_update_skip_locked_plus_update_returning_visibility_timeout`；默认 5000 万 ready rows、10 万 claims/sec、300 秒 visibility timeout、256 bytes claim row、4096 shard 和 512 worker，输出 `estimated_in_flight_visibility_row_count` 和 `estimated_claim_state_gibibytes` 等 claim pressure 字段。
 - `single_sql_claim_contract.reference_model=pgmq_read_select_for_update_skip_locked_update_vt_returning`，candidate selection 仍必须服从当前 `claim_order_policy`，mutation 是 same-statement claim + visibility timeout update，returning shape 保留 ready queue id、URL/state/domain ids、shard id、lease/attempt ids 和 `claim_expires_at`。
-- migration requirements 明确 `add_or_reuse_claim_expires_at_visibility_column`、`single_statement_candidate_lock_and_claim_update`、`stale_projection_rejection_before_attempt_creation`、`host_budget_capacity_check_before_returning_claim`、`idempotent_result_commit_key_remains_frontier_lease_attempt_url` 和 `manual_rollout_after_claim_pressure_profile_is_healthy`；必须保留 worker claim evidence、host budget gate、topic-aware claim ordering、stale projection rejection 和 `frontier_lease_attempt_url` idempotent result commit key。
+- migration requirements 明确 `add_or_reuse_claim_expires_at_visibility_column`、`single_statement_candidate_lock_and_claim_update`、`stale_projection_rejection_before_attempt_creation`、`host_budget_capacity_check_before_returning_claim`、`idempotent_result_commit_key_remains_claim_marker_attempt_url` 和 `manual_rollout_after_claim_pressure_profile_is_healthy`；必须保留 worker claim evidence、host budget gate、topic-aware claim ordering、stale projection rejection 和 `claim_marker_attempt_url` idempotent result commit key。
 - limitations 明确 `capacity_plan_only`、`contract_plan_only`、`not_pgmq_extension_install`、`not_single_sql_claim_runtime`、`not_ready_queue_migration`、`not_visibility_timeout_column_migration`、`not_background_reclaim_scheduler`、`not_claim_order_change`、`not_frontier_claim`、`not_crawler_execution`、`not_exactly_once_commit`、`raw_urls_not_returned` 和 `raw_worker_identity_not_returned`。
 
 ## 后续建议
 
-1. 把 `frontier_ready_queue` 的 claim-next 从 bounded scan + locked candidate helper 升级为单 SQL `SELECT ... FOR UPDATE SKIP LOCKED LIMIT 1` + `UPDATE ... RETURNING`，并把 visibility timeout 推送给 row 本身 (`reclaim_at` column)，减少 `expire_stale_leases` 的扫描压力。
+1. 把 `frontier_ready_queue` 的 claim-next 从 bounded scan + locked candidate helper 升级为单 SQL `SELECT ... FOR UPDATE SKIP LOCKED LIMIT 1` + `UPDATE ... RETURNING`，并把 visibility timeout 推送给 row 本身 (`reclaim_at` column)，减少 `reclaim_expired_ready_queue_claims` 的扫描压力。
 2. 引入 `frontier_attempt_archive` 表（按 `attempt_day` 分区），让 hot `frontier_attempts` 只保留 N 天 evidence，长期审计走 archive 分区表。pgmq 的 `pg_partman` 集成是参照模板。
 3. 评估直接安装 pgmq extension 用于 trial run 跨进程 fan-out（worker 任务派发），不替代 frontier 主路径。
 

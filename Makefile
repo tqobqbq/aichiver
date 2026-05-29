@@ -1,4 +1,4 @@
-.PHONY: test productize postgres-up app-up compose-config migrate bootstrap readiness ai-status ai-smoke gate secret local-db-status local-install local-migrate local-bootstrap local-setup local-readiness local-print-config local-ai-status local-gate local-topic-summary local-run-topic local-frontier-worker local-search-indexer local-serve archive-url replay-capture
+.PHONY: test productize migrate bootstrap readiness ai-status ai-smoke gate secret local-db-status local-install local-migrate local-bootstrap local-setup local-readiness local-print-config local-ai-status local-gate local-topic-summary local-run-topic local-frontier-worker local-search-indexer local-serve archive-url replay-capture
 
 # Helper: source local .env.local before running a webarchiver subcommand.
 # Usage:  make archive-url URL='http://example.com'
@@ -9,15 +9,6 @@ test:
 	env -u WEBARCHIVER_CODEX_PROVIDER_ID python3 -m pytest -q
 
 productize: test local-readiness local-gate
-
-postgres-up:
-	docker compose up -d postgres
-
-app-up:
-	docker compose up --build app
-
-compose-config:
-	docker compose config
 
 migrate:
 	alembic upgrade head

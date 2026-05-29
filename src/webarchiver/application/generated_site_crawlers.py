@@ -5,13 +5,21 @@ import html
 import json
 import math
 import re
-import secrets
 from datetime import UTC, datetime, timedelta
 from html.parser import HTMLParser
 from typing import Any
 
 from sqlalchemy.orm import Session
 
+from webarchiver.application.work_queue_lifecycle import (
+    claim_expires_at as _work_queue_claim_expires_at,
+    claim_token_hash_prefix_from_hash as _work_queue_claim_token_hash_prefix_from_hash,
+    claim_token_matches as _work_queue_claim_token_matches,
+    issue_claim_token as _issue_work_queue_claim_token,
+    retry_due_at as _work_queue_retry_due_at,
+    validate_retry_delay_seconds as _validate_work_queue_retry_delay_seconds,
+    validate_visibility_timeout_seconds as _validate_work_queue_visibility_timeout_seconds,
+)
 from webarchiver.db.models import (
     CrawlerScript,
     FrontierAttempt,
@@ -19,20 +27,11 @@ from webarchiver.db.models import (
     GeneratedCrawlerAutomationRequest,
     GeneratedScriptRun,
     GeneratedSiteCrawler,
-    GeneratedSiteCrawlerPayloadQualityAlertNotification,
     GeneratedSiteCrawlerPayloadExtractionWorkItem,
     GeneratedSiteCrawlerPayloadExtractionWorkerLease,
     GeneratedSiteCrawlerPayload,
-    GeneratedSiteCrawlerPayloadLshBand,
-    GeneratedSiteCrawlerPayloadSimilarityVerification,
-    GeneratedSiteCrawlerSelectorMaterializationRequest,
-    GeneratedSiteCrawlerSelectorPatchArtifact,
-    GeneratedSiteCrawlerSelectorRepairApproval,
-    GeneratedSiteCrawlerSelectorRepairTrial,
-    GeneratedSiteCrawlerSelectorUpdateProposal,
     PostArtifact,
 )
-from webarchiver.db.enums import ScriptStatus
 from webarchiver.storage.factory import build_artifact_storage
 
 
@@ -71,27 +70,6 @@ GENERATED_SITE_CRAWLER_PAYLOAD_QUALITY_PROMETHEUS_ALERT_RULES_PROFILE = (
 )
 GENERATED_SITE_CRAWLER_PAYLOAD_QUALITY_WEBHOOK_PAYLOAD_PROFILE = (
     "generated-site-crawler-payload-quality-webhook-payload-v1"
-)
-GENERATED_SITE_CRAWLER_PAYLOAD_QUALITY_ALERT_NOTIFICATION_ENQUEUE_PROFILE = (
-    "generated-site-crawler-payload-quality-alert-notification-enqueue-v1"
-)
-GENERATED_SITE_CRAWLER_PAYLOAD_QUALITY_ALERT_NOTIFICATION_QUEUE_PROFILE = (
-    "generated-site-crawler-payload-quality-alert-notification-queue-profile-v1"
-)
-GENERATED_SITE_CRAWLER_PAYLOAD_QUALITY_ALERT_NOTIFICATION_QUEUE_ALERT_PROFILE = (
-    "generated-site-crawler-payload-quality-alert-notification-queue-alert-profile-v1"
-)
-GENERATED_SITE_CRAWLER_PAYLOAD_QUALITY_ALERT_NOTIFICATION_CLAIM_NEXT_PROFILE = (
-    "generated-site-crawler-payload-quality-alert-notification-claim-next-v1"
-)
-GENERATED_SITE_CRAWLER_PAYLOAD_QUALITY_ALERT_NOTIFICATION_RECLAIM_PROFILE = (
-    "generated-site-crawler-payload-quality-alert-notification-expired-claim-reclaim-v1"
-)
-GENERATED_SITE_CRAWLER_PAYLOAD_QUALITY_ALERT_NOTIFICATION_DELIVERY_RECORD_PROFILE = (
-    "generated-site-crawler-payload-quality-alert-notification-delivery-record-v1"
-)
-GENERATED_SITE_CRAWLER_PAYLOAD_QUALITY_ALERT_NOTIFICATION_WORKER_TICK_PROFILE = (
-    "generated-site-crawler-payload-quality-alert-notification-worker-tick-v1"
 )
 GENERATED_SITE_CRAWLER_PAYLOAD_SELECTOR_DRIFT_REPAIR_PROFILE = (
     "generated-site-crawler-payload-selector-drift-repair-profile-v1"
@@ -252,7 +230,6 @@ GENERATED_SITE_CRAWLER_PAYLOAD_EXTRACTION_WORKER_FLEET_PROFILE = (
 )
 SINGLE_PAYLOAD_STORAGE_CONTRACT_PROFILE = "generated-site-crawler-single-payload-storage-contract-v1"
 CONTENT_SIGNATURE_ALGORITHM = "normalized-payload-sha256-v1"
-MINHASH_LSH_ALGORITHM = "minhash-lsh-token-shingle-v1"
 DEFAULT_MINHASH_PERMUTATION_COUNT = 32
 DEFAULT_LSH_BAND_COUNT = 8
 DEFAULT_PAYLOAD_SIMILARITY_MAX_READ_BYTES = 262_144
@@ -736,173 +713,11 @@ class GeneratedSiteCrawlerService:
         bounded_limit = _bounded_limit(limit)
         crawler_filter = _optional_positive_int(site_crawler_id, field_name="site_crawler_id")
         run_filter = _optional_positive_int(generated_run_id, field_name="generated_run_id")
-        if _is_sqlalchemy_session(db):
-            return _removed_payload_lsh_candidate_profile(
-                limit=bounded_limit,
-                site_crawler_id=crawler_filter,
-                generated_run_id=run_filter,
-            )
-        query = db.query(GeneratedSiteCrawlerPayloadLshBand)
-        if crawler_filter is not None:
-            query = query.filter(GeneratedSiteCrawlerPayloadLshBand.site_crawler_id == crawler_filter)
-        if run_filter is not None:
-            query = query.filter(GeneratedSiteCrawlerPayloadLshBand.generated_run_id == run_filter)
-        rows = (
-            query.order_by(
-                GeneratedSiteCrawlerPayloadLshBand.created_at.desc(),
-                GeneratedSiteCrawlerPayloadLshBand.id.desc(),
-            )
-            .limit(bounded_limit + 1)
-            .all()
+        return _removed_payload_lsh_candidate_profile(
+            limit=bounded_limit,
+            site_crawler_id=crawler_filter,
+            generated_run_id=run_filter,
         )
-        sampled_rows = rows[:bounded_limit]
-        band_collision_counts: dict[str, int] = {}
-        candidate_bucket_truncated_count = 0
-        candidate_bucket_cache: dict[tuple[int, str], list[GeneratedSiteCrawlerPayloadLshBand]] = {}
-        candidate_pair_keys: set[tuple[int, int]] = set()
-        candidate_pair_band_keys: set[tuple[tuple[int, int], int, str]] = set()
-        candidate_pair_shared_band_counts: dict[tuple[int, int], int] = {}
-        candidate_profile_by_pair: dict[tuple[int, int], dict[str, object]] = {}
-        same_crawler_candidate_pair_count = 0
-        cross_crawler_candidate_pair_count = 0
-        for row in sampled_rows:
-            payload_id = _optional_positive_int(getattr(row, "payload_id", None), field_name="payload_id")
-            if payload_id is None:
-                continue
-            band_index = _optional_non_negative_row_int(getattr(row, "band_index", None))
-            band_hash = _optional_text(getattr(row, "band_hash", None), field_name="band_hash", max_length=128)
-            if band_index is None or band_hash is None:
-                continue
-            bucket_key = (band_index, band_hash)
-            candidate_rows = candidate_bucket_cache.get(bucket_key)
-            if candidate_rows is None:
-                bucket_rows = (
-                    db.query(GeneratedSiteCrawlerPayloadLshBand)
-                    .filter(GeneratedSiteCrawlerPayloadLshBand.band_index == band_index)
-                    .filter(GeneratedSiteCrawlerPayloadLshBand.band_hash == band_hash)
-                    .order_by(
-                        GeneratedSiteCrawlerPayloadLshBand.created_at.desc(),
-                        GeneratedSiteCrawlerPayloadLshBand.id.desc(),
-                    )
-                    .limit(bounded_limit + 1)
-                    .all()
-                )
-                if len(bucket_rows) > bounded_limit:
-                    candidate_bucket_truncated_count += 1
-                candidate_rows = bucket_rows[:bounded_limit]
-                candidate_bucket_cache[bucket_key] = candidate_rows
-            matches = [
-                candidate
-                for candidate in candidate_rows
-                if getattr(candidate, "payload_id", None) != payload_id
-            ]
-            if not matches:
-                continue
-            band_key = f"{band_index}:{_plain_hash_prefix(band_hash)}"
-            band_collision_counts[band_key] = band_collision_counts.get(band_key, 0) + len(matches)
-            for candidate in matches:
-                candidate_payload_id = _optional_positive_int(
-                    getattr(candidate, "payload_id", None),
-                    field_name="candidate_payload_id",
-                )
-                if candidate_payload_id is None:
-                    continue
-                pair_key = tuple(sorted((payload_id, candidate_payload_id)))
-                pair_band_key = (pair_key, band_index, band_hash)
-                if pair_band_key not in candidate_pair_band_keys:
-                    candidate_pair_band_keys.add(pair_band_key)
-                    candidate_pair_shared_band_counts[pair_key] = (
-                        candidate_pair_shared_band_counts.get(pair_key, 0) + 1
-                    )
-                if pair_key in candidate_pair_keys:
-                    continue
-                candidate_pair_keys.add(pair_key)
-                same_crawler = getattr(candidate, "site_crawler_id", None) == getattr(row, "site_crawler_id", None)
-                if same_crawler:
-                    same_crawler_candidate_pair_count += 1
-                else:
-                    cross_crawler_candidate_pair_count += 1
-                if len(candidate_profile_by_pair) < bounded_limit:
-                    candidate_profile_by_pair[pair_key] = _serialize_lsh_candidate_pair(
-                        row,
-                        candidate,
-                        same_crawler=same_crawler,
-                    )
-        candidate_profiles: list[dict[str, object]] = []
-        candidate_strength_counts: dict[str, int] = {}
-        multi_band_candidate_pair_count = 0
-        for pair_key, profile in candidate_profile_by_pair.items():
-            shared_band_count = candidate_pair_shared_band_counts.get(pair_key, 0)
-            lsh_band_count = _optional_positive_int(
-                profile.get("lsh_band_count"),
-                field_name="lsh_band_count",
-            )
-            overlap_ratio = (
-                round(shared_band_count / lsh_band_count, 4)
-                if lsh_band_count is not None and lsh_band_count > 0
-                else None
-            )
-            strength_bucket = _lsh_candidate_strength_bucket(shared_band_count)
-            if shared_band_count > 1:
-                multi_band_candidate_pair_count += 1
-            _increment_count(candidate_strength_counts, strength_bucket)
-            profile["shared_lsh_band_count"] = shared_band_count
-            profile["lsh_band_overlap_ratio"] = overlap_ratio
-            profile["lsh_band_overlap_ratio_bucket"] = _ratio_bucket(overlap_ratio)
-            profile["candidate_strength_bucket"] = strength_bucket
-            profile["candidate_review_status"] = _lsh_candidate_review_status(
-                shared_band_count=shared_band_count,
-                lsh_band_count=lsh_band_count,
-                bucket_truncated=candidate_bucket_truncated_count > 0,
-            )
-            candidate_profiles.append(profile)
-
-        return {
-            "profile": GENERATED_SITE_CRAWLER_PAYLOAD_LSH_CANDIDATE_PROFILE,
-            "source": "generated_site_crawler_payload_lsh_bands",
-            "limit": bounded_limit,
-            "site_crawler_id_filter": crawler_filter,
-            "generated_run_id_filter": run_filter,
-            "sampled_band_count": len(sampled_rows),
-            "band_truncated": len(rows) > bounded_limit,
-            "candidate_band_lookup_count": len(candidate_bucket_cache),
-            "candidate_band_lookup_limit": bounded_limit,
-            "candidate_band_lookup_truncated_count": candidate_bucket_truncated_count,
-            "candidate_pair_count": len(candidate_pair_keys),
-            "same_crawler_candidate_pair_count": same_crawler_candidate_pair_count,
-            "cross_crawler_candidate_pair_count": cross_crawler_candidate_pair_count,
-            "multi_band_candidate_pair_count": multi_band_candidate_pair_count,
-            "candidate_strength_counts": dict(sorted(candidate_strength_counts.items())),
-            "band_collision_counts": dict(sorted(band_collision_counts.items())),
-            "candidate_profiles": candidate_profiles,
-            "profile_policy": {
-                "read_model": "bounded_recent_lsh_band_rows_plus_bounded_index_key_bucket_lookups",
-                "candidate_generation_only": True,
-                "candidate_verification_evidence_only": True,
-                "reads_payload_body": False,
-                "returns_payload_storage_key": False,
-                "storage_skip_decision": False,
-                "payload_delete_decision": False,
-            },
-            "limitations": [
-                "read_only_profile",
-                "bounded_recent_lsh_band_rows_only",
-                "bounded_lsh_band_key_bucket_lookups_only",
-                "not_full_lsh_index_scan",
-                "not_payload_body_reader",
-                "payload_storage_key_not_returned",
-                "candidate_generation_only",
-                "band_collision_strength_only",
-                "lsh_band_overlap_evidence_only",
-                "not_similarity_verification",
-                "not_payload_level_similarity_verification",
-                "not_storage_skip_decision",
-                "not_payload_delete_decision",
-                "not_semantic_dedupe_runtime",
-                "raw_urls_not_returned",
-                "raw_page_text_not_returned",
-            ],
-        }
 
     def payload_lsh_similarity_verification_profile(
         self,
@@ -921,91 +736,10 @@ class GeneratedSiteCrawlerService:
             site_crawler_id=site_crawler_id,
             generated_run_id=generated_run_id,
         )
-        if candidate_profile.get("source_status") == "skipped_removed_ledger":
-            return _removed_payload_lsh_similarity_verification_profile(
-                candidate_profile=candidate_profile,
-                max_payload_bytes=max_read_bytes,
-            )
-        storage = build_artifact_storage()
-        get_bytes = getattr(storage, "get_bytes", None)
-        if not callable(get_bytes):
-            raise ValueError("artifact storage backend must implement get_bytes")
-
-        verified_profiles: list[dict[str, object]] = []
-        verification_status_counts: dict[str, int] = {}
-        similarity_bucket_counts: dict[str, int] = {}
-        payload_read_count = 0
-        payload_read_bytes = 0
-        for candidate in candidate_profile.get("candidate_profiles", [])[:bounded_limit]:
-            if not isinstance(candidate, dict):
-                continue
-            profile = _verify_lsh_candidate_payload_similarity(
-                db,
-                get_bytes=get_bytes,
-                candidate=candidate,
-                max_payload_bytes=max_read_bytes,
-            )
-            payload_read_count += int(profile.get("payload_read_count", 0))
-            payload_read_bytes += int(profile.get("payload_read_bytes", 0))
-            _increment_count(
-                verification_status_counts,
-                _low_cardinality_value(profile.get("verification_status"), fallback="unknown"),
-            )
-            _increment_count(
-                similarity_bucket_counts,
-                _low_cardinality_value(profile.get("similarity_bucket"), fallback="unknown"),
-            )
-            verified_profiles.append(profile)
-
-        return {
-            "profile": GENERATED_SITE_CRAWLER_PAYLOAD_LSH_SIMILARITY_VERIFICATION_PROFILE,
-            "source": "generated_site_crawler_payload_lsh_bands_and_external_payload_objects",
-            "limit": bounded_limit,
-            "site_crawler_id_filter": candidate_profile.get("site_crawler_id_filter"),
-            "generated_run_id_filter": candidate_profile.get("generated_run_id_filter"),
-            "max_payload_bytes": max_read_bytes,
-            "candidate_pair_count": candidate_profile.get("candidate_pair_count", 0),
-            "verified_candidate_pair_count": len(verified_profiles),
-            "payload_read_count": payload_read_count,
-            "payload_read_bytes": payload_read_bytes,
-            "verification_status_counts": dict(sorted(verification_status_counts.items())),
-            "similarity_bucket_counts": dict(sorted(similarity_bucket_counts.items())),
-            "candidate_profiles": verified_profiles,
-            "candidate_source": {
-                "profile": candidate_profile.get("profile"),
-                "sampled_band_count": candidate_profile.get("sampled_band_count", 0),
-                "candidate_band_lookup_count": candidate_profile.get("candidate_band_lookup_count", 0),
-                "candidate_band_lookup_truncated_count": candidate_profile.get(
-                    "candidate_band_lookup_truncated_count",
-                    0,
-                ),
-                "multi_band_candidate_pair_count": candidate_profile.get("multi_band_candidate_pair_count", 0),
-            },
-            "profile_policy": {
-                "read_model": "bounded_lsh_candidates_plus_bounded_external_payload_reads",
-                "candidate_verification_evidence_only": True,
-                "reads_payload_body": True,
-                "returns_payload_body": False,
-                "returns_payload_storage_key": False,
-                "storage_skip_decision": False,
-                "payload_delete_decision": False,
-            },
-            "limitations": [
-                "read_only_profile",
-                "bounded_lsh_candidate_pairs_only",
-                "bounded_external_payload_reads_only",
-                "payload_storage_key_not_returned",
-                "payload_body_not_returned",
-                "normalized_shingle_jaccard_only",
-                "not_semantic_similarity",
-                "not_embedding_similarity",
-                "not_storage_skip_decision",
-                "not_payload_delete_decision",
-                "not_semantic_dedupe_runtime",
-                "raw_urls_not_returned",
-                "raw_page_text_not_returned",
-            ],
-        }
+        return _removed_payload_lsh_similarity_verification_profile(
+            candidate_profile=candidate_profile,
+            max_payload_bytes=max_read_bytes,
+        )
 
     def record_payload_lsh_similarity_verifications(
         self,
@@ -1023,80 +757,9 @@ class GeneratedSiteCrawlerService:
             generated_run_id=generated_run_id,
             max_payload_bytes=max_payload_bytes,
         )
-        if verification_profile.get("source_status") == "skipped_removed_ledger":
-            return _removed_payload_lsh_similarity_verification_ledger_profile(
-                verification_profile=verification_profile,
-            )
-        recorded_count = 0
-        already_recorded_count = 0
-        skipped_count = 0
-        ledger_profiles: list[dict[str, object]] = []
-        status_counts: dict[str, int] = {}
-        for profile in verification_profile.get("candidate_profiles", []):
-            if not isinstance(profile, dict):
-                skipped_count += 1
-                continue
-            row = _similarity_verification_row_from_profile(
-                profile,
-                source_profile=str(verification_profile["profile"]),
-                max_payload_bytes=int(verification_profile["max_payload_bytes"]),
-            )
-            if row is None:
-                skipped_count += 1
-                continue
-            existing = (
-                db.query(GeneratedSiteCrawlerPayloadSimilarityVerification)
-                .filter(
-                    GeneratedSiteCrawlerPayloadSimilarityVerification.verification_key
-                    == row.verification_key
-                )
-                .one_or_none()
-            )
-            if existing is not None:
-                already_recorded_count += 1
-                ledger_profiles.append(_serialize_similarity_verification_ledger_row(existing))
-                _increment_count(status_counts, getattr(existing, "verification_status", "unknown"))
-                continue
-            db.add(row)
-            recorded_count += 1
-            ledger_profiles.append(_serialize_similarity_verification_ledger_row(row))
-            _increment_count(status_counts, row.verification_status)
-        commit = getattr(db, "commit", None)
-        if callable(commit):
-            commit()
-        return {
-            "profile": GENERATED_SITE_CRAWLER_PAYLOAD_LSH_SIMILARITY_VERIFICATION_LEDGER_PROFILE,
-            "source": "generated_site_crawler_payload_similarity_verifications",
-            "limit": verification_profile["limit"],
-            "site_crawler_id_filter": verification_profile["site_crawler_id_filter"],
-            "generated_run_id_filter": verification_profile["generated_run_id_filter"],
-            "max_payload_bytes": verification_profile["max_payload_bytes"],
-            "candidate_pair_count": verification_profile["candidate_pair_count"],
-            "verified_candidate_pair_count": verification_profile["verified_candidate_pair_count"],
-            "recorded_verification_count": recorded_count,
-            "already_recorded_verification_count": already_recorded_count,
-            "skipped_verification_count": skipped_count,
-            "verification_status_counts": dict(sorted(status_counts.items())),
-            "ledger_profiles": ledger_profiles,
-            "ledger_policy": {
-                "candidate_verification_evidence_only": True,
-                "storage_skip_decision": False,
-                "payload_delete_decision": False,
-                "returns_payload_body": False,
-                "returns_payload_storage_key": False,
-            },
-            "limitations": [
-                "bounded_similarity_verification_ledger_write",
-                "candidate_verification_evidence_only",
-                "payload_storage_key_not_returned",
-                "payload_body_not_returned",
-                "not_storage_skip_decision",
-                "not_payload_delete_decision",
-                "not_semantic_dedupe_runtime",
-                "raw_urls_not_returned",
-                "raw_page_text_not_returned",
-            ],
-        }
+        return _removed_payload_lsh_similarity_verification_ledger_profile(
+            verification_profile=verification_profile,
+        )
 
     def payload_similarity_storage_gate_preview(
         self,
@@ -1109,83 +772,11 @@ class GeneratedSiteCrawlerService:
         bounded_limit = _bounded_limit(limit)
         crawler_filter = _optional_positive_int(site_crawler_id, field_name="site_crawler_id")
         score_threshold = _ratio(min_similarity_score, field_name="min_similarity_score")
-        if _is_sqlalchemy_session(db):
-            return _removed_payload_similarity_storage_gate_preview(
-                limit=bounded_limit,
-                site_crawler_id=crawler_filter,
-                min_similarity_score=score_threshold,
-            )
-        query = db.query(GeneratedSiteCrawlerPayloadSimilarityVerification)
-        if crawler_filter is not None:
-            query = query.filter(GeneratedSiteCrawlerPayloadSimilarityVerification.site_crawler_id == crawler_filter)
-        rows = (
-            query.order_by(
-                GeneratedSiteCrawlerPayloadSimilarityVerification.created_at.desc(),
-                GeneratedSiteCrawlerPayloadSimilarityVerification.id.desc(),
-            )
-            .limit(bounded_limit + 1)
-            .all()
+        return _removed_payload_similarity_storage_gate_preview(
+            limit=bounded_limit,
+            site_crawler_id=crawler_filter,
+            min_similarity_score=score_threshold,
         )
-        sampled_rows = rows[:bounded_limit]
-        candidate_profiles: list[dict[str, object]] = []
-        verification_status_counts: dict[str, int] = {}
-        similarity_bucket_counts: dict[str, int] = {}
-        for row in sampled_rows:
-            _increment_count(
-                verification_status_counts,
-                _low_cardinality_value(getattr(row, "verification_status", None), fallback="unknown"),
-            )
-            _increment_count(
-                similarity_bucket_counts,
-                _low_cardinality_value(getattr(row, "similarity_bucket", None), fallback="unknown"),
-            )
-            score = _optional_row_ratio(getattr(row, "similarity_score", None))
-            if score is None or score < score_threshold:
-                continue
-            if getattr(row, "verification_status", None) not in {
-                "verified_high_similarity",
-                "verified_likely_similarity",
-            }:
-                continue
-            candidate_profiles.append(
-                _serialize_similarity_storage_gate_preview_row(
-                    row,
-                    min_similarity_score=score_threshold,
-                )
-            )
-        return {
-            "profile": GENERATED_SITE_CRAWLER_PAYLOAD_SIMILARITY_STORAGE_GATE_PREVIEW_PROFILE,
-            "source": "generated_site_crawler_payload_similarity_verifications",
-            "limit": bounded_limit,
-            "site_crawler_id_filter": crawler_filter,
-            "min_similarity_score": score_threshold,
-            "sampled_verification_count": len(sampled_rows),
-            "verification_truncated": len(rows) > bounded_limit,
-            "would_skip_payload_count": len(candidate_profiles),
-            "verification_status_counts": dict(sorted(verification_status_counts.items())),
-            "similarity_bucket_counts": dict(sorted(similarity_bucket_counts.items())),
-            "candidate_profiles": candidate_profiles,
-            "gate_policy": {
-                "preview_only": True,
-                "storage_skip_decision": False,
-                "payload_delete_decision": False,
-                "requires_explicit_storage_policy_gate": True,
-                "returns_payload_body": False,
-                "returns_payload_storage_key": False,
-            },
-            "limitations": [
-                "dry_run_only",
-                "bounded_similarity_verification_rows_only",
-                "not_payload_writer_gate",
-                "not_storage_skip_decision",
-                "not_payload_delete_decision",
-                "payload_storage_key_not_returned",
-                "payload_body_not_returned",
-                "not_semantic_dedupe_runtime",
-                "raw_urls_not_returned",
-                "raw_page_text_not_returned",
-            ],
-        }
 
     def payload_field_similarity_candidate_profile(
         self,
@@ -1841,902 +1432,6 @@ class GeneratedSiteCrawlerService:
             ],
         }
 
-    def enqueue_payload_quality_alert_notification(
-        self,
-        db: Session,
-        *,
-        target_key: str = "default",
-        target_endpoint_hash_prefix: str | None = None,
-        limit: int = 20,
-        site_crawler_id: int | None = None,
-        generated_run_id: int | None = None,
-        min_payload_count: int = 3,
-        min_status: str = "warning",
-        max_attempts: int = 3,
-        now: datetime | None = None,
-    ) -> dict[str, object]:
-        enqueue_now = now or datetime.now(UTC)
-        target_key_text = _required_text(target_key, field_name="target_key", max_length=96)
-        endpoint_hash = _optional_plain_hash_prefix(target_endpoint_hash_prefix, field_name="target_endpoint_hash_prefix")
-        if isinstance(max_attempts, bool) or not 1 <= max_attempts <= 10:
-            raise ValueError("max_attempts must be between 1 and 10")
-        payload_profile = self.payload_quality_webhook_payload_profile(
-            db,
-            limit=limit,
-            site_crawler_id=site_crawler_id,
-            generated_run_id=generated_run_id,
-            min_payload_count=min_payload_count,
-            min_status=min_status,
-        )
-        payload = payload_profile["payload"]
-        if not payload.get("delivery_recommended"):
-            return _payload_quality_alert_notification_enqueue_response(
-                enqueue_result="skipped_below_threshold",
-                row=None,
-                target_key=target_key_text,
-                target_endpoint_hash_prefix=endpoint_hash,
-                payload=payload,
-            )
-        notification_key = _payload_quality_alert_notification_key(
-            target_key=target_key_text,
-            min_status=str(payload.get("min_status") or "warning"),
-            alert_status=str(payload.get("alert_status") or "unknown"),
-            action_count=_int_profile_value(payload.get("recommended_action_count")),
-            now=enqueue_now,
-        )
-        if _is_sqlalchemy_session(db):
-            result = _payload_quality_alert_notification_enqueue_response(
-                enqueue_result="skipped_removed_queue",
-                row=None,
-                target_key=target_key_text,
-                target_endpoint_hash_prefix=endpoint_hash,
-                payload=payload,
-            )
-            result["notification_key_hash_prefix"] = _stable_hash_prefix(notification_key)
-            result["queue_table"] = None
-            result["removed_table"] = "generated_site_crawler_payload_quality_alert_notifications"
-            result["removed_queue_table_query"] = False
-            result["execution_policy"]["durable_notification_queue"] = False
-            result["execution_policy"]["delivery_ledger"] = False
-            result["execution_policy"]["removed_queue_table_query"] = False
-            result["limitations"] = [
-                *result["limitations"],
-                "payload_quality_alert_notification_queue_removed",
-                "no_persisted_notification_queue_rows",
-            ]
-            return result
-        existing = (
-            db.query(GeneratedSiteCrawlerPayloadQualityAlertNotification)
-            .filter(GeneratedSiteCrawlerPayloadQualityAlertNotification.notification_key == notification_key)
-            .one_or_none()
-        )
-        if existing is not None:
-            return _payload_quality_alert_notification_enqueue_response(
-                enqueue_result="skipped_existing_notification",
-                row=existing,
-                target_key=target_key_text,
-                target_endpoint_hash_prefix=endpoint_hash,
-                payload=payload,
-            )
-        row = GeneratedSiteCrawlerPayloadQualityAlertNotification(
-            notification_key=notification_key,
-            target_key=target_key_text,
-            target_endpoint_hash_prefix=endpoint_hash,
-            notification_kind="generated_site_crawler_payload_quality",
-            status="pending",
-            min_status=str(payload.get("min_status") or "warning"),
-            alert_status=str(payload.get("alert_status") or "unknown"),
-            attempt_count=0,
-            max_attempts=max_attempts,
-            next_attempt_at=enqueue_now,
-            payload_json=payload,
-            delivery_json={
-                "profile": "generated-site-crawler-payload-quality-alert-notification-delivery-metadata-v1",
-                "target_endpoint_hash_prefix": endpoint_hash,
-                "webhook_url_persisted": False,
-                "created_from_payload_profile": payload_profile.get("profile"),
-            },
-        )
-        db.add(row)
-        db.flush()
-        return _payload_quality_alert_notification_enqueue_response(
-            enqueue_result="enqueued",
-            row=row,
-            target_key=target_key_text,
-            target_endpoint_hash_prefix=endpoint_hash,
-            payload=payload,
-        )
-
-    def payload_quality_alert_notification_queue_profile(
-        self,
-        db: Session,
-        *,
-        limit: int = 20,
-        target_key: str | None = None,
-        now: datetime | None = None,
-    ) -> dict[str, object]:
-        bounded_limit = _bounded_limit(limit)
-        target_key_text = _optional_text(target_key, field_name="target_key", max_length=96)
-        profile_now = now or datetime.now(UTC)
-        if _is_sqlalchemy_session(db):
-            return _removed_payload_quality_alert_notification_queue_profile(
-                limit=bounded_limit,
-                target_key=target_key_text,
-                now=profile_now,
-            )
-        query = db.query(GeneratedSiteCrawlerPayloadQualityAlertNotification)
-        if target_key_text is not None:
-            query = query.filter(GeneratedSiteCrawlerPayloadQualityAlertNotification.target_key == target_key_text)
-        rows = (
-            query.order_by(
-                GeneratedSiteCrawlerPayloadQualityAlertNotification.next_attempt_at.asc(),
-                GeneratedSiteCrawlerPayloadQualityAlertNotification.id.asc(),
-            )
-            .limit(bounded_limit + 1)
-            .all()
-        )
-        sample_rows = rows[:bounded_limit]
-        status_counts: dict[str, int] = {}
-        alert_status_counts: dict[str, int] = {}
-        error_kind_counts: dict[str, int] = {}
-        http_status_counts: dict[str, int] = {}
-        pending_due_count = 0
-        pending_delayed_count = 0
-        retry_pending_count = 0
-        claimed_active_count = 0
-        claimed_expired_count = 0
-        sent_count = 0
-        failed_count = 0
-        oldest_due_age_seconds: int | None = None
-        oldest_expired_claim_age_seconds: int | None = None
-        notification_profiles: list[dict[str, object]] = []
-        for row in sample_rows:
-            status = _low_cardinality_value(getattr(row, "status", None), fallback="unknown")
-            _increment_count(status_counts, status)
-            _increment_count(
-                alert_status_counts,
-                _low_cardinality_value(getattr(row, "alert_status", None), fallback="unknown"),
-            )
-            error_kind = _optional_text(getattr(row, "last_error_kind", None), field_name="last_error_kind", max_length=120)
-            if error_kind is not None:
-                _increment_count(error_kind_counts, error_kind)
-            http_status = getattr(row, "last_http_status", None)
-            if isinstance(http_status, int) and not isinstance(http_status, bool):
-                _increment_count(http_status_counts, str(http_status))
-
-            attempt_count = _int_profile_value(getattr(row, "attempt_count", 0))
-            next_attempt_at = getattr(row, "next_attempt_at", None)
-            seconds_until_next_attempt = None
-            due_lag_seconds = None
-            if isinstance(next_attempt_at, datetime):
-                seconds_until_next_attempt = int((next_attempt_at - profile_now).total_seconds())
-                if status == "pending":
-                    if next_attempt_at <= profile_now:
-                        pending_due_count += 1
-                        due_lag_seconds = max(0, int((profile_now - next_attempt_at).total_seconds()))
-                        oldest_due_age_seconds = max(oldest_due_age_seconds or 0, due_lag_seconds)
-                    else:
-                        pending_delayed_count += 1
-                    if attempt_count > 0:
-                        retry_pending_count += 1
-            elif status == "pending":
-                pending_delayed_count += 1
-
-            lease_expires_at = getattr(row, "lease_expires_at", None)
-            seconds_until_lease_expires = None
-            expired_claim_age_seconds = None
-            if status == "claimed" and isinstance(lease_expires_at, datetime):
-                seconds_until_lease_expires = int((lease_expires_at - profile_now).total_seconds())
-                if lease_expires_at <= profile_now:
-                    claimed_expired_count += 1
-                    expired_claim_age_seconds = max(0, int((profile_now - lease_expires_at).total_seconds()))
-                    oldest_expired_claim_age_seconds = max(
-                        oldest_expired_claim_age_seconds or 0,
-                        expired_claim_age_seconds,
-                    )
-                else:
-                    claimed_active_count += 1
-            elif status == "claimed":
-                claimed_expired_count += 1
-
-            if status == "sent":
-                sent_count += 1
-            elif status == "failed":
-                failed_count += 1
-
-            notification_profile = _serialize_payload_quality_alert_notification(row)
-            notification_profile.update(
-                {
-                    "seconds_until_next_attempt": seconds_until_next_attempt,
-                    "due_lag_seconds": due_lag_seconds,
-                    "seconds_until_lease_expires": seconds_until_lease_expires,
-                    "expired_claim_age_seconds": expired_claim_age_seconds,
-                    "last_http_status": http_status if isinstance(http_status, int) and not isinstance(http_status, bool) else None,
-                    "webhook_url_returned": False,
-                    "claim_token_returned": False,
-                    "payload_body_returned": False,
-                }
-            )
-            notification_profiles.append(notification_profile)
-        return {
-            "profile": GENERATED_SITE_CRAWLER_PAYLOAD_QUALITY_ALERT_NOTIFICATION_QUEUE_PROFILE,
-            "source": "generated_site_crawler_payload_quality_alert_notifications",
-            "as_of": profile_now.isoformat(),
-            "limit": bounded_limit,
-            "target_key_filter": target_key_text,
-            "notification_count": len(sample_rows),
-            "notification_truncated": len(rows) > bounded_limit,
-            "status_counts": dict(sorted(status_counts.items())),
-            "alert_status_counts": dict(sorted(alert_status_counts.items())),
-            "error_kind_counts": dict(sorted(error_kind_counts.items())),
-            "http_status_counts": dict(sorted(http_status_counts.items())),
-            "delivery_summary": {
-                "pending_due_count": pending_due_count,
-                "pending_delayed_count": pending_delayed_count,
-                "retry_pending_count": retry_pending_count,
-                "claimed_active_count": claimed_active_count,
-                "claimed_expired_count": claimed_expired_count,
-                "sent_count": sent_count,
-                "failed_count": failed_count,
-                "oldest_due_age_seconds": oldest_due_age_seconds,
-                "oldest_expired_claim_age_seconds": oldest_expired_claim_age_seconds,
-            },
-            "notifications": notification_profiles,
-            "profile_policy": {
-                "metadata_only_notification_queue_sample": True,
-                "bounded_lag_summary": True,
-                "reads_payload_body": False,
-                "returns_payload_storage_key": False,
-                "returns_webhook_url": False,
-                "returns_claim_token": False,
-                "sends_notifications": False,
-            },
-            "limitations": [
-                "bounded_payload_quality_alert_notification_queue_profile",
-                "metadata_only_notification_queue_sample",
-                "metadata_only_notification_lag_summary",
-                "raw_webhook_urls_not_returned",
-                "claim_tokens_not_returned",
-                "not_notification_delivery",
-                "not_secret_manager",
-                "not_on_call_rotation",
-                "not_auto_repair_controller",
-                "not_payload_body_reader",
-                "payload_storage_key_not_returned",
-                "raw_urls_not_returned",
-            ],
-        }
-
-    def payload_quality_alert_notification_queue_alert_profile(
-        self,
-        db: Session,
-        *,
-        limit: int = 20,
-        target_key: str | None = None,
-        pending_due_warning_threshold: int = 1,
-        pending_due_critical_threshold: int = 100,
-        oldest_due_age_warning_seconds: int = 300,
-        oldest_due_age_critical_seconds: int = 1800,
-        retry_pending_warning_threshold: int = 1,
-        retry_pending_critical_threshold: int = 100,
-        claimed_expired_warning_threshold: int = 1,
-        claimed_expired_critical_threshold: int = 10,
-        failed_warning_threshold: int = 1,
-        failed_critical_threshold: int = 10,
-        now: datetime | None = None,
-    ) -> dict[str, object]:
-        thresholds = {
-            "pending_due_warning_threshold": pending_due_warning_threshold,
-            "pending_due_critical_threshold": pending_due_critical_threshold,
-            "oldest_due_age_warning_seconds": oldest_due_age_warning_seconds,
-            "oldest_due_age_critical_seconds": oldest_due_age_critical_seconds,
-            "retry_pending_warning_threshold": retry_pending_warning_threshold,
-            "retry_pending_critical_threshold": retry_pending_critical_threshold,
-            "claimed_expired_warning_threshold": claimed_expired_warning_threshold,
-            "claimed_expired_critical_threshold": claimed_expired_critical_threshold,
-            "failed_warning_threshold": failed_warning_threshold,
-            "failed_critical_threshold": failed_critical_threshold,
-        }
-        for name, value in thresholds.items():
-            _validate_alert_threshold(value, name=name)
-        for warning_name, critical_name in (
-            ("pending_due_warning_threshold", "pending_due_critical_threshold"),
-            ("oldest_due_age_warning_seconds", "oldest_due_age_critical_seconds"),
-            ("retry_pending_warning_threshold", "retry_pending_critical_threshold"),
-            ("claimed_expired_warning_threshold", "claimed_expired_critical_threshold"),
-            ("failed_warning_threshold", "failed_critical_threshold"),
-        ):
-            if thresholds[warning_name] > thresholds[critical_name]:
-                raise ValueError(f"{warning_name} must be <= {critical_name}")
-
-        queue_profile = self.payload_quality_alert_notification_queue_profile(
-            db,
-            limit=limit,
-            target_key=target_key,
-            now=now,
-        )
-        delivery_summary = queue_profile["delivery_summary"]
-        assert isinstance(delivery_summary, dict)
-        alert_specs = [
-            (
-                "pending_due_notifications",
-                int(delivery_summary.get("pending_due_count") or 0),
-                pending_due_warning_threshold,
-                pending_due_critical_threshold,
-            ),
-            (
-                "oldest_due_age_seconds",
-                int(delivery_summary.get("oldest_due_age_seconds") or 0),
-                oldest_due_age_warning_seconds,
-                oldest_due_age_critical_seconds,
-            ),
-            (
-                "retry_pending_notifications",
-                int(delivery_summary.get("retry_pending_count") or 0),
-                retry_pending_warning_threshold,
-                retry_pending_critical_threshold,
-            ),
-            (
-                "claimed_expired_notifications",
-                int(delivery_summary.get("claimed_expired_count") or 0),
-                claimed_expired_warning_threshold,
-                claimed_expired_critical_threshold,
-            ),
-            (
-                "failed_notifications",
-                int(delivery_summary.get("failed_count") or 0),
-                failed_warning_threshold,
-                failed_critical_threshold,
-            ),
-        ]
-        alerts: list[dict[str, object]] = []
-        severity_order = {"ok": 0, "warning": 1, "critical": 2}
-        alert_status = "ok"
-        alert_counts = {"ok": 0, "warning": 0, "critical": 0}
-        for alert_name, observed_value, warning_threshold, critical_threshold in alert_specs:
-            severity = _severity_for_thresholds(
-                observed_value,
-                warning_threshold=warning_threshold,
-                critical_threshold=critical_threshold,
-            )
-            alert_counts[severity] += 1
-            if severity_order[severity] > severity_order[alert_status]:
-                alert_status = severity
-            alerts.append(
-                {
-                    "alert_name": alert_name,
-                    "severity": severity,
-                    "observed_value": observed_value,
-                    "warning_threshold": warning_threshold,
-                    "critical_threshold": critical_threshold,
-                    "source": GENERATED_SITE_CRAWLER_PAYLOAD_QUALITY_ALERT_NOTIFICATION_QUEUE_PROFILE,
-                }
-            )
-
-        return {
-            "profile": GENERATED_SITE_CRAWLER_PAYLOAD_QUALITY_ALERT_NOTIFICATION_QUEUE_ALERT_PROFILE,
-            "source": "generated_site_crawler_payload_quality_alert_notifications",
-            "as_of": queue_profile["as_of"],
-            "target_key_filter": queue_profile["target_key_filter"],
-            "alert_status": alert_status,
-            "alert_counts": alert_counts,
-            "alerts": alerts,
-            "thresholds": thresholds,
-            "notification_count": queue_profile["notification_count"],
-            "notification_truncated": queue_profile["notification_truncated"],
-            "status_counts": queue_profile["status_counts"],
-            "alert_status_counts": queue_profile["alert_status_counts"],
-            "error_kind_counts": queue_profile["error_kind_counts"],
-            "http_status_counts": queue_profile["http_status_counts"],
-            "delivery_summary": delivery_summary,
-            "execution_policy": {
-                "metadata_only": True,
-                "bounded_notification_queue_sample": True,
-                "derived_from_queue_profile": True,
-                "payload_body_read": False,
-                "webhook_url_returned": False,
-                "claim_token_returned": False,
-                "notification_delivery": False,
-                "queue_mutation": False,
-            },
-            "limitations": [
-                "bounded_payload_quality_alert_notification_queue_alert_profile",
-                "derived_from_payload_quality_alert_notification_queue_profile",
-                "metadata_only_notification_lag_summary",
-                "not_prometheus_rule_engine",
-                "not_notification_delivery",
-                "not_full_queue_scan",
-                "not_worker_liveness_probe",
-                "not_secret_manager",
-                "raw_webhook_urls_not_returned",
-                "claim_tokens_not_returned",
-                "payload_body_not_returned",
-            ],
-        }
-
-    def claim_next_payload_quality_alert_notification(
-        self,
-        db: Session,
-        *,
-        worker_id: str,
-        target_key: str | None = None,
-        visibility_timeout_seconds: int = 300,
-        now: datetime | None = None,
-    ) -> dict[str, object]:
-        normalized_worker_id = _required_text(worker_id, field_name="worker_id", max_length=255)
-        target_key_text = _optional_text(target_key, field_name="target_key", max_length=96)
-        if isinstance(visibility_timeout_seconds, bool) or not 1 <= visibility_timeout_seconds <= 3600:
-            raise ValueError("visibility_timeout_seconds must be between 1 and 3600")
-        claim_now = now or datetime.now(UTC)
-        lease_expires_at = claim_now + timedelta(seconds=visibility_timeout_seconds)
-        if _is_sqlalchemy_session(db):
-            result = _payload_quality_alert_notification_claim_response(
-                row=None,
-                claim_next_result="skipped_removed_queue",
-                worker_id=normalized_worker_id,
-                claim_token=None,
-                claim_token_hash_prefix=None,
-                claimed_at=claim_now,
-                lease_expires_at=lease_expires_at,
-                visibility_timeout_seconds=visibility_timeout_seconds,
-            )
-            result["removed_table"] = "generated_site_crawler_payload_quality_alert_notifications"
-            result["removed_queue_table_query"] = False
-            result["execution_policy"]["notification_claim_next"] = False
-            result["execution_policy"]["removed_queue_table_query"] = False
-            result["limitations"] = [
-                *result["limitations"],
-                "payload_quality_alert_notification_queue_removed",
-                "no_persisted_notification_queue_rows",
-            ]
-            return result
-        query = (
-            db.query(GeneratedSiteCrawlerPayloadQualityAlertNotification)
-            .filter(GeneratedSiteCrawlerPayloadQualityAlertNotification.status == "pending")
-            .filter(GeneratedSiteCrawlerPayloadQualityAlertNotification.next_attempt_at <= claim_now)
-        )
-        if target_key_text is not None:
-            query = query.filter(GeneratedSiteCrawlerPayloadQualityAlertNotification.target_key == target_key_text)
-        rows = list(
-            query.order_by(
-                GeneratedSiteCrawlerPayloadQualityAlertNotification.next_attempt_at.asc(),
-                GeneratedSiteCrawlerPayloadQualityAlertNotification.id.asc(),
-            )
-            .with_for_update(skip_locked=True)
-            .limit(1)
-            .all()
-        )
-        rows = [
-            row
-            for row in rows
-            if getattr(row, "status", None) == "pending"
-            and isinstance(getattr(row, "next_attempt_at", None), datetime)
-            and getattr(row, "next_attempt_at") <= claim_now
-            and (target_key_text is None or getattr(row, "target_key", None) == target_key_text)
-        ]
-        row = rows[0] if rows else None
-        if row is None:
-            return _payload_quality_alert_notification_claim_response(
-                row=None,
-                claim_next_result="no_pending_notification",
-                worker_id=normalized_worker_id,
-                claim_token=None,
-                claim_token_hash_prefix=None,
-                claimed_at=claim_now,
-                lease_expires_at=lease_expires_at,
-                visibility_timeout_seconds=visibility_timeout_seconds,
-            )
-        claim_token = secrets.token_urlsafe(32)
-        claim_token_hash = hashlib.sha256(claim_token.encode("utf-8")).hexdigest()
-        worker_hash_prefix = _stable_hash_prefix(normalized_worker_id)
-        row.status = "claimed"
-        row.claimed_by = normalized_worker_id
-        row.claimed_by_hash_prefix = worker_hash_prefix
-        row.claim_token_hash = claim_token_hash
-        row.claim_token_hash_prefix = claim_token_hash[:16]
-        row.claimed_at = claim_now
-        row.lease_expires_at = lease_expires_at
-        delivery_json = getattr(row, "delivery_json", None) if isinstance(getattr(row, "delivery_json", None), dict) else {}
-        claim_attempt_count = _int_profile_value(delivery_json.get("claim_attempt_count")) + 1
-        delivery_json["claim_attempt_count"] = claim_attempt_count
-        delivery_json["active_claim"] = {
-            "profile": "generated-site-crawler-payload-quality-alert-notification-claim-v1",
-            "worker_id_hash_prefix": worker_hash_prefix,
-            "claim_token_hash_prefix": claim_token_hash[:16],
-            "claimed_at": claim_now.isoformat(),
-            "lease_expires_at": lease_expires_at.isoformat(),
-            "claim_attempt_count": claim_attempt_count,
-            "claim_token_returned_once": True,
-            "raw_webhook_url_recorded": False,
-        }
-        row.delivery_json = delivery_json
-        db.flush()
-        return _payload_quality_alert_notification_claim_response(
-            row=row,
-            claim_next_result="claimed",
-            worker_id=normalized_worker_id,
-            claim_token=claim_token,
-            claim_token_hash_prefix=claim_token_hash[:16],
-            claimed_at=claim_now,
-            lease_expires_at=lease_expires_at,
-            visibility_timeout_seconds=visibility_timeout_seconds,
-        )
-
-    def reclaim_expired_payload_quality_alert_notification_claims(
-        self,
-        db: Session,
-        *,
-        limit: int = 20,
-        retry_delay_seconds: int = 300,
-        now: datetime | None = None,
-    ) -> dict[str, object]:
-        bounded_limit = _bounded_limit(limit)
-        if isinstance(retry_delay_seconds, bool) or not 0 <= retry_delay_seconds <= 86_400:
-            raise ValueError("retry_delay_seconds must be between 0 and 86400")
-        reclaim_now = now or datetime.now(UTC)
-        if _is_sqlalchemy_session(db):
-            return {
-                "profile": GENERATED_SITE_CRAWLER_PAYLOAD_QUALITY_ALERT_NOTIFICATION_RECLAIM_PROFILE,
-                "source": "generated_site_crawler_payload_quality_webhook_payload_profile",
-                "queue_table": None,
-                "removed_table": "generated_site_crawler_payload_quality_alert_notifications",
-                "removed_queue_table_query": False,
-                "queue_status": "skipped_removed_queue",
-                "limit": bounded_limit,
-                "reclaimed_count": 0,
-                "failed_count": 0,
-                "processed_count": 0,
-                "retry_delay_seconds": retry_delay_seconds,
-                "notifications": [],
-                "execution_policy": {
-                    "expired_claim_reclaim": False,
-                    "removed_queue_table_query": False,
-                    "raw_claim_token_returned": False,
-                    "raw_claim_token_persisted": False,
-                    "raw_webhook_url_required": False,
-                    "raw_webhook_url_returned": False,
-                    "notification_delivery_performed": False,
-                    "payload_bytes_read": False,
-                },
-                "limitations": [
-                    "payload_quality_alert_notification_expired_claim_reclaim",
-                    "payload_quality_alert_notification_queue_removed",
-                    "no_persisted_notification_queue_rows",
-                    "not_webhook_sender",
-                    "not_secret_manager",
-                    "not_alertmanager_delivery",
-                    "not_on_call_rotation",
-                    "not_auto_repair_controller",
-                    "raw_webhook_urls_not_returned",
-                    "payload_storage_key_not_returned",
-                    "raw_urls_not_returned",
-                ],
-            }
-        rows = list(
-            db.query(GeneratedSiteCrawlerPayloadQualityAlertNotification)
-            .filter(GeneratedSiteCrawlerPayloadQualityAlertNotification.status == "claimed")
-            .filter(GeneratedSiteCrawlerPayloadQualityAlertNotification.lease_expires_at <= reclaim_now)
-            .order_by(
-                GeneratedSiteCrawlerPayloadQualityAlertNotification.lease_expires_at.asc(),
-                GeneratedSiteCrawlerPayloadQualityAlertNotification.id.asc(),
-            )
-            .with_for_update(skip_locked=True)
-            .limit(bounded_limit)
-            .all()
-        )
-        reclaimed_count = 0
-        failed_count = 0
-        reclaimed_rows: list[GeneratedSiteCrawlerPayloadQualityAlertNotification] = []
-        for row in rows:
-            delivery_json = getattr(row, "delivery_json", None) if isinstance(getattr(row, "delivery_json", None), dict) else {}
-            claim_attempt_count = _int_profile_value(delivery_json.get("claim_attempt_count"))
-            previous_claim = {
-                "worker_id_hash_prefix": _optional_text(
-                    getattr(row, "claimed_by_hash_prefix", None),
-                    field_name="claimed_by_hash_prefix",
-                    max_length=16,
-                ),
-                "claim_token_hash_prefix": _optional_text(
-                    getattr(row, "claim_token_hash_prefix", None),
-                    field_name="claim_token_hash_prefix",
-                    max_length=16,
-                ),
-                "claimed_at": getattr(row, "claimed_at", None).isoformat()
-                if getattr(row, "claimed_at", None) is not None
-                else None,
-                "lease_expires_at": getattr(row, "lease_expires_at", None).isoformat()
-                if getattr(row, "lease_expires_at", None) is not None
-                else None,
-            }
-            max_attempts = max(1, _int_profile_value(getattr(row, "max_attempts", 1)))
-            if claim_attempt_count >= max_attempts:
-                row.status = "failed"
-                row.next_attempt_at = None
-                row.last_error_kind = "claim_lease_expired"
-                failed_count += 1
-                reclaim_result = "failed_max_claim_attempts"
-            else:
-                row.status = "pending"
-                row.next_attempt_at = reclaim_now + timedelta(seconds=retry_delay_seconds)
-                reclaimed_count += 1
-                reclaim_result = "reclaimed_to_pending"
-            row.claimed_by = None
-            row.claimed_by_hash_prefix = None
-            row.claim_token_hash = None
-            row.claim_token_hash_prefix = None
-            row.claimed_at = None
-            row.lease_expires_at = None
-            delivery_json["last_expired_claim_reclaim"] = {
-                "profile": GENERATED_SITE_CRAWLER_PAYLOAD_QUALITY_ALERT_NOTIFICATION_RECLAIM_PROFILE,
-                "reclaim_result": reclaim_result,
-                "reclaimed_at": reclaim_now.isoformat(),
-                "retry_delay_seconds": retry_delay_seconds if reclaim_result == "reclaimed_to_pending" else None,
-                "claim_attempt_count": claim_attempt_count,
-                "max_attempts": max_attempts,
-                "previous_claim": previous_claim,
-                "raw_claim_token_returned": False,
-                "raw_webhook_url_recorded": False,
-                "notification_delivery_performed": False,
-            }
-            row.delivery_json = delivery_json
-            reclaimed_rows.append(row)
-        if rows:
-            db.flush()
-        return {
-            "profile": GENERATED_SITE_CRAWLER_PAYLOAD_QUALITY_ALERT_NOTIFICATION_RECLAIM_PROFILE,
-            "source": "generated_site_crawler_payload_quality_alert_notifications",
-            "limit": bounded_limit,
-            "reclaimed_count": reclaimed_count,
-            "failed_count": failed_count,
-            "processed_count": len(rows),
-            "retry_delay_seconds": retry_delay_seconds,
-            "notifications": [_serialize_payload_quality_alert_notification(row) for row in reclaimed_rows],
-            "execution_policy": {
-                "expired_claim_reclaim": True,
-                "raw_claim_token_returned": False,
-                "raw_claim_token_persisted": False,
-                "raw_webhook_url_required": False,
-                "raw_webhook_url_returned": False,
-                "notification_delivery_performed": False,
-                "payload_bytes_read": False,
-            },
-            "limitations": [
-                "payload_quality_alert_notification_expired_claim_reclaim",
-                "bounded_expired_claim_reclaim",
-                "claim_token_hash_only_cleared",
-                "not_webhook_sender",
-                "not_secret_manager",
-                "not_alertmanager_delivery",
-                "not_on_call_rotation",
-                "not_auto_repair_controller",
-                "raw_webhook_urls_not_returned",
-                "payload_storage_key_not_returned",
-                "raw_urls_not_returned",
-            ],
-        }
-
-    def record_payload_quality_alert_notification_delivery_result(
-        self,
-        db: Session,
-        *,
-        notification_id: int,
-        delivery_result: str,
-        http_status: int | None = None,
-        error_kind: str | None = None,
-        retry_delay_seconds: int = 300,
-        worker_id: str | None = None,
-        claim_token: str | None = None,
-        now: datetime | None = None,
-    ) -> dict[str, object]:
-        delivery_now = now or datetime.now(UTC)
-        notification_id_value = _required_positive_int(notification_id, field_name="notification_id")
-        result_value = _normalize_choice(
-            delivery_result,
-            field_name="delivery_result",
-            allowed={"sent", "retry_scheduled", "failed"},
-        )
-        if http_status is not None and (isinstance(http_status, bool) or not 100 <= http_status <= 599):
-            raise ValueError("http_status must be between 100 and 599")
-        error_kind_value = _optional_text(error_kind, field_name="error_kind", max_length=120)
-        if isinstance(retry_delay_seconds, bool) or not 0 <= retry_delay_seconds <= 86_400:
-            raise ValueError("retry_delay_seconds must be between 0 and 86400")
-        if _is_sqlalchemy_session(db):
-            raise ValueError("generated site crawler payload quality alert notification queue table has been removed")
-        row = (
-            db.query(GeneratedSiteCrawlerPayloadQualityAlertNotification)
-            .filter(GeneratedSiteCrawlerPayloadQualityAlertNotification.id == notification_id_value)
-            .one_or_none()
-        )
-        if row is None:
-            raise ValueError("notification not found")
-        if getattr(row, "claim_token_hash", None):
-            normalized_worker_id = _required_text(worker_id, field_name="worker_id", max_length=255)
-            normalized_claim_token = _required_text(claim_token, field_name="claim_token", max_length=512)
-            expected_worker_hash = _optional_text(
-                getattr(row, "claimed_by_hash_prefix", None),
-                field_name="claimed_by_hash_prefix",
-                max_length=16,
-            )
-            if expected_worker_hash != _stable_hash_prefix(normalized_worker_id):
-                raise ValueError("worker_id does not match claimed notification")
-            if getattr(row, "lease_expires_at", None) is None or getattr(row, "lease_expires_at") <= delivery_now:
-                raise ValueError("notification claim lease expired")
-            submitted_claim_token_hash = hashlib.sha256(normalized_claim_token.encode("utf-8")).hexdigest()
-            if not secrets.compare_digest(submitted_claim_token_hash, str(getattr(row, "claim_token_hash", ""))):
-                raise ValueError("claim_token does not match claimed notification")
-        row.attempt_count = _int_profile_value(getattr(row, "attempt_count", 0)) + 1
-        row.last_attempt_at = delivery_now
-        row.last_http_status = http_status
-        row.last_error_kind = error_kind_value
-        row.claimed_by = None
-        row.claimed_by_hash_prefix = None
-        row.claim_token_hash = None
-        row.claim_token_hash_prefix = None
-        row.claimed_at = None
-        row.lease_expires_at = None
-        if result_value == "sent":
-            row.status = "sent"
-            row.delivered_at = delivery_now
-            row.next_attempt_at = None
-        elif result_value == "failed":
-            row.status = "failed"
-            row.next_attempt_at = None
-        else:
-            row.status = "pending"
-            row.next_attempt_at = delivery_now + timedelta(seconds=retry_delay_seconds)
-        delivery_json = getattr(row, "delivery_json", None) if isinstance(getattr(row, "delivery_json", None), dict) else {}
-        delivery_json["last_delivery_result"] = {
-            "profile": GENERATED_SITE_CRAWLER_PAYLOAD_QUALITY_ALERT_NOTIFICATION_DELIVERY_RECORD_PROFILE,
-            "delivery_result": result_value,
-            "http_status": http_status,
-            "error_kind": error_kind_value,
-            "recorded_at": delivery_now.isoformat(),
-            "retry_delay_seconds": retry_delay_seconds if result_value == "retry_scheduled" else None,
-            "notification_delivery_performed_by_endpoint": False,
-            "raw_webhook_url_recorded": False,
-        }
-        row.delivery_json = delivery_json
-        db.flush()
-        return {
-            "profile": GENERATED_SITE_CRAWLER_PAYLOAD_QUALITY_ALERT_NOTIFICATION_DELIVERY_RECORD_PROFILE,
-            "source": "generated_site_crawler_payload_quality_alert_notifications",
-            "record_result": "recorded",
-            "delivery_result": result_value,
-            "notification": _serialize_payload_quality_alert_notification(row),
-            "execution_policy": {
-                "delivery_result_record": True,
-                "notification_delivery_performed_by_endpoint": False,
-                "raw_webhook_url_required": False,
-                "raw_webhook_url_recorded": False,
-                "payload_bytes_read": False,
-                "auto_remediation": False,
-            },
-            "limitations": [
-                "payload_quality_alert_notification_delivery_record",
-                "external_delivery_result_record_only",
-                "not_webhook_sender",
-                "not_secret_manager",
-                "not_alertmanager_delivery",
-                "not_on_call_rotation",
-                "not_auto_repair_controller",
-                "raw_webhook_urls_not_returned",
-                "payload_storage_key_not_returned",
-                "raw_urls_not_returned",
-            ],
-        }
-
-    def payload_quality_alert_notification_worker_tick(
-        self,
-        db: Session,
-        *,
-        worker_id: str,
-        target_key: str | None = None,
-        visibility_timeout_seconds: int = 300,
-        retry_delay_seconds: int = 300,
-        dry_run: bool = True,
-        now: datetime | None = None,
-    ) -> dict[str, object]:
-        tick_now = now or datetime.now(UTC)
-        if dry_run is not True:
-            raise ValueError("payload quality notification worker only supports dry_run=True")
-        claim = self.claim_next_payload_quality_alert_notification(
-            db,
-            worker_id=worker_id,
-            target_key=target_key,
-            visibility_timeout_seconds=visibility_timeout_seconds,
-            now=tick_now,
-        )
-        claim_next_result = str(claim.get("claim_next_result") if isinstance(claim, dict) else "unknown")
-        if claim_next_result != "claimed":
-            return {
-                "profile": GENERATED_SITE_CRAWLER_PAYLOAD_QUALITY_ALERT_NOTIFICATION_WORKER_TICK_PROFILE,
-                "source": "generated_site_crawler_payload_quality_alert_notifications",
-                "worker_tick_result": claim_next_result,
-                "delivery_result": "idle",
-                "dry_run": dry_run,
-                "target_key": _optional_text(target_key, field_name="target_key", max_length=96),
-                "notification_claim": claim,
-                "delivery_record": None,
-                "execution_policy": {
-                    "claim_next": True,
-                    "records_delivery_result": False,
-                    "notification_delivery_performed": False,
-                    "dry_run_default": True,
-                    "raw_webhook_url_required": False,
-                    "raw_webhook_url_returned": False,
-                    "raw_claim_token_persisted": False,
-                },
-                "limitations": [
-                    "payload_quality_alert_notification_worker_tick",
-                    "single_notification_per_tick",
-                    "dry_run_delivery_placeholder_only",
-                    "not_webhook_sender",
-                    "not_secret_manager",
-                    "not_alertmanager_delivery",
-                    "not_on_call_rotation",
-                    "not_auto_repair_controller",
-                    "raw_webhook_urls_not_returned",
-                ],
-            }
-        notification = claim.get("notification") if isinstance(claim, dict) else None
-        notification_id = notification.get("notification_id") if isinstance(notification, dict) else None
-        claim_token = claim.get("claim_token") if isinstance(claim, dict) else None
-        if not isinstance(notification_id, int) or isinstance(notification_id, bool) or not isinstance(claim_token, str):
-            raise ValueError("claim response missing notification_id or claim_token")
-        public_claim = dict(claim)
-        public_claim.pop("claim_token", None)
-        public_claim["claim_token_returned_once"] = False
-        public_claim_policy = (
-            dict(public_claim.get("execution_policy"))
-            if isinstance(public_claim.get("execution_policy"), dict)
-            else {}
-        )
-        public_claim_policy["raw_claim_token_returned_once"] = False
-        public_claim_policy["raw_claim_token_returned"] = False
-        public_claim["execution_policy"] = public_claim_policy
-        delivery_record = self.record_payload_quality_alert_notification_delivery_result(
-            db,
-            notification_id=notification_id,
-            delivery_result="retry_scheduled",
-            error_kind="dry_run_notification_delivery_not_sent",
-            retry_delay_seconds=retry_delay_seconds,
-            worker_id=worker_id,
-            claim_token=claim_token,
-            now=tick_now,
-        )
-        return {
-            "profile": GENERATED_SITE_CRAWLER_PAYLOAD_QUALITY_ALERT_NOTIFICATION_WORKER_TICK_PROFILE,
-            "source": "generated_site_crawler_payload_quality_alert_notifications",
-            "worker_tick_result": "dry_run_retry_scheduled",
-            "delivery_result": "retry_scheduled",
-            "dry_run": dry_run,
-            "target_key": _optional_text(target_key, field_name="target_key", max_length=96),
-            "retry_delay_seconds": retry_delay_seconds,
-            "notification_claim": public_claim,
-            "delivery_record": delivery_record,
-            "execution_policy": {
-                "claim_next": True,
-                "records_delivery_result": True,
-                "notification_delivery_performed": False,
-                "dry_run_default": True,
-                "raw_webhook_url_required": False,
-                "raw_webhook_url_returned": False,
-                "raw_claim_token_persisted": False,
-                "raw_claim_token_returned": False,
-            },
-            "limitations": [
-                "payload_quality_alert_notification_worker_tick",
-                "single_notification_per_tick",
-                "dry_run_delivery_placeholder_only",
-                "not_webhook_sender",
-                "not_secret_manager",
-                "not_alertmanager_delivery",
-                "not_on_call_rotation",
-                "not_auto_repair_controller",
-                "raw_webhook_urls_not_returned",
-            ],
-        }
-
     def payload_selector_drift_repair_profile(
         self,
         db: Session,
@@ -3134,10 +1829,9 @@ class GeneratedSiteCrawlerService:
             field_name="claim_token_hash",
             max_length=64,
         )
-        submitted_claim_token_hash = hashlib.sha256(normalized_claim_token.encode("utf-8")).hexdigest()
-        if expected_claim_token_hash is None or not secrets.compare_digest(
-            submitted_claim_token_hash,
-            expected_claim_token_hash,
+        if not _work_queue_claim_token_matches(
+            claim_token=normalized_claim_token,
+            expected_hash=expected_claim_token_hash,
         ):
             return _selector_drift_repair_process_response(
                 row=row,
@@ -3508,57 +2202,34 @@ class GeneratedSiteCrawlerService:
             max_candidate_selectors=max_candidate_selectors,
             min_candidate_success_rate=min_candidate_success_rate,
         )
-        row = _selector_repair_trial_row_from_profile(trial_profile)
-        recorded_count = 0
-        already_recorded_count = 0
-        skipped_count = 0
-        ledger_profiles: list[dict[str, object]] = []
+        request_found = bool(trial_profile.get("request_found"))
+        skipped_count = 1 if request_found else 0
         status_counts: dict[str, int] = {}
-        if row is None:
-            skipped_count = 1
-        elif _is_sqlalchemy_session(db):
-            skipped_count = 1
-            _increment_count(status_counts, row.trial_status)
-        else:
-            existing = (
-                db.query(GeneratedSiteCrawlerSelectorRepairTrial)
-                .filter(GeneratedSiteCrawlerSelectorRepairTrial.trial_key == row.trial_key)
-                .one_or_none()
+        if request_found:
+            _increment_count(
+                status_counts,
+                _low_cardinality_value(trial_profile.get("trial_status"), fallback="unknown"),
             )
-            if existing is not None:
-                already_recorded_count = 1
-                ledger_profiles.append(_serialize_selector_repair_trial_ledger_row(existing))
-                _increment_count(status_counts, getattr(existing, "trial_status", "unknown"))
-            else:
-                db.add(row)
-                recorded_count = 1
-                ledger_profiles.append(_serialize_selector_repair_trial_ledger_row(row))
-                _increment_count(status_counts, row.trial_status)
         commit = getattr(db, "commit", None)
         if callable(commit):
             commit()
         return {
             "profile": GENERATED_SITE_CRAWLER_SELECTOR_DRIFT_CANDIDATE_SELECTOR_TRIAL_LEDGER_PROFILE,
-            "source": "generated_site_crawler_selector_repair_trials",
+            "source": "removed_generated_site_crawler_selector_repair_trial_ledger",
             "request_id": trial_profile["request_id"],
             "site_crawler_id": trial_profile.get("site_crawler_id"),
             "source_profile": trial_profile["profile"],
             "trial_status": trial_profile["trial_status"],
-            "recorded_trial_count": recorded_count,
-            "already_recorded_trial_count": already_recorded_count,
+            "recorded_trial_count": 0,
+            "already_recorded_trial_count": 0,
             "skipped_trial_count": skipped_count,
             "trial_status_counts": dict(sorted(status_counts.items())),
-            "ledger_profiles": ledger_profiles,
-            **(
-                {
-                    "ledger_status": "not_persisted_removed_ledger",
-                    "ledger_table": None,
-                    "removed_table": "generated_site_crawler_selector_repair_trials",
-                    "removed_ledger_table_query": False,
-                }
-                if row is not None and _is_sqlalchemy_session(db)
-                else {}
-            ),
+            "ledger_profiles": [],
+            "trial_evidence": _selector_repair_trial_evidence_from_profile(trial_profile),
+            "ledger_status": "not_persisted_removed_ledger",
+            "ledger_table": None,
+            "removed_table": "generated_site_crawler_selector_repair_trials",
+            "removed_ledger_table_query": False,
             "ledger_policy": {
                 "candidate_selector_trial_evidence_only": True,
                 "selector_update": False,
@@ -3570,16 +2241,9 @@ class GeneratedSiteCrawlerService:
                 "returns_raw_url": False,
             },
             "limitations": [
-                "bounded_selector_repair_trial_ledger_write",
+                "generated_site_crawler_selector_repair_trial_ledger_removed",
+                "selector_repair_trial_not_persisted",
                 "candidate_selector_trial_evidence_only",
-                *(
-                    [
-                        "generated_site_crawler_selector_repair_trial_ledger_removed",
-                        "selector_repair_trial_not_persisted",
-                    ]
-                    if row is not None and _is_sqlalchemy_session(db)
-                    else []
-                ),
                 "not_selector_update",
                 "not_auto_script_promotion",
                 "not_llm_call",
@@ -3609,98 +2273,24 @@ class GeneratedSiteCrawlerService:
         )
         normalized_reviewer = _required_text(reviewer_id, field_name="reviewer_id", max_length=255)
         normalized_note = _optional_text(review_note, field_name="review_note", max_length=1000)
-        if _is_sqlalchemy_session(db):
-            return {
-                "profile": GENERATED_SITE_CRAWLER_SELECTOR_DRIFT_CANDIDATE_SELECTOR_TRIAL_APPROVAL_PROFILE,
-                "source": "removed_generated_site_crawler_selector_repair_trial_and_approval_ledgers",
-                "trial_id": normalized_trial_id,
-                "request_id": None,
-                "site_crawler_id": None,
-                "decision": normalized_decision,
-                "reviewer_id_hash_prefix": _plain_hash_prefix(normalized_reviewer),
-                "review_note_recorded": normalized_note is not None,
-                "approval_status": "not_persisted_removed_ledger",
-                "recorded_approval_count": 0,
-                "already_recorded_approval_count": 0,
-                "selector_update_proposal_allowed": False,
-                "approval_profile": None,
-                "ledger_table": None,
-                "removed_table": "generated_site_crawler_selector_repair_approvals",
-                "removed_source_table": "generated_site_crawler_selector_repair_trials",
-                "removed_ledger_table_query": False,
-                "approval_policy": {
-                    "requires_reviewer": True,
-                    "requires_candidate_trial_passed": True,
-                    "requires_selector_hash": True,
-                    "selector_update": False,
-                    "auto_promotes_script": False,
-                    "rollback_controller": False,
-                    "raw_selector_returned": False,
-                    "raw_dom_returned": False,
-                    "raw_field_value_returned": False,
-                    "raw_url_returned": False,
-                    "removed_ledger_table_query": False,
-                },
-                "limitations": [
-                    "generated_site_crawler_selector_repair_trial_ledger_removed",
-                    "generated_site_crawler_selector_repair_approval_ledger_removed",
-                    "selector_repair_approval_not_persisted",
-                    "not_selector_update",
-                    "not_selector_update_proposal_executor",
-                    "not_generated_spec_repair_execution",
-                    "not_llm_call",
-                    "not_auto_script_promotion",
-                    "not_rollback_controller",
-                    "raw_selectors_not_returned",
-                    "raw_field_values_not_returned",
-                    "raw_dom_not_returned",
-                    "raw_urls_not_returned",
-                ],
-            }
-        trial = (
-            db.query(GeneratedSiteCrawlerSelectorRepairTrial)
-            .filter(GeneratedSiteCrawlerSelectorRepairTrial.id == normalized_trial_id)
-            .one_or_none()
-        )
-        if trial is None:
-            raise LookupError("selector repair trial not found")
-        row = _selector_repair_approval_row_from_trial(
-            trial,
-            decision=normalized_decision,
-            reviewer_id=normalized_reviewer,
-            review_note=normalized_note,
-        )
-        existing = (
-            db.query(GeneratedSiteCrawlerSelectorRepairApproval)
-            .filter(GeneratedSiteCrawlerSelectorRepairApproval.approval_key == row.approval_key)
-            .one_or_none()
-        )
-        recorded_count = 0
-        already_recorded_count = 0
-        if existing is not None:
-            already_recorded_count = 1
-            ledger_profile = _serialize_selector_repair_approval_row(existing)
-            approval_status = getattr(existing, "approval_status", None)
-        else:
-            db.add(row)
-            recorded_count = 1
-            ledger_profile = _serialize_selector_repair_approval_row(row)
-            approval_status = row.approval_status
-        commit = getattr(db, "commit", None)
-        if callable(commit):
-            commit()
         return {
             "profile": GENERATED_SITE_CRAWLER_SELECTOR_DRIFT_CANDIDATE_SELECTOR_TRIAL_APPROVAL_PROFILE,
-            "source": "generated_site_crawler_selector_repair_approvals",
+            "source": "removed_generated_site_crawler_selector_repair_trial_and_approval_ledgers",
             "trial_id": normalized_trial_id,
-            "request_id": getattr(trial, "request_id", None),
-            "site_crawler_id": getattr(trial, "site_crawler_id", None),
+            "request_id": None,
+            "site_crawler_id": None,
             "decision": normalized_decision,
-            "approval_status": approval_status,
-            "recorded_approval_count": recorded_count,
-            "already_recorded_approval_count": already_recorded_count,
-            "selector_update_proposal_allowed": approval_status == "approved_for_selector_update_proposal",
-            "approval_profile": ledger_profile,
+            "reviewer_id_hash_prefix": _plain_hash_prefix(normalized_reviewer),
+            "review_note_recorded": normalized_note is not None,
+            "approval_status": "not_persisted_removed_ledger",
+            "recorded_approval_count": 0,
+            "already_recorded_approval_count": 0,
+            "selector_update_proposal_allowed": False,
+            "approval_profile": None,
+            "ledger_table": None,
+            "removed_table": "generated_site_crawler_selector_repair_approvals",
+            "removed_source_table": "generated_site_crawler_selector_repair_trials",
+            "removed_ledger_table_query": False,
             "approval_policy": {
                 "requires_reviewer": True,
                 "requires_candidate_trial_passed": True,
@@ -3712,9 +2302,12 @@ class GeneratedSiteCrawlerService:
                 "raw_dom_returned": False,
                 "raw_field_value_returned": False,
                 "raw_url_returned": False,
+                "removed_ledger_table_query": False,
             },
             "limitations": [
-                "selector_repair_approval_ledger_only",
+                "generated_site_crawler_selector_repair_trial_ledger_removed",
+                "generated_site_crawler_selector_repair_approval_ledger_removed",
+                "selector_repair_approval_not_persisted",
                 "not_selector_update",
                 "not_selector_update_proposal_executor",
                 "not_generated_spec_repair_execution",
@@ -3735,93 +2328,22 @@ class GeneratedSiteCrawlerService:
         approval_id: int,
     ) -> dict[str, object]:
         normalized_approval_id = _required_positive_int(approval_id, field_name="approval_id")
-        if _is_sqlalchemy_session(db):
-            return {
-                "profile": GENERATED_SITE_CRAWLER_SELECTOR_DRIFT_SELECTOR_UPDATE_PROPOSAL_PROFILE,
-                "source": "removed_generated_site_crawler_selector_repair_approval_and_update_proposal_ledgers",
-                "approval_id": normalized_approval_id,
-                "trial_id": None,
-                "request_id": None,
-                "site_crawler_id": None,
-                "approval_status": "skipped_removed_ledger",
-                "proposal_status": "not_persisted_removed_ledger",
-                "recorded_proposal_count": 0,
-                "already_recorded_proposal_count": 0,
-                "proposal_profile": None,
-                "ledger_table": None,
-                "removed_table": "generated_site_crawler_selector_update_proposals",
-                "removed_source_table": "generated_site_crawler_selector_repair_approvals",
-                "removed_ledger_table_query": False,
-                "proposal_policy": {
-                    "requires_approved_selector_repair_approval": True,
-                    "selector_materialization_required": True,
-                    "selector_update_written": False,
-                    "crawler_updated": False,
-                    "auto_promotes_script": False,
-                    "rollback_controller": False,
-                    "raw_selector_returned": False,
-                    "raw_field_value_returned": False,
-                    "raw_dom_returned": False,
-                    "raw_url_returned": False,
-                    "removed_ledger_table_query": False,
-                },
-                "limitations": [
-                    "generated_site_crawler_selector_repair_approval_ledger_removed",
-                    "generated_site_crawler_selector_update_proposal_ledger_removed",
-                    "selector_update_proposal_not_persisted",
-                    "hash_only_selector_candidate",
-                    "selector_materialization_required_before_update",
-                    "not_selector_update",
-                    "not_crawler_registry_update",
-                    "not_generated_spec_repair_execution",
-                    "not_llm_call",
-                    "not_auto_script_promotion",
-                    "not_rollback_controller",
-                    "raw_selectors_not_returned",
-                    "raw_field_values_not_returned",
-                    "raw_dom_not_returned",
-                    "raw_urls_not_returned",
-                ],
-            }
-        approval = (
-            db.query(GeneratedSiteCrawlerSelectorRepairApproval)
-            .filter(GeneratedSiteCrawlerSelectorRepairApproval.id == normalized_approval_id)
-            .one_or_none()
-        )
-        if approval is None:
-            raise LookupError("selector repair approval not found")
-        row = _selector_update_proposal_row_from_approval(approval)
-        existing = (
-            db.query(GeneratedSiteCrawlerSelectorUpdateProposal)
-            .filter(GeneratedSiteCrawlerSelectorUpdateProposal.proposal_key == row.proposal_key)
-            .one_or_none()
-        )
-        recorded_count = 0
-        already_recorded_count = 0
-        if existing is not None:
-            already_recorded_count = 1
-            proposal_profile = _serialize_selector_update_proposal_row(existing)
-            proposal_status = getattr(existing, "proposal_status", None)
-        else:
-            db.add(row)
-            recorded_count = 1
-            proposal_profile = _serialize_selector_update_proposal_row(row)
-            proposal_status = row.proposal_status
-        commit = getattr(db, "commit", None)
-        if callable(commit):
-            commit()
         return {
             "profile": GENERATED_SITE_CRAWLER_SELECTOR_DRIFT_SELECTOR_UPDATE_PROPOSAL_PROFILE,
-            "source": "generated_site_crawler_selector_update_proposals",
+            "source": "removed_generated_site_crawler_selector_repair_approval_and_update_proposal_ledgers",
             "approval_id": normalized_approval_id,
-            "trial_id": getattr(approval, "trial_id", None),
-            "request_id": getattr(approval, "request_id", None),
-            "site_crawler_id": getattr(approval, "site_crawler_id", None),
-            "approval_status": getattr(approval, "approval_status", None),
-            "proposal_status": proposal_status,
-            "recorded_proposal_count": recorded_count,
-            "already_recorded_proposal_count": already_recorded_count,
-            "proposal_profile": proposal_profile,
+            "trial_id": None,
+            "request_id": None,
+            "site_crawler_id": None,
+            "approval_status": "skipped_removed_ledger",
+            "proposal_status": "not_persisted_removed_ledger",
+            "recorded_proposal_count": 0,
+            "already_recorded_proposal_count": 0,
+            "proposal_profile": None,
+            "ledger_table": None,
+            "removed_table": "generated_site_crawler_selector_update_proposals",
+            "removed_source_table": "generated_site_crawler_selector_repair_approvals",
+            "removed_ledger_table_query": False,
             "proposal_policy": {
                 "requires_approved_selector_repair_approval": True,
                 "selector_materialization_required": True,
@@ -3833,9 +2355,12 @@ class GeneratedSiteCrawlerService:
                 "raw_field_value_returned": False,
                 "raw_dom_returned": False,
                 "raw_url_returned": False,
+                "removed_ledger_table_query": False,
             },
             "limitations": [
-                "selector_update_proposal_ledger_only",
+                "generated_site_crawler_selector_repair_approval_ledger_removed",
+                "generated_site_crawler_selector_update_proposal_ledger_removed",
+                "selector_update_proposal_not_persisted",
                 "hash_only_selector_candidate",
                 "selector_materialization_required_before_update",
                 "not_selector_update",
@@ -3864,99 +2389,27 @@ class GeneratedSiteCrawlerService:
             field_name="materialization_kind",
             allowed={"generated_spec_selector_materialization", "manual_selector_materialization"},
         )
-        if _is_sqlalchemy_session(db):
-            return {
-                "profile": GENERATED_SITE_CRAWLER_SELECTOR_DRIFT_SELECTOR_MATERIALIZATION_REQUEST_PROFILE,
-                "source": "removed_generated_site_crawler_selector_update_proposal_and_materialization_request_ledgers",
-                "proposal_id": normalized_proposal_id,
-                "approval_id": None,
-                "trial_id": None,
-                "request_id": None,
-                "site_crawler_id": None,
-                "proposal_status": "skipped_removed_ledger",
-                "materialization_kind": normalized_kind,
-                "materialization_status": "not_persisted_removed_ledger",
-                "recorded_materialization_request_count": 0,
-                "already_recorded_materialization_request_count": 0,
-                "materialization_request_profile": None,
-                "ledger_table": None,
-                "removed_table": "generated_site_crawler_selector_materialization_requests",
-                "removed_source_table": "generated_site_crawler_selector_update_proposals",
-                "removed_ledger_table_query": False,
-                "request_policy": {
-                    "requires_pending_selector_materialization_proposal": True,
-                    "work_queue_enqueue_only": False,
-                    "selector_materialized": False,
-                    "selector_update_written": False,
-                    "crawler_updated": False,
-                    "llm_called": False,
-                    "raw_selector_returned": False,
-                    "raw_field_value_returned": False,
-                    "raw_dom_returned": False,
-                    "raw_url_returned": False,
-                    "removed_ledger_table_query": False,
-                },
-                "limitations": [
-                    "generated_site_crawler_selector_update_proposal_ledger_removed",
-                    "generated_site_crawler_selector_materialization_request_ledger_removed",
-                    "selector_materialization_request_not_persisted",
-                    "not_selector_materializer",
-                    "not_generated_spec_repair_execution",
-                    "not_llm_call",
-                    "not_selector_update",
-                    "not_crawler_registry_update",
-                    "not_auto_script_promotion",
-                    "not_rollback_controller",
-                    "raw_selectors_not_returned",
-                    "raw_field_values_not_returned",
-                    "raw_dom_not_returned",
-                    "raw_urls_not_returned",
-                ],
-            }
-        proposal = (
-            db.query(GeneratedSiteCrawlerSelectorUpdateProposal)
-            .filter(GeneratedSiteCrawlerSelectorUpdateProposal.id == normalized_proposal_id)
-            .one_or_none()
-        )
-        if proposal is None:
-            raise LookupError("selector update proposal not found")
-        row = _selector_materialization_request_row_from_proposal(proposal, materialization_kind=normalized_kind)
-        existing = (
-            db.query(GeneratedSiteCrawlerSelectorMaterializationRequest)
-            .filter(GeneratedSiteCrawlerSelectorMaterializationRequest.request_key == row.request_key)
-            .one_or_none()
-        )
-        recorded_count = 0
-        already_recorded_count = 0
-        if existing is not None:
-            already_recorded_count = 1
-            request_profile = _serialize_selector_materialization_request_row(existing)
-            materialization_status = getattr(existing, "materialization_status", None)
-        else:
-            db.add(row)
-            recorded_count = 1
-            request_profile = _serialize_selector_materialization_request_row(row)
-            materialization_status = row.materialization_status
-        commit = getattr(db, "commit", None)
-        if callable(commit):
-            commit()
         return {
             "profile": GENERATED_SITE_CRAWLER_SELECTOR_DRIFT_SELECTOR_MATERIALIZATION_REQUEST_PROFILE,
-            "source": "generated_site_crawler_selector_materialization_requests",
+            "source": "removed_generated_site_crawler_selector_update_proposal_and_materialization_request_ledgers",
             "proposal_id": normalized_proposal_id,
-            "approval_id": getattr(proposal, "approval_id", None),
-            "trial_id": getattr(proposal, "trial_id", None),
-            "request_id": getattr(proposal, "request_id", None),
-            "site_crawler_id": getattr(proposal, "site_crawler_id", None),
-            "proposal_status": getattr(proposal, "proposal_status", None),
+            "approval_id": None,
+            "trial_id": None,
+            "request_id": None,
+            "site_crawler_id": None,
+            "proposal_status": "skipped_removed_ledger",
             "materialization_kind": normalized_kind,
-            "materialization_status": materialization_status,
-            "recorded_materialization_request_count": recorded_count,
-            "already_recorded_materialization_request_count": already_recorded_count,
-            "materialization_request_profile": request_profile,
+            "materialization_status": "not_persisted_removed_ledger",
+            "recorded_materialization_request_count": 0,
+            "already_recorded_materialization_request_count": 0,
+            "materialization_request_profile": None,
+            "ledger_table": None,
+            "removed_table": "generated_site_crawler_selector_materialization_requests",
+            "removed_source_table": "generated_site_crawler_selector_update_proposals",
+            "removed_ledger_table_query": False,
             "request_policy": {
                 "requires_pending_selector_materialization_proposal": True,
-                "work_queue_enqueue_only": True,
+                "work_queue_enqueue_only": False,
                 "selector_materialized": False,
                 "selector_update_written": False,
                 "crawler_updated": False,
@@ -3965,9 +2418,12 @@ class GeneratedSiteCrawlerService:
                 "raw_field_value_returned": False,
                 "raw_dom_returned": False,
                 "raw_url_returned": False,
+                "removed_ledger_table_query": False,
             },
             "limitations": [
-                "selector_materialization_request_ledger_only",
+                "generated_site_crawler_selector_update_proposal_ledger_removed",
+                "generated_site_crawler_selector_materialization_request_ledger_removed",
+                "selector_materialization_request_not_persisted",
                 "not_selector_materializer",
                 "not_generated_spec_repair_execution",
                 "not_llm_call",
@@ -3992,107 +2448,27 @@ class GeneratedSiteCrawlerService:
             materialization_request_id,
             field_name="materialization_request_id",
         )
-        if _is_sqlalchemy_session(db):
-            return {
-                "profile": GENERATED_SITE_CRAWLER_SELECTOR_DRIFT_SELECTOR_MATERIALIZATION_PLAN_PROFILE,
-                "source": "removed_generated_site_crawler_selector_materialization_request_ledger",
-                "materialization_request_id": normalized_request_id,
-                "proposal_id": None,
-                "approval_id": None,
-                "trial_id": None,
-                "request_id": None,
-                "site_crawler_id": None,
-                "previous_materialization_status": None,
-                "materialization_status": "skipped_removed_ledger",
-                "materialization_plan_recorded_count": 0,
-                "materialization_plan_skipped_count": 1,
-                "materialization_plan": None,
-                "materialization_request_profile": None,
-                "ledger_table": None,
-                "removed_table": "generated_site_crawler_selector_materialization_requests",
-                "removed_ledger_table_query": False,
-                "process_policy": {
-                    "requires_pending_materialization_request": True,
-                    "selector_patch_artifact_planned": False,
-                    "selector_materialized": False,
-                    "selector_update_written": False,
-                    "crawler_updated": False,
-                    "llm_called": False,
-                    "raw_selector_returned": False,
-                    "raw_field_value_returned": False,
-                    "raw_dom_returned": False,
-                    "raw_url_returned": False,
-                    "removed_ledger_table_query": False,
-                },
-                "limitations": [
-                    "generated_site_crawler_selector_materialization_request_ledger_removed",
-                    "selector_materialization_plan_skipped",
-                    "not_raw_selector_patch_artifact",
-                    "not_selector_materializer_runtime",
-                    "not_generated_spec_repair_execution",
-                    "not_llm_call",
-                    "not_selector_update",
-                    "not_crawler_registry_update",
-                    "not_auto_script_promotion",
-                    "not_rollback_controller",
-                    "raw_selectors_not_returned",
-                    "raw_field_values_not_returned",
-                    "raw_dom_not_returned",
-                    "raw_urls_not_returned",
-                ],
-            }
-        row = (
-            db.query(GeneratedSiteCrawlerSelectorMaterializationRequest)
-            .filter(GeneratedSiteCrawlerSelectorMaterializationRequest.id == normalized_request_id)
-            .one_or_none()
-        )
-        if row is None:
-            raise LookupError("selector materialization request not found")
-
-        previous_status = getattr(row, "materialization_status", None)
-        materialization_plan = _selector_materialization_plan_from_request(row)
-        if previous_status == "pending":
-            row.materialization_status = "materialization_plan_recorded"
-            row.attempt_count = int(getattr(row, "attempt_count", 0) or 0) + 1
-            request_json = getattr(row, "request_json", None)
-            if not isinstance(request_json, dict):
-                request_json = {}
-            row.request_json = {
-                **request_json,
-                "materialization_status": row.materialization_status,
-                "selector_materialization_plan": materialization_plan,
-                "selector_materialized": False,
-                "selector_update_written": False,
-                "crawler_updated": False,
-                "llm_called": False,
-                "raw_selector_returned": False,
-                "raw_field_value_returned": False,
-                "raw_dom_returned": False,
-                "raw_url_returned": False,
-            }
-        commit = getattr(db, "commit", None)
-        if callable(commit):
-            commit()
-
-        request_profile = _serialize_selector_materialization_request_row(row)
         return {
             "profile": GENERATED_SITE_CRAWLER_SELECTOR_DRIFT_SELECTOR_MATERIALIZATION_PLAN_PROFILE,
-            "source": "generated_site_crawler_selector_materialization_requests",
+            "source": "removed_generated_site_crawler_selector_materialization_request_ledger",
             "materialization_request_id": normalized_request_id,
-            "proposal_id": getattr(row, "proposal_id", None),
-            "approval_id": getattr(row, "approval_id", None),
-            "trial_id": getattr(row, "trial_id", None),
-            "request_id": getattr(row, "request_id", None),
-            "site_crawler_id": getattr(row, "site_crawler_id", None),
-            "previous_materialization_status": previous_status,
-            "materialization_status": getattr(row, "materialization_status", None),
-            "materialization_plan_recorded_count": 1 if previous_status == "pending" else 0,
-            "materialization_plan_skipped_count": 0 if previous_status == "pending" else 1,
-            "materialization_plan": materialization_plan,
-            "materialization_request_profile": request_profile,
+            "proposal_id": None,
+            "approval_id": None,
+            "trial_id": None,
+            "request_id": None,
+            "site_crawler_id": None,
+            "previous_materialization_status": None,
+            "materialization_status": "skipped_removed_ledger",
+            "materialization_plan_recorded_count": 0,
+            "materialization_plan_skipped_count": 1,
+            "materialization_plan": None,
+            "materialization_request_profile": None,
+            "ledger_table": None,
+            "removed_table": "generated_site_crawler_selector_materialization_requests",
+            "removed_ledger_table_query": False,
             "process_policy": {
                 "requires_pending_materialization_request": True,
-                "selector_patch_artifact_planned": previous_status == "pending",
+                "selector_patch_artifact_planned": False,
                 "selector_materialized": False,
                 "selector_update_written": False,
                 "crawler_updated": False,
@@ -4101,10 +2477,11 @@ class GeneratedSiteCrawlerService:
                 "raw_field_value_returned": False,
                 "raw_dom_returned": False,
                 "raw_url_returned": False,
+                "removed_ledger_table_query": False,
             },
             "limitations": [
-                "selector_materialization_plan_only",
-                "selector_patch_artifact_metadata_only",
+                "generated_site_crawler_selector_materialization_request_ledger_removed",
+                "selector_materialization_plan_skipped",
                 "not_raw_selector_patch_artifact",
                 "not_selector_materializer_runtime",
                 "not_generated_spec_repair_execution",
@@ -4136,183 +2513,32 @@ class GeneratedSiteCrawlerService:
         bounded_limit = _bounded_limit(limit)
         source_byte_limit = _bounded_frontier_payload_extraction_source_bytes(max_source_bytes)
         selector_limit = _bounded_selector_candidate_limit(max_candidate_selectors)
-        if _is_sqlalchemy_session(db):
-            return {
-                "profile": GENERATED_SITE_CRAWLER_SELECTOR_DRIFT_SELECTOR_MATERIALIZATION_PATCH_ARTIFACT_PROFILE,
-                "source": "removed_generated_site_crawler_selector_materialization_request_and_patch_artifact_ledgers",
-                "materialization_request_id": normalized_request_id,
-                "proposal_id": None,
-                "approval_id": None,
-                "trial_id": None,
-                "request_id": None,
-                "site_crawler_id": None,
-                "generated_run_id": None,
-                "limit": bounded_limit,
-                "payload_truncated": False,
-                "materialization_status": "skipped_removed_ledger",
-                "materialization": None,
-                "recorded_patch_artifact_count": 0,
-                "already_recorded_patch_artifact_count": 0,
-                "patch_artifact_profile": None,
-                "ledger_table": None,
-                "removed_table": "generated_site_crawler_selector_patch_artifacts",
-                "removed_source_table": "generated_site_crawler_selector_materialization_requests",
-                "removed_ledger_table_query": False,
-                "materialization_policy": {
-                    "requires_materialization_plan_recorded": True,
-                    "requires_matching_deterministic_selector_hash": True,
-                    "requires_source_artifact_evidence": True,
-                    "patch_artifact_body_written": False,
-                    "patch_storage_key_returned": False,
-                    "patch_content_returned": False,
-                    "raw_selector_returned": False,
-                    "raw_field_value_returned": False,
-                    "raw_dom_returned": False,
-                    "raw_url_returned": False,
-                    "llm_called": False,
-                    "crawler_updated": False,
-                    "auto_promotes_script": False,
-                    "removed_ledger_table_query": False,
-                },
-                "limitations": [
-                    "generated_site_crawler_selector_materialization_request_ledger_removed",
-                    "generated_site_crawler_selector_patch_artifact_ledger_removed",
-                    "selector_patch_artifact_not_materialized",
-                    "not_llm_call",
-                    "not_generated_spec_provider_call",
-                    "not_selector_update",
-                    "not_auto_script_promotion",
-                    "raw_selector_patch_artifact_not_returned",
-                    "patch_storage_key_not_returned",
-                    "raw_selectors_not_returned",
-                    "raw_field_values_not_returned",
-                    "raw_dom_not_returned",
-                    "raw_urls_not_returned",
-                ],
-            }
-        request = (
-            db.query(GeneratedSiteCrawlerSelectorMaterializationRequest)
-            .filter(GeneratedSiteCrawlerSelectorMaterializationRequest.id == normalized_request_id)
-            .one_or_none()
-        )
-        if request is None:
-            raise LookupError("selector materialization request not found")
-        repair_request = (
-            db.query(GeneratedCrawlerAutomationRequest)
-            .filter(GeneratedCrawlerAutomationRequest.id == getattr(request, "request_id", None))
-            .one_or_none()
-        )
-        crawler = (
-            db.query(GeneratedSiteCrawler)
-            .filter(GeneratedSiteCrawler.id == getattr(request, "site_crawler_id", None))
-            .one_or_none()
-        )
-        payload_rows: list[GeneratedSiteCrawlerPayload] = []
-        crawler_id = _optional_positive_int(getattr(request, "site_crawler_id", None), field_name="site_crawler_id")
-        if crawler_id is not None:
-            query = (
-                db.query(GeneratedSiteCrawlerPayload)
-                .filter(GeneratedSiteCrawlerPayload.site_crawler_id == crawler_id)
-                .filter(GeneratedSiteCrawlerPayload.storage_decision == "stored")
-            )
-            run_id = _optional_positive_int(getattr(request, "generated_run_id", None), field_name="generated_run_id")
-            if run_id is not None:
-                query = query.filter(GeneratedSiteCrawlerPayload.generated_run_id == run_id)
-            payload_rows = (
-                query.order_by(GeneratedSiteCrawlerPayload.created_at.desc(), GeneratedSiteCrawlerPayload.id.desc())
-                .limit(bounded_limit + 1)
-                .all()
-            )
-        materialization = _materialize_deterministic_selector_patch_artifact(
-            db,
-            request,
-            repair_request,
-            crawler,
-            payload_rows[:bounded_limit],
-            max_source_bytes=source_byte_limit,
-            max_candidate_selectors=selector_limit,
-        )
-        patch_profile: dict[str, object] | None = None
-        recorded_count = 0
-        already_recorded_count = 0
-        if materialization["materialization_status"] == "selector_patch_artifact_materialized":
-            patch_payload = materialization.get("private_patch_payload")
-            patch_json = patch_payload if isinstance(patch_payload, dict) else {}
-            patch_bytes = json.dumps(patch_json, sort_keys=True, separators=(",", ":"), ensure_ascii=True).encode("utf-8")
-            patch_digest = "sha256:" + hashlib.sha256(patch_bytes).hexdigest()
-            patch_storage_key = _deterministic_selector_patch_storage_key(
-                request,
-                patch_digest=patch_digest,
-            )
-            storage = build_artifact_storage()
-            put_bytes = getattr(storage, "put_bytes", None)
-            if not callable(put_bytes):
-                raise ValueError("artifact storage backend must implement put_bytes")
-            put_bytes(patch_storage_key, patch_bytes, content_type="application/json")
-            row = _selector_patch_artifact_row_from_request(
-                request,
-                patch_storage_key=patch_storage_key,
-                patch_digest=patch_digest,
-                patch_size_bytes=len(patch_bytes),
-                patch_content_type="application/json",
-                patch_schema_version="generated-site-crawler-selector-patch-v1",
-            )
-            existing = (
-                db.query(GeneratedSiteCrawlerSelectorPatchArtifact)
-                .filter(GeneratedSiteCrawlerSelectorPatchArtifact.patch_artifact_key == row.patch_artifact_key)
-                .one_or_none()
-            )
-            if existing is not None:
-                already_recorded_count = 1
-                patch_profile = _serialize_selector_patch_artifact_row(existing)
-            else:
-                db.add(row)
-                recorded_count = 1
-                patch_profile = _serialize_selector_patch_artifact_row(row)
-                request.materialization_status = "selector_patch_artifact_recorded"
-                request_json = getattr(request, "request_json", None)
-                if not isinstance(request_json, dict):
-                    request_json = {}
-                request.request_json = {
-                    **request_json,
-                    "materialization_status": request.materialization_status,
-                    "selector_patch_artifact": _selector_patch_artifact_public_json(row),
-                    "selector_materialized": True,
-                    "selector_update_written": False,
-                    "crawler_updated": False,
-                    "raw_selector_returned": False,
-                    "raw_selector_patch_artifact_returned": False,
-                }
-        commit = getattr(db, "commit", None)
-        if callable(commit):
-            commit()
-        public_materialization = {
-            key: value
-            for key, value in materialization.items()
-            if key != "private_patch_payload"
-        }
         return {
             "profile": GENERATED_SITE_CRAWLER_SELECTOR_DRIFT_SELECTOR_MATERIALIZATION_PATCH_ARTIFACT_PROFILE,
-            "source": "generated_site_crawler_selector_materialization_requests",
+            "source": "removed_generated_site_crawler_selector_materialization_request_and_patch_artifact_ledgers",
             "materialization_request_id": normalized_request_id,
-            "proposal_id": getattr(request, "proposal_id", None),
-            "approval_id": getattr(request, "approval_id", None),
-            "trial_id": getattr(request, "trial_id", None),
-            "request_id": getattr(request, "request_id", None),
-            "site_crawler_id": getattr(request, "site_crawler_id", None),
-            "generated_run_id": getattr(request, "generated_run_id", None),
+            "proposal_id": None,
+            "approval_id": None,
+            "trial_id": None,
+            "request_id": None,
+            "site_crawler_id": None,
+            "generated_run_id": None,
             "limit": bounded_limit,
-            "payload_truncated": len(payload_rows) > bounded_limit,
-            "materialization_status": public_materialization["materialization_status"],
-            "materialization": public_materialization,
-            "recorded_patch_artifact_count": recorded_count,
-            "already_recorded_patch_artifact_count": already_recorded_count,
-            "patch_artifact_profile": patch_profile,
+            "payload_truncated": False,
+            "materialization_status": "skipped_removed_ledger",
+            "materialization": None,
+            "recorded_patch_artifact_count": 0,
+            "already_recorded_patch_artifact_count": 0,
+            "patch_artifact_profile": None,
+            "ledger_table": None,
+            "removed_table": "generated_site_crawler_selector_patch_artifacts",
+            "removed_source_table": "generated_site_crawler_selector_materialization_requests",
+            "removed_ledger_table_query": False,
             "materialization_policy": {
                 "requires_materialization_plan_recorded": True,
                 "requires_matching_deterministic_selector_hash": True,
                 "requires_source_artifact_evidence": True,
-                "patch_artifact_body_written": recorded_count > 0 or already_recorded_count > 0,
+                "patch_artifact_body_written": False,
                 "patch_storage_key_returned": False,
                 "patch_content_returned": False,
                 "raw_selector_returned": False,
@@ -4322,10 +2548,12 @@ class GeneratedSiteCrawlerService:
                 "llm_called": False,
                 "crawler_updated": False,
                 "auto_promotes_script": False,
+                "removed_ledger_table_query": False,
             },
             "limitations": [
-                "deterministic_selector_patch_artifact_materialization_only",
-                "bounded_recent_source_capture_artifacts_only",
+                "generated_site_crawler_selector_materialization_request_ledger_removed",
+                "generated_site_crawler_selector_patch_artifact_ledger_removed",
+                "selector_patch_artifact_not_materialized",
                 "not_llm_call",
                 "not_generated_spec_provider_call",
                 "not_selector_update",
@@ -4363,123 +2591,29 @@ class GeneratedSiteCrawlerService:
             field_name="patch_schema_version",
             max_length=96,
         )
-        if _is_sqlalchemy_session(db):
-            return {
-                "profile": GENERATED_SITE_CRAWLER_SELECTOR_DRIFT_SELECTOR_PATCH_ARTIFACT_PROFILE,
-                "source": "removed_generated_site_crawler_selector_materialization_request_and_patch_artifact_ledgers",
-                "materialization_request_id": normalized_request_id,
-                "proposal_id": None,
-                "approval_id": None,
-                "trial_id": None,
-                "request_id": None,
-                "site_crawler_id": None,
-                "materialization_request_status": "skipped_removed_ledger",
-                "patch_status": "not_persisted_removed_ledger",
-                "recorded_patch_artifact_count": 0,
-                "already_recorded_patch_artifact_count": 0,
-                "patch_artifact_profile": None,
-                "patch_storage_key_hash_prefix": _plain_hash_prefix(normalized_storage_key),
-                "patch_digest_prefix": _digest_prefix(normalized_digest),
-                "patch_size_bytes": normalized_size,
-                "patch_content_type": normalized_content_type,
-                "patch_schema_version": normalized_schema_version,
-                "ledger_table": None,
-                "removed_table": "generated_site_crawler_selector_patch_artifacts",
-                "removed_source_table": "generated_site_crawler_selector_materialization_requests",
-                "removed_ledger_table_query": False,
-                "artifact_policy": {
-                    "requires_materialization_plan_recorded": True,
-                    "patch_storage_key_returned": False,
-                    "patch_content_returned": False,
-                    "raw_selector_returned": False,
-                    "selector_update_written": False,
-                    "crawler_updated": False,
-                    "auto_promotes_script": False,
-                    "rollback_controller": False,
-                    "removed_ledger_table_query": False,
-                },
-                "limitations": [
-                    "generated_site_crawler_selector_materialization_request_ledger_removed",
-                    "generated_site_crawler_selector_patch_artifact_ledger_removed",
-                    "selector_patch_artifact_not_persisted",
-                    "raw_selector_patch_artifact_not_returned",
-                    "patch_storage_key_not_returned",
-                    "not_selector_update",
-                    "not_crawler_registry_update",
-                    "not_generated_spec_repair_execution",
-                    "not_llm_call",
-                    "not_auto_script_promotion",
-                    "not_rollback_controller",
-                    "raw_selectors_not_returned",
-                    "raw_field_values_not_returned",
-                    "raw_dom_not_returned",
-                    "raw_urls_not_returned",
-                ],
-            }
-        request = (
-            db.query(GeneratedSiteCrawlerSelectorMaterializationRequest)
-            .filter(GeneratedSiteCrawlerSelectorMaterializationRequest.id == normalized_request_id)
-            .one_or_none()
-        )
-        if request is None:
-            raise LookupError("selector materialization request not found")
-
-        row = _selector_patch_artifact_row_from_request(
-            request,
-            patch_storage_key=normalized_storage_key,
-            patch_digest=normalized_digest,
-            patch_size_bytes=normalized_size,
-            patch_content_type=normalized_content_type,
-            patch_schema_version=normalized_schema_version,
-        )
-        existing = (
-            db.query(GeneratedSiteCrawlerSelectorPatchArtifact)
-            .filter(GeneratedSiteCrawlerSelectorPatchArtifact.patch_artifact_key == row.patch_artifact_key)
-            .one_or_none()
-        )
-        recorded_count = 0
-        already_recorded_count = 0
-        if existing is not None:
-            already_recorded_count = 1
-            patch_profile = _serialize_selector_patch_artifact_row(existing)
-            patch_status = getattr(existing, "patch_status", None)
-        else:
-            db.add(row)
-            recorded_count = 1
-            patch_profile = _serialize_selector_patch_artifact_row(row)
-            patch_status = row.patch_status
-            if patch_status == "selector_patch_artifact_recorded":
-                request.materialization_status = "selector_patch_artifact_recorded"
-                request_json = getattr(request, "request_json", None)
-                if not isinstance(request_json, dict):
-                    request_json = {}
-                request.request_json = {
-                    **request_json,
-                    "materialization_status": request.materialization_status,
-                    "selector_patch_artifact": _selector_patch_artifact_public_json(row),
-                    "selector_materialized": True,
-                    "selector_update_written": False,
-                    "crawler_updated": False,
-                    "raw_selector_returned": False,
-                    "raw_selector_patch_artifact_returned": False,
-                }
-        commit = getattr(db, "commit", None)
-        if callable(commit):
-            commit()
         return {
             "profile": GENERATED_SITE_CRAWLER_SELECTOR_DRIFT_SELECTOR_PATCH_ARTIFACT_PROFILE,
-            "source": "generated_site_crawler_selector_patch_artifacts",
+            "source": "removed_generated_site_crawler_selector_materialization_request_and_patch_artifact_ledgers",
             "materialization_request_id": normalized_request_id,
-            "proposal_id": getattr(request, "proposal_id", None),
-            "approval_id": getattr(request, "approval_id", None),
-            "trial_id": getattr(request, "trial_id", None),
-            "request_id": getattr(request, "request_id", None),
-            "site_crawler_id": getattr(request, "site_crawler_id", None),
-            "materialization_request_status": getattr(request, "materialization_status", None),
-            "patch_status": patch_status,
-            "recorded_patch_artifact_count": recorded_count,
-            "already_recorded_patch_artifact_count": already_recorded_count,
-            "patch_artifact_profile": patch_profile,
+            "proposal_id": None,
+            "approval_id": None,
+            "trial_id": None,
+            "request_id": None,
+            "site_crawler_id": None,
+            "materialization_request_status": "skipped_removed_ledger",
+            "patch_status": "not_persisted_removed_ledger",
+            "recorded_patch_artifact_count": 0,
+            "already_recorded_patch_artifact_count": 0,
+            "patch_artifact_profile": None,
+            "patch_storage_key_hash_prefix": _plain_hash_prefix(normalized_storage_key),
+            "patch_digest_prefix": _digest_prefix(normalized_digest),
+            "patch_size_bytes": normalized_size,
+            "patch_content_type": normalized_content_type,
+            "patch_schema_version": normalized_schema_version,
+            "ledger_table": None,
+            "removed_table": "generated_site_crawler_selector_patch_artifacts",
+            "removed_source_table": "generated_site_crawler_selector_materialization_requests",
+            "removed_ledger_table_query": False,
             "artifact_policy": {
                 "requires_materialization_plan_recorded": True,
                 "patch_storage_key_returned": False,
@@ -4489,9 +2623,12 @@ class GeneratedSiteCrawlerService:
                 "crawler_updated": False,
                 "auto_promotes_script": False,
                 "rollback_controller": False,
+                "removed_ledger_table_query": False,
             },
             "limitations": [
-                "selector_patch_artifact_metadata_ledger_only",
+                "generated_site_crawler_selector_materialization_request_ledger_removed",
+                "generated_site_crawler_selector_patch_artifact_ledger_removed",
+                "selector_patch_artifact_not_persisted",
                 "raw_selector_patch_artifact_not_returned",
                 "patch_storage_key_not_returned",
                 "not_selector_update",
@@ -4519,113 +2656,10 @@ class GeneratedSiteCrawlerService:
             field_name="patch_artifact_id",
         )
         normalized_max_patch_bytes = _bounded_selector_patch_read_bytes(max_patch_bytes)
-        if _is_sqlalchemy_session(db):
-            return {
-                "profile": GENERATED_SITE_CRAWLER_SELECTOR_DRIFT_SELECTOR_PATCH_ARTIFACT_VERIFICATION_PROFILE,
-                "source": "removed_generated_site_crawler_selector_patch_artifact_ledger",
-                "patch_artifact_id": normalized_patch_artifact_id,
-                "materialization_request_id": None,
-                "proposal_id": None,
-                "approval_id": None,
-                "trial_id": None,
-                "request_id": None,
-                "site_crawler_id": None,
-                "patch_status": "skipped_removed_ledger",
-                "verification_status": "skipped_removed_ledger",
-                "verification": None,
-                "patch_artifact_profile": None,
-                "ledger_table": None,
-                "removed_table": "generated_site_crawler_selector_patch_artifacts",
-                "removed_ledger_table_query": False,
-                "verification_policy": {
-                    "patch_artifact_body_read": False,
-                    "max_patch_bytes": normalized_max_patch_bytes,
-                    "digest_verified": False,
-                    "size_verified": False,
-                    "schema_verified": False,
-                    "field_selector_hash_verified": False,
-                    "raw_selector_returned": False,
-                    "raw_selector_patch_artifact_returned": False,
-                    "patch_storage_key_returned": False,
-                    "selector_update_written": False,
-                    "crawler_updated": False,
-                    "removed_ledger_table_query": False,
-                },
-                "limitations": [
-                    "generated_site_crawler_selector_patch_artifact_ledger_removed",
-                    "selector_patch_artifact_verification_skipped",
-                    "bounded_private_patch_artifact_read_skipped",
-                    "raw_selector_patch_artifact_not_returned",
-                    "patch_storage_key_not_returned",
-                    "not_selector_update",
-                    "not_crawler_registry_update",
-                    "not_auto_script_promotion",
-                    "not_rollback_controller",
-                    "raw_selectors_not_returned",
-                    "raw_field_values_not_returned",
-                    "raw_dom_not_returned",
-                    "raw_urls_not_returned",
-                ],
-            }
-        row = (
-            db.query(GeneratedSiteCrawlerSelectorPatchArtifact)
-            .filter(GeneratedSiteCrawlerSelectorPatchArtifact.id == normalized_patch_artifact_id)
-            .one_or_none()
+        return _removed_selector_patch_artifact_verification_result(
+            patch_artifact_id=normalized_patch_artifact_id,
+            max_patch_bytes=normalized_max_patch_bytes,
         )
-        if row is None:
-            raise LookupError("selector patch artifact not found")
-
-        verification = _verify_selector_patch_artifact_bytes(row, max_patch_bytes=normalized_max_patch_bytes)
-        row.verification_status = str(verification["verification_status"])
-        row.verified_at = datetime.now(UTC)
-        row.verification_json = verification
-        if verification["verification_status"] == "verified_selector_patch_artifact":
-            row.patch_status = "selector_patch_artifact_verified"
-        commit = getattr(db, "commit", None)
-        if callable(commit):
-            commit()
-        return {
-            "profile": GENERATED_SITE_CRAWLER_SELECTOR_DRIFT_SELECTOR_PATCH_ARTIFACT_VERIFICATION_PROFILE,
-            "source": "generated_site_crawler_selector_patch_artifacts",
-            "patch_artifact_id": normalized_patch_artifact_id,
-            "materialization_request_id": getattr(row, "materialization_request_id", None),
-            "proposal_id": getattr(row, "proposal_id", None),
-            "approval_id": getattr(row, "approval_id", None),
-            "trial_id": getattr(row, "trial_id", None),
-            "request_id": getattr(row, "request_id", None),
-            "site_crawler_id": getattr(row, "site_crawler_id", None),
-            "patch_status": getattr(row, "patch_status", None),
-            "verification_status": getattr(row, "verification_status", None),
-            "verification": verification,
-            "patch_artifact_profile": _serialize_selector_patch_artifact_row(row),
-            "verification_policy": {
-                "patch_artifact_body_read": True,
-                "max_patch_bytes": normalized_max_patch_bytes,
-                "digest_verified": verification.get("digest_verified") is True,
-                "size_verified": verification.get("size_verified") is True,
-                "schema_verified": verification.get("schema_verified") is True,
-                "field_selector_hash_verified": verification.get("field_selector_hash_verified") is True,
-                "raw_selector_returned": False,
-                "raw_selector_patch_artifact_returned": False,
-                "patch_storage_key_returned": False,
-                "selector_update_written": False,
-                "crawler_updated": False,
-            },
-            "limitations": [
-                "selector_patch_artifact_verification_only",
-                "bounded_private_patch_artifact_read",
-                "raw_selector_patch_artifact_not_returned",
-                "patch_storage_key_not_returned",
-                "not_selector_update",
-                "not_crawler_registry_update",
-                "not_auto_script_promotion",
-                "not_rollback_controller",
-                "raw_selectors_not_returned",
-                "raw_field_values_not_returned",
-                "raw_dom_not_returned",
-                "raw_urls_not_returned",
-            ],
-        }
 
     def apply_selector_drift_selector_patch_artifact(
         self,
@@ -4639,119 +2673,10 @@ class GeneratedSiteCrawlerService:
             field_name="patch_artifact_id",
         )
         normalized_max_patch_bytes = _bounded_selector_patch_read_bytes(max_patch_bytes)
-        if _is_sqlalchemy_session(db):
-            return {
-                "profile": GENERATED_SITE_CRAWLER_SELECTOR_DRIFT_SELECTOR_PATCH_APPLY_PROFILE,
-                "source": "removed_generated_site_crawler_selector_patch_artifact_ledger",
-                "patch_artifact_id": normalized_patch_artifact_id,
-                "materialization_request_id": None,
-                "proposal_id": None,
-                "approval_id": None,
-                "trial_id": None,
-                "request_id": None,
-                "site_crawler_id": None,
-                "patch_status": "skipped_removed_ledger",
-                "verification_status": "skipped_removed_ledger",
-                "application_status": "skipped_removed_ledger",
-                "application": None,
-                "patch_artifact_profile": None,
-                "ledger_table": None,
-                "removed_table": "generated_site_crawler_selector_patch_artifacts",
-                "removed_ledger_table_query": False,
-                "application_policy": {
-                    "requires_verified_selector_patch_artifact": True,
-                    "crawler_field_schema_updated": False,
-                    "rollback_evidence_recorded": False,
-                    "raw_selector_returned": False,
-                    "raw_selector_patch_artifact_returned": False,
-                    "patch_storage_key_returned": False,
-                    "auto_promotes_script": False,
-                    "rollback_controller": False,
-                    "removed_ledger_table_query": False,
-                    "max_patch_bytes": normalized_max_patch_bytes,
-                },
-                "limitations": [
-                    "generated_site_crawler_selector_patch_artifact_ledger_removed",
-                    "selector_patch_apply_skipped",
-                    "verified_patch_artifact_required",
-                    "not_auto_script_promotion",
-                    "raw_selectors_not_returned",
-                    "raw_selector_patch_artifact_not_returned",
-                    "patch_storage_key_not_returned",
-                    "raw_field_values_not_returned",
-                    "raw_dom_not_returned",
-                    "raw_urls_not_returned",
-                ],
-            }
-        row = (
-            db.query(GeneratedSiteCrawlerSelectorPatchArtifact)
-            .filter(GeneratedSiteCrawlerSelectorPatchArtifact.id == normalized_patch_artifact_id)
-            .one_or_none()
-        )
-        if row is None:
-            raise LookupError("selector patch artifact not found")
-        crawler = (
-            db.query(GeneratedSiteCrawler)
-            .filter(GeneratedSiteCrawler.id == getattr(row, "site_crawler_id", None))
-            .one_or_none()
-        )
-        if crawler is None:
-            raise LookupError("generated site crawler not found")
-
-        application = _apply_selector_patch_artifact_to_crawler(
-            row,
-            crawler,
+        return _removed_selector_patch_apply_result(
+            patch_artifact_id=normalized_patch_artifact_id,
             max_patch_bytes=normalized_max_patch_bytes,
         )
-        public_application = _selector_patch_public_application_json(application)
-        row.application_status = str(public_application["application_status"])
-        row.applied_at = datetime.now(UTC)
-        row.application_json = application
-        if public_application["application_status"] == "applied_selector_patch_to_crawler_schema":
-            row.patch_status = "selector_patch_applied_to_crawler_schema"
-        commit = getattr(db, "commit", None)
-        if callable(commit):
-            commit()
-        return {
-            "profile": GENERATED_SITE_CRAWLER_SELECTOR_DRIFT_SELECTOR_PATCH_APPLY_PROFILE,
-            "source": "generated_site_crawler_selector_patch_artifacts",
-            "patch_artifact_id": normalized_patch_artifact_id,
-            "materialization_request_id": getattr(row, "materialization_request_id", None),
-            "proposal_id": getattr(row, "proposal_id", None),
-            "approval_id": getattr(row, "approval_id", None),
-            "trial_id": getattr(row, "trial_id", None),
-            "request_id": getattr(row, "request_id", None),
-            "site_crawler_id": getattr(row, "site_crawler_id", None),
-            "patch_status": getattr(row, "patch_status", None),
-            "verification_status": getattr(row, "verification_status", None),
-            "application_status": getattr(row, "application_status", None),
-            "application": public_application,
-            "patch_artifact_profile": _serialize_selector_patch_artifact_row(row),
-            "application_policy": {
-                "requires_verified_selector_patch_artifact": True,
-                "crawler_field_schema_updated": public_application["application_status"]
-                == "applied_selector_patch_to_crawler_schema",
-                "rollback_evidence_recorded": public_application["application_status"]
-                == "applied_selector_patch_to_crawler_schema",
-                "raw_selector_returned": False,
-                "raw_selector_patch_artifact_returned": False,
-                "patch_storage_key_returned": False,
-                "auto_promotes_script": False,
-                "rollback_controller": True,
-            },
-            "limitations": [
-                "selector_patch_apply_gate_only",
-                "verified_patch_artifact_required",
-                "single_crawler_schema_update",
-                "not_auto_script_promotion",
-                "raw_selectors_not_returned",
-                "raw_selector_patch_artifact_not_returned",
-                "patch_storage_key_not_returned",
-                "raw_field_values_not_returned",
-                "raw_dom_not_returned",
-                "raw_urls_not_returned",
-            ],
-        }
 
     def post_apply_trial_selector_drift_selector_patch_artifact(
         self,
@@ -4765,120 +2690,10 @@ class GeneratedSiteCrawlerService:
             field_name="patch_artifact_id",
         )
         normalized_max_patch_bytes = _bounded_selector_patch_read_bytes(max_patch_bytes)
-        if _is_sqlalchemy_session(db):
-            return {
-                "profile": GENERATED_SITE_CRAWLER_SELECTOR_DRIFT_SELECTOR_PATCH_POST_APPLY_TRIAL_PROFILE,
-                "source": "removed_generated_site_crawler_selector_patch_artifact_ledger",
-                "patch_artifact_id": normalized_patch_artifact_id,
-                "materialization_request_id": None,
-                "proposal_id": None,
-                "approval_id": None,
-                "trial_id": None,
-                "request_id": None,
-                "site_crawler_id": None,
-                "patch_status": "skipped_removed_ledger",
-                "verification_status": "skipped_removed_ledger",
-                "application_status": "skipped_removed_ledger",
-                "post_apply_trial_status": "skipped_removed_ledger",
-                "post_apply_trial": None,
-                "patch_artifact_profile": None,
-                "ledger_table": None,
-                "removed_table": "generated_site_crawler_selector_patch_artifacts",
-                "removed_ledger_table_query": False,
-                "trial_policy": {
-                    "requires_applied_selector_patch": True,
-                    "schema_level_trial_only": True,
-                    "source_dom_trial_run": False,
-                    "live_payload_trial_run": False,
-                    "raw_selector_returned": False,
-                    "raw_selector_patch_artifact_returned": False,
-                    "patch_storage_key_returned": False,
-                    "auto_promotes_script": False,
-                    "rollback_controller": False,
-                    "removed_ledger_table_query": False,
-                    "max_patch_bytes": normalized_max_patch_bytes,
-                },
-                "limitations": [
-                    "generated_site_crawler_selector_patch_artifact_ledger_removed",
-                    "selector_patch_post_apply_trial_skipped",
-                    "not_source_dom_trial",
-                    "not_live_payload_trial",
-                    "not_auto_script_promotion",
-                    "not_rollback_controller",
-                    "raw_selectors_not_returned",
-                    "raw_selector_patch_artifact_not_returned",
-                    "patch_storage_key_not_returned",
-                    "raw_field_values_not_returned",
-                    "raw_dom_not_returned",
-                    "raw_urls_not_returned",
-                ],
-            }
-        row = (
-            db.query(GeneratedSiteCrawlerSelectorPatchArtifact)
-            .filter(GeneratedSiteCrawlerSelectorPatchArtifact.id == normalized_patch_artifact_id)
-            .one_or_none()
-        )
-        if row is None:
-            raise LookupError("selector patch artifact not found")
-        crawler = (
-            db.query(GeneratedSiteCrawler)
-            .filter(GeneratedSiteCrawler.id == getattr(row, "site_crawler_id", None))
-            .one_or_none()
-        )
-        if crawler is None:
-            raise LookupError("generated site crawler not found")
-        trial = _post_apply_selector_patch_schema_trial(
-            row,
-            crawler,
+        return _removed_selector_patch_post_apply_trial_result(
+            patch_artifact_id=normalized_patch_artifact_id,
             max_patch_bytes=normalized_max_patch_bytes,
         )
-        row.post_apply_trial_status = str(trial["post_apply_trial_status"])
-        row.post_apply_trialed_at = datetime.now(UTC)
-        row.post_apply_trial_json = trial
-        commit = getattr(db, "commit", None)
-        if callable(commit):
-            commit()
-        return {
-            "profile": GENERATED_SITE_CRAWLER_SELECTOR_DRIFT_SELECTOR_PATCH_POST_APPLY_TRIAL_PROFILE,
-            "source": "generated_site_crawler_selector_patch_artifacts",
-            "patch_artifact_id": normalized_patch_artifact_id,
-            "materialization_request_id": getattr(row, "materialization_request_id", None),
-            "proposal_id": getattr(row, "proposal_id", None),
-            "approval_id": getattr(row, "approval_id", None),
-            "trial_id": getattr(row, "trial_id", None),
-            "request_id": getattr(row, "request_id", None),
-            "site_crawler_id": getattr(row, "site_crawler_id", None),
-            "patch_status": getattr(row, "patch_status", None),
-            "verification_status": getattr(row, "verification_status", None),
-            "application_status": getattr(row, "application_status", None),
-            "post_apply_trial_status": getattr(row, "post_apply_trial_status", None),
-            "post_apply_trial": trial,
-            "patch_artifact_profile": _serialize_selector_patch_artifact_row(row),
-            "trial_policy": {
-                "requires_applied_selector_patch": True,
-                "schema_level_trial_only": True,
-                "source_dom_trial_run": False,
-                "live_payload_trial_run": False,
-                "raw_selector_returned": False,
-                "raw_selector_patch_artifact_returned": False,
-                "patch_storage_key_returned": False,
-                "auto_promotes_script": False,
-                "rollback_controller": False,
-            },
-            "limitations": [
-                "post_apply_schema_trial_only",
-                "not_source_dom_trial",
-                "not_live_payload_trial",
-                "not_auto_script_promotion",
-                "not_rollback_controller",
-                "raw_selectors_not_returned",
-                "raw_selector_patch_artifact_not_returned",
-                "patch_storage_key_not_returned",
-                "raw_field_values_not_returned",
-                "raw_dom_not_returned",
-                "raw_urls_not_returned",
-            ],
-        }
 
     def post_apply_source_trial_selector_drift_selector_patch_artifact(
         self,
@@ -4898,152 +2713,13 @@ class GeneratedSiteCrawlerService:
         source_byte_limit = _bounded_frontier_payload_extraction_source_bytes(max_source_bytes)
         normalized_max_patch_bytes = _bounded_selector_patch_read_bytes(max_patch_bytes)
         success_threshold = _ratio(min_success_rate, field_name="min_success_rate")
-        if _is_sqlalchemy_session(db):
-            return {
-                "profile": GENERATED_SITE_CRAWLER_SELECTOR_DRIFT_SELECTOR_PATCH_POST_APPLY_SOURCE_TRIAL_PROFILE,
-                "source": "removed_generated_site_crawler_selector_patch_artifact_ledger",
-                "patch_artifact_id": normalized_patch_artifact_id,
-                "materialization_request_id": None,
-                "proposal_id": None,
-                "approval_id": None,
-                "trial_id": None,
-                "request_id": None,
-                "site_crawler_id": None,
-                "generated_run_id": None,
-                "limit": bounded_limit,
-                "payload_truncated": False,
-                "patch_status": "skipped_removed_ledger",
-                "verification_status": "skipped_removed_ledger",
-                "application_status": "skipped_removed_ledger",
-                "post_apply_trial_status": "skipped_removed_ledger",
-                "post_apply_source_trial_status": "skipped_removed_ledger",
-                "post_apply_source_trial": None,
-                "patch_artifact_profile": None,
-                "ledger_table": None,
-                "removed_table": "generated_site_crawler_selector_patch_artifacts",
-                "removed_ledger_table_query": False,
-                "trial_policy": {
-                    "requires_schema_post_apply_trial": True,
-                    "source_dom_trial_run": False,
-                    "live_payload_trial_run": False,
-                    "payload_body_read": False,
-                    "source_capture_bytes_read": False,
-                    "raw_selector_returned": False,
-                    "raw_selector_patch_artifact_returned": False,
-                    "patch_storage_key_returned": False,
-                    "auto_promotes_script": False,
-                    "rollback_controller": False,
-                    "removed_ledger_table_query": False,
-                    "max_source_bytes": source_byte_limit,
-                    "max_patch_bytes": normalized_max_patch_bytes,
-                    "min_success_rate": success_threshold,
-                },
-                "limitations": [
-                    "generated_site_crawler_selector_patch_artifact_ledger_removed",
-                    "selector_patch_post_apply_source_trial_skipped",
-                    "post_apply_source_dom_trial_not_run",
-                    "not_live_payload_trial",
-                    "not_auto_script_promotion",
-                    "not_rollback_controller",
-                    "raw_selectors_not_returned",
-                    "raw_selector_patch_artifact_not_returned",
-                    "patch_storage_key_not_returned",
-                    "raw_field_values_not_returned",
-                    "raw_dom_not_returned",
-                    "raw_urls_not_returned",
-                ],
-            }
-        row = (
-            db.query(GeneratedSiteCrawlerSelectorPatchArtifact)
-            .filter(GeneratedSiteCrawlerSelectorPatchArtifact.id == normalized_patch_artifact_id)
-            .one_or_none()
-        )
-        if row is None:
-            raise LookupError("selector patch artifact not found")
-        crawler = (
-            db.query(GeneratedSiteCrawler)
-            .filter(GeneratedSiteCrawler.id == getattr(row, "site_crawler_id", None))
-            .one_or_none()
-        )
-        if crawler is None:
-            raise LookupError("generated site crawler not found")
-        payload_rows: list[GeneratedSiteCrawlerPayload] = []
-        crawler_id = _optional_positive_int(getattr(row, "site_crawler_id", None), field_name="site_crawler_id")
-        if crawler_id is not None:
-            query = (
-                db.query(GeneratedSiteCrawlerPayload)
-                .filter(GeneratedSiteCrawlerPayload.site_crawler_id == crawler_id)
-                .filter(GeneratedSiteCrawlerPayload.storage_decision == "stored")
-            )
-            run_id = _optional_positive_int(getattr(row, "generated_run_id", None), field_name="generated_run_id")
-            if run_id is not None:
-                query = query.filter(GeneratedSiteCrawlerPayload.generated_run_id == run_id)
-            payload_rows = (
-                query.order_by(GeneratedSiteCrawlerPayload.created_at.desc(), GeneratedSiteCrawlerPayload.id.desc())
-                .limit(bounded_limit + 1)
-                .all()
-            )
-        trial = _post_apply_selector_patch_source_trial(
-            db,
-            row,
-            crawler,
-            payload_rows[:bounded_limit],
+        return _removed_selector_patch_post_apply_source_trial_result(
+            patch_artifact_id=normalized_patch_artifact_id,
+            limit=bounded_limit,
             max_source_bytes=source_byte_limit,
             max_patch_bytes=normalized_max_patch_bytes,
             min_success_rate=success_threshold,
         )
-        row.post_apply_source_trial_status = str(trial["post_apply_source_trial_status"])
-        row.post_apply_source_trialed_at = datetime.now(UTC)
-        row.post_apply_source_trial_json = trial
-        commit = getattr(db, "commit", None)
-        if callable(commit):
-            commit()
-        return {
-            "profile": GENERATED_SITE_CRAWLER_SELECTOR_DRIFT_SELECTOR_PATCH_POST_APPLY_SOURCE_TRIAL_PROFILE,
-            "source": "generated_site_crawler_selector_patch_artifacts_source_capture_artifacts",
-            "patch_artifact_id": normalized_patch_artifact_id,
-            "materialization_request_id": getattr(row, "materialization_request_id", None),
-            "proposal_id": getattr(row, "proposal_id", None),
-            "approval_id": getattr(row, "approval_id", None),
-            "trial_id": getattr(row, "trial_id", None),
-            "request_id": getattr(row, "request_id", None),
-            "site_crawler_id": getattr(row, "site_crawler_id", None),
-            "generated_run_id": getattr(row, "generated_run_id", None),
-            "limit": bounded_limit,
-            "payload_truncated": len(payload_rows) > bounded_limit,
-            "patch_status": getattr(row, "patch_status", None),
-            "verification_status": getattr(row, "verification_status", None),
-            "application_status": getattr(row, "application_status", None),
-            "post_apply_trial_status": getattr(row, "post_apply_trial_status", None),
-            "post_apply_source_trial_status": getattr(row, "post_apply_source_trial_status", None),
-            "post_apply_source_trial": trial,
-            "patch_artifact_profile": _serialize_selector_patch_artifact_row(row),
-            "trial_policy": {
-                "requires_schema_post_apply_trial": True,
-                "source_dom_trial_run": True,
-                "live_payload_trial_run": False,
-                "payload_body_read": False,
-                "source_capture_bytes_read": True,
-                "raw_selector_returned": False,
-                "raw_selector_patch_artifact_returned": False,
-                "patch_storage_key_returned": False,
-                "auto_promotes_script": False,
-                "rollback_controller": False,
-            },
-            "limitations": [
-                "bounded_recent_payload_source_capture_artifacts_only",
-                "post_apply_source_dom_trial_only",
-                "not_live_payload_trial",
-                "not_auto_script_promotion",
-                "not_rollback_controller",
-                "raw_selectors_not_returned",
-                "raw_selector_patch_artifact_not_returned",
-                "patch_storage_key_not_returned",
-                "raw_field_values_not_returned",
-                "raw_dom_not_returned",
-                "raw_urls_not_returned",
-            ],
-        }
 
     def post_apply_live_payload_trial_selector_drift_selector_patch_artifact(
         self,
@@ -5063,157 +2739,13 @@ class GeneratedSiteCrawlerService:
         source_byte_limit = _bounded_frontier_payload_extraction_source_bytes(max_source_bytes)
         text_char_limit = _bounded_frontier_payload_extraction_text_chars(max_text_chars)
         coverage_threshold = _ratio(min_field_coverage_ratio, field_name="min_field_coverage_ratio")
-        if _is_sqlalchemy_session(db):
-            return {
-                "profile": GENERATED_SITE_CRAWLER_SELECTOR_DRIFT_SELECTOR_PATCH_POST_APPLY_LIVE_PAYLOAD_TRIAL_PROFILE,
-                "source": "removed_generated_site_crawler_selector_patch_artifact_ledger",
-                "patch_artifact_id": normalized_patch_artifact_id,
-                "materialization_request_id": None,
-                "proposal_id": None,
-                "approval_id": None,
-                "trial_id": None,
-                "request_id": None,
-                "site_crawler_id": None,
-                "generated_run_id": None,
-                "limit": bounded_limit,
-                "payload_truncated": False,
-                "patch_status": "skipped_removed_ledger",
-                "verification_status": "skipped_removed_ledger",
-                "application_status": "skipped_removed_ledger",
-                "post_apply_trial_status": "skipped_removed_ledger",
-                "post_apply_source_trial_status": "skipped_removed_ledger",
-                "post_apply_live_trial_status": "skipped_removed_ledger",
-                "post_apply_live_trial": None,
-                "patch_artifact_profile": None,
-                "ledger_table": None,
-                "removed_table": "generated_site_crawler_selector_patch_artifacts",
-                "removed_ledger_table_query": False,
-                "trial_policy": {
-                    "requires_source_dom_post_apply_trial": True,
-                    "live_payload_trial_run": False,
-                    "source_capture_bytes_read": False,
-                    "payload_extraction_dry_run": False,
-                    "payload_writer_called": False,
-                    "payload_body_returned": False,
-                    "raw_selector_returned": False,
-                    "raw_selector_patch_artifact_returned": False,
-                    "patch_storage_key_returned": False,
-                    "auto_promotes_script": False,
-                    "rollback_controller": False,
-                    "removed_ledger_table_query": False,
-                    "max_source_bytes": source_byte_limit,
-                    "max_text_chars": text_char_limit,
-                    "min_field_coverage_ratio": coverage_threshold,
-                },
-                "limitations": [
-                    "generated_site_crawler_selector_patch_artifact_ledger_removed",
-                    "selector_patch_post_apply_live_payload_trial_skipped",
-                    "payload_writer_not_called",
-                    "not_auto_script_promotion",
-                    "not_rollback_controller",
-                    "raw_selectors_not_returned",
-                    "raw_selector_patch_artifact_not_returned",
-                    "patch_storage_key_not_returned",
-                    "raw_field_values_not_returned",
-                    "raw_dom_not_returned",
-                    "raw_urls_not_returned",
-                    "extracted_payload_body_not_returned",
-                ],
-            }
-        row = (
-            db.query(GeneratedSiteCrawlerSelectorPatchArtifact)
-            .filter(GeneratedSiteCrawlerSelectorPatchArtifact.id == normalized_patch_artifact_id)
-            .one_or_none()
-        )
-        if row is None:
-            raise LookupError("selector patch artifact not found")
-        crawler = (
-            db.query(GeneratedSiteCrawler)
-            .filter(GeneratedSiteCrawler.id == getattr(row, "site_crawler_id", None))
-            .one_or_none()
-        )
-        if crawler is None:
-            raise LookupError("generated site crawler not found")
-        payload_rows: list[GeneratedSiteCrawlerPayload] = []
-        crawler_id = _optional_positive_int(getattr(row, "site_crawler_id", None), field_name="site_crawler_id")
-        if crawler_id is not None:
-            query = (
-                db.query(GeneratedSiteCrawlerPayload)
-                .filter(GeneratedSiteCrawlerPayload.site_crawler_id == crawler_id)
-                .filter(GeneratedSiteCrawlerPayload.storage_decision == "stored")
-            )
-            run_id = _optional_positive_int(getattr(row, "generated_run_id", None), field_name="generated_run_id")
-            if run_id is not None:
-                query = query.filter(GeneratedSiteCrawlerPayload.generated_run_id == run_id)
-            payload_rows = (
-                query.order_by(GeneratedSiteCrawlerPayload.created_at.desc(), GeneratedSiteCrawlerPayload.id.desc())
-                .limit(bounded_limit + 1)
-                .all()
-            )
-        trial = _post_apply_selector_patch_live_payload_trial(
-            db,
-            row,
-            crawler,
-            payload_rows[:bounded_limit],
+        return _removed_selector_patch_post_apply_live_payload_trial_result(
+            patch_artifact_id=normalized_patch_artifact_id,
+            limit=bounded_limit,
             max_source_bytes=source_byte_limit,
             max_text_chars=text_char_limit,
             min_field_coverage_ratio=coverage_threshold,
         )
-        row.post_apply_live_trial_status = str(trial["post_apply_live_trial_status"])
-        row.post_apply_live_trialed_at = datetime.now(UTC)
-        row.post_apply_live_trial_json = trial
-        commit = getattr(db, "commit", None)
-        if callable(commit):
-            commit()
-        return {
-            "profile": GENERATED_SITE_CRAWLER_SELECTOR_DRIFT_SELECTOR_PATCH_POST_APPLY_LIVE_PAYLOAD_TRIAL_PROFILE,
-            "source": "generated_site_crawler_selector_patch_artifacts_live_payload_extraction_trial",
-            "patch_artifact_id": normalized_patch_artifact_id,
-            "materialization_request_id": getattr(row, "materialization_request_id", None),
-            "proposal_id": getattr(row, "proposal_id", None),
-            "approval_id": getattr(row, "approval_id", None),
-            "trial_id": getattr(row, "trial_id", None),
-            "request_id": getattr(row, "request_id", None),
-            "site_crawler_id": getattr(row, "site_crawler_id", None),
-            "generated_run_id": getattr(row, "generated_run_id", None),
-            "limit": bounded_limit,
-            "payload_truncated": len(payload_rows) > bounded_limit,
-            "patch_status": getattr(row, "patch_status", None),
-            "verification_status": getattr(row, "verification_status", None),
-            "application_status": getattr(row, "application_status", None),
-            "post_apply_trial_status": getattr(row, "post_apply_trial_status", None),
-            "post_apply_source_trial_status": getattr(row, "post_apply_source_trial_status", None),
-            "post_apply_live_trial_status": getattr(row, "post_apply_live_trial_status", None),
-            "post_apply_live_trial": trial,
-            "patch_artifact_profile": _serialize_selector_patch_artifact_row(row),
-            "trial_policy": {
-                "requires_source_dom_post_apply_trial": True,
-                "live_payload_trial_run": True,
-                "source_capture_bytes_read": True,
-                "payload_extraction_dry_run": True,
-                "payload_writer_called": False,
-                "payload_body_returned": False,
-                "raw_selector_returned": False,
-                "raw_selector_patch_artifact_returned": False,
-                "patch_storage_key_returned": False,
-                "auto_promotes_script": False,
-                "rollback_controller": False,
-            },
-            "limitations": [
-                "bounded_recent_payload_source_capture_artifacts_only",
-                "post_apply_live_payload_trial_dry_run_only",
-                "payload_writer_not_called",
-                "not_auto_script_promotion",
-                "not_rollback_controller",
-                "raw_selectors_not_returned",
-                "raw_selector_patch_artifact_not_returned",
-                "patch_storage_key_not_returned",
-                "raw_field_values_not_returned",
-                "raw_dom_not_returned",
-                "raw_urls_not_returned",
-                "extracted_payload_body_not_returned",
-            ],
-        }
 
     def review_selector_drift_selector_patch_promotion(
         self,
@@ -5233,114 +2765,11 @@ class GeneratedSiteCrawlerService:
             raise ValueError("decision must be approve, reject, or needs_repair")
         normalized_reviewer = _required_text(reviewer_id, field_name="reviewer_id", max_length=255)
         normalized_note = _optional_text(review_note, field_name="review_note", max_length=1000)
-        if _is_sqlalchemy_session(db):
-            return {
-                "profile": GENERATED_SITE_CRAWLER_SELECTOR_DRIFT_SELECTOR_PATCH_PROMOTION_REVIEW_PROFILE,
-                "source": "removed_generated_site_crawler_selector_patch_artifact_ledger",
-                "patch_artifact_id": normalized_patch_artifact_id,
-                "materialization_request_id": None,
-                "proposal_id": None,
-                "approval_id": None,
-                "trial_id": None,
-                "request_id": None,
-                "site_crawler_id": None,
-                "generated_run_id": None,
-                "patch_status": "skipped_removed_ledger",
-                "promotion_status": "not_persisted_removed_ledger",
-                "promotion": None,
-                "patch_artifact_profile": None,
-                "reviewer_id_hash_prefix": _plain_hash_prefix(normalized_reviewer),
-                "review_note_recorded": normalized_note is not None,
-                "ledger_table": None,
-                "removed_table": "generated_site_crawler_selector_patch_artifacts",
-                "removed_ledger_table_query": False,
-                "promotion_policy": {
-                    "requires_live_payload_trial_passed": True,
-                    "reviewer_decision_required": True,
-                    "explicit_promotion_only": True,
-                    "auto_promotes_script": False,
-                    "rollback_controller": False,
-                    "reviewer_id_returned": False,
-                    "review_note_returned": False,
-                    "raw_selector_returned": False,
-                    "patch_storage_key_returned": False,
-                    "removed_ledger_table_query": False,
-                },
-                "limitations": [
-                    "generated_site_crawler_selector_patch_artifact_ledger_removed",
-                    "selector_patch_promotion_review_not_persisted",
-                    "not_auto_script_promotion",
-                    "not_rollback_controller",
-                    "reviewer_id_not_returned",
-                    "review_note_not_returned",
-                    "raw_selectors_not_returned",
-                    "patch_storage_key_not_returned",
-                    "raw_field_values_not_returned",
-                    "raw_dom_not_returned",
-                    "raw_urls_not_returned",
-                ],
-            }
-        row = (
-            db.query(GeneratedSiteCrawlerSelectorPatchArtifact)
-            .filter(GeneratedSiteCrawlerSelectorPatchArtifact.id == normalized_patch_artifact_id)
-            .one_or_none()
-        )
-        if row is None:
-            raise LookupError("selector patch artifact not found")
-        promotion = _selector_patch_promotion_review_summary(
-            row,
-            decision=normalized_decision,
+        return _removed_selector_patch_promotion_review_result(
+            patch_artifact_id=normalized_patch_artifact_id,
             reviewer_id=normalized_reviewer,
             review_note=normalized_note,
         )
-        row.promotion_status = str(promotion["promotion_status"])
-        row.promotion_reviewed_at = datetime.now(UTC)
-        row.promotion_json = promotion
-        if promotion["promotion_status"] == "approved_for_selector_patch_promotion":
-            row.patch_status = "selector_patch_promoted"
-        commit = getattr(db, "commit", None)
-        if callable(commit):
-            commit()
-        return {
-            "profile": GENERATED_SITE_CRAWLER_SELECTOR_DRIFT_SELECTOR_PATCH_PROMOTION_REVIEW_PROFILE,
-            "source": "generated_site_crawler_selector_patch_artifacts",
-            "patch_artifact_id": normalized_patch_artifact_id,
-            "materialization_request_id": getattr(row, "materialization_request_id", None),
-            "proposal_id": getattr(row, "proposal_id", None),
-            "approval_id": getattr(row, "approval_id", None),
-            "trial_id": getattr(row, "trial_id", None),
-            "request_id": getattr(row, "request_id", None),
-            "site_crawler_id": getattr(row, "site_crawler_id", None),
-            "generated_run_id": getattr(row, "generated_run_id", None),
-            "patch_status": getattr(row, "patch_status", None),
-            "promotion_status": getattr(row, "promotion_status", None),
-            "promotion": promotion,
-            "patch_artifact_profile": _serialize_selector_patch_artifact_row(row),
-            "promotion_policy": {
-                "requires_live_payload_trial_passed": True,
-                "reviewer_decision_required": True,
-                "explicit_promotion_only": True,
-                "auto_promotes_script": False,
-                "rollback_controller": False,
-                "reviewer_id_returned": False,
-                "review_note_returned": False,
-                "raw_selector_returned": False,
-                "patch_storage_key_returned": False,
-            },
-            "limitations": [
-                "selector_patch_promotion_review_gate_only",
-                "manual_reviewer_decision_required",
-                "not_auto_script_promotion",
-                "not_rollback_controller",
-                "reviewer_id_not_returned",
-                "review_note_not_returned",
-                "raw_selectors_not_returned",
-                "patch_storage_key_not_returned",
-                "raw_field_values_not_returned",
-                "raw_dom_not_returned",
-                "raw_urls_not_returned",
-            ],
-        }
 
     def selector_patch_holdout_profile(
         self,
@@ -5360,126 +2789,13 @@ class GeneratedSiteCrawlerService:
         )
         rejected_rate_threshold = _ratio(max_rejected_payload_rate, field_name="max_rejected_payload_rate")
         run_filter = _optional_positive_int(generated_run_id, field_name="generated_run_id")
-        if _is_sqlalchemy_session(db):
-            return _removed_selector_patch_holdout_profile(
-                site_crawler_id=normalized_crawler_id,
-                generated_run_id_filter=run_filter,
-                limit=bounded_limit,
-                min_holdout_payload_count=minimum_holdout_payload_count,
-                max_rejected_payload_rate=rejected_rate_threshold,
-            )
-        crawler = (
-            db.query(GeneratedSiteCrawler)
-            .filter(GeneratedSiteCrawler.id == normalized_crawler_id)
-            .one_or_none()
-        )
-        if crawler is None:
-            raise LookupError("generated site crawler not found")
-        patch_query = (
-            db.query(GeneratedSiteCrawlerSelectorPatchArtifact)
-            .filter(GeneratedSiteCrawlerSelectorPatchArtifact.site_crawler_id == normalized_crawler_id)
-        )
-        if run_filter is not None:
-            patch_query = patch_query.filter(GeneratedSiteCrawlerSelectorPatchArtifact.generated_run_id == run_filter)
-        patch_rows = (
-            patch_query.order_by(
-                GeneratedSiteCrawlerSelectorPatchArtifact.applied_at.desc(),
-                GeneratedSiteCrawlerSelectorPatchArtifact.id.desc(),
-            )
-            .limit(bounded_limit + 1)
-            .all()
-        )
-        payload_query = (
-            db.query(GeneratedSiteCrawlerPayload)
-            .filter(GeneratedSiteCrawlerPayload.site_crawler_id == normalized_crawler_id)
-        )
-        if run_filter is not None:
-            payload_query = payload_query.filter(GeneratedSiteCrawlerPayload.generated_run_id == run_filter)
-        payload_rows = (
-            payload_query.order_by(GeneratedSiteCrawlerPayload.created_at.desc(), GeneratedSiteCrawlerPayload.id.desc())
-            .limit(bounded_limit + 1)
-            .all()
-        )
-        quality_alert = self.payload_quality_alert_profile(
-            db,
-            limit=bounded_limit,
+        return _removed_selector_patch_holdout_profile(
             site_crawler_id=normalized_crawler_id,
-            generated_run_id=run_filter,
-            min_payload_count=minimum_holdout_payload_count,
+            generated_run_id_filter=run_filter,
+            limit=bounded_limit,
+            min_holdout_payload_count=minimum_holdout_payload_count,
+            max_rejected_payload_rate=rejected_rate_threshold,
         )
-        patch_profiles = [
-            _selector_patch_holdout_patch_profile(
-                row,
-                payload_rows[:bounded_limit],
-                min_holdout_payload_count=minimum_holdout_payload_count,
-                max_rejected_payload_rate=rejected_rate_threshold,
-                quality_alert_status=str(quality_alert.get("alert_status") or "unknown"),
-            )
-            for row in patch_rows[:bounded_limit]
-        ]
-        status_counts: dict[str, int] = {}
-        for profile in patch_profiles:
-            _increment_count(status_counts, str(profile.get("holdout_status") or "unknown"))
-        if not patch_profiles:
-            holdout_status = "no_selector_patch_evidence"
-        elif status_counts.get("holdout_regression_risk", 0) > 0:
-            holdout_status = "holdout_regression_risk"
-        elif status_counts.get("holdout_ready_for_promotion_review", 0) > 0:
-            holdout_status = "holdout_ready_for_promotion_review"
-        else:
-            holdout_status = "collecting_holdout_evidence"
-        return {
-            "profile": GENERATED_SITE_CRAWLER_SELECTOR_DRIFT_SELECTOR_PATCH_HOLDOUT_PROFILE,
-            "source": "generated_site_crawler_selector_patch_artifacts_and_payload_ledger",
-            "site_crawler_id": normalized_crawler_id,
-            "generated_run_id_filter": run_filter,
-            "limit": bounded_limit,
-            "patch_artifact_count": len(patch_profiles),
-            "patch_artifacts_truncated": len(patch_rows) > bounded_limit,
-            "sampled_payload_count": min(len(payload_rows), bounded_limit),
-            "payload_truncated": len(payload_rows) > bounded_limit,
-            "holdout_status": holdout_status,
-            "holdout_status_counts": dict(sorted(status_counts.items())),
-            "quality_alert_summary": {
-                "alert_status": quality_alert.get("alert_status"),
-                "alert_counts": quality_alert.get("alert_counts"),
-                "sampled_payload_count": quality_alert.get("sampled_payload_count"),
-            },
-            "thresholds": {
-                "min_holdout_payload_count": minimum_holdout_payload_count,
-                "max_rejected_payload_rate": rejected_rate_threshold,
-            },
-            "patch_profiles": patch_profiles,
-            "experiment_policy": {
-                "read_model": "bounded_recent_patch_and_payload_ledger_rows",
-                "shadow_evaluation": True,
-                "holdout_evaluation": True,
-                "ab_traffic_mutation": False,
-                "payload_body_read": False,
-                "source_capture_bytes_read": False,
-                "automatic_promotion": False,
-                "automatic_rollback": False,
-                "raw_selector_returned": False,
-                "patch_storage_key_returned": False,
-                "raw_url_returned": False,
-            },
-            "limitations": [
-                "metadata_only_selector_patch_holdout_profile",
-                "bounded_recent_patch_artifacts_only",
-                "bounded_recent_payload_rows_only",
-                "not_ab_traffic_router",
-                "not_shadow_payload_replayer",
-                "not_holdout_dataset_store",
-                "not_auto_script_promotion",
-                "not_rollback_controller",
-                "payload_body_not_read",
-                "source_capture_bytes_not_read",
-                "raw_selectors_not_returned",
-                "patch_storage_key_not_returned",
-                "raw_urls_not_returned",
-                "raw_field_values_not_returned",
-            ],
-        }
 
     def selector_patch_auto_promotion_controller(
         self,
@@ -5494,128 +2810,24 @@ class GeneratedSiteCrawlerService:
     ) -> dict[str, object]:
         normalized_crawler_id = _required_positive_int(crawler_id, field_name="crawler_id")
         should_apply = bool(apply)
-        if _is_sqlalchemy_session(db):
-            holdout = _removed_selector_patch_holdout_profile(
-                site_crawler_id=normalized_crawler_id,
-                generated_run_id_filter=_optional_positive_int(generated_run_id, field_name="generated_run_id"),
-                limit=_bounded_limit(limit),
-                min_holdout_payload_count=_required_positive_int(
-                    min_holdout_payload_count,
-                    field_name="min_holdout_payload_count",
-                ),
-                max_rejected_payload_rate=_ratio(
-                    max_rejected_payload_rate,
-                    field_name="max_rejected_payload_rate",
-                ),
-            )
-            return _removed_selector_patch_auto_promotion_result(
-                site_crawler_id=normalized_crawler_id,
-                apply=should_apply,
-                holdout=holdout,
-            )
-        holdout = self.selector_patch_holdout_profile(
-            db,
-            crawler_id=normalized_crawler_id,
-            limit=limit,
-            min_holdout_payload_count=min_holdout_payload_count,
-            max_rejected_payload_rate=max_rejected_payload_rate,
-            generated_run_id=generated_run_id,
+        holdout = _removed_selector_patch_holdout_profile(
+            site_crawler_id=normalized_crawler_id,
+            generated_run_id_filter=_optional_positive_int(generated_run_id, field_name="generated_run_id"),
+            limit=_bounded_limit(limit),
+            min_holdout_payload_count=_required_positive_int(
+                min_holdout_payload_count,
+                field_name="min_holdout_payload_count",
+            ),
+            max_rejected_payload_rate=_ratio(
+                max_rejected_payload_rate,
+                field_name="max_rejected_payload_rate",
+            ),
         )
-        candidate_profile = _selector_patch_auto_promotion_candidate(holdout)
-        controller_decision = "no_promotable_selector_patch"
-        promotion: dict[str, object] | None = None
-        promoted_patch_artifact_count = 0
-        if candidate_profile is not None:
-            controller_decision = "promotion_recommended"
-            if should_apply:
-                patch_artifact_id = _required_positive_int(
-                    candidate_profile.get("patch_artifact_id"),
-                    field_name="patch_artifact_id",
-                )
-                row = (
-                    db.query(GeneratedSiteCrawlerSelectorPatchArtifact)
-                    .filter(GeneratedSiteCrawlerSelectorPatchArtifact.id == patch_artifact_id)
-                    .one_or_none()
-                )
-                if row is None:
-                    raise LookupError("selector patch artifact not found")
-                promotion = _selector_patch_promotion_review_summary(
-                    row,
-                    decision="approve",
-                    reviewer_id="selector-patch-auto-promotion-controller",
-                    review_note="holdout profile met auto promotion policy",
-                )
-                row.promotion_status = str(promotion["promotion_status"])
-                row.promotion_reviewed_at = datetime.now(UTC)
-                row.promotion_json = {
-                    **promotion,
-                    "auto_promotion_controller": True,
-                    "holdout_status": candidate_profile.get("holdout_status"),
-                    "holdout_payload_count": candidate_profile.get("holdout_payload_count"),
-                    "raw_reviewer_id_returned": False,
-                    "review_note_returned": False,
-                }
-                if promotion["promotion_status"] == "approved_for_selector_patch_promotion":
-                    row.patch_status = "selector_patch_promoted"
-                    promoted_patch_artifact_count = 1
-                    controller_decision = "promotion_applied"
-                else:
-                    controller_decision = "promotion_blocked"
-                commit = getattr(db, "commit", None)
-                if callable(commit):
-                    commit()
-        return {
-            "profile": GENERATED_SITE_CRAWLER_SELECTOR_DRIFT_SELECTOR_PATCH_AUTO_PROMOTION_PROFILE,
-            "source": "selector_patch_holdout_profile",
-            "site_crawler_id": normalized_crawler_id,
-            "generated_run_id_filter": holdout.get("generated_run_id_filter"),
-            "apply": should_apply,
-            "controller_decision": controller_decision,
-            "promoted_patch_artifact_count": promoted_patch_artifact_count,
-            "candidate_patch_profile": candidate_profile,
-            "promotion": promotion,
-            "holdout_summary": {
-                "holdout_status": holdout.get("holdout_status"),
-                "holdout_status_counts": holdout.get("holdout_status_counts"),
-                "patch_artifact_count": holdout.get("patch_artifact_count"),
-                "sampled_payload_count": holdout.get("sampled_payload_count"),
-                "quality_alert_summary": holdout.get("quality_alert_summary"),
-                "thresholds": holdout.get("thresholds"),
-            },
-            "promotion_policy": {
-                "requires_holdout_ready": True,
-                "requires_live_payload_trial_passed": True,
-                "explicit_apply_required": True,
-                "dry_run_default": True,
-                "automatic_promotion_controller": True,
-                "ab_traffic_mutation": False,
-                "shadow_payload_replay": False,
-                "payload_body_read": False,
-                "source_capture_bytes_read": False,
-                "reviewer_id_returned": False,
-                "review_note_returned": False,
-                "raw_selector_returned": False,
-                "patch_storage_key_returned": False,
-            },
-            "limitations": [
-                "single_shot_selector_patch_auto_promotion_controller",
-                "explicit_apply_required",
-                "depends_on_metadata_only_holdout_profile",
-                "not_ab_traffic_router",
-                "not_shadow_payload_replayer",
-                "not_holdout_dataset_store",
-                "not_llm_materializer",
-                "not_script_registry_promotion",
-                "payload_body_not_read",
-                "source_capture_bytes_not_read",
-                "reviewer_id_not_returned",
-                "review_note_not_returned",
-                "raw_selectors_not_returned",
-                "patch_storage_key_not_returned",
-                "raw_urls_not_returned",
-                "raw_field_values_not_returned",
-            ],
-        }
+        return _removed_selector_patch_auto_promotion_result(
+            site_crawler_id=normalized_crawler_id,
+            apply=should_apply,
+            holdout=holdout,
+        )
 
     def selector_patch_registry_promotion_controller(
         self,
@@ -5633,101 +2845,12 @@ class GeneratedSiteCrawlerService:
             field_name="patch_artifact_id",
         )
         bounded_limit = _bounded_limit(limit)
-        if _is_sqlalchemy_session(db):
-            return _removed_selector_patch_registry_promotion_result(
-                site_crawler_id=normalized_crawler_id,
-                patch_artifact_id_filter=normalized_patch_artifact_id,
-                limit=bounded_limit,
-                apply=should_apply,
-            )
-        crawler = (
-            db.query(GeneratedSiteCrawler)
-            .filter(GeneratedSiteCrawler.id == normalized_crawler_id)
-            .one_or_none()
+        return _removed_selector_patch_registry_promotion_result(
+            site_crawler_id=normalized_crawler_id,
+            patch_artifact_id_filter=normalized_patch_artifact_id,
+            limit=bounded_limit,
+            apply=should_apply,
         )
-        if crawler is None:
-            raise LookupError("generated site crawler not found")
-        query = (
-            db.query(GeneratedSiteCrawlerSelectorPatchArtifact)
-            .filter(GeneratedSiteCrawlerSelectorPatchArtifact.site_crawler_id == normalized_crawler_id)
-        )
-        if normalized_patch_artifact_id is not None:
-            query = query.filter(GeneratedSiteCrawlerSelectorPatchArtifact.id == normalized_patch_artifact_id)
-        patch_rows = (
-            query.order_by(
-                GeneratedSiteCrawlerSelectorPatchArtifact.promotion_reviewed_at.desc(),
-                GeneratedSiteCrawlerSelectorPatchArtifact.id.desc(),
-            )
-            .limit(bounded_limit + 1)
-            .all()
-        )
-        candidate = _selector_patch_registry_promotion_candidate(patch_rows[:bounded_limit])
-        registry_summary = None
-        controller_decision = "no_promoted_selector_patch"
-        registry_updated_count = 0
-        if candidate is not None:
-            registry_summary = _selector_patch_registry_promotion_summary(candidate, crawler)
-            controller_decision = "registry_promotion_recommended"
-            if should_apply:
-                _apply_selector_patch_registry_promotion(crawler, registry_summary)
-                registry_updated_count = 1
-                controller_decision = "registry_promotion_applied"
-                commit = getattr(db, "commit", None)
-                if callable(commit):
-                    commit()
-        return {
-            "profile": GENERATED_SITE_CRAWLER_SELECTOR_DRIFT_SELECTOR_PATCH_REGISTRY_PROMOTION_PROFILE,
-            "source": "generated_site_crawler_selector_patch_artifacts_and_generated_site_crawlers",
-            "site_crawler_id": normalized_crawler_id,
-            "patch_artifact_id_filter": normalized_patch_artifact_id,
-            "limit": bounded_limit,
-            "patch_artifact_count": min(len(patch_rows), bounded_limit),
-            "patch_artifacts_truncated": len(patch_rows) > bounded_limit,
-            "apply": should_apply,
-            "controller_decision": controller_decision,
-            "registry_updated_count": registry_updated_count,
-            "candidate_patch_profile": registry_summary,
-            "crawler_registry_summary": {
-                "status": getattr(crawler, "status", None),
-                "deployment_status": getattr(crawler, "deployment_status", None),
-                "schedule_status": getattr(crawler, "schedule_status", None),
-                "review_status": getattr(crawler, "review_status", None),
-                "field_schema_hash_prefix": _schema_hash_prefix(getattr(crawler, "field_schema_json", None)),
-                "metadata_hash_prefix": _stable_hash_prefix(
-                    json.dumps(getattr(crawler, "metadata_json", None) or {}, sort_keys=True, default=str)
-                ),
-            },
-            "registry_promotion_policy": {
-                "requires_selector_patch_promoted": True,
-                "explicit_apply_required": True,
-                "dry_run_default": True,
-                "writes_crawler_metadata": should_apply and registry_updated_count > 0,
-                "updates_script_registry": False,
-                "updates_script_source": False,
-                "changes_deployment_status": False,
-                "changes_schedule_status": False,
-                "payload_body_read": False,
-                "raw_selector_returned": False,
-                "patch_storage_key_returned": False,
-                "raw_url_returned": False,
-            },
-            "limitations": [
-                "single_shot_selector_patch_registry_promotion_controller",
-                "explicit_apply_required",
-                "metadata_checkpoint_only",
-                "not_script_registry_promotion",
-                "not_script_source_update",
-                "not_deployment_rollout",
-                "not_schedule_activation",
-                "not_ab_traffic_router",
-                "not_shadow_payload_replayer",
-                "payload_body_not_read",
-                "raw_selectors_not_returned",
-                "patch_storage_key_not_returned",
-                "raw_urls_not_returned",
-                "raw_field_values_not_returned",
-            ],
-        }
 
     def selector_patch_script_registry_activation_controller(
         self,
@@ -5745,140 +2868,12 @@ class GeneratedSiteCrawlerService:
             field_name="patch_artifact_id",
         )
         bounded_limit = _bounded_limit(limit)
-        if _is_sqlalchemy_session(db):
-            return _removed_selector_patch_script_registry_activation_result(
-                site_crawler_id=normalized_crawler_id,
-                patch_artifact_id_filter=normalized_patch_artifact_id,
-                limit=bounded_limit,
-                apply=should_apply,
-            )
-        crawler = (
-            db.query(GeneratedSiteCrawler)
-            .filter(GeneratedSiteCrawler.id == normalized_crawler_id)
-            .one_or_none()
+        return _removed_selector_patch_script_registry_activation_result(
+            site_crawler_id=normalized_crawler_id,
+            patch_artifact_id_filter=normalized_patch_artifact_id,
+            limit=bounded_limit,
+            apply=should_apply,
         )
-        if crawler is None:
-            raise LookupError("generated site crawler not found")
-        script = (
-            db.query(CrawlerScript)
-            .filter(CrawlerScript.id == getattr(crawler, "script_id", None))
-            .one_or_none()
-        )
-        if script is None:
-            raise LookupError("crawler script not found")
-        query = (
-            db.query(GeneratedSiteCrawlerSelectorPatchArtifact)
-            .filter(GeneratedSiteCrawlerSelectorPatchArtifact.site_crawler_id == normalized_crawler_id)
-        )
-        if normalized_patch_artifact_id is not None:
-            query = query.filter(GeneratedSiteCrawlerSelectorPatchArtifact.id == normalized_patch_artifact_id)
-        patch_rows = (
-            query.order_by(
-                GeneratedSiteCrawlerSelectorPatchArtifact.promotion_reviewed_at.desc(),
-                GeneratedSiteCrawlerSelectorPatchArtifact.id.desc(),
-            )
-            .limit(bounded_limit + 1)
-            .all()
-        )
-        candidate = _selector_patch_registry_promotion_candidate(patch_rows[:bounded_limit])
-        candidate_summary = (
-            _selector_patch_registry_promotion_summary(candidate, crawler)
-            if candidate is not None
-            else None
-        )
-        checkpoint_match = _selector_patch_registry_checkpoint_matches(crawler, candidate_summary)
-        previous_status = _script_status_value(getattr(script, "status", None))
-        controller_decision = "no_promoted_selector_patch"
-        script_registry_updated_count = 0
-        activation_summary: dict[str, object] | None = None
-        if candidate_summary is not None:
-            if not checkpoint_match:
-                controller_decision = "registry_checkpoint_required"
-            elif previous_status == ScriptStatus.ACTIVE.value and getattr(script, "is_active", True) is True:
-                controller_decision = "script_registry_already_active"
-                activation_summary = _selector_patch_script_registry_activation_summary(
-                    script,
-                    candidate_summary,
-                    previous_status=previous_status,
-                    activated=False,
-                )
-            else:
-                controller_decision = "script_registry_activation_recommended"
-                activation_summary = _selector_patch_script_registry_activation_summary(
-                    script,
-                    candidate_summary,
-                    previous_status=previous_status,
-                    activated=False,
-                )
-                if should_apply:
-                    activation_summary = _apply_selector_patch_script_registry_activation(
-                        script,
-                        candidate_summary,
-                        previous_status=previous_status,
-                    )
-                    script_registry_updated_count = 1
-                    controller_decision = "script_registry_activation_applied"
-                    commit = getattr(db, "commit", None)
-                    if callable(commit):
-                        commit()
-        return {
-            "profile": GENERATED_SITE_CRAWLER_SELECTOR_DRIFT_SELECTOR_PATCH_SCRIPT_REGISTRY_ACTIVATION_PROFILE,
-            "source": "generated_site_crawler_selector_patch_registry_metadata_checkpoint_and_crawler_scripts",
-            "site_crawler_id": normalized_crawler_id,
-            "script_id": getattr(crawler, "script_id", None),
-            "patch_artifact_id_filter": normalized_patch_artifact_id,
-            "limit": bounded_limit,
-            "patch_artifact_count": min(len(patch_rows), bounded_limit),
-            "patch_artifacts_truncated": len(patch_rows) > bounded_limit,
-            "apply": should_apply,
-            "controller_decision": controller_decision,
-            "script_registry_updated_count": script_registry_updated_count,
-            "candidate_patch_profile": candidate_summary,
-            "registry_checkpoint_match": checkpoint_match,
-            "activation": activation_summary,
-            "script_registry_summary": {
-                "script_id": getattr(script, "id", None),
-                "previous_status": previous_status,
-                "current_status": _script_status_value(getattr(script, "status", None)),
-                "is_active": getattr(script, "is_active", None),
-                "reviewed": getattr(script, "reviewed_at", None) is not None,
-                "script_path_hash_prefix": _stable_hash_prefix(str(getattr(script, "script_path", ""))),
-                "raw_script_path_returned": False,
-                "review_note_returned": False,
-            },
-            "script_registry_activation_policy": {
-                "requires_selector_patch_promoted": True,
-                "requires_registry_metadata_checkpoint": True,
-                "explicit_apply_required": True,
-                "dry_run_default": True,
-                "updates_script_registry": should_apply and script_registry_updated_count > 0,
-                "updates_script_source": False,
-                "changes_crawler_deployment_status": False,
-                "changes_crawler_schedule_status": False,
-                "payload_body_read": False,
-                "raw_selector_returned": False,
-                "raw_script_path_returned": False,
-                "patch_storage_key_returned": False,
-                "raw_url_returned": False,
-            },
-            "limitations": [
-                "single_shot_selector_patch_script_registry_activation_controller",
-                "explicit_apply_required",
-                "requires_registry_metadata_checkpoint",
-                "script_registry_status_only",
-                "not_script_source_update",
-                "not_deployment_rollout",
-                "not_schedule_activation",
-                "not_ab_traffic_router",
-                "not_shadow_payload_replayer",
-                "payload_body_not_read",
-                "raw_selectors_not_returned",
-                "raw_script_path_not_returned",
-                "patch_storage_key_not_returned",
-                "raw_urls_not_returned",
-                "raw_field_values_not_returned",
-            ],
-        }
 
     def selector_patch_deployment_rollout_controller(
         self,
@@ -5896,154 +2891,12 @@ class GeneratedSiteCrawlerService:
             field_name="patch_artifact_id",
         )
         bounded_limit = _bounded_limit(limit)
-        if _is_sqlalchemy_session(db):
-            return _removed_selector_patch_deployment_rollout_result(
-                site_crawler_id=normalized_crawler_id,
-                patch_artifact_id_filter=normalized_patch_artifact_id,
-                limit=bounded_limit,
-                apply=should_apply,
-            )
-        crawler = (
-            db.query(GeneratedSiteCrawler)
-            .filter(GeneratedSiteCrawler.id == normalized_crawler_id)
-            .one_or_none()
+        return _removed_selector_patch_deployment_rollout_result(
+            site_crawler_id=normalized_crawler_id,
+            patch_artifact_id_filter=normalized_patch_artifact_id,
+            limit=bounded_limit,
+            apply=should_apply,
         )
-        if crawler is None:
-            raise LookupError("generated site crawler not found")
-        script = (
-            db.query(CrawlerScript)
-            .filter(CrawlerScript.id == getattr(crawler, "script_id", None))
-            .one_or_none()
-        )
-        if script is None:
-            raise LookupError("crawler script not found")
-        query = (
-            db.query(GeneratedSiteCrawlerSelectorPatchArtifact)
-            .filter(GeneratedSiteCrawlerSelectorPatchArtifact.site_crawler_id == normalized_crawler_id)
-        )
-        if normalized_patch_artifact_id is not None:
-            query = query.filter(GeneratedSiteCrawlerSelectorPatchArtifact.id == normalized_patch_artifact_id)
-        patch_rows = (
-            query.order_by(
-                GeneratedSiteCrawlerSelectorPatchArtifact.promotion_reviewed_at.desc(),
-                GeneratedSiteCrawlerSelectorPatchArtifact.id.desc(),
-            )
-            .limit(bounded_limit + 1)
-            .all()
-        )
-        candidate = _selector_patch_registry_promotion_candidate(patch_rows[:bounded_limit])
-        candidate_summary = (
-            _selector_patch_registry_promotion_summary(candidate, crawler)
-            if candidate is not None
-            else None
-        )
-        checkpoint_match = _selector_patch_registry_checkpoint_matches(crawler, candidate_summary)
-        script_active = (
-            _script_status_value(getattr(script, "status", None)) == ScriptStatus.ACTIVE.value
-            and getattr(script, "is_active", True) is True
-        )
-        previous_deployment_status = _low_cardinality_value(
-            getattr(crawler, "deployment_status", None),
-            fallback="unknown",
-        )
-        controller_decision = "no_promoted_selector_patch"
-        deployment_updated_count = 0
-        rollout_summary: dict[str, object] | None = None
-        if candidate_summary is not None:
-            if not checkpoint_match:
-                controller_decision = "registry_checkpoint_required"
-            elif not script_active:
-                controller_decision = "script_registry_activation_required"
-            elif previous_deployment_status == "deployed":
-                controller_decision = "crawler_already_deployed"
-                rollout_summary = _selector_patch_deployment_rollout_summary(
-                    crawler,
-                    candidate_summary,
-                    previous_deployment_status=previous_deployment_status,
-                    deployed=False,
-                )
-            else:
-                controller_decision = "deployment_rollout_recommended"
-                rollout_summary = _selector_patch_deployment_rollout_summary(
-                    crawler,
-                    candidate_summary,
-                    previous_deployment_status=previous_deployment_status,
-                    deployed=False,
-                )
-                if should_apply:
-                    rollout_summary = _apply_selector_patch_deployment_rollout(
-                        crawler,
-                        candidate_summary,
-                        previous_deployment_status=previous_deployment_status,
-                    )
-                    deployment_updated_count = 1
-                    controller_decision = "deployment_rollout_applied"
-                    commit = getattr(db, "commit", None)
-                    if callable(commit):
-                        commit()
-        return {
-            "profile": GENERATED_SITE_CRAWLER_SELECTOR_DRIFT_SELECTOR_PATCH_DEPLOYMENT_ROLLOUT_PROFILE,
-            "source": "selector_patch_registry_checkpoint_script_registry_and_generated_site_crawler",
-            "site_crawler_id": normalized_crawler_id,
-            "script_id": getattr(crawler, "script_id", None),
-            "patch_artifact_id_filter": normalized_patch_artifact_id,
-            "limit": bounded_limit,
-            "patch_artifact_count": min(len(patch_rows), bounded_limit),
-            "patch_artifacts_truncated": len(patch_rows) > bounded_limit,
-            "apply": should_apply,
-            "controller_decision": controller_decision,
-            "deployment_updated_count": deployment_updated_count,
-            "candidate_patch_profile": candidate_summary,
-            "registry_checkpoint_match": checkpoint_match,
-            "script_active": script_active,
-            "rollout": rollout_summary,
-            "crawler_deployment_summary": {
-                "status": getattr(crawler, "status", None),
-                "previous_deployment_status": previous_deployment_status,
-                "current_deployment_status": getattr(crawler, "deployment_status", None),
-                "schedule_status": getattr(crawler, "schedule_status", None),
-                "review_status": getattr(crawler, "review_status", None),
-                "metadata_hash_prefix": _stable_hash_prefix(
-                    json.dumps(getattr(crawler, "metadata_json", None) or {}, sort_keys=True, default=str)
-                ),
-            },
-            "deployment_rollout_policy": {
-                "requires_selector_patch_promoted": True,
-                "requires_registry_metadata_checkpoint": True,
-                "requires_script_registry_active": True,
-                "explicit_apply_required": True,
-                "dry_run_default": True,
-                "changes_crawler_deployment_status": should_apply and deployment_updated_count > 0,
-                "changes_crawler_schedule_status": False,
-                "updates_script_source": False,
-                "starts_worker_process": False,
-                "calls_external_deployer": False,
-                "payload_body_read": False,
-                "raw_selector_returned": False,
-                "raw_script_path_returned": False,
-                "patch_storage_key_returned": False,
-                "raw_url_returned": False,
-            },
-            "limitations": [
-                "single_shot_selector_patch_deployment_rollout_controller",
-                "explicit_apply_required",
-                "requires_registry_metadata_checkpoint",
-                "requires_script_registry_active",
-                "crawler_deployment_status_only",
-                "not_script_source_update",
-                "not_schedule_activation",
-                "not_worker_process_start",
-                "not_external_deployment_system",
-                "not_ab_traffic_router",
-                "not_shadow_payload_replayer",
-                "payload_body_not_read",
-                "raw_selectors_not_returned",
-                "raw_script_path_not_returned",
-                "patch_storage_key_not_returned",
-                "raw_urls_not_returned",
-                "raw_field_values_not_returned",
-            ],
-        }
 
     def selector_patch_schedule_activation_controller(
         self,
@@ -6061,165 +2914,12 @@ class GeneratedSiteCrawlerService:
             field_name="patch_artifact_id",
         )
         bounded_limit = _bounded_limit(limit)
-        if _is_sqlalchemy_session(db):
-            return _removed_selector_patch_schedule_activation_result(
-                site_crawler_id=normalized_crawler_id,
-                patch_artifact_id_filter=normalized_patch_artifact_id,
-                limit=bounded_limit,
-                apply=should_apply,
-            )
-        crawler = (
-            db.query(GeneratedSiteCrawler)
-            .filter(GeneratedSiteCrawler.id == normalized_crawler_id)
-            .one_or_none()
+        return _removed_selector_patch_schedule_activation_result(
+            site_crawler_id=normalized_crawler_id,
+            patch_artifact_id_filter=normalized_patch_artifact_id,
+            limit=bounded_limit,
+            apply=should_apply,
         )
-        if crawler is None:
-            raise LookupError("generated site crawler not found")
-        script = (
-            db.query(CrawlerScript)
-            .filter(CrawlerScript.id == getattr(crawler, "script_id", None))
-            .one_or_none()
-        )
-        if script is None:
-            raise LookupError("crawler script not found")
-        query = (
-            db.query(GeneratedSiteCrawlerSelectorPatchArtifact)
-            .filter(GeneratedSiteCrawlerSelectorPatchArtifact.site_crawler_id == normalized_crawler_id)
-        )
-        if normalized_patch_artifact_id is not None:
-            query = query.filter(GeneratedSiteCrawlerSelectorPatchArtifact.id == normalized_patch_artifact_id)
-        patch_rows = (
-            query.order_by(
-                GeneratedSiteCrawlerSelectorPatchArtifact.promotion_reviewed_at.desc(),
-                GeneratedSiteCrawlerSelectorPatchArtifact.id.desc(),
-            )
-            .limit(bounded_limit + 1)
-            .all()
-        )
-        candidate = _selector_patch_registry_promotion_candidate(patch_rows[:bounded_limit])
-        candidate_summary = (
-            _selector_patch_registry_promotion_summary(candidate, crawler)
-            if candidate is not None
-            else None
-        )
-        checkpoint_match = _selector_patch_registry_checkpoint_matches(crawler, candidate_summary)
-        script_active = (
-            _script_status_value(getattr(script, "status", None)) == ScriptStatus.ACTIVE.value
-            and getattr(script, "is_active", True) is True
-        )
-        deployed = getattr(crawler, "deployment_status", None) == "deployed"
-        previous_schedule_status = _low_cardinality_value(
-            getattr(crawler, "schedule_status", None),
-            fallback="unknown",
-        )
-        controller_decision = "no_promoted_selector_patch"
-        schedule_updated_count = 0
-        activation_summary: dict[str, object] | None = None
-        if candidate_summary is not None:
-            if not checkpoint_match:
-                controller_decision = "registry_checkpoint_required"
-            elif not script_active:
-                controller_decision = "script_registry_activation_required"
-            elif not deployed:
-                controller_decision = "deployment_rollout_required"
-            elif previous_schedule_status == "active":
-                controller_decision = "crawler_schedule_already_active"
-                activation_summary = _selector_patch_schedule_activation_summary(
-                    crawler,
-                    candidate_summary,
-                    previous_schedule_status=previous_schedule_status,
-                    activated=False,
-                )
-            else:
-                controller_decision = "schedule_activation_recommended"
-                activation_summary = _selector_patch_schedule_activation_summary(
-                    crawler,
-                    candidate_summary,
-                    previous_schedule_status=previous_schedule_status,
-                    activated=False,
-                )
-                if should_apply:
-                    activation_summary = _apply_selector_patch_schedule_activation(
-                        crawler,
-                        candidate_summary,
-                        previous_schedule_status=previous_schedule_status,
-                    )
-                    schedule_updated_count = 1
-                    controller_decision = "schedule_activation_applied"
-                    commit = getattr(db, "commit", None)
-                    if callable(commit):
-                        commit()
-        return {
-            "profile": GENERATED_SITE_CRAWLER_SELECTOR_DRIFT_SELECTOR_PATCH_SCHEDULE_ACTIVATION_PROFILE,
-            "source": "selector_patch_rollout_checkpoint_and_generated_site_crawler_schedule_status",
-            "site_crawler_id": normalized_crawler_id,
-            "script_id": getattr(crawler, "script_id", None),
-            "patch_artifact_id_filter": normalized_patch_artifact_id,
-            "limit": bounded_limit,
-            "patch_artifact_count": min(len(patch_rows), bounded_limit),
-            "patch_artifacts_truncated": len(patch_rows) > bounded_limit,
-            "apply": should_apply,
-            "controller_decision": controller_decision,
-            "schedule_updated_count": schedule_updated_count,
-            "candidate_patch_profile": candidate_summary,
-            "registry_checkpoint_match": checkpoint_match,
-            "script_active": script_active,
-            "deployment_status_deployed": deployed,
-            "activation": activation_summary,
-            "crawler_schedule_summary": {
-                "status": getattr(crawler, "status", None),
-                "deployment_status": getattr(crawler, "deployment_status", None),
-                "previous_schedule_status": previous_schedule_status,
-                "current_schedule_status": getattr(crawler, "schedule_status", None),
-                "review_status": getattr(crawler, "review_status", None),
-                "next_due_at": getattr(crawler, "next_due_at", None).isoformat()
-                if isinstance(getattr(crawler, "next_due_at", None), datetime)
-                else None,
-                "metadata_hash_prefix": _stable_hash_prefix(
-                    json.dumps(getattr(crawler, "metadata_json", None) or {}, sort_keys=True, default=str)
-                ),
-            },
-            "schedule_activation_policy": {
-                "requires_selector_patch_promoted": True,
-                "requires_registry_metadata_checkpoint": True,
-                "requires_script_registry_active": True,
-                "requires_deployment_status_deployed": True,
-                "explicit_apply_required": True,
-                "dry_run_default": True,
-                "changes_crawler_schedule_status": should_apply and schedule_updated_count > 0,
-                "enqueues_schedule_request": False,
-                "claims_worker_request": False,
-                "starts_worker_process": False,
-                "executes_crawler": False,
-                "updates_script_source": False,
-                "payload_body_read": False,
-                "raw_selector_returned": False,
-                "raw_script_path_returned": False,
-                "patch_storage_key_returned": False,
-                "raw_url_returned": False,
-            },
-            "limitations": [
-                "single_shot_selector_patch_schedule_activation_controller",
-                "explicit_apply_required",
-                "requires_registry_metadata_checkpoint",
-                "requires_script_registry_active",
-                "requires_deployment_status_deployed",
-                "crawler_schedule_status_only",
-                "not_schedule_request_enqueue",
-                "not_worker_claim",
-                "not_worker_process_start",
-                "not_crawler_execution",
-                "not_external_deployment_system",
-                "not_ab_traffic_router",
-                "not_shadow_payload_replayer",
-                "payload_body_not_read",
-                "raw_selectors_not_returned",
-                "raw_script_path_not_returned",
-                "patch_storage_key_not_returned",
-                "raw_urls_not_returned",
-                "raw_field_values_not_returned",
-            ],
-        }
 
     def selector_patch_schedule_request_enqueue_controller(
         self,
@@ -6239,173 +2939,13 @@ class GeneratedSiteCrawlerService:
         )
         bounded_limit = _bounded_limit(limit)
         enqueue_now = now or datetime.now(UTC)
-        if _is_sqlalchemy_session(db):
-            return _removed_selector_patch_schedule_request_enqueue_result(
-                site_crawler_id=normalized_crawler_id,
-                patch_artifact_id_filter=normalized_patch_artifact_id,
-                limit=bounded_limit,
-                apply=should_apply,
-                requested_at=enqueue_now,
-            )
-        crawler = (
-            db.query(GeneratedSiteCrawler)
-            .filter(GeneratedSiteCrawler.id == normalized_crawler_id)
-            .one_or_none()
+        return _removed_selector_patch_schedule_request_enqueue_result(
+            site_crawler_id=normalized_crawler_id,
+            patch_artifact_id_filter=normalized_patch_artifact_id,
+            limit=bounded_limit,
+            apply=should_apply,
+            requested_at=enqueue_now,
         )
-        if crawler is None:
-            raise LookupError("generated site crawler not found")
-        script = (
-            db.query(CrawlerScript)
-            .filter(CrawlerScript.id == getattr(crawler, "script_id", None))
-            .one_or_none()
-        )
-        if script is None:
-            raise LookupError("crawler script not found")
-        query = (
-            db.query(GeneratedSiteCrawlerSelectorPatchArtifact)
-            .filter(GeneratedSiteCrawlerSelectorPatchArtifact.site_crawler_id == normalized_crawler_id)
-        )
-        if normalized_patch_artifact_id is not None:
-            query = query.filter(GeneratedSiteCrawlerSelectorPatchArtifact.id == normalized_patch_artifact_id)
-        patch_rows = (
-            query.order_by(
-                GeneratedSiteCrawlerSelectorPatchArtifact.promotion_reviewed_at.desc(),
-                GeneratedSiteCrawlerSelectorPatchArtifact.id.desc(),
-            )
-            .limit(bounded_limit + 1)
-            .all()
-        )
-        candidate = _selector_patch_registry_promotion_candidate(patch_rows[:bounded_limit])
-        candidate_summary = (
-            _selector_patch_registry_promotion_summary(candidate, crawler)
-            if candidate is not None
-            else None
-        )
-        checkpoint_match = _selector_patch_registry_checkpoint_matches(crawler, candidate_summary)
-        script_active = (
-            _script_status_value(getattr(script, "status", None)) == ScriptStatus.ACTIVE.value
-            and getattr(script, "is_active", True) is True
-        )
-        run_key = _site_crawler_schedule_run_key(crawler)
-        blockers = _selector_patch_schedule_request_enqueue_blockers(
-            crawler,
-            checkpoint_match=checkpoint_match,
-            script_active=script_active,
-            candidate_summary=candidate_summary,
-            now=enqueue_now,
-        )
-        existing = None
-        if not blockers:
-            existing = (
-                db.query(GeneratedCrawlerAutomationRequest)
-                .filter(GeneratedCrawlerAutomationRequest.run_key == run_key)
-                .one_or_none()
-            )
-        controller_decision = "schedule_request_enqueue_blocked"
-        request_status = "blocked"
-        inserted_request_count = 0
-        already_recorded_request_count = 0
-        row = None
-        if candidate_summary is None:
-            controller_decision = "no_promoted_selector_patch"
-        elif blockers:
-            controller_decision = "schedule_request_enqueue_blocked"
-        elif existing is not None:
-            controller_decision = "schedule_request_already_recorded"
-            request_status = "already_recorded"
-            already_recorded_request_count = 1
-            row = existing
-        else:
-            controller_decision = "schedule_request_enqueue_recommended"
-            request_status = "would_insert"
-            if should_apply:
-                row = GeneratedCrawlerAutomationRequest(
-                    run_key=run_key,
-                    script_id=_required_positive_int(getattr(crawler, "script_id", None), field_name="script_id"),
-                    latest_run_id=_optional_positive_int(getattr(crawler, "latest_run_id", None), field_name="latest_run_id"),
-                    automation_kind="schedule",
-                    automation_status="site_crawler_schedule_due",
-                    deployment_status=_optional_text(
-                        getattr(crawler, "deployment_status", None),
-                        field_name="deployment_status",
-                        max_length=64,
-                    )
-                    or "unknown",
-                    trigger="selector_patch_schedule_activation_next_due_at",
-                    request_status="pending",
-                    request_json=_site_crawler_schedule_request_json(
-                        crawler=crawler,
-                        run_key=run_key,
-                        requested_at=enqueue_now,
-                    ),
-                )
-                db.add(row)
-                flush = getattr(db, "flush", None)
-                if callable(flush):
-                    flush()
-                inserted_request_count = 1
-                request_status = "inserted"
-                controller_decision = "schedule_request_enqueued"
-                commit = getattr(db, "commit", None)
-                if callable(commit):
-                    commit()
-        return {
-            "profile": GENERATED_SITE_CRAWLER_SELECTOR_DRIFT_SELECTOR_PATCH_SCHEDULE_REQUEST_ENQUEUE_PROFILE,
-            "source": "selector_patch_schedule_activation_and_generated_crawler_automation_requests",
-            "site_crawler_id": normalized_crawler_id,
-            "script_id": getattr(crawler, "script_id", None),
-            "patch_artifact_id_filter": normalized_patch_artifact_id,
-            "limit": bounded_limit,
-            "patch_artifact_count": min(len(patch_rows), bounded_limit),
-            "patch_artifacts_truncated": len(patch_rows) > bounded_limit,
-            "apply": should_apply,
-            "controller_decision": controller_decision,
-            "inserted_request_count": inserted_request_count,
-            "already_recorded_request_count": already_recorded_request_count,
-            "candidate_patch_profile": candidate_summary,
-            "registry_checkpoint_match": checkpoint_match,
-            "script_active": script_active,
-            "blockers": blockers,
-            "request": _serialize_site_crawler_schedule_request(
-                crawler=crawler,
-                request=row,
-                request_status=request_status,
-                blockers=blockers,
-            ),
-            "schedule_request_enqueue_policy": {
-                "requires_selector_patch_promoted": True,
-                "requires_registry_metadata_checkpoint": True,
-                "requires_script_registry_active": True,
-                "requires_deployment_status_deployed": True,
-                "requires_schedule_status_active": True,
-                "requires_next_due_at_lte_now": True,
-                "explicit_apply_required": True,
-                "dry_run_default": True,
-                "creates_automation_request": should_apply and inserted_request_count > 0,
-                "claims_worker_request": False,
-                "starts_worker_process": False,
-                "executes_crawler": False,
-                "advances_next_due_at": False,
-                "raw_urls_returned": False,
-                "raw_selector_returned": False,
-                "patch_storage_key_returned": False,
-            },
-            "limitations": [
-                "single_shot_selector_patch_schedule_request_enqueue_controller",
-                "explicit_apply_required",
-                "requires_schedule_status_active",
-                "requires_next_due_at_lte_now",
-                "automation_request_enqueue_only",
-                "not_worker_claim",
-                "not_worker_process_start",
-                "not_crawler_execution",
-                "not_cursor_advancement",
-                "raw_selectors_not_returned",
-                "patch_storage_key_not_returned",
-                "raw_urls_not_returned",
-                "raw_field_values_not_returned",
-            ],
-        }
 
     def rollback_selector_drift_selector_patch_artifact(
         self,
@@ -6421,122 +2961,11 @@ class GeneratedSiteCrawlerService:
         )
         normalized_reviewer = _required_text(reviewer_id, field_name="reviewer_id", max_length=255)
         normalized_reason = _optional_text(rollback_reason, field_name="rollback_reason", max_length=1000)
-        if _is_sqlalchemy_session(db):
-            return {
-                "profile": GENERATED_SITE_CRAWLER_SELECTOR_DRIFT_SELECTOR_PATCH_ROLLBACK_PROFILE,
-                "source": "removed_generated_site_crawler_selector_patch_artifact_ledger",
-                "patch_artifact_id": normalized_patch_artifact_id,
-                "materialization_request_id": None,
-                "proposal_id": None,
-                "approval_id": None,
-                "trial_id": None,
-                "request_id": None,
-                "site_crawler_id": None,
-                "generated_run_id": None,
-                "patch_status": "skipped_removed_ledger",
-                "rollback_status": "skipped_removed_ledger",
-                "rollback": None,
-                "patch_artifact_profile": None,
-                "reviewer_id_hash_prefix": _plain_hash_prefix(normalized_reviewer),
-                "rollback_reason_recorded": normalized_reason is not None,
-                "ledger_table": None,
-                "removed_table": "generated_site_crawler_selector_patch_artifacts",
-                "removed_ledger_table_query": False,
-                "rollback_policy": {
-                    "requires_applied_selector_patch": True,
-                    "requires_private_previous_schema_snapshot": True,
-                    "requires_current_schema_hash_match": True,
-                    "crawler_field_schema_restored": False,
-                    "reviewer_id_returned": False,
-                    "rollback_reason_returned": False,
-                    "raw_selector_returned": False,
-                    "raw_selector_patch_artifact_returned": False,
-                    "patch_storage_key_returned": False,
-                    "removed_ledger_table_query": False,
-                },
-                "limitations": [
-                    "generated_site_crawler_selector_patch_artifact_ledger_removed",
-                    "selector_patch_rollback_skipped",
-                    "manual_reviewer_required",
-                    "reviewer_id_not_returned",
-                    "rollback_reason_not_returned",
-                    "raw_selectors_not_returned",
-                    "raw_selector_patch_artifact_not_returned",
-                    "patch_storage_key_not_returned",
-                    "raw_field_values_not_returned",
-                    "raw_dom_not_returned",
-                    "raw_urls_not_returned",
-                ],
-            }
-        row = (
-            db.query(GeneratedSiteCrawlerSelectorPatchArtifact)
-            .filter(GeneratedSiteCrawlerSelectorPatchArtifact.id == normalized_patch_artifact_id)
-            .one_or_none()
-        )
-        if row is None:
-            raise LookupError("selector patch artifact not found")
-        crawler = (
-            db.query(GeneratedSiteCrawler)
-            .filter(GeneratedSiteCrawler.id == getattr(row, "site_crawler_id", None))
-            .one_or_none()
-        )
-        if crawler is None:
-            raise LookupError("generated site crawler not found")
-        rollback = _rollback_selector_patch_application(
-            row,
-            crawler,
+        return _removed_selector_patch_rollback_result(
+            patch_artifact_id=normalized_patch_artifact_id,
             reviewer_id=normalized_reviewer,
             rollback_reason=normalized_reason,
         )
-        row.rollback_status = str(rollback["rollback_status"])
-        row.rolled_back_at = datetime.now(UTC)
-        row.rollback_json = rollback
-        if rollback["rollback_status"] == "rolled_back_selector_patch":
-            row.patch_status = "selector_patch_rolled_back"
-        commit = getattr(db, "commit", None)
-        if callable(commit):
-            commit()
-        return {
-            "profile": GENERATED_SITE_CRAWLER_SELECTOR_DRIFT_SELECTOR_PATCH_ROLLBACK_PROFILE,
-            "source": "generated_site_crawler_selector_patch_artifacts",
-            "patch_artifact_id": normalized_patch_artifact_id,
-            "materialization_request_id": getattr(row, "materialization_request_id", None),
-            "proposal_id": getattr(row, "proposal_id", None),
-            "approval_id": getattr(row, "approval_id", None),
-            "trial_id": getattr(row, "trial_id", None),
-            "request_id": getattr(row, "request_id", None),
-            "site_crawler_id": getattr(row, "site_crawler_id", None),
-            "generated_run_id": getattr(row, "generated_run_id", None),
-            "patch_status": getattr(row, "patch_status", None),
-            "rollback_status": getattr(row, "rollback_status", None),
-            "rollback": rollback,
-            "patch_artifact_profile": _serialize_selector_patch_artifact_row(row),
-            "rollback_policy": {
-                "requires_applied_selector_patch": True,
-                "requires_private_previous_schema_snapshot": True,
-                "requires_current_schema_hash_match": True,
-                "crawler_field_schema_restored": rollback["rollback_status"] == "rolled_back_selector_patch",
-                "reviewer_id_returned": False,
-                "rollback_reason_returned": False,
-                "raw_selector_returned": False,
-                "raw_selector_patch_artifact_returned": False,
-                "patch_storage_key_returned": False,
-            },
-            "limitations": [
-                "selector_patch_rollback_gate_only",
-                "manual_reviewer_required",
-                "single_crawler_schema_restore",
-                "not_automatic_health_triggered_rollback",
-                "reviewer_id_not_returned",
-                "rollback_reason_not_returned",
-                "raw_selectors_not_returned",
-                "raw_selector_patch_artifact_not_returned",
-                "patch_storage_key_not_returned",
-                "raw_field_values_not_returned",
-                "raw_dom_not_returned",
-                "raw_urls_not_returned",
-            ],
-        }
 
     def selector_patch_health_rollback_controller(
         self,
@@ -6555,105 +2984,13 @@ class GeneratedSiteCrawlerService:
             if generated_run_id is not None
             else None
         )
-        if _is_sqlalchemy_session(db):
-            return _removed_selector_patch_health_rollback_result(
-                site_crawler_id=normalized_crawler_id,
-                generated_run_id_filter=normalized_run_id,
-                limit=bounded_limit,
-                apply=bool(apply),
-                min_payload_count=min_payload_count,
-            )
-        crawler = (
-            db.query(GeneratedSiteCrawler)
-            .filter(GeneratedSiteCrawler.id == normalized_crawler_id)
-            .one_or_none()
-        )
-        if crawler is None:
-            raise LookupError("generated site crawler not found")
-        quality_alert = self.payload_quality_alert_profile(
-            db,
-            limit=bounded_limit,
+        return _removed_selector_patch_health_rollback_result(
             site_crawler_id=normalized_crawler_id,
-            generated_run_id=normalized_run_id,
+            generated_run_id_filter=normalized_run_id,
+            limit=bounded_limit,
+            apply=bool(apply),
             min_payload_count=min_payload_count,
         )
-        patch_rows = (
-            db.query(GeneratedSiteCrawlerSelectorPatchArtifact)
-            .filter(GeneratedSiteCrawlerSelectorPatchArtifact.site_crawler_id == normalized_crawler_id)
-            .all()
-        )
-        candidate = _selector_patch_health_rollback_candidate_row(patch_rows)
-        decision = _selector_patch_health_rollback_decision(
-            quality_alert,
-            candidate=candidate,
-            apply=bool(apply),
-        )
-        rollback: dict[str, object] | None = None
-        if decision["controller_decision"] == "rollback_applied" and candidate is not None:
-            rollback = _rollback_selector_patch_application(
-                candidate,
-                crawler,
-                reviewer_id="selector-patch-health-rollback-controller",
-                rollback_reason=str(decision["rollback_reason"]),
-            )
-            candidate.rollback_status = str(rollback["rollback_status"])
-            candidate.rolled_back_at = datetime.now(UTC)
-            candidate.rollback_json = rollback
-            if rollback["rollback_status"] == "rolled_back_selector_patch":
-                candidate.patch_status = "selector_patch_rolled_back"
-            else:
-                decision["controller_decision"] = "rollback_blocked"
-                decision["findings"] = [*list(decision.get("findings", [])), *list(rollback.get("findings", []))]
-        commit = getattr(db, "commit", None)
-        if callable(commit) and bool(apply):
-            commit()
-        return {
-            "profile": GENERATED_SITE_CRAWLER_SELECTOR_DRIFT_SELECTOR_PATCH_HEALTH_ROLLBACK_PROFILE,
-            "source": "generated_site_crawler_payload_quality_alert_profile",
-            "site_crawler_id": normalized_crawler_id,
-            "generated_run_id_filter": normalized_run_id,
-            "limit": bounded_limit,
-            "apply": bool(apply),
-            "quality_alert_status": quality_alert.get("alert_status"),
-            "quality_alert_counts": quality_alert.get("alert_counts"),
-            "quality_alerts": quality_alert.get("alerts"),
-            "controller_decision": decision["controller_decision"],
-            "recommended_action": decision["recommended_action"],
-            "rollback_reason_hash_prefix": _stable_hash_prefix(str(decision["rollback_reason"])),
-            "findings": decision["findings"],
-            "candidate_patch_artifact_profile": (
-                _serialize_selector_patch_artifact_row(candidate) if candidate is not None else None
-            ),
-            "rollback": rollback,
-            "controller_policy": {
-                "quality_signal_source": "bounded_recent_payload_quality_alert_profile",
-                "critical_alert_required": True,
-                "explicit_apply_required": True,
-                "current_schema_hash_guard": True,
-                "private_previous_schema_snapshot_required": True,
-                "crawler_field_schema_restored": (
-                    rollback is not None and rollback.get("rollback_status") == "rolled_back_selector_patch"
-                ),
-                "payload_body_read": False,
-                "raw_selector_returned": False,
-                "raw_field_value_returned": False,
-                "raw_url_returned": False,
-                "patch_storage_key_returned": False,
-            },
-            "limitations": [
-                "single_crawler_selector_patch_health_rollback_controller",
-                "bounded_recent_payload_quality_signal",
-                "explicit_apply_required",
-                "not_long_term_ab_test",
-                "not_shadow_traffic_holdout",
-                "not_llm_repair_executor",
-                "payload_body_not_read",
-                "raw_selectors_not_returned",
-                "raw_field_values_not_returned",
-                "raw_urls_not_returned",
-                "patch_storage_key_not_returned",
-            ],
-        }
 
     def review_site_crawler(
         self,
@@ -7646,10 +3983,9 @@ class GeneratedSiteCrawlerService:
     ) -> dict[str, object]:
         normalized_worker_id = _required_text(worker_id, field_name="worker_id", max_length=255)
         normalized_crawler_id = _optional_positive_int(crawler_id, field_name="crawler_id")
-        if isinstance(visibility_timeout_seconds, bool) or not 1 <= visibility_timeout_seconds <= 3600:
-            raise ValueError("visibility_timeout_seconds must be between 1 and 3600")
+        timeout_seconds = _validate_work_queue_visibility_timeout_seconds(visibility_timeout_seconds)
         claim_now = now or datetime.now(UTC)
-        lease_expires_at = claim_now + timedelta(seconds=visibility_timeout_seconds)
+        lease_expires_at = _work_queue_claim_expires_at(claim_now, timeout_seconds)
         query = (
             db.query(GeneratedSiteCrawlerPayloadExtractionWorkItem)
             .filter(GeneratedSiteCrawlerPayloadExtractionWorkItem.status == "pending")
@@ -7676,13 +4012,12 @@ class GeneratedSiteCrawlerService:
                 claim_token_hash_prefix=None,
                 claimed_at=claim_now,
                 lease_expires_at=lease_expires_at,
-                visibility_timeout_seconds=visibility_timeout_seconds,
+                visibility_timeout_seconds=timeout_seconds,
             )
-        claim_token = secrets.token_urlsafe(32)
-        claim_token_hash = hashlib.sha256(claim_token.encode("utf-8")).hexdigest()
+        claim_token = _issue_work_queue_claim_token()
         row.status = "claimed"
         row.claimed_by = normalized_worker_id
-        row.claim_token_hash = claim_token_hash
+        row.claim_token_hash = claim_token.token_hash
         row.lease_expires_at = lease_expires_at
         row.attempt_count = int(getattr(row, "attempt_count", 0) or 0) + 1
         row.work_item_json = {
@@ -7690,7 +4025,7 @@ class GeneratedSiteCrawlerService:
             "active_claim": {
                 "profile": "generated-site-crawler-payload-extraction-work-item-claim-v1",
                 "worker_id_hash_prefix": _stable_hash_prefix(normalized_worker_id),
-                "claim_token_hash_prefix": claim_token_hash[:16],
+                "claim_token_hash_prefix": claim_token.token_hash_prefix,
                 "claimed_at": claim_now.isoformat(),
                 "lease_expires_at": lease_expires_at.isoformat(),
                 "claim_token_returned_once": True,
@@ -7703,11 +4038,11 @@ class GeneratedSiteCrawlerService:
             row=row,
             claim_next_result="claimed",
             worker_id=normalized_worker_id,
-            claim_token=claim_token,
-            claim_token_hash_prefix=claim_token_hash[:16],
+            claim_token=claim_token.token,
+            claim_token_hash_prefix=claim_token.token_hash_prefix,
             claimed_at=claim_now,
             lease_expires_at=lease_expires_at,
-            visibility_timeout_seconds=visibility_timeout_seconds,
+            visibility_timeout_seconds=timeout_seconds,
         )
 
     def complete_payload_extraction_work_item(
@@ -7728,8 +4063,7 @@ class GeneratedSiteCrawlerService:
         normalized_status = _required_text(completion_status, field_name="completion_status", max_length=32)
         if normalized_status not in {"completed", "failed", "retry"}:
             raise ValueError("completion_status must be completed, failed, or retry")
-        if isinstance(retry_delay_seconds, bool) or not 0 <= retry_delay_seconds <= 86_400:
-            raise ValueError("retry_delay_seconds must be between 0 and 86400")
+        retry_delay_seconds = _validate_work_queue_retry_delay_seconds(retry_delay_seconds)
         complete_now = now or datetime.now(UTC)
         row = (
             db.query(GeneratedSiteCrawlerPayloadExtractionWorkItem)
@@ -7751,7 +4085,7 @@ class GeneratedSiteCrawlerService:
             claim_token=normalized_claim_token,
             now=complete_now,
         )
-        claim_token_hash_prefix = _plain_hash_prefix(getattr(row, "claim_token_hash", None))
+        claim_token_hash_prefix = _work_queue_claim_token_hash_prefix_from_hash(getattr(row, "claim_token_hash", None))
         if guard_status != "active":
             return _payload_extraction_work_item_completion_response(
                 row=row,
@@ -7789,7 +4123,7 @@ class GeneratedSiteCrawlerService:
                 completion_result = "failed"
             else:
                 row.status = "pending"
-                row.next_attempt_at = complete_now + timedelta(seconds=retry_delay_seconds)
+                row.next_attempt_at = _work_queue_retry_due_at(complete_now, retry_delay_seconds)
                 row.last_result_status = str(summary.get("result_status") or "retry_scheduled")
                 row.last_error_kind = _optional_low_cardinality_token(
                     summary.get("error_kind"),
@@ -7862,7 +4196,7 @@ class GeneratedSiteCrawlerService:
                 progress_summary=compact_progress,
                 claim_token_hash_prefix=None,
             )
-        claim_token_hash_prefix = _plain_hash_prefix(getattr(row, "claim_token_hash", None))
+        claim_token_hash_prefix = _work_queue_claim_token_hash_prefix_from_hash(getattr(row, "claim_token_hash", None))
         guard_status = _payload_extraction_work_item_claim_guard(
             row,
             worker_id=normalized_worker_id,
@@ -7924,9 +4258,9 @@ class GeneratedSiteCrawlerService:
         normalized_work_item_id = _required_positive_int(work_item_id, field_name="work_item_id")
         normalized_worker_id = _required_text(worker_id, field_name="worker_id", max_length=255)
         normalized_claim_token = _required_text(claim_token, field_name="claim_token", max_length=512)
-        timeout_seconds = _bounded_visibility_timeout_seconds(visibility_timeout_seconds)
+        timeout_seconds = _validate_work_queue_visibility_timeout_seconds(visibility_timeout_seconds)
         renewed_at = now or datetime.now(UTC)
-        next_lease_expires_at = renewed_at + timedelta(seconds=timeout_seconds)
+        next_lease_expires_at = _work_queue_claim_expires_at(renewed_at, timeout_seconds)
         row = (
             db.query(GeneratedSiteCrawlerPayloadExtractionWorkItem)
             .filter(GeneratedSiteCrawlerPayloadExtractionWorkItem.id == normalized_work_item_id)
@@ -7943,7 +4277,7 @@ class GeneratedSiteCrawlerService:
                 lease_expires_at=None,
                 claim_token_hash_prefix=None,
             )
-        claim_token_hash_prefix = _plain_hash_prefix(getattr(row, "claim_token_hash", None))
+        claim_token_hash_prefix = _work_queue_claim_token_hash_prefix_from_hash(getattr(row, "claim_token_hash", None))
         guard_status = _payload_extraction_work_item_claim_guard(
             row,
             worker_id=normalized_worker_id,
@@ -8112,8 +4446,7 @@ class GeneratedSiteCrawlerService:
         now: datetime | None = None,
     ) -> dict[str, object]:
         bounded_limit = _bounded_limit(limit)
-        if isinstance(retry_delay_seconds, bool) or not 0 <= retry_delay_seconds <= 86_400:
-            raise ValueError("retry_delay_seconds must be between 0 and 86400")
+        retry_delay_seconds = _validate_work_queue_retry_delay_seconds(retry_delay_seconds)
         reclaim_now = now or datetime.now(UTC)
         rows = list(
             db.query(GeneratedSiteCrawlerPayloadExtractionWorkItem)
@@ -8140,7 +4473,7 @@ class GeneratedSiteCrawlerService:
                 if isinstance(lease_expires_at, datetime)
                 else None
             )
-            claim_hash_prefix = _plain_hash_prefix(getattr(row, "claim_token_hash", None))
+            claim_hash_prefix = _work_queue_claim_token_hash_prefix_from_hash(getattr(row, "claim_token_hash", None))
             if attempt_count >= max_attempts:
                 row.status = "failed"
                 row.last_result_status = "lease_expired_dead_lettered"
@@ -8149,7 +4482,7 @@ class GeneratedSiteCrawlerService:
                 dead_lettered_count += 1
             else:
                 row.status = "pending"
-                row.next_attempt_at = reclaim_now + timedelta(seconds=retry_delay_seconds)
+                row.next_attempt_at = _work_queue_retry_due_at(reclaim_now, retry_delay_seconds)
                 row.last_result_status = "lease_expired_reclaimed"
                 row.last_error_kind = "LeaseExpired"
                 reclaim_result = "reclaimed"
@@ -8532,8 +4865,7 @@ class GeneratedSiteCrawlerService:
         normalized_claim_token = _required_text(claim_token, field_name="claim_token", max_length=512)
         source_byte_limit = _bounded_frontier_payload_extraction_source_bytes(max_source_bytes)
         text_char_limit = _bounded_frontier_payload_extraction_text_chars(max_text_chars)
-        if isinstance(retry_delay_seconds, bool) or not 0 <= retry_delay_seconds <= 86_400:
-            raise ValueError("retry_delay_seconds must be between 0 and 86400")
+        retry_delay_seconds = _validate_work_queue_retry_delay_seconds(retry_delay_seconds)
         process_now = now or datetime.now(UTC)
         row = (
             db.query(GeneratedSiteCrawlerPayloadExtractionWorkItem)
@@ -8785,9 +5117,9 @@ class GeneratedSiteCrawlerService:
         now: datetime | None = None,
     ) -> dict[str, object]:
         normalized_worker_id = _required_worker_id(worker_id)
-        timeout_seconds = _bounded_visibility_timeout_seconds(visibility_timeout_seconds)
+        timeout_seconds = _validate_work_queue_visibility_timeout_seconds(visibility_timeout_seconds)
         tick_at = _normalize_datetime(now or datetime.now(UTC))
-        claim_expires_at = tick_at + timedelta(seconds=timeout_seconds)
+        claim_expires_at = _work_queue_claim_expires_at(tick_at, timeout_seconds)
 
         query = (
             db.query(GeneratedCrawlerAutomationRequest)
@@ -8846,16 +5178,14 @@ class GeneratedSiteCrawlerService:
             except Exception:
                 run = None
         blockers = _site_crawler_schedule_worker_blockers(request=request, crawler=crawler, run=run)
-        claim_token = secrets.token_urlsafe(32)
-        claim_token_hash = hashlib.sha256(claim_token.encode("utf-8")).hexdigest()
-        claim_token_hash_prefix = claim_token_hash[:16]
+        claim_token = _issue_work_queue_claim_token()
         claim_count = _non_negative_int(getattr(request, "claim_count", None)) + 1
         request.request_status = "claimed"
         request.claimed_by_worker = normalized_worker_id
         request.claimed_at = tick_at
         request.claim_expires_at = claim_expires_at
-        request.claim_token_hash = claim_token_hash
-        request.claim_token_hash_prefix = claim_token_hash_prefix
+        request.claim_token_hash = claim_token.token_hash
+        request.claim_token_hash_prefix = claim_token.token_hash_prefix
         request.claim_count = claim_count
         request.claim_json = {
             "profile": "generated-site-crawler-schedule-worker-tick-claim-metadata-v1",
@@ -8863,7 +5193,7 @@ class GeneratedSiteCrawlerService:
             "claimed_at": tick_at.isoformat(),
             "claim_expires_at": claim_expires_at.isoformat(),
             "visibility_timeout_seconds": timeout_seconds,
-            "claim_token_hash_prefix": claim_token_hash_prefix,
+            "claim_token_hash_prefix": claim_token.token_hash_prefix,
             "claim_count": claim_count,
             "site_crawler_id": crawler_id,
             "plan_status": "blocked" if blockers else "ready",
@@ -8888,8 +5218,8 @@ class GeneratedSiteCrawlerService:
             visibility_timeout_seconds=timeout_seconds,
             claimed_at=tick_at,
             claim_expires_at=claim_expires_at,
-            claim_token=claim_token,
-            claim_token_hash_prefix=claim_token_hash_prefix,
+            claim_token=claim_token.token,
+            claim_token_hash_prefix=claim_token.token_hash_prefix,
             blockers=blockers,
             skipped_request_profiles=skipped_request_profiles,
         )
@@ -9037,31 +5367,6 @@ class GeneratedSiteCrawlerService:
         if (
             storage_decision == "stored"
             and duplicate_payload is None
-            and storage_policy.get("similarity_storage_skip_enabled") is True
-        ):
-            similarity_match = _existing_similar_payload_for_write(
-                db,
-                site_crawler_id=site_crawler_id,
-                payload_bytes=payload_bytes,
-                content_type=normalized_content_type,
-                storage_policy=storage_policy,
-            )
-            if similarity_match is not None:
-                duplicate_payload, similarity_evidence = similarity_match
-                storage_decision = "skipped"
-                if getattr(duplicate_payload, "site_crawler_id", None) == site_crawler_id:
-                    decision_reason = "verified_similarity_match"
-                    near_duplicate_decision = "skipped_verified_similarity"
-                else:
-                    decision_reason = "cross_crawler_similarity_match"
-                    near_duplicate_decision = "skipped_cross_crawler_similarity"
-                normalized_provenance = {
-                    **(normalized_provenance or {}),
-                    "similarity_storage_gate": similarity_evidence,
-                }
-        if (
-            storage_decision == "stored"
-            and duplicate_payload is None
             and storage_policy.get("field_similarity_storage_skip_enabled") is True
         ):
             field_similarity_match = _existing_field_similar_payload_for_write(
@@ -9146,14 +5451,6 @@ class GeneratedSiteCrawlerService:
         if callable(flush):
             flush()
         lsh_band_count = 0
-        if storage_decision == "stored" and storage_policy.get("minhash_lsh_index_enabled") is True:
-            lsh_band_count = _record_payload_lsh_bands(
-                db,
-                row=row,
-                payload_bytes=payload_bytes,
-                content_type=normalized_content_type,
-                storage_policy=storage_policy,
-            )
         commit = getattr(db, "commit", None)
         if callable(commit):
             commit()
@@ -9528,7 +5825,7 @@ def serialize_generated_site_crawler_payload(
             "payload_body_not_returned",
             "compact_provenance_only",
             "exact_normalized_signature_only",
-            "minhash_lsh_index_writer_only",
+            "minhash_lsh_index_removed",
             "not_payload_schema_migration",
             "not_near_duplicate_index_runtime",
             "not_crawler_executor",
@@ -9772,140 +6069,6 @@ def _serialize_payload_pressure_row(row: GeneratedSiteCrawlerPayload) -> dict[st
     }
 
 
-def _serialize_lsh_candidate_pair(
-    row: GeneratedSiteCrawlerPayloadLshBand,
-    candidate: GeneratedSiteCrawlerPayloadLshBand,
-    *,
-    same_crawler: bool,
-) -> dict[str, object]:
-    return {
-        "payload_id": getattr(row, "payload_id", None),
-        "candidate_payload_id": getattr(candidate, "payload_id", None),
-        "site_crawler_id": getattr(row, "site_crawler_id", None),
-        "candidate_site_crawler_id": getattr(candidate, "site_crawler_id", None),
-        "generated_run_id": getattr(row, "generated_run_id", None),
-        "candidate_generated_run_id": getattr(candidate, "generated_run_id", None),
-        "same_crawler": same_crawler,
-        "band_index": getattr(row, "band_index", None),
-        "band_hash_prefix": _plain_hash_prefix(getattr(row, "band_hash", None)),
-        "content_signature_prefix": _digest_prefix(getattr(row, "content_signature", None)),
-        "candidate_content_signature_prefix": _digest_prefix(getattr(candidate, "content_signature", None)),
-        "shingle_count_bucket": _count_bucket(getattr(row, "shingle_count", None)),
-        "candidate_shingle_count_bucket": _count_bucket(getattr(candidate, "shingle_count", None)),
-        "minhash_permutation_count": getattr(row, "minhash_permutation_count", None),
-        "lsh_band_count": getattr(row, "lsh_band_count", None),
-        "candidate_generation_only": True,
-        "payload_storage_key_returned": False,
-        "raw_payload_returned": False,
-    }
-
-
-def _verify_lsh_candidate_payload_similarity(
-    db: Session,
-    *,
-    get_bytes,
-    candidate: dict[str, object],
-    max_payload_bytes: int,
-) -> dict[str, object]:
-    payload_id = _optional_positive_int(candidate.get("payload_id"), field_name="payload_id")
-    candidate_payload_id = _optional_positive_int(
-        candidate.get("candidate_payload_id"),
-        field_name="candidate_payload_id",
-    )
-    base_profile = {
-        "payload_id": payload_id,
-        "candidate_payload_id": candidate_payload_id,
-        "site_crawler_id": candidate.get("site_crawler_id"),
-        "candidate_site_crawler_id": candidate.get("candidate_site_crawler_id"),
-        "same_crawler": bool(candidate.get("same_crawler")),
-        "shared_lsh_band_count": candidate.get("shared_lsh_band_count"),
-        "lsh_band_overlap_ratio": candidate.get("lsh_band_overlap_ratio"),
-        "lsh_band_overlap_ratio_bucket": candidate.get("lsh_band_overlap_ratio_bucket"),
-        "candidate_strength_bucket": candidate.get("candidate_strength_bucket"),
-        "candidate_review_status": candidate.get("candidate_review_status"),
-        "payload_storage_key_returned": False,
-        "payload_body_returned": False,
-        "candidate_verification_evidence_only": True,
-    }
-    if payload_id is None or candidate_payload_id is None:
-        return {
-            **base_profile,
-            "verification_status": "invalid_candidate_payload_id",
-            "similarity_score": None,
-            "similarity_bucket": "unknown",
-            "payload_read_count": 0,
-            "payload_read_bytes": 0,
-        }
-    payload_row = _payload_row_by_id(db, payload_id)
-    candidate_row = _payload_row_by_id(db, candidate_payload_id)
-    blocker = _payload_similarity_read_blocker(
-        payload_row=payload_row,
-        candidate_row=candidate_row,
-        max_payload_bytes=max_payload_bytes,
-    )
-    if blocker is not None:
-        return {
-            **base_profile,
-            "verification_status": blocker,
-            "similarity_score": None,
-            "similarity_bucket": "unknown",
-            "payload_digest_prefix": _digest_prefix(getattr(payload_row, "payload_digest", None)),
-            "candidate_payload_digest_prefix": _digest_prefix(getattr(candidate_row, "payload_digest", None)),
-            "payload_size_bucket": _count_bucket(getattr(payload_row, "payload_size_bytes", None)),
-            "candidate_payload_size_bucket": _count_bucket(getattr(candidate_row, "payload_size_bytes", None)),
-            "payload_read_count": 0,
-            "payload_read_bytes": 0,
-        }
-    payload_key = str(getattr(payload_row, "payload_storage_key"))
-    candidate_key = str(getattr(candidate_row, "payload_storage_key"))
-    try:
-        payload_bytes = get_bytes(payload_key)
-        candidate_bytes = get_bytes(candidate_key)
-    except Exception:
-        return {
-            **base_profile,
-            "verification_status": "payload_read_failed",
-            "similarity_score": None,
-            "similarity_bucket": "unknown",
-            "payload_digest_prefix": _digest_prefix(getattr(payload_row, "payload_digest", None)),
-            "candidate_payload_digest_prefix": _digest_prefix(getattr(candidate_row, "payload_digest", None)),
-            "payload_read_count": 0,
-            "payload_read_bytes": 0,
-        }
-    if len(payload_bytes) > max_payload_bytes or len(candidate_bytes) > max_payload_bytes:
-        return {
-            **base_profile,
-            "verification_status": "payload_read_exceeded_max_bytes",
-            "similarity_score": None,
-            "similarity_bucket": "unknown",
-            "payload_digest_prefix": _digest_prefix(getattr(payload_row, "payload_digest", None)),
-            "candidate_payload_digest_prefix": _digest_prefix(getattr(candidate_row, "payload_digest", None)),
-            "payload_read_count": 2,
-            "payload_read_bytes": len(payload_bytes) + len(candidate_bytes),
-        }
-    similarity_score = _payload_shingle_jaccard_similarity(
-        payload_bytes,
-        candidate_bytes,
-        content_type=str(getattr(payload_row, "payload_content_type", "") or "application/octet-stream"),
-        candidate_content_type=str(
-            getattr(candidate_row, "payload_content_type", "") or "application/octet-stream"
-        ),
-    )
-    similarity_bucket = _similarity_score_bucket(similarity_score)
-    return {
-        **base_profile,
-        "verification_status": _payload_similarity_verification_status(similarity_score),
-        "similarity_score": similarity_score,
-        "similarity_bucket": similarity_bucket,
-        "payload_digest_prefix": _digest_prefix(getattr(payload_row, "payload_digest", None)),
-        "candidate_payload_digest_prefix": _digest_prefix(getattr(candidate_row, "payload_digest", None)),
-        "payload_size_bucket": _count_bucket(getattr(payload_row, "payload_size_bytes", None)),
-        "candidate_payload_size_bucket": _count_bucket(getattr(candidate_row, "payload_size_bytes", None)),
-        "payload_read_count": 2,
-        "payload_read_bytes": len(payload_bytes) + len(candidate_bytes),
-    }
-
-
 def _payload_minimized_field_evidence_rows(row: GeneratedSiteCrawlerPayload) -> list[dict[str, object]]:
     provenance = getattr(row, "provenance_json", None)
     if not isinstance(provenance, dict):
@@ -10036,136 +6199,6 @@ def _bounded_min_shared_field_digest_count(value: int) -> int:
     if value > 50:
         raise ValueError("min_shared_field_digest_count must be <= 50")
     return value
-
-
-def _similarity_verification_row_from_profile(
-    profile: dict[str, object],
-    *,
-    source_profile: str,
-    max_payload_bytes: int,
-) -> GeneratedSiteCrawlerPayloadSimilarityVerification | None:
-    payload_id = _optional_positive_int(profile.get("payload_id"), field_name="payload_id")
-    candidate_payload_id = _optional_positive_int(
-        profile.get("candidate_payload_id"),
-        field_name="candidate_payload_id",
-    )
-    if payload_id is None or candidate_payload_id is None:
-        return None
-    verification_key = _similarity_verification_key(
-        payload_id=payload_id,
-        candidate_payload_id=candidate_payload_id,
-        source_profile=source_profile,
-        max_payload_bytes=max_payload_bytes,
-    )
-    evidence = {
-        "profile": "generated-site-crawler-payload-similarity-verification-evidence-v1",
-        "source_profile": source_profile,
-        "similarity_algorithm": "normalized-token-shingle-jaccard-v1",
-        "payload_digest_prefix": profile.get("payload_digest_prefix"),
-        "candidate_payload_digest_prefix": profile.get("candidate_payload_digest_prefix"),
-        "payload_size_bucket": profile.get("payload_size_bucket"),
-        "candidate_payload_size_bucket": profile.get("candidate_payload_size_bucket"),
-        "lsh_band_overlap_ratio_bucket": profile.get("lsh_band_overlap_ratio_bucket"),
-        "candidate_strength_bucket": profile.get("candidate_strength_bucket"),
-        "candidate_review_status": profile.get("candidate_review_status"),
-        "payload_storage_key_returned": False,
-        "payload_body_returned": False,
-        "storage_skip_decision": False,
-        "payload_delete_decision": False,
-    }
-    return GeneratedSiteCrawlerPayloadSimilarityVerification(
-        verification_key=verification_key,
-        payload_id=payload_id,
-        candidate_payload_id=candidate_payload_id,
-        site_crawler_id=_optional_positive_int(profile.get("site_crawler_id"), field_name="site_crawler_id"),
-        candidate_site_crawler_id=_optional_positive_int(
-            profile.get("candidate_site_crawler_id"),
-            field_name="candidate_site_crawler_id",
-        ),
-        source_profile=source_profile,
-        verification_status=_low_cardinality_value(profile.get("verification_status"), fallback="unknown"),
-        similarity_score=_optional_row_ratio(profile.get("similarity_score")),
-        similarity_bucket=_low_cardinality_value(profile.get("similarity_bucket"), fallback="unknown"),
-        shared_lsh_band_count=_optional_non_negative_row_int(profile.get("shared_lsh_band_count")),
-        lsh_band_overlap_ratio=_optional_row_ratio(profile.get("lsh_band_overlap_ratio")),
-        max_payload_bytes=max_payload_bytes,
-        payload_read_bytes=_optional_non_negative_row_int(profile.get("payload_read_bytes")) or 0,
-        evidence_json=evidence,
-    )
-
-
-def _serialize_similarity_verification_ledger_row(
-    row: GeneratedSiteCrawlerPayloadSimilarityVerification,
-) -> dict[str, object]:
-    return {
-        "id": getattr(row, "id", None),
-        "verification_key_prefix": _plain_hash_prefix(getattr(row, "verification_key", None)),
-        "payload_id": getattr(row, "payload_id", None),
-        "candidate_payload_id": getattr(row, "candidate_payload_id", None),
-        "site_crawler_id": getattr(row, "site_crawler_id", None),
-        "candidate_site_crawler_id": getattr(row, "candidate_site_crawler_id", None),
-        "source_profile": getattr(row, "source_profile", None),
-        "verification_status": getattr(row, "verification_status", None),
-        "similarity_score": getattr(row, "similarity_score", None),
-        "similarity_bucket": getattr(row, "similarity_bucket", None),
-        "shared_lsh_band_count": getattr(row, "shared_lsh_band_count", None),
-        "lsh_band_overlap_ratio": getattr(row, "lsh_band_overlap_ratio", None),
-        "max_payload_bytes": getattr(row, "max_payload_bytes", None),
-        "payload_read_bytes": getattr(row, "payload_read_bytes", None),
-        "created_at": row.created_at.isoformat() if getattr(row, "created_at", None) else None,
-        "payload_storage_key_returned": False,
-        "payload_body_returned": False,
-    }
-
-
-def _serialize_similarity_storage_gate_preview_row(
-    row: GeneratedSiteCrawlerPayloadSimilarityVerification,
-    *,
-    min_similarity_score: float,
-) -> dict[str, object]:
-    payload_id = _optional_positive_int(getattr(row, "payload_id", None), field_name="payload_id")
-    candidate_payload_id = _optional_positive_int(
-        getattr(row, "candidate_payload_id", None),
-        field_name="candidate_payload_id",
-    )
-    duplicate_of_payload_id = None
-    would_skip_payload_id = None
-    if payload_id is not None and candidate_payload_id is not None:
-        duplicate_of_payload_id = min(payload_id, candidate_payload_id)
-        would_skip_payload_id = max(payload_id, candidate_payload_id)
-    return {
-        "verification_id": getattr(row, "id", None),
-        "verification_key_prefix": _plain_hash_prefix(getattr(row, "verification_key", None)),
-        "would_skip_payload_id": would_skip_payload_id,
-        "duplicate_of_payload_id": duplicate_of_payload_id,
-        "site_crawler_id": getattr(row, "site_crawler_id", None),
-        "candidate_site_crawler_id": getattr(row, "candidate_site_crawler_id", None),
-        "verification_status": getattr(row, "verification_status", None),
-        "similarity_score": getattr(row, "similarity_score", None),
-        "similarity_bucket": getattr(row, "similarity_bucket", None),
-        "min_similarity_score": min_similarity_score,
-        "shared_lsh_band_count": getattr(row, "shared_lsh_band_count", None),
-        "lsh_band_overlap_ratio": getattr(row, "lsh_band_overlap_ratio", None),
-        "recommended_decision": "would_skip_as_verified_similar_payload",
-        "preview_only": True,
-        "storage_skip_decision_written": False,
-        "payload_delete_decision_written": False,
-        "payload_storage_key_returned": False,
-        "payload_body_returned": False,
-        "created_at": row.created_at.isoformat() if getattr(row, "created_at", None) else None,
-    }
-
-
-def _similarity_verification_key(
-    *,
-    payload_id: int,
-    candidate_payload_id: int,
-    source_profile: str,
-    max_payload_bytes: int,
-) -> str:
-    first_payload_id, second_payload_id = sorted((payload_id, candidate_payload_id))
-    raw_key = f"{source_profile}:{first_payload_id}:{second_payload_id}:{max_payload_bytes}"
-    return hashlib.sha256(raw_key.encode("utf-8")).hexdigest()
 
 
 def _serialize_payload_schema_compatibility_row(
@@ -10752,248 +6785,6 @@ def _optional_plain_hash_prefix(value: object, *, field_name: str) -> str | None
     if prefix is None:
         raise ValueError(f"{field_name} must be a 16 character hex hash prefix")
     return prefix
-
-
-def _payload_quality_alert_notification_key(
-    *,
-    target_key: str,
-    min_status: str,
-    alert_status: str,
-    action_count: int,
-    now: datetime,
-) -> str:
-    bucket_at = now
-    if bucket_at.tzinfo is not None:
-        bucket_at = bucket_at.astimezone(UTC)
-    bucket_text = bucket_at.replace(minute=0, second=0, microsecond=0).isoformat()
-    digest = hashlib.sha256(
-        json.dumps(
-            {
-                "target_key": target_key,
-                "min_status": min_status,
-                "alert_status": alert_status,
-                "action_count": action_count,
-                "hour_bucket": bucket_text,
-            },
-            sort_keys=True,
-        ).encode("utf-8")
-    ).hexdigest()[:32]
-    return f"payload-quality-alert:{digest}"
-
-
-def _removed_payload_quality_alert_notification_queue_profile(
-    *,
-    limit: int,
-    target_key: str | None,
-    now: datetime,
-) -> dict[str, object]:
-    return {
-        "profile": GENERATED_SITE_CRAWLER_PAYLOAD_QUALITY_ALERT_NOTIFICATION_QUEUE_PROFILE,
-        "source": "generated_site_crawler_payload_quality_webhook_payload_profile",
-        "queue_table": None,
-        "removed_table": "generated_site_crawler_payload_quality_alert_notifications",
-        "removed_queue_table_query": False,
-        "queue_status": "skipped_removed_queue",
-        "as_of": now.isoformat(),
-        "limit": limit,
-        "target_key_filter": target_key,
-        "notification_count": 0,
-        "notification_truncated": False,
-        "status_counts": {"skipped_removed_queue": 1},
-        "alert_status_counts": {},
-        "error_kind_counts": {},
-        "http_status_counts": {},
-        "delivery_summary": {
-            "pending_due_count": 0,
-            "pending_delayed_count": 0,
-            "retry_pending_count": 0,
-            "claimed_active_count": 0,
-            "claimed_expired_count": 0,
-            "sent_count": 0,
-            "failed_count": 0,
-            "oldest_due_age_seconds": None,
-            "oldest_expired_claim_age_seconds": None,
-        },
-        "notifications": [],
-        "profile_policy": {
-            "metadata_only_notification_queue_sample": True,
-            "bounded_lag_summary": True,
-            "removed_queue_table_query": False,
-            "reads_payload_body": False,
-            "returns_payload_storage_key": False,
-            "returns_webhook_url": False,
-            "returns_claim_token": False,
-            "sends_notifications": False,
-        },
-        "limitations": [
-            "payload_quality_alert_notification_queue_removed",
-            "no_persisted_notification_queue_rows",
-            "metadata_only_notification_queue_sample",
-            "metadata_only_notification_lag_summary",
-            "raw_webhook_urls_not_returned",
-            "claim_tokens_not_returned",
-            "not_notification_delivery",
-            "not_secret_manager",
-            "not_on_call_rotation",
-            "not_auto_repair_controller",
-            "not_payload_body_reader",
-            "payload_storage_key_not_returned",
-            "raw_urls_not_returned",
-        ],
-    }
-
-
-def _payload_quality_alert_notification_enqueue_response(
-    *,
-    enqueue_result: str,
-    row: GeneratedSiteCrawlerPayloadQualityAlertNotification | None,
-    target_key: str,
-    target_endpoint_hash_prefix: str | None,
-    payload: dict[str, object],
-) -> dict[str, object]:
-    notification_key = _optional_text(getattr(row, "notification_key", None), field_name="notification_key", max_length=96)
-    return {
-        "profile": GENERATED_SITE_CRAWLER_PAYLOAD_QUALITY_ALERT_NOTIFICATION_ENQUEUE_PROFILE,
-        "source": "generated_site_crawler_payload_quality_webhook_payload_profile",
-        "enqueue_result": enqueue_result,
-        "enqueued_notification_count": 1 if enqueue_result == "enqueued" else 0,
-        "notification_id": getattr(row, "id", None) if row is not None else None,
-        "notification_key_hash_prefix": _stable_hash_prefix(notification_key) if notification_key else None,
-        "target_key": target_key,
-        "target_endpoint_hash_prefix": target_endpoint_hash_prefix,
-        "notification_required": bool(payload.get("delivery_recommended")),
-        "alert_status": payload.get("alert_status"),
-        "min_status": payload.get("min_status"),
-        "payload_profile": payload.get("profile"),
-        "execution_policy": {
-            "durable_notification_queue": True,
-            "delivery_ledger": True,
-            "webhook_url_persisted": False,
-            "webhook_url_required_at_delivery_time": True,
-            "notification_delivery": False,
-            "payload_bytes_read": False,
-            "auto_remediation": False,
-        },
-        "limitations": [
-            "payload_quality_alert_notification_enqueue",
-            "low_cardinality_notification_payload",
-            "webhook_url_hash_only_persisted",
-            "webhook_url_required_at_delivery_time",
-            "not_raw_webhook_url_store",
-            "not_webhook_sender",
-            "not_secret_manager",
-            "not_alertmanager_delivery",
-            "not_notification_delivery",
-            "not_auto_repair_controller",
-            "raw_urls_not_returned",
-            "payload_storage_key_not_returned",
-        ],
-    }
-
-
-def _payload_quality_alert_notification_claim_response(
-    *,
-    row: GeneratedSiteCrawlerPayloadQualityAlertNotification | None,
-    claim_next_result: str,
-    worker_id: str,
-    claim_token: str | None,
-    claim_token_hash_prefix: str | None,
-    claimed_at: datetime,
-    lease_expires_at: datetime,
-    visibility_timeout_seconds: int,
-) -> dict[str, object]:
-    return {
-        "profile": GENERATED_SITE_CRAWLER_PAYLOAD_QUALITY_ALERT_NOTIFICATION_CLAIM_NEXT_PROFILE,
-        "source": "generated_site_crawler_payload_quality_alert_notifications",
-        "claim_next_result": claim_next_result,
-        "notification": _serialize_payload_quality_alert_notification(row) if row is not None else None,
-        "claim_token": claim_token,
-        "claim_token_returned_once": claim_token is not None,
-        "claim_token_hash_prefix": claim_token_hash_prefix,
-        "worker_id_hash_prefix": _stable_hash_prefix(worker_id),
-        "claimed_at": claimed_at.isoformat(),
-        "lease_expires_at": lease_expires_at.isoformat(),
-        "visibility_timeout_seconds": visibility_timeout_seconds,
-        "payload": getattr(row, "payload_json", None) if row is not None else None,
-        "execution_policy": {
-            "notification_claim_next": True,
-            "raw_claim_token_persisted": False,
-            "raw_claim_token_returned_once": claim_token is not None,
-            "raw_webhook_url_required": False,
-            "raw_webhook_url_returned": False,
-            "notification_delivery_performed": False,
-            "payload_bytes_read": False,
-        },
-        "limitations": [
-            "payload_quality_alert_notification_claim_next",
-            "claim_token_returned_once",
-            "claim_token_hash_only_persisted",
-            "external_notification_delivery_worker_handoff_only",
-            "not_webhook_sender",
-            "not_secret_manager",
-            "not_alertmanager_delivery",
-            "not_on_call_rotation",
-            "not_auto_repair_controller",
-            "raw_webhook_urls_not_returned",
-            "payload_storage_key_not_returned",
-            "raw_urls_not_returned",
-        ],
-    }
-
-
-def _serialize_payload_quality_alert_notification(
-    row: GeneratedSiteCrawlerPayloadQualityAlertNotification,
-) -> dict[str, object]:
-    return {
-        "profile": "generated-site-crawler-payload-quality-alert-notification-row-v1",
-        "notification_id": getattr(row, "id", None),
-        "notification_key_hash_prefix": _stable_hash_prefix(str(getattr(row, "notification_key", ""))),
-        "target_key": _optional_text(getattr(row, "target_key", None), field_name="target_key", max_length=96),
-        "target_endpoint_hash_prefix": _optional_text(
-            getattr(row, "target_endpoint_hash_prefix", None),
-            field_name="target_endpoint_hash_prefix",
-            max_length=16,
-        ),
-        "notification_kind": _optional_text(
-            getattr(row, "notification_kind", None),
-            field_name="notification_kind",
-            max_length=64,
-        ),
-        "status": _optional_text(getattr(row, "status", None), field_name="status", max_length=32),
-        "min_status": _optional_text(getattr(row, "min_status", None), field_name="min_status", max_length=16),
-        "alert_status": _optional_text(getattr(row, "alert_status", None), field_name="alert_status", max_length=16),
-        "attempt_count": _int_profile_value(getattr(row, "attempt_count", 0)),
-        "max_attempts": _int_profile_value(getattr(row, "max_attempts", 0)),
-        "next_attempt_at": getattr(row, "next_attempt_at", None).isoformat()
-        if getattr(row, "next_attempt_at", None) is not None
-        else None,
-        "last_error_kind": _optional_text(
-            getattr(row, "last_error_kind", None),
-            field_name="last_error_kind",
-            max_length=120,
-        ),
-        "claimed_by_hash_prefix": _optional_text(
-            getattr(row, "claimed_by_hash_prefix", None),
-            field_name="claimed_by_hash_prefix",
-            max_length=16,
-        ),
-        "claim_token_hash_prefix": _optional_text(
-            getattr(row, "claim_token_hash_prefix", None),
-            field_name="claim_token_hash_prefix",
-            max_length=16,
-        ),
-        "claimed_at": getattr(row, "claimed_at", None).isoformat()
-        if getattr(row, "claimed_at", None) is not None
-        else None,
-        "lease_expires_at": getattr(row, "lease_expires_at", None).isoformat()
-        if getattr(row, "lease_expires_at", None) is not None
-        else None,
-        "payload_profile": (getattr(row, "payload_json", {}) or {}).get("profile")
-        if isinstance(getattr(row, "payload_json", None), dict)
-        else None,
-        "raw_webhook_url_returned": False,
-        "payload_storage_key_returned": False,
-    }
 
 
 def _append_rate_alert(
@@ -11685,79 +7476,6 @@ def _selector_trial_value(html_index: "_SimpleHtmlElementIndex", selector: str) 
     return html_index.first_text(selector)
 
 
-def _selector_repair_trial_row_from_profile(
-    profile: dict[str, object],
-) -> GeneratedSiteCrawlerSelectorRepairTrial | None:
-    request_id = _optional_positive_int(profile.get("request_id"), field_name="request_id")
-    if request_id is None:
-        return None
-    best_candidate = profile.get("best_candidate_profile")
-    best_candidate_profile = best_candidate if isinstance(best_candidate, dict) else {}
-    selector_hash_prefix = _plain_hash_prefix(str(best_candidate_profile.get("selector_hash_prefix")))
-    field_hash_prefix = _plain_hash_prefix(str(profile.get("field_name_hash_prefix")))
-    trial_status = _low_cardinality_value(profile.get("trial_status"), fallback="unknown")
-    source_profile = _low_cardinality_value(profile.get("profile"), fallback="unknown")
-    max_source_bytes = _required_positive_int(profile.get("max_source_bytes"), field_name="max_source_bytes")
-    max_candidate_selectors = _bounded_selector_candidate_limit(profile.get("max_candidate_selectors"))
-    min_candidate_success_rate = _ratio(
-        profile.get("min_candidate_success_rate"),
-        field_name="min_candidate_success_rate",
-    )
-    trial_key = _selector_repair_trial_key(
-        request_id=request_id,
-        source_profile=source_profile,
-        field_name_hash_prefix=field_hash_prefix,
-        selector_hash_prefix=selector_hash_prefix,
-        max_source_bytes=max_source_bytes,
-        max_candidate_selectors=max_candidate_selectors,
-        min_candidate_success_rate=min_candidate_success_rate,
-    )
-    trial_evidence = profile.get("trial_evidence") if isinstance(profile.get("trial_evidence"), dict) else {}
-    return GeneratedSiteCrawlerSelectorRepairTrial(
-        trial_key=trial_key,
-        request_id=request_id,
-        site_crawler_id=_optional_positive_int(profile.get("site_crawler_id"), field_name="site_crawler_id"),
-        generated_run_id=_optional_positive_int(profile.get("generated_run_id"), field_name="generated_run_id"),
-        script_id=_optional_positive_int(profile.get("script_id"), field_name="script_id"),
-        source_profile=source_profile,
-        trial_status=trial_status,
-        field_name_hash_prefix=field_hash_prefix,
-        selector_hash_prefix=selector_hash_prefix,
-        candidate_strategy=_low_cardinality_value(best_candidate_profile.get("candidate_strategy"), fallback="unknown"),
-        candidate_success_rate=_optional_row_ratio(best_candidate_profile.get("candidate_success_rate")),
-        sampled_source_count=_non_negative_int(best_candidate_profile.get("sampled_source_count")),
-        source_artifact_read_count=_non_negative_int(trial_evidence.get("source_artifact_read_count")),
-        source_bytes_read=_non_negative_int(trial_evidence.get("source_bytes_read")),
-        max_source_bytes=max_source_bytes,
-        max_candidate_selectors=max_candidate_selectors,
-        min_candidate_success_rate=min_candidate_success_rate,
-        evidence_json=_selector_repair_trial_evidence_from_profile(profile),
-    )
-
-
-def _selector_repair_trial_key(
-    *,
-    request_id: int,
-    source_profile: str,
-    field_name_hash_prefix: str | None,
-    selector_hash_prefix: str | None,
-    max_source_bytes: int,
-    max_candidate_selectors: int,
-    min_candidate_success_rate: float,
-) -> str:
-    key_payload = {
-        "request_id": request_id,
-        "source_profile": source_profile,
-        "field_name_hash_prefix": field_name_hash_prefix,
-        "selector_hash_prefix": selector_hash_prefix,
-        "max_source_bytes": max_source_bytes,
-        "max_candidate_selectors": max_candidate_selectors,
-        "min_candidate_success_rate": min_candidate_success_rate,
-    }
-    encoded = json.dumps(key_payload, sort_keys=True, separators=(",", ":"), ensure_ascii=True)
-    return hashlib.sha256(encoded.encode("utf-8")).hexdigest()
-
-
 def _selector_repair_trial_evidence_from_profile(profile: dict[str, object]) -> dict[str, object]:
     best_candidate = profile.get("best_candidate_profile")
     best_candidate_profile = best_candidate if isinstance(best_candidate, dict) else {}
@@ -11813,1785 +7531,399 @@ def _selector_repair_trial_evidence_from_profile(profile: dict[str, object]) -> 
     }
 
 
-def _serialize_selector_repair_trial_ledger_row(
-    row: GeneratedSiteCrawlerSelectorRepairTrial,
-) -> dict[str, object]:
-    return {
-        "id": getattr(row, "id", None),
-        "request_id": getattr(row, "request_id", None),
-        "site_crawler_id": getattr(row, "site_crawler_id", None),
-        "generated_run_id": getattr(row, "generated_run_id", None),
-        "script_id": getattr(row, "script_id", None),
-        "trial_key_hash_prefix": _stable_hash_prefix(str(getattr(row, "trial_key", ""))),
-        "source_profile": getattr(row, "source_profile", None),
-        "trial_status": getattr(row, "trial_status", None),
-        "field_name_hash_prefix": getattr(row, "field_name_hash_prefix", None),
-        "selector_hash_prefix": getattr(row, "selector_hash_prefix", None),
-        "candidate_strategy": getattr(row, "candidate_strategy", None),
-        "candidate_success_rate": _optional_row_ratio(getattr(row, "candidate_success_rate", None)),
-        "sampled_source_count": getattr(row, "sampled_source_count", None),
-        "source_artifact_read_count": getattr(row, "source_artifact_read_count", None),
-        "source_bytes_read": getattr(row, "source_bytes_read", None),
-        "max_source_bytes": getattr(row, "max_source_bytes", None),
-        "max_candidate_selectors": getattr(row, "max_candidate_selectors", None),
-        "min_candidate_success_rate": getattr(row, "min_candidate_success_rate", None),
-        "raw_selector_returned": False,
-        "raw_field_value_returned": False,
-        "raw_dom_returned": False,
-        "raw_url_returned": False,
-        "request_json_returned": False,
-        "created_at": row.created_at.isoformat() if getattr(row, "created_at", None) else None,
-    }
-
-
-def _selector_repair_approval_row_from_trial(
-    trial: GeneratedSiteCrawlerSelectorRepairTrial,
+def _removed_selector_patch_artifact_verification_result(
     *,
-    decision: str,
-    reviewer_id: str,
-    review_note: str | None,
-) -> GeneratedSiteCrawlerSelectorRepairApproval:
-    reviewer_hash_prefix = _stable_hash_prefix(reviewer_id)
-    approval_status = _selector_repair_approval_status(trial, decision=decision)
-    min_success_rate = _optional_row_ratio(getattr(trial, "min_candidate_success_rate", None))
-    if min_success_rate is None:
-        min_success_rate = 1.0
-    approval_key = _selector_repair_approval_key(
-        trial_key=str(getattr(trial, "trial_key", "")),
-        decision=decision,
-        reviewer_id_hash_prefix=reviewer_hash_prefix,
-    )
-    return GeneratedSiteCrawlerSelectorRepairApproval(
-        approval_key=approval_key,
-        trial_id=_required_positive_int(getattr(trial, "id", None), field_name="trial_id"),
-        request_id=_required_positive_int(getattr(trial, "request_id", None), field_name="request_id"),
-        site_crawler_id=_optional_positive_int(getattr(trial, "site_crawler_id", None), field_name="site_crawler_id"),
-        generated_run_id=_optional_positive_int(getattr(trial, "generated_run_id", None), field_name="generated_run_id"),
-        script_id=_optional_positive_int(getattr(trial, "script_id", None), field_name="script_id"),
-        reviewer_id_hash_prefix=reviewer_hash_prefix,
-        decision=decision,
-        approval_status=approval_status,
-        field_name_hash_prefix=_plain_hash_prefix(str(getattr(trial, "field_name_hash_prefix", ""))),
-        selector_hash_prefix=_plain_hash_prefix(str(getattr(trial, "selector_hash_prefix", ""))),
-        candidate_success_rate=_optional_row_ratio(getattr(trial, "candidate_success_rate", None)),
-        min_candidate_success_rate=min_success_rate,
-        evidence_json=_selector_repair_approval_evidence_from_trial(
-            trial,
-            decision=decision,
-            review_note=review_note,
-            approval_status=approval_status,
-        ),
-    )
-
-
-def _selector_repair_approval_status(
-    trial: GeneratedSiteCrawlerSelectorRepairTrial,
-    *,
-    decision: str,
-) -> str:
-    if decision == "reject":
-        return "rejected_by_reviewer"
-    if decision == "needs_llm_repair":
-        return "requires_generated_spec_or_llm_repair"
-    candidate_success_rate = _optional_row_ratio(getattr(trial, "candidate_success_rate", None))
-    min_success_rate = _optional_row_ratio(getattr(trial, "min_candidate_success_rate", None))
-    selector_hash_prefix = _plain_hash_prefix(str(getattr(trial, "selector_hash_prefix", "")))
-    if getattr(trial, "trial_status", None) != "candidate_selector_trial_passed":
-        return "blocked_trial_not_passed"
-    if selector_hash_prefix is None:
-        return "blocked_missing_selector_hash"
-    if candidate_success_rate is None or min_success_rate is None or candidate_success_rate < min_success_rate:
-        return "blocked_success_rate_below_threshold"
-    if _non_negative_int(getattr(trial, "source_artifact_read_count", None)) <= 0:
-        return "blocked_missing_source_artifact_evidence"
-    return "approved_for_selector_update_proposal"
-
-
-def _selector_repair_approval_key(
-    *,
-    trial_key: str,
-    decision: str,
-    reviewer_id_hash_prefix: str,
-) -> str:
-    payload = {
-        "trial_key": _stable_hash_prefix(trial_key, length=32),
-        "decision": decision,
-        "reviewer_id_hash_prefix": reviewer_id_hash_prefix,
-    }
-    encoded = json.dumps(payload, sort_keys=True, separators=(",", ":"), ensure_ascii=True)
-    return hashlib.sha256(encoded.encode("utf-8")).hexdigest()
-
-
-def _selector_repair_approval_evidence_from_trial(
-    trial: GeneratedSiteCrawlerSelectorRepairTrial,
-    *,
-    decision: str,
-    review_note: str | None,
-    approval_status: str,
-) -> dict[str, object]:
-    return {
-        "profile": "generated-site-crawler-selector-repair-approval-evidence-v1",
-        "source_trial_profile": getattr(trial, "source_profile", None),
-        "trial_key_hash_prefix": _stable_hash_prefix(str(getattr(trial, "trial_key", ""))),
-        "decision": decision,
-        "approval_status": approval_status,
-        "review_note_hash_prefix": _stable_hash_prefix(review_note) if review_note else None,
-        "trial_status": getattr(trial, "trial_status", None),
-        "field_name_hash_prefix": _plain_hash_prefix(str(getattr(trial, "field_name_hash_prefix", ""))),
-        "selector_hash_prefix": _plain_hash_prefix(str(getattr(trial, "selector_hash_prefix", ""))),
-        "candidate_strategy": getattr(trial, "candidate_strategy", None),
-        "candidate_success_rate": _optional_row_ratio(getattr(trial, "candidate_success_rate", None)),
-        "min_candidate_success_rate": _optional_row_ratio(getattr(trial, "min_candidate_success_rate", None)),
-        "sampled_source_count": _non_negative_int(getattr(trial, "sampled_source_count", None)),
-        "source_artifact_read_count": _non_negative_int(getattr(trial, "source_artifact_read_count", None)),
-        "source_bytes_read": _non_negative_int(getattr(trial, "source_bytes_read", None)),
-        "selector_update_written": False,
-        "selector_update_proposal_written": approval_status == "approved_for_selector_update_proposal",
-        "raw_selector_returned": False,
-        "raw_field_value_returned": False,
-        "raw_dom_returned": False,
-        "raw_url_returned": False,
-        "review_note_returned": False,
-    }
-
-
-def _serialize_selector_repair_approval_row(
-    row: GeneratedSiteCrawlerSelectorRepairApproval,
-) -> dict[str, object]:
-    return {
-        "id": getattr(row, "id", None),
-        "trial_id": getattr(row, "trial_id", None),
-        "request_id": getattr(row, "request_id", None),
-        "site_crawler_id": getattr(row, "site_crawler_id", None),
-        "generated_run_id": getattr(row, "generated_run_id", None),
-        "script_id": getattr(row, "script_id", None),
-        "approval_key_hash_prefix": _stable_hash_prefix(str(getattr(row, "approval_key", ""))),
-        "reviewer_id_hash_prefix": getattr(row, "reviewer_id_hash_prefix", None),
-        "decision": getattr(row, "decision", None),
-        "approval_status": getattr(row, "approval_status", None),
-        "field_name_hash_prefix": getattr(row, "field_name_hash_prefix", None),
-        "selector_hash_prefix": getattr(row, "selector_hash_prefix", None),
-        "candidate_success_rate": _optional_row_ratio(getattr(row, "candidate_success_rate", None)),
-        "min_candidate_success_rate": _optional_row_ratio(getattr(row, "min_candidate_success_rate", None)),
-        "selector_update_proposal_allowed": (
-            getattr(row, "approval_status", None) == "approved_for_selector_update_proposal"
-        ),
-        "raw_selector_returned": False,
-        "raw_field_value_returned": False,
-        "raw_dom_returned": False,
-        "raw_url_returned": False,
-        "created_at": row.created_at.isoformat() if getattr(row, "created_at", None) else None,
-    }
-
-
-def _selector_update_proposal_row_from_approval(
-    approval: GeneratedSiteCrawlerSelectorRepairApproval,
-) -> GeneratedSiteCrawlerSelectorUpdateProposal:
-    proposal_status = _selector_update_proposal_status(approval)
-    proposal_key = _selector_update_proposal_key(
-        approval_key=str(getattr(approval, "approval_key", "")),
-        proposal_status=proposal_status,
-        field_name_hash_prefix=_plain_hash_prefix(str(getattr(approval, "field_name_hash_prefix", ""))),
-        selector_hash_prefix=_plain_hash_prefix(str(getattr(approval, "selector_hash_prefix", ""))),
-    )
-    min_success_rate = _optional_row_ratio(getattr(approval, "min_candidate_success_rate", None))
-    if min_success_rate is None:
-        min_success_rate = 1.0
-    return GeneratedSiteCrawlerSelectorUpdateProposal(
-        proposal_key=proposal_key,
-        approval_id=_required_positive_int(getattr(approval, "id", None), field_name="approval_id"),
-        trial_id=_required_positive_int(getattr(approval, "trial_id", None), field_name="trial_id"),
-        request_id=_required_positive_int(getattr(approval, "request_id", None), field_name="request_id"),
-        site_crawler_id=_optional_positive_int(getattr(approval, "site_crawler_id", None), field_name="site_crawler_id"),
-        generated_run_id=_optional_positive_int(
-            getattr(approval, "generated_run_id", None),
-            field_name="generated_run_id",
-        ),
-        script_id=_optional_positive_int(getattr(approval, "script_id", None), field_name="script_id"),
-        proposal_status=proposal_status,
-        field_name_hash_prefix=_plain_hash_prefix(str(getattr(approval, "field_name_hash_prefix", ""))),
-        selector_hash_prefix=_plain_hash_prefix(str(getattr(approval, "selector_hash_prefix", ""))),
-        candidate_strategy=_selector_approval_candidate_strategy(approval),
-        candidate_success_rate=_optional_row_ratio(getattr(approval, "candidate_success_rate", None)),
-        min_candidate_success_rate=min_success_rate,
-        proposal_json=_selector_update_proposal_json_from_approval(approval, proposal_status=proposal_status),
-    )
-
-
-def _selector_update_proposal_status(approval: GeneratedSiteCrawlerSelectorRepairApproval) -> str:
-    if getattr(approval, "approval_status", None) != "approved_for_selector_update_proposal":
-        return "blocked_approval_not_approved"
-    if _plain_hash_prefix(str(getattr(approval, "selector_hash_prefix", ""))) is None:
-        return "blocked_missing_selector_hash"
-    if _plain_hash_prefix(str(getattr(approval, "field_name_hash_prefix", ""))) is None:
-        return "blocked_missing_field_hash"
-    return "pending_selector_materialization"
-
-
-def _selector_update_proposal_key(
-    *,
-    approval_key: str,
-    proposal_status: str,
-    field_name_hash_prefix: str | None,
-    selector_hash_prefix: str | None,
-) -> str:
-    payload = {
-        "approval_key": _stable_hash_prefix(approval_key, length=32),
-        "proposal_status": proposal_status,
-        "field_name_hash_prefix": field_name_hash_prefix,
-        "selector_hash_prefix": selector_hash_prefix,
-    }
-    encoded = json.dumps(payload, sort_keys=True, separators=(",", ":"), ensure_ascii=True)
-    return hashlib.sha256(encoded.encode("utf-8")).hexdigest()
-
-
-def _selector_approval_candidate_strategy(approval: GeneratedSiteCrawlerSelectorRepairApproval) -> str | None:
-    evidence = getattr(approval, "evidence_json", None)
-    if isinstance(evidence, dict):
-        return _low_cardinality_value(evidence.get("candidate_strategy"), fallback="unknown")
-    return None
-
-
-def _selector_update_proposal_json_from_approval(
-    approval: GeneratedSiteCrawlerSelectorRepairApproval,
-    *,
-    proposal_status: str,
-) -> dict[str, object]:
-    approval_evidence = getattr(approval, "evidence_json", None)
-    evidence = approval_evidence if isinstance(approval_evidence, dict) else {}
-    return {
-        "profile": "generated-site-crawler-selector-update-proposal-v1",
-        "approval_key_hash_prefix": _stable_hash_prefix(str(getattr(approval, "approval_key", ""))),
-        "approval_status": getattr(approval, "approval_status", None),
-        "proposal_status": proposal_status,
-        "field_name_hash_prefix": _plain_hash_prefix(str(getattr(approval, "field_name_hash_prefix", ""))),
-        "selector_hash_prefix": _plain_hash_prefix(str(getattr(approval, "selector_hash_prefix", ""))),
-        "candidate_strategy": _low_cardinality_value(evidence.get("candidate_strategy"), fallback="unknown"),
-        "candidate_success_rate": _optional_row_ratio(getattr(approval, "candidate_success_rate", None)),
-        "min_candidate_success_rate": _optional_row_ratio(getattr(approval, "min_candidate_success_rate", None)),
-        "selector_materialization_required": True,
-        "selector_update_written": False,
-        "crawler_updated": False,
-        "raw_selector_returned": False,
-        "raw_field_value_returned": False,
-        "raw_dom_returned": False,
-        "raw_url_returned": False,
-        "request_json_returned": False,
-        "next_required_step": (
-            "materialize_candidate_selector_under_review_before_crawler_schema_update"
-            if proposal_status == "pending_selector_materialization"
-            else "resolve_blocked_selector_repair_approval"
-        ),
-    }
-
-
-def _serialize_selector_update_proposal_row(
-    row: GeneratedSiteCrawlerSelectorUpdateProposal,
-) -> dict[str, object]:
-    return {
-        "id": getattr(row, "id", None),
-        "approval_id": getattr(row, "approval_id", None),
-        "trial_id": getattr(row, "trial_id", None),
-        "request_id": getattr(row, "request_id", None),
-        "site_crawler_id": getattr(row, "site_crawler_id", None),
-        "generated_run_id": getattr(row, "generated_run_id", None),
-        "script_id": getattr(row, "script_id", None),
-        "proposal_key_hash_prefix": _stable_hash_prefix(str(getattr(row, "proposal_key", ""))),
-        "proposal_status": getattr(row, "proposal_status", None),
-        "field_name_hash_prefix": getattr(row, "field_name_hash_prefix", None),
-        "selector_hash_prefix": getattr(row, "selector_hash_prefix", None),
-        "candidate_strategy": getattr(row, "candidate_strategy", None),
-        "candidate_success_rate": _optional_row_ratio(getattr(row, "candidate_success_rate", None)),
-        "min_candidate_success_rate": _optional_row_ratio(getattr(row, "min_candidate_success_rate", None)),
-        "selector_materialization_required": True,
-        "selector_update_written": False,
-        "crawler_updated": False,
-        "raw_selector_returned": False,
-        "raw_field_value_returned": False,
-        "raw_dom_returned": False,
-        "raw_url_returned": False,
-        "created_at": row.created_at.isoformat() if getattr(row, "created_at", None) else None,
-    }
-
-
-def _selector_materialization_request_row_from_proposal(
-    proposal: GeneratedSiteCrawlerSelectorUpdateProposal,
-    *,
-    materialization_kind: str,
-) -> GeneratedSiteCrawlerSelectorMaterializationRequest:
-    materialization_status = _selector_materialization_request_status(proposal)
-    request_key = _selector_materialization_request_key(
-        proposal_key=str(getattr(proposal, "proposal_key", "")),
-        materialization_kind=materialization_kind,
-        materialization_status=materialization_status,
-    )
-    return GeneratedSiteCrawlerSelectorMaterializationRequest(
-        request_key=request_key,
-        proposal_id=_required_positive_int(getattr(proposal, "id", None), field_name="proposal_id"),
-        approval_id=_required_positive_int(getattr(proposal, "approval_id", None), field_name="approval_id"),
-        trial_id=_required_positive_int(getattr(proposal, "trial_id", None), field_name="trial_id"),
-        request_id=_required_positive_int(getattr(proposal, "request_id", None), field_name="request_id"),
-        site_crawler_id=_optional_positive_int(getattr(proposal, "site_crawler_id", None), field_name="site_crawler_id"),
-        generated_run_id=_optional_positive_int(
-            getattr(proposal, "generated_run_id", None),
-            field_name="generated_run_id",
-        ),
-        script_id=_optional_positive_int(getattr(proposal, "script_id", None), field_name="script_id"),
-        materialization_kind=materialization_kind,
-        materialization_status=materialization_status,
-        attempt_count=0,
-        max_attempts=3,
-        field_name_hash_prefix=_plain_hash_prefix(str(getattr(proposal, "field_name_hash_prefix", ""))),
-        selector_hash_prefix=_plain_hash_prefix(str(getattr(proposal, "selector_hash_prefix", ""))),
-        request_json=_selector_materialization_request_json_from_proposal(
-            proposal,
-            materialization_kind=materialization_kind,
-            materialization_status=materialization_status,
-        ),
-    )
-
-
-def _selector_materialization_request_status(proposal: GeneratedSiteCrawlerSelectorUpdateProposal) -> str:
-    if getattr(proposal, "proposal_status", None) != "pending_selector_materialization":
-        return "blocked_proposal_not_pending_materialization"
-    if _plain_hash_prefix(str(getattr(proposal, "selector_hash_prefix", ""))) is None:
-        return "blocked_missing_selector_hash"
-    if _plain_hash_prefix(str(getattr(proposal, "field_name_hash_prefix", ""))) is None:
-        return "blocked_missing_field_hash"
-    return "pending"
-
-
-def _selector_materialization_request_key(
-    *,
-    proposal_key: str,
-    materialization_kind: str,
-    materialization_status: str,
-) -> str:
-    payload = {
-        "proposal_key": _stable_hash_prefix(proposal_key, length=32),
-        "materialization_kind": materialization_kind,
-        "materialization_status": materialization_status,
-    }
-    encoded = json.dumps(payload, sort_keys=True, separators=(",", ":"), ensure_ascii=True)
-    return hashlib.sha256(encoded.encode("utf-8")).hexdigest()
-
-
-def _selector_materialization_request_json_from_proposal(
-    proposal: GeneratedSiteCrawlerSelectorUpdateProposal,
-    *,
-    materialization_kind: str,
-    materialization_status: str,
-) -> dict[str, object]:
-    return {
-        "profile": "generated-site-crawler-selector-materialization-request-v1",
-        "proposal_key_hash_prefix": _stable_hash_prefix(str(getattr(proposal, "proposal_key", ""))),
-        "proposal_status": getattr(proposal, "proposal_status", None),
-        "materialization_kind": materialization_kind,
-        "materialization_status": materialization_status,
-        "field_name_hash_prefix": _plain_hash_prefix(str(getattr(proposal, "field_name_hash_prefix", ""))),
-        "selector_hash_prefix": _plain_hash_prefix(str(getattr(proposal, "selector_hash_prefix", ""))),
-        "candidate_strategy": getattr(proposal, "candidate_strategy", None),
-        "candidate_success_rate": _optional_row_ratio(getattr(proposal, "candidate_success_rate", None)),
-        "min_candidate_success_rate": _optional_row_ratio(getattr(proposal, "min_candidate_success_rate", None)),
-        "selector_materialized": False,
-        "selector_update_written": False,
-        "crawler_updated": False,
-        "llm_called": False,
-        "raw_selector_returned": False,
-        "raw_field_value_returned": False,
-        "raw_dom_returned": False,
-        "raw_url_returned": False,
-        "next_required_step": (
-            "run_selector_materialization_worker"
-            if materialization_status == "pending"
-            else "resolve_blocked_selector_update_proposal"
-        ),
-    }
-
-
-def _serialize_selector_materialization_request_row(
-    row: GeneratedSiteCrawlerSelectorMaterializationRequest,
-) -> dict[str, object]:
-    return {
-        "id": getattr(row, "id", None),
-        "proposal_id": getattr(row, "proposal_id", None),
-        "approval_id": getattr(row, "approval_id", None),
-        "trial_id": getattr(row, "trial_id", None),
-        "request_id": getattr(row, "request_id", None),
-        "site_crawler_id": getattr(row, "site_crawler_id", None),
-        "generated_run_id": getattr(row, "generated_run_id", None),
-        "script_id": getattr(row, "script_id", None),
-        "request_key_hash_prefix": _stable_hash_prefix(str(getattr(row, "request_key", ""))),
-        "materialization_kind": getattr(row, "materialization_kind", None),
-        "materialization_status": getattr(row, "materialization_status", None),
-        "attempt_count": getattr(row, "attempt_count", None),
-        "max_attempts": getattr(row, "max_attempts", None),
-        "field_name_hash_prefix": getattr(row, "field_name_hash_prefix", None),
-        "selector_hash_prefix": getattr(row, "selector_hash_prefix", None),
-        "selector_materialized": False,
-        "selector_update_written": False,
-        "crawler_updated": False,
-        "raw_selector_returned": False,
-        "raw_field_value_returned": False,
-        "raw_dom_returned": False,
-        "raw_url_returned": False,
-        "created_at": row.created_at.isoformat() if getattr(row, "created_at", None) else None,
-    }
-
-
-def _selector_materialization_plan_from_request(
-    row: GeneratedSiteCrawlerSelectorMaterializationRequest,
-) -> dict[str, object]:
-    materialization_kind = _low_cardinality_value(
-        getattr(row, "materialization_kind", None),
-        fallback="unknown",
-    )
-    request_json = getattr(row, "request_json", None)
-    request_payload = request_json if isinstance(request_json, dict) else {}
-    candidate_strategy = _low_cardinality_value(
-        request_payload.get("candidate_strategy"),
-        fallback="unknown",
-    )
-    field_hash = _plain_hash_prefix(str(getattr(row, "field_name_hash_prefix", "")))
-    selector_hash = _plain_hash_prefix(str(getattr(row, "selector_hash_prefix", "")))
-    patch_plan_key_payload = {
-        "request_key": _stable_hash_prefix(str(getattr(row, "request_key", "")), length=32),
-        "materialization_kind": materialization_kind,
-        "field_name_hash_prefix": field_hash,
-        "selector_hash_prefix": selector_hash,
-        "candidate_strategy": candidate_strategy,
-    }
-    encoded = json.dumps(patch_plan_key_payload, sort_keys=True, separators=(",", ":"), ensure_ascii=True)
-    patch_plan_key_hash_prefix = hashlib.sha256(encoded.encode("utf-8")).hexdigest()[:16]
-    return {
-        "profile": "generated-site-crawler-selector-materialization-plan-v1",
-        "materialization_kind": materialization_kind,
-        "selector_patch_artifact_status": "planned_selector_patch_artifact_pending_materialization",
-        "selector_patch_artifact_hash_prefix": patch_plan_key_hash_prefix,
-        "field_name_hash_prefix": field_hash,
-        "selector_hash_prefix": selector_hash,
-        "candidate_strategy": candidate_strategy,
-        "candidate_success_rate": _optional_row_ratio(request_payload.get("candidate_success_rate")),
-        "min_candidate_success_rate": _optional_row_ratio(request_payload.get("min_candidate_success_rate")),
-        "generated_spec_repair_required": materialization_kind == "generated_spec_selector_materialization",
-        "manual_selector_patch_required": materialization_kind == "manual_selector_materialization",
-        "selector_materialized": False,
-        "selector_update_written": False,
-        "crawler_updated": False,
-        "llm_called": False,
-        "raw_selector_returned": False,
-        "raw_selector_patch_artifact_stored": False,
-        "raw_field_value_returned": False,
-        "raw_dom_returned": False,
-        "raw_url_returned": False,
-        "request_json_returned": False,
-        "next_required_step": (
-            "materialize_reviewed_selector_patch_artifact"
-            if materialization_kind == "generated_spec_selector_materialization"
-            else "attach_reviewed_manual_selector_patch_artifact"
-        ),
-    }
-
-
-def _materialize_deterministic_selector_patch_artifact(
-    db: Session,
-    request: GeneratedSiteCrawlerSelectorMaterializationRequest,
-    repair_request: GeneratedCrawlerAutomationRequest | None,
-    crawler: GeneratedSiteCrawler | None,
-    payload_rows: list[GeneratedSiteCrawlerPayload],
-    *,
-    max_source_bytes: int,
-    max_candidate_selectors: int,
-) -> dict[str, object]:
-    findings: list[str] = []
-    if getattr(request, "materialization_status", None) != "materialization_plan_recorded":
-        findings.append("materialization_plan_not_recorded")
-    if getattr(request, "materialization_kind", None) != "generated_spec_selector_materialization":
-        findings.append("materialization_kind_not_deterministic")
-    if repair_request is None:
-        findings.append("repair_request_not_found")
-    if crawler is None:
-        findings.append("site_crawler_not_found")
-    field_hash = _plain_hash_prefix(str(getattr(request, "field_name_hash_prefix", "")))
-    selector_hash = _plain_hash_prefix(str(getattr(request, "selector_hash_prefix", "")))
-    if field_hash is None:
-        findings.append("missing_field_hash")
-    if selector_hash is None:
-        findings.append("missing_selector_hash")
-    target_field: dict[str, str] | None = None
-    if crawler is not None:
-        target_field = _selector_drift_expected_field_by_hash(
-            _frontier_payload_schema_fields(getattr(crawler, "field_schema_json", None)),
-            field_name_hash_prefix=field_hash,
-        )
-        if target_field is None:
-            findings.append("field_not_found_in_current_schema")
-    request_json = getattr(repair_request, "request_json", None) if repair_request is not None else None
-    request_payload = request_json if isinstance(request_json, dict) else {}
-    repair_candidate = (
-        request_payload.get("repair_candidate")
-        if isinstance(request_payload.get("repair_candidate"), dict)
-        else {}
-    )
-    field_name = target_field.get("name") if isinstance(target_field, dict) else repair_candidate.get("field_name")
-    selector_candidates = _selector_drift_candidate_selectors(
-        field_name=str(field_name or ""),
-        current_selector=target_field.get("selector") if isinstance(target_field, dict) else None,
-        limit=max_candidate_selectors,
-    )
-    matched_candidate = next(
-        (
-            candidate
-            for candidate in selector_candidates
-            if candidate.get("selector_hash_prefix") == selector_hash
-        ),
-        None,
-    )
-    if matched_candidate is None:
-        findings.append("matching_deterministic_selector_candidate_not_found")
-    trial_evidence = _selector_drift_candidate_selector_trial_evidence(
-        db,
-        payload_rows,
-        selector_candidates=selector_candidates,
-        source_byte_limit=max_source_bytes,
-    )
-    candidate_profiles = trial_evidence.get("candidate_profiles")
-    candidate_profile = next(
-        (
-            candidate
-            for candidate in candidate_profiles
-            if isinstance(candidate, dict) and candidate.get("selector_hash_prefix") == selector_hash
-        ),
-        None,
-    ) if isinstance(candidate_profiles, list) else None
-    materialization_request_json = getattr(request, "request_json", None)
-    min_success_rate = (
-        _optional_row_ratio(materialization_request_json.get("min_candidate_success_rate"))
-        if isinstance(materialization_request_json, dict)
-        else None
-    )
-    if min_success_rate is None:
-        min_success_rate = 0.8
-    candidate_success_rate = (
-        _optional_row_ratio(candidate_profile.get("candidate_success_rate"))
-        if isinstance(candidate_profile, dict)
-        else None
-    )
-    if _non_negative_int(trial_evidence.get("source_artifact_read_count")) <= 0:
-        findings.append("source_artifact_evidence_missing")
-    if candidate_success_rate is None or candidate_success_rate < min_success_rate:
-        findings.append("candidate_success_rate_below_threshold")
-    selector = matched_candidate.get("selector") if isinstance(matched_candidate, dict) else None
-    if not isinstance(selector, str) or not selector.strip():
-        findings.append("selector_text_missing")
-    materialization_status = (
-        "selector_patch_artifact_materialized"
-        if not findings
-        else "blocked_deterministic_selector_patch_materialization"
-    )
-    patch_payload: dict[str, object] | None = None
-    if materialization_status == "selector_patch_artifact_materialized" and isinstance(selector, str):
-        patch_payload = {
-            "profile": "generated-site-crawler-selector-patch-v1",
-            "field_name_hash_prefix": field_hash,
-            "selector_hash_prefix": selector_hash,
-            "selector_version": f"selector-patch-{getattr(request, 'id', 'unknown')}",
-            "operations": [
-                {
-                    "op": "replace_selector",
-                    "field_name_hash_prefix": field_hash,
-                    "selector_hash_prefix": selector_hash,
-                    "selector": selector.strip(),
-                }
-            ],
-        }
-    return {
-        "profile": "generated-site-crawler-deterministic-selector-patch-materialization-v1",
-        "materialization_status": materialization_status,
-        "field_name_hash_prefix": field_hash,
-        "selector_hash_prefix": selector_hash,
-        "candidate_strategy": _low_cardinality_value(
-            matched_candidate.get("candidate_strategy") if isinstance(matched_candidate, dict) else None,
-            fallback="unknown",
-        ),
-        "candidate_success_rate": candidate_success_rate,
-        "min_candidate_success_rate": min_success_rate,
-        "source_artifact_read_count": _non_negative_int(trial_evidence.get("source_artifact_read_count")),
-        "source_bytes_read": _non_negative_int(trial_evidence.get("source_bytes_read")),
-        "candidate_selector_count": len(selector_candidates),
-        "patch_operation_count": 1 if patch_payload is not None else 0,
-        "findings": findings,
-        "selector_patch_artifact_written": patch_payload is not None,
-        "raw_selector_returned": False,
-        "raw_selector_patch_artifact_returned": False,
-        "raw_field_value_returned": False,
-        "raw_dom_returned": False,
-        "raw_url_returned": False,
-        "private_patch_payload": patch_payload,
-    }
-
-
-def _deterministic_selector_patch_storage_key(
-    request: GeneratedSiteCrawlerSelectorMaterializationRequest,
-    *,
-    patch_digest: str,
-) -> str:
-    crawler_id = getattr(request, "site_crawler_id", None)
-    request_id = getattr(request, "id", None)
-    digest_prefix = _digest_hash_prefix(patch_digest, length=24) or _stable_hash_prefix(patch_digest, length=24)
-    return f"selector-patches/crawler-{crawler_id}/materialization-{request_id}/{digest_prefix}.json"
-
-
-def _selector_patch_artifact_row_from_request(
-    request: GeneratedSiteCrawlerSelectorMaterializationRequest,
-    *,
-    patch_storage_key: str,
-    patch_digest: str,
-    patch_size_bytes: int,
-    patch_content_type: str,
-    patch_schema_version: str,
-) -> GeneratedSiteCrawlerSelectorPatchArtifact:
-    patch_status = _selector_patch_artifact_status(request)
-    patch_artifact_key = _selector_patch_artifact_key(
-        request_key=str(getattr(request, "request_key", "")),
-        patch_digest=patch_digest,
-        patch_storage_key=patch_storage_key,
-        patch_schema_version=patch_schema_version,
-    )
-    return GeneratedSiteCrawlerSelectorPatchArtifact(
-        patch_artifact_key=patch_artifact_key,
-        materialization_request_id=_required_positive_int(getattr(request, "id", None), field_name="materialization_request_id"),
-        proposal_id=_required_positive_int(getattr(request, "proposal_id", None), field_name="proposal_id"),
-        approval_id=_required_positive_int(getattr(request, "approval_id", None), field_name="approval_id"),
-        trial_id=_required_positive_int(getattr(request, "trial_id", None), field_name="trial_id"),
-        request_id=_required_positive_int(getattr(request, "request_id", None), field_name="request_id"),
-        site_crawler_id=_optional_positive_int(getattr(request, "site_crawler_id", None), field_name="site_crawler_id"),
-        generated_run_id=_optional_positive_int(
-            getattr(request, "generated_run_id", None),
-            field_name="generated_run_id",
-        ),
-        script_id=_optional_positive_int(getattr(request, "script_id", None), field_name="script_id"),
-        patch_status=patch_status,
-        materialization_kind=_low_cardinality_value(getattr(request, "materialization_kind", None), fallback="unknown"),
-        patch_storage_key=patch_storage_key,
-        patch_digest=patch_digest,
-        patch_size_bytes=patch_size_bytes,
-        patch_content_type=patch_content_type,
-        patch_schema_version=patch_schema_version,
-        field_name_hash_prefix=_plain_hash_prefix(str(getattr(request, "field_name_hash_prefix", ""))),
-        selector_hash_prefix=_plain_hash_prefix(str(getattr(request, "selector_hash_prefix", ""))),
-        patch_json=_selector_patch_artifact_json_from_request(
-            request,
-            patch_status=patch_status,
-            patch_storage_key=patch_storage_key,
-            patch_digest=patch_digest,
-            patch_size_bytes=patch_size_bytes,
-            patch_content_type=patch_content_type,
-            patch_schema_version=patch_schema_version,
-        ),
-    )
-
-
-def _selector_patch_artifact_status(request: GeneratedSiteCrawlerSelectorMaterializationRequest) -> str:
-    if getattr(request, "materialization_status", None) != "materialization_plan_recorded":
-        return "blocked_materialization_plan_not_recorded"
-    if _plain_hash_prefix(str(getattr(request, "selector_hash_prefix", ""))) is None:
-        return "blocked_missing_selector_hash"
-    if _plain_hash_prefix(str(getattr(request, "field_name_hash_prefix", ""))) is None:
-        return "blocked_missing_field_hash"
-    return "selector_patch_artifact_recorded"
-
-
-def _selector_patch_artifact_key(
-    *,
-    request_key: str,
-    patch_digest: str,
-    patch_storage_key: str,
-    patch_schema_version: str,
-) -> str:
-    payload = {
-        "request_key": _stable_hash_prefix(request_key, length=32),
-        "patch_digest": patch_digest,
-        "patch_storage_key_hash_prefix": _stable_hash_prefix(patch_storage_key, length=32),
-        "patch_schema_version": patch_schema_version,
-    }
-    encoded = json.dumps(payload, sort_keys=True, separators=(",", ":"), ensure_ascii=True)
-    return hashlib.sha256(encoded.encode("utf-8")).hexdigest()
-
-
-def _selector_patch_artifact_json_from_request(
-    request: GeneratedSiteCrawlerSelectorMaterializationRequest,
-    *,
-    patch_status: str,
-    patch_storage_key: str,
-    patch_digest: str,
-    patch_size_bytes: int,
-    patch_content_type: str,
-    patch_schema_version: str,
-) -> dict[str, object]:
-    return {
-        "profile": "generated-site-crawler-selector-patch-artifact-v1",
-        "materialization_request_key_hash_prefix": _stable_hash_prefix(str(getattr(request, "request_key", ""))),
-        "materialization_request_status": getattr(request, "materialization_status", None),
-        "patch_status": patch_status,
-        "materialization_kind": _low_cardinality_value(getattr(request, "materialization_kind", None), fallback="unknown"),
-        "patch_storage_key_hash_prefix": _stable_hash_prefix(patch_storage_key),
-        "patch_digest_prefix": _digest_hash_prefix(patch_digest),
-        "patch_size_bytes": patch_size_bytes,
-        "patch_content_type": patch_content_type,
-        "patch_schema_version": patch_schema_version,
-        "field_name_hash_prefix": _plain_hash_prefix(str(getattr(request, "field_name_hash_prefix", ""))),
-        "selector_hash_prefix": _plain_hash_prefix(str(getattr(request, "selector_hash_prefix", ""))),
-        "selector_materialized": patch_status == "selector_patch_artifact_recorded",
-        "selector_update_written": False,
-        "crawler_updated": False,
-        "raw_selector_returned": False,
-        "raw_selector_patch_artifact_returned": False,
-        "patch_storage_key_returned": False,
-        "request_json_returned": False,
-        "next_required_step": (
-            "review_and_apply_selector_patch_to_crawler_schema"
-            if patch_status == "selector_patch_artifact_recorded"
-            else "resolve_blocked_selector_materialization_request"
-        ),
-    }
-
-
-def _selector_patch_artifact_public_json(
-    row: GeneratedSiteCrawlerSelectorPatchArtifact,
-) -> dict[str, object]:
-    return {
-        "profile": "generated-site-crawler-selector-patch-artifact-public-summary-v1",
-        "patch_artifact_id": getattr(row, "id", None),
-        "patch_artifact_key_hash_prefix": _stable_hash_prefix(str(getattr(row, "patch_artifact_key", ""))),
-        "patch_status": getattr(row, "patch_status", None),
-        "patch_storage_key_hash_prefix": _stable_hash_prefix(str(getattr(row, "patch_storage_key", ""))),
-        "patch_digest_prefix": _digest_hash_prefix(str(getattr(row, "patch_digest", ""))),
-        "patch_size_bytes": getattr(row, "patch_size_bytes", None),
-        "patch_content_type": getattr(row, "patch_content_type", None),
-        "patch_schema_version": getattr(row, "patch_schema_version", None),
-        "field_name_hash_prefix": getattr(row, "field_name_hash_prefix", None),
-        "selector_hash_prefix": getattr(row, "selector_hash_prefix", None),
-        "raw_selector_returned": False,
-        "raw_selector_patch_artifact_returned": False,
-        "patch_storage_key_returned": False,
-    }
-
-
-def _serialize_selector_patch_artifact_row(
-    row: GeneratedSiteCrawlerSelectorPatchArtifact,
-) -> dict[str, object]:
-    return {
-        "id": getattr(row, "id", None),
-        "materialization_request_id": getattr(row, "materialization_request_id", None),
-        "proposal_id": getattr(row, "proposal_id", None),
-        "approval_id": getattr(row, "approval_id", None),
-        "trial_id": getattr(row, "trial_id", None),
-        "request_id": getattr(row, "request_id", None),
-        "site_crawler_id": getattr(row, "site_crawler_id", None),
-        "generated_run_id": getattr(row, "generated_run_id", None),
-        "script_id": getattr(row, "script_id", None),
-        "patch_artifact_key_hash_prefix": _stable_hash_prefix(str(getattr(row, "patch_artifact_key", ""))),
-        "patch_status": getattr(row, "patch_status", None),
-        "materialization_kind": getattr(row, "materialization_kind", None),
-        "patch_storage_key_hash_prefix": _stable_hash_prefix(str(getattr(row, "patch_storage_key", ""))),
-        "patch_digest_prefix": _digest_hash_prefix(str(getattr(row, "patch_digest", ""))),
-        "patch_size_bytes": getattr(row, "patch_size_bytes", None),
-        "patch_content_type": getattr(row, "patch_content_type", None),
-        "patch_schema_version": getattr(row, "patch_schema_version", None),
-        "field_name_hash_prefix": getattr(row, "field_name_hash_prefix", None),
-        "selector_hash_prefix": getattr(row, "selector_hash_prefix", None),
-        "verification_status": getattr(row, "verification_status", None),
-        "application_status": getattr(row, "application_status", None),
-        "post_apply_trial_status": getattr(row, "post_apply_trial_status", None),
-        "post_apply_source_trial_status": getattr(row, "post_apply_source_trial_status", None),
-        "post_apply_live_trial_status": getattr(row, "post_apply_live_trial_status", None),
-        "promotion_status": getattr(row, "promotion_status", None),
-        "rollback_status": getattr(row, "rollback_status", None),
-        "selector_materialized": getattr(row, "patch_status", None)
-        in {
-            "selector_patch_artifact_recorded",
-            "selector_patch_artifact_verified",
-            "selector_patch_applied_to_crawler_schema",
-            "selector_patch_promoted",
-        },
-        "selector_update_written": getattr(row, "application_status", None)
-        == "applied_selector_patch_to_crawler_schema",
-        "crawler_updated": getattr(row, "application_status", None) == "applied_selector_patch_to_crawler_schema",
-        "raw_selector_returned": False,
-        "raw_selector_patch_artifact_returned": False,
-        "patch_storage_key_returned": False,
-        "created_at": row.created_at.isoformat() if getattr(row, "created_at", None) else None,
-    }
-
-
-def _verify_selector_patch_artifact_bytes(
-    row: GeneratedSiteCrawlerSelectorPatchArtifact,
-    *,
+    patch_artifact_id: int,
     max_patch_bytes: int,
 ) -> dict[str, object]:
-    patch_size = _optional_non_negative_row_int(getattr(row, "patch_size_bytes", None)) or 0
-    patch_storage_key = getattr(row, "patch_storage_key", None)
-    patch_digest = str(getattr(row, "patch_digest", "") or "").strip().lower()
-    if patch_size > max_patch_bytes:
-        return _selector_patch_artifact_verification_summary(
-            row,
-            verification_status="blocked_patch_size_over_limit",
-            patch_read_bytes=0,
-            max_patch_bytes=max_patch_bytes,
-            digest_verified=False,
-            size_verified=False,
-            schema_verified=False,
-            field_selector_hash_verified=False,
-            findings=["patch_size_over_limit"],
-        )
-    storage = build_artifact_storage()
-    get_bytes = getattr(storage, "get_bytes", None)
-    if not callable(get_bytes):
-        raise ValueError("artifact storage backend must implement get_bytes")
-    patch_bytes = get_bytes(str(patch_storage_key))
-    patch_read_bytes = len(patch_bytes)
-    if patch_read_bytes > max_patch_bytes:
-        return _selector_patch_artifact_verification_summary(
-            row,
-            verification_status="blocked_patch_read_over_limit",
-            patch_read_bytes=patch_read_bytes,
-            max_patch_bytes=max_patch_bytes,
-            digest_verified=False,
-            size_verified=False,
-            schema_verified=False,
-            field_selector_hash_verified=False,
-            findings=["patch_read_over_limit"],
-        )
-    computed_digest = "sha256:" + hashlib.sha256(patch_bytes).hexdigest()
-    digest_verified = patch_digest in {computed_digest, computed_digest.removeprefix("sha256:")}
-    size_verified = patch_size == patch_read_bytes
-    patch_payload: object
-    try:
-        patch_payload = json.loads(patch_bytes.decode("utf-8"))
-    except (UnicodeDecodeError, json.JSONDecodeError):
-        patch_payload = None
-    patch_json = patch_payload if isinstance(patch_payload, dict) else {}
-    schema_verified = patch_json.get("profile") == getattr(row, "patch_schema_version", None)
-    patch_field_hash = _plain_hash_prefix(str(patch_json.get("field_name_hash_prefix", "")))
-    patch_selector_hash = _plain_hash_prefix(str(patch_json.get("selector_hash_prefix", "")))
-    expected_field_hash = _plain_hash_prefix(str(getattr(row, "field_name_hash_prefix", "")))
-    expected_selector_hash = _plain_hash_prefix(str(getattr(row, "selector_hash_prefix", "")))
-    field_selector_hash_verified = (
-        patch_field_hash is not None
-        and patch_selector_hash is not None
-        and patch_field_hash == expected_field_hash
-        and patch_selector_hash == expected_selector_hash
-    )
-    findings: list[str] = []
-    if not digest_verified:
-        findings.append("patch_digest_mismatch")
-    if not size_verified:
-        findings.append("patch_size_mismatch")
-    if not schema_verified:
-        findings.append("patch_schema_mismatch")
-    if not field_selector_hash_verified:
-        findings.append("field_selector_hash_mismatch")
-    verification_status = (
-        "verified_selector_patch_artifact"
-        if digest_verified and size_verified and schema_verified and field_selector_hash_verified
-        else "blocked_selector_patch_artifact_verification_failed"
-    )
-    return _selector_patch_artifact_verification_summary(
-        row,
-        verification_status=verification_status,
-        patch_read_bytes=patch_read_bytes,
-        max_patch_bytes=max_patch_bytes,
-        digest_verified=digest_verified,
-        size_verified=size_verified,
-        schema_verified=schema_verified,
-        field_selector_hash_verified=field_selector_hash_verified,
-        findings=findings,
-        patch_profile=_low_cardinality_value(patch_json.get("profile"), fallback="missing"),
-        patch_operation_count=_selector_patch_operation_count(patch_json),
-        computed_digest_prefix=_digest_hash_prefix(computed_digest),
-    )
-
-
-def _selector_patch_artifact_verification_summary(
-    row: GeneratedSiteCrawlerSelectorPatchArtifact,
-    *,
-    verification_status: str,
-    patch_read_bytes: int,
-    max_patch_bytes: int,
-    digest_verified: bool,
-    size_verified: bool,
-    schema_verified: bool,
-    field_selector_hash_verified: bool,
-    findings: list[str],
-    patch_profile: str = "not_read",
-    patch_operation_count: int = 0,
-    computed_digest_prefix: str | None = None,
-) -> dict[str, object]:
     return {
-        "profile": "generated-site-crawler-selector-patch-artifact-verification-v1",
-        "patch_artifact_key_hash_prefix": _stable_hash_prefix(str(getattr(row, "patch_artifact_key", ""))),
-        "patch_storage_key_hash_prefix": _stable_hash_prefix(str(getattr(row, "patch_storage_key", ""))),
-        "patch_digest_prefix": _digest_hash_prefix(str(getattr(row, "patch_digest", ""))),
-        "computed_digest_prefix": computed_digest_prefix,
-        "verification_status": verification_status,
-        "patch_status": getattr(row, "patch_status", None),
-        "patch_profile": patch_profile,
-        "patch_read_bytes": patch_read_bytes,
-        "max_patch_bytes": max_patch_bytes,
-        "patch_operation_count": patch_operation_count,
-        "digest_verified": digest_verified,
-        "size_verified": size_verified,
-        "schema_verified": schema_verified,
-        "field_selector_hash_verified": field_selector_hash_verified,
-        "field_name_hash_prefix": getattr(row, "field_name_hash_prefix", None),
-        "selector_hash_prefix": getattr(row, "selector_hash_prefix", None),
-        "findings": findings,
-        "raw_selector_returned": False,
-        "raw_selector_patch_artifact_returned": False,
-        "patch_storage_key_returned": False,
-        "selector_update_written": False,
-        "crawler_updated": False,
-        "next_required_step": (
-            "review_and_apply_selector_patch_to_crawler_schema"
-            if verification_status == "verified_selector_patch_artifact"
-            else "resolve_selector_patch_artifact_verification_failure"
-        ),
-    }
-
-
-def _selector_patch_operation_count(patch_json: dict[str, object]) -> int:
-    operations = patch_json.get("operations")
-    if isinstance(operations, list):
-        return len(operations)
-    if isinstance(patch_json.get("selector_patch"), dict):
-        return 1
-    return 0
-
-
-def _apply_selector_patch_artifact_to_crawler(
-    row: GeneratedSiteCrawlerSelectorPatchArtifact,
-    crawler: GeneratedSiteCrawler,
-    *,
-    max_patch_bytes: int,
-) -> dict[str, object]:
-    if getattr(row, "verification_status", None) != "verified_selector_patch_artifact":
-        return _selector_patch_application_summary(
-            row,
-            application_status="blocked_selector_patch_artifact_not_verified",
-            max_patch_bytes=max_patch_bytes,
-            previous_schema_hash_prefix=_schema_hash_prefix(getattr(crawler, "field_schema_json", None)),
-            updated_schema_hash_prefix=_schema_hash_prefix(getattr(crawler, "field_schema_json", None)),
-            applied_operation_count=0,
-            findings=["selector_patch_artifact_not_verified"],
-        )
-    if getattr(row, "patch_status", None) not in {
-        "selector_patch_artifact_verified",
-        "selector_patch_applied_to_crawler_schema",
-    }:
-        return _selector_patch_application_summary(
-            row,
-            application_status="blocked_selector_patch_status_not_verified",
-            max_patch_bytes=max_patch_bytes,
-            previous_schema_hash_prefix=_schema_hash_prefix(getattr(crawler, "field_schema_json", None)),
-            updated_schema_hash_prefix=_schema_hash_prefix(getattr(crawler, "field_schema_json", None)),
-            applied_operation_count=0,
-            findings=["selector_patch_status_not_verified"],
-        )
-    patch_json = _read_selector_patch_artifact_json(row, max_patch_bytes=max_patch_bytes)
-    application = _apply_selector_patch_json_to_field_schema(
-        getattr(crawler, "field_schema_json", None),
-        patch_json,
-        field_name_hash_prefix=_plain_hash_prefix(str(getattr(row, "field_name_hash_prefix", ""))),
-        selector_hash_prefix=_plain_hash_prefix(str(getattr(row, "selector_hash_prefix", ""))),
-        patch_artifact_id=getattr(row, "id", None),
-    )
-    if application["application_status"] == "applied_selector_patch_to_crawler_schema":
-        crawler.field_schema_json = application["field_schema_json"]
-    summary = _selector_patch_application_summary(
-        row,
-        application_status=str(application["application_status"]),
-        max_patch_bytes=max_patch_bytes,
-        previous_schema_hash_prefix=application.get("previous_schema_hash_prefix"),
-        updated_schema_hash_prefix=application.get("updated_schema_hash_prefix"),
-        applied_operation_count=int(application.get("applied_operation_count", 0) or 0),
-        findings=list(application.get("findings", [])),
-        selector_version_hash_prefix=application.get("selector_version_hash_prefix"),
-    )
-    rollback_private = application.get("rollback_private_json")
-    if isinstance(rollback_private, dict):
-        summary["rollback_private_json"] = rollback_private
-    return summary
-
-
-def _read_selector_patch_artifact_json(
-    row: GeneratedSiteCrawlerSelectorPatchArtifact,
-    *,
-    max_patch_bytes: int,
-) -> dict[str, object]:
-    patch_size = _optional_non_negative_row_int(getattr(row, "patch_size_bytes", None)) or 0
-    if patch_size > max_patch_bytes:
-        return {}
-    storage = build_artifact_storage()
-    get_bytes = getattr(storage, "get_bytes", None)
-    if not callable(get_bytes):
-        raise ValueError("artifact storage backend must implement get_bytes")
-    patch_bytes = get_bytes(str(getattr(row, "patch_storage_key", "")))
-    if len(patch_bytes) > max_patch_bytes:
-        return {}
-    try:
-        patch_payload = json.loads(patch_bytes.decode("utf-8"))
-    except (UnicodeDecodeError, json.JSONDecodeError):
-        return {}
-    return patch_payload if isinstance(patch_payload, dict) else {}
-
-
-def _apply_selector_patch_json_to_field_schema(
-    field_schema: object,
-    patch_json: dict[str, object],
-    *,
-    field_name_hash_prefix: str | None,
-    selector_hash_prefix: str | None,
-    patch_artifact_id: object,
-) -> dict[str, object]:
-    previous_schema = field_schema if isinstance(field_schema, dict) else {}
-    previous_schema_hash = _schema_hash_prefix(previous_schema)
-    updated_schema = json.loads(json.dumps(previous_schema, sort_keys=True, ensure_ascii=True))
-    operations = _selector_patch_operations(patch_json)
-    if not operations:
-        return {
-            "application_status": "blocked_selector_patch_has_no_operations",
-            "field_schema_json": previous_schema,
-            "previous_schema_hash_prefix": previous_schema_hash,
-            "updated_schema_hash_prefix": previous_schema_hash,
-            "applied_operation_count": 0,
-            "findings": ["selector_patch_has_no_operations"],
-        }
-    applied_count = 0
-    findings: list[str] = []
-    for operation in operations:
-        if _low_cardinality_value(operation.get("op"), fallback="replace_selector") not in {
-            "replace_selector",
-            "set_selector",
-            "update_selector",
-        }:
-            findings.append("unsupported_selector_patch_operation")
-            continue
-        selector = operation.get("selector") or operation.get("css_selector") or operation.get("css")
-        if not isinstance(selector, str) or not selector.strip():
-            findings.append("missing_selector")
-            continue
-        selector_text = selector.strip()
-        field_name = _selector_patch_field_name(updated_schema, operation, field_name_hash_prefix=field_name_hash_prefix)
-        if field_name is None:
-            findings.append("field_not_found_for_selector_patch")
-            continue
-        _set_selector_for_field(updated_schema, field_name=field_name, selector=selector_text)
-        applied_count += 1
-    if applied_count < 1:
-        return {
-            "application_status": "blocked_selector_patch_no_applicable_operations",
-            "field_schema_json": previous_schema,
-            "previous_schema_hash_prefix": previous_schema_hash,
-            "updated_schema_hash_prefix": previous_schema_hash,
-            "applied_operation_count": 0,
-            "findings": findings or ["selector_patch_no_applicable_operations"],
-        }
-    selector_version = str(
-        patch_json.get("selector_version")
-        or patch_json.get("new_selector_version")
-        or f"selector-patch-{patch_artifact_id}"
-    )
-    updated_schema["selector_version"] = selector_version
-    updated_schema["selector_patch_last_applied"] = {
-        "profile": "generated-site-crawler-selector-patch-application-summary-v1",
+        "profile": GENERATED_SITE_CRAWLER_SELECTOR_DRIFT_SELECTOR_PATCH_ARTIFACT_VERIFICATION_PROFILE,
+        "source": "removed_generated_site_crawler_selector_patch_artifact_ledger",
         "patch_artifact_id": patch_artifact_id,
-        "field_name_hash_prefix": field_name_hash_prefix,
-        "selector_hash_prefix": selector_hash_prefix,
-        "applied_operation_count": applied_count,
-        "raw_selector_stored_in_schema": True,
-        "raw_selector_returned": False,
-    }
-    updated_schema_hash = _schema_hash_prefix(updated_schema)
-    return {
-        "application_status": "applied_selector_patch_to_crawler_schema",
-        "field_schema_json": updated_schema,
-        "previous_schema_hash_prefix": previous_schema_hash,
-        "updated_schema_hash_prefix": updated_schema_hash,
-        "selector_version_hash_prefix": _stable_hash_prefix(selector_version),
-        "applied_operation_count": applied_count,
-        "findings": findings,
-        "rollback_private_json": {
-            "profile": "generated-site-crawler-selector-patch-private-rollback-snapshot-v1",
-            "previous_field_schema_json": previous_schema,
-            "previous_schema_hash_prefix": previous_schema_hash,
-            "updated_schema_hash_prefix": updated_schema_hash,
-            "raw_selector_may_be_stored": True,
+        "materialization_request_id": None,
+        "proposal_id": None,
+        "approval_id": None,
+        "trial_id": None,
+        "request_id": None,
+        "site_crawler_id": None,
+        "patch_status": "skipped_removed_ledger",
+        "verification_status": "skipped_removed_ledger",
+        "verification": None,
+        "patch_artifact_profile": None,
+        "ledger_table": None,
+        "removed_table": "generated_site_crawler_selector_patch_artifacts",
+        "removed_ledger_table_query": False,
+        "verification_policy": {
+            "patch_artifact_body_read": False,
+            "max_patch_bytes": max_patch_bytes,
+            "digest_verified": False,
+            "size_verified": False,
+            "schema_verified": False,
+            "field_selector_hash_verified": False,
             "raw_selector_returned": False,
+            "raw_selector_patch_artifact_returned": False,
+            "patch_storage_key_returned": False,
+            "selector_update_written": False,
+            "crawler_updated": False,
+            "removed_ledger_table_query": False,
         },
+        "limitations": [
+            "generated_site_crawler_selector_patch_artifact_ledger_removed",
+            "selector_patch_artifact_verification_skipped",
+            "bounded_private_patch_artifact_read_skipped",
+            "raw_selector_patch_artifact_not_returned",
+            "patch_storage_key_not_returned",
+            "not_selector_update",
+            "not_crawler_registry_update",
+            "not_auto_script_promotion",
+            "not_rollback_controller",
+            "raw_selectors_not_returned",
+            "raw_field_values_not_returned",
+            "raw_dom_not_returned",
+            "raw_urls_not_returned",
+        ],
     }
 
 
-def _selector_patch_operations(patch_json: dict[str, object]) -> list[dict[str, object]]:
-    operations = patch_json.get("operations")
-    if isinstance(operations, list):
-        return [item for item in operations if isinstance(item, dict)][:20]
-    selector_patch = patch_json.get("selector_patch")
-    if isinstance(selector_patch, dict):
-        return [selector_patch]
-    return []
-
-
-def _selector_patch_field_name(
-    field_schema: dict[str, object],
-    operation: dict[str, object],
+def _removed_selector_patch_apply_result(
     *,
-    field_name_hash_prefix: str | None,
-) -> str | None:
-    explicit = operation.get("field_name") or operation.get("name") or operation.get("field")
-    if isinstance(explicit, str) and explicit.strip():
-        return explicit.strip()
-    operation_hash = _plain_hash_prefix(str(operation.get("field_name_hash_prefix", ""))) or field_name_hash_prefix
-    if operation_hash is None:
-        return None
-    for field in _frontier_payload_schema_fields(field_schema):
-        field_name = field.get("name", "")
-        if _stable_hash_prefix(field_name) == operation_hash:
-            return field_name
-    return None
-
-
-def _set_selector_for_field(field_schema: dict[str, object], *, field_name: str, selector: str) -> None:
-    selectors = field_schema.get("selectors")
-    if not isinstance(selectors, dict):
-        selectors = {}
-        field_schema["selectors"] = selectors
-    selectors[field_name] = selector
-    fields = field_schema.get("fields")
-    if isinstance(fields, list):
-        for item in fields:
-            if isinstance(item, dict) and item.get("name") == field_name:
-                item["selector"] = selector
-    elif isinstance(fields, dict):
-        item = fields.get(field_name)
-        if isinstance(item, dict):
-            item["selector"] = selector
-        elif isinstance(item, str):
-            fields[field_name] = {"name": field_name, "selector": selector}
-
-
-def _selector_patch_application_summary(
-    row: GeneratedSiteCrawlerSelectorPatchArtifact,
-    *,
-    application_status: str,
+    patch_artifact_id: int,
     max_patch_bytes: int,
-    previous_schema_hash_prefix: object,
-    updated_schema_hash_prefix: object,
-    applied_operation_count: int,
-    findings: list[str],
-    selector_version_hash_prefix: object | None = None,
 ) -> dict[str, object]:
     return {
-        "profile": "generated-site-crawler-selector-patch-application-v1",
-        "patch_artifact_key_hash_prefix": _stable_hash_prefix(str(getattr(row, "patch_artifact_key", ""))),
-        "patch_storage_key_hash_prefix": _stable_hash_prefix(str(getattr(row, "patch_storage_key", ""))),
-        "patch_digest_prefix": _digest_hash_prefix(str(getattr(row, "patch_digest", ""))),
-        "verification_status": getattr(row, "verification_status", None),
-        "patch_status": getattr(row, "patch_status", None),
-        "application_status": application_status,
-        "max_patch_bytes": max_patch_bytes,
-        "field_name_hash_prefix": getattr(row, "field_name_hash_prefix", None),
-        "selector_hash_prefix": getattr(row, "selector_hash_prefix", None),
-        "previous_schema_hash_prefix": previous_schema_hash_prefix,
-        "updated_schema_hash_prefix": updated_schema_hash_prefix,
-        "selector_version_hash_prefix": selector_version_hash_prefix,
-        "applied_operation_count": applied_operation_count,
-        "findings": findings,
-        "raw_selector_returned": False,
-        "raw_selector_patch_artifact_returned": False,
-        "patch_storage_key_returned": False,
-        "crawler_updated": application_status == "applied_selector_patch_to_crawler_schema",
-        "rollback_evidence_recorded": application_status == "applied_selector_patch_to_crawler_schema",
-        "next_required_step": (
-            "run_selector_patch_post_apply_trial"
-            if application_status == "applied_selector_patch_to_crawler_schema"
-            else "resolve_selector_patch_application_failure"
-        ),
+        "profile": GENERATED_SITE_CRAWLER_SELECTOR_DRIFT_SELECTOR_PATCH_APPLY_PROFILE,
+        "source": "removed_generated_site_crawler_selector_patch_artifact_ledger",
+        "patch_artifact_id": patch_artifact_id,
+        "materialization_request_id": None,
+        "proposal_id": None,
+        "approval_id": None,
+        "trial_id": None,
+        "request_id": None,
+        "site_crawler_id": None,
+        "patch_status": "skipped_removed_ledger",
+        "verification_status": "skipped_removed_ledger",
+        "application_status": "skipped_removed_ledger",
+        "application": None,
+        "patch_artifact_profile": None,
+        "ledger_table": None,
+        "removed_table": "generated_site_crawler_selector_patch_artifacts",
+        "removed_ledger_table_query": False,
+        "application_policy": {
+            "requires_verified_selector_patch_artifact": True,
+            "crawler_field_schema_updated": False,
+            "rollback_evidence_recorded": False,
+            "raw_selector_returned": False,
+            "raw_selector_patch_artifact_returned": False,
+            "patch_storage_key_returned": False,
+            "auto_promotes_script": False,
+            "rollback_controller": False,
+            "removed_ledger_table_query": False,
+            "max_patch_bytes": max_patch_bytes,
+        },
+        "limitations": [
+            "generated_site_crawler_selector_patch_artifact_ledger_removed",
+            "selector_patch_apply_skipped",
+            "verified_patch_artifact_required",
+            "not_auto_script_promotion",
+            "raw_selectors_not_returned",
+            "raw_selector_patch_artifact_not_returned",
+            "patch_storage_key_not_returned",
+            "raw_field_values_not_returned",
+            "raw_dom_not_returned",
+            "raw_urls_not_returned",
+        ],
     }
 
 
-def _selector_patch_public_application_json(application: dict[str, object]) -> dict[str, object]:
-    return {key: value for key, value in application.items() if key != "rollback_private_json"}
-
-
-def _post_apply_selector_patch_schema_trial(
-    row: GeneratedSiteCrawlerSelectorPatchArtifact,
-    crawler: GeneratedSiteCrawler,
+def _removed_selector_patch_post_apply_trial_result(
     *,
+    patch_artifact_id: int,
     max_patch_bytes: int,
-) -> dict[str, object]:
-    if getattr(row, "application_status", None) != "applied_selector_patch_to_crawler_schema":
-        return _selector_patch_post_apply_trial_summary(
-            row,
-            post_apply_trial_status="blocked_selector_patch_not_applied",
-            max_patch_bytes=max_patch_bytes,
-            checked_operation_count=0,
-            matched_operation_count=0,
-            findings=["selector_patch_not_applied"],
-        )
-    patch_json = _read_selector_patch_artifact_json(row, max_patch_bytes=max_patch_bytes)
-    operations = _selector_patch_operations(patch_json)
-    if not operations:
-        return _selector_patch_post_apply_trial_summary(
-            row,
-            post_apply_trial_status="blocked_selector_patch_has_no_operations",
-            max_patch_bytes=max_patch_bytes,
-            checked_operation_count=0,
-            matched_operation_count=0,
-            findings=["selector_patch_has_no_operations"],
-        )
-    field_schema = getattr(crawler, "field_schema_json", None)
-    checked_count = 0
-    matched_count = 0
-    findings: list[str] = []
-    field_profiles: list[dict[str, object]] = []
-    for operation in operations[:20]:
-        selector = operation.get("selector") or operation.get("css_selector") or operation.get("css")
-        if not isinstance(selector, str) or not selector.strip():
-            findings.append("missing_selector")
-            continue
-        field_name = _selector_patch_field_name(
-            field_schema if isinstance(field_schema, dict) else {},
-            operation,
-            field_name_hash_prefix=_plain_hash_prefix(str(getattr(row, "field_name_hash_prefix", ""))),
-        )
-        if field_name is None:
-            findings.append("field_not_found_for_post_apply_trial")
-            continue
-        checked_count += 1
-        expected_selector_hash = _stable_hash_prefix(selector.strip())
-        current_selector = _current_selector_for_schema_field(field_schema, field_name=field_name)
-        current_selector_hash = _stable_hash_prefix(current_selector) if current_selector else None
-        matched = expected_selector_hash == current_selector_hash
-        if matched:
-            matched_count += 1
-        else:
-            findings.append("selector_hash_mismatch_after_apply")
-        field_profiles.append(
-            {
-                "field_name_hash_prefix": _stable_hash_prefix(field_name),
-                "expected_selector_hash_prefix": expected_selector_hash,
-                "current_selector_hash_prefix": current_selector_hash,
-                "selector_hash_matched": matched,
-            }
-        )
-    post_apply_trial_status = (
-        "post_apply_schema_trial_passed"
-        if checked_count > 0 and matched_count == checked_count
-        else "post_apply_schema_trial_failed"
-    )
-    return _selector_patch_post_apply_trial_summary(
-        row,
-        post_apply_trial_status=post_apply_trial_status,
-        max_patch_bytes=max_patch_bytes,
-        checked_operation_count=checked_count,
-        matched_operation_count=matched_count,
-        findings=findings,
-        field_profiles=field_profiles,
-        crawler_schema_hash_prefix=_schema_hash_prefix(field_schema),
-    )
-
-
-def _current_selector_for_schema_field(field_schema: object, *, field_name: str) -> str:
-    if not isinstance(field_schema, dict):
-        return ""
-    selector = _selector_for_field_name(field_name, field_schema.get("selectors"))
-    if selector:
-        return selector
-    for candidate in _frontier_payload_schema_fields(field_schema):
-        if candidate.get("name") == field_name:
-            return candidate.get("selector", "")
-    return ""
-
-
-def _selector_patch_post_apply_trial_summary(
-    row: GeneratedSiteCrawlerSelectorPatchArtifact,
-    *,
-    post_apply_trial_status: str,
-    max_patch_bytes: int,
-    checked_operation_count: int,
-    matched_operation_count: int,
-    findings: list[str],
-    field_profiles: list[dict[str, object]] | None = None,
-    crawler_schema_hash_prefix: str | None = None,
 ) -> dict[str, object]:
     return {
-        "profile": "generated-site-crawler-selector-patch-post-apply-schema-trial-v1",
-        "patch_artifact_key_hash_prefix": _stable_hash_prefix(str(getattr(row, "patch_artifact_key", ""))),
-        "patch_storage_key_hash_prefix": _stable_hash_prefix(str(getattr(row, "patch_storage_key", ""))),
-        "patch_digest_prefix": _digest_hash_prefix(str(getattr(row, "patch_digest", ""))),
-        "verification_status": getattr(row, "verification_status", None),
-        "application_status": getattr(row, "application_status", None),
-        "post_apply_trial_status": post_apply_trial_status,
-        "max_patch_bytes": max_patch_bytes,
-        "checked_operation_count": checked_operation_count,
-        "matched_operation_count": matched_operation_count,
-        "field_profiles": field_profiles or [],
-        "crawler_schema_hash_prefix": crawler_schema_hash_prefix,
-        "findings": findings,
-        "source_dom_trial_run": False,
-        "live_payload_trial_run": False,
-        "raw_selector_returned": False,
-        "raw_selector_patch_artifact_returned": False,
-        "patch_storage_key_returned": False,
-        "auto_promotes_script": False,
-        "rollback_controller": False,
-        "next_required_step": (
-            "review_selector_patch_for_promotion"
-            if post_apply_trial_status == "post_apply_schema_trial_passed"
-            else "resolve_post_apply_selector_patch_trial_failure"
-        ),
+        "profile": GENERATED_SITE_CRAWLER_SELECTOR_DRIFT_SELECTOR_PATCH_POST_APPLY_TRIAL_PROFILE,
+        "source": "removed_generated_site_crawler_selector_patch_artifact_ledger",
+        "patch_artifact_id": patch_artifact_id,
+        "materialization_request_id": None,
+        "proposal_id": None,
+        "approval_id": None,
+        "trial_id": None,
+        "request_id": None,
+        "site_crawler_id": None,
+        "patch_status": "skipped_removed_ledger",
+        "verification_status": "skipped_removed_ledger",
+        "application_status": "skipped_removed_ledger",
+        "post_apply_trial_status": "skipped_removed_ledger",
+        "post_apply_trial": None,
+        "patch_artifact_profile": None,
+        "ledger_table": None,
+        "removed_table": "generated_site_crawler_selector_patch_artifacts",
+        "removed_ledger_table_query": False,
+        "trial_policy": {
+            "requires_applied_selector_patch": True,
+            "schema_level_trial_only": True,
+            "source_dom_trial_run": False,
+            "live_payload_trial_run": False,
+            "raw_selector_returned": False,
+            "raw_selector_patch_artifact_returned": False,
+            "patch_storage_key_returned": False,
+            "auto_promotes_script": False,
+            "rollback_controller": False,
+            "removed_ledger_table_query": False,
+            "max_patch_bytes": max_patch_bytes,
+        },
+        "limitations": [
+            "generated_site_crawler_selector_patch_artifact_ledger_removed",
+            "selector_patch_post_apply_trial_skipped",
+            "not_source_dom_trial",
+            "not_live_payload_trial",
+            "not_auto_script_promotion",
+            "not_rollback_controller",
+            "raw_selectors_not_returned",
+            "raw_selector_patch_artifact_not_returned",
+            "patch_storage_key_not_returned",
+            "raw_field_values_not_returned",
+            "raw_dom_not_returned",
+            "raw_urls_not_returned",
+        ],
     }
 
 
-def _post_apply_selector_patch_source_trial(
-    db: Session,
-    row: GeneratedSiteCrawlerSelectorPatchArtifact,
-    crawler: GeneratedSiteCrawler,
-    payload_rows: list[GeneratedSiteCrawlerPayload],
+def _removed_selector_patch_post_apply_source_trial_result(
     *,
+    patch_artifact_id: int,
+    limit: int,
     max_source_bytes: int,
     max_patch_bytes: int,
     min_success_rate: float,
 ) -> dict[str, object]:
-    if getattr(row, "post_apply_trial_status", None) != "post_apply_schema_trial_passed":
-        return _selector_patch_post_apply_source_trial_summary(
-            row,
-            post_apply_source_trial_status="blocked_schema_post_apply_trial_not_passed",
-            max_source_bytes=max_source_bytes,
-            max_patch_bytes=max_patch_bytes,
-            min_success_rate=min_success_rate,
-            sampled_payload_count=len(payload_rows),
-            findings=["schema_post_apply_trial_not_passed"],
-        )
-    patch_json = _read_selector_patch_artifact_json(row, max_patch_bytes=max_patch_bytes)
-    operations = _selector_patch_operations(patch_json)
-    if not operations:
-        return _selector_patch_post_apply_source_trial_summary(
-            row,
-            post_apply_source_trial_status="blocked_selector_patch_has_no_operations",
-            max_source_bytes=max_source_bytes,
-            max_patch_bytes=max_patch_bytes,
-            min_success_rate=min_success_rate,
-            sampled_payload_count=len(payload_rows),
-            findings=["selector_patch_has_no_operations"],
-        )
-    field_schema = getattr(crawler, "field_schema_json", None)
-    selector_candidates: list[dict[str, object]] = []
-    findings: list[str] = []
-    for operation in operations[:20]:
-        selector = operation.get("selector") or operation.get("css_selector") or operation.get("css")
-        if not isinstance(selector, str) or not selector.strip():
-            findings.append("missing_selector")
-            continue
-        field_name = _selector_patch_field_name(
-            field_schema if isinstance(field_schema, dict) else {},
-            operation,
-            field_name_hash_prefix=_plain_hash_prefix(str(getattr(row, "field_name_hash_prefix", ""))),
-        )
-        field_hash = _stable_hash_prefix(field_name) if field_name else getattr(row, "field_name_hash_prefix", None)
-        selector_candidates.append(
-            {
-                "selector": selector.strip(),
-                "selector_hash_prefix": _stable_hash_prefix(selector.strip()),
-                "candidate_strategy": "post_apply_patch_selector",
-                "field_name_hash_prefix": field_hash,
-            }
-        )
-        if field_name is None:
-            findings.append("field_not_found_for_post_apply_source_trial")
-    if not selector_candidates:
-        return _selector_patch_post_apply_source_trial_summary(
-            row,
-            post_apply_source_trial_status="blocked_no_selector_candidates",
-            max_source_bytes=max_source_bytes,
-            max_patch_bytes=max_patch_bytes,
-            min_success_rate=min_success_rate,
-            sampled_payload_count=len(payload_rows),
-            findings=findings or ["no_selector_candidates"],
-        )
-    evidence = _selector_drift_candidate_selector_trial_evidence(
-        db,
-        payload_rows,
-        selector_candidates=selector_candidates,
-        source_byte_limit=max_source_bytes,
-    )
-    candidate_profiles = []
-    for index, profile in enumerate(evidence.get("candidate_profiles", [])):
-        if not isinstance(profile, dict):
-            continue
-        candidate = selector_candidates[index] if index < len(selector_candidates) else {}
-        compact_profile = dict(profile)
-        compact_profile["field_name_hash_prefix"] = candidate.get("field_name_hash_prefix")
-        candidate_profiles.append(compact_profile)
-    failed_profiles = [
-        profile
-        for profile in candidate_profiles
-        if float(profile.get("candidate_success_rate") or 0.0) < min_success_rate
-    ]
-    if _non_negative_int(evidence.get("source_artifact_read_count")) <= 0:
-        status = "insufficient_source_artifact_evidence"
-        findings.append("no_source_artifact_read")
-    elif failed_profiles:
-        status = "post_apply_source_dom_trial_failed"
-        findings.append("selector_source_success_rate_below_threshold")
-    else:
-        status = "post_apply_source_dom_trial_passed"
-    return _selector_patch_post_apply_source_trial_summary(
-        row,
-        post_apply_source_trial_status=status,
-        max_source_bytes=max_source_bytes,
-        max_patch_bytes=max_patch_bytes,
-        min_success_rate=min_success_rate,
-        sampled_payload_count=len(payload_rows),
-        source_evidence={key: value for key, value in evidence.items() if key != "candidate_profiles"},
-        candidate_profiles=candidate_profiles,
-        findings=findings,
-        crawler_schema_hash_prefix=_schema_hash_prefix(field_schema),
-    )
-
-
-def _selector_patch_post_apply_source_trial_summary(
-    row: GeneratedSiteCrawlerSelectorPatchArtifact,
-    *,
-    post_apply_source_trial_status: str,
-    max_source_bytes: int,
-    max_patch_bytes: int,
-    min_success_rate: float,
-    sampled_payload_count: int,
-    findings: list[str],
-    source_evidence: dict[str, object] | None = None,
-    candidate_profiles: list[dict[str, object]] | None = None,
-    crawler_schema_hash_prefix: str | None = None,
-) -> dict[str, object]:
     return {
-        "profile": "generated-site-crawler-selector-patch-post-apply-source-dom-trial-v1",
-        "patch_artifact_key_hash_prefix": _stable_hash_prefix(str(getattr(row, "patch_artifact_key", ""))),
-        "patch_storage_key_hash_prefix": _stable_hash_prefix(str(getattr(row, "patch_storage_key", ""))),
-        "patch_digest_prefix": _digest_hash_prefix(str(getattr(row, "patch_digest", ""))),
-        "verification_status": getattr(row, "verification_status", None),
-        "application_status": getattr(row, "application_status", None),
-        "post_apply_trial_status": getattr(row, "post_apply_trial_status", None),
-        "post_apply_source_trial_status": post_apply_source_trial_status,
-        "sampled_payload_count": sampled_payload_count,
-        "max_source_bytes": max_source_bytes,
-        "max_patch_bytes": max_patch_bytes,
-        "min_success_rate": min_success_rate,
-        "candidate_profiles": candidate_profiles or [],
-        "source_evidence": source_evidence or {},
-        "crawler_schema_hash_prefix": crawler_schema_hash_prefix,
-        "findings": findings,
-        "payload_body_read": False,
-        "source_capture_bytes_read": True,
-        "source_dom_trial_run": post_apply_source_trial_status
-        in {"post_apply_source_dom_trial_passed", "post_apply_source_dom_trial_failed"},
-        "live_payload_trial_run": False,
-        "raw_selector_returned": False,
-        "raw_selector_patch_artifact_returned": False,
-        "patch_storage_key_returned": False,
-        "raw_field_value_returned": False,
-        "raw_dom_returned": False,
-        "auto_promotes_script": False,
-        "rollback_controller": False,
-        "next_required_step": (
-            "review_selector_patch_for_promotion"
-            if post_apply_source_trial_status == "post_apply_source_dom_trial_passed"
-            else "resolve_post_apply_source_selector_trial_failure"
-        ),
+        "profile": GENERATED_SITE_CRAWLER_SELECTOR_DRIFT_SELECTOR_PATCH_POST_APPLY_SOURCE_TRIAL_PROFILE,
+        "source": "removed_generated_site_crawler_selector_patch_artifact_ledger",
+        "patch_artifact_id": patch_artifact_id,
+        "materialization_request_id": None,
+        "proposal_id": None,
+        "approval_id": None,
+        "trial_id": None,
+        "request_id": None,
+        "site_crawler_id": None,
+        "generated_run_id": None,
+        "limit": limit,
+        "payload_truncated": False,
+        "patch_status": "skipped_removed_ledger",
+        "verification_status": "skipped_removed_ledger",
+        "application_status": "skipped_removed_ledger",
+        "post_apply_trial_status": "skipped_removed_ledger",
+        "post_apply_source_trial_status": "skipped_removed_ledger",
+        "post_apply_source_trial": None,
+        "patch_artifact_profile": None,
+        "ledger_table": None,
+        "removed_table": "generated_site_crawler_selector_patch_artifacts",
+        "removed_ledger_table_query": False,
+        "trial_policy": {
+            "requires_schema_post_apply_trial": True,
+            "source_dom_trial_run": False,
+            "live_payload_trial_run": False,
+            "payload_body_read": False,
+            "source_capture_bytes_read": False,
+            "raw_selector_returned": False,
+            "raw_selector_patch_artifact_returned": False,
+            "patch_storage_key_returned": False,
+            "auto_promotes_script": False,
+            "rollback_controller": False,
+            "removed_ledger_table_query": False,
+            "max_source_bytes": max_source_bytes,
+            "max_patch_bytes": max_patch_bytes,
+            "min_success_rate": min_success_rate,
+        },
+        "limitations": [
+            "generated_site_crawler_selector_patch_artifact_ledger_removed",
+            "selector_patch_post_apply_source_trial_skipped",
+            "post_apply_source_dom_trial_not_run",
+            "not_live_payload_trial",
+            "not_auto_script_promotion",
+            "not_rollback_controller",
+            "raw_selectors_not_returned",
+            "raw_selector_patch_artifact_not_returned",
+            "patch_storage_key_not_returned",
+            "raw_field_values_not_returned",
+            "raw_dom_not_returned",
+            "raw_urls_not_returned",
+        ],
     }
 
 
-def _post_apply_selector_patch_live_payload_trial(
-    db: Session,
-    row: GeneratedSiteCrawlerSelectorPatchArtifact,
-    crawler: GeneratedSiteCrawler,
-    payload_rows: list[GeneratedSiteCrawlerPayload],
+def _removed_selector_patch_post_apply_live_payload_trial_result(
     *,
+    patch_artifact_id: int,
+    limit: int,
     max_source_bytes: int,
     max_text_chars: int,
     min_field_coverage_ratio: float,
 ) -> dict[str, object]:
-    if getattr(row, "post_apply_source_trial_status", None) != "post_apply_source_dom_trial_passed":
-        return _selector_patch_post_apply_live_payload_trial_summary(
-            row,
-            post_apply_live_trial_status="blocked_source_dom_post_apply_trial_not_passed",
-            max_source_bytes=max_source_bytes,
-            max_text_chars=max_text_chars,
-            min_field_coverage_ratio=min_field_coverage_ratio,
-            sampled_payload_count=len(payload_rows),
-            findings=["source_dom_post_apply_trial_not_passed"],
-        )
-    source_profiles: list[dict[str, object]] = []
-    source_candidate_count = 0
-    source_artifact_read_count = 0
-    source_artifact_missing_count = 0
-    source_storage_path_missing_count = 0
-    source_artifact_too_large_count = 0
-    source_artifact_read_error_count = 0
-    source_bytes_read = 0
-    matched_field_count_total = 0
-    field_count_total = 0
-    payload_size_bytes_total = 0
-    coverage_values: list[float] = []
-    findings: list[str] = []
-    seen_sources: set[tuple[str, int]] = set()
-    storage = None
-    for payload_row in payload_rows:
-        capture_kind = getattr(payload_row, "source_capture_kind", None)
-        capture_id = getattr(payload_row, "source_capture_id", None)
-        if not isinstance(capture_kind, str) or not isinstance(capture_id, int) or isinstance(capture_id, bool):
-            continue
-        source_key = (capture_kind, capture_id)
-        if source_key in seen_sources:
-            continue
-        seen_sources.add(source_key)
-        source_candidate_count += 1
-        artifact = _source_capture_artifact(db, capture_kind=capture_kind, capture_id=capture_id)
-        if artifact is None:
-            source_artifact_missing_count += 1
-            continue
-        storage_path = getattr(artifact, "storage_path", None)
-        if not isinstance(storage_path, str) or not storage_path.strip():
-            source_storage_path_missing_count += 1
-            continue
-        source_size = getattr(artifact, "size_bytes", None)
-        if isinstance(source_size, int) and source_size > max_source_bytes:
-            source_artifact_too_large_count += 1
-            continue
-        if storage is None:
-            storage = build_artifact_storage()
-        get_bytes = getattr(storage, "get_bytes", None)
-        if not callable(get_bytes):
-            source_artifact_read_error_count += 1
-            continue
-        try:
-            source_bytes = get_bytes(storage_path)
-        except Exception:
-            source_artifact_read_error_count += 1
-            continue
-        if len(source_bytes) > max_source_bytes:
-            source_artifact_too_large_count += 1
-            continue
-        source_artifact_read_count += 1
-        source_bytes_read += len(source_bytes)
-        source_digest = "sha256:" + hashlib.sha256(source_bytes).hexdigest()
-        extracted = _frontier_capture_useful_payload(
-            source_bytes,
-            crawler=crawler,
-            capture_kind=capture_kind,
-            capture_id=capture_id,
-            source_digest=source_digest,
-            max_text_chars=max_text_chars,
-        )
-        field_count = _non_negative_int(extracted.get("field_count"))
-        matched_field_count = _non_negative_int(extracted.get("matched_field_count"))
-        field_count_total += field_count
-        matched_field_count_total += matched_field_count
-        coverage = _optional_row_ratio(extracted.get("field_coverage_ratio"))
-        if coverage is not None:
-            coverage_values.append(coverage)
-        payload_size_bytes = len(extracted.get("payload", b"") if isinstance(extracted.get("payload"), bytes) else b"")
-        payload_size_bytes_total += payload_size_bytes
-        source_profiles.append(
-            {
-                "source_capture_kind": _low_cardinality_value(capture_kind, fallback="unknown"),
-                "source_capture_id": capture_id,
-                "source_digest_prefix": source_digest.removeprefix("sha256:")[:16],
-                "extractor_profile": _low_cardinality_value(extracted.get("profile"), fallback="unknown"),
-                "payload_size_bytes": payload_size_bytes,
-                "text_char_count": _non_negative_int(extracted.get("text_char_count")),
-                "field_count": field_count,
-                "matched_field_count": matched_field_count,
-                "field_coverage_ratio": coverage,
-                "field_profiles": _compact_extracted_field_evidence(extracted.get("field_evidence")),
-                "truncated": extracted.get("truncated") is True,
-                "payload_body_returned": False,
-                "raw_field_values_returned": False,
-            }
-        )
-    if source_artifact_read_count <= 0:
-        status = "insufficient_source_artifact_evidence"
-        findings.append("no_source_artifact_read")
-    elif not coverage_values:
-        status = "post_apply_live_payload_trial_failed"
-        findings.append("no_schema_guided_field_coverage")
-    elif min(coverage_values) < min_field_coverage_ratio:
-        status = "post_apply_live_payload_trial_failed"
-        findings.append("field_coverage_below_threshold")
-    else:
-        status = "post_apply_live_payload_trial_passed"
-    return _selector_patch_post_apply_live_payload_trial_summary(
-        row,
-        post_apply_live_trial_status=status,
-        max_source_bytes=max_source_bytes,
-        max_text_chars=max_text_chars,
-        min_field_coverage_ratio=min_field_coverage_ratio,
-        sampled_payload_count=len(payload_rows),
-        source_candidate_count=source_candidate_count,
-        source_artifact_read_count=source_artifact_read_count,
-        source_artifact_missing_count=source_artifact_missing_count,
-        source_storage_path_missing_count=source_storage_path_missing_count,
-        source_artifact_too_large_count=source_artifact_too_large_count,
-        source_artifact_read_error_count=source_artifact_read_error_count,
-        source_bytes_read=source_bytes_read,
-        extracted_payload_count=len(source_profiles),
-        field_count_total=field_count_total,
-        matched_field_count_total=matched_field_count_total,
-        min_field_coverage_ratio_observed=min(coverage_values) if coverage_values else None,
-        payload_size_bytes_total=payload_size_bytes_total,
-        source_profiles=source_profiles,
-        findings=findings,
-        crawler_schema_hash_prefix=_schema_hash_prefix(getattr(crawler, "field_schema_json", None)),
-    )
-
-
-def _compact_extracted_field_evidence(value: object) -> list[dict[str, object]]:
-    if not isinstance(value, list):
-        return []
-    profiles: list[dict[str, object]] = []
-    for item in value[:50]:
-        if not isinstance(item, dict):
-            continue
-        profiles.append(
-            {
-                "field_name_hash_prefix": _plain_hash_prefix(str(item.get("field_name_hash_prefix", ""))),
-                "selector_hash_prefix": _plain_hash_prefix(str(item.get("selector_hash_prefix", ""))),
-                "present": item.get("present") is True,
-                "value_digest_prefix": _digest_hash_prefix(str(item.get("value_digest_prefix", ""))),
-                "value_length_bucket": _low_cardinality_value(item.get("value_length_bucket"), fallback="unknown"),
-            }
-        )
-    return profiles
-
-
-def _selector_patch_post_apply_live_payload_trial_summary(
-    row: GeneratedSiteCrawlerSelectorPatchArtifact,
-    *,
-    post_apply_live_trial_status: str,
-    max_source_bytes: int,
-    max_text_chars: int,
-    min_field_coverage_ratio: float,
-    sampled_payload_count: int,
-    source_candidate_count: int = 0,
-    source_artifact_read_count: int = 0,
-    source_artifact_missing_count: int = 0,
-    source_storage_path_missing_count: int = 0,
-    source_artifact_too_large_count: int = 0,
-    source_artifact_read_error_count: int = 0,
-    source_bytes_read: int = 0,
-    extracted_payload_count: int = 0,
-    field_count_total: int = 0,
-    matched_field_count_total: int = 0,
-    min_field_coverage_ratio_observed: float | None = None,
-    payload_size_bytes_total: int = 0,
-    source_profiles: list[dict[str, object]] | None = None,
-    findings: list[str] | None = None,
-    crawler_schema_hash_prefix: str | None = None,
-) -> dict[str, object]:
     return {
-        "profile": "generated-site-crawler-selector-patch-post-apply-live-payload-trial-v1",
-        "patch_artifact_key_hash_prefix": _stable_hash_prefix(str(getattr(row, "patch_artifact_key", ""))),
-        "patch_storage_key_hash_prefix": _stable_hash_prefix(str(getattr(row, "patch_storage_key", ""))),
-        "patch_digest_prefix": _digest_hash_prefix(str(getattr(row, "patch_digest", ""))),
-        "verification_status": getattr(row, "verification_status", None),
-        "application_status": getattr(row, "application_status", None),
-        "post_apply_trial_status": getattr(row, "post_apply_trial_status", None),
-        "post_apply_source_trial_status": getattr(row, "post_apply_source_trial_status", None),
-        "post_apply_live_trial_status": post_apply_live_trial_status,
-        "sampled_payload_count": sampled_payload_count,
-        "source_candidate_count": source_candidate_count,
-        "source_artifact_read_count": source_artifact_read_count,
-        "source_artifact_missing_count": source_artifact_missing_count,
-        "source_storage_path_missing_count": source_storage_path_missing_count,
-        "source_artifact_too_large_count": source_artifact_too_large_count,
-        "source_artifact_read_error_count": source_artifact_read_error_count,
-        "source_bytes_read": source_bytes_read,
-        "extracted_payload_count": extracted_payload_count,
-        "field_count_total": field_count_total,
-        "matched_field_count_total": matched_field_count_total,
-        "min_field_coverage_ratio": min_field_coverage_ratio,
-        "min_field_coverage_ratio_observed": min_field_coverage_ratio_observed,
-        "payload_size_bytes_total": payload_size_bytes_total,
-        "max_source_bytes": max_source_bytes,
-        "max_text_chars": max_text_chars,
-        "source_profiles": source_profiles or [],
-        "crawler_schema_hash_prefix": crawler_schema_hash_prefix,
-        "findings": findings or [],
-        "payload_extraction_dry_run": True,
-        "payload_writer_called": False,
-        "payload_body_returned": False,
-        "raw_selector_returned": False,
-        "raw_selector_patch_artifact_returned": False,
-        "patch_storage_key_returned": False,
-        "raw_field_value_returned": False,
-        "raw_dom_returned": False,
-        "auto_promotes_script": False,
-        "rollback_controller": False,
-        "next_required_step": (
-            "review_selector_patch_for_promotion"
-            if post_apply_live_trial_status == "post_apply_live_payload_trial_passed"
-            else "resolve_post_apply_live_payload_trial_failure"
-        ),
+        "profile": GENERATED_SITE_CRAWLER_SELECTOR_DRIFT_SELECTOR_PATCH_POST_APPLY_LIVE_PAYLOAD_TRIAL_PROFILE,
+        "source": "removed_generated_site_crawler_selector_patch_artifact_ledger",
+        "patch_artifact_id": patch_artifact_id,
+        "materialization_request_id": None,
+        "proposal_id": None,
+        "approval_id": None,
+        "trial_id": None,
+        "request_id": None,
+        "site_crawler_id": None,
+        "generated_run_id": None,
+        "limit": limit,
+        "payload_truncated": False,
+        "patch_status": "skipped_removed_ledger",
+        "verification_status": "skipped_removed_ledger",
+        "application_status": "skipped_removed_ledger",
+        "post_apply_trial_status": "skipped_removed_ledger",
+        "post_apply_source_trial_status": "skipped_removed_ledger",
+        "post_apply_live_trial_status": "skipped_removed_ledger",
+        "post_apply_live_trial": None,
+        "patch_artifact_profile": None,
+        "ledger_table": None,
+        "removed_table": "generated_site_crawler_selector_patch_artifacts",
+        "removed_ledger_table_query": False,
+        "trial_policy": {
+            "requires_source_dom_post_apply_trial": True,
+            "live_payload_trial_run": False,
+            "source_capture_bytes_read": False,
+            "payload_extraction_dry_run": False,
+            "payload_writer_called": False,
+            "payload_body_returned": False,
+            "raw_selector_returned": False,
+            "raw_selector_patch_artifact_returned": False,
+            "patch_storage_key_returned": False,
+            "auto_promotes_script": False,
+            "rollback_controller": False,
+            "removed_ledger_table_query": False,
+            "max_source_bytes": max_source_bytes,
+            "max_text_chars": max_text_chars,
+            "min_field_coverage_ratio": min_field_coverage_ratio,
+        },
+        "limitations": [
+            "generated_site_crawler_selector_patch_artifact_ledger_removed",
+            "selector_patch_post_apply_live_payload_trial_skipped",
+            "payload_writer_not_called",
+            "not_auto_script_promotion",
+            "not_rollback_controller",
+            "raw_selectors_not_returned",
+            "raw_selector_patch_artifact_not_returned",
+            "patch_storage_key_not_returned",
+            "raw_field_values_not_returned",
+            "raw_dom_not_returned",
+            "raw_urls_not_returned",
+            "extracted_payload_body_not_returned",
+        ],
     }
 
 
-def _selector_patch_promotion_review_summary(
-    row: GeneratedSiteCrawlerSelectorPatchArtifact,
+def _removed_selector_patch_promotion_review_result(
     *,
-    decision: str,
+    patch_artifact_id: int,
     reviewer_id: str,
     review_note: str | None,
 ) -> dict[str, object]:
-    findings: list[str] = []
-    if decision == "approve" and getattr(row, "post_apply_live_trial_status", None) != "post_apply_live_payload_trial_passed":
-        promotion_status = "blocked_live_payload_trial_not_passed"
-        findings.append("live_payload_trial_not_passed")
-    elif decision == "approve":
-        promotion_status = "approved_for_selector_patch_promotion"
-    elif decision == "reject":
-        promotion_status = "rejected_selector_patch_promotion"
-    else:
-        promotion_status = "selector_patch_needs_repair"
     return {
-        "profile": "generated-site-crawler-selector-patch-promotion-review-v1",
-        "patch_artifact_key_hash_prefix": _stable_hash_prefix(str(getattr(row, "patch_artifact_key", ""))),
-        "patch_storage_key_hash_prefix": _stable_hash_prefix(str(getattr(row, "patch_storage_key", ""))),
-        "patch_digest_prefix": _digest_hash_prefix(str(getattr(row, "patch_digest", ""))),
-        "decision": decision,
-        "promotion_status": promotion_status,
-        "reviewer_id_hash_prefix": _stable_hash_prefix(reviewer_id),
-        "review_note_hash_prefix": _stable_hash_prefix(review_note) if review_note else None,
-        "verification_status": getattr(row, "verification_status", None),
-        "application_status": getattr(row, "application_status", None),
-        "post_apply_trial_status": getattr(row, "post_apply_trial_status", None),
-        "post_apply_source_trial_status": getattr(row, "post_apply_source_trial_status", None),
-        "post_apply_live_trial_status": getattr(row, "post_apply_live_trial_status", None),
-        "selector_patch_promoted": promotion_status == "approved_for_selector_patch_promotion",
-        "crawler_schema_already_updated": getattr(row, "application_status", None)
-        == "applied_selector_patch_to_crawler_schema",
-        "findings": findings,
-        "reviewer_id_returned": False,
-        "review_note_returned": False,
-        "raw_selector_returned": False,
-        "raw_selector_patch_artifact_returned": False,
-        "patch_storage_key_returned": False,
-        "auto_promotes_script": False,
-        "rollback_controller": False,
-        "next_required_step": (
-            "monitor_promoted_selector_patch"
-            if promotion_status == "approved_for_selector_patch_promotion"
-            else "resolve_selector_patch_promotion_review"
-        ),
+        "profile": GENERATED_SITE_CRAWLER_SELECTOR_DRIFT_SELECTOR_PATCH_PROMOTION_REVIEW_PROFILE,
+        "source": "removed_generated_site_crawler_selector_patch_artifact_ledger",
+        "patch_artifact_id": patch_artifact_id,
+        "materialization_request_id": None,
+        "proposal_id": None,
+        "approval_id": None,
+        "trial_id": None,
+        "request_id": None,
+        "site_crawler_id": None,
+        "generated_run_id": None,
+        "patch_status": "skipped_removed_ledger",
+        "promotion_status": "not_persisted_removed_ledger",
+        "promotion": None,
+        "patch_artifact_profile": None,
+        "reviewer_id_hash_prefix": _plain_hash_prefix(reviewer_id),
+        "review_note_recorded": review_note is not None,
+        "ledger_table": None,
+        "removed_table": "generated_site_crawler_selector_patch_artifacts",
+        "removed_ledger_table_query": False,
+        "promotion_policy": {
+            "requires_live_payload_trial_passed": True,
+            "reviewer_decision_required": True,
+            "explicit_promotion_only": True,
+            "auto_promotes_script": False,
+            "rollback_controller": False,
+            "reviewer_id_returned": False,
+            "review_note_returned": False,
+            "raw_selector_returned": False,
+            "patch_storage_key_returned": False,
+            "removed_ledger_table_query": False,
+        },
+        "limitations": [
+            "generated_site_crawler_selector_patch_artifact_ledger_removed",
+            "selector_patch_promotion_review_not_persisted",
+            "not_auto_script_promotion",
+            "not_rollback_controller",
+            "reviewer_id_not_returned",
+            "review_note_not_returned",
+            "raw_selectors_not_returned",
+            "patch_storage_key_not_returned",
+            "raw_field_values_not_returned",
+            "raw_dom_not_returned",
+            "raw_urls_not_returned",
+        ],
+    }
+
+
+def _removed_selector_patch_rollback_result(
+    *,
+    patch_artifact_id: int,
+    reviewer_id: str,
+    rollback_reason: str | None,
+) -> dict[str, object]:
+    return {
+        "profile": GENERATED_SITE_CRAWLER_SELECTOR_DRIFT_SELECTOR_PATCH_ROLLBACK_PROFILE,
+        "source": "removed_generated_site_crawler_selector_patch_artifact_ledger",
+        "patch_artifact_id": patch_artifact_id,
+        "materialization_request_id": None,
+        "proposal_id": None,
+        "approval_id": None,
+        "trial_id": None,
+        "request_id": None,
+        "site_crawler_id": None,
+        "generated_run_id": None,
+        "patch_status": "skipped_removed_ledger",
+        "rollback_status": "skipped_removed_ledger",
+        "rollback": None,
+        "patch_artifact_profile": None,
+        "reviewer_id_hash_prefix": _plain_hash_prefix(reviewer_id),
+        "rollback_reason_recorded": rollback_reason is not None,
+        "ledger_table": None,
+        "removed_table": "generated_site_crawler_selector_patch_artifacts",
+        "removed_ledger_table_query": False,
+        "rollback_policy": {
+            "requires_applied_selector_patch": True,
+            "requires_private_previous_schema_snapshot": True,
+            "requires_current_schema_hash_match": True,
+            "crawler_field_schema_restored": False,
+            "reviewer_id_returned": False,
+            "rollback_reason_returned": False,
+            "raw_selector_returned": False,
+            "raw_selector_patch_artifact_returned": False,
+            "patch_storage_key_returned": False,
+            "removed_ledger_table_query": False,
+        },
+        "limitations": [
+            "generated_site_crawler_selector_patch_artifact_ledger_removed",
+            "selector_patch_rollback_skipped",
+            "manual_reviewer_required",
+            "reviewer_id_not_returned",
+            "rollback_reason_not_returned",
+            "raw_selectors_not_returned",
+            "raw_selector_patch_artifact_not_returned",
+            "patch_storage_key_not_returned",
+            "raw_field_values_not_returned",
+            "raw_dom_not_returned",
+            "raw_urls_not_returned",
+        ],
     }
 
 
@@ -14028,556 +8360,6 @@ def _removed_selector_patch_health_rollback_result(
             *_removed_selector_patch_base_limitations(),
         ],
     }
-
-
-def _selector_patch_holdout_patch_profile(
-    row: GeneratedSiteCrawlerSelectorPatchArtifact,
-    payload_rows: list[GeneratedSiteCrawlerPayload],
-    *,
-    min_holdout_payload_count: int,
-    max_rejected_payload_rate: float,
-    quality_alert_status: str,
-) -> dict[str, object]:
-    applied_at = getattr(row, "applied_at", None)
-    holdout_payloads = [
-        payload
-        for payload in payload_rows
-        if isinstance(getattr(payload, "created_at", None), datetime)
-        and isinstance(applied_at, datetime)
-        and getattr(payload, "created_at") >= applied_at
-    ]
-    storage_decision_counts: dict[str, int] = {}
-    decision_reason_counts: dict[str, int] = {}
-    selector_issue_count = 0
-    schema_issue_count = 0
-    for payload in holdout_payloads:
-        storage_decision = _low_cardinality_value(getattr(payload, "storage_decision", None), fallback="unknown")
-        decision_reason = _low_cardinality_value(getattr(payload, "decision_reason", None), fallback="unknown")
-        _increment_count(storage_decision_counts, storage_decision)
-        _increment_count(decision_reason_counts, decision_reason)
-        if "selector" in decision_reason:
-            selector_issue_count += 1
-        if "schema" in decision_reason:
-            schema_issue_count += 1
-    holdout_count = len(holdout_payloads)
-    rejected_count = storage_decision_counts.get("rejected", 0)
-    rejected_rate = rejected_count / holdout_count if holdout_count else None
-    findings: list[str] = []
-    if not isinstance(applied_at, datetime) or getattr(row, "application_status", None) != "applied_selector_patch_to_crawler_schema":
-        holdout_status = "blocked_patch_not_applied"
-        findings.append("patch_not_applied")
-    elif getattr(row, "post_apply_live_trial_status", None) != "post_apply_live_payload_trial_passed":
-        holdout_status = "blocked_live_payload_trial_not_passed"
-        findings.append("live_payload_trial_not_passed")
-    elif holdout_count < min_holdout_payload_count:
-        holdout_status = "needs_more_holdout_payloads"
-        findings.append("holdout_payload_count_below_threshold")
-    elif quality_alert_status == "critical" or (rejected_rate is not None and rejected_rate > max_rejected_payload_rate):
-        holdout_status = "holdout_regression_risk"
-        if quality_alert_status == "critical":
-            findings.append("quality_alert_critical")
-        if rejected_rate is not None and rejected_rate > max_rejected_payload_rate:
-            findings.append("rejected_payload_rate_above_threshold")
-    else:
-        holdout_status = "holdout_ready_for_promotion_review"
-    return {
-        "patch_artifact_id": getattr(row, "id", None),
-        "patch_artifact_key_hash_prefix": _stable_hash_prefix(str(getattr(row, "patch_artifact_key", ""))),
-        "patch_storage_key_hash_prefix": _stable_hash_prefix(str(getattr(row, "patch_storage_key", ""))),
-        "patch_digest_prefix": _digest_hash_prefix(str(getattr(row, "patch_digest", ""))),
-        "field_name_hash_prefix": _plain_hash_prefix(str(getattr(row, "field_name_hash_prefix", ""))),
-        "selector_hash_prefix": _plain_hash_prefix(str(getattr(row, "selector_hash_prefix", ""))),
-        "patch_status": getattr(row, "patch_status", None),
-        "verification_status": getattr(row, "verification_status", None),
-        "application_status": getattr(row, "application_status", None),
-        "post_apply_trial_status": getattr(row, "post_apply_trial_status", None),
-        "post_apply_source_trial_status": getattr(row, "post_apply_source_trial_status", None),
-        "post_apply_live_trial_status": getattr(row, "post_apply_live_trial_status", None),
-        "promotion_status": getattr(row, "promotion_status", None),
-        "holdout_status": holdout_status,
-        "holdout_payload_count": holdout_count,
-        "min_holdout_payload_count": min_holdout_payload_count,
-        "storage_decision_counts": dict(sorted(storage_decision_counts.items())),
-        "decision_reason_counts": dict(sorted(decision_reason_counts.items())),
-        "rejected_payload_rate": rejected_rate,
-        "max_rejected_payload_rate": max_rejected_payload_rate,
-        "selector_issue_count": selector_issue_count,
-        "schema_issue_count": schema_issue_count,
-        "quality_alert_status": _low_cardinality_value(quality_alert_status, fallback="unknown"),
-        "findings": findings,
-        "raw_selector_returned": False,
-        "patch_storage_key_returned": False,
-        "payload_body_read": False,
-        "raw_url_returned": False,
-        "next_required_step": (
-            "review_selector_patch_for_promotion"
-            if holdout_status == "holdout_ready_for_promotion_review"
-            else "continue_selector_patch_holdout_observation"
-        ),
-    }
-
-
-def _selector_patch_auto_promotion_candidate(holdout: dict[str, object]) -> dict[str, object] | None:
-    profiles = holdout.get("patch_profiles")
-    if not isinstance(profiles, list):
-        return None
-    for profile in profiles:
-        if not isinstance(profile, dict):
-            continue
-        if profile.get("holdout_status") != "holdout_ready_for_promotion_review":
-            continue
-        if profile.get("promotion_status") == "approved_for_selector_patch_promotion":
-            continue
-        return profile
-    return None
-
-
-def _selector_patch_registry_promotion_candidate(
-    rows: list[GeneratedSiteCrawlerSelectorPatchArtifact],
-) -> GeneratedSiteCrawlerSelectorPatchArtifact | None:
-    for row in rows:
-        if getattr(row, "patch_status", None) == "selector_patch_promoted" and getattr(
-            row,
-            "promotion_status",
-            None,
-        ) == "approved_for_selector_patch_promotion":
-            return row
-    return None
-
-
-def _selector_patch_registry_promotion_summary(
-    row: GeneratedSiteCrawlerSelectorPatchArtifact,
-    crawler: GeneratedSiteCrawler,
-) -> dict[str, object]:
-    return {
-        "profile": "generated-site-crawler-selector-patch-registry-promotion-summary-v1",
-        "patch_artifact_id": getattr(row, "id", None),
-        "patch_artifact_key_hash_prefix": _stable_hash_prefix(str(getattr(row, "patch_artifact_key", ""))),
-        "patch_storage_key_hash_prefix": _stable_hash_prefix(str(getattr(row, "patch_storage_key", ""))),
-        "patch_digest_prefix": _digest_hash_prefix(str(getattr(row, "patch_digest", ""))),
-        "field_name_hash_prefix": _plain_hash_prefix(str(getattr(row, "field_name_hash_prefix", ""))),
-        "selector_hash_prefix": _plain_hash_prefix(str(getattr(row, "selector_hash_prefix", ""))),
-        "patch_status": getattr(row, "patch_status", None),
-        "promotion_status": getattr(row, "promotion_status", None),
-        "application_status": getattr(row, "application_status", None),
-        "post_apply_live_trial_status": getattr(row, "post_apply_live_trial_status", None),
-        "crawler_field_schema_hash_prefix": _schema_hash_prefix(getattr(crawler, "field_schema_json", None)),
-        "registry_metadata_written": False,
-        "raw_selector_returned": False,
-        "patch_storage_key_returned": False,
-    }
-
-
-def _apply_selector_patch_registry_promotion(
-    crawler: GeneratedSiteCrawler,
-    promotion_summary: dict[str, object],
-) -> None:
-    metadata = getattr(crawler, "metadata_json", None)
-    metadata_json = dict(metadata) if isinstance(metadata, dict) else {}
-    registry_record = {
-        **promotion_summary,
-        "registry_metadata_written": True,
-        "registered_at": datetime.now(UTC).isoformat(),
-        "raw_selector_returned": False,
-        "patch_storage_key_returned": False,
-    }
-    metadata_json["selector_patch_registry_promotion"] = registry_record
-    crawler.metadata_json = metadata_json
-    field_schema = getattr(crawler, "field_schema_json", None)
-    if isinstance(field_schema, dict):
-        updated_schema = dict(field_schema)
-        updated_schema["selector_patch_last_promoted"] = {
-            "patch_artifact_key_hash_prefix": promotion_summary.get("patch_artifact_key_hash_prefix"),
-            "patch_digest_prefix": promotion_summary.get("patch_digest_prefix"),
-            "field_name_hash_prefix": promotion_summary.get("field_name_hash_prefix"),
-            "selector_hash_prefix": promotion_summary.get("selector_hash_prefix"),
-            "registered_at": registry_record["registered_at"],
-            "raw_selector_returned": False,
-        }
-        crawler.field_schema_json = updated_schema
-
-
-def _selector_patch_registry_checkpoint_matches(
-    crawler: GeneratedSiteCrawler,
-    promotion_summary: dict[str, object] | None,
-) -> bool:
-    if not promotion_summary:
-        return False
-    metadata = getattr(crawler, "metadata_json", None)
-    if not isinstance(metadata, dict):
-        return False
-    checkpoint = metadata.get("selector_patch_registry_promotion")
-    if not isinstance(checkpoint, dict):
-        return False
-    return all(
-        checkpoint.get(key) == promotion_summary.get(key)
-        for key in (
-            "patch_artifact_key_hash_prefix",
-            "patch_digest_prefix",
-            "field_name_hash_prefix",
-            "selector_hash_prefix",
-        )
-    )
-
-
-def _script_status_value(status: object) -> str | None:
-    if isinstance(status, ScriptStatus):
-        return status.value
-    if isinstance(status, str):
-        return status
-    value = getattr(status, "value", None)
-    return str(value) if value is not None else None
-
-
-def _selector_patch_script_registry_activation_summary(
-    script: CrawlerScript,
-    promotion_summary: dict[str, object],
-    *,
-    previous_status: str | None,
-    activated: bool,
-) -> dict[str, object]:
-    return {
-        "profile": "generated-site-crawler-selector-patch-script-registry-activation-summary-v1",
-        "script_id": getattr(script, "id", None),
-        "previous_status": previous_status,
-        "current_status": _script_status_value(getattr(script, "status", None)),
-        "script_path_hash_prefix": _stable_hash_prefix(str(getattr(script, "script_path", ""))),
-        "patch_artifact_key_hash_prefix": promotion_summary.get("patch_artifact_key_hash_prefix"),
-        "patch_digest_prefix": promotion_summary.get("patch_digest_prefix"),
-        "field_name_hash_prefix": promotion_summary.get("field_name_hash_prefix"),
-        "selector_hash_prefix": promotion_summary.get("selector_hash_prefix"),
-        "script_registry_activated": activated,
-        "raw_script_path_returned": False,
-        "review_note_returned": False,
-        "raw_selector_returned": False,
-        "patch_storage_key_returned": False,
-    }
-
-
-def _apply_selector_patch_script_registry_activation(
-    script: CrawlerScript,
-    promotion_summary: dict[str, object],
-    *,
-    previous_status: str | None,
-) -> dict[str, object]:
-    script.status = ScriptStatus.ACTIVE
-    script.is_active = True
-    script.reviewed_at = datetime.now(UTC)
-    script.review_note = (
-        "selector_patch_script_registry_activation:"
-        f"{promotion_summary.get('patch_digest_prefix') or 'unknown'}"
-    )
-    return _selector_patch_script_registry_activation_summary(
-        script,
-        promotion_summary,
-        previous_status=previous_status,
-        activated=True,
-    )
-
-
-def _selector_patch_deployment_rollout_summary(
-    crawler: GeneratedSiteCrawler,
-    promotion_summary: dict[str, object],
-    *,
-    previous_deployment_status: str | None,
-    deployed: bool,
-) -> dict[str, object]:
-    return {
-        "profile": "generated-site-crawler-selector-patch-deployment-rollout-summary-v1",
-        "site_crawler_id": getattr(crawler, "id", None),
-        "script_id": getattr(crawler, "script_id", None),
-        "previous_deployment_status": previous_deployment_status,
-        "current_deployment_status": getattr(crawler, "deployment_status", None),
-        "schedule_status": getattr(crawler, "schedule_status", None),
-        "patch_artifact_key_hash_prefix": promotion_summary.get("patch_artifact_key_hash_prefix"),
-        "patch_digest_prefix": promotion_summary.get("patch_digest_prefix"),
-        "field_name_hash_prefix": promotion_summary.get("field_name_hash_prefix"),
-        "selector_hash_prefix": promotion_summary.get("selector_hash_prefix"),
-        "crawler_deployment_status_updated": deployed,
-        "schedule_status_changed": False,
-        "raw_selector_returned": False,
-        "patch_storage_key_returned": False,
-        "raw_script_path_returned": False,
-    }
-
-
-def _apply_selector_patch_deployment_rollout(
-    crawler: GeneratedSiteCrawler,
-    promotion_summary: dict[str, object],
-    *,
-    previous_deployment_status: str | None,
-) -> dict[str, object]:
-    deployed_at = datetime.now(UTC).isoformat()
-    crawler.deployment_status = "deployed"
-    metadata = getattr(crawler, "metadata_json", None)
-    metadata_json = dict(metadata) if isinstance(metadata, dict) else {}
-    metadata_json["selector_patch_deployment_rollout"] = {
-        "profile": "generated-site-crawler-selector-patch-deployment-rollout-checkpoint-v1",
-        "patch_artifact_key_hash_prefix": promotion_summary.get("patch_artifact_key_hash_prefix"),
-        "patch_digest_prefix": promotion_summary.get("patch_digest_prefix"),
-        "field_name_hash_prefix": promotion_summary.get("field_name_hash_prefix"),
-        "selector_hash_prefix": promotion_summary.get("selector_hash_prefix"),
-        "previous_deployment_status": previous_deployment_status,
-        "deployment_status": "deployed",
-        "deployed_at": deployed_at,
-        "schedule_status_changed": False,
-        "raw_selector_returned": False,
-        "patch_storage_key_returned": False,
-        "raw_script_path_returned": False,
-    }
-    crawler.metadata_json = metadata_json
-    return _selector_patch_deployment_rollout_summary(
-        crawler,
-        promotion_summary,
-        previous_deployment_status=previous_deployment_status,
-        deployed=True,
-    )
-
-
-def _selector_patch_schedule_activation_summary(
-    crawler: GeneratedSiteCrawler,
-    promotion_summary: dict[str, object],
-    *,
-    previous_schedule_status: str | None,
-    activated: bool,
-) -> dict[str, object]:
-    return {
-        "profile": "generated-site-crawler-selector-patch-schedule-activation-summary-v1",
-        "site_crawler_id": getattr(crawler, "id", None),
-        "script_id": getattr(crawler, "script_id", None),
-        "deployment_status": getattr(crawler, "deployment_status", None),
-        "previous_schedule_status": previous_schedule_status,
-        "current_schedule_status": getattr(crawler, "schedule_status", None),
-        "next_due_at": getattr(crawler, "next_due_at", None).isoformat()
-        if isinstance(getattr(crawler, "next_due_at", None), datetime)
-        else None,
-        "patch_artifact_key_hash_prefix": promotion_summary.get("patch_artifact_key_hash_prefix"),
-        "patch_digest_prefix": promotion_summary.get("patch_digest_prefix"),
-        "field_name_hash_prefix": promotion_summary.get("field_name_hash_prefix"),
-        "selector_hash_prefix": promotion_summary.get("selector_hash_prefix"),
-        "crawler_schedule_status_updated": activated,
-        "schedule_request_enqueued": False,
-        "worker_started": False,
-        "raw_selector_returned": False,
-        "patch_storage_key_returned": False,
-        "raw_script_path_returned": False,
-    }
-
-
-def _apply_selector_patch_schedule_activation(
-    crawler: GeneratedSiteCrawler,
-    promotion_summary: dict[str, object],
-    *,
-    previous_schedule_status: str | None,
-) -> dict[str, object]:
-    activated_at = datetime.now(UTC)
-    crawler.schedule_status = "active"
-    if getattr(crawler, "next_due_at", None) is None:
-        crawler.next_due_at = activated_at
-    metadata = getattr(crawler, "metadata_json", None)
-    metadata_json = dict(metadata) if isinstance(metadata, dict) else {}
-    metadata_json["selector_patch_schedule_activation"] = {
-        "profile": "generated-site-crawler-selector-patch-schedule-activation-checkpoint-v1",
-        "patch_artifact_key_hash_prefix": promotion_summary.get("patch_artifact_key_hash_prefix"),
-        "patch_digest_prefix": promotion_summary.get("patch_digest_prefix"),
-        "field_name_hash_prefix": promotion_summary.get("field_name_hash_prefix"),
-        "selector_hash_prefix": promotion_summary.get("selector_hash_prefix"),
-        "previous_schedule_status": previous_schedule_status,
-        "schedule_status": "active",
-        "activated_at": activated_at.isoformat(),
-        "next_due_at": crawler.next_due_at.isoformat() if isinstance(crawler.next_due_at, datetime) else None,
-        "schedule_request_enqueued": False,
-        "worker_started": False,
-        "raw_selector_returned": False,
-        "patch_storage_key_returned": False,
-        "raw_script_path_returned": False,
-    }
-    crawler.metadata_json = metadata_json
-    return _selector_patch_schedule_activation_summary(
-        crawler,
-        promotion_summary,
-        previous_schedule_status=previous_schedule_status,
-        activated=True,
-    )
-
-
-def _selector_patch_schedule_request_enqueue_blockers(
-    crawler: GeneratedSiteCrawler,
-    *,
-    checkpoint_match: bool,
-    script_active: bool,
-    candidate_summary: dict[str, object] | None,
-    now: datetime,
-) -> list[str]:
-    blockers: list[str] = []
-    if candidate_summary is None:
-        blockers.append("promoted_selector_patch_required")
-    if not checkpoint_match:
-        blockers.append("registry_checkpoint_required")
-    if not script_active:
-        blockers.append("script_registry_activation_required")
-    if getattr(crawler, "deployment_status", None) != "deployed":
-        blockers.append("deployment_rollout_required")
-    if getattr(crawler, "status", None) != "active":
-        blockers.append("crawler_not_active")
-    if getattr(crawler, "review_status", None) != "approved":
-        blockers.append("crawler_review_not_approved")
-    if getattr(crawler, "schedule_status", None) != "active":
-        blockers.append("schedule_activation_required")
-    due_at = getattr(crawler, "next_due_at", None)
-    if not isinstance(due_at, datetime):
-        blockers.append("next_due_at_missing")
-    elif due_at > now:
-        blockers.append("next_due_at_not_due")
-    blockers.extend(_site_crawler_schedule_blockers(crawler))
-    return blockers
-
-
-def _rollback_selector_patch_application(
-    row: GeneratedSiteCrawlerSelectorPatchArtifact,
-    crawler: GeneratedSiteCrawler,
-    *,
-    reviewer_id: str,
-    rollback_reason: str | None,
-) -> dict[str, object]:
-    application_json = getattr(row, "application_json", None)
-    application = application_json if isinstance(application_json, dict) else {}
-    rollback_private = application.get("rollback_private_json")
-    private_snapshot = rollback_private if isinstance(rollback_private, dict) else {}
-    previous_schema = private_snapshot.get("previous_field_schema_json")
-    current_schema = getattr(crawler, "field_schema_json", None)
-    current_schema_hash = _schema_hash_prefix(current_schema)
-    expected_updated_hash = _plain_hash_prefix(str(application.get("updated_schema_hash_prefix", "")))
-    previous_schema_hash = _plain_hash_prefix(str(private_snapshot.get("previous_schema_hash_prefix", "")))
-    findings: list[str] = []
-    if getattr(row, "application_status", None) != "applied_selector_patch_to_crawler_schema":
-        findings.append("selector_patch_not_applied")
-    if not isinstance(previous_schema, dict):
-        findings.append("private_previous_schema_snapshot_missing")
-    if expected_updated_hash is None:
-        findings.append("updated_schema_hash_missing")
-    elif current_schema_hash != expected_updated_hash:
-        findings.append("current_schema_hash_mismatch")
-    restored_schema_hash = _schema_hash_prefix(previous_schema if isinstance(previous_schema, dict) else {})
-    if previous_schema_hash is not None and restored_schema_hash != previous_schema_hash:
-        findings.append("private_previous_schema_hash_mismatch")
-    rollback_status = "rolled_back_selector_patch" if not findings else "blocked_selector_patch_rollback"
-    if rollback_status == "rolled_back_selector_patch" and isinstance(previous_schema, dict):
-        crawler.field_schema_json = previous_schema
-    return {
-        "profile": "generated-site-crawler-selector-patch-rollback-v1",
-        "patch_artifact_key_hash_prefix": _stable_hash_prefix(str(getattr(row, "patch_artifact_key", ""))),
-        "patch_storage_key_hash_prefix": _stable_hash_prefix(str(getattr(row, "patch_storage_key", ""))),
-        "patch_digest_prefix": _digest_hash_prefix(str(getattr(row, "patch_digest", ""))),
-        "rollback_status": rollback_status,
-        "verification_status": getattr(row, "verification_status", None),
-        "application_status": getattr(row, "application_status", None),
-        "promotion_status": getattr(row, "promotion_status", None),
-        "current_schema_hash_prefix": current_schema_hash,
-        "expected_updated_schema_hash_prefix": expected_updated_hash,
-        "restored_schema_hash_prefix": restored_schema_hash if isinstance(previous_schema, dict) else None,
-        "reviewer_id_hash_prefix": _stable_hash_prefix(reviewer_id),
-        "rollback_reason_hash_prefix": _stable_hash_prefix(rollback_reason) if rollback_reason else None,
-        "crawler_schema_restored": rollback_status == "rolled_back_selector_patch",
-        "findings": findings,
-        "reviewer_id_returned": False,
-        "rollback_reason_returned": False,
-        "raw_selector_returned": False,
-        "raw_selector_patch_artifact_returned": False,
-        "patch_storage_key_returned": False,
-        "next_required_step": (
-            "rerun_selector_drift_repair_pipeline"
-            if rollback_status == "rolled_back_selector_patch"
-            else "resolve_selector_patch_rollback_blocker"
-        ),
-    }
-
-
-def _selector_patch_health_rollback_candidate_row(
-    rows: list[GeneratedSiteCrawlerSelectorPatchArtifact],
-) -> GeneratedSiteCrawlerSelectorPatchArtifact | None:
-    candidates = [
-        row
-        for row in rows
-        if getattr(row, "patch_status", None)
-        in {
-            "selector_patch_promoted",
-            "selector_patch_applied_to_crawler_schema",
-        }
-        and getattr(row, "application_status", None) == "applied_selector_patch_to_crawler_schema"
-    ]
-    if not candidates:
-        return None
-    return sorted(
-        candidates,
-        key=lambda row: (
-            getattr(row, "created_at", None) or datetime.min.replace(tzinfo=UTC),
-            int(getattr(row, "id", 0) or 0),
-        ),
-        reverse=True,
-    )[0]
-
-
-def _selector_patch_health_rollback_decision(
-    quality_alert: dict[str, object],
-    *,
-    candidate: GeneratedSiteCrawlerSelectorPatchArtifact | None,
-    apply: bool,
-) -> dict[str, object]:
-    alert_status = str(quality_alert.get("alert_status") or "unknown")
-    findings: list[str] = []
-    alert_names = [
-        _low_cardinality_value(alert.get("alert_name"), fallback="unknown_alert")
-        for alert in quality_alert.get("alerts", [])
-        if isinstance(alert, dict)
-    ]
-    if candidate is None:
-        findings.append("selector_patch_rollback_candidate_missing")
-        return {
-            "controller_decision": "no_rollback_candidate",
-            "recommended_action": "review_selector_patch_history",
-            "rollback_reason": "selector_patch_rollback_candidate_missing",
-            "findings": findings,
-        }
-    if alert_status == "critical" and apply:
-        return {
-            "controller_decision": "rollback_applied",
-            "recommended_action": "rerun_selector_drift_repair_pipeline",
-            "rollback_reason": "critical_payload_quality_alert:" + ",".join(alert_names[:5]),
-            "findings": ["critical_payload_quality_alert"],
-        }
-    if alert_status == "critical":
-        return {
-            "controller_decision": "rollback_recommended",
-            "recommended_action": "rerun_with_apply_true_after_operator_review",
-            "rollback_reason": "critical_payload_quality_alert:" + ",".join(alert_names[:5]),
-            "findings": ["critical_payload_quality_alert", "explicit_apply_required"],
-        }
-    if alert_status == "warning":
-        return {
-            "controller_decision": "monitor_or_review",
-            "recommended_action": "review_payload_quality_alerts_before_rollback",
-            "rollback_reason": "warning_payload_quality_alert:" + ",".join(alert_names[:5]),
-            "findings": ["warning_payload_quality_alert"],
-        }
-    if alert_status == "insufficient_evidence":
-        return {
-            "controller_decision": "collect_more_evidence",
-            "recommended_action": "collect_more_payload_ledger_rows",
-            "rollback_reason": "insufficient_payload_quality_evidence",
-            "findings": ["insufficient_payload_quality_evidence"],
-        }
-    return {
-        "controller_decision": "no_rollback_needed",
-        "recommended_action": "continue_monitoring_promoted_selector_patch",
-        "rollback_reason": "payload_quality_alert_status_ok",
-        "findings": [],
-    }
-
-
-def _schema_hash_prefix(value: object) -> str:
-    encoded = json.dumps(value if isinstance(value, dict) else {}, sort_keys=True, separators=(",", ":"), ensure_ascii=True)
-    return hashlib.sha256(encoded.encode("utf-8")).hexdigest()[:16]
 
 
 def _serialize_selector_drift_repair_process_request(
@@ -15518,337 +9300,6 @@ def _normalized_payload_for_signature(payload_bytes: bytes, *, content_type: str
     return payload_bytes
 
 
-def _record_payload_lsh_bands(
-    db: Session,
-    *,
-    row: GeneratedSiteCrawlerPayload,
-    payload_bytes: bytes,
-    content_type: str,
-    storage_policy: dict[str, object],
-) -> int:
-    payload_id = _required_positive_int(getattr(row, "id", None), field_name="payload_id")
-    site_crawler_id = _required_positive_int(getattr(row, "site_crawler_id", None), field_name="site_crawler_id")
-    generated_run_id = _required_positive_int(getattr(row, "generated_run_id", None), field_name="generated_run_id")
-    content_signature = _required_text(
-        getattr(row, "content_signature", None),
-        field_name="content_signature",
-        max_length=71,
-    )
-    permutation_count = _required_positive_int(
-        storage_policy.get("minhash_permutation_count", DEFAULT_MINHASH_PERMUTATION_COUNT),
-        field_name="storage_policy.minhash_permutation_count",
-    )
-    band_count = _required_positive_int(
-        storage_policy.get("lsh_band_count", DEFAULT_LSH_BAND_COUNT),
-        field_name="storage_policy.lsh_band_count",
-    )
-    minhash = _payload_minhash_signature(
-        payload_bytes=payload_bytes,
-        content_type=content_type,
-        permutation_count=permutation_count,
-    )
-    signature_values = minhash["signature"]
-    signature_digest_prefix = hashlib.sha256(
-        ",".join(str(value) for value in signature_values).encode("ascii")
-    ).hexdigest()[:16]
-    band_size = permutation_count // band_count
-    written_count = 0
-    for band_index in range(band_count):
-        start = band_index * band_size
-        band_values = signature_values[start : start + band_size]
-        band_hash = hashlib.sha256(
-            f"{band_index}:".encode("ascii")
-            + ",".join(str(value) for value in band_values).encode("ascii")
-        ).hexdigest()
-        db.add(
-            GeneratedSiteCrawlerPayloadLshBand(
-                payload_id=payload_id,
-                site_crawler_id=site_crawler_id,
-                generated_run_id=generated_run_id,
-                content_signature=content_signature,
-                band_index=band_index,
-                band_hash=band_hash,
-                shingle_count=int(minhash["shingle_count"]),
-                minhash_permutation_count=permutation_count,
-                lsh_band_count=band_count,
-                signature_digest_prefix=signature_digest_prefix,
-                band_json={
-                    "profile": "generated-site-crawler-payload-minhash-lsh-band-v1",
-                    "algorithm": MINHASH_LSH_ALGORITHM,
-                    "band_index": band_index,
-                    "band_size": band_size,
-                    "band_hash_prefix": band_hash[:16],
-                    "signature_digest_prefix": signature_digest_prefix,
-                    "shingle_count": int(minhash["shingle_count"]),
-                    "raw_payload_stored": False,
-                    "raw_text_stored": False,
-                },
-            )
-        )
-        written_count += 1
-    return written_count
-
-
-def _payload_minhash_signature(
-    *,
-    payload_bytes: bytes,
-    content_type: str,
-    permutation_count: int,
-) -> dict[str, object]:
-    shingles = _payload_signature_shingles(payload_bytes, content_type=content_type)
-    signature: list[int] = []
-    for seed in range(permutation_count):
-        min_value = min(
-            int.from_bytes(hashlib.sha256(f"{seed}:{shingle}".encode("utf-8")).digest()[:8], "big")
-            for shingle in shingles
-        )
-        signature.append(min_value)
-    return {
-        "profile": "generated-site-crawler-payload-minhash-signature-v1",
-        "algorithm": MINHASH_LSH_ALGORITHM,
-        "shingle_count": len(shingles),
-        "signature": signature,
-    }
-
-
-def _payload_signature_shingles(payload_bytes: bytes, *, content_type: str) -> list[str]:
-    normalized = _normalized_payload_for_signature(payload_bytes, content_type=content_type)
-    try:
-        text = normalized.decode("utf-8").lower()
-    except UnicodeDecodeError:
-        digest = hashlib.sha256(normalized).hexdigest()
-        return [f"bytes:{digest[index:index + 8]}" for index in range(0, max(len(digest) - 7, 1), 8)]
-    tokens: list[str] = []
-    current: list[str] = []
-    for char in text:
-        if char.isalnum():
-            current.append(char)
-        elif current:
-            tokens.append("".join(current))
-            current = []
-    if current:
-        tokens.append("".join(current))
-    if not tokens:
-        return [f"empty:{hashlib.sha256(normalized).hexdigest()}"]
-    shingle_size = 5
-    if len(tokens) < shingle_size:
-        return [" ".join(tokens)]
-    return [" ".join(tokens[index:index + shingle_size]) for index in range(0, len(tokens) - shingle_size + 1)]
-
-
-def _payload_lsh_band_hashes(
-    *,
-    payload_bytes: bytes,
-    content_type: str,
-    permutation_count: int,
-    band_count: int,
-) -> list[tuple[int, str]]:
-    minhash = _payload_minhash_signature(
-        payload_bytes=payload_bytes,
-        content_type=content_type,
-        permutation_count=permutation_count,
-    )
-    signature_values = minhash["signature"]
-    band_size = permutation_count // band_count
-    band_hashes: list[tuple[int, str]] = []
-    for band_index in range(band_count):
-        start = band_index * band_size
-        band_values = signature_values[start : start + band_size]
-        band_hash = hashlib.sha256(
-            f"{band_index}:".encode("ascii")
-            + ",".join(str(value) for value in band_values).encode("ascii")
-        ).hexdigest()
-        band_hashes.append((band_index, band_hash))
-    return band_hashes
-
-
-def _existing_similar_payload_for_write(
-    db: Session,
-    *,
-    site_crawler_id: int,
-    payload_bytes: bytes,
-    content_type: str,
-    storage_policy: dict[str, object],
-) -> tuple[GeneratedSiteCrawlerPayload, dict[str, object]] | None:
-    permutation_count = _required_positive_int(
-        storage_policy.get("minhash_permutation_count", DEFAULT_MINHASH_PERMUTATION_COUNT),
-        field_name="storage_policy.minhash_permutation_count",
-    )
-    band_count = _required_positive_int(
-        storage_policy.get("lsh_band_count", DEFAULT_LSH_BAND_COUNT),
-        field_name="storage_policy.lsh_band_count",
-    )
-    candidate_limit = _required_positive_int(
-        storage_policy.get("similarity_storage_skip_candidate_limit", 20),
-        field_name="storage_policy.similarity_storage_skip_candidate_limit",
-    )
-    min_score = _ratio(
-        storage_policy.get("similarity_storage_skip_min_score", 0.9),
-        field_name="storage_policy.similarity_storage_skip_min_score",
-    )
-    band_hashes = _payload_lsh_band_hashes(
-        payload_bytes=payload_bytes,
-        content_type=content_type,
-        permutation_count=permutation_count,
-        band_count=band_count,
-    )
-    candidate_band_counts: dict[int, int] = {}
-    for band_index, band_hash in band_hashes:
-        band_query = db.query(GeneratedSiteCrawlerPayloadLshBand)
-        if storage_policy.get("cross_crawler_similarity_storage_skip_enabled") is not True:
-            band_query = band_query.filter(GeneratedSiteCrawlerPayloadLshBand.site_crawler_id == site_crawler_id)
-        band_rows = (
-            band_query
-            .filter(GeneratedSiteCrawlerPayloadLshBand.band_index == band_index)
-            .filter(GeneratedSiteCrawlerPayloadLshBand.band_hash == band_hash)
-            .limit(candidate_limit + 1)
-            .all()
-        )
-        for band_row in band_rows[:candidate_limit]:
-            candidate_payload_id = _optional_positive_int(
-                getattr(band_row, "payload_id", None),
-                field_name="candidate_payload_id",
-            )
-            if candidate_payload_id is None:
-                continue
-            candidate_band_counts[candidate_payload_id] = candidate_band_counts.get(candidate_payload_id, 0) + 1
-    if not candidate_band_counts:
-        return None
-    storage = build_artifact_storage()
-    get_bytes = getattr(storage, "get_bytes", None)
-    if not callable(get_bytes):
-        return None
-    candidate_ids = sorted(candidate_band_counts, key=lambda payload_id: (-candidate_band_counts[payload_id], payload_id))
-    for candidate_payload_id in candidate_ids[:candidate_limit]:
-        candidate_row = _payload_row_by_id(db, candidate_payload_id)
-        blocker = _payload_similarity_read_blocker(
-            payload_row=candidate_row,
-            candidate_row=candidate_row,
-            max_payload_bytes=_required_positive_int(
-                storage_policy.get("max_payload_bytes"),
-                field_name="storage_policy.max_payload_bytes",
-            ),
-        )
-        if blocker is not None or candidate_row is None:
-            continue
-        try:
-            candidate_bytes = get_bytes(str(getattr(candidate_row, "payload_storage_key")))
-        except Exception:
-            continue
-        similarity_score = _payload_shingle_jaccard_similarity(
-            payload_bytes,
-            candidate_bytes,
-            content_type=content_type,
-            candidate_content_type=str(
-                getattr(candidate_row, "payload_content_type", None) or "application/octet-stream"
-            ),
-        )
-        if similarity_score < min_score:
-            continue
-        evidence = {
-            "profile": "generated-site-crawler-payload-similarity-storage-gate-write-evidence-v1",
-            "candidate_verification_evidence_only": False,
-            "source": "write_time_lsh_candidate_payload_similarity",
-            "duplicate_payload_id": getattr(candidate_row, "id", None),
-            "duplicate_site_crawler_id": getattr(candidate_row, "site_crawler_id", None),
-            "candidate_scope": (
-                "cross_crawler"
-                if getattr(candidate_row, "site_crawler_id", None) != site_crawler_id
-                else "same_crawler"
-            ),
-            "cross_crawler_similarity_storage_skip_enabled": bool(
-                storage_policy.get("cross_crawler_similarity_storage_skip_enabled", False)
-            ),
-            "similarity_score": similarity_score,
-            "similarity_bucket": _similarity_score_bucket(similarity_score),
-            "min_similarity_score": min_score,
-            "shared_lsh_band_count": candidate_band_counts[candidate_payload_id],
-            "lsh_band_count": band_count,
-            "payload_storage_key_returned": False,
-            "payload_body_returned": False,
-            "payload_delete_decision": False,
-        }
-        return candidate_row, evidence
-    return None
-
-
-def _payload_shingle_jaccard_similarity(
-    payload_bytes: bytes,
-    candidate_bytes: bytes,
-    *,
-    content_type: str,
-    candidate_content_type: str,
-) -> float:
-    payload_shingles = set(_payload_signature_shingles(payload_bytes, content_type=content_type))
-    candidate_shingles = set(_payload_signature_shingles(candidate_bytes, content_type=candidate_content_type))
-    if not payload_shingles and not candidate_shingles:
-        return 1.0
-    if not payload_shingles or not candidate_shingles:
-        return 0.0
-    intersection_count = len(payload_shingles & candidate_shingles)
-    union_count = len(payload_shingles | candidate_shingles)
-    if union_count <= 0:
-        return 0.0
-    return round(intersection_count / union_count, 4)
-
-
-def _payload_row_by_id(db: Session, payload_id: int) -> GeneratedSiteCrawlerPayload | None:
-    return db.query(GeneratedSiteCrawlerPayload).filter(GeneratedSiteCrawlerPayload.id == payload_id).one_or_none()
-
-
-def _payload_similarity_read_blocker(
-    *,
-    payload_row: GeneratedSiteCrawlerPayload | None,
-    candidate_row: GeneratedSiteCrawlerPayload | None,
-    max_payload_bytes: int,
-) -> str | None:
-    if payload_row is None or candidate_row is None:
-        return "payload_row_missing"
-    if getattr(payload_row, "storage_decision", None) != "stored" or getattr(
-        candidate_row,
-        "storage_decision",
-        None,
-    ) != "stored":
-        return "payload_not_stored"
-    if not getattr(payload_row, "payload_storage_key", None) or not getattr(
-        candidate_row,
-        "payload_storage_key",
-        None,
-    ):
-        return "payload_storage_key_missing"
-    payload_size = _optional_non_negative_row_int(getattr(payload_row, "payload_size_bytes", None))
-    candidate_size = _optional_non_negative_row_int(getattr(candidate_row, "payload_size_bytes", None))
-    if payload_size is not None and payload_size > max_payload_bytes:
-        return "payload_too_large"
-    if candidate_size is not None and candidate_size > max_payload_bytes:
-        return "candidate_payload_too_large"
-    return None
-
-
-def _similarity_score_bucket(value: float | None) -> str:
-    if value is None:
-        return "unknown"
-    if value >= 0.9:
-        return "gte_0_90"
-    if value >= 0.75:
-        return "gte_0_75"
-    if value >= 0.5:
-        return "gte_0_50"
-    if value > 0:
-        return "gt_0"
-    return "0"
-
-
-def _payload_similarity_verification_status(similarity_score: float) -> str:
-    if similarity_score >= 0.9:
-        return "verified_high_similarity"
-    if similarity_score >= 0.75:
-        return "verified_likely_similarity"
-    if similarity_score >= 0.5:
-        return "verified_possible_similarity"
-    return "verified_low_similarity"
-
-
 def _existing_stored_payload_with_signature(
     db: Session,
     *,
@@ -16054,51 +9505,6 @@ def _count_bucket(value: object) -> str:
     if value <= 1000:
         return "lte_1000"
     return "gt_1000"
-
-
-def _lsh_candidate_strength_bucket(shared_band_count: int) -> str:
-    if shared_band_count <= 0:
-        return "none"
-    if shared_band_count == 1:
-        return "single_band"
-    if shared_band_count <= 3:
-        return "multi_band_lte_3"
-    return "multi_band_gt_3"
-
-
-def _ratio_bucket(value: float | None) -> str:
-    if value is None:
-        return "unknown"
-    if value <= 0:
-        return "0"
-    if value <= 0.25:
-        return "lte_0_25"
-    if value <= 0.5:
-        return "lte_0_50"
-    if value <= 0.75:
-        return "lte_0_75"
-    if value <= 1:
-        return "lte_1_00"
-    return "invalid"
-
-
-def _lsh_candidate_review_status(
-    *,
-    shared_band_count: int,
-    lsh_band_count: int | None,
-    bucket_truncated: bool,
-) -> str:
-    if bucket_truncated:
-        return "candidate_bucket_truncated_review_required"
-    if shared_band_count <= 0:
-        return "no_lsh_collision_evidence"
-    if lsh_band_count is None:
-        return "candidate_review_required_missing_lsh_band_count"
-    if shared_band_count == 1:
-        return "weak_single_band_collision"
-    if shared_band_count >= max(2, lsh_band_count // 2):
-        return "strong_multi_band_collision_review_candidate"
-    return "multi_band_collision_review_candidate"
 
 
 def _bounded_payload_similarity_read_bytes(value: int) -> int:
@@ -16418,7 +9824,7 @@ def _serialize_payload_extraction_work_item(
         "max_attempts": getattr(row, "max_attempts", None),
         "next_attempt_at": _datetime_iso(getattr(row, "next_attempt_at", None)),
         "lease_expires_at": _datetime_iso(getattr(row, "lease_expires_at", None)),
-        "claim_token_hash_prefix": _plain_hash_prefix(getattr(row, "claim_token_hash", None)),
+        "claim_token_hash_prefix": _work_queue_claim_token_hash_prefix_from_hash(getattr(row, "claim_token_hash", None)),
         "raw_queue_key_returned": False,
         "raw_claim_token_returned": False,
     }
@@ -16500,7 +9906,7 @@ def _payload_extraction_work_item_claim_guard(
     claim_token_hash = getattr(row, "claim_token_hash", None)
     if not isinstance(claim_token_hash, str) or not claim_token_hash:
         return "missing_claim_token_hash"
-    if hashlib.sha256(claim_token.encode("utf-8")).hexdigest() != claim_token_hash:
+    if not _work_queue_claim_token_matches(claim_token=claim_token, expected_hash=claim_token_hash):
         return "claim_token_mismatch"
     lease_expires_at = getattr(row, "lease_expires_at", None)
     if not isinstance(lease_expires_at, datetime):
@@ -17876,6 +11282,11 @@ def _normalize_schema_selector_enforcement_policy(policy: dict[str, object]) -> 
 
 def _normalize_minhash_lsh_storage_policy(policy: dict[str, object]) -> None:
     enabled = bool(policy.get("minhash_lsh_index_enabled", False))
+    if enabled:
+        raise ValueError(
+            "storage_policy.minhash_lsh_index_enabled is no longer supported; "
+            "generated_site_crawler_payload_lsh_bands has been removed"
+        )
     permutation_count = _required_positive_int(
         policy.get("minhash_permutation_count", DEFAULT_MINHASH_PERMUTATION_COUNT),
         field_name="storage_policy.minhash_permutation_count",
@@ -17898,6 +11309,12 @@ def _normalize_minhash_lsh_storage_policy(policy: dict[str, object]) -> None:
 def _normalize_similarity_storage_skip_policy(policy: dict[str, object]) -> None:
     enabled = bool(policy.get("similarity_storage_skip_enabled", False))
     cross_crawler_enabled = bool(policy.get("cross_crawler_similarity_storage_skip_enabled", False))
+    if enabled or cross_crawler_enabled:
+        raise ValueError(
+            "storage_policy.similarity_storage_skip_enabled is no longer supported; "
+            "generated_site_crawler_payload_lsh_bands and "
+            "generated_site_crawler_payload_similarity_verifications have been removed"
+        )
     min_score = _ratio(
         policy.get("similarity_storage_skip_min_score", 0.9),
         field_name="storage_policy.similarity_storage_skip_min_score",
@@ -18091,14 +11508,6 @@ def _bounded_selector_candidate_limit(value: object) -> int:
         raise ValueError("max_candidate_selectors must be between 1 and 20")
     if value < 1 or value > 20:
         raise ValueError("max_candidate_selectors must be between 1 and 20")
-    return value
-
-
-def _bounded_visibility_timeout_seconds(value: object) -> int:
-    if isinstance(value, bool) or not isinstance(value, int):
-        raise ValueError("visibility_timeout_seconds must be an integer")
-    if value < 1 or value > 3600:
-        raise ValueError("visibility_timeout_seconds must be between 1 and 3600")
     return value
 
 

@@ -3,9 +3,10 @@
 The frontier scheduling model relies on a few periodic maintenance tasks that
 are otherwise only run on explicit operator API hits:
 
-* ``FrontierRunner.expire_stale_leases`` — reclaims worker leases whose owner
-  crashed before completing the attempt; until this runs, the corresponding
-  ``HostBudgetState.in_flight_count`` slot stays consumed.
+* ``FrontierRunner.reclaim_expired_ready_queue_claims`` — reclaims ready-queue
+  claim markers whose worker crashed before completing the attempt; until this
+  runs, the corresponding ``HostBudgetState.in_flight_count`` slot stays
+  consumed.
 * ``FrontierRunner.sync_frontier_ready_queue`` — keeps the compact hot ready
   queue warm from the bounded execution projection so normal ``run_next`` calls
   do not have to do projection sync work on every cold queue miss.
@@ -31,10 +32,6 @@ are otherwise only run on explicit operator API hits:
   optionally reclaims expired generated payload extraction work item claims,
   without reading payload bytes, running extractors, or probing worker
   processes.
-* ``GeneratedSiteCrawlerService.reclaim_expired_payload_quality_alert_notification_claims`` —
-  optionally reclaims expired generated payload quality alert notification
-  claims, without sending notifications, reading payload bytes, or using
-  webhook URLs.
 * ``enqueue_missing_capture_search_index_work_items`` — optionally scans a
   bounded sample of captures missing ``capture_search_documents`` and enqueues
   them into the durable search index work queue without reading payload bytes.
@@ -93,8 +90,8 @@ from webarchiver.search.indexing import (
 
 logger = logging.getLogger(__name__)
 
-_DEFAULT_LEASE_RECLAIM_INTERVAL_SECONDS = 5.0
-_DEFAULT_LEASE_RECLAIM_BATCH_SIZE = 100
+_DEFAULT_CLAIM_RECLAIM_INTERVAL_SECONDS = 5.0
+_DEFAULT_CLAIM_RECLAIM_BATCH_SIZE = 100
 _DEFAULT_READY_QUEUE_SYNC_INTERVAL_SECONDS = 5.0
 _DEFAULT_READY_QUEUE_SYNC_BATCH_SIZE = 500
 _DEFAULT_BRANCH_YIELD_RECOMPUTE_INTERVAL_SECONDS = 60.0
@@ -111,9 +108,6 @@ _DEFAULT_GENERATED_PAYLOAD_WORKER_LEASE_EXPIRE_STALE_BATCH_SIZE = 100
 _DEFAULT_GENERATED_PAYLOAD_WORK_ITEM_RECLAIM_INTERVAL_SECONDS = 30.0
 _DEFAULT_GENERATED_PAYLOAD_WORK_ITEM_RECLAIM_BATCH_SIZE = 100
 _DEFAULT_GENERATED_PAYLOAD_WORK_ITEM_RECLAIM_RETRY_DELAY_SECONDS = 300
-_DEFAULT_GENERATED_PAYLOAD_QUALITY_NOTIFICATION_RECLAIM_INTERVAL_SECONDS = 30.0
-_DEFAULT_GENERATED_PAYLOAD_QUALITY_NOTIFICATION_RECLAIM_BATCH_SIZE = 100
-_DEFAULT_GENERATED_PAYLOAD_QUALITY_NOTIFICATION_RECLAIM_RETRY_DELAY_SECONDS = 300
 _DEFAULT_SEARCH_INDEX_COVERAGE_REPAIR_INTERVAL_SECONDS = 30.0
 _DEFAULT_SEARCH_INDEX_COVERAGE_REPAIR_BATCH_SIZE = 100
 _DEFAULT_SEARCH_INDEX_WORK_ITEM_RECLAIM_INTERVAL_SECONDS = 30.0
@@ -174,8 +168,8 @@ class BackgroundMaintenanceConfig:
     """Configuration for the in-process background maintenance loop."""
 
     enabled: bool = False
-    lease_reclaim_interval_seconds: float = _DEFAULT_LEASE_RECLAIM_INTERVAL_SECONDS
-    lease_reclaim_batch_size: int = _DEFAULT_LEASE_RECLAIM_BATCH_SIZE
+    claim_reclaim_interval_seconds: float = _DEFAULT_CLAIM_RECLAIM_INTERVAL_SECONDS
+    claim_reclaim_batch_size: int = _DEFAULT_CLAIM_RECLAIM_BATCH_SIZE
     ready_queue_sync_interval_seconds: float = _DEFAULT_READY_QUEUE_SYNC_INTERVAL_SECONDS
     ready_queue_sync_batch_size: int = _DEFAULT_READY_QUEUE_SYNC_BATCH_SIZE
     branch_yield_recompute_interval_seconds: float = _DEFAULT_BRANCH_YIELD_RECOMPUTE_INTERVAL_SECONDS
@@ -216,15 +210,6 @@ class BackgroundMaintenanceConfig:
     )
     generated_payload_work_item_reclaim_retry_delay_seconds: int = (
         _DEFAULT_GENERATED_PAYLOAD_WORK_ITEM_RECLAIM_RETRY_DELAY_SECONDS
-    )
-    generated_payload_quality_notification_reclaim_interval_seconds: float = (
-        _DEFAULT_GENERATED_PAYLOAD_QUALITY_NOTIFICATION_RECLAIM_INTERVAL_SECONDS
-    )
-    generated_payload_quality_notification_reclaim_batch_size: int = (
-        _DEFAULT_GENERATED_PAYLOAD_QUALITY_NOTIFICATION_RECLAIM_BATCH_SIZE
-    )
-    generated_payload_quality_notification_reclaim_retry_delay_seconds: int = (
-        _DEFAULT_GENERATED_PAYLOAD_QUALITY_NOTIFICATION_RECLAIM_RETRY_DELAY_SECONDS
     )
     search_index_coverage_repair_interval_seconds: float = _DEFAULT_SEARCH_INDEX_COVERAGE_REPAIR_INTERVAL_SECONDS
     search_index_coverage_repair_batch_size: int = _DEFAULT_SEARCH_INDEX_COVERAGE_REPAIR_BATCH_SIZE
@@ -304,10 +289,10 @@ class BackgroundMaintenanceConfig:
     advisory_locks_enabled: bool = False
 
     def __post_init__(self) -> None:
-        if self.lease_reclaim_interval_seconds <= 0:
-            raise ValueError("lease_reclaim_interval_seconds must be > 0")
-        if isinstance(self.lease_reclaim_batch_size, bool) or self.lease_reclaim_batch_size < 1:
-            raise ValueError("lease_reclaim_batch_size must be >= 1")
+        if self.claim_reclaim_interval_seconds <= 0:
+            raise ValueError("claim_reclaim_interval_seconds must be > 0")
+        if isinstance(self.claim_reclaim_batch_size, bool) or self.claim_reclaim_batch_size < 1:
+            raise ValueError("claim_reclaim_batch_size must be >= 1")
         if self.ready_queue_sync_interval_seconds <= 0:
             raise ValueError("ready_queue_sync_interval_seconds must be > 0")
         if isinstance(self.ready_queue_sync_batch_size, bool) or self.ready_queue_sync_batch_size < 1:
@@ -361,18 +346,6 @@ class BackgroundMaintenanceConfig:
             or self.generated_payload_work_item_reclaim_retry_delay_seconds < 0
         ):
             raise ValueError("generated_payload_work_item_reclaim_retry_delay_seconds must be >= 0")
-        if self.generated_payload_quality_notification_reclaim_interval_seconds <= 0:
-            raise ValueError("generated_payload_quality_notification_reclaim_interval_seconds must be > 0")
-        if (
-            isinstance(self.generated_payload_quality_notification_reclaim_batch_size, bool)
-            or self.generated_payload_quality_notification_reclaim_batch_size < 1
-        ):
-            raise ValueError("generated_payload_quality_notification_reclaim_batch_size must be >= 1")
-        if (
-            isinstance(self.generated_payload_quality_notification_reclaim_retry_delay_seconds, bool)
-            or self.generated_payload_quality_notification_reclaim_retry_delay_seconds < 0
-        ):
-            raise ValueError("generated_payload_quality_notification_reclaim_retry_delay_seconds must be >= 0")
         if self.search_index_coverage_repair_interval_seconds <= 0:
             raise ValueError("search_index_coverage_repair_interval_seconds must be > 0")
         if (
@@ -563,7 +536,7 @@ class BackgroundMaintenanceService:
         self._config = config or BackgroundMaintenanceConfig()
         self._stop_event: asyncio.Event | None = None
         self._tasks: list[asyncio.Task[Any]] = []
-        self._lease_reclaim_status = _TaskStatus(name="lease_reclaim")
+        self._claim_reclaim_status = _TaskStatus(name="claim_reclaim")
         self._ready_queue_sync_status = _TaskStatus(name="ready_queue_sync")
         self._branch_yield_recompute_status = _TaskStatus(name="branch_yield_recompute")
         self._frontier_worker_tick_status = _TaskStatus(name="frontier_worker_tick")
@@ -581,9 +554,6 @@ class BackgroundMaintenanceService:
         )
         self._generated_payload_work_item_reclaim_status = _TaskStatus(
             name="generated_payload_work_item_reclaim"
-        )
-        self._generated_payload_quality_notification_reclaim_status = _TaskStatus(
-            name="generated_payload_quality_notification_reclaim"
         )
         self._search_index_coverage_repair_status = _TaskStatus(name="search_index_coverage_repair")
         self._search_index_work_item_reclaim_status = _TaskStatus(name="search_index_work_item_reclaim")
@@ -628,9 +598,6 @@ class BackgroundMaintenanceService:
         generated_payload_work_item_reclaim_enabled = (
             self._config.enabled and self._generated_site_crawler_service is not None
         )
-        generated_payload_quality_notification_reclaim_enabled = (
-            self._config.enabled and self._generated_site_crawler_service is not None
-        )
         frontier_worker_tick = self._frontier_worker_tick_status.snapshot(
             enabled=frontier_worker_tick_enabled,
             advisory_locks_enabled=self._config.advisory_locks_enabled,
@@ -638,7 +605,7 @@ class BackgroundMaintenanceService:
         frontier_worker_tick["assignment_count"] = len(self._config.frontier_worker_tick_assignments)
         return {
             "enabled": self._config.enabled,
-            "lease_reclaim": self._lease_reclaim_status.snapshot(
+            "claim_reclaim": self._claim_reclaim_status.snapshot(
                 enabled=self._config.enabled,
                 advisory_locks_enabled=self._config.advisory_locks_enabled,
             ),
@@ -677,12 +644,6 @@ class BackgroundMaintenanceService:
             "generated_payload_work_item_reclaim": (
                 self._generated_payload_work_item_reclaim_status.snapshot(
                     enabled=generated_payload_work_item_reclaim_enabled,
-                    advisory_locks_enabled=self._config.advisory_locks_enabled,
-                )
-            ),
-            "generated_payload_quality_notification_reclaim": (
-                self._generated_payload_quality_notification_reclaim_status.snapshot(
-                    enabled=generated_payload_quality_notification_reclaim_enabled,
                     advisory_locks_enabled=self._config.advisory_locks_enabled,
                 )
             ),
@@ -733,32 +694,32 @@ class BackgroundMaintenanceService:
             "frontier_worker_tick": frontier_worker_tick,
         }
 
-    def tick_lease_reclaim(self) -> None:
-        """Run one synchronous tick of stale-lease reclaim."""
+    def tick_claim_reclaim(self) -> None:
+        """Run one synchronous tick of stale ready-queue claim reclaim."""
 
         try:
             self._run_with_optional_advisory_lock(
-                status=self._lease_reclaim_status,
-                lock_key="background-maintenance:lease-reclaim",
+                status=self._claim_reclaim_status,
+                lock_key="background-maintenance:claim-reclaim",
                 work=lambda session: (
-                    self._frontier_runner.expire_stale_leases(
+                    self._frontier_runner.reclaim_expired_ready_queue_claims(
                         session,
-                        limit=self._config.lease_reclaim_batch_size,
+                        limit=self._config.claim_reclaim_batch_size,
                     )
                 ),
             )
         except Exception as exc:  # pragma: no cover - logged for ops visibility
-            self._lease_reclaim_status.error_count += 1
-            self._lease_reclaim_status.last_error = f"{type(exc).__name__}: {exc}"
+            self._claim_reclaim_status.error_count += 1
+            self._claim_reclaim_status.last_error = f"{type(exc).__name__}: {exc}"
             logger.warning(
-                "background lease reclaim tick failed: %s: %s",
+                "background claim reclaim tick failed: %s: %s",
                 type(exc).__name__,
                 exc,
             )
         else:
-            self._lease_reclaim_status.last_error = None
+            self._claim_reclaim_status.last_error = None
         finally:
-            self._lease_reclaim_status.tick_count += 1
+            self._claim_reclaim_status.tick_count += 1
 
     def tick_ready_queue_sync(self) -> None:
         """Run one synchronous tick of frontier ready-queue projection sync."""
@@ -995,47 +956,6 @@ class BackgroundMaintenanceService:
             self._generated_payload_work_item_reclaim_status.last_error = None
         finally:
             self._generated_payload_work_item_reclaim_status.tick_count += 1
-
-    def tick_generated_payload_quality_notification_reclaim(self) -> None:
-        """Run one synchronous tick of expired payload quality notification claim reclaim."""
-
-        if self._generated_site_crawler_service is None:
-            self._generated_payload_quality_notification_reclaim_status.last_error = None
-            self._generated_payload_quality_notification_reclaim_status.tick_count += 1
-            return
-
-        def reclaim_payload_quality_notifications(session: Any) -> None:
-            self._generated_site_crawler_service.reclaim_expired_payload_quality_alert_notification_claims(
-                session,
-                limit=self._config.generated_payload_quality_notification_reclaim_batch_size,
-                retry_delay_seconds=(
-                    self._config.generated_payload_quality_notification_reclaim_retry_delay_seconds
-                ),
-            )
-            commit = getattr(session, "commit", None)
-            if callable(commit):
-                commit()
-
-        try:
-            self._run_with_optional_advisory_lock(
-                status=self._generated_payload_quality_notification_reclaim_status,
-                lock_key="background-maintenance:generated-payload-quality-notification-reclaim",
-                work=reclaim_payload_quality_notifications,
-            )
-        except Exception as exc:  # pragma: no cover - logged for ops visibility
-            self._generated_payload_quality_notification_reclaim_status.error_count += 1
-            self._generated_payload_quality_notification_reclaim_status.last_error = (
-                f"{type(exc).__name__}: {exc}"
-            )
-            logger.warning(
-                "background generated payload quality notification reclaim tick failed: %s: %s",
-                type(exc).__name__,
-                exc,
-            )
-        else:
-            self._generated_payload_quality_notification_reclaim_status.last_error = None
-        finally:
-            self._generated_payload_quality_notification_reclaim_status.tick_count += 1
 
     def tick_search_index_coverage_repair(self) -> None:
         """Run one synchronous tick of search index coverage repair enqueue."""
@@ -1438,7 +1358,7 @@ class BackgroundMaintenanceService:
         if self._tasks:
             return
         self._stop_event = asyncio.Event()
-        self._tasks.append(asyncio.create_task(self._lease_reclaim_loop()))
+        self._tasks.append(asyncio.create_task(self._claim_reclaim_loop()))
         self._tasks.append(asyncio.create_task(self._ready_queue_sync_loop()))
         if self._topic_learning_service is not None:
             self._tasks.append(asyncio.create_task(self._branch_yield_recompute_loop()))
@@ -1447,7 +1367,6 @@ class BackgroundMaintenanceService:
             self._tasks.append(asyncio.create_task(self._generated_site_crawler_schedule_cursor_advance_loop()))
             self._tasks.append(asyncio.create_task(self._generated_payload_worker_lease_expire_stale_loop()))
             self._tasks.append(asyncio.create_task(self._generated_payload_work_item_reclaim_loop()))
-            self._tasks.append(asyncio.create_task(self._generated_payload_quality_notification_reclaim_loop()))
         if self._generated_script_run_service is not None:
             self._tasks.append(asyncio.create_task(self._generated_crawler_automation_stale_reclaim_loop()))
         self._tasks.append(asyncio.create_task(self._search_index_coverage_repair_loop()))
@@ -1473,11 +1392,11 @@ class BackgroundMaintenanceService:
                 await task
         self._stop_event = None
 
-    async def _lease_reclaim_loop(self) -> None:
+    async def _claim_reclaim_loop(self) -> None:
         assert self._stop_event is not None
-        interval = self._config.lease_reclaim_interval_seconds
+        interval = self._config.claim_reclaim_interval_seconds
         while not self._stop_event.is_set():
-            await asyncio.to_thread(self.tick_lease_reclaim)
+            await asyncio.to_thread(self.tick_claim_reclaim)
             try:
                 await asyncio.wait_for(self._stop_event.wait(), timeout=interval)
             except asyncio.TimeoutError:
@@ -1574,18 +1493,6 @@ class BackgroundMaintenanceService:
         interval = self._config.generated_payload_work_item_reclaim_interval_seconds
         while not self._stop_event.is_set():
             await asyncio.to_thread(self.tick_generated_payload_work_item_reclaim)
-            try:
-                await asyncio.wait_for(self._stop_event.wait(), timeout=interval)
-            except asyncio.TimeoutError:
-                continue
-            except asyncio.CancelledError:  # pragma: no cover - task cancellation
-                break
-
-    async def _generated_payload_quality_notification_reclaim_loop(self) -> None:
-        assert self._stop_event is not None
-        interval = self._config.generated_payload_quality_notification_reclaim_interval_seconds
-        while not self._stop_event.is_set():
-            await asyncio.to_thread(self.tick_generated_payload_quality_notification_reclaim)
             try:
                 await asyncio.wait_for(self._stop_event.wait(), timeout=interval)
             except asyncio.TimeoutError:
@@ -1726,13 +1633,13 @@ def build_default_background_maintenance_service() -> BackgroundMaintenanceServi
         session_factory=SessionLocal,
         config=BackgroundMaintenanceConfig(
             enabled=_env_bool("WEBARCHIVER_BACKGROUND_MAINTENANCE_ENABLED"),
-            lease_reclaim_interval_seconds=_env_float(
-                "WEBARCHIVER_LEASE_RECLAIM_INTERVAL_SECONDS",
-                default=_DEFAULT_LEASE_RECLAIM_INTERVAL_SECONDS,
+            claim_reclaim_interval_seconds=_env_float(
+                "WEBARCHIVER_CLAIM_RECLAIM_INTERVAL_SECONDS",
+                default=_DEFAULT_CLAIM_RECLAIM_INTERVAL_SECONDS,
             ),
-            lease_reclaim_batch_size=_env_int(
-                "WEBARCHIVER_LEASE_RECLAIM_BATCH_SIZE",
-                default=_DEFAULT_LEASE_RECLAIM_BATCH_SIZE,
+            claim_reclaim_batch_size=_env_int(
+                "WEBARCHIVER_CLAIM_RECLAIM_BATCH_SIZE",
+                default=_DEFAULT_CLAIM_RECLAIM_BATCH_SIZE,
             ),
             ready_queue_sync_interval_seconds=_env_float(
                 "WEBARCHIVER_READY_QUEUE_SYNC_INTERVAL_SECONDS",
@@ -1800,18 +1707,6 @@ def build_default_background_maintenance_service() -> BackgroundMaintenanceServi
             generated_payload_work_item_reclaim_retry_delay_seconds=_env_int(
                 "WEBARCHIVER_GENERATED_PAYLOAD_WORK_ITEM_RECLAIM_RETRY_DELAY_SECONDS",
                 default=_DEFAULT_GENERATED_PAYLOAD_WORK_ITEM_RECLAIM_RETRY_DELAY_SECONDS,
-            ),
-            generated_payload_quality_notification_reclaim_interval_seconds=_env_float(
-                "WEBARCHIVER_GENERATED_PAYLOAD_QUALITY_NOTIFICATION_RECLAIM_INTERVAL_SECONDS",
-                default=_DEFAULT_GENERATED_PAYLOAD_QUALITY_NOTIFICATION_RECLAIM_INTERVAL_SECONDS,
-            ),
-            generated_payload_quality_notification_reclaim_batch_size=_env_int(
-                "WEBARCHIVER_GENERATED_PAYLOAD_QUALITY_NOTIFICATION_RECLAIM_BATCH_SIZE",
-                default=_DEFAULT_GENERATED_PAYLOAD_QUALITY_NOTIFICATION_RECLAIM_BATCH_SIZE,
-            ),
-            generated_payload_quality_notification_reclaim_retry_delay_seconds=_env_int(
-                "WEBARCHIVER_GENERATED_PAYLOAD_QUALITY_NOTIFICATION_RECLAIM_RETRY_DELAY_SECONDS",
-                default=_DEFAULT_GENERATED_PAYLOAD_QUALITY_NOTIFICATION_RECLAIM_RETRY_DELAY_SECONDS,
             ),
             search_index_coverage_repair_interval_seconds=_env_float(
                 "WEBARCHIVER_SEARCH_INDEX_COVERAGE_REPAIR_INTERVAL_SECONDS",

@@ -12,7 +12,6 @@ from webarchiver.application.generated_benchmarks import (
     GeneratedScriptBenchmarkDatasetService,
     record_generated_script_benchmark_dataset,
     score_evaluation_against_benchmark_cases,
-    serialize_generated_script_benchmark_dataset,
 )
 
 
@@ -45,10 +44,10 @@ def _real_sqlalchemy_session_with_forbidden_query(monkeypatch: pytest.MonkeyPatc
     return db
 
 
-def test_record_generated_script_benchmark_dataset_persists_reusable_urls() -> None:
+def test_record_generated_script_benchmark_dataset_returns_removed_ledger_for_all_sessions() -> None:
     db = _FakeDb()
 
-    dataset = record_generated_script_benchmark_dataset(
+    result = record_generated_script_benchmark_dataset(
         db,
         name="example articles",
         apex_domain="example.com",
@@ -61,17 +60,13 @@ def test_record_generated_script_benchmark_dataset_persists_reusable_urls() -> N
         metadata={"sample_set": "articles"},
     )
 
-    assert db.flushed is True
-    assert db.added[0] is dataset
-    assert dataset.name == "example articles"
-    assert dataset.apex_domain == "example.com"
-    assert dataset.source == "operator"
-    assert dataset.metadata_json == {"sample_set": "articles"}
-    assert db.added[1].dataset_id == dataset.id
-    assert db.added[1].url == "https://example.com/article/1"
-    assert db.added[1].expected_capture_kind == "get"
-    assert db.added[1].metadata_json == {"kind": "article"}
-    assert db.added[2].url == "https://example.com/article/2"
+    assert db.flushed is False
+    assert db.added == []
+    assert result["profile"] == "generated-script-benchmark-dataset-removed-v1"
+    assert result["status"] == "removed"
+    assert result["record_status"] == "not_persisted_removed_ledger"
+    assert result["removed_ledger_table_query"] is False
+    assert result["input_url_count"] == 2
 
 
 def test_record_generated_script_benchmark_dataset_rejects_empty_url_set() -> None:
@@ -140,6 +135,7 @@ def test_record_generated_script_benchmark_dataset_skips_removed_tables_for_real
 
     assert result["profile"] == "generated-script-benchmark-dataset-removed-v1"
     assert result["status"] == "removed"
+    assert result["reason"] == "generated script benchmark dataset tables were removed from the final schema"
     assert result["record_status"] == "not_persisted_removed_ledger"
     assert result["removed_tables"] == ["generated_script_benchmark_datasets", "generated_script_benchmark_urls"]
     assert result["removed_ledger_table_query"] is False
@@ -147,76 +143,14 @@ def test_record_generated_script_benchmark_dataset_skips_removed_tables_for_real
     assert result["urls"] == []
 
 
-def test_serialize_generated_script_benchmark_dataset_includes_urls() -> None:
-    dataset = SimpleNamespace(
-        id=7,
-        name="example articles",
-        description=None,
-        apex_domain="example.com",
-        source="operator",
-        metadata_json={"sample_set": "articles"},
-        created_at=None,
-    )
-    rows = [
-        SimpleNamespace(
-            id=11,
-            dataset_id=7,
-            url="https://example.com/article/1",
-            expected_capture_kind="get",
-            metadata_json={"kind": "article"},
-            created_at=None,
-        )
-    ]
-
-    assert serialize_generated_script_benchmark_dataset(dataset, urls=rows) == {
-        "id": 7,
-        "name": "example articles",
-        "description": None,
-        "apex_domain": "example.com",
-        "source": "operator",
-        "metadata": {"sample_set": "articles"},
-        "urls": [
-            {
-                "id": 11,
-                "dataset_id": 7,
-                "url": "https://example.com/article/1",
-                "expected_capture_kind": "get",
-                "metadata": {"kind": "article"},
-                "created_at": None,
-            }
-        ],
-        "created_at": None,
-    }
-
-
-def test_generated_script_benchmark_dataset_service_returns_dataset_urls_in_order() -> None:
-    rows = [
-        SimpleNamespace(url="https://example.com/article/1", expected_capture_kind="get", metadata_json={"kind": "article"}),
-        SimpleNamespace(url="https://example.com/article/2", expected_capture_kind=None, metadata_json=None),
-    ]
-    query = SimpleNamespace(
-        filter=lambda *_args: SimpleNamespace(order_by=lambda *_args: SimpleNamespace(all=lambda: rows))
-    )
-    db = SimpleNamespace(query=lambda _model: query)
-
+def test_generated_script_benchmark_dataset_service_fails_closed_for_dataset_id_lookup() -> None:
+    db = SimpleNamespace()
     service = GeneratedScriptBenchmarkDatasetService()
 
-    assert service.get_dataset_urls(db, dataset_id=7) == [
-        "https://example.com/article/1",
-        "https://example.com/article/2",
-    ]
-    assert service.get_dataset_cases(db, dataset_id=7) == [
-        {
-            "url": "https://example.com/article/1",
-            "expected_capture_kind": "get",
-            "metadata": {"kind": "article"},
-        },
-        {
-            "url": "https://example.com/article/2",
-            "expected_capture_kind": None,
-            "metadata": None,
-        },
-    ]
+    with pytest.raises(ValueError, match="benchmark dataset tables were removed"):
+        service.get_dataset_urls(db, dataset_id=7)
+    with pytest.raises(ValueError, match="benchmark dataset tables were removed"):
+        service.get_dataset_cases(db, dataset_id=7)
 
 
 def test_generated_script_benchmark_dataset_service_fails_closed_for_removed_real_session_tables(monkeypatch) -> None:

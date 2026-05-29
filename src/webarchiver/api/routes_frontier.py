@@ -10,8 +10,6 @@ from webarchiver.api.runtime import archive_service
 from webarchiver.db.models import (
     CrawlJob,
     FrontierAttempt,
-    FrontierDecisionAudit,
-    FrontierLease,
     FrontierLearningEvent,
     FrontierReadyQueue,
     FrontierWorkerLease,
@@ -151,16 +149,8 @@ def next_frontier_decision(db: Session = Depends(db_session)) -> dict[str, objec
     return service.frontier_runner.next_decision(db)
 
 
-@router.get("/decision-audits")
-def frontier_decision_audits(db: Session = Depends(db_session)) -> dict[str, list[dict[str, object]]]:
-    if not isinstance(db, Session):
-        try:
-            legacy_rows = db.query(FrontierDecisionAudit).order_by().limit(50).all()
-        except Exception:
-            legacy_rows = []
-        if legacy_rows:
-            return {"items": [_serialize_frontier_decision_audit(row) for row in legacy_rows]}
-
+@router.get("/attempt-decision-evidence")
+def frontier_attempt_decision_evidence(db: Session = Depends(db_session)) -> dict[str, list[dict[str, object]]]:
     rows = db.query(FrontierAttempt).order_by(FrontierAttempt.id.desc()).limit(50).all()
     items: list[dict[str, object]] = []
     for row in rows:
@@ -185,22 +175,6 @@ def frontier_decision_audits(db: Session = Depends(db_session)) -> dict[str, lis
             }
         )
     return {"items": items}
-
-
-def _serialize_frontier_decision_audit(row: object) -> dict[str, object]:
-    return {
-        "id": getattr(row, "id", None),
-        "decision_kind": getattr(row, "decision_kind", None),
-        "status": getattr(row, "status", None),
-        "reason": getattr(row, "reason", None),
-        "selected_url_id": getattr(row, "selected_url_id", None),
-        "selected_url": getattr(row, "selected_url", None),
-        "selected_status": getattr(row, "selected_status", None),
-        "decision": getattr(row, "decision_json", None) if isinstance(getattr(row, "decision_json", None), dict) else {},
-        "counts": getattr(row, "counts_json", None) if isinstance(getattr(row, "counts_json", None), dict) else {},
-        "result": getattr(row, "result_json", None) if isinstance(getattr(row, "result_json", None), dict) else {},
-        "created_at": row.created_at.isoformat() if getattr(row, "created_at", None) else None,
-    }
 
 
 def _serialize_frontier_worker_lease(row: FrontierWorkerLease) -> dict[str, object]:
@@ -298,70 +272,71 @@ def finish_crawl_job(
     return _serialize_crawl_job(row)
 
 
-@router.get("/leases")
-def frontier_leases(db: Session = Depends(db_session)) -> dict[str, list[dict[str, object]]]:
-    if isinstance(db, Session):
-        rows = (
-            db.query(FrontierReadyQueue)
-            .filter(FrontierReadyQueue.crawl_status == "claimed")
-            .order_by(FrontierReadyQueue.id.desc())
-            .limit(50)
-            .all()
-        )
-        return {"items": [_serialize_frontier_ready_queue_claim_as_lease(row) for row in rows]}
-    rows = db.query(FrontierLease).order_by().limit(50).all()
-    return {"items": [_serialize_frontier_lease(row) for row in rows]}
+@router.get("/ready-queue/claim-markers")
+def frontier_ready_queue_claim_markers(db: Session = Depends(db_session)) -> dict[str, list[dict[str, object]]]:
+    rows = (
+        db.query(FrontierReadyQueue)
+        .filter(FrontierReadyQueue.crawl_status == "claimed")
+        .order_by(FrontierReadyQueue.id.desc())
+        .limit(50)
+        .all()
+    )
+    return {"items": [_serialize_frontier_ready_queue_claim_marker(row) for row in rows]}
 
 
-def _serialize_frontier_ready_queue_claim_as_lease(row: object) -> dict[str, object]:
+def _serialize_frontier_ready_queue_claim_marker(row: object) -> dict[str, object]:
     row_key_json = getattr(row, "row_key_json", None)
     claim = dict(row_key_json.get("claim") or {}) if isinstance(row_key_json, dict) else {}
     return {
-        "id": claim.get("frontier_lease_id"),
+        "claim_marker_id": claim.get("claim_marker_id"),
+        "ready_queue_id": getattr(row, "id", None),
         "url_id": getattr(row, "url_id", None),
-        "url": None,
-        "lease_token": None,
         "status": claim.get("status") or getattr(row, "crawl_status", None),
-        "expires_at": claim.get("claim_expires_at"),
-        "finished_at": None,
-        "result": claim.get("frontier_lease_renewal") if isinstance(claim.get("frontier_lease_renewal"), dict) else {},
-        "created_at": claim.get("claimed_at"),
+        "claim_expires_at": claim.get("claim_expires_at"),
+        "claimed_at": claim.get("claimed_at"),
+        "frontier_attempt_id": claim.get("frontier_attempt_id"),
+        "claim_token_hash_prefix": claim.get("claim_token_hash_prefix"),
+        "renewal": claim.get("claim_renewal") if isinstance(claim.get("claim_renewal"), dict) else {},
+        "source": "frontier_ready_queue.row_key_json.claim",
     }
 
 
-@router.post("/leases/expire-stale")
-def expire_stale_frontier_leases(db: Session = Depends(db_session)) -> dict[str, object]:
-    rows = service.frontier_runner.expire_stale_leases(db)
-    return {"expired_count": len(rows), "items": [_serialize_frontier_lease(row) for row in rows]}
+@router.post("/ready-queue/reclaim-expired-claims")
+def reclaim_expired_frontier_ready_queue_claims(db: Session = Depends(db_session)) -> dict[str, object]:
+    rows = service.frontier_runner.reclaim_expired_ready_queue_claims(db)
+    return {"expired_claim_count": len(rows), "items": [_serialize_frontier_claim_marker(row) for row in rows]}
 
 
-@router.post("/leases/{lease_id}/renew")
-def renew_frontier_lease(
-    lease_id: int,
+@router.post("/ready-queue/claim-markers/{claim_marker_id}/renew")
+def renew_frontier_ready_queue_claim_marker(
+    claim_marker_id: int,
     payload: dict[str, object] | None = Body(default=None),
     db: Session = Depends(db_session),
 ) -> dict[str, object]:
     body = payload if isinstance(payload, dict) else {}
-    lease_token = body.get("lease_token")
-    if not isinstance(lease_token, str) or not lease_token:
-        raise HTTPException(status_code=400, detail="lease_token is required")
-    row = service.frontier_runner.renew_frontier_lease(db, lease_id=lease_id, lease_token=lease_token)
+    claim_token = body.get("claim_token")
+    if not isinstance(claim_token, str) or not claim_token:
+        raise HTTPException(status_code=400, detail="claim_token is required")
+    row = service.frontier_runner.renew_ready_queue_claim_marker(
+        db,
+        claim_marker_id=claim_marker_id,
+        claim_token=claim_token,
+    )
     if row is None:
-        raise HTTPException(status_code=404, detail="frontier lease not found")
-    return _serialize_frontier_lease(row)
+        raise HTTPException(status_code=404, detail="frontier claim marker not found")
+    return _serialize_frontier_claim_marker(row)
 
 
-def _serialize_frontier_lease(row: object) -> dict[str, object]:
+def _serialize_frontier_claim_marker(row: object) -> dict[str, object]:
     return {
-        "id": getattr(row, "id", None),
+        "claim_marker_id": getattr(row, "id", None),
         "url_id": getattr(row, "url_id", None),
-        "url": getattr(row, "url", None),
-        "lease_token": getattr(row, "lease_token", None),
         "status": getattr(row, "status", None),
-        "expires_at": row.expires_at.isoformat() if getattr(row, "expires_at", None) else None,
+        "claim_expires_at": row.expires_at.isoformat() if getattr(row, "expires_at", None) else None,
         "finished_at": row.finished_at.isoformat() if getattr(row, "finished_at", None) else None,
         "result": getattr(row, "result_json", None) if isinstance(getattr(row, "result_json", None), dict) else {},
         "created_at": row.created_at.isoformat() if getattr(row, "created_at", None) else None,
+        "source": "frontier_ready_queue.row_key_json.claim",
     }
 
 
@@ -551,168 +526,6 @@ def frontier_worker_lease_liveness_webhook_payload_profile(
         raise HTTPException(status_code=400, detail=str(exc)) from exc
 
 
-@router.get("/worker-leases/liveness-notification-enqueue-preview")
-def frontier_worker_lease_liveness_notification_enqueue_preview(
-    target_key: str = "default",
-    limit: int = 100,
-    shard_id: int | None = None,
-    min_status: str = "warning",
-    expiring_soon_warning_threshold: int = 1,
-    expiring_soon_critical_threshold: int = 100,
-    expired_active_warning_threshold: int = 1,
-    expired_active_critical_threshold: int = 10,
-    oldest_expired_active_age_warning_seconds: int = 300,
-    oldest_expired_active_age_critical_seconds: int = 1800,
-    db: Session = Depends(db_session),
-) -> dict[str, object]:
-    try:
-        return service.frontier_runner.frontier_worker_lease_liveness_notification_enqueue_preview(
-            db,
-            target_key=target_key,
-            limit=limit,
-            shard_id=shard_id,
-            min_status=min_status,
-            expiring_soon_warning_threshold=expiring_soon_warning_threshold,
-            expiring_soon_critical_threshold=expiring_soon_critical_threshold,
-            expired_active_warning_threshold=expired_active_warning_threshold,
-            expired_active_critical_threshold=expired_active_critical_threshold,
-            oldest_expired_active_age_warning_seconds=oldest_expired_active_age_warning_seconds,
-            oldest_expired_active_age_critical_seconds=oldest_expired_active_age_critical_seconds,
-        )
-    except ValueError as exc:
-        raise HTTPException(status_code=400, detail=str(exc)) from exc
-
-
-@router.post("/worker-leases/liveness-notifications-enqueue")
-def frontier_worker_lease_liveness_notification_enqueue(
-    target_key: str = "default",
-    limit: int = 100,
-    shard_id: int | None = None,
-    min_status: str = "warning",
-    max_attempts: int = 3,
-    expiring_soon_warning_threshold: int = 1,
-    expiring_soon_critical_threshold: int = 100,
-    expired_active_warning_threshold: int = 1,
-    expired_active_critical_threshold: int = 10,
-    oldest_expired_active_age_warning_seconds: int = 300,
-    oldest_expired_active_age_critical_seconds: int = 1800,
-    db: Session = Depends(db_session),
-) -> dict[str, object]:
-    try:
-        return service.frontier_runner.frontier_worker_lease_liveness_notification_enqueue(
-            db,
-            target_key=target_key,
-            limit=limit,
-            shard_id=shard_id,
-            min_status=min_status,
-            max_attempts=max_attempts,
-            expiring_soon_warning_threshold=expiring_soon_warning_threshold,
-            expiring_soon_critical_threshold=expiring_soon_critical_threshold,
-            expired_active_warning_threshold=expired_active_warning_threshold,
-            expired_active_critical_threshold=expired_active_critical_threshold,
-            oldest_expired_active_age_warning_seconds=oldest_expired_active_age_warning_seconds,
-            oldest_expired_active_age_critical_seconds=oldest_expired_active_age_critical_seconds,
-        )
-    except ValueError as exc:
-        raise HTTPException(status_code=400, detail=str(exc)) from exc
-
-
-@router.get("/worker-leases/liveness-notification-queue-profile")
-def frontier_worker_lease_liveness_notification_queue_profile(
-    limit: int = 20,
-    target_key: str | None = None,
-    db: Session = Depends(db_session),
-) -> dict[str, object]:
-    try:
-        return service.frontier_runner.frontier_worker_lease_liveness_notification_queue_profile(
-            db,
-            limit=limit,
-            target_key=target_key,
-        )
-    except ValueError as exc:
-        raise HTTPException(status_code=400, detail=str(exc)) from exc
-
-
-@router.post("/worker-leases/liveness-notification-claim-next")
-def claim_next_frontier_worker_lease_liveness_notification(
-    worker_id: str,
-    target_key: str | None = None,
-    visibility_timeout_seconds: int = 300,
-    db: Session = Depends(db_session),
-) -> dict[str, object]:
-    try:
-        return service.frontier_runner.claim_next_frontier_worker_lease_liveness_notification(
-            db,
-            worker_id=worker_id,
-            target_key=target_key,
-            visibility_timeout_seconds=visibility_timeout_seconds,
-        )
-    except ValueError as exc:
-        raise HTTPException(status_code=400, detail=str(exc)) from exc
-
-
-@router.post("/worker-leases/liveness-notifications/{notification_id}/delivery-result")
-def record_frontier_worker_lease_liveness_notification_delivery_result(
-    notification_id: int,
-    payload: dict[str, object],
-    db: Session = Depends(db_session),
-) -> dict[str, object]:
-    retry_delay_seconds = _optional_int_like_body_value(payload, "retry_delay_seconds")
-    try:
-        return service.frontier_runner.record_frontier_worker_lease_liveness_notification_delivery_result(
-            db,
-            notification_id=notification_id,
-            delivery_result=_required_str_body_value(payload, "delivery_result"),
-            http_status=_optional_int_body_value(payload, "http_status"),
-            error_kind=_optional_str_body_value(payload, "error_kind"),
-            retry_delay_seconds=retry_delay_seconds if retry_delay_seconds is not None else 300,
-            worker_id=_optional_str_body_value(payload, "worker_id"),
-            claim_token=_optional_str_body_value(payload, "claim_token"),
-        )
-    except ValueError as exc:
-        raise HTTPException(status_code=400, detail=str(exc)) from exc
-
-
-@router.post("/worker-leases/liveness-notification-reclaim-expired")
-def reclaim_expired_frontier_worker_lease_liveness_notification_claims(
-    payload: dict[str, object],
-    db: Session = Depends(db_session),
-) -> dict[str, object]:
-    limit = _optional_int_like_body_value(payload, "limit")
-    retry_delay_seconds = _optional_int_like_body_value(payload, "retry_delay_seconds")
-    try:
-        return service.frontier_runner.reclaim_expired_frontier_worker_lease_liveness_notification_claims(
-            db,
-            limit=limit if limit is not None else 20,
-            retry_delay_seconds=retry_delay_seconds if retry_delay_seconds is not None else 300,
-        )
-    except ValueError as exc:
-        raise HTTPException(status_code=400, detail=str(exc)) from exc
-
-
-@router.post("/worker-leases/liveness-notification-worker-tick")
-def frontier_worker_lease_liveness_notification_worker_tick(
-    payload: dict[str, object],
-    db: Session = Depends(db_session),
-) -> dict[str, object]:
-    visibility_timeout_seconds = _optional_int_like_body_value(payload, "visibility_timeout_seconds")
-    retry_delay_seconds = _optional_int_like_body_value(payload, "retry_delay_seconds")
-    dry_run = payload.get("dry_run", True)
-    if not isinstance(dry_run, bool):
-        raise HTTPException(status_code=400, detail="dry_run must be a boolean")
-    try:
-        return service.frontier_runner.frontier_worker_lease_liveness_notification_worker_tick(
-            db,
-            worker_id=_required_str_body_value(payload, "worker_id"),
-            target_key=_optional_str_body_value(payload, "target_key"),
-            visibility_timeout_seconds=visibility_timeout_seconds if visibility_timeout_seconds is not None else 300,
-            retry_delay_seconds=retry_delay_seconds if retry_delay_seconds is not None else 300,
-            dry_run=dry_run,
-        )
-    except ValueError as exc:
-        raise HTTPException(status_code=400, detail=str(exc)) from exc
-
-
 @router.post("/worker-tick")
 def frontier_worker_tick(
     payload: dict[str, object] | None = Body(default=None),
@@ -745,7 +558,7 @@ def _serialize_frontier_attempt(row: FrontierAttempt) -> dict[str, object]:
         "crawl_job_id": row.crawl_job_id,
         "url_id": row.url_id,
         "topic_frontier_state_id": row.topic_frontier_state_id,
-        "frontier_lease_id": row.frontier_lease_id,
+        "claim_marker_id": row.claim_marker_id,
         "status": row.status,
         "selected_priority": row.selected_priority,
         "selected_topic_score": row.selected_topic_score,
@@ -1053,11 +866,14 @@ def frontier_generate_readiness_profile(
         raise HTTPException(status_code=400, detail=str(exc)) from exc
 
 
-@router.get("/lease-health-profile")
-def frontier_lease_health_profile(limit: int = 100, db: Session = Depends(db_session)) -> dict[str, object]:
+@router.get("/ready-queue/claim-markers/health-profile")
+def frontier_ready_queue_claim_marker_health_profile(
+    limit: int = 100,
+    db: Session = Depends(db_session),
+) -> dict[str, object]:
     if limit < 1 or limit > 500:
         raise HTTPException(status_code=400, detail="limit must be between 1 and 500")
-    return service.frontier_runner.frontier_lease_health_profile(db, limit=limit)
+    return service.frontier_runner.frontier_ready_queue_claim_marker_health_profile(db, limit=limit)
 
 
 @router.get("/adaptive-refetch-status-profile")
@@ -1902,168 +1718,6 @@ def frontier_ready_queue_lag_webhook_payload_profile(
             oldest_ready_lag_critical_seconds=oldest_ready_lag_critical_seconds,
             ready_row_sample_truncated_warning_threshold=ready_row_sample_truncated_warning_threshold,
             ready_row_sample_truncated_critical_threshold=ready_row_sample_truncated_critical_threshold,
-        )
-    except ValueError as exc:
-        raise HTTPException(status_code=400, detail=str(exc)) from exc
-
-
-@router.get("/ready-queue/lag-notification-enqueue-preview")
-def frontier_ready_queue_lag_notification_enqueue_preview(
-    target_key: str = "default",
-    limit: int = 1000,
-    shard_id: int | None = None,
-    min_status: str = "warning",
-    ready_row_sample_count_warning_threshold: int = 1,
-    ready_row_sample_count_critical_threshold: int = 10_000,
-    oldest_ready_lag_warning_seconds: int = 300,
-    oldest_ready_lag_critical_seconds: int = 1800,
-    ready_row_sample_truncated_warning_threshold: int = 1,
-    ready_row_sample_truncated_critical_threshold: int = 1,
-    db: Session = Depends(db_session),
-) -> dict[str, object]:
-    try:
-        return service.frontier_runner.frontier_ready_queue_lag_notification_enqueue_preview(
-            db,
-            target_key=target_key,
-            limit=limit,
-            shard_id=shard_id,
-            min_status=min_status,
-            ready_row_sample_count_warning_threshold=ready_row_sample_count_warning_threshold,
-            ready_row_sample_count_critical_threshold=ready_row_sample_count_critical_threshold,
-            oldest_ready_lag_warning_seconds=oldest_ready_lag_warning_seconds,
-            oldest_ready_lag_critical_seconds=oldest_ready_lag_critical_seconds,
-            ready_row_sample_truncated_warning_threshold=ready_row_sample_truncated_warning_threshold,
-            ready_row_sample_truncated_critical_threshold=ready_row_sample_truncated_critical_threshold,
-        )
-    except ValueError as exc:
-        raise HTTPException(status_code=400, detail=str(exc)) from exc
-
-
-@router.post("/ready-queue/lag-notifications-enqueue")
-def frontier_ready_queue_lag_notification_enqueue(
-    target_key: str = "default",
-    limit: int = 1000,
-    shard_id: int | None = None,
-    min_status: str = "warning",
-    max_attempts: int = 3,
-    ready_row_sample_count_warning_threshold: int = 1,
-    ready_row_sample_count_critical_threshold: int = 10_000,
-    oldest_ready_lag_warning_seconds: int = 300,
-    oldest_ready_lag_critical_seconds: int = 1800,
-    ready_row_sample_truncated_warning_threshold: int = 1,
-    ready_row_sample_truncated_critical_threshold: int = 1,
-    db: Session = Depends(db_session),
-) -> dict[str, object]:
-    try:
-        return service.frontier_runner.frontier_ready_queue_lag_notification_enqueue(
-            db,
-            target_key=target_key,
-            limit=limit,
-            shard_id=shard_id,
-            min_status=min_status,
-            max_attempts=max_attempts,
-            ready_row_sample_count_warning_threshold=ready_row_sample_count_warning_threshold,
-            ready_row_sample_count_critical_threshold=ready_row_sample_count_critical_threshold,
-            oldest_ready_lag_warning_seconds=oldest_ready_lag_warning_seconds,
-            oldest_ready_lag_critical_seconds=oldest_ready_lag_critical_seconds,
-            ready_row_sample_truncated_warning_threshold=ready_row_sample_truncated_warning_threshold,
-            ready_row_sample_truncated_critical_threshold=ready_row_sample_truncated_critical_threshold,
-        )
-    except ValueError as exc:
-        raise HTTPException(status_code=400, detail=str(exc)) from exc
-
-
-@router.get("/ready-queue/lag-notification-queue-profile")
-def frontier_ready_queue_lag_notification_queue_profile(
-    limit: int = 20,
-    target_key: str | None = None,
-    db: Session = Depends(db_session),
-) -> dict[str, object]:
-    try:
-        return service.frontier_runner.frontier_ready_queue_lag_notification_queue_profile(
-            db,
-            limit=limit,
-            target_key=target_key,
-        )
-    except ValueError as exc:
-        raise HTTPException(status_code=400, detail=str(exc)) from exc
-
-
-@router.post("/ready-queue/lag-notification-claim-next")
-def claim_next_frontier_ready_queue_lag_notification(
-    worker_id: str,
-    target_key: str | None = None,
-    visibility_timeout_seconds: int = 300,
-    db: Session = Depends(db_session),
-) -> dict[str, object]:
-    try:
-        return service.frontier_runner.claim_next_frontier_ready_queue_lag_notification(
-            db,
-            worker_id=worker_id,
-            target_key=target_key,
-            visibility_timeout_seconds=visibility_timeout_seconds,
-        )
-    except ValueError as exc:
-        raise HTTPException(status_code=400, detail=str(exc)) from exc
-
-
-@router.post("/ready-queue/lag-notifications/{notification_id}/delivery-result")
-def record_frontier_ready_queue_lag_notification_delivery_result(
-    notification_id: int,
-    payload: dict[str, object],
-    db: Session = Depends(db_session),
-) -> dict[str, object]:
-    retry_delay_seconds = _optional_int_like_body_value(payload, "retry_delay_seconds")
-    try:
-        return service.frontier_runner.record_frontier_ready_queue_lag_notification_delivery_result(
-            db,
-            notification_id=notification_id,
-            delivery_result=_required_str_body_value(payload, "delivery_result"),
-            http_status=_optional_int_body_value(payload, "http_status"),
-            error_kind=_optional_str_body_value(payload, "error_kind"),
-            retry_delay_seconds=retry_delay_seconds if retry_delay_seconds is not None else 300,
-            worker_id=_optional_str_body_value(payload, "worker_id"),
-            claim_token=_optional_str_body_value(payload, "claim_token"),
-        )
-    except ValueError as exc:
-        raise HTTPException(status_code=400, detail=str(exc)) from exc
-
-
-@router.post("/ready-queue/lag-notification-reclaim-expired")
-def reclaim_expired_frontier_ready_queue_lag_notification_claims(
-    payload: dict[str, object],
-    db: Session = Depends(db_session),
-) -> dict[str, object]:
-    limit = _optional_int_like_body_value(payload, "limit")
-    retry_delay_seconds = _optional_int_like_body_value(payload, "retry_delay_seconds")
-    try:
-        return service.frontier_runner.reclaim_expired_frontier_ready_queue_lag_notification_claims(
-            db,
-            limit=limit if limit is not None else 20,
-            retry_delay_seconds=retry_delay_seconds if retry_delay_seconds is not None else 300,
-        )
-    except ValueError as exc:
-        raise HTTPException(status_code=400, detail=str(exc)) from exc
-
-
-@router.post("/ready-queue/lag-notification-worker-tick")
-def frontier_ready_queue_lag_notification_worker_tick(
-    payload: dict[str, object],
-    db: Session = Depends(db_session),
-) -> dict[str, object]:
-    visibility_timeout_seconds = _optional_int_like_body_value(payload, "visibility_timeout_seconds")
-    retry_delay_seconds = _optional_int_like_body_value(payload, "retry_delay_seconds")
-    dry_run = payload.get("dry_run", True)
-    if not isinstance(dry_run, bool):
-        raise HTTPException(status_code=400, detail="dry_run must be a boolean")
-    try:
-        return service.frontier_runner.frontier_ready_queue_lag_notification_worker_tick(
-            db,
-            worker_id=_required_str_body_value(payload, "worker_id"),
-            target_key=_optional_str_body_value(payload, "target_key"),
-            visibility_timeout_seconds=visibility_timeout_seconds if visibility_timeout_seconds is not None else 300,
-            retry_delay_seconds=retry_delay_seconds if retry_delay_seconds is not None else 300,
-            dry_run=dry_run,
         )
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc

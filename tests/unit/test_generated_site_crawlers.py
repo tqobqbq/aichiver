@@ -18,20 +18,11 @@ from webarchiver.db.models import (
     GeneratedCrawlerAutomationRequest,
     GeneratedScriptRun,
     GeneratedSiteCrawler,
-    GeneratedSiteCrawlerPayloadQualityAlertNotification,
     GeneratedSiteCrawlerPayloadExtractionWorkItem,
     GeneratedSiteCrawlerPayloadExtractionWorkerLease,
     GeneratedSiteCrawlerPayload,
-    GeneratedSiteCrawlerPayloadLshBand,
-    GeneratedSiteCrawlerPayloadSimilarityVerification,
-    GeneratedSiteCrawlerSelectorMaterializationRequest,
-    GeneratedSiteCrawlerSelectorPatchArtifact,
-    GeneratedSiteCrawlerSelectorRepairApproval,
-    GeneratedSiteCrawlerSelectorRepairTrial,
-    GeneratedSiteCrawlerSelectorUpdateProposal,
     PostArtifact,
 )
-from webarchiver.db.enums import ScriptStatus
 
 
 class _CreateDb:
@@ -190,16 +181,6 @@ class _PayloadDb:
         crawler: GeneratedSiteCrawler,
         run: GeneratedScriptRun,
         existing_payloads: list[GeneratedSiteCrawlerPayload] | None = None,
-        existing_lsh_bands: list[GeneratedSiteCrawlerPayloadLshBand] | None = None,
-        existing_similarity_verifications: list[GeneratedSiteCrawlerPayloadSimilarityVerification] | None = None,
-        existing_selector_repair_approvals: list[GeneratedSiteCrawlerSelectorRepairApproval] | None = None,
-        existing_selector_repair_trials: list[GeneratedSiteCrawlerSelectorRepairTrial] | None = None,
-        existing_selector_update_proposals: list[GeneratedSiteCrawlerSelectorUpdateProposal] | None = None,
-        existing_selector_materialization_requests: list[GeneratedSiteCrawlerSelectorMaterializationRequest] | None = None,
-        existing_selector_patch_artifacts: list[GeneratedSiteCrawlerSelectorPatchArtifact] | None = None,
-        existing_payload_quality_alert_notifications: list[
-            GeneratedSiteCrawlerPayloadQualityAlertNotification
-        ] | None = None,
         existing_requests: list[GeneratedCrawlerAutomationRequest] | None = None,
         get_artifacts: list[GetArtifact] | None = None,
         post_artifacts: list[PostArtifact] | None = None,
@@ -209,14 +190,6 @@ class _PayloadDb:
         self.run = run
         self.script = script or CrawlerScript(id=getattr(crawler, "script_id", 12), script_path="/tmp/generated.py")
         self.payloads = existing_payloads or []
-        self.lsh_bands = existing_lsh_bands or []
-        self.similarity_verifications = existing_similarity_verifications or []
-        self.selector_repair_approvals = existing_selector_repair_approvals or []
-        self.selector_repair_trials = existing_selector_repair_trials or []
-        self.selector_update_proposals = existing_selector_update_proposals or []
-        self.selector_materialization_requests = existing_selector_materialization_requests or []
-        self.selector_patch_artifacts = existing_selector_patch_artifacts or []
-        self.payload_quality_alert_notifications = existing_payload_quality_alert_notifications or []
         self.requests = existing_requests or []
         self.get_artifacts = get_artifacts or []
         self.post_artifacts = post_artifacts or []
@@ -230,22 +203,6 @@ class _PayloadDb:
             return _PayloadQuery([self.run])
         if model is GeneratedSiteCrawlerPayload:
             return _PayloadQuery(self.payloads)
-        if model is GeneratedSiteCrawlerPayloadLshBand:
-            return _PayloadQuery(self.lsh_bands)
-        if model is GeneratedSiteCrawlerPayloadSimilarityVerification:
-            return _PayloadQuery(self.similarity_verifications)
-        if model is GeneratedSiteCrawlerSelectorRepairApproval:
-            return _PayloadQuery(self.selector_repair_approvals)
-        if model is GeneratedSiteCrawlerSelectorRepairTrial:
-            return _PayloadQuery(self.selector_repair_trials)
-        if model is GeneratedSiteCrawlerSelectorUpdateProposal:
-            return _PayloadQuery(self.selector_update_proposals)
-        if model is GeneratedSiteCrawlerSelectorMaterializationRequest:
-            return _PayloadQuery(self.selector_materialization_requests)
-        if model is GeneratedSiteCrawlerSelectorPatchArtifact:
-            return _PayloadQuery(self.selector_patch_artifacts)
-        if model is GeneratedSiteCrawlerPayloadQualityAlertNotification:
-            return _PayloadQuery(self.payload_quality_alert_notifications)
         if model is GeneratedCrawlerAutomationRequest:
             return _PayloadQuery(self.requests)
         if model is CrawlerScript:
@@ -260,23 +217,7 @@ class _PayloadDb:
         row.id = 700 + len(self.added)
         row.created_at = datetime(2026, 5, 23, tzinfo=UTC)
         self.added.append(row)
-        if isinstance(row, GeneratedSiteCrawlerPayloadLshBand):
-            self.lsh_bands.append(row)
-        elif isinstance(row, GeneratedSiteCrawlerPayloadSimilarityVerification):
-            self.similarity_verifications.append(row)
-        elif isinstance(row, GeneratedSiteCrawlerSelectorRepairApproval):
-            self.selector_repair_approvals.append(row)
-        elif isinstance(row, GeneratedSiteCrawlerSelectorRepairTrial):
-            self.selector_repair_trials.append(row)
-        elif isinstance(row, GeneratedSiteCrawlerSelectorUpdateProposal):
-            self.selector_update_proposals.append(row)
-        elif isinstance(row, GeneratedSiteCrawlerSelectorMaterializationRequest):
-            self.selector_materialization_requests.append(row)
-        elif isinstance(row, GeneratedSiteCrawlerSelectorPatchArtifact):
-            self.selector_patch_artifacts.append(row)
-        elif isinstance(row, GeneratedSiteCrawlerPayloadQualityAlertNotification):
-            self.payload_quality_alert_notifications.append(row)
-        elif isinstance(row, GeneratedCrawlerAutomationRequest):
+        if isinstance(row, GeneratedCrawlerAutomationRequest):
             self.requests.append(row)
         else:
             self.payloads.append(row)
@@ -346,8 +287,6 @@ class _FrontierPayloadExtractionDb:
             return _PayloadQuery(self.worker_leases)
         if model is GetArtifact:
             return _StaticQuery(self.artifacts)
-        if model is GeneratedSiteCrawlerPayloadLshBand:
-            return _PayloadQuery([])
         raise AssertionError(f"unexpected model {model!r}")
 
     def add(self, row) -> None:
@@ -2640,7 +2579,7 @@ def test_record_useful_payload_stores_single_primary_payload_pointer(monkeypatch
     assert "exact_normalized_signature_only" in result["limitations"]
 
 
-def test_record_useful_payload_writes_minhash_lsh_bands_when_enabled(monkeypatch) -> None:
+def test_record_useful_payload_rejects_removed_minhash_lsh_policy(monkeypatch) -> None:
     service = GeneratedSiteCrawlerService()
     storage = _FakePayloadStorage()
     monkeypatch.setattr(generated_site_crawlers_module, "build_artifact_storage", lambda: storage)
@@ -2654,215 +2593,75 @@ def test_record_useful_payload_writes_minhash_lsh_bands_when_enabled(monkeypatch
     )
     db = _PayloadDb(crawler=crawler, run=_generated_run())
 
-    result = service.record_useful_payload(
-        db,
-        crawler_id=41,
-        generated_run_id=30,
-        payload=b"useful alpha beta gamma delta epsilon zeta eta theta text",
-        content_type="text/plain",
-        idempotency_key="minhash-payload",
-    )
+    with pytest.raises(ValueError, match="generated_site_crawler_payload_lsh_bands has been removed"):
+        service.record_useful_payload(
+            db,
+            crawler_id=41,
+            generated_run_id=30,
+            payload=b"useful alpha beta gamma delta epsilon zeta eta theta text",
+            content_type="text/plain",
+            idempotency_key="minhash-payload",
+        )
 
-    payload_rows = [row for row in db.added if isinstance(row, GeneratedSiteCrawlerPayload)]
-    band_rows = [row for row in db.added if isinstance(row, GeneratedSiteCrawlerPayloadLshBand)]
-    assert len(payload_rows) == 1
-    assert len(band_rows) == 4
-    payload_row = payload_rows[0]
-    assert result["storage_decision"] == "stored"
-    assert result["lsh_band_count"] == 4
-    assert result["storage_contract"]["minhash_lsh_index_enabled"] is True
-    assert result["storage_contract"]["minhash_permutation_count"] == 16
-    assert result["storage_contract"]["lsh_band_count"] == 4
-    assert all(row.payload_id == payload_row.id for row in band_rows)
-    assert all(row.site_crawler_id == 41 for row in band_rows)
-    assert all(row.generated_run_id == 30 for row in band_rows)
-    assert all(row.content_signature == payload_row.content_signature for row in band_rows)
-    assert [row.band_index for row in band_rows] == [0, 1, 2, 3]
-    assert all(row.minhash_permutation_count == 16 for row in band_rows)
-    assert all(row.lsh_band_count == 4 for row in band_rows)
-    assert all(row.band_json["algorithm"] == "minhash-lsh-token-shingle-v1" for row in band_rows)
-    assert all(row.band_json["raw_payload_stored"] is False for row in band_rows)
-    assert "minhash_lsh_index_writer_only" in result["limitations"]
+    assert db.added == []
+    assert storage.put_calls == []
 
 
-def test_record_useful_payload_skips_verified_similar_payload_when_policy_enabled(monkeypatch) -> None:
+def test_record_useful_payload_rejects_removed_similarity_policy(monkeypatch) -> None:
     service = GeneratedSiteCrawlerService()
     storage = _FakePayloadStorage()
-    existing_payload = b'{"title":"alpha","body":"shared useful topic text with enough tokens for shingles"}'
-    storage.objects = {
-        "generated-site-crawler-payloads/crawler-41/aa/existing.json": existing_payload,
-    }
     monkeypatch.setattr(generated_site_crawlers_module, "build_artifact_storage", lambda: storage)
     policy = {
         **_active_payload_crawler().storage_policy_json,
-        "minhash_lsh_index_enabled": True,
         "similarity_storage_skip_enabled": True,
         "similarity_storage_skip_min_score": 0.9,
         "similarity_storage_skip_candidate_limit": 10,
     }
     crawler = _active_payload_crawler(storage_policy_json=policy)
-    existing = GeneratedSiteCrawlerPayload(
-        id=701,
-        site_crawler_id=41,
-        generated_run_id=29,
-        script_id=12,
-        idempotency_key="existing",
-        payload_storage_key="generated-site-crawler-payloads/crawler-41/aa/existing.json",
-        payload_digest="sha256:" + hashlib.sha256(existing_payload).hexdigest(),
-        payload_size_bytes=len(existing_payload),
-        payload_content_type="application/json",
-        payload_kind="ai_useful_payload",
-        payload_role="primary",
-        payload_storage_backend="artifact_storage",
-        payload_hash_algorithm="sha256",
-        storage_decision="stored",
-        decision_reason="stored_single_primary_payload",
-        storage_policy_json=policy,
-    )
-    lsh_rows = [
-        GeneratedSiteCrawlerPayloadLshBand(
-            id=801 + index,
-            payload_id=701,
-            site_crawler_id=41,
-            generated_run_id=29,
-            content_signature="sha256:" + ("a" * 64),
-            band_index=band_index,
-            band_hash=band_hash,
-            shingle_count=10,
-            minhash_permutation_count=32,
-            lsh_band_count=8,
-            signature_digest_prefix="sig701",
-            band_json={"band_hash_prefix": band_hash[:16]},
-        )
-        for index, (band_index, band_hash) in enumerate(
-            generated_site_crawlers_module._payload_lsh_band_hashes(
-                payload_bytes=existing_payload,
-                content_type="application/json",
-                permutation_count=32,
-                band_count=8,
-            )
-        )
-    ]
-    db = _PayloadDb(
-        crawler=crawler,
-        run=_generated_run(),
-        existing_payloads=[existing],
-        existing_lsh_bands=lsh_rows,
-    )
+    db = _PayloadDb(crawler=crawler, run=_generated_run())
 
-    result = service.record_useful_payload(
-        db,
-        crawler_id=41,
-        generated_run_id=30,
-        payload=existing_payload,
-        content_type="application/json",
-        source_capture_kind="get",
-        source_capture_id=100,
-    )
+    with pytest.raises(ValueError, match="generated_site_crawler_payload_similarity_verifications have been removed"):
+        service.record_useful_payload(
+            db,
+            crawler_id=41,
+            generated_run_id=30,
+            payload=b'{"title":"alpha","body":"shared useful topic text"}',
+            content_type="application/json",
+            source_capture_kind="get",
+            source_capture_id=100,
+        )
 
-    row = db.added[0]
-    assert row.storage_decision == "skipped"
-    assert row.decision_reason == "verified_similarity_match"
-    assert row.near_duplicate_decision == "skipped_verified_similarity"
-    assert row.duplicate_of_payload_id == 701
-    assert row.payload_storage_key is None
+    assert db.added == []
     assert storage.put_calls == []
-    assert row.provenance_json["similarity_storage_gate"]["similarity_score"] == 1.0
-    assert row.storage_policy_json["similarity_storage_skip_enabled"] is True
-    assert result["storage_decision"] == "skipped"
-    assert result["payload_storage_key"] is None
-    assert result["storage_contract"]["similarity_storage_skip_enabled"] is True
 
 
-def test_record_useful_payload_skips_cross_crawler_similar_payload_when_policy_enabled(monkeypatch) -> None:
+def test_record_useful_payload_rejects_removed_cross_crawler_similarity_policy(monkeypatch) -> None:
     service = GeneratedSiteCrawlerService()
     storage = _FakePayloadStorage()
-    existing_payload = b'{"title":"alpha","body":"shared useful topic text with enough tokens for shingles"}'
-    storage.objects = {
-        "generated-site-crawler-payloads/crawler-99/aa/existing.json": existing_payload,
-    }
     monkeypatch.setattr(generated_site_crawlers_module, "build_artifact_storage", lambda: storage)
     policy = {
         **_active_payload_crawler().storage_policy_json,
-        "minhash_lsh_index_enabled": True,
         "similarity_storage_skip_enabled": True,
         "cross_crawler_similarity_storage_skip_enabled": True,
         "similarity_storage_skip_min_score": 0.9,
         "similarity_storage_skip_candidate_limit": 10,
     }
     crawler = _active_payload_crawler(storage_policy_json=policy)
-    existing = GeneratedSiteCrawlerPayload(
-        id=701,
-        site_crawler_id=99,
-        generated_run_id=29,
-        script_id=12,
-        idempotency_key="existing-cross-crawler",
-        payload_storage_key="generated-site-crawler-payloads/crawler-99/aa/existing.json",
-        payload_digest="sha256:" + hashlib.sha256(existing_payload).hexdigest(),
-        payload_size_bytes=len(existing_payload),
-        payload_content_type="application/json",
-        payload_kind="ai_useful_payload",
-        payload_role="primary",
-        payload_storage_backend="artifact_storage",
-        payload_hash_algorithm="sha256",
-        storage_decision="stored",
-        decision_reason="stored_single_primary_payload",
-        storage_policy_json=policy,
-    )
-    lsh_rows = [
-        GeneratedSiteCrawlerPayloadLshBand(
-            id=801 + index,
-            payload_id=701,
-            site_crawler_id=99,
-            generated_run_id=29,
-            content_signature="sha256:" + ("a" * 64),
-            band_index=band_index,
-            band_hash=band_hash,
-            shingle_count=10,
-            minhash_permutation_count=32,
-            lsh_band_count=8,
-            signature_digest_prefix="sig701",
-            band_json={"band_hash_prefix": band_hash[:16]},
-        )
-        for index, (band_index, band_hash) in enumerate(
-            generated_site_crawlers_module._payload_lsh_band_hashes(
-                payload_bytes=existing_payload,
-                content_type="application/json",
-                permutation_count=32,
-                band_count=8,
-            )
-        )
-    ]
-    db = _PayloadDb(
-        crawler=crawler,
-        run=_generated_run(),
-        existing_payloads=[existing],
-        existing_lsh_bands=lsh_rows,
-    )
+    db = _PayloadDb(crawler=crawler, run=_generated_run())
 
-    result = service.record_useful_payload(
-        db,
-        crawler_id=41,
-        generated_run_id=30,
-        payload=existing_payload,
-        content_type="application/json",
-        source_capture_kind="get",
-        source_capture_id=100,
-    )
+    with pytest.raises(ValueError, match="generated_site_crawler_payload_lsh_bands"):
+        service.record_useful_payload(
+            db,
+            crawler_id=41,
+            generated_run_id=30,
+            payload=b'{"title":"alpha","body":"shared useful topic text"}',
+            content_type="application/json",
+            source_capture_kind="get",
+            source_capture_id=100,
+        )
 
-    row = db.added[0]
-    evidence = row.provenance_json["similarity_storage_gate"]
-    assert row.storage_decision == "skipped"
-    assert row.decision_reason == "cross_crawler_similarity_match"
-    assert row.near_duplicate_decision == "skipped_cross_crawler_similarity"
-    assert row.duplicate_of_payload_id == 701
-    assert row.payload_storage_key is None
+    assert db.added == []
     assert storage.put_calls == []
-    assert evidence["candidate_scope"] == "cross_crawler"
-    assert evidence["duplicate_site_crawler_id"] == 99
-    assert evidence["cross_crawler_similarity_storage_skip_enabled"] is True
-    assert result["storage_decision"] == "skipped"
-    assert result["storage_contract"]["cross_crawler_similarity_storage_skip_enabled"] is True
 
 
 def test_record_useful_payload_skips_field_similar_payload_when_policy_enabled(monkeypatch) -> None:
@@ -3681,101 +3480,6 @@ def test_payload_storage_pressure_profile_summarizes_bounded_payload_rows_withou
     assert result["payload_profiles"][0]["content_signature_prefix"] == "sha256:" + ("b" * 16)
 
 
-def test_payload_lsh_candidate_profile_summarizes_band_collisions_without_payload_body() -> None:
-    service = GeneratedSiteCrawlerService()
-    rows = [
-        GeneratedSiteCrawlerPayloadLshBand(
-            id=801,
-            payload_id=701,
-            site_crawler_id=41,
-            generated_run_id=30,
-            content_signature="sha256:" + ("a" * 64),
-            band_index=2,
-            band_hash="b" * 64,
-            shingle_count=12,
-            minhash_permutation_count=32,
-            lsh_band_count=8,
-            signature_digest_prefix="sig701",
-            band_json={"band_hash_prefix": "b" * 16},
-        ),
-        GeneratedSiteCrawlerPayloadLshBand(
-            id=802,
-            payload_id=702,
-            site_crawler_id=41,
-            generated_run_id=31,
-            content_signature="sha256:" + ("c" * 64),
-            band_index=2,
-            band_hash="b" * 64,
-            shingle_count=13,
-            minhash_permutation_count=32,
-            lsh_band_count=8,
-            signature_digest_prefix="sig702",
-            band_json={"band_hash_prefix": "b" * 16},
-        ),
-        GeneratedSiteCrawlerPayloadLshBand(
-            id=803,
-            payload_id=703,
-            site_crawler_id=42,
-            generated_run_id=32,
-            content_signature="sha256:" + ("d" * 64),
-            band_index=2,
-            band_hash="b" * 64,
-            shingle_count=40,
-            minhash_permutation_count=32,
-            lsh_band_count=8,
-            signature_digest_prefix="sig703",
-            band_json={"band_hash_prefix": "b" * 16},
-        ),
-        GeneratedSiteCrawlerPayloadLshBand(
-            id=804,
-            payload_id=704,
-            site_crawler_id=41,
-            generated_run_id=30,
-            content_signature="sha256:" + ("e" * 64),
-            band_index=3,
-            band_hash="f" * 64,
-            shingle_count=12,
-            minhash_permutation_count=32,
-            lsh_band_count=8,
-            signature_digest_prefix="sig704",
-            band_json={"band_hash_prefix": "f" * 16},
-        ),
-    ]
-    for index, row in enumerate(rows):
-        row.created_at = datetime(2026, 5, 23, 13, index, tzinfo=UTC)
-    db = _PayloadDb(
-        crawler=_active_payload_crawler(),
-        run=_generated_run(),
-        existing_lsh_bands=rows,
-    )
-
-    result = service.payload_lsh_candidate_profile(db, limit=10, site_crawler_id=41)
-
-    assert result["profile"] == "generated-site-crawler-payload-lsh-candidate-profile-v1"
-    assert result["sampled_band_count"] == 3
-    assert result["band_truncated"] is False
-    assert result["candidate_band_lookup_count"] == 2
-    assert result["candidate_band_lookup_limit"] == 10
-    assert result["candidate_band_lookup_truncated_count"] == 0
-    assert result["candidate_pair_count"] == 3
-    assert result["same_crawler_candidate_pair_count"] == 1
-    assert result["cross_crawler_candidate_pair_count"] == 2
-    assert result["multi_band_candidate_pair_count"] == 0
-    assert result["candidate_strength_counts"] == {"single_band": 3}
-    assert result["band_collision_counts"] == {"2:" + ("b" * 16): 4}
-    assert result["profile_policy"]["candidate_generation_only"] is True
-    assert "not_similarity_verification" in result["limitations"]
-    assert "not_storage_skip_decision" in result["limitations"]
-    assert all("payload_storage_key" not in profile for profile in result["candidate_profiles"])
-    assert result["candidate_profiles"][0]["band_hash_prefix"] == "b" * 16
-    assert result["candidate_profiles"][0]["shared_lsh_band_count"] == 1
-    assert result["candidate_profiles"][0]["lsh_band_overlap_ratio"] == 0.125
-    assert result["candidate_profiles"][0]["lsh_band_overlap_ratio_bucket"] == "lte_0_25"
-    assert result["candidate_profiles"][0]["candidate_strength_bucket"] == "single_band"
-    assert result["candidate_profiles"][0]["candidate_review_status"] == "weak_single_band_collision"
-    assert result["candidate_profiles"][0]["candidate_generation_only"] is True
-
-
 def test_payload_field_similarity_candidate_profile_uses_minimized_field_evidence_without_values() -> None:
     service = GeneratedSiteCrawlerService()
     title_hash = "a" * 16
@@ -4011,567 +3715,6 @@ def test_payload_field_similarity_storage_gate_preview_recommends_same_crawler_s
     assert preview["payload_storage_key_returned"] is False
     assert preview["raw_field_values_returned"] is False
     assert "payload_storage_key" not in str(preview["shared_fields"])
-
-
-def test_payload_lsh_candidate_profile_counts_multi_band_candidate_strength() -> None:
-    service = GeneratedSiteCrawlerService()
-    rows = [
-        GeneratedSiteCrawlerPayloadLshBand(
-            id=801,
-            payload_id=701,
-            site_crawler_id=41,
-            generated_run_id=30,
-            content_signature="sha256:" + ("a" * 64),
-            band_index=1,
-            band_hash="b" * 64,
-            shingle_count=12,
-            minhash_permutation_count=32,
-            lsh_band_count=8,
-            signature_digest_prefix="sig701",
-            band_json={"band_hash_prefix": "b" * 16},
-        ),
-        GeneratedSiteCrawlerPayloadLshBand(
-            id=802,
-            payload_id=702,
-            site_crawler_id=41,
-            generated_run_id=31,
-            content_signature="sha256:" + ("c" * 64),
-            band_index=1,
-            band_hash="b" * 64,
-            shingle_count=14,
-            minhash_permutation_count=32,
-            lsh_band_count=8,
-            signature_digest_prefix="sig702",
-            band_json={"band_hash_prefix": "b" * 16},
-        ),
-        GeneratedSiteCrawlerPayloadLshBand(
-            id=803,
-            payload_id=701,
-            site_crawler_id=41,
-            generated_run_id=30,
-            content_signature="sha256:" + ("a" * 64),
-            band_index=2,
-            band_hash="d" * 64,
-            shingle_count=12,
-            minhash_permutation_count=32,
-            lsh_band_count=8,
-            signature_digest_prefix="sig701",
-            band_json={"band_hash_prefix": "d" * 16},
-        ),
-        GeneratedSiteCrawlerPayloadLshBand(
-            id=804,
-            payload_id=702,
-            site_crawler_id=41,
-            generated_run_id=31,
-            content_signature="sha256:" + ("c" * 64),
-            band_index=2,
-            band_hash="d" * 64,
-            shingle_count=14,
-            minhash_permutation_count=32,
-            lsh_band_count=8,
-            signature_digest_prefix="sig702",
-            band_json={"band_hash_prefix": "d" * 16},
-        ),
-    ]
-    for index, row in enumerate(rows):
-        row.created_at = datetime(2026, 5, 23, 13, index, tzinfo=UTC)
-    db = _PayloadDb(
-        crawler=_active_payload_crawler(),
-        run=_generated_run(),
-        existing_lsh_bands=rows,
-    )
-
-    result = service.payload_lsh_candidate_profile(db, limit=10, site_crawler_id=41)
-
-    assert result["candidate_pair_count"] == 1
-    assert result["multi_band_candidate_pair_count"] == 1
-    assert result["candidate_strength_counts"] == {"multi_band_lte_3": 1}
-    assert result["candidate_profiles"][0]["shared_lsh_band_count"] == 2
-    assert result["candidate_profiles"][0]["lsh_band_overlap_ratio"] == 0.25
-    assert result["candidate_profiles"][0]["lsh_band_overlap_ratio_bucket"] == "lte_0_25"
-    assert result["candidate_profiles"][0]["candidate_strength_bucket"] == "multi_band_lte_3"
-    assert result["candidate_profiles"][0]["candidate_review_status"] == "multi_band_collision_review_candidate"
-    assert "band_collision_strength_only" in result["limitations"]
-    assert "lsh_band_overlap_evidence_only" in result["limitations"]
-    assert "not_payload_level_similarity_verification" in result["limitations"]
-
-
-def test_payload_lsh_candidate_profile_reports_bounded_bucket_lookup_truncation() -> None:
-    service = GeneratedSiteCrawlerService()
-    rows = [
-        GeneratedSiteCrawlerPayloadLshBand(
-            id=801 + index,
-            payload_id=701 + index,
-            site_crawler_id=41,
-            generated_run_id=30,
-            content_signature="sha256:" + (hex(index + 10)[2:] * 64)[:64],
-            band_index=4,
-            band_hash="d" * 64,
-            shingle_count=10 + index,
-            minhash_permutation_count=32,
-            lsh_band_count=8,
-            signature_digest_prefix=f"sig{index}",
-            band_json={"band_hash_prefix": "d" * 16},
-        )
-        for index in range(4)
-    ]
-    for index, row in enumerate(rows):
-        row.created_at = datetime(2026, 5, 23, 14, index, tzinfo=UTC)
-    db = _PayloadDb(
-        crawler=_active_payload_crawler(),
-        run=_generated_run(),
-        existing_lsh_bands=rows,
-    )
-
-    result = service.payload_lsh_candidate_profile(db, limit=2, site_crawler_id=41)
-
-    assert result["sampled_band_count"] == 2
-    assert result["band_truncated"] is True
-    assert result["candidate_band_lookup_count"] == 1
-    assert result["candidate_band_lookup_limit"] == 2
-    assert result["candidate_band_lookup_truncated_count"] == 1
-    assert result["candidate_pair_count"] == 1
-    assert result["candidate_profiles"][0]["candidate_review_status"] == (
-        "candidate_bucket_truncated_review_required"
-    )
-    assert "bounded_lsh_band_key_bucket_lookups_only" in result["limitations"]
-
-
-def test_payload_lsh_similarity_verification_profile_reads_bounded_payloads_without_returning_bodies(
-    monkeypatch,
-) -> None:
-    service = GeneratedSiteCrawlerService()
-    storage = _FakePayloadStorage()
-    storage.objects = {
-        "generated-site-crawler-payloads/crawler-41/aa/701.json": (
-            b'{"title":"alpha","body":"shared useful topic text with enough tokens for shingles"}'
-        ),
-        "generated-site-crawler-payloads/crawler-41/aa/702.json": (
-            b'{"title":"alpha","body":"shared useful topic text with enough tokens for shingles plus delta"}'
-        ),
-    }
-    monkeypatch.setattr(generated_site_crawlers_module, "build_artifact_storage", lambda: storage)
-    payload_rows = [
-        GeneratedSiteCrawlerPayload(
-            id=701,
-            site_crawler_id=41,
-            generated_run_id=30,
-            script_id=12,
-            idempotency_key="payload-701",
-            payload_storage_key="generated-site-crawler-payloads/crawler-41/aa/701.json",
-            payload_digest="sha256:" + hashlib.sha256(storage.objects["generated-site-crawler-payloads/crawler-41/aa/701.json"]).hexdigest(),
-            payload_size_bytes=len(storage.objects["generated-site-crawler-payloads/crawler-41/aa/701.json"]),
-            payload_content_type="application/json",
-            payload_kind="ai_useful_payload",
-            payload_role="primary",
-            payload_storage_backend="artifact_storage",
-            payload_hash_algorithm="sha256",
-            storage_decision="stored",
-            decision_reason="stored_single_primary_payload",
-            storage_policy_json=_active_payload_crawler().storage_policy_json,
-        ),
-        GeneratedSiteCrawlerPayload(
-            id=702,
-            site_crawler_id=41,
-            generated_run_id=31,
-            script_id=12,
-            idempotency_key="payload-702",
-            payload_storage_key="generated-site-crawler-payloads/crawler-41/aa/702.json",
-            payload_digest="sha256:" + hashlib.sha256(storage.objects["generated-site-crawler-payloads/crawler-41/aa/702.json"]).hexdigest(),
-            payload_size_bytes=len(storage.objects["generated-site-crawler-payloads/crawler-41/aa/702.json"]),
-            payload_content_type="application/json",
-            payload_kind="ai_useful_payload",
-            payload_role="primary",
-            payload_storage_backend="artifact_storage",
-            payload_hash_algorithm="sha256",
-            storage_decision="stored",
-            decision_reason="stored_single_primary_payload",
-            storage_policy_json=_active_payload_crawler().storage_policy_json,
-        ),
-    ]
-    lsh_rows = [
-        GeneratedSiteCrawlerPayloadLshBand(
-            id=801,
-            payload_id=701,
-            site_crawler_id=41,
-            generated_run_id=30,
-            content_signature="sha256:" + ("a" * 64),
-            band_index=1,
-            band_hash="b" * 64,
-            shingle_count=10,
-            minhash_permutation_count=32,
-            lsh_band_count=8,
-            signature_digest_prefix="sig701",
-            band_json={"band_hash_prefix": "b" * 16},
-        ),
-        GeneratedSiteCrawlerPayloadLshBand(
-            id=802,
-            payload_id=702,
-            site_crawler_id=41,
-            generated_run_id=31,
-            content_signature="sha256:" + ("c" * 64),
-            band_index=1,
-            band_hash="b" * 64,
-            shingle_count=10,
-            minhash_permutation_count=32,
-            lsh_band_count=8,
-            signature_digest_prefix="sig702",
-            band_json={"band_hash_prefix": "b" * 16},
-        ),
-    ]
-    for index, row in enumerate(lsh_rows):
-        row.created_at = datetime(2026, 5, 23, 15, index, tzinfo=UTC)
-    db = _PayloadDb(
-        crawler=_active_payload_crawler(),
-        run=_generated_run(),
-        existing_payloads=payload_rows,
-        existing_lsh_bands=lsh_rows,
-    )
-
-    result = service.payload_lsh_similarity_verification_profile(db, limit=10, site_crawler_id=41)
-
-    assert result["profile"] == "generated-site-crawler-payload-lsh-similarity-verification-profile-v1"
-    assert result["verified_candidate_pair_count"] == 1
-    assert result["payload_read_count"] == 2
-    assert result["payload_read_bytes"] == sum(len(value) for value in storage.objects.values())
-    assert result["verification_status_counts"] == {"verified_possible_similarity": 1}
-    assert result["similarity_bucket_counts"] == {"gte_0_50": 1}
-    profile = result["candidate_profiles"][0]
-    assert profile["similarity_score"] >= 0.5
-    assert profile["payload_storage_key_returned"] is False
-    assert profile["payload_body_returned"] is False
-    assert "payload_storage_key" not in profile
-    assert "payload_body" not in profile
-    assert result["profile_policy"]["reads_payload_body"] is True
-    assert result["profile_policy"]["storage_skip_decision"] is False
-    assert "normalized_shingle_jaccard_only" in result["limitations"]
-    assert "not_storage_skip_decision" in result["limitations"]
-
-
-def test_payload_lsh_similarity_verification_profile_skips_large_payload_without_reading(
-    monkeypatch,
-) -> None:
-    service = GeneratedSiteCrawlerService()
-    storage = _FakePayloadStorage()
-    monkeypatch.setattr(generated_site_crawlers_module, "build_artifact_storage", lambda: storage)
-    payload_rows = [
-        GeneratedSiteCrawlerPayload(
-            id=701,
-            site_crawler_id=41,
-            generated_run_id=30,
-            script_id=12,
-            idempotency_key="payload-701",
-            payload_storage_key="generated-site-crawler-payloads/crawler-41/aa/701.json",
-            payload_digest="sha256:" + ("a" * 64),
-            payload_size_bytes=999,
-            payload_content_type="application/json",
-            payload_kind="ai_useful_payload",
-            payload_role="primary",
-            payload_storage_backend="artifact_storage",
-            payload_hash_algorithm="sha256",
-            storage_decision="stored",
-            decision_reason="stored_single_primary_payload",
-            storage_policy_json=_active_payload_crawler().storage_policy_json,
-        ),
-        GeneratedSiteCrawlerPayload(
-            id=702,
-            site_crawler_id=41,
-            generated_run_id=31,
-            script_id=12,
-            idempotency_key="payload-702",
-            payload_storage_key="generated-site-crawler-payloads/crawler-41/aa/702.json",
-            payload_digest="sha256:" + ("b" * 64),
-            payload_size_bytes=80,
-            payload_content_type="application/json",
-            payload_kind="ai_useful_payload",
-            payload_role="primary",
-            payload_storage_backend="artifact_storage",
-            payload_hash_algorithm="sha256",
-            storage_decision="stored",
-            decision_reason="stored_single_primary_payload",
-            storage_policy_json=_active_payload_crawler().storage_policy_json,
-        ),
-    ]
-    lsh_rows = [
-        GeneratedSiteCrawlerPayloadLshBand(
-            id=801 + index,
-            payload_id=701 + index,
-            site_crawler_id=41,
-            generated_run_id=30 + index,
-            content_signature="sha256:" + ("a" * 64),
-            band_index=1,
-            band_hash="b" * 64,
-            shingle_count=10,
-            minhash_permutation_count=32,
-            lsh_band_count=8,
-            signature_digest_prefix=f"sig{index}",
-            band_json={"band_hash_prefix": "b" * 16},
-        )
-        for index in range(2)
-    ]
-    for index, row in enumerate(lsh_rows):
-        row.created_at = datetime(2026, 5, 23, 16, index, tzinfo=UTC)
-    db = _PayloadDb(
-        crawler=_active_payload_crawler(),
-        run=_generated_run(),
-        existing_payloads=payload_rows,
-        existing_lsh_bands=lsh_rows,
-    )
-
-    result = service.payload_lsh_similarity_verification_profile(
-        db,
-        limit=10,
-        site_crawler_id=41,
-        max_payload_bytes=128,
-    )
-
-    assert result["verified_candidate_pair_count"] == 1
-    assert result["payload_read_count"] == 0
-    assert result["verification_status_counts"] == {"payload_too_large": 1}
-    assert result["candidate_profiles"][0]["similarity_score"] is None
-
-
-def test_record_payload_lsh_similarity_verifications_writes_compact_ledger(
-    monkeypatch,
-) -> None:
-    service = GeneratedSiteCrawlerService()
-    storage = _FakePayloadStorage()
-    storage.objects = {
-        "generated-site-crawler-payloads/crawler-41/aa/701.json": (
-            b'{"title":"alpha","body":"shared useful topic text with enough tokens for shingles"}'
-        ),
-        "generated-site-crawler-payloads/crawler-41/aa/702.json": (
-            b'{"title":"alpha","body":"shared useful topic text with enough tokens for shingles plus delta"}'
-        ),
-    }
-    monkeypatch.setattr(generated_site_crawlers_module, "build_artifact_storage", lambda: storage)
-    payload_rows = [
-        GeneratedSiteCrawlerPayload(
-            id=701,
-            site_crawler_id=41,
-            generated_run_id=30,
-            script_id=12,
-            idempotency_key="payload-701",
-            payload_storage_key="generated-site-crawler-payloads/crawler-41/aa/701.json",
-            payload_digest="sha256:" + hashlib.sha256(storage.objects["generated-site-crawler-payloads/crawler-41/aa/701.json"]).hexdigest(),
-            payload_size_bytes=len(storage.objects["generated-site-crawler-payloads/crawler-41/aa/701.json"]),
-            payload_content_type="application/json",
-            payload_kind="ai_useful_payload",
-            payload_role="primary",
-            payload_storage_backend="artifact_storage",
-            payload_hash_algorithm="sha256",
-            storage_decision="stored",
-            decision_reason="stored_single_primary_payload",
-            storage_policy_json=_active_payload_crawler().storage_policy_json,
-        ),
-        GeneratedSiteCrawlerPayload(
-            id=702,
-            site_crawler_id=41,
-            generated_run_id=31,
-            script_id=12,
-            idempotency_key="payload-702",
-            payload_storage_key="generated-site-crawler-payloads/crawler-41/aa/702.json",
-            payload_digest="sha256:" + hashlib.sha256(storage.objects["generated-site-crawler-payloads/crawler-41/aa/702.json"]).hexdigest(),
-            payload_size_bytes=len(storage.objects["generated-site-crawler-payloads/crawler-41/aa/702.json"]),
-            payload_content_type="application/json",
-            payload_kind="ai_useful_payload",
-            payload_role="primary",
-            payload_storage_backend="artifact_storage",
-            payload_hash_algorithm="sha256",
-            storage_decision="stored",
-            decision_reason="stored_single_primary_payload",
-            storage_policy_json=_active_payload_crawler().storage_policy_json,
-        ),
-    ]
-    lsh_rows = [
-        GeneratedSiteCrawlerPayloadLshBand(
-            id=801 + index,
-            payload_id=701 + index,
-            site_crawler_id=41,
-            generated_run_id=30 + index,
-            content_signature="sha256:" + ("a" * 64),
-            band_index=1,
-            band_hash="b" * 64,
-            shingle_count=10,
-            minhash_permutation_count=32,
-            lsh_band_count=8,
-            signature_digest_prefix=f"sig{index}",
-            band_json={"band_hash_prefix": "b" * 16},
-        )
-        for index in range(2)
-    ]
-    for index, row in enumerate(lsh_rows):
-        row.created_at = datetime(2026, 5, 23, 17, index, tzinfo=UTC)
-    db = _PayloadDb(
-        crawler=_active_payload_crawler(),
-        run=_generated_run(),
-        existing_payloads=payload_rows,
-        existing_lsh_bands=lsh_rows,
-    )
-
-    result = service.record_payload_lsh_similarity_verifications(db, limit=10, site_crawler_id=41)
-
-    assert result["profile"] == "generated-site-crawler-payload-lsh-similarity-verification-ledger-v1"
-    assert result["recorded_verification_count"] == 1
-    assert result["already_recorded_verification_count"] == 0
-    assert db.committed is True
-    ledger_rows = [row for row in db.added if isinstance(row, GeneratedSiteCrawlerPayloadSimilarityVerification)]
-    assert len(ledger_rows) == 1
-    row = ledger_rows[0]
-    assert row.payload_id == 701
-    assert row.candidate_payload_id == 702
-    assert row.verification_status == "verified_possible_similarity"
-    assert row.similarity_bucket == "gte_0_50"
-    assert row.evidence_json["payload_storage_key_returned"] is False
-    assert row.evidence_json["payload_body_returned"] is False
-    assert result["ledger_policy"]["storage_skip_decision"] is False
-    assert "not_storage_skip_decision" in result["limitations"]
-
-
-def test_record_payload_lsh_similarity_verifications_is_idempotent(
-    monkeypatch,
-) -> None:
-    service = GeneratedSiteCrawlerService()
-    storage = _FakePayloadStorage()
-    storage.objects = {
-        "generated-site-crawler-payloads/crawler-41/aa/701.json": b"alpha beta gamma delta epsilon",
-        "generated-site-crawler-payloads/crawler-41/aa/702.json": b"alpha beta gamma delta epsilon zeta",
-    }
-    monkeypatch.setattr(generated_site_crawlers_module, "build_artifact_storage", lambda: storage)
-    payload_rows = [
-        GeneratedSiteCrawlerPayload(
-            id=701 + index,
-            site_crawler_id=41,
-            generated_run_id=30 + index,
-            script_id=12,
-            idempotency_key=f"payload-{701 + index}",
-            payload_storage_key=f"generated-site-crawler-payloads/crawler-41/aa/{701 + index}.json",
-            payload_digest="sha256:" + hashlib.sha256(
-                storage.objects[f"generated-site-crawler-payloads/crawler-41/aa/{701 + index}.json"]
-            ).hexdigest(),
-            payload_size_bytes=len(storage.objects[f"generated-site-crawler-payloads/crawler-41/aa/{701 + index}.json"]),
-            payload_content_type="text/plain",
-            payload_kind="ai_useful_payload",
-            payload_role="primary",
-            payload_storage_backend="artifact_storage",
-            payload_hash_algorithm="sha256",
-            storage_decision="stored",
-            decision_reason="stored_single_primary_payload",
-            storage_policy_json=_active_payload_crawler().storage_policy_json,
-        )
-        for index in range(2)
-    ]
-    lsh_rows = [
-        GeneratedSiteCrawlerPayloadLshBand(
-            id=801 + index,
-            payload_id=701 + index,
-            site_crawler_id=41,
-            generated_run_id=30 + index,
-            content_signature="sha256:" + ("a" * 64),
-            band_index=1,
-            band_hash="b" * 64,
-            shingle_count=1,
-            minhash_permutation_count=32,
-            lsh_band_count=8,
-            signature_digest_prefix=f"sig{index}",
-            band_json={"band_hash_prefix": "b" * 16},
-        )
-        for index in range(2)
-    ]
-    existing = GeneratedSiteCrawlerPayloadSimilarityVerification(
-        id=901,
-        verification_key=generated_site_crawlers_module._similarity_verification_key(
-            payload_id=701,
-            candidate_payload_id=702,
-            source_profile="generated-site-crawler-payload-lsh-similarity-verification-profile-v1",
-            max_payload_bytes=262_144,
-        ),
-        payload_id=701,
-        candidate_payload_id=702,
-        site_crawler_id=41,
-        candidate_site_crawler_id=41,
-        source_profile="generated-site-crawler-payload-lsh-similarity-verification-profile-v1",
-        verification_status="verified_possible_similarity",
-        similarity_score=0.5,
-        similarity_bucket="gte_0_50",
-        shared_lsh_band_count=1,
-        lsh_band_overlap_ratio=0.125,
-        max_payload_bytes=262_144,
-        payload_read_bytes=64,
-        evidence_json={"profile": "existing"},
-    )
-    db = _PayloadDb(
-        crawler=_active_payload_crawler(),
-        run=_generated_run(),
-        existing_payloads=payload_rows,
-        existing_lsh_bands=lsh_rows,
-        existing_similarity_verifications=[existing],
-    )
-
-    result = service.record_payload_lsh_similarity_verifications(db, limit=10, site_crawler_id=41)
-
-    assert result["recorded_verification_count"] == 0
-    assert result["already_recorded_verification_count"] == 1
-    assert not [row for row in db.added if isinstance(row, GeneratedSiteCrawlerPayloadSimilarityVerification)]
-
-
-def test_payload_similarity_storage_gate_preview_recommends_high_similarity_skip_without_writing_decision() -> None:
-    service = GeneratedSiteCrawlerService()
-    high = GeneratedSiteCrawlerPayloadSimilarityVerification(
-        id=901,
-        verification_key="a" * 64,
-        payload_id=701,
-        candidate_payload_id=702,
-        site_crawler_id=41,
-        candidate_site_crawler_id=41,
-        source_profile="generated-site-crawler-payload-lsh-similarity-verification-profile-v1",
-        verification_status="verified_high_similarity",
-        similarity_score=0.96,
-        similarity_bucket="gte_0_90",
-        shared_lsh_band_count=4,
-        lsh_band_overlap_ratio=0.5,
-        max_payload_bytes=262_144,
-        payload_read_bytes=200,
-        evidence_json={"profile": "evidence"},
-    )
-    low = GeneratedSiteCrawlerPayloadSimilarityVerification(
-        id=902,
-        verification_key="b" * 64,
-        payload_id=703,
-        candidate_payload_id=704,
-        site_crawler_id=41,
-        candidate_site_crawler_id=41,
-        source_profile="generated-site-crawler-payload-lsh-similarity-verification-profile-v1",
-        verification_status="verified_possible_similarity",
-        similarity_score=0.65,
-        similarity_bucket="gte_0_50",
-        shared_lsh_band_count=2,
-        lsh_band_overlap_ratio=0.25,
-        max_payload_bytes=262_144,
-        payload_read_bytes=180,
-        evidence_json={"profile": "evidence"},
-    )
-    for index, row in enumerate((high, low)):
-        row.created_at = datetime(2026, 5, 23, 18, index, tzinfo=UTC)
-    db = _PayloadDb(
-        crawler=_active_payload_crawler(),
-        run=_generated_run(),
-        existing_similarity_verifications=[high, low],
-    )
-
-    result = service.payload_similarity_storage_gate_preview(db, limit=10, site_crawler_id=41)
-
-    assert result["profile"] == "generated-site-crawler-payload-similarity-storage-gate-preview-v1"
-    assert result["sampled_verification_count"] == 2
-    assert result["would_skip_payload_count"] == 1
-    assert result["gate_policy"]["preview_only"] is True
-    assert result["gate_policy"]["storage_skip_decision"] is False
-    assert result["candidate_profiles"][0]["would_skip_payload_id"] == 702
-    assert result["candidate_profiles"][0]["duplicate_of_payload_id"] == 701
-    assert result["candidate_profiles"][0]["storage_skip_decision_written"] is False
-    assert "payload_storage_key" not in result["candidate_profiles"][0]
-    assert "dry_run_only" in result["limitations"]
-    assert "not_payload_writer_gate" in result["limitations"]
 
 
 def _create_generated_site_crawler_payloads_sqlite_table(connection: object) -> None:
@@ -5382,8 +4525,7 @@ def test_payload_quality_webhook_payload_profile_builds_low_cardinality_payload_
     assert "not_notification_delivery" in result["limitations"]
 
 
-def test_payload_quality_alert_notification_enqueue_writes_low_cardinality_queue_row() -> None:
-    service = GeneratedSiteCrawlerService()
+def _rejected_payload_quality_alert_fixture() -> tuple[GeneratedSiteCrawler, GeneratedSiteCrawlerPayload]:
     crawler = _active_payload_crawler(
         field_schema_json={"schema_version": "schema-v2", "selector_version": "selector-v1"},
         quality_slo_json={"max_template_noise_ratio": 0.25},
@@ -5410,836 +4552,7 @@ def test_payload_quality_alert_notification_enqueue_writes_low_cardinality_queue
         storage_policy_json=crawler.storage_policy_json,
     )
     rejected.created_at = datetime(2026, 5, 24, 12, 0, tzinfo=UTC)
-    db = _PayloadDb(crawler=crawler, run=_generated_run(), existing_payloads=[rejected])
-
-    result = service.enqueue_payload_quality_alert_notification(
-        db,
-        target_key="ops-primary",
-        target_endpoint_hash_prefix="a" * 16,
-        limit=10,
-        site_crawler_id=41,
-        min_payload_count=1,
-        min_status="warning",
-        now=datetime(2026, 5, 24, 12, 30, tzinfo=UTC),
-    )
-
-    assert result["profile"] == "generated-site-crawler-payload-quality-alert-notification-enqueue-v1"
-    assert result["enqueue_result"] == "enqueued"
-    assert result["target_endpoint_hash_prefix"] == "a" * 16
-    assert len(db.payload_quality_alert_notifications) == 1
-    row = db.payload_quality_alert_notifications[0]
-    assert row.target_key == "ops-primary"
-    assert row.target_endpoint_hash_prefix == "a" * 16
-    assert row.payload_json["profile"] == "generated-site-crawler-payload-quality-webhook-payload-v1"
-    dumped = json.dumps(row.payload_json, sort_keys=True)
-    assert "generated-site-crawler-payloads/crawler-41" not in dumped
-    assert "webhook_url" not in row.__dict__
-    assert row.delivery_json["webhook_url_persisted"] is False
-    assert "not_notification_delivery" in result["limitations"]
-
-
-def _create_generated_payload_quality_sqlite_tables(connection: object) -> None:
-    connection.execute(
-        text(
-            """
-            CREATE TABLE generated_site_crawlers (
-                id INTEGER PRIMARY KEY AUTOINCREMENT,
-                crawler_key VARCHAR(255) NOT NULL UNIQUE,
-                apex_domain_id INTEGER,
-                script_id INTEGER NOT NULL,
-                latest_run_id INTEGER,
-                route_package_id INTEGER,
-                site_name VARCHAR(255),
-                owner VARCHAR(120),
-                status VARCHAR(32) NOT NULL,
-                deployment_status VARCHAR(64) NOT NULL,
-                schedule_status VARCHAR(32) NOT NULL,
-                review_status VARCHAR(32) NOT NULL,
-                scope_json JSON NOT NULL,
-                seed_urls_json JSON,
-                topic_objective_json JSON NOT NULL,
-                schedule_json JSON NOT NULL,
-                field_schema_json JSON,
-                quality_slo_json JSON NOT NULL,
-                storage_policy_json JSON NOT NULL,
-                reviewed_at DATETIME,
-                reviewer VARCHAR(120),
-                review_note TEXT,
-                last_scheduled_at DATETIME,
-                next_due_at DATETIME,
-                last_success_at DATETIME,
-                last_failure_at DATETIME,
-                metadata_json JSON,
-                created_at DATETIME DEFAULT CURRENT_TIMESTAMP NOT NULL,
-                updated_at DATETIME DEFAULT CURRENT_TIMESTAMP NOT NULL
-            )
-            """
-        )
-    )
-    connection.execute(
-        text(
-            """
-            CREATE TABLE generated_site_crawler_payloads (
-                id INTEGER PRIMARY KEY AUTOINCREMENT,
-                site_crawler_id INTEGER NOT NULL,
-                generated_run_id INTEGER NOT NULL,
-                script_id INTEGER NOT NULL,
-                source_capture_kind VARCHAR(16),
-                source_capture_id INTEGER,
-                idempotency_key VARCHAR(255) NOT NULL UNIQUE,
-                payload_storage_key TEXT,
-                payload_digest VARCHAR(71),
-                payload_size_bytes INTEGER,
-                payload_content_type VARCHAR(120),
-                payload_kind VARCHAR(64) NOT NULL,
-                payload_role VARCHAR(32) NOT NULL,
-                payload_storage_backend VARCHAR(64) NOT NULL,
-                payload_hash_algorithm VARCHAR(32) NOT NULL,
-                content_signature_algorithm VARCHAR(64),
-                content_signature VARCHAR(71),
-                duplicate_of_payload_id INTEGER,
-                near_duplicate_decision VARCHAR(32),
-                storage_decision VARCHAR(32) NOT NULL,
-                decision_reason VARCHAR(120) NOT NULL,
-                template_noise_ratio FLOAT,
-                source_response_digest VARCHAR(71),
-                schema_version VARCHAR(64),
-                selector_version VARCHAR(64),
-                storage_policy_json JSON NOT NULL,
-                provenance_json JSON,
-                created_at DATETIME DEFAULT CURRENT_TIMESTAMP NOT NULL
-            )
-            """
-        )
-    )
-
-
-def test_payload_quality_alert_notification_enqueue_skips_removed_queue_for_real_session() -> None:
-    service = GeneratedSiteCrawlerService()
-    engine = create_engine("sqlite+pysqlite:///:memory:", future=True)
-    with engine.begin() as connection:
-        _create_generated_payload_quality_sqlite_tables(connection)
-    factory = sessionmaker(bind=engine, future=True)
-    db = factory()
-    crawler = _active_payload_crawler(
-        field_schema_json={"schema_version": "schema-v2", "selector_version": "selector-v1"},
-        quality_slo_json={"max_template_noise_ratio": 0.25},
-    )
-    payload = GeneratedSiteCrawlerPayload(
-        id=741,
-        site_crawler_id=41,
-        generated_run_id=33,
-        script_id=12,
-        idempotency_key="quality-webhook-rejected",
-        payload_storage_key="generated-site-crawler-payloads/crawler-41/secret.json",
-        payload_digest="sha256:" + ("f" * 64),
-        payload_size_bytes=180,
-        payload_content_type="application/json",
-        payload_kind="ai_useful_payload",
-        payload_role="primary",
-        payload_storage_backend="artifact_storage",
-        payload_hash_algorithm="sha256",
-        storage_decision="rejected",
-        decision_reason="payload_size_exceeds_policy",
-        template_noise_ratio=0.5,
-        schema_version="schema-v1",
-        selector_version=None,
-        storage_policy_json=crawler.storage_policy_json,
-    )
-    payload.created_at = datetime(2026, 5, 24, 12, 0, tzinfo=UTC)
-    try:
-        db.add(crawler)
-        db.add(payload)
-        db.commit()
-
-        result = service.enqueue_payload_quality_alert_notification(
-            db,
-            target_key="ops-primary",
-            target_endpoint_hash_prefix="a" * 16,
-            limit=10,
-            site_crawler_id=41,
-            min_payload_count=1,
-            min_status="warning",
-            now=datetime(2026, 5, 24, 12, 30, tzinfo=UTC),
-        )
-
-        assert result["enqueue_result"] == "skipped_removed_queue"
-        assert result["enqueued_notification_count"] == 0
-        assert result["notification_required"] is True
-        assert result["queue_table"] is None
-        assert result["removed_table"] == "generated_site_crawler_payload_quality_alert_notifications"
-        assert result["removed_queue_table_query"] is False
-        assert result["execution_policy"]["durable_notification_queue"] is False
-        assert result["execution_policy"]["removed_queue_table_query"] is False
-        assert "payload_quality_alert_notification_queue_removed" in result["limitations"]
-    finally:
-        db.close()
-        engine.dispose()
-
-
-def test_payload_quality_alert_notification_queue_profile_summarizes_without_webhook_url() -> None:
-    service = GeneratedSiteCrawlerService()
-    due_row = GeneratedSiteCrawlerPayloadQualityAlertNotification(
-        id=761,
-        notification_key="payload-quality-alert:due",
-        target_key="ops-primary",
-        target_endpoint_hash_prefix="b" * 16,
-        notification_kind="generated_site_crawler_payload_quality",
-        status="pending",
-        min_status="warning",
-        alert_status="critical",
-        attempt_count=1,
-        max_attempts=3,
-        next_attempt_at=datetime(2026, 5, 24, 13, 0, tzinfo=UTC),
-        last_http_status=503,
-        last_error_kind="HTTPStatusError",
-        payload_json={"profile": "generated-site-crawler-payload-quality-webhook-payload-v1"},
-        delivery_json={"webhook_url_persisted": False},
-    )
-    due_row.created_at = datetime(2026, 5, 24, 12, 0, tzinfo=UTC)
-    delayed_row = GeneratedSiteCrawlerPayloadQualityAlertNotification(
-        id=762,
-        notification_key="payload-quality-alert:delayed",
-        target_key="ops-primary",
-        notification_kind="generated_site_crawler_payload_quality",
-        status="pending",
-        min_status="warning",
-        alert_status="warning",
-        attempt_count=0,
-        max_attempts=3,
-        next_attempt_at=datetime(2026, 5, 24, 13, 10, tzinfo=UTC),
-        payload_json={"profile": "generated-site-crawler-payload-quality-webhook-payload-v1"},
-        delivery_json={},
-    )
-    claimed_expired_row = GeneratedSiteCrawlerPayloadQualityAlertNotification(
-        id=763,
-        notification_key="payload-quality-alert:claimed-expired",
-        target_key="ops-primary",
-        notification_kind="generated_site_crawler_payload_quality",
-        status="claimed",
-        min_status="warning",
-        alert_status="critical",
-        attempt_count=0,
-        max_attempts=3,
-        claimed_by_hash_prefix="a" * 16,
-        claim_token_hash_prefix="c" * 16,
-        lease_expires_at=datetime(2026, 5, 24, 13, 2, tzinfo=UTC),
-        payload_json={"profile": "generated-site-crawler-payload-quality-webhook-payload-v1"},
-        delivery_json={},
-    )
-    sent_row = GeneratedSiteCrawlerPayloadQualityAlertNotification(
-        id=764,
-        notification_key="payload-quality-alert:sent",
-        target_key="ops-primary",
-        notification_kind="generated_site_crawler_payload_quality",
-        status="sent",
-        min_status="warning",
-        alert_status="warning",
-        attempt_count=1,
-        max_attempts=3,
-        last_http_status=202,
-        payload_json={"profile": "generated-site-crawler-payload-quality-webhook-payload-v1"},
-        delivery_json={},
-    )
-    crawler = _active_payload_crawler()
-    db = _PayloadDb(
-        crawler=crawler,
-        run=_generated_run(),
-        existing_payload_quality_alert_notifications=[due_row, delayed_row, claimed_expired_row, sent_row],
-    )
-
-    result = service.payload_quality_alert_notification_queue_profile(
-        db,
-        limit=10,
-        target_key="ops-primary",
-        now=datetime(2026, 5, 24, 13, 5, tzinfo=UTC),
-    )
-
-    assert result["profile"] == "generated-site-crawler-payload-quality-alert-notification-queue-profile-v1"
-    assert result["source"] == "generated_site_crawler_payload_quality_alert_notifications"
-    assert result["notification_count"] == 4
-    assert result["status_counts"] == {"claimed": 1, "pending": 2, "sent": 1}
-    assert result["alert_status_counts"] == {"critical": 2, "warning": 2}
-    assert result["error_kind_counts"] == {"HTTPStatusError": 1}
-    assert result["http_status_counts"] == {"202": 1, "503": 1}
-    assert result["delivery_summary"] == {
-        "pending_due_count": 1,
-        "pending_delayed_count": 1,
-        "retry_pending_count": 1,
-        "claimed_active_count": 0,
-        "claimed_expired_count": 1,
-        "sent_count": 1,
-        "failed_count": 0,
-        "oldest_due_age_seconds": 300,
-        "oldest_expired_claim_age_seconds": 180,
-    }
-    assert result["notifications"][0]["target_endpoint_hash_prefix"] == "b" * 16
-    assert result["notifications"][0]["raw_webhook_url_returned"] is False
-    assert result["notifications"][0]["webhook_url_returned"] is False
-    assert result["notifications"][0]["claim_token_returned"] is False
-    assert result["notifications"][0]["payload_body_returned"] is False
-    assert result["notifications"][0]["due_lag_seconds"] == 300
-    assert result["profile_policy"]["bounded_lag_summary"] is True
-    assert "raw_webhook_urls_not_returned" in result["limitations"]
-    assert "metadata_only_notification_lag_summary" in result["limitations"]
-
-
-def test_payload_quality_alert_notification_queue_profile_skips_removed_queue_for_real_session() -> None:
-    service = GeneratedSiteCrawlerService()
-    engine = create_engine("sqlite+pysqlite:///:memory:", future=True)
-    factory = sessionmaker(bind=engine, future=True)
-    db = factory()
-    try:
-        result = service.payload_quality_alert_notification_queue_profile(
-            db,
-            target_key="ops-primary",
-            now=datetime(2026, 5, 24, 13, 5, tzinfo=UTC),
-        )
-
-        assert result["queue_table"] is None
-        assert result["removed_table"] == "generated_site_crawler_payload_quality_alert_notifications"
-        assert result["removed_queue_table_query"] is False
-        assert result["queue_status"] == "skipped_removed_queue"
-        assert result["notification_count"] == 0
-        assert result["status_counts"] == {"skipped_removed_queue": 1}
-        assert result["profile_policy"]["removed_queue_table_query"] is False
-        assert "payload_quality_alert_notification_queue_removed" in result["limitations"]
-    finally:
-        db.close()
-        engine.dispose()
-
-
-def test_payload_quality_alert_notification_queue_alert_profile_summarizes_thresholds_without_raw_fields() -> None:
-    service = GeneratedSiteCrawlerService()
-    due_row = GeneratedSiteCrawlerPayloadQualityAlertNotification(
-        id=765,
-        notification_key="payload-quality-alert:due-alert",
-        target_key="ops-primary",
-        target_endpoint_hash_prefix="d" * 16,
-        notification_kind="generated_site_crawler_payload_quality",
-        status="pending",
-        min_status="warning",
-        alert_status="critical",
-        attempt_count=2,
-        max_attempts=3,
-        next_attempt_at=datetime(2026, 5, 24, 13, 0, tzinfo=UTC),
-        last_http_status=503,
-        last_error_kind="HTTPStatusError",
-        payload_json={"profile": "generated-site-crawler-payload-quality-webhook-payload-v1"},
-        delivery_json={"webhook_url_persisted": False},
-    )
-    claimed_expired_row = GeneratedSiteCrawlerPayloadQualityAlertNotification(
-        id=766,
-        notification_key="payload-quality-alert:claimed-expired-alert",
-        target_key="ops-primary",
-        notification_kind="generated_site_crawler_payload_quality",
-        status="claimed",
-        min_status="warning",
-        alert_status="warning",
-        attempt_count=0,
-        max_attempts=3,
-        lease_expires_at=datetime(2026, 5, 24, 13, 2, tzinfo=UTC),
-        payload_json={"profile": "generated-site-crawler-payload-quality-webhook-payload-v1"},
-        delivery_json={},
-    )
-    failed_row = GeneratedSiteCrawlerPayloadQualityAlertNotification(
-        id=767,
-        notification_key="payload-quality-alert:failed-alert",
-        target_key="ops-primary",
-        notification_kind="generated_site_crawler_payload_quality",
-        status="failed",
-        min_status="warning",
-        alert_status="critical",
-        attempt_count=3,
-        max_attempts=3,
-        last_http_status=500,
-        last_error_kind="HTTPStatusError",
-        payload_json={"profile": "generated-site-crawler-payload-quality-webhook-payload-v1"},
-        delivery_json={},
-    )
-    db = _PayloadDb(
-        crawler=_active_payload_crawler(),
-        run=_generated_run(),
-        existing_payload_quality_alert_notifications=[due_row, claimed_expired_row, failed_row],
-    )
-
-    result = service.payload_quality_alert_notification_queue_alert_profile(
-        db,
-        limit=10,
-        target_key="ops-primary",
-        pending_due_warning_threshold=1,
-        pending_due_critical_threshold=2,
-        oldest_due_age_warning_seconds=60,
-        oldest_due_age_critical_seconds=240,
-        retry_pending_warning_threshold=1,
-        retry_pending_critical_threshold=2,
-        claimed_expired_warning_threshold=1,
-        claimed_expired_critical_threshold=2,
-        failed_warning_threshold=1,
-        failed_critical_threshold=1,
-        now=datetime(2026, 5, 24, 13, 5, tzinfo=UTC),
-    )
-
-    assert result["profile"] == "generated-site-crawler-payload-quality-alert-notification-queue-alert-profile-v1"
-    assert result["alert_status"] == "critical"
-    assert result["alert_counts"] == {"ok": 0, "warning": 3, "critical": 2}
-    alerts = {alert["alert_name"]: alert for alert in result["alerts"]}
-    assert alerts["pending_due_notifications"]["severity"] == "warning"
-    assert alerts["oldest_due_age_seconds"]["observed_value"] == 300
-    assert alerts["oldest_due_age_seconds"]["severity"] == "critical"
-    assert alerts["retry_pending_notifications"]["severity"] == "warning"
-    assert alerts["claimed_expired_notifications"]["severity"] == "warning"
-    assert alerts["failed_notifications"]["severity"] == "critical"
-    assert result["delivery_summary"]["failed_count"] == 1
-    assert result["http_status_counts"] == {"500": 1, "503": 1}
-    assert result["execution_policy"]["derived_from_queue_profile"] is True
-    assert result["execution_policy"]["webhook_url_returned"] is False
-    assert result["execution_policy"]["claim_token_returned"] is False
-    assert "raw_webhook_urls_not_returned" in result["limitations"]
-    dumped = json.dumps(result, sort_keys=True)
-    assert "https://" not in dumped
-    assert "claim_token_hash_prefix" not in dumped
-    assert "payload_storage_key" not in dumped
-
-
-def test_payload_quality_alert_notification_queue_alert_profile_rejects_invalid_threshold_order() -> None:
-    service = GeneratedSiteCrawlerService()
-    db = _PayloadDb(crawler=_active_payload_crawler(), run=_generated_run())
-
-    with pytest.raises(ValueError, match="pending_due_warning_threshold must be <= pending_due_critical_threshold"):
-        service.payload_quality_alert_notification_queue_alert_profile(
-            db,
-            pending_due_warning_threshold=2,
-            pending_due_critical_threshold=1,
-        )
-
-
-def test_payload_quality_alert_notification_claim_next_returns_token_once_without_webhook_url() -> None:
-    service = GeneratedSiteCrawlerService()
-    row = GeneratedSiteCrawlerPayloadQualityAlertNotification(
-        id=770,
-        notification_key="payload-quality-alert:claim",
-        target_key="ops-primary",
-        target_endpoint_hash_prefix="c" * 16,
-        notification_kind="generated_site_crawler_payload_quality",
-        status="pending",
-        min_status="warning",
-        alert_status="critical",
-        attempt_count=0,
-        max_attempts=3,
-        next_attempt_at=datetime(2026, 5, 24, 13, 0, tzinfo=UTC),
-        payload_json={
-            "profile": "generated-site-crawler-payload-quality-webhook-payload-v1",
-            "alert_status": "critical",
-        },
-        delivery_json={"webhook_url_persisted": False},
-    )
-    db = _PayloadDb(
-        crawler=_active_payload_crawler(),
-        run=_generated_run(),
-        existing_payload_quality_alert_notifications=[row],
-    )
-
-    result = service.claim_next_payload_quality_alert_notification(
-        db,
-        worker_id="payload-quality-notifier-a",
-        target_key="ops-primary",
-        visibility_timeout_seconds=120,
-        now=datetime(2026, 5, 24, 13, 5, tzinfo=UTC),
-    )
-
-    assert result["profile"] == "generated-site-crawler-payload-quality-alert-notification-claim-next-v1"
-    assert result["claim_next_result"] == "claimed"
-    assert isinstance(result["claim_token"], str)
-    assert result["claim_token_returned_once"] is True
-    assert row.status == "claimed"
-    assert row.claim_token_hash != result["claim_token"]
-    assert row.claim_token_hash_prefix == result["claim_token_hash_prefix"]
-    assert row.lease_expires_at == datetime(2026, 5, 24, 13, 7, tzinfo=UTC)
-    assert row.delivery_json["active_claim"]["raw_webhook_url_recorded"] is False
-    assert result["execution_policy"]["raw_webhook_url_returned"] is False
-    assert "not_webhook_sender" in result["limitations"]
-
-
-def test_payload_quality_alert_notification_claim_next_skips_removed_queue_for_real_session() -> None:
-    service = GeneratedSiteCrawlerService()
-    engine = create_engine("sqlite+pysqlite:///:memory:", future=True)
-    factory = sessionmaker(bind=engine, future=True)
-    db = factory()
-    try:
-        result = service.claim_next_payload_quality_alert_notification(
-            db,
-            worker_id="payload-quality-notifier-a",
-            target_key="ops-primary",
-            now=datetime(2026, 5, 24, 13, 5, tzinfo=UTC),
-        )
-
-        assert result["claim_next_result"] == "skipped_removed_queue"
-        assert result["removed_table"] == "generated_site_crawler_payload_quality_alert_notifications"
-        assert result["removed_queue_table_query"] is False
-        assert result["notification"] is None
-        assert result["claim_token"] is None
-        assert result["execution_policy"]["notification_claim_next"] is False
-        assert result["execution_policy"]["removed_queue_table_query"] is False
-    finally:
-        db.close()
-        engine.dispose()
-
-
-def test_payload_quality_alert_notification_reclaim_expired_claims_requeues_without_token() -> None:
-    service = GeneratedSiteCrawlerService()
-    row = GeneratedSiteCrawlerPayloadQualityAlertNotification(
-        id=774,
-        notification_key="payload-quality-alert:expired",
-        target_key="ops-primary",
-        target_endpoint_hash_prefix="f" * 16,
-        notification_kind="generated_site_crawler_payload_quality",
-        status="claimed",
-        min_status="warning",
-        alert_status="critical",
-        attempt_count=0,
-        max_attempts=3,
-        next_attempt_at=datetime(2026, 5, 24, 13, 0, tzinfo=UTC),
-        claimed_by="payload-quality-notifier-a",
-        claimed_by_hash_prefix="a" * 16,
-        claim_token_hash="b" * 64,
-        claim_token_hash_prefix="b" * 16,
-        claimed_at=datetime(2026, 5, 24, 13, 0, tzinfo=UTC),
-        lease_expires_at=datetime(2026, 5, 24, 13, 5, tzinfo=UTC),
-        payload_json={"profile": "generated-site-crawler-payload-quality-webhook-payload-v1"},
-        delivery_json={"claim_attempt_count": 1, "webhook_url_persisted": False},
-    )
-    db = _PayloadDb(
-        crawler=_active_payload_crawler(),
-        run=_generated_run(),
-        existing_payload_quality_alert_notifications=[row],
-    )
-
-    result = service.reclaim_expired_payload_quality_alert_notification_claims(
-        db,
-        limit=10,
-        retry_delay_seconds=120,
-        now=datetime(2026, 5, 24, 13, 6, tzinfo=UTC),
-    )
-
-    assert result["profile"] == "generated-site-crawler-payload-quality-alert-notification-expired-claim-reclaim-v1"
-    assert result["reclaimed_count"] == 1
-    assert result["failed_count"] == 0
-    assert row.status == "pending"
-    assert row.next_attempt_at == datetime(2026, 5, 24, 13, 8, tzinfo=UTC)
-    assert row.claim_token_hash is None
-    assert row.claimed_by_hash_prefix is None
-    assert row.delivery_json["last_expired_claim_reclaim"]["raw_webhook_url_recorded"] is False
-    assert result["execution_policy"]["notification_delivery_performed"] is False
-
-
-def test_payload_quality_alert_notification_reclaim_expired_claims_skips_removed_queue_for_real_session() -> None:
-    service = GeneratedSiteCrawlerService()
-    engine = create_engine("sqlite+pysqlite:///:memory:", future=True)
-    factory = sessionmaker(bind=engine, future=True)
-    db = factory()
-    try:
-        result = service.reclaim_expired_payload_quality_alert_notification_claims(
-            db,
-            now=datetime(2026, 5, 24, 13, 6, tzinfo=UTC),
-        )
-
-        assert result["queue_table"] is None
-        assert result["removed_table"] == "generated_site_crawler_payload_quality_alert_notifications"
-        assert result["removed_queue_table_query"] is False
-        assert result["queue_status"] == "skipped_removed_queue"
-        assert result["processed_count"] == 0
-        assert result["reclaimed_count"] == 0
-        assert result["execution_policy"]["expired_claim_reclaim"] is False
-        assert result["execution_policy"]["removed_queue_table_query"] is False
-    finally:
-        db.close()
-        engine.dispose()
-
-
-def test_payload_quality_alert_notification_reclaim_expired_claims_marks_failed_after_max_claims() -> None:
-    service = GeneratedSiteCrawlerService()
-    row = GeneratedSiteCrawlerPayloadQualityAlertNotification(
-        id=775,
-        notification_key="payload-quality-alert:expired-max",
-        target_key="ops-primary",
-        target_endpoint_hash_prefix="f" * 16,
-        notification_kind="generated_site_crawler_payload_quality",
-        status="claimed",
-        min_status="warning",
-        alert_status="critical",
-        attempt_count=0,
-        max_attempts=1,
-        next_attempt_at=datetime(2026, 5, 24, 13, 0, tzinfo=UTC),
-        claimed_by="payload-quality-notifier-a",
-        claimed_by_hash_prefix="a" * 16,
-        claim_token_hash="b" * 64,
-        claim_token_hash_prefix="b" * 16,
-        claimed_at=datetime(2026, 5, 24, 13, 0, tzinfo=UTC),
-        lease_expires_at=datetime(2026, 5, 24, 13, 5, tzinfo=UTC),
-        payload_json={"profile": "generated-site-crawler-payload-quality-webhook-payload-v1"},
-        delivery_json={"claim_attempt_count": 1},
-    )
-    db = _PayloadDb(
-        crawler=_active_payload_crawler(),
-        run=_generated_run(),
-        existing_payload_quality_alert_notifications=[row],
-    )
-
-    result = service.reclaim_expired_payload_quality_alert_notification_claims(
-        db,
-        now=datetime(2026, 5, 24, 13, 6, tzinfo=UTC),
-    )
-
-    assert result["reclaimed_count"] == 0
-    assert result["failed_count"] == 1
-    assert row.status == "failed"
-    assert row.next_attempt_at is None
-    assert row.last_error_kind == "claim_lease_expired"
-    assert row.claim_token_hash is None
-
-
-def test_payload_quality_alert_notification_delivery_result_records_sent_without_sending() -> None:
-    service = GeneratedSiteCrawlerService()
-    row = GeneratedSiteCrawlerPayloadQualityAlertNotification(
-        id=771,
-        notification_key="payload-quality-alert:sent",
-        target_key="ops-primary",
-        target_endpoint_hash_prefix="c" * 16,
-        notification_kind="generated_site_crawler_payload_quality",
-        status="pending",
-        min_status="warning",
-        alert_status="critical",
-        attempt_count=0,
-        max_attempts=3,
-        next_attempt_at=datetime(2026, 5, 24, 13, 0, tzinfo=UTC),
-        payload_json={"profile": "generated-site-crawler-payload-quality-webhook-payload-v1"},
-        delivery_json={"webhook_url_persisted": False},
-    )
-    db = _PayloadDb(
-        crawler=_active_payload_crawler(),
-        run=_generated_run(),
-        existing_payload_quality_alert_notifications=[row],
-    )
-
-    result = service.record_payload_quality_alert_notification_delivery_result(
-        db,
-        notification_id=771,
-        delivery_result="sent",
-        http_status=202,
-        now=datetime(2026, 5, 24, 13, 5, tzinfo=UTC),
-    )
-
-    assert result["profile"] == "generated-site-crawler-payload-quality-alert-notification-delivery-record-v1"
-    assert result["delivery_result"] == "sent"
-    assert row.status == "sent"
-    assert row.attempt_count == 1
-    assert row.last_http_status == 202
-    assert row.delivered_at == datetime(2026, 5, 24, 13, 5, tzinfo=UTC)
-    assert row.next_attempt_at is None
-    assert row.delivery_json["last_delivery_result"]["notification_delivery_performed_by_endpoint"] is False
-    assert result["execution_policy"]["raw_webhook_url_recorded"] is False
-    assert "not_webhook_sender" in result["limitations"]
-
-
-def test_payload_quality_alert_notification_delivery_result_reports_removed_queue_for_real_session() -> None:
-    service = GeneratedSiteCrawlerService()
-    engine = create_engine("sqlite+pysqlite:///:memory:", future=True)
-    factory = sessionmaker(bind=engine, future=True)
-    db = factory()
-    try:
-        with pytest.raises(ValueError, match="notification queue table has been removed"):
-            service.record_payload_quality_alert_notification_delivery_result(
-                db,
-                notification_id=771,
-                delivery_result="sent",
-                now=datetime(2026, 5, 24, 13, 5, tzinfo=UTC),
-            )
-    finally:
-        db.close()
-        engine.dispose()
-
-
-def test_payload_quality_alert_notification_delivery_result_requires_claim_token_for_claimed_row() -> None:
-    service = GeneratedSiteCrawlerService()
-    row = GeneratedSiteCrawlerPayloadQualityAlertNotification(
-        id=773,
-        notification_key="payload-quality-alert:claimed",
-        target_key="ops-primary",
-        target_endpoint_hash_prefix="e" * 16,
-        notification_kind="generated_site_crawler_payload_quality",
-        status="pending",
-        min_status="warning",
-        alert_status="critical",
-        attempt_count=0,
-        max_attempts=3,
-        next_attempt_at=datetime(2026, 5, 24, 13, 0, tzinfo=UTC),
-        payload_json={"profile": "generated-site-crawler-payload-quality-webhook-payload-v1"},
-        delivery_json={},
-    )
-    db = _PayloadDb(
-        crawler=_active_payload_crawler(),
-        run=_generated_run(),
-        existing_payload_quality_alert_notifications=[row],
-    )
-    claim = service.claim_next_payload_quality_alert_notification(
-        db,
-        worker_id="payload-quality-notifier-a",
-        now=datetime(2026, 5, 24, 13, 5, tzinfo=UTC),
-    )
-
-    try:
-        service.record_payload_quality_alert_notification_delivery_result(
-            db,
-            notification_id=773,
-            delivery_result="sent",
-            worker_id="payload-quality-notifier-a",
-            claim_token="wrong-token",
-            now=datetime(2026, 5, 24, 13, 6, tzinfo=UTC),
-        )
-    except ValueError as exc:
-        assert str(exc) == "claim_token does not match claimed notification"
-    else:
-        raise AssertionError("expected claim token mismatch")
-
-    result = service.record_payload_quality_alert_notification_delivery_result(
-        db,
-        notification_id=773,
-        delivery_result="sent",
-        worker_id="payload-quality-notifier-a",
-        claim_token=str(claim["claim_token"]),
-        now=datetime(2026, 5, 24, 13, 6, tzinfo=UTC),
-    )
-
-    assert result["delivery_result"] == "sent"
-    assert row.status == "sent"
-    assert row.claim_token_hash is None
-    assert row.claimed_by_hash_prefix is None
-    assert row.lease_expires_at is None
-
-
-def test_payload_quality_alert_notification_delivery_result_schedules_retry() -> None:
-    service = GeneratedSiteCrawlerService()
-    row = GeneratedSiteCrawlerPayloadQualityAlertNotification(
-        id=772,
-        notification_key="payload-quality-alert:retry",
-        target_key="ops-primary",
-        target_endpoint_hash_prefix="d" * 16,
-        notification_kind="generated_site_crawler_payload_quality",
-        status="pending",
-        min_status="warning",
-        alert_status="critical",
-        attempt_count=1,
-        max_attempts=3,
-        next_attempt_at=datetime(2026, 5, 24, 13, 0, tzinfo=UTC),
-        payload_json={"profile": "generated-site-crawler-payload-quality-webhook-payload-v1"},
-        delivery_json={},
-    )
-    db = _PayloadDb(
-        crawler=_active_payload_crawler(),
-        run=_generated_run(),
-        existing_payload_quality_alert_notifications=[row],
-    )
-
-    result = service.record_payload_quality_alert_notification_delivery_result(
-        db,
-        notification_id=772,
-        delivery_result="retry_scheduled",
-        http_status=503,
-        error_kind="HTTPError",
-        retry_delay_seconds=120,
-        now=datetime(2026, 5, 24, 13, 5, tzinfo=UTC),
-    )
-
-    assert result["delivery_result"] == "retry_scheduled"
-    assert row.status == "pending"
-    assert row.attempt_count == 2
-    assert row.last_error_kind == "HTTPError"
-    assert row.next_attempt_at == datetime(2026, 5, 24, 13, 7, tzinfo=UTC)
-
-
-def test_payload_quality_alert_notification_worker_tick_claims_and_records_dry_run_retry() -> None:
-    service = GeneratedSiteCrawlerService()
-    row = GeneratedSiteCrawlerPayloadQualityAlertNotification(
-        id=776,
-        notification_key="payload-quality-alert:worker",
-        target_key="ops-primary",
-        target_endpoint_hash_prefix="e" * 16,
-        notification_kind="generated_site_crawler_payload_quality",
-        status="pending",
-        min_status="warning",
-        alert_status="critical",
-        attempt_count=0,
-        max_attempts=3,
-        next_attempt_at=datetime(2026, 5, 24, 13, 0, tzinfo=UTC),
-        payload_json={"profile": "generated-site-crawler-payload-quality-webhook-payload-v1"},
-        delivery_json={"webhook_url_persisted": False},
-    )
-    db = _PayloadDb(
-        crawler=_active_payload_crawler(),
-        run=_generated_run(),
-        existing_payload_quality_alert_notifications=[row],
-    )
-
-    result = service.payload_quality_alert_notification_worker_tick(
-        db,
-        worker_id="payload-quality-notifier-a",
-        target_key="ops-primary",
-        visibility_timeout_seconds=120,
-        retry_delay_seconds=45,
-        now=datetime(2026, 5, 24, 13, 5, tzinfo=UTC),
-    )
-
-    assert result["profile"] == "generated-site-crawler-payload-quality-alert-notification-worker-tick-v1"
-    assert result["worker_tick_result"] == "dry_run_retry_scheduled"
-    assert result["delivery_result"] == "retry_scheduled"
-    assert row.status == "pending"
-    assert row.attempt_count == 1
-    assert row.next_attempt_at == datetime(2026, 5, 24, 13, 5, 45, tzinfo=UTC)
-    assert row.last_error_kind == "dry_run_notification_delivery_not_sent"
-    assert row.claim_token_hash is None
-    assert "claim_token" not in result["notification_claim"]
-    assert result["notification_claim"]["claim_token_returned_once"] is False
-    assert result["notification_claim"]["execution_policy"]["raw_claim_token_returned_once"] is False
-    assert result["delivery_record"]["execution_policy"]["notification_delivery_performed_by_endpoint"] is False
-    assert result["execution_policy"]["notification_delivery_performed"] is False
-    assert "not_webhook_sender" in result["limitations"]
-
-
-def test_payload_quality_alert_notification_worker_tick_idles_without_pending_notification() -> None:
-    service = GeneratedSiteCrawlerService()
-    row = GeneratedSiteCrawlerPayloadQualityAlertNotification(
-        id=777,
-        notification_key="payload-quality-alert:future",
-        target_key="ops-primary",
-        notification_kind="generated_site_crawler_payload_quality",
-        status="pending",
-        min_status="warning",
-        alert_status="critical",
-        attempt_count=0,
-        max_attempts=3,
-        next_attempt_at=datetime(2026, 5, 24, 13, 10, tzinfo=UTC),
-        payload_json={"profile": "generated-site-crawler-payload-quality-webhook-payload-v1"},
-        delivery_json={},
-    )
-    db = _PayloadDb(
-        crawler=_active_payload_crawler(),
-        run=_generated_run(),
-        existing_payload_quality_alert_notifications=[row],
-    )
-
-    result = service.payload_quality_alert_notification_worker_tick(
-        db,
-        worker_id="payload-quality-notifier-a",
-        target_key="ops-primary",
-        now=datetime(2026, 5, 24, 13, 5, tzinfo=UTC),
-    )
-
-    assert result["worker_tick_result"] == "no_pending_notification"
-    assert result["delivery_result"] == "idle"
-    assert result["delivery_record"] is None
-    assert row.status == "pending"
-    assert row.claim_token_hash is None
+    return crawler, rejected
 
 
 def test_payload_selector_drift_repair_profile_flags_missing_fields_without_raw_values() -> None:
@@ -6868,7 +5181,7 @@ def test_selector_drift_candidate_selector_trial_profile_reads_bounded_source_do
     assert "source-a.html" not in dumped
 
 
-def test_record_selector_drift_candidate_selector_trials_writes_compact_idempotent_ledger(monkeypatch) -> None:
+def test_record_selector_drift_candidate_selector_trials_returns_removed_ledger_evidence(monkeypatch) -> None:
     service = GeneratedSiteCrawlerService()
     storage = _FakePayloadStorage()
     source_key = "get-artifacts/aa/source-c.html"
@@ -6953,33 +5266,25 @@ def test_record_selector_drift_candidate_selector_trials_writes_compact_idempote
         max_candidate_selectors=8,
         min_candidate_success_rate=0.5,
     )
-    second = service.record_selector_drift_candidate_selector_trials(
-        db,
-        request_id=755,
-        limit=10,
-        max_source_bytes=4096,
-        max_candidate_selectors=8,
-        min_candidate_success_rate=0.5,
-    )
 
     assert result["profile"] == "generated-site-crawler-selector-drift-candidate-selector-trial-ledger-v1"
-    assert result["recorded_trial_count"] == 1
+    assert result["source"] == "removed_generated_site_crawler_selector_repair_trial_ledger"
+    assert result["ledger_status"] == "not_persisted_removed_ledger"
+    assert result["ledger_table"] is None
+    assert result["removed_table"] == "generated_site_crawler_selector_repair_trials"
+    assert result["removed_ledger_table_query"] is False
+    assert result["recorded_trial_count"] == 0
     assert result["already_recorded_trial_count"] == 0
-    assert second["recorded_trial_count"] == 0
-    assert second["already_recorded_trial_count"] == 1
+    assert result["skipped_trial_count"] == 1
+    assert result["trial_status"] == "candidate_selector_trial_passed"
+    assert result["trial_status_counts"] == {"candidate_selector_trial_passed": 1}
+    assert result["ledger_profiles"] == []
+    assert result["trial_evidence"]["raw_selector_returned"] is False
+    assert result["trial_evidence"]["raw_dom_returned"] is False
     assert db.committed is True
-    ledger_rows = [row for row in db.added if isinstance(row, GeneratedSiteCrawlerSelectorRepairTrial)]
-    assert len(ledger_rows) == 1
-    row = ledger_rows[0]
-    assert row.request_id == 755
-    assert row.site_crawler_id == 41
-    assert row.generated_run_id == 30
-    assert row.script_id == 12
-    assert row.trial_status == "candidate_selector_trial_passed"
-    assert row.evidence_json["raw_selector_returned"] is False
-    assert row.evidence_json["raw_dom_returned"] is False
     assert result["ledger_policy"]["selector_update"] is False
-    dumped = json.dumps({"result": result, "row": row.evidence_json})
+    assert "generated_site_crawler_selector_repair_trial_ledger_removed" in result["limitations"]
+    dumped = json.dumps(result, sort_keys=True)
     assert "article.body" not in dumped
     assert "Useful body text" not in dumped
     assert "source-c.html" not in dumped
@@ -7110,44 +5415,14 @@ def test_record_selector_drift_candidate_selector_trials_skips_removed_ledger_fo
         engine.dispose()
 
 
-def test_approve_selector_drift_candidate_selector_trial_records_compact_gate() -> None:
+def test_approve_selector_drift_candidate_selector_trial_returns_removed_ledger_evidence() -> None:
     service = GeneratedSiteCrawlerService()
-    trial = GeneratedSiteCrawlerSelectorRepairTrial(
-        id=901,
-        trial_key="t" * 64,
-        request_id=755,
-        site_crawler_id=41,
-        generated_run_id=30,
-        script_id=12,
-        source_profile="generated-site-crawler-selector-drift-candidate-selector-trial-profile-v1",
-        trial_status="candidate_selector_trial_passed",
-        field_name_hash_prefix=hashlib.sha256(b"body").hexdigest()[:16],
-        selector_hash_prefix=hashlib.sha256(b"main").hexdigest()[:16],
-        candidate_strategy="semantic_main_fallback",
-        candidate_success_rate=0.9,
-        sampled_source_count=10,
-        source_artifact_read_count=10,
-        source_bytes_read=4096,
-        max_source_bytes=262_144,
-        max_candidate_selectors=8,
-        min_candidate_success_rate=0.8,
-        evidence_json={"raw_selector_returned": False, "raw_dom_returned": False},
-    )
-    trial.created_at = datetime(2026, 5, 24, 15, 0, tzinfo=UTC)
     db = _PayloadDb(
         crawler=_active_payload_crawler(),
         run=_generated_run(),
-        existing_selector_repair_trials=[trial],
     )
 
     result = service.approve_selector_drift_candidate_selector_trial(
-        db,
-        trial_id=901,
-        decision="approve",
-        reviewer_id="selector-reviewer@example.test",
-        review_note="safe to propose selector update",
-    )
-    second = service.approve_selector_drift_candidate_selector_trial(
         db,
         trial_id=901,
         decision="approve",
@@ -7156,67 +5431,24 @@ def test_approve_selector_drift_candidate_selector_trial_records_compact_gate() 
     )
 
     assert result["profile"] == "generated-site-crawler-selector-drift-candidate-selector-trial-approval-v1"
-    assert result["approval_status"] == "approved_for_selector_update_proposal"
-    assert result["selector_update_proposal_allowed"] is True
-    assert result["recorded_approval_count"] == 1
-    assert second["recorded_approval_count"] == 0
-    assert second["already_recorded_approval_count"] == 1
-    approval_rows = [row for row in db.added if isinstance(row, GeneratedSiteCrawlerSelectorRepairApproval)]
-    assert len(approval_rows) == 1
-    row = approval_rows[0]
-    assert row.trial_id == 901
-    assert row.request_id == 755
-    assert row.reviewer_id_hash_prefix
-    assert row.approval_status == "approved_for_selector_update_proposal"
-    assert row.evidence_json["selector_update_written"] is False
-    assert row.evidence_json["review_note_returned"] is False
-    dumped = json.dumps({"result": result, "evidence": row.evidence_json})
+    assert result["source"] == "removed_generated_site_crawler_selector_repair_trial_and_approval_ledgers"
+    assert result["approval_status"] == "not_persisted_removed_ledger"
+    assert result["selector_update_proposal_allowed"] is False
+    assert result["recorded_approval_count"] == 0
+    assert result["already_recorded_approval_count"] == 0
+    assert result["approval_profile"] is None
+    assert result["ledger_table"] is None
+    assert result["removed_table"] == "generated_site_crawler_selector_repair_approvals"
+    assert result["removed_source_table"] == "generated_site_crawler_selector_repair_trials"
+    assert result["removed_ledger_table_query"] is False
+    assert result["approval_policy"]["removed_ledger_table_query"] is False
+    assert result["approval_policy"]["selector_update"] is False
+    assert "generated_site_crawler_selector_repair_trial_ledger_removed" in result["limitations"]
+    assert "generated_site_crawler_selector_repair_approval_ledger_removed" in result["limitations"]
+    assert db.added == []
+    dumped = json.dumps(result, sort_keys=True)
     assert "selector-reviewer@example.test" not in dumped
     assert "safe to propose" not in dumped
-    assert "raw_selector" not in dumped or "raw_selector_returned" in dumped
-    assert result["approval_policy"]["selector_update"] is False
-
-
-def test_approve_selector_drift_candidate_selector_trial_blocks_failed_trial() -> None:
-    service = GeneratedSiteCrawlerService()
-    trial = GeneratedSiteCrawlerSelectorRepairTrial(
-        id=902,
-        trial_key="u" * 64,
-        request_id=756,
-        site_crawler_id=41,
-        generated_run_id=30,
-        script_id=12,
-        source_profile="generated-site-crawler-selector-drift-candidate-selector-trial-profile-v1",
-        trial_status="candidate_selector_trial_failed",
-        field_name_hash_prefix=hashlib.sha256(b"body").hexdigest()[:16],
-        selector_hash_prefix=hashlib.sha256(b"main").hexdigest()[:16],
-        candidate_strategy="semantic_main_fallback",
-        candidate_success_rate=0.2,
-        sampled_source_count=10,
-        source_artifact_read_count=10,
-        source_bytes_read=4096,
-        max_source_bytes=262_144,
-        max_candidate_selectors=8,
-        min_candidate_success_rate=0.8,
-        evidence_json={"raw_selector_returned": False},
-    )
-    db = _PayloadDb(
-        crawler=_active_payload_crawler(),
-        run=_generated_run(),
-        existing_selector_repair_trials=[trial],
-    )
-
-    result = service.approve_selector_drift_candidate_selector_trial(
-        db,
-        trial_id=902,
-        decision="approve",
-        reviewer_id="selector-reviewer@example.test",
-    )
-
-    assert result["approval_status"] == "blocked_trial_not_passed"
-    assert result["selector_update_proposal_allowed"] is False
-    approval_rows = [row for row in db.added if isinstance(row, GeneratedSiteCrawlerSelectorRepairApproval)]
-    assert approval_rows[0].approval_status == "blocked_trial_not_passed"
 
 
 def test_selector_repair_approval_proposal_and_materialization_skip_removed_ledgers_for_real_session() -> None:
@@ -7287,355 +5519,93 @@ def test_selector_repair_approval_proposal_and_materialization_skip_removed_ledg
         engine.dispose()
 
 
-def test_record_selector_drift_selector_update_proposal_writes_hash_only_proposal() -> None:
+def test_record_selector_drift_selector_update_proposal_returns_removed_ledger_evidence() -> None:
     service = GeneratedSiteCrawlerService()
-    approval = GeneratedSiteCrawlerSelectorRepairApproval(
-        id=950,
-        approval_key="a" * 64,
-        trial_id=901,
-        request_id=755,
-        site_crawler_id=41,
-        generated_run_id=30,
-        script_id=12,
-        reviewer_id_hash_prefix="b" * 16,
-        decision="approve",
-        approval_status="approved_for_selector_update_proposal",
-        field_name_hash_prefix=hashlib.sha256(b"body").hexdigest()[:16],
-        selector_hash_prefix=hashlib.sha256(b"main").hexdigest()[:16],
-        candidate_success_rate=0.9,
-        min_candidate_success_rate=0.8,
-        evidence_json={
-            "candidate_strategy": "semantic_main_fallback",
-            "raw_selector_returned": False,
-            "raw_dom_returned": False,
-        },
-    )
-    approval.created_at = datetime(2026, 5, 24, 16, 0, tzinfo=UTC)
     db = _PayloadDb(
         crawler=_active_payload_crawler(),
         run=_generated_run(),
-        existing_selector_repair_approvals=[approval],
     )
 
     result = service.record_selector_drift_selector_update_proposal(db, approval_id=950)
-    second = service.record_selector_drift_selector_update_proposal(db, approval_id=950)
 
     assert result["profile"] == "generated-site-crawler-selector-drift-selector-update-proposal-v1"
-    assert result["proposal_status"] == "pending_selector_materialization"
-    assert result["recorded_proposal_count"] == 1
-    assert second["recorded_proposal_count"] == 0
-    assert second["already_recorded_proposal_count"] == 1
-    rows = [row for row in db.added if isinstance(row, GeneratedSiteCrawlerSelectorUpdateProposal)]
-    assert len(rows) == 1
-    row = rows[0]
-    assert row.approval_id == 950
-    assert row.trial_id == 901
-    assert row.proposal_status == "pending_selector_materialization"
-    assert row.proposal_json["selector_materialization_required"] is True
-    assert row.proposal_json["selector_update_written"] is False
-    dumped = json.dumps({"result": result, "proposal": row.proposal_json})
-    assert "semantic_main_fallback" in dumped
-    assert "main>" not in dumped
-    assert "raw_selector" not in dumped or "raw_selector_returned" in dumped
+    assert result["source"] == "removed_generated_site_crawler_selector_repair_approval_and_update_proposal_ledgers"
+    assert result["approval_status"] == "skipped_removed_ledger"
+    assert result["proposal_status"] == "not_persisted_removed_ledger"
+    assert result["recorded_proposal_count"] == 0
+    assert result["already_recorded_proposal_count"] == 0
+    assert result["proposal_profile"] is None
+    assert result["ledger_table"] is None
+    assert result["removed_table"] == "generated_site_crawler_selector_update_proposals"
+    assert result["removed_source_table"] == "generated_site_crawler_selector_repair_approvals"
+    assert result["removed_ledger_table_query"] is False
+    assert result["proposal_policy"]["removed_ledger_table_query"] is False
     assert result["proposal_policy"]["selector_update_written"] is False
+    assert "generated_site_crawler_selector_repair_approval_ledger_removed" in result["limitations"]
+    assert "generated_site_crawler_selector_update_proposal_ledger_removed" in result["limitations"]
+    assert db.added == []
 
 
-def test_record_selector_drift_selector_update_proposal_blocks_unapproved_approval() -> None:
+def test_record_selector_drift_selector_materialization_request_returns_removed_ledger_evidence() -> None:
     service = GeneratedSiteCrawlerService()
-    approval = GeneratedSiteCrawlerSelectorRepairApproval(
-        id=951,
-        approval_key="c" * 64,
-        trial_id=902,
-        request_id=756,
-        site_crawler_id=41,
-        generated_run_id=30,
-        script_id=12,
-        reviewer_id_hash_prefix="d" * 16,
-        decision="approve",
-        approval_status="blocked_trial_not_passed",
-        field_name_hash_prefix=hashlib.sha256(b"body").hexdigest()[:16],
-        selector_hash_prefix=hashlib.sha256(b"main").hexdigest()[:16],
-        candidate_success_rate=0.2,
-        min_candidate_success_rate=0.8,
-        evidence_json={"candidate_strategy": "semantic_main_fallback"},
-    )
     db = _PayloadDb(
         crawler=_active_payload_crawler(),
         run=_generated_run(),
-        existing_selector_repair_approvals=[approval],
-    )
-
-    result = service.record_selector_drift_selector_update_proposal(db, approval_id=951)
-
-    assert result["proposal_status"] == "blocked_approval_not_approved"
-    rows = [row for row in db.added if isinstance(row, GeneratedSiteCrawlerSelectorUpdateProposal)]
-    assert rows[0].proposal_status == "blocked_approval_not_approved"
-
-
-def test_record_selector_drift_selector_materialization_request_enqueues_pending_request() -> None:
-    service = GeneratedSiteCrawlerService()
-    proposal = GeneratedSiteCrawlerSelectorUpdateProposal(
-        id=980,
-        proposal_key="p" * 64,
-        approval_id=950,
-        trial_id=901,
-        request_id=755,
-        site_crawler_id=41,
-        generated_run_id=30,
-        script_id=12,
-        proposal_status="pending_selector_materialization",
-        field_name_hash_prefix=hashlib.sha256(b"body").hexdigest()[:16],
-        selector_hash_prefix=hashlib.sha256(b"main").hexdigest()[:16],
-        candidate_strategy="semantic_main_fallback",
-        candidate_success_rate=0.9,
-        min_candidate_success_rate=0.8,
-        proposal_json={"raw_selector_returned": False},
-    )
-    proposal.created_at = datetime(2026, 5, 24, 17, 0, tzinfo=UTC)
-    db = _PayloadDb(
-        crawler=_active_payload_crawler(),
-        run=_generated_run(),
-        existing_selector_update_proposals=[proposal],
     )
 
     result = service.record_selector_drift_selector_materialization_request(db, proposal_id=980)
-    second = service.record_selector_drift_selector_materialization_request(db, proposal_id=980)
 
     assert result["profile"] == "generated-site-crawler-selector-drift-selector-materialization-request-v1"
-    assert result["materialization_status"] == "pending"
-    assert result["recorded_materialization_request_count"] == 1
-    assert second["recorded_materialization_request_count"] == 0
-    assert second["already_recorded_materialization_request_count"] == 1
-    rows = [row for row in db.added if isinstance(row, GeneratedSiteCrawlerSelectorMaterializationRequest)]
-    assert len(rows) == 1
-    row = rows[0]
-    assert row.proposal_id == 980
-    assert row.materialization_kind == "generated_spec_selector_materialization"
-    assert row.materialization_status == "pending"
-    assert row.request_json["selector_materialized"] is False
-    assert row.request_json["selector_update_written"] is False
-    dumped = json.dumps({"result": result, "request": row.request_json})
-    assert "main>" not in dumped
-    assert "raw_selector" not in dumped or "raw_selector_returned" in dumped
-    assert result["request_policy"]["work_queue_enqueue_only"] is True
+    assert result["source"] == "removed_generated_site_crawler_selector_update_proposal_and_materialization_request_ledgers"
+    assert result["proposal_status"] == "skipped_removed_ledger"
+    assert result["materialization_kind"] == "generated_spec_selector_materialization"
+    assert result["materialization_status"] == "not_persisted_removed_ledger"
+    assert result["recorded_materialization_request_count"] == 0
+    assert result["already_recorded_materialization_request_count"] == 0
+    assert result["materialization_request_profile"] is None
+    assert result["ledger_table"] is None
+    assert result["removed_table"] == "generated_site_crawler_selector_materialization_requests"
+    assert result["removed_source_table"] == "generated_site_crawler_selector_update_proposals"
+    assert result["removed_ledger_table_query"] is False
+    assert result["request_policy"]["work_queue_enqueue_only"] is False
+    assert result["request_policy"]["removed_ledger_table_query"] is False
+    assert "generated_site_crawler_selector_update_proposal_ledger_removed" in result["limitations"]
+    assert "generated_site_crawler_selector_materialization_request_ledger_removed" in result["limitations"]
+    assert db.added == []
 
 
-def test_record_selector_drift_selector_materialization_request_blocks_non_pending_proposal() -> None:
+def test_process_selector_drift_selector_materialization_request_returns_removed_ledger_evidence() -> None:
     service = GeneratedSiteCrawlerService()
-    proposal = GeneratedSiteCrawlerSelectorUpdateProposal(
-        id=981,
-        proposal_key="q" * 64,
-        approval_id=951,
-        trial_id=902,
-        request_id=756,
-        site_crawler_id=41,
-        generated_run_id=30,
-        script_id=12,
-        proposal_status="blocked_approval_not_approved",
-        field_name_hash_prefix=hashlib.sha256(b"body").hexdigest()[:16],
-        selector_hash_prefix=hashlib.sha256(b"main").hexdigest()[:16],
-        candidate_strategy="semantic_main_fallback",
-        candidate_success_rate=0.2,
-        min_candidate_success_rate=0.8,
-        proposal_json={},
-    )
     db = _PayloadDb(
         crawler=_active_payload_crawler(),
         run=_generated_run(),
-        existing_selector_update_proposals=[proposal],
-    )
-
-    result = service.record_selector_drift_selector_materialization_request(
-        db,
-        proposal_id=981,
-        materialization_kind="manual_selector_materialization",
-    )
-
-    assert result["materialization_status"] == "blocked_proposal_not_pending_materialization"
-    rows = [row for row in db.added if isinstance(row, GeneratedSiteCrawlerSelectorMaterializationRequest)]
-    assert rows[0].materialization_kind == "manual_selector_materialization"
-    assert rows[0].materialization_status == "blocked_proposal_not_pending_materialization"
-
-
-def test_process_selector_drift_selector_materialization_request_records_plan() -> None:
-    service = GeneratedSiteCrawlerService()
-    request = GeneratedSiteCrawlerSelectorMaterializationRequest(
-        id=990,
-        request_key="r" * 64,
-        proposal_id=980,
-        approval_id=950,
-        trial_id=901,
-        request_id=755,
-        site_crawler_id=41,
-        generated_run_id=30,
-        script_id=12,
-        materialization_kind="generated_spec_selector_materialization",
-        materialization_status="pending",
-        attempt_count=0,
-        max_attempts=3,
-        field_name_hash_prefix=hashlib.sha256(b"body").hexdigest()[:16],
-        selector_hash_prefix=hashlib.sha256(b"main").hexdigest()[:16],
-        request_json={
-            "candidate_strategy": "semantic_main_fallback",
-            "candidate_success_rate": 0.9,
-            "min_candidate_success_rate": 0.8,
-            "raw_selector_returned": False,
-        },
-    )
-    request.created_at = datetime(2026, 5, 24, 17, 30, tzinfo=UTC)
-    db = _PayloadDb(
-        crawler=_active_payload_crawler(),
-        run=_generated_run(),
-        existing_selector_materialization_requests=[request],
     )
 
     result = service.process_selector_drift_selector_materialization_request(db, materialization_request_id=990)
 
     assert result["profile"] == "generated-site-crawler-selector-drift-selector-materialization-plan-v1"
-    assert result["previous_materialization_status"] == "pending"
-    assert result["materialization_status"] == "materialization_plan_recorded"
-    assert result["materialization_plan_recorded_count"] == 1
-    assert request.materialization_status == "materialization_plan_recorded"
-    assert request.attempt_count == 1
-    plan = result["materialization_plan"]
-    assert plan["selector_patch_artifact_status"] == "planned_selector_patch_artifact_pending_materialization"
-    assert plan["raw_selector_patch_artifact_stored"] is False
-    assert plan["selector_update_written"] is False
-    assert plan["crawler_updated"] is False
-    dumped = json.dumps({"result": result, "request": request.request_json})
-    assert "main>" not in dumped
-    assert "raw_selector" not in dumped or "raw_selector_returned" in dumped
+    assert result["source"] == "removed_generated_site_crawler_selector_materialization_request_ledger"
+    assert result["previous_materialization_status"] is None
+    assert result["materialization_status"] == "skipped_removed_ledger"
+    assert result["materialization_plan_recorded_count"] == 0
+    assert result["materialization_plan_skipped_count"] == 1
+    assert result["materialization_plan"] is None
+    assert result["materialization_request_profile"] is None
+    assert result["ledger_table"] is None
+    assert result["removed_table"] == "generated_site_crawler_selector_materialization_requests"
+    assert result["removed_ledger_table_query"] is False
+    assert result["process_policy"]["removed_ledger_table_query"] is False
+    assert "generated_site_crawler_selector_materialization_request_ledger_removed" in result["limitations"]
+    assert db.added == []
 
 
-def test_process_selector_drift_selector_materialization_request_skips_non_pending_request() -> None:
+def test_materialize_selector_drift_deterministic_patch_artifact_returns_removed_ledger_evidence(monkeypatch) -> None:
     service = GeneratedSiteCrawlerService()
-    request = GeneratedSiteCrawlerSelectorMaterializationRequest(
-        id=991,
-        request_key="s" * 64,
-        proposal_id=981,
-        approval_id=951,
-        trial_id=902,
-        request_id=756,
-        site_crawler_id=41,
-        generated_run_id=30,
-        script_id=12,
-        materialization_kind="manual_selector_materialization",
-        materialization_status="blocked_proposal_not_pending_materialization",
-        attempt_count=0,
-        max_attempts=3,
-        field_name_hash_prefix=hashlib.sha256(b"body").hexdigest()[:16],
-        selector_hash_prefix=hashlib.sha256(b"main").hexdigest()[:16],
-        request_json={"candidate_strategy": "semantic_main_fallback"},
-    )
+    storage = _FakePayloadStorage()
+    monkeypatch.setattr(generated_site_crawlers_module, "build_artifact_storage", lambda: storage)
     db = _PayloadDb(
         crawler=_active_payload_crawler(),
         run=_generated_run(),
-        existing_selector_materialization_requests=[request],
-    )
-
-    result = service.process_selector_drift_selector_materialization_request(db, materialization_request_id=991)
-
-    assert result["materialization_status"] == "blocked_proposal_not_pending_materialization"
-    assert result["materialization_plan_recorded_count"] == 0
-    assert result["materialization_plan_skipped_count"] == 1
-    assert request.attempt_count == 0
-
-
-def test_materialize_selector_drift_deterministic_patch_artifact_writes_private_patch(monkeypatch) -> None:
-    service = GeneratedSiteCrawlerService()
-    storage = _FakePayloadStorage()
-    source_key = "get-artifacts/aa/materialize-source.html"
-    storage.objects[source_key] = b"<html><body><main>Recovered body text</main></body></html>"
-    monkeypatch.setattr(generated_site_crawlers_module, "build_artifact_storage", lambda: storage)
-    field_hash = hashlib.sha256(b"body").hexdigest()[:16]
-    selector_hash = hashlib.sha256(b"main").hexdigest()[:16]
-    crawler = _active_payload_crawler(
-        field_schema_json={
-            "schema_version": "schema-v2",
-            "selector_version": "selector-v1",
-            "fields": [{"name": "body", "selector": "article.body"}],
-        },
-    )
-    repair_request = GeneratedCrawlerAutomationRequest(
-        id=755,
-        run_key="selector-drift-materialize",
-        script_id=12,
-        latest_run_id=30,
-        automation_kind="repair",
-        automation_status="selector_drift_repair_candidate",
-        deployment_status="deployed",
-        trigger="generated_site_crawler_payload_selector_drift",
-        request_status="completed",
-        requested_at=datetime(2026, 5, 24, 12, 0, tzinfo=UTC),
-        request_json={
-            "crawler": {"id": 41, "script_id": 12, "latest_run_id": 30},
-            "repair_candidate": {
-                "field_name": "body",
-                "field_name_hash_prefix": field_hash,
-                "selector_hash_prefix": hashlib.sha256(b"article.body").hexdigest()[:16],
-            },
-        },
-    )
-    request = GeneratedSiteCrawlerSelectorMaterializationRequest(
-        id=990,
-        request_key="r" * 64,
-        proposal_id=980,
-        approval_id=950,
-        trial_id=901,
-        request_id=755,
-        site_crawler_id=41,
-        generated_run_id=30,
-        script_id=12,
-        materialization_kind="generated_spec_selector_materialization",
-        materialization_status="materialization_plan_recorded",
-        attempt_count=1,
-        max_attempts=3,
-        field_name_hash_prefix=field_hash,
-        selector_hash_prefix=selector_hash,
-        request_json={
-            "candidate_strategy": "semantic_main_selector",
-            "candidate_success_rate": 1.0,
-            "min_candidate_success_rate": 0.8,
-            "raw_selector_returned": False,
-        },
-    )
-    payload = GeneratedSiteCrawlerPayload(
-        id=781,
-        site_crawler_id=41,
-        generated_run_id=30,
-        script_id=12,
-        source_capture_kind="get",
-        source_capture_id=9104,
-        idempotency_key="selector-materialize-ledger",
-        payload_storage_key="generated-site-crawler-payloads/crawler-41/aa/materialize.json",
-        payload_digest="sha256:" + ("b" * 64),
-        payload_size_bytes=100,
-        payload_content_type="application/json",
-        payload_kind="ai_useful_payload",
-        payload_role="primary",
-        payload_storage_backend="artifact_storage",
-        payload_hash_algorithm="sha256",
-        storage_decision="stored",
-        decision_reason="stored_single_primary_payload",
-        schema_version="schema-v2",
-        selector_version="selector-v1",
-        storage_policy_json=crawler.storage_policy_json,
-    )
-    payload.created_at = datetime(2026, 5, 24, 18, 0, tzinfo=UTC)
-    source_artifact = GetArtifact(
-        id=9104,
-        storage_path=source_key,
-        content_hash=hashlib.sha256(storage.objects[source_key]).hexdigest(),
-        size_bytes=len(storage.objects[source_key]),
-        is_deleted=False,
-    )
-    db = _PayloadDb(
-        crawler=crawler,
-        run=_generated_run(),
-        existing_payloads=[payload],
-        existing_requests=[repair_request],
-        existing_selector_materialization_requests=[request],
-        get_artifacts=[source_artifact],
     )
 
     result = service.materialize_selector_drift_deterministic_patch_artifact(
@@ -7647,93 +5617,22 @@ def test_materialize_selector_drift_deterministic_patch_artifact_writes_private_
     )
 
     assert result["profile"] == "generated-site-crawler-selector-drift-selector-materialization-patch-artifact-v1"
-    assert result["materialization_status"] == "selector_patch_artifact_materialized"
-    assert result["recorded_patch_artifact_count"] == 1
-    assert request.materialization_status == "selector_patch_artifact_recorded"
-    rows = [row for row in db.added if isinstance(row, GeneratedSiteCrawlerSelectorPatchArtifact)]
-    assert len(rows) == 1
-    row = rows[0]
-    assert row.patch_status == "selector_patch_artifact_recorded"
-    assert row.field_name_hash_prefix == field_hash
-    assert row.selector_hash_prefix == selector_hash
-    patch_keys = [key for key in storage.objects if key.startswith("selector-patches/")]
-    assert len(patch_keys) == 1
-    stored_patch = json.loads(storage.objects[patch_keys[0]].decode("utf-8"))
-    assert stored_patch["operations"][0]["selector"] == "main"
-    dumped = json.dumps(result)
-    assert "Recovered body text" not in dumped
-    assert "materialize-source.html" not in dumped
-    assert '"selector": "main"' not in dumped
-    assert result["materialization_policy"]["patch_content_returned"] is False
-    assert result["materialization_policy"]["raw_selector_returned"] is False
-
-
-def test_materialize_selector_drift_deterministic_patch_artifact_blocks_hash_mismatch(monkeypatch) -> None:
-    service = GeneratedSiteCrawlerService()
-    storage = _FakePayloadStorage()
-    monkeypatch.setattr(generated_site_crawlers_module, "build_artifact_storage", lambda: storage)
-    field_hash = hashlib.sha256(b"body").hexdigest()[:16]
-    request = GeneratedSiteCrawlerSelectorMaterializationRequest(
-        id=991,
-        request_key="s" * 64,
-        proposal_id=980,
-        approval_id=950,
-        trial_id=901,
-        request_id=755,
-        site_crawler_id=41,
-        generated_run_id=30,
-        script_id=12,
-        materialization_kind="generated_spec_selector_materialization",
-        materialization_status="materialization_plan_recorded",
-        attempt_count=1,
-        max_attempts=3,
-        field_name_hash_prefix=field_hash,
-        selector_hash_prefix=hashlib.sha256(b".not-a-candidate").hexdigest()[:16],
-        request_json={"min_candidate_success_rate": 0.8},
-    )
-    repair_request = GeneratedCrawlerAutomationRequest(
-        id=755,
-        run_key="selector-drift-materialize-blocked",
-        script_id=12,
-        latest_run_id=30,
-        automation_kind="repair",
-        automation_status="selector_drift_repair_candidate",
-        deployment_status="deployed",
-        trigger="generated_site_crawler_payload_selector_drift",
-        request_status="completed",
-        requested_at=datetime(2026, 5, 24, 12, 0, tzinfo=UTC),
-        request_json={
-            "crawler": {"id": 41, "script_id": 12, "latest_run_id": 30},
-            "repair_candidate": {"field_name": "body", "field_name_hash_prefix": field_hash},
-        },
-    )
-    crawler = _active_payload_crawler(
-        field_schema_json={
-            "schema_version": "schema-v2",
-            "selector_version": "selector-v1",
-            "fields": [{"name": "body", "selector": "article.body"}],
-        },
-    )
-    db = _PayloadDb(
-        crawler=crawler,
-        run=_generated_run(),
-        existing_requests=[repair_request],
-        existing_selector_materialization_requests=[request],
-    )
-
-    result = service.materialize_selector_drift_deterministic_patch_artifact(
-        db,
-        materialization_request_id=991,
-        limit=10,
-        max_source_bytes=4096,
-        max_candidate_selectors=8,
-    )
-
-    assert result["materialization_status"] == "blocked_deterministic_selector_patch_materialization"
-    assert "matching_deterministic_selector_candidate_not_found" in result["materialization"]["findings"]
+    assert result["source"] == "removed_generated_site_crawler_selector_materialization_request_and_patch_artifact_ledgers"
+    assert result["materialization_status"] == "skipped_removed_ledger"
+    assert result["materialization"] is None
     assert result["recorded_patch_artifact_count"] == 0
+    assert result["already_recorded_patch_artifact_count"] == 0
+    assert result["patch_artifact_profile"] is None
+    assert result["ledger_table"] is None
+    assert result["removed_table"] == "generated_site_crawler_selector_patch_artifacts"
+    assert result["removed_source_table"] == "generated_site_crawler_selector_materialization_requests"
+    assert result["removed_ledger_table_query"] is False
+    assert result["materialization_policy"]["patch_artifact_body_written"] is False
+    assert result["materialization_policy"]["removed_ledger_table_query"] is False
+    assert "generated_site_crawler_selector_materialization_request_ledger_removed" in result["limitations"]
+    assert "generated_site_crawler_selector_patch_artifact_ledger_removed" in result["limitations"]
     assert storage.put_calls == []
-    assert request.materialization_status == "materialization_plan_recorded"
+    assert db.added == []
 
 
 def test_selector_patch_artifact_materialize_record_verify_apply_skip_removed_ledger_for_real_session(monkeypatch) -> None:
@@ -7813,40 +5712,14 @@ def test_selector_patch_artifact_materialize_record_verify_apply_skip_removed_le
         engine.dispose()
 
 
-def test_record_selector_drift_selector_patch_artifact_records_private_artifact_metadata() -> None:
+def test_record_selector_drift_selector_patch_artifact_returns_removed_ledger_evidence() -> None:
     service = GeneratedSiteCrawlerService()
-    request = GeneratedSiteCrawlerSelectorMaterializationRequest(
-        id=992,
-        request_key="t" * 64,
-        proposal_id=980,
-        approval_id=950,
-        trial_id=901,
-        request_id=755,
-        site_crawler_id=41,
-        generated_run_id=30,
-        script_id=12,
-        materialization_kind="generated_spec_selector_materialization",
-        materialization_status="materialization_plan_recorded",
-        attempt_count=1,
-        max_attempts=3,
-        field_name_hash_prefix=hashlib.sha256(b"body").hexdigest()[:16],
-        selector_hash_prefix=hashlib.sha256(b"main").hexdigest()[:16],
-        request_json={"selector_materialization_plan": {"raw_selector_returned": False}},
-    )
     db = _PayloadDb(
         crawler=_active_payload_crawler(),
         run=_generated_run(),
-        existing_selector_materialization_requests=[request],
     )
 
     result = service.record_selector_drift_selector_patch_artifact(
-        db,
-        materialization_request_id=992,
-        patch_storage_key="selector-patches/crawler-41/request-992/patch.json",
-        patch_digest="sha256:" + ("a" * 64),
-        patch_size_bytes=512,
-    )
-    second = service.record_selector_drift_selector_patch_artifact(
         db,
         materialization_request_id=992,
         patch_storage_key="selector-patches/crawler-41/request-992/patch.json",
@@ -7855,2754 +5728,194 @@ def test_record_selector_drift_selector_patch_artifact_records_private_artifact_
     )
 
     assert result["profile"] == "generated-site-crawler-selector-drift-selector-patch-artifact-v1"
-    assert result["patch_status"] == "selector_patch_artifact_recorded"
-    assert result["recorded_patch_artifact_count"] == 1
-    assert second["recorded_patch_artifact_count"] == 0
-    assert second["already_recorded_patch_artifact_count"] == 1
-    assert request.materialization_status == "selector_patch_artifact_recorded"
-    rows = [row for row in db.added if isinstance(row, GeneratedSiteCrawlerSelectorPatchArtifact)]
-    assert len(rows) == 1
-    row = rows[0]
-    assert row.patch_storage_key == "selector-patches/crawler-41/request-992/patch.json"
-    assert row.patch_status == "selector_patch_artifact_recorded"
-    assert result["patch_artifact_profile"]["patch_storage_key_hash_prefix"]
-    assert "patch_storage_key" not in result["patch_artifact_profile"]
-    dumped = json.dumps(result)
+    assert result["source"] == "removed_generated_site_crawler_selector_materialization_request_and_patch_artifact_ledgers"
+    assert result["materialization_request_status"] == "skipped_removed_ledger"
+    assert result["patch_status"] == "not_persisted_removed_ledger"
+    assert result["recorded_patch_artifact_count"] == 0
+    assert result["already_recorded_patch_artifact_count"] == 0
+    assert result["patch_artifact_profile"] is None
+    assert result["ledger_table"] is None
+    assert result["removed_table"] == "generated_site_crawler_selector_patch_artifacts"
+    assert result["removed_source_table"] == "generated_site_crawler_selector_materialization_requests"
+    assert result["removed_ledger_table_query"] is False
+    dumped = json.dumps(result, sort_keys=True)
     assert "selector-patches/crawler-41/request-992/patch.json" not in dumped
-    assert "main>" not in dumped
     assert result["artifact_policy"]["patch_storage_key_returned"] is False
+    assert result["artifact_policy"]["removed_ledger_table_query"] is False
+    assert "generated_site_crawler_selector_materialization_request_ledger_removed" in result["limitations"]
+    assert "generated_site_crawler_selector_patch_artifact_ledger_removed" in result["limitations"]
+    assert db.added == []
 
 
-def test_record_selector_drift_selector_patch_artifact_blocks_non_planned_request() -> None:
+def test_selector_patch_artifact_workflow_returns_removed_ledger_evidence_for_fake_session() -> None:
     service = GeneratedSiteCrawlerService()
-    request = GeneratedSiteCrawlerSelectorMaterializationRequest(
-        id=993,
-        request_key="u" * 64,
-        proposal_id=981,
-        approval_id=951,
-        trial_id=902,
-        request_id=756,
-        site_crawler_id=41,
-        generated_run_id=30,
-        script_id=12,
-        materialization_kind="manual_selector_materialization",
-        materialization_status="pending",
-        attempt_count=0,
-        max_attempts=3,
-        field_name_hash_prefix=hashlib.sha256(b"body").hexdigest()[:16],
-        selector_hash_prefix=hashlib.sha256(b"main").hexdigest()[:16],
-        request_json={},
-    )
     db = _PayloadDb(
         crawler=_active_payload_crawler(),
         run=_generated_run(),
-        existing_selector_materialization_requests=[request],
     )
 
-    result = service.record_selector_drift_selector_patch_artifact(
+    verified = service.verify_selector_drift_selector_patch_artifact(
         db,
-        materialization_request_id=993,
-        patch_storage_key="selector-patches/crawler-41/request-993/patch.json",
-        patch_digest="sha256:" + ("b" * 64),
-        patch_size_bytes=256,
+        patch_artifact_id=994,
+        max_patch_bytes=4096,
     )
-
-    assert result["patch_status"] == "blocked_materialization_plan_not_recorded"
-    assert request.materialization_status == "pending"
-    rows = [row for row in db.added if isinstance(row, GeneratedSiteCrawlerSelectorPatchArtifact)]
-    assert rows[0].patch_status == "blocked_materialization_plan_not_recorded"
-
-
-def test_verify_selector_drift_selector_patch_artifact_reads_and_verifies_private_patch(monkeypatch) -> None:
-    service = GeneratedSiteCrawlerService()
-    field_hash = hashlib.sha256(b"body").hexdigest()[:16]
-    selector_hash = hashlib.sha256(b"main").hexdigest()[:16]
-    patch_payload = {
-        "profile": "generated-site-crawler-selector-patch-v1",
-        "field_name_hash_prefix": field_hash,
-        "selector_hash_prefix": selector_hash,
-        "operations": [
-            {
-                "op": "replace_selector",
-                "field_name_hash_prefix": field_hash,
-                "selector_hash_prefix": selector_hash,
-                "selector": "main.article > p",
-            }
-        ],
-    }
-    patch_bytes = json.dumps(patch_payload, sort_keys=True).encode("utf-8")
-    storage = _FakePayloadStorage()
-    storage.objects["selector-patches/crawler-41/request-992/patch.json"] = patch_bytes
-    monkeypatch.setattr(generated_site_crawlers_module, "build_artifact_storage", lambda: storage)
-    artifact = GeneratedSiteCrawlerSelectorPatchArtifact(
-        id=994,
-        patch_artifact_key="v" * 64,
-        materialization_request_id=992,
-        proposal_id=980,
-        approval_id=950,
-        trial_id=901,
-        request_id=755,
-        site_crawler_id=41,
-        generated_run_id=30,
-        script_id=12,
-        patch_status="selector_patch_artifact_recorded",
-        materialization_kind="generated_spec_selector_materialization",
-        patch_storage_key="selector-patches/crawler-41/request-992/patch.json",
-        patch_digest="sha256:" + hashlib.sha256(patch_bytes).hexdigest(),
-        patch_size_bytes=len(patch_bytes),
-        patch_content_type="application/json",
-        patch_schema_version="generated-site-crawler-selector-patch-v1",
-        field_name_hash_prefix=field_hash,
-        selector_hash_prefix=selector_hash,
-        patch_json={"patch_storage_key_returned": False},
-        verification_status="unverified",
-    )
-    db = _PayloadDb(
-        crawler=_active_payload_crawler(),
-        run=_generated_run(),
-        existing_selector_patch_artifacts=[artifact],
-    )
-
-    result = service.verify_selector_drift_selector_patch_artifact(db, patch_artifact_id=994, max_patch_bytes=4096)
-
-    assert result["profile"] == "generated-site-crawler-selector-drift-selector-patch-artifact-verification-v1"
-    assert result["verification_status"] == "verified_selector_patch_artifact"
-    assert result["verification"]["digest_verified"] is True
-    assert result["verification"]["size_verified"] is True
-    assert result["verification"]["schema_verified"] is True
-    assert result["verification"]["field_selector_hash_verified"] is True
-    assert artifact.patch_status == "selector_patch_artifact_verified"
-    assert artifact.verification_status == "verified_selector_patch_artifact"
-    assert artifact.verification_json["patch_operation_count"] == 1
-    dumped = json.dumps(result)
-    assert "selector-patches/crawler-41/request-992/patch.json" not in dumped
-    assert "main.article > p" not in dumped
-    assert result["verification_policy"]["raw_selector_patch_artifact_returned"] is False
-
-
-def test_verify_selector_drift_selector_patch_artifact_blocks_digest_mismatch(monkeypatch) -> None:
-    service = GeneratedSiteCrawlerService()
-    field_hash = hashlib.sha256(b"body").hexdigest()[:16]
-    selector_hash = hashlib.sha256(b"main").hexdigest()[:16]
-    patch_bytes = json.dumps(
-        {
-            "profile": "generated-site-crawler-selector-patch-v1",
-            "field_name_hash_prefix": field_hash,
-            "selector_hash_prefix": selector_hash,
-        }
-    ).encode("utf-8")
-    storage = _FakePayloadStorage()
-    storage.objects["selector-patches/crawler-41/request-995/patch.json"] = patch_bytes
-    monkeypatch.setattr(generated_site_crawlers_module, "build_artifact_storage", lambda: storage)
-    artifact = GeneratedSiteCrawlerSelectorPatchArtifact(
-        id=995,
-        patch_artifact_key="w" * 64,
-        materialization_request_id=993,
-        proposal_id=981,
-        approval_id=951,
-        trial_id=902,
-        request_id=756,
-        site_crawler_id=41,
-        generated_run_id=30,
-        script_id=12,
-        patch_status="selector_patch_artifact_recorded",
-        materialization_kind="manual_selector_materialization",
-        patch_storage_key="selector-patches/crawler-41/request-995/patch.json",
-        patch_digest="sha256:" + ("0" * 64),
-        patch_size_bytes=len(patch_bytes),
-        patch_content_type="application/json",
-        patch_schema_version="generated-site-crawler-selector-patch-v1",
-        field_name_hash_prefix=field_hash,
-        selector_hash_prefix=selector_hash,
-        patch_json={},
-        verification_status="unverified",
-    )
-    db = _PayloadDb(
-        crawler=_active_payload_crawler(),
-        run=_generated_run(),
-        existing_selector_patch_artifacts=[artifact],
-    )
-
-    result = service.verify_selector_drift_selector_patch_artifact(db, patch_artifact_id=995, max_patch_bytes=4096)
-
-    assert result["verification_status"] == "blocked_selector_patch_artifact_verification_failed"
-    assert result["verification"]["digest_verified"] is False
-    assert "patch_digest_mismatch" in result["verification"]["findings"]
-    assert artifact.patch_status == "selector_patch_artifact_recorded"
-
-
-def test_apply_selector_drift_selector_patch_artifact_updates_crawler_schema(monkeypatch) -> None:
-    service = GeneratedSiteCrawlerService()
-    field_hash = hashlib.sha256(b"body").hexdigest()[:16]
-    selector_hash = hashlib.sha256(b"main").hexdigest()[:16]
-    patch_payload = {
-        "profile": "generated-site-crawler-selector-patch-v1",
-        "field_name_hash_prefix": field_hash,
-        "selector_hash_prefix": selector_hash,
-        "selector_version": "selector-v3",
-        "operations": [
-            {
-                "op": "replace_selector",
-                "field_name": "body",
-                "field_name_hash_prefix": field_hash,
-                "selector_hash_prefix": selector_hash,
-                "selector": "main.article > p",
-            }
-        ],
-    }
-    patch_bytes = json.dumps(patch_payload, sort_keys=True).encode("utf-8")
-    storage = _FakePayloadStorage()
-    storage.objects["selector-patches/crawler-41/request-996/patch.json"] = patch_bytes
-    monkeypatch.setattr(generated_site_crawlers_module, "build_artifact_storage", lambda: storage)
-    crawler = _active_payload_crawler(
-        field_schema_json={
-            "schema_version": "schema-v2",
-            "selector_version": "selector-v1",
-            "fields": [{"name": "body", "selector": "article"}],
-            "selectors": {"body": "article"},
-        }
-    )
-    artifact = GeneratedSiteCrawlerSelectorPatchArtifact(
-        id=996,
-        patch_artifact_key="x" * 64,
-        materialization_request_id=992,
-        proposal_id=980,
-        approval_id=950,
-        trial_id=901,
-        request_id=755,
-        site_crawler_id=41,
-        generated_run_id=30,
-        script_id=12,
-        patch_status="selector_patch_artifact_verified",
-        materialization_kind="generated_spec_selector_materialization",
-        patch_storage_key="selector-patches/crawler-41/request-996/patch.json",
-        patch_digest="sha256:" + hashlib.sha256(patch_bytes).hexdigest(),
-        patch_size_bytes=len(patch_bytes),
-        patch_content_type="application/json",
-        patch_schema_version="generated-site-crawler-selector-patch-v1",
-        field_name_hash_prefix=field_hash,
-        selector_hash_prefix=selector_hash,
-        patch_json={},
-        verification_status="verified_selector_patch_artifact",
-    )
-    db = _PayloadDb(
-        crawler=crawler,
-        run=_generated_run(),
-        existing_selector_patch_artifacts=[artifact],
-    )
-
-    result = service.apply_selector_drift_selector_patch_artifact(db, patch_artifact_id=996, max_patch_bytes=4096)
-
-    assert result["profile"] == "generated-site-crawler-selector-drift-selector-patch-apply-v1"
-    assert result["application_status"] == "applied_selector_patch_to_crawler_schema"
-    assert result["application"]["applied_operation_count"] == 1
-    assert artifact.patch_status == "selector_patch_applied_to_crawler_schema"
-    assert artifact.application_status == "applied_selector_patch_to_crawler_schema"
-    assert crawler.field_schema_json["selectors"]["body"] == "main.article > p"
-    assert crawler.field_schema_json["fields"][0]["selector"] == "main.article > p"
-    assert crawler.field_schema_json["selector_version"] == "selector-v3"
-    dumped = json.dumps(result)
-    assert "main.article > p" not in dumped
-    assert "selector-patches/crawler-41/request-996/patch.json" not in dumped
-    assert result["application_policy"]["crawler_field_schema_updated"] is True
-
-
-def test_apply_selector_drift_selector_patch_artifact_blocks_unverified_patch(monkeypatch) -> None:
-    service = GeneratedSiteCrawlerService()
-    field_hash = hashlib.sha256(b"body").hexdigest()[:16]
-    selector_hash = hashlib.sha256(b"main").hexdigest()[:16]
-    storage = _FakePayloadStorage()
-    storage.objects["selector-patches/crawler-41/request-997/patch.json"] = b"{}"
-    monkeypatch.setattr(generated_site_crawlers_module, "build_artifact_storage", lambda: storage)
-    crawler = _active_payload_crawler(
-        field_schema_json={
-            "schema_version": "schema-v2",
-            "selector_version": "selector-v1",
-            "fields": [{"name": "body", "selector": "article"}],
-            "selectors": {"body": "article"},
-        }
-    )
-    artifact = GeneratedSiteCrawlerSelectorPatchArtifact(
-        id=997,
-        patch_artifact_key="y" * 64,
-        materialization_request_id=993,
-        proposal_id=981,
-        approval_id=951,
-        trial_id=902,
-        request_id=756,
-        site_crawler_id=41,
-        generated_run_id=30,
-        script_id=12,
-        patch_status="selector_patch_artifact_recorded",
-        materialization_kind="manual_selector_materialization",
-        patch_storage_key="selector-patches/crawler-41/request-997/patch.json",
-        patch_digest="sha256:" + hashlib.sha256(b"{}").hexdigest(),
-        patch_size_bytes=2,
-        patch_content_type="application/json",
-        patch_schema_version="generated-site-crawler-selector-patch-v1",
-        field_name_hash_prefix=field_hash,
-        selector_hash_prefix=selector_hash,
-        patch_json={},
-        verification_status="unverified",
-    )
-    db = _PayloadDb(
-        crawler=crawler,
-        run=_generated_run(),
-        existing_selector_patch_artifacts=[artifact],
-    )
-
-    result = service.apply_selector_drift_selector_patch_artifact(db, patch_artifact_id=997, max_patch_bytes=4096)
-
-    assert result["application_status"] == "blocked_selector_patch_artifact_not_verified"
-    assert crawler.field_schema_json["selectors"]["body"] == "article"
-    assert artifact.patch_status == "selector_patch_artifact_recorded"
-
-
-def test_rollback_selector_drift_selector_patch_artifact_restores_previous_schema(monkeypatch) -> None:
-    service = GeneratedSiteCrawlerService()
-    field_hash = hashlib.sha256(b"body").hexdigest()[:16]
-    selector_hash = hashlib.sha256(b"main").hexdigest()[:16]
-    patch_payload = {
-        "profile": "generated-site-crawler-selector-patch-v1",
-        "field_name_hash_prefix": field_hash,
-        "selector_hash_prefix": selector_hash,
-        "selector_version": "selector-v3",
-        "operations": [
-            {
-                "op": "replace_selector",
-                "field_name": "body",
-                "field_name_hash_prefix": field_hash,
-                "selector_hash_prefix": selector_hash,
-                "selector": "main.article > p",
-            }
-        ],
-    }
-    patch_bytes = json.dumps(patch_payload, sort_keys=True).encode("utf-8")
-    storage = _FakePayloadStorage()
-    storage.objects["selector-patches/crawler-41/request-1006/patch.json"] = patch_bytes
-    monkeypatch.setattr(generated_site_crawlers_module, "build_artifact_storage", lambda: storage)
-    crawler = _active_payload_crawler(
-        field_schema_json={
-            "schema_version": "schema-v2",
-            "selector_version": "selector-v1",
-            "fields": [{"name": "body", "selector": "article"}],
-            "selectors": {"body": "article"},
-        }
-    )
-    artifact = GeneratedSiteCrawlerSelectorPatchArtifact(
-        id=1006,
-        patch_artifact_key="8" * 64,
-        materialization_request_id=992,
-        proposal_id=980,
-        approval_id=950,
-        trial_id=901,
-        request_id=755,
-        site_crawler_id=41,
-        generated_run_id=30,
-        script_id=12,
-        patch_status="selector_patch_artifact_verified",
-        materialization_kind="generated_spec_selector_materialization",
-        patch_storage_key="selector-patches/crawler-41/request-1006/patch.json",
-        patch_digest="sha256:" + hashlib.sha256(patch_bytes).hexdigest(),
-        patch_size_bytes=len(patch_bytes),
-        patch_content_type="application/json",
-        patch_schema_version="generated-site-crawler-selector-patch-v1",
-        field_name_hash_prefix=field_hash,
-        selector_hash_prefix=selector_hash,
-        patch_json={},
-        verification_status="verified_selector_patch_artifact",
-    )
-    db = _PayloadDb(
-        crawler=crawler,
-        run=_generated_run(),
-        existing_selector_patch_artifacts=[artifact],
-    )
-
-    apply_result = service.apply_selector_drift_selector_patch_artifact(db, patch_artifact_id=1006, max_patch_bytes=4096)
-    assert apply_result["application_status"] == "applied_selector_patch_to_crawler_schema"
-    assert "rollback_private_json" in artifact.application_json
-    assert "rollback_private_json" not in apply_result["application"]
-
-    result = service.rollback_selector_drift_selector_patch_artifact(
+    applied = service.apply_selector_drift_selector_patch_artifact(
         db,
-        patch_artifact_id=1006,
-        reviewer_id="selector-reviewer@example.test",
-        rollback_reason="post promotion regression",
+        patch_artifact_id=996,
+        max_patch_bytes=4096,
     )
-
-    assert result["profile"] == "generated-site-crawler-selector-drift-selector-patch-rollback-v1"
-    assert result["rollback_status"] == "rolled_back_selector_patch"
-    assert artifact.patch_status == "selector_patch_rolled_back"
-    assert artifact.rollback_status == "rolled_back_selector_patch"
-    assert crawler.field_schema_json["selectors"]["body"] == "article"
-    assert crawler.field_schema_json["selector_version"] == "selector-v1"
-    dumped = json.dumps(result)
-    assert "main.article > p" not in dumped
-    assert "article" not in dumped
-    assert "selector-reviewer@example.test" not in dumped
-    assert "post promotion regression" not in dumped
-    assert result["rollback_policy"]["crawler_field_schema_restored"] is True
-
-
-def test_rollback_selector_drift_selector_patch_artifact_blocks_schema_hash_mismatch() -> None:
-    service = GeneratedSiteCrawlerService()
-    previous_schema = {
-        "schema_version": "schema-v2",
-        "selector_version": "selector-v1",
-        "fields": [{"name": "body", "selector": "article"}],
-        "selectors": {"body": "article"},
-    }
-    applied_schema = {
-        **previous_schema,
-        "selector_version": "selector-v3",
-        "selectors": {"body": "main.article > p"},
-        "fields": [{"name": "body", "selector": "main.article > p"}],
-    }
-    crawler = _active_payload_crawler(
-        field_schema_json={
-            **applied_schema,
-            "selector_version": "manual-edit-after-patch",
-        }
-    )
-    artifact = GeneratedSiteCrawlerSelectorPatchArtifact(
-        id=1007,
-        patch_artifact_key="9" * 64,
-        materialization_request_id=992,
-        proposal_id=980,
-        approval_id=950,
-        trial_id=901,
-        request_id=755,
-        site_crawler_id=41,
-        generated_run_id=30,
-        script_id=12,
-        patch_status="selector_patch_promoted",
-        materialization_kind="generated_spec_selector_materialization",
-        patch_storage_key="selector-patches/crawler-41/request-1007/patch.json",
-        patch_digest="sha256:" + ("2" * 64),
-        patch_size_bytes=128,
-        patch_content_type="application/json",
-        patch_schema_version="generated-site-crawler-selector-patch-v1",
-        field_name_hash_prefix=hashlib.sha256(b"body").hexdigest()[:16],
-        selector_hash_prefix=hashlib.sha256(b"main").hexdigest()[:16],
-        patch_json={},
-        verification_status="verified_selector_patch_artifact",
-        application_status="applied_selector_patch_to_crawler_schema",
-        application_json={
-            "application_status": "applied_selector_patch_to_crawler_schema",
-            "updated_schema_hash_prefix": generated_site_crawlers_module._schema_hash_prefix(applied_schema),
-            "rollback_private_json": {
-                "previous_field_schema_json": previous_schema,
-                "previous_schema_hash_prefix": generated_site_crawlers_module._schema_hash_prefix(previous_schema),
-            },
-        },
-    )
-    db = _PayloadDb(
-        crawler=crawler,
-        run=_generated_run(),
-        existing_selector_patch_artifacts=[artifact],
-    )
-
-    result = service.rollback_selector_drift_selector_patch_artifact(
-        db,
-        patch_artifact_id=1007,
-        reviewer_id="selector-reviewer@example.test",
-    )
-
-    assert result["rollback_status"] == "blocked_selector_patch_rollback"
-    assert "current_schema_hash_mismatch" in result["rollback"]["findings"]
-    assert artifact.patch_status == "selector_patch_promoted"
-    assert crawler.field_schema_json["selector_version"] == "manual-edit-after-patch"
-
-
-def test_rollback_selector_drift_selector_patch_artifact_blocks_missing_private_snapshot() -> None:
-    service = GeneratedSiteCrawlerService()
-    crawler = _active_payload_crawler(
-        field_schema_json={
-            "schema_version": "schema-v2",
-            "selector_version": "selector-v3",
-            "fields": [{"name": "body", "selector": "main.article > p"}],
-            "selectors": {"body": "main.article > p"},
-        }
-    )
-    artifact = GeneratedSiteCrawlerSelectorPatchArtifact(
-        id=1008,
-        patch_artifact_key="a" * 64,
-        materialization_request_id=992,
-        proposal_id=980,
-        approval_id=950,
-        trial_id=901,
-        request_id=755,
-        site_crawler_id=41,
-        generated_run_id=30,
-        script_id=12,
-        patch_status="selector_patch_applied_to_crawler_schema",
-        materialization_kind="generated_spec_selector_materialization",
-        patch_storage_key="selector-patches/crawler-41/request-1008/patch.json",
-        patch_digest="sha256:" + ("3" * 64),
-        patch_size_bytes=128,
-        patch_content_type="application/json",
-        patch_schema_version="generated-site-crawler-selector-patch-v1",
-        field_name_hash_prefix=hashlib.sha256(b"body").hexdigest()[:16],
-        selector_hash_prefix=hashlib.sha256(b"main").hexdigest()[:16],
-        patch_json={},
-        verification_status="verified_selector_patch_artifact",
-        application_status="applied_selector_patch_to_crawler_schema",
-        application_json={
-            "application_status": "applied_selector_patch_to_crawler_schema",
-            "updated_schema_hash_prefix": generated_site_crawlers_module._schema_hash_prefix(crawler.field_schema_json),
-        },
-    )
-    db = _PayloadDb(
-        crawler=crawler,
-        run=_generated_run(),
-        existing_selector_patch_artifacts=[artifact],
-    )
-
-    result = service.rollback_selector_drift_selector_patch_artifact(
-        db,
-        patch_artifact_id=1008,
-        reviewer_id="selector-reviewer@example.test",
-    )
-
-    assert result["rollback_status"] == "blocked_selector_patch_rollback"
-    assert "private_previous_schema_snapshot_missing" in result["rollback"]["findings"]
-    assert artifact.patch_status == "selector_patch_applied_to_crawler_schema"
-    assert crawler.field_schema_json["selector_version"] == "selector-v3"
-
-
-def test_selector_patch_health_rollback_controller_recommends_on_critical_quality_alert() -> None:
-    service = GeneratedSiteCrawlerService()
-    previous_schema = {
-        "schema_version": "schema-v2",
-        "selector_version": "selector-v1",
-        "fields": [{"name": "body", "selector": "article"}],
-        "selectors": {"body": "article"},
-    }
-    applied_schema = {
-        "schema_version": "schema-v2",
-        "selector_version": "selector-v3",
-        "fields": [{"name": "body", "selector": "main.article > p"}],
-        "selectors": {"body": "main.article > p"},
-    }
-    crawler = _active_payload_crawler(
-        field_schema_json=applied_schema,
-        quality_slo_json={"max_template_noise_ratio": 0.25},
-    )
-    artifact = GeneratedSiteCrawlerSelectorPatchArtifact(
-        id=1009,
-        patch_artifact_key="b" * 64,
-        materialization_request_id=992,
-        proposal_id=980,
-        approval_id=950,
-        trial_id=901,
-        request_id=755,
-        site_crawler_id=41,
-        generated_run_id=30,
-        script_id=12,
-        patch_status="selector_patch_promoted",
-        materialization_kind="generated_spec_selector_materialization",
-        patch_storage_key="selector-patches/crawler-41/request-1009/patch.json",
-        patch_digest="sha256:" + ("4" * 64),
-        patch_size_bytes=128,
-        patch_content_type="application/json",
-        patch_schema_version="generated-site-crawler-selector-patch-v1",
-        field_name_hash_prefix=hashlib.sha256(b"body").hexdigest()[:16],
-        selector_hash_prefix=hashlib.sha256(b"main").hexdigest()[:16],
-        patch_json={},
-        verification_status="verified_selector_patch_artifact",
-        application_status="applied_selector_patch_to_crawler_schema",
-        application_json={
-            "application_status": "applied_selector_patch_to_crawler_schema",
-            "updated_schema_hash_prefix": generated_site_crawlers_module._schema_hash_prefix(applied_schema),
-            "rollback_private_json": {
-                "previous_field_schema_json": previous_schema,
-                "previous_schema_hash_prefix": generated_site_crawlers_module._schema_hash_prefix(previous_schema),
-            },
-        },
-    )
-    rejected_payloads = []
-    for index in range(3):
-        row = GeneratedSiteCrawlerPayload(
-            id=730 + index,
-            site_crawler_id=41,
-            generated_run_id=30,
-            script_id=12,
-            idempotency_key=f"health-rollback-rejected-{index}",
-            payload_storage_key=None,
-            payload_digest="sha256:" + (str(index + 4) * 64),
-            payload_size_bytes=120,
-            payload_content_type="application/json",
-            payload_kind="ai_useful_payload",
-            payload_role="primary",
-            payload_storage_backend="artifact_storage",
-            payload_hash_algorithm="sha256",
-            storage_decision="rejected",
-            decision_reason="payload_size_exceeds_policy",
-            template_noise_ratio=0.6,
-            schema_version="schema-v1",
-            selector_version=None,
-            storage_policy_json=crawler.storage_policy_json,
-        )
-        row.created_at = datetime(2026, 5, 24, 10, index, tzinfo=UTC)
-        rejected_payloads.append(row)
-    db = _PayloadDb(
-        crawler=crawler,
-        run=_generated_run(),
-        existing_payloads=rejected_payloads,
-        existing_selector_patch_artifacts=[artifact],
-    )
-
-    result = service.selector_patch_health_rollback_controller(
-        db,
-        crawler_id=41,
-        apply=False,
-        limit=10,
-        min_payload_count=3,
-    )
-
-    assert result["profile"] == "generated-site-crawler-selector-drift-selector-patch-health-rollback-controller-v1"
-    assert result["quality_alert_status"] == "critical"
-    assert result["controller_decision"] == "rollback_recommended"
-    assert artifact.patch_status == "selector_patch_promoted"
-    assert crawler.field_schema_json["selector_version"] == "selector-v3"
-    dumped = json.dumps(result)
-    assert "main.article > p" not in dumped
-    assert "article" not in dumped
-    assert "selector-patches/crawler-41/request-1009/patch.json" not in dumped
-    assert result["controller_policy"]["explicit_apply_required"] is True
-
-
-def test_selector_patch_health_rollback_controller_applies_hash_guarded_rollback() -> None:
-    service = GeneratedSiteCrawlerService()
-    previous_schema = {
-        "schema_version": "schema-v2",
-        "selector_version": "selector-v1",
-        "fields": [{"name": "body", "selector": "article"}],
-        "selectors": {"body": "article"},
-    }
-    applied_schema = {
-        "schema_version": "schema-v2",
-        "selector_version": "selector-v3",
-        "fields": [{"name": "body", "selector": "main.article > p"}],
-        "selectors": {"body": "main.article > p"},
-    }
-    crawler = _active_payload_crawler(
-        field_schema_json=applied_schema,
-        quality_slo_json={"max_template_noise_ratio": 0.25},
-    )
-    artifact = GeneratedSiteCrawlerSelectorPatchArtifact(
-        id=1010,
-        patch_artifact_key="c" * 64,
-        materialization_request_id=992,
-        proposal_id=980,
-        approval_id=950,
-        trial_id=901,
-        request_id=755,
-        site_crawler_id=41,
-        generated_run_id=30,
-        script_id=12,
-        patch_status="selector_patch_promoted",
-        materialization_kind="generated_spec_selector_materialization",
-        patch_storage_key="selector-patches/crawler-41/request-1010/patch.json",
-        patch_digest="sha256:" + ("5" * 64),
-        patch_size_bytes=128,
-        patch_content_type="application/json",
-        patch_schema_version="generated-site-crawler-selector-patch-v1",
-        field_name_hash_prefix=hashlib.sha256(b"body").hexdigest()[:16],
-        selector_hash_prefix=hashlib.sha256(b"main").hexdigest()[:16],
-        patch_json={},
-        verification_status="verified_selector_patch_artifact",
-        application_status="applied_selector_patch_to_crawler_schema",
-        application_json={
-            "application_status": "applied_selector_patch_to_crawler_schema",
-            "updated_schema_hash_prefix": generated_site_crawlers_module._schema_hash_prefix(applied_schema),
-            "rollback_private_json": {
-                "previous_field_schema_json": previous_schema,
-                "previous_schema_hash_prefix": generated_site_crawlers_module._schema_hash_prefix(previous_schema),
-            },
-        },
-    )
-    rejected_payloads = []
-    for index in range(3):
-        row = GeneratedSiteCrawlerPayload(
-            id=740 + index,
-            site_crawler_id=41,
-            generated_run_id=30,
-            script_id=12,
-            idempotency_key=f"health-rollback-apply-{index}",
-            payload_storage_key=None,
-            payload_digest="sha256:" + (str(index + 6) * 64),
-            payload_size_bytes=120,
-            payload_content_type="application/json",
-            payload_kind="ai_useful_payload",
-            payload_role="primary",
-            payload_storage_backend="artifact_storage",
-            payload_hash_algorithm="sha256",
-            storage_decision="rejected",
-            decision_reason="payload_size_exceeds_policy",
-            template_noise_ratio=0.6,
-            schema_version="schema-v1",
-            selector_version=None,
-            storage_policy_json=crawler.storage_policy_json,
-        )
-        row.created_at = datetime(2026, 5, 24, 11, index, tzinfo=UTC)
-        rejected_payloads.append(row)
-    db = _PayloadDb(
-        crawler=crawler,
-        run=_generated_run(),
-        existing_payloads=rejected_payloads,
-        existing_selector_patch_artifacts=[artifact],
-    )
-
-    result = service.selector_patch_health_rollback_controller(
-        db,
-        crawler_id=41,
-        apply=True,
-        limit=10,
-        min_payload_count=3,
-    )
-
-    assert result["controller_decision"] == "rollback_applied"
-    assert result["rollback"]["rollback_status"] == "rolled_back_selector_patch"
-    assert artifact.patch_status == "selector_patch_rolled_back"
-    assert artifact.rollback_status == "rolled_back_selector_patch"
-    assert crawler.field_schema_json["selector_version"] == "selector-v1"
-    assert crawler.field_schema_json["selectors"]["body"] == "article"
-    dumped = json.dumps(result)
-    assert "main.article > p" not in dumped
-    assert "selector-patches/crawler-41/request-1010/patch.json" not in dumped
-    assert result["controller_policy"]["crawler_field_schema_restored"] is True
-
-
-def test_post_apply_trial_selector_drift_selector_patch_artifact_passes_schema_trial(monkeypatch) -> None:
-    service = GeneratedSiteCrawlerService()
-    field_hash = hashlib.sha256(b"body").hexdigest()[:16]
-    selector_hash = hashlib.sha256(b"main").hexdigest()[:16]
-    patch_payload = {
-        "profile": "generated-site-crawler-selector-patch-v1",
-        "field_name_hash_prefix": field_hash,
-        "selector_hash_prefix": selector_hash,
-        "operations": [
-            {
-                "op": "replace_selector",
-                "field_name": "body",
-                "field_name_hash_prefix": field_hash,
-                "selector": "main.article > p",
-            }
-        ],
-    }
-    patch_bytes = json.dumps(patch_payload, sort_keys=True).encode("utf-8")
-    storage = _FakePayloadStorage()
-    storage.objects["selector-patches/crawler-41/request-998/patch.json"] = patch_bytes
-    monkeypatch.setattr(generated_site_crawlers_module, "build_artifact_storage", lambda: storage)
-    crawler = _active_payload_crawler(
-        field_schema_json={
-            "schema_version": "schema-v2",
-            "selector_version": "selector-v3",
-            "fields": [{"name": "body", "selector": "main.article > p"}],
-            "selectors": {"body": "main.article > p"},
-        }
-    )
-    artifact = GeneratedSiteCrawlerSelectorPatchArtifact(
-        id=998,
-        patch_artifact_key="z" * 64,
-        materialization_request_id=992,
-        proposal_id=980,
-        approval_id=950,
-        trial_id=901,
-        request_id=755,
-        site_crawler_id=41,
-        generated_run_id=30,
-        script_id=12,
-        patch_status="selector_patch_applied_to_crawler_schema",
-        materialization_kind="generated_spec_selector_materialization",
-        patch_storage_key="selector-patches/crawler-41/request-998/patch.json",
-        patch_digest="sha256:" + hashlib.sha256(patch_bytes).hexdigest(),
-        patch_size_bytes=len(patch_bytes),
-        patch_content_type="application/json",
-        patch_schema_version="generated-site-crawler-selector-patch-v1",
-        field_name_hash_prefix=field_hash,
-        selector_hash_prefix=selector_hash,
-        patch_json={},
-        verification_status="verified_selector_patch_artifact",
-        application_status="applied_selector_patch_to_crawler_schema",
-    )
-    db = _PayloadDb(
-        crawler=crawler,
-        run=_generated_run(),
-        existing_selector_patch_artifacts=[artifact],
-    )
-
-    result = service.post_apply_trial_selector_drift_selector_patch_artifact(
+    schema_trial = service.post_apply_trial_selector_drift_selector_patch_artifact(
         db,
         patch_artifact_id=998,
         max_patch_bytes=4096,
     )
-
-    assert result["profile"] == "generated-site-crawler-selector-drift-selector-patch-post-apply-trial-v1"
-    assert result["post_apply_trial_status"] == "post_apply_schema_trial_passed"
-    assert result["post_apply_trial"]["checked_operation_count"] == 1
-    assert result["post_apply_trial"]["matched_operation_count"] == 1
-    assert artifact.post_apply_trial_status == "post_apply_schema_trial_passed"
-    dumped = json.dumps(result)
-    assert "main.article > p" not in dumped
-    assert "selector-patches/crawler-41/request-998/patch.json" not in dumped
-    assert result["trial_policy"]["source_dom_trial_run"] is False
-
-
-def test_post_apply_trial_selector_drift_selector_patch_artifact_blocks_unapplied_patch(monkeypatch) -> None:
-    service = GeneratedSiteCrawlerService()
-    field_hash = hashlib.sha256(b"body").hexdigest()[:16]
-    selector_hash = hashlib.sha256(b"main").hexdigest()[:16]
-    storage = _FakePayloadStorage()
-    storage.objects["selector-patches/crawler-41/request-999/patch.json"] = b"{}"
-    monkeypatch.setattr(generated_site_crawlers_module, "build_artifact_storage", lambda: storage)
-    artifact = GeneratedSiteCrawlerSelectorPatchArtifact(
-        id=999,
-        patch_artifact_key="1" * 64,
-        materialization_request_id=993,
-        proposal_id=981,
-        approval_id=951,
-        trial_id=902,
-        request_id=756,
-        site_crawler_id=41,
-        generated_run_id=30,
-        script_id=12,
-        patch_status="selector_patch_artifact_verified",
-        materialization_kind="manual_selector_materialization",
-        patch_storage_key="selector-patches/crawler-41/request-999/patch.json",
-        patch_digest="sha256:" + hashlib.sha256(b"{}").hexdigest(),
-        patch_size_bytes=2,
-        patch_content_type="application/json",
-        patch_schema_version="generated-site-crawler-selector-patch-v1",
-        field_name_hash_prefix=field_hash,
-        selector_hash_prefix=selector_hash,
-        patch_json={},
-        verification_status="verified_selector_patch_artifact",
-        application_status="not_applied",
-    )
-    db = _PayloadDb(
-        crawler=_active_payload_crawler(),
-        run=_generated_run(),
-        existing_selector_patch_artifacts=[artifact],
-    )
-
-    result = service.post_apply_trial_selector_drift_selector_patch_artifact(
+    source_trial = service.post_apply_source_trial_selector_drift_selector_patch_artifact(
         db,
         patch_artifact_id=999,
-        max_patch_bytes=4096,
-    )
-
-    assert result["post_apply_trial_status"] == "blocked_selector_patch_not_applied"
-    assert "selector_patch_not_applied" in result["post_apply_trial"]["findings"]
-
-
-def test_post_apply_source_trial_selector_drift_selector_patch_artifact_reads_source_dom(monkeypatch) -> None:
-    service = GeneratedSiteCrawlerService()
-    field_hash = hashlib.sha256(b"body").hexdigest()[:16]
-    selector_text = "main.article"
-    selector_hash = hashlib.sha256(selector_text.encode("utf-8")).hexdigest()[:16]
-    patch_payload = {
-        "profile": "generated-site-crawler-selector-patch-v1",
-        "field_name_hash_prefix": field_hash,
-        "selector_hash_prefix": selector_hash,
-        "operations": [
-            {
-                "op": "replace_selector",
-                "field_name": "body",
-                "field_name_hash_prefix": field_hash,
-                "selector": selector_text,
-            }
-        ],
-    }
-    patch_bytes = json.dumps(patch_payload, sort_keys=True).encode("utf-8")
-    source_bytes = b"<html><body><main class=\"article\"><p>Useful body text.</p></main></body></html>"
-    storage = _FakePayloadStorage()
-    storage.objects["selector-patches/crawler-41/request-1000/patch.json"] = patch_bytes
-    storage.objects["get-artifacts/selector-source.html"] = source_bytes
-    monkeypatch.setattr(generated_site_crawlers_module, "build_artifact_storage", lambda: storage)
-    crawler = _active_payload_crawler(
-        field_schema_json={
-            "schema_version": "schema-v2",
-            "selector_version": "selector-v3",
-            "fields": [{"name": "body", "selector": selector_text}],
-            "selectors": {"body": selector_text},
-        }
-    )
-    artifact = GeneratedSiteCrawlerSelectorPatchArtifact(
-        id=1000,
-        patch_artifact_key="2" * 64,
-        materialization_request_id=992,
-        proposal_id=980,
-        approval_id=950,
-        trial_id=901,
-        request_id=755,
-        site_crawler_id=41,
-        generated_run_id=30,
-        script_id=12,
-        patch_status="selector_patch_applied_to_crawler_schema",
-        materialization_kind="generated_spec_selector_materialization",
-        patch_storage_key="selector-patches/crawler-41/request-1000/patch.json",
-        patch_digest="sha256:" + hashlib.sha256(patch_bytes).hexdigest(),
-        patch_size_bytes=len(patch_bytes),
-        patch_content_type="application/json",
-        patch_schema_version="generated-site-crawler-selector-patch-v1",
-        field_name_hash_prefix=field_hash,
-        selector_hash_prefix=selector_hash,
-        patch_json={},
-        verification_status="verified_selector_patch_artifact",
-        application_status="applied_selector_patch_to_crawler_schema",
-        post_apply_trial_status="post_apply_schema_trial_passed",
-    )
-    payload = GeneratedSiteCrawlerPayload(
-        id=722,
-        site_crawler_id=41,
-        generated_run_id=30,
-        script_id=12,
-        idempotency_key="source-trial-one",
-        payload_storage_key="generated-site-crawler-payloads/crawler-41/aa/source-trial.json",
-        payload_digest="sha256:" + ("a" * 64),
-        payload_size_bytes=100,
-        payload_content_type="application/json",
-        payload_kind="ai_useful_payload",
-        payload_role="primary",
-        payload_storage_backend="artifact_storage",
-        payload_hash_algorithm="sha256",
-        storage_decision="stored",
-        decision_reason="stored_single_primary_payload",
-        source_capture_kind="get",
-        source_capture_id=9101,
-        storage_policy_json=crawler.storage_policy_json,
-    )
-    source_artifact = GetArtifact(
-        id=9101,
-        storage_path="get-artifacts/selector-source.html",
-        content_hash=hashlib.sha256(source_bytes).hexdigest(),
-        size_bytes=len(source_bytes),
-    )
-    db = _PayloadDb(
-        crawler=crawler,
-        run=_generated_run(),
-        existing_payloads=[payload],
-        existing_selector_patch_artifacts=[artifact],
-        get_artifacts=[source_artifact],
-    )
-
-    result = service.post_apply_source_trial_selector_drift_selector_patch_artifact(
-        db,
-        patch_artifact_id=1000,
-        limit=5,
+        limit=10,
         max_source_bytes=4096,
         max_patch_bytes=4096,
         min_success_rate=0.8,
     )
-
-    assert result["profile"] == "generated-site-crawler-selector-drift-selector-patch-post-apply-source-trial-v1"
-    assert result["post_apply_source_trial_status"] == "post_apply_source_dom_trial_passed"
-    assert result["post_apply_source_trial"]["source_evidence"]["source_artifact_read_count"] == 1
-    assert result["post_apply_source_trial"]["candidate_profiles"][0]["candidate_success_rate"] == 1.0
-    assert artifact.post_apply_source_trial_status == "post_apply_source_dom_trial_passed"
-    dumped = json.dumps(result)
-    assert selector_text not in dumped
-    assert "Useful body text" not in dumped
-    assert "get-artifacts/selector-source.html" not in dumped
-    assert result["trial_policy"]["source_dom_trial_run"] is True
-    assert result["trial_policy"]["live_payload_trial_run"] is False
-
-
-def test_post_apply_source_trial_selector_drift_selector_patch_artifact_blocks_schema_trial_failure(monkeypatch) -> None:
-    service = GeneratedSiteCrawlerService()
-    field_hash = hashlib.sha256(b"body").hexdigest()[:16]
-    selector_hash = hashlib.sha256(b"main").hexdigest()[:16]
-    storage = _FakePayloadStorage()
-    storage.objects["selector-patches/crawler-41/request-1001/patch.json"] = b"{}"
-    monkeypatch.setattr(generated_site_crawlers_module, "build_artifact_storage", lambda: storage)
-    artifact = GeneratedSiteCrawlerSelectorPatchArtifact(
-        id=1001,
-        patch_artifact_key="3" * 64,
-        materialization_request_id=992,
-        proposal_id=980,
-        approval_id=950,
-        trial_id=901,
-        request_id=755,
-        site_crawler_id=41,
-        generated_run_id=30,
-        script_id=12,
-        patch_status="selector_patch_applied_to_crawler_schema",
-        materialization_kind="generated_spec_selector_materialization",
-        patch_storage_key="selector-patches/crawler-41/request-1001/patch.json",
-        patch_digest="sha256:" + hashlib.sha256(b"{}").hexdigest(),
-        patch_size_bytes=2,
-        patch_content_type="application/json",
-        patch_schema_version="generated-site-crawler-selector-patch-v1",
-        field_name_hash_prefix=field_hash,
-        selector_hash_prefix=selector_hash,
-        patch_json={},
-        verification_status="verified_selector_patch_artifact",
-        application_status="applied_selector_patch_to_crawler_schema",
-        post_apply_trial_status="post_apply_schema_trial_failed",
-    )
-    db = _PayloadDb(
-        crawler=_active_payload_crawler(),
-        run=_generated_run(),
-        existing_selector_patch_artifacts=[artifact],
-    )
-
-    result = service.post_apply_source_trial_selector_drift_selector_patch_artifact(
+    live_trial = service.post_apply_live_payload_trial_selector_drift_selector_patch_artifact(
         db,
         patch_artifact_id=1001,
-        max_source_bytes=4096,
-        max_patch_bytes=4096,
-    )
-
-    assert result["post_apply_source_trial_status"] == "blocked_schema_post_apply_trial_not_passed"
-    assert "schema_post_apply_trial_not_passed" in result["post_apply_source_trial"]["findings"]
-    assert artifact.post_apply_source_trial_status == "blocked_schema_post_apply_trial_not_passed"
-
-
-def test_post_apply_live_payload_trial_selector_drift_selector_patch_artifact_dry_runs_extraction(monkeypatch) -> None:
-    service = GeneratedSiteCrawlerService()
-    field_hash = hashlib.sha256(b"body").hexdigest()[:16]
-    selector_hash = hashlib.sha256(b"main").hexdigest()[:16]
-    source_bytes = (
-        b"<html><body><article>"
-        b"<h1 class=\"headline\">Schema title</h1>"
-        b"<p data-role=\"summary\">Precise summary text.</p>"
-        b"</article></body></html>"
-    )
-    storage = _FakePayloadStorage()
-    storage.objects["get-artifacts/live-payload-source.html"] = source_bytes
-    monkeypatch.setattr(generated_site_crawlers_module, "build_artifact_storage", lambda: storage)
-    crawler = _active_payload_crawler(
-        field_schema_json={
-            "schema_version": "schema-v2",
-            "selector_version": "selector-v3",
-            "fields": [
-                {"name": "title", "selector": "h1.headline"},
-                {"name": "summary", "selector": "p[data-role=summary]"},
-            ],
-        }
-    )
-    artifact = GeneratedSiteCrawlerSelectorPatchArtifact(
-        id=1002,
-        patch_artifact_key="4" * 64,
-        materialization_request_id=992,
-        proposal_id=980,
-        approval_id=950,
-        trial_id=901,
-        request_id=755,
-        site_crawler_id=41,
-        generated_run_id=30,
-        script_id=12,
-        patch_status="selector_patch_applied_to_crawler_schema",
-        materialization_kind="generated_spec_selector_materialization",
-        patch_storage_key="selector-patches/crawler-41/request-1002/patch.json",
-        patch_digest="sha256:" + ("c" * 64),
-        patch_size_bytes=128,
-        patch_content_type="application/json",
-        patch_schema_version="generated-site-crawler-selector-patch-v1",
-        field_name_hash_prefix=field_hash,
-        selector_hash_prefix=selector_hash,
-        patch_json={},
-        verification_status="verified_selector_patch_artifact",
-        application_status="applied_selector_patch_to_crawler_schema",
-        post_apply_trial_status="post_apply_schema_trial_passed",
-        post_apply_source_trial_status="post_apply_source_dom_trial_passed",
-    )
-    payload = GeneratedSiteCrawlerPayload(
-        id=723,
-        site_crawler_id=41,
-        generated_run_id=30,
-        script_id=12,
-        idempotency_key="live-trial-one",
-        payload_storage_key="generated-site-crawler-payloads/crawler-41/aa/live-trial.json",
-        payload_digest="sha256:" + ("d" * 64),
-        payload_size_bytes=100,
-        payload_content_type="application/json",
-        payload_kind="ai_useful_payload",
-        payload_role="primary",
-        payload_storage_backend="artifact_storage",
-        payload_hash_algorithm="sha256",
-        storage_decision="stored",
-        decision_reason="stored_single_primary_payload",
-        source_capture_kind="get",
-        source_capture_id=9102,
-        storage_policy_json=crawler.storage_policy_json,
-    )
-    source_artifact = GetArtifact(
-        id=9102,
-        storage_path="get-artifacts/live-payload-source.html",
-        content_hash=hashlib.sha256(source_bytes).hexdigest(),
-        size_bytes=len(source_bytes),
-    )
-    db = _PayloadDb(
-        crawler=crawler,
-        run=_generated_run(),
-        existing_payloads=[payload],
-        existing_selector_patch_artifacts=[artifact],
-        get_artifacts=[source_artifact],
-    )
-
-    result = service.post_apply_live_payload_trial_selector_drift_selector_patch_artifact(
-        db,
-        patch_artifact_id=1002,
-        limit=5,
+        limit=10,
         max_source_bytes=4096,
         max_text_chars=2048,
         min_field_coverage_ratio=0.8,
     )
-
-    assert result["profile"] == "generated-site-crawler-selector-drift-selector-patch-post-apply-live-payload-trial-v1"
-    assert result["post_apply_live_trial_status"] == "post_apply_live_payload_trial_passed"
-    trial = result["post_apply_live_trial"]
-    assert trial["source_artifact_read_count"] == 1
-    assert trial["extracted_payload_count"] == 1
-    assert trial["field_count_total"] == 2
-    assert trial["matched_field_count_total"] == 2
-    assert trial["min_field_coverage_ratio_observed"] == 1.0
-    assert trial["payload_writer_called"] is False
-    assert artifact.post_apply_live_trial_status == "post_apply_live_payload_trial_passed"
-    dumped = json.dumps(result)
-    assert "Schema title" not in dumped
-    assert "Precise summary text." not in dumped
-    assert "h1.headline" not in dumped
-    assert "get-artifacts/live-payload-source.html" not in dumped
-    assert result["trial_policy"]["payload_writer_called"] is False
-
-
-def test_post_apply_live_payload_trial_selector_drift_selector_patch_artifact_blocks_source_trial_failure() -> None:
-    service = GeneratedSiteCrawlerService()
-    field_hash = hashlib.sha256(b"body").hexdigest()[:16]
-    selector_hash = hashlib.sha256(b"main").hexdigest()[:16]
-    artifact = GeneratedSiteCrawlerSelectorPatchArtifact(
-        id=1003,
-        patch_artifact_key="5" * 64,
-        materialization_request_id=992,
-        proposal_id=980,
-        approval_id=950,
-        trial_id=901,
-        request_id=755,
-        site_crawler_id=41,
-        generated_run_id=30,
-        script_id=12,
-        patch_status="selector_patch_applied_to_crawler_schema",
-        materialization_kind="generated_spec_selector_materialization",
-        patch_storage_key="selector-patches/crawler-41/request-1003/patch.json",
-        patch_digest="sha256:" + ("e" * 64),
-        patch_size_bytes=128,
-        patch_content_type="application/json",
-        patch_schema_version="generated-site-crawler-selector-patch-v1",
-        field_name_hash_prefix=field_hash,
-        selector_hash_prefix=selector_hash,
-        patch_json={},
-        verification_status="verified_selector_patch_artifact",
-        application_status="applied_selector_patch_to_crawler_schema",
-        post_apply_trial_status="post_apply_schema_trial_passed",
-        post_apply_source_trial_status="post_apply_source_dom_trial_failed",
-    )
-    db = _PayloadDb(
-        crawler=_active_payload_crawler(),
-        run=_generated_run(),
-        existing_selector_patch_artifacts=[artifact],
-    )
-
-    result = service.post_apply_live_payload_trial_selector_drift_selector_patch_artifact(
-        db,
-        patch_artifact_id=1003,
-        max_source_bytes=4096,
-        max_text_chars=2048,
-    )
-
-    assert result["post_apply_live_trial_status"] == "blocked_source_dom_post_apply_trial_not_passed"
-    assert "source_dom_post_apply_trial_not_passed" in result["post_apply_live_trial"]["findings"]
-    assert artifact.post_apply_live_trial_status == "blocked_source_dom_post_apply_trial_not_passed"
-
-
-def test_review_selector_drift_selector_patch_promotion_approves_after_live_trial() -> None:
-    service = GeneratedSiteCrawlerService()
-    field_hash = hashlib.sha256(b"body").hexdigest()[:16]
-    selector_hash = hashlib.sha256(b"main").hexdigest()[:16]
-    artifact = GeneratedSiteCrawlerSelectorPatchArtifact(
-        id=1004,
-        patch_artifact_key="6" * 64,
-        materialization_request_id=992,
-        proposal_id=980,
-        approval_id=950,
-        trial_id=901,
-        request_id=755,
-        site_crawler_id=41,
-        generated_run_id=30,
-        script_id=12,
-        patch_status="selector_patch_applied_to_crawler_schema",
-        materialization_kind="generated_spec_selector_materialization",
-        patch_storage_key="selector-patches/crawler-41/request-1004/patch.json",
-        patch_digest="sha256:" + ("f" * 64),
-        patch_size_bytes=128,
-        patch_content_type="application/json",
-        patch_schema_version="generated-site-crawler-selector-patch-v1",
-        field_name_hash_prefix=field_hash,
-        selector_hash_prefix=selector_hash,
-        patch_json={},
-        verification_status="verified_selector_patch_artifact",
-        application_status="applied_selector_patch_to_crawler_schema",
-        post_apply_trial_status="post_apply_schema_trial_passed",
-        post_apply_source_trial_status="post_apply_source_dom_trial_passed",
-        post_apply_live_trial_status="post_apply_live_payload_trial_passed",
-    )
-    db = _PayloadDb(
-        crawler=_active_payload_crawler(),
-        run=_generated_run(),
-        existing_selector_patch_artifacts=[artifact],
-    )
-
-    result = service.review_selector_drift_selector_patch_promotion(
+    promotion = service.review_selector_drift_selector_patch_promotion(
         db,
         patch_artifact_id=1004,
         decision="approve",
-        reviewer_id="selector-reviewer@example.test",
-        review_note="safe to promote selector patch",
+        reviewer_id="operator@example.test",
+        review_note="ready",
+    )
+    rollback = service.rollback_selector_drift_selector_patch_artifact(
+        db,
+        patch_artifact_id=1006,
+        reviewer_id="operator@example.test",
+        rollback_reason="quality regression",
     )
 
-    assert result["profile"] == "generated-site-crawler-selector-drift-selector-patch-promotion-review-v1"
-    assert result["promotion_status"] == "approved_for_selector_patch_promotion"
-    assert artifact.patch_status == "selector_patch_promoted"
-    assert artifact.promotion_status == "approved_for_selector_patch_promotion"
-    assert artifact.promotion_json["selector_patch_promoted"] is True
-    dumped = json.dumps(result)
-    assert "selector-reviewer@example.test" not in dumped
-    assert "safe to promote" not in dumped
-    assert result["promotion_policy"]["reviewer_id_returned"] is False
-    assert result["promotion_policy"]["review_note_returned"] is False
+    assert verified["verification_status"] == "skipped_removed_ledger"
+    assert verified["verification_policy"]["patch_artifact_body_read"] is False
+    assert applied["application_status"] == "skipped_removed_ledger"
+    assert applied["application_policy"]["crawler_field_schema_updated"] is False
+    assert schema_trial["post_apply_trial_status"] == "skipped_removed_ledger"
+    assert source_trial["post_apply_source_trial_status"] == "skipped_removed_ledger"
+    assert live_trial["post_apply_live_trial_status"] == "skipped_removed_ledger"
+    assert promotion["promotion_status"] == "not_persisted_removed_ledger"
+    assert rollback["rollback_status"] == "skipped_removed_ledger"
+    for result in (verified, applied, schema_trial, source_trial, live_trial, promotion, rollback):
+        assert result["source"] == "removed_generated_site_crawler_selector_patch_artifact_ledger"
+        assert result["ledger_table"] is None
+        assert result["removed_table"] == "generated_site_crawler_selector_patch_artifacts"
+        assert result["removed_ledger_table_query"] is False
+        assert result["patch_artifact_profile"] is None
+        assert "generated_site_crawler_selector_patch_artifact_ledger_removed" in result["limitations"]
+    assert db.added == []
+    assert db.committed is False
 
 
-def test_review_selector_drift_selector_patch_promotion_blocks_without_live_trial() -> None:
+def test_selector_patch_profile_and_rollout_controllers_return_removed_ledger_for_fake_session() -> None:
     service = GeneratedSiteCrawlerService()
-    field_hash = hashlib.sha256(b"body").hexdigest()[:16]
-    selector_hash = hashlib.sha256(b"main").hexdigest()[:16]
-    artifact = GeneratedSiteCrawlerSelectorPatchArtifact(
-        id=1005,
-        patch_artifact_key="7" * 64,
-        materialization_request_id=992,
-        proposal_id=980,
-        approval_id=950,
-        trial_id=901,
-        request_id=755,
-        site_crawler_id=41,
-        generated_run_id=30,
-        script_id=12,
-        patch_status="selector_patch_applied_to_crawler_schema",
-        materialization_kind="generated_spec_selector_materialization",
-        patch_storage_key="selector-patches/crawler-41/request-1005/patch.json",
-        patch_digest="sha256:" + ("1" * 64),
-        patch_size_bytes=128,
-        patch_content_type="application/json",
-        patch_schema_version="generated-site-crawler-selector-patch-v1",
-        field_name_hash_prefix=field_hash,
-        selector_hash_prefix=selector_hash,
-        patch_json={},
-        verification_status="verified_selector_patch_artifact",
-        application_status="applied_selector_patch_to_crawler_schema",
-        post_apply_live_trial_status="post_apply_live_payload_trial_failed",
-    )
     db = _PayloadDb(
         crawler=_active_payload_crawler(),
         run=_generated_run(),
-        existing_selector_patch_artifacts=[artifact],
     )
 
-    result = service.review_selector_drift_selector_patch_promotion(
-        db,
-        patch_artifact_id=1005,
-        decision="approve",
-        reviewer_id="selector-reviewer@example.test",
-    )
-
-    assert result["promotion_status"] == "blocked_live_payload_trial_not_passed"
-    assert artifact.patch_status == "selector_patch_applied_to_crawler_schema"
-    assert "live_payload_trial_not_passed" in result["promotion"]["findings"]
-
-
-def test_selector_patch_post_apply_promotion_and_rollback_skip_removed_ledger_for_real_session(monkeypatch) -> None:
-    service = GeneratedSiteCrawlerService()
-    storage = _FakePayloadStorage()
-    monkeypatch.setattr(generated_site_crawlers_module, "build_artifact_storage", lambda: storage)
-    engine = create_engine("sqlite+pysqlite:///:memory:", future=True)
-    factory = sessionmaker(bind=engine, future=True)
-    db = factory()
-    try:
-        schema_trial = service.post_apply_trial_selector_drift_selector_patch_artifact(
-            db,
-            patch_artifact_id=998,
-            max_patch_bytes=4096,
-        )
-
-        assert schema_trial["post_apply_trial_status"] == "skipped_removed_ledger"
-        assert schema_trial["ledger_table"] is None
-        assert schema_trial["removed_table"] == "generated_site_crawler_selector_patch_artifacts"
-        assert schema_trial["removed_ledger_table_query"] is False
-        assert schema_trial["trial_policy"]["removed_ledger_table_query"] is False
-        assert "generated_site_crawler_selector_patch_artifact_ledger_removed" in schema_trial["limitations"]
-
-        source_trial = service.post_apply_source_trial_selector_drift_selector_patch_artifact(
-            db,
-            patch_artifact_id=999,
-            limit=10,
-            max_source_bytes=4096,
-            max_patch_bytes=4096,
-            min_success_rate=0.5,
-        )
-
-        assert source_trial["post_apply_source_trial_status"] == "skipped_removed_ledger"
-        assert source_trial["ledger_table"] is None
-        assert source_trial["removed_table"] == "generated_site_crawler_selector_patch_artifacts"
-        assert source_trial["removed_ledger_table_query"] is False
-        assert source_trial["trial_policy"]["source_capture_bytes_read"] is False
-        assert source_trial["trial_policy"]["removed_ledger_table_query"] is False
-        assert "generated_site_crawler_selector_patch_artifact_ledger_removed" in source_trial["limitations"]
-
-        live_trial = service.post_apply_live_payload_trial_selector_drift_selector_patch_artifact(
-            db,
-            patch_artifact_id=1001,
-            limit=10,
-            max_source_bytes=4096,
-            max_text_chars=2048,
-            min_field_coverage_ratio=0.5,
-        )
-
-        assert live_trial["post_apply_live_trial_status"] == "skipped_removed_ledger"
-        assert live_trial["ledger_table"] is None
-        assert live_trial["removed_table"] == "generated_site_crawler_selector_patch_artifacts"
-        assert live_trial["removed_ledger_table_query"] is False
-        assert live_trial["trial_policy"]["payload_writer_called"] is False
-        assert live_trial["trial_policy"]["removed_ledger_table_query"] is False
-        assert "generated_site_crawler_selector_patch_artifact_ledger_removed" in live_trial["limitations"]
-
-        promotion = service.review_selector_drift_selector_patch_promotion(
-            db,
-            patch_artifact_id=1004,
-            decision="approve",
-            reviewer_id="selector-reviewer@example.test",
-            review_note="promote after live trial",
-        )
-
-        assert promotion["promotion_status"] == "not_persisted_removed_ledger"
-        assert promotion["ledger_table"] is None
-        assert promotion["removed_table"] == "generated_site_crawler_selector_patch_artifacts"
-        assert promotion["removed_ledger_table_query"] is False
-        assert promotion["promotion_policy"]["removed_ledger_table_query"] is False
-        assert "generated_site_crawler_selector_patch_artifact_ledger_removed" in promotion["limitations"]
-        dumped_promotion = json.dumps(promotion, sort_keys=True)
-        assert "selector-reviewer@example.test" not in dumped_promotion
-        assert "promote after live trial" not in dumped_promotion
-
-        rollback = service.rollback_selector_drift_selector_patch_artifact(
-            db,
-            patch_artifact_id=1006,
-            reviewer_id="selector-reviewer@example.test",
-            rollback_reason="post promotion regression",
-        )
-
-        assert rollback["rollback_status"] == "skipped_removed_ledger"
-        assert rollback["ledger_table"] is None
-        assert rollback["removed_table"] == "generated_site_crawler_selector_patch_artifacts"
-        assert rollback["removed_ledger_table_query"] is False
-        assert rollback["rollback_policy"]["crawler_field_schema_restored"] is False
-        assert rollback["rollback_policy"]["removed_ledger_table_query"] is False
-        assert "generated_site_crawler_selector_patch_artifact_ledger_removed" in rollback["limitations"]
-        dumped_rollback = json.dumps(rollback, sort_keys=True)
-        assert "selector-reviewer@example.test" not in dumped_rollback
-        assert "post promotion regression" not in dumped_rollback
-        assert storage.objects == {}
-        assert storage.put_calls == []
-    finally:
-        db.close()
-        engine.dispose()
-
-
-def test_selector_patch_holdout_profile_reports_ready_without_leaking_private_fields() -> None:
-    service = GeneratedSiteCrawlerService()
-    field_hash = hashlib.sha256(b"body").hexdigest()[:16]
-    selector_hash = hashlib.sha256(b"main").hexdigest()[:16]
-    applied_at = datetime(2026, 5, 24, 10, 0, tzinfo=UTC)
-    artifact = GeneratedSiteCrawlerSelectorPatchArtifact(
-        id=1007,
-        patch_artifact_key="8" * 64,
-        materialization_request_id=992,
-        proposal_id=980,
-        approval_id=950,
-        trial_id=901,
-        request_id=755,
-        site_crawler_id=41,
-        generated_run_id=30,
-        script_id=12,
-        patch_status="selector_patch_applied_to_crawler_schema",
-        materialization_kind="generated_spec_selector_materialization",
-        patch_storage_key="selector-patches/crawler-41/request-1007/patch.json",
-        patch_digest="sha256:" + ("2" * 64),
-        patch_size_bytes=128,
-        patch_content_type="application/json",
-        patch_schema_version="generated-site-crawler-selector-patch-v1",
-        field_name_hash_prefix=field_hash,
-        selector_hash_prefix=selector_hash,
-        patch_json={},
-        verification_status="verified_selector_patch_artifact",
-        application_status="applied_selector_patch_to_crawler_schema",
-        applied_at=applied_at,
-        post_apply_trial_status="post_apply_schema_trial_passed",
-        post_apply_source_trial_status="post_apply_source_dom_trial_passed",
-        post_apply_live_trial_status="post_apply_live_payload_trial_passed",
-    )
-    payloads = []
-    for index in range(3):
-        row = GeneratedSiteCrawlerPayload(
-            id=800 + index,
-            site_crawler_id=41,
-            generated_run_id=30,
-            script_id=12,
-            idempotency_key=f"holdout-{index}",
-            payload_storage_key=f"generated-site-crawler-payloads/crawler-41/private-{index}.json",
-            payload_digest="sha256:" + hashlib.sha256(f"payload-{index}".encode()).hexdigest(),
-            payload_size_bytes=100,
-            payload_content_type="application/json",
-            payload_kind="ai_useful_payload",
-            payload_role="primary",
-            payload_storage_backend="artifact_storage",
-            payload_hash_algorithm="sha256",
-            storage_decision="stored",
-            decision_reason="stored_single_primary_payload",
-            source_capture_kind="get",
-            source_capture_id=9100 + index,
-            schema_version="schema-v2",
-            selector_version="selector-v2",
-            storage_policy_json=_active_payload_crawler().storage_policy_json,
-        )
-        row.created_at = datetime(2026, 5, 24, 11 + index, 0, tzinfo=UTC)
-        payloads.append(row)
-    db = _PayloadDb(
-        crawler=_active_payload_crawler(
-            field_schema_json={"schema_version": "schema-v2", "selector_version": "selector-v2"}
-        ),
-        run=_generated_run(),
-        existing_payloads=payloads,
-        existing_selector_patch_artifacts=[artifact],
-    )
-
-    result = service.selector_patch_holdout_profile(
+    holdout = service.selector_patch_holdout_profile(
         db,
         crawler_id=41,
         limit=10,
         min_holdout_payload_count=3,
         max_rejected_payload_rate=0.2,
-    )
-
-    assert result["profile"] == "generated-site-crawler-selector-drift-selector-patch-holdout-profile-v1"
-    assert result["holdout_status"] == "holdout_ready_for_promotion_review"
-    assert result["holdout_status_counts"]["holdout_ready_for_promotion_review"] == 1
-    patch_profile = result["patch_profiles"][0]
-    assert patch_profile["holdout_payload_count"] == 3
-    assert patch_profile["storage_decision_counts"] == {"stored": 3}
-    assert patch_profile["raw_selector_returned"] is False
-    assert result["experiment_policy"]["automatic_promotion"] is False
-    dumped = json.dumps(result)
-    assert "selector-patches/crawler-41/request-1007/patch.json" not in dumped
-    assert "generated-site-crawler-payloads/crawler-41/private" not in dumped
-
-
-def test_selector_patch_holdout_profile_flags_regression_risk() -> None:
-    service = GeneratedSiteCrawlerService()
-    field_hash = hashlib.sha256(b"body").hexdigest()[:16]
-    selector_hash = hashlib.sha256(b"main").hexdigest()[:16]
-    artifact = GeneratedSiteCrawlerSelectorPatchArtifact(
-        id=1008,
-        patch_artifact_key="9" * 64,
-        materialization_request_id=992,
-        proposal_id=980,
-        approval_id=950,
-        trial_id=901,
-        request_id=755,
-        site_crawler_id=41,
         generated_run_id=30,
-        script_id=12,
-        patch_status="selector_patch_applied_to_crawler_schema",
-        materialization_kind="generated_spec_selector_materialization",
-        patch_storage_key="selector-patches/crawler-41/request-1008/patch.json",
-        patch_digest="sha256:" + ("3" * 64),
-        patch_size_bytes=128,
-        patch_content_type="application/json",
-        patch_schema_version="generated-site-crawler-selector-patch-v1",
-        field_name_hash_prefix=field_hash,
-        selector_hash_prefix=selector_hash,
-        patch_json={},
-        verification_status="verified_selector_patch_artifact",
-        application_status="applied_selector_patch_to_crawler_schema",
-        applied_at=datetime(2026, 5, 24, 10, 0, tzinfo=UTC),
-        post_apply_live_trial_status="post_apply_live_payload_trial_passed",
     )
-    payloads = []
-    for index, decision in enumerate(("stored", "rejected", "rejected")):
-        row = GeneratedSiteCrawlerPayload(
-            id=820 + index,
-            site_crawler_id=41,
-            generated_run_id=30,
-            script_id=12,
-            idempotency_key=f"holdout-risk-{index}",
-            payload_storage_key=f"generated-site-crawler-payloads/crawler-41/risk-{index}.json",
-            payload_digest="sha256:" + hashlib.sha256(f"risk-{index}".encode()).hexdigest(),
-            payload_size_bytes=100,
-            payload_content_type="application/json",
-            payload_kind="ai_useful_payload",
-            payload_role="primary",
-            payload_storage_backend="artifact_storage",
-            payload_hash_algorithm="sha256",
-            storage_decision=decision,
-            decision_reason="selector_mismatch" if decision == "rejected" else "stored_single_primary_payload",
-            source_capture_kind="get",
-            source_capture_id=9200 + index,
-            schema_version="schema-v2",
-            selector_version="selector-v2",
-            storage_policy_json=_active_payload_crawler().storage_policy_json,
-        )
-        row.created_at = datetime(2026, 5, 24, 11 + index, 0, tzinfo=UTC)
-        payloads.append(row)
-    db = _PayloadDb(
-        crawler=_active_payload_crawler(),
-        run=_generated_run(),
-        existing_payloads=payloads,
-        existing_selector_patch_artifacts=[artifact],
-    )
-
-    result = service.selector_patch_holdout_profile(
+    auto_promotion = service.selector_patch_auto_promotion_controller(
         db,
         crawler_id=41,
+        apply=True,
         limit=10,
         min_holdout_payload_count=3,
         max_rejected_payload_rate=0.2,
-    )
-
-    assert result["holdout_status"] == "holdout_regression_risk"
-    patch_profile = result["patch_profiles"][0]
-    assert patch_profile["holdout_status"] == "holdout_regression_risk"
-    assert patch_profile["selector_issue_count"] == 2
-    assert "rejected_payload_rate_above_threshold" in patch_profile["findings"]
-
-
-def test_selector_patch_auto_promotion_controller_dry_run_recommends_without_mutation() -> None:
-    service = GeneratedSiteCrawlerService()
-    field_hash = hashlib.sha256(b"body").hexdigest()[:16]
-    selector_hash = hashlib.sha256(b"main").hexdigest()[:16]
-    artifact = GeneratedSiteCrawlerSelectorPatchArtifact(
-        id=1009,
-        patch_artifact_key="a" * 64,
-        materialization_request_id=992,
-        proposal_id=980,
-        approval_id=950,
-        trial_id=901,
-        request_id=755,
-        site_crawler_id=41,
         generated_run_id=30,
-        script_id=12,
-        patch_status="selector_patch_applied_to_crawler_schema",
-        materialization_kind="generated_spec_selector_materialization",
-        patch_storage_key="selector-patches/crawler-41/request-1009/patch.json",
-        patch_digest="sha256:" + ("4" * 64),
-        patch_size_bytes=128,
-        patch_content_type="application/json",
-        patch_schema_version="generated-site-crawler-selector-patch-v1",
-        field_name_hash_prefix=field_hash,
-        selector_hash_prefix=selector_hash,
-        patch_json={},
-        verification_status="verified_selector_patch_artifact",
-        application_status="applied_selector_patch_to_crawler_schema",
-        applied_at=datetime(2026, 5, 24, 10, 0, tzinfo=UTC),
-        post_apply_live_trial_status="post_apply_live_payload_trial_passed",
     )
-    payloads = []
-    for index in range(3):
-        row = GeneratedSiteCrawlerPayload(
-            id=840 + index,
-            site_crawler_id=41,
-            generated_run_id=30,
-            script_id=12,
-            idempotency_key=f"auto-promote-dry-run-{index}",
-            payload_storage_key=f"generated-site-crawler-payloads/crawler-41/auto-dry-{index}.json",
-            payload_digest="sha256:" + hashlib.sha256(f"auto-dry-{index}".encode()).hexdigest(),
-            payload_size_bytes=100,
-            payload_content_type="application/json",
-            payload_kind="ai_useful_payload",
-            payload_role="primary",
-            payload_storage_backend="artifact_storage",
-            payload_hash_algorithm="sha256",
-            storage_decision="stored",
-            decision_reason="stored_single_primary_payload",
-            schema_version="schema-v2",
-            selector_version="selector-v2",
-            storage_policy_json=_active_payload_crawler().storage_policy_json,
-        )
-        row.created_at = datetime(2026, 5, 24, 11 + index, 0, tzinfo=UTC)
-        payloads.append(row)
-    db = _PayloadDb(
-        crawler=_active_payload_crawler(
-            field_schema_json={"schema_version": "schema-v2", "selector_version": "selector-v2"}
-        ),
-        run=_generated_run(),
-        existing_payloads=payloads,
-        existing_selector_patch_artifacts=[artifact],
-    )
-
-    result = service.selector_patch_auto_promotion_controller(
+    registry = service.selector_patch_registry_promotion_controller(
         db,
         crawler_id=41,
-        apply=False,
+        apply=True,
+        patch_artifact_id=1007,
         limit=10,
-        min_holdout_payload_count=3,
     )
-
-    assert result["profile"] == "generated-site-crawler-selector-drift-selector-patch-auto-promotion-controller-v1"
-    assert result["controller_decision"] == "promotion_recommended"
-    assert result["promoted_patch_artifact_count"] == 0
-    assert result["candidate_patch_profile"]["patch_artifact_id"] == 1009
-    assert artifact.patch_status == "selector_patch_applied_to_crawler_schema"
-    assert artifact.promotion_status is None
-    dumped = json.dumps(result)
-    assert "selector-patches/crawler-41/request-1009/patch.json" not in dumped
-    assert "generated-site-crawler-payloads/crawler-41/auto-dry" not in dumped
-
-
-def test_selector_patch_auto_promotion_controller_apply_promotes_ready_patch() -> None:
-    service = GeneratedSiteCrawlerService()
-    field_hash = hashlib.sha256(b"body").hexdigest()[:16]
-    selector_hash = hashlib.sha256(b"main").hexdigest()[:16]
-    artifact = GeneratedSiteCrawlerSelectorPatchArtifact(
-        id=1010,
-        patch_artifact_key="b" * 64,
-        materialization_request_id=992,
-        proposal_id=980,
-        approval_id=950,
-        trial_id=901,
-        request_id=755,
-        site_crawler_id=41,
-        generated_run_id=30,
-        script_id=12,
-        patch_status="selector_patch_applied_to_crawler_schema",
-        materialization_kind="generated_spec_selector_materialization",
-        patch_storage_key="selector-patches/crawler-41/request-1010/patch.json",
-        patch_digest="sha256:" + ("5" * 64),
-        patch_size_bytes=128,
-        patch_content_type="application/json",
-        patch_schema_version="generated-site-crawler-selector-patch-v1",
-        field_name_hash_prefix=field_hash,
-        selector_hash_prefix=selector_hash,
-        patch_json={},
-        verification_status="verified_selector_patch_artifact",
-        application_status="applied_selector_patch_to_crawler_schema",
-        applied_at=datetime(2026, 5, 24, 10, 0, tzinfo=UTC),
-        post_apply_live_trial_status="post_apply_live_payload_trial_passed",
+    script_activation = service.selector_patch_script_registry_activation_controller(
+        db,
+        crawler_id=41,
+        apply=True,
+        patch_artifact_id=1007,
+        limit=10,
     )
-    payloads = []
-    for index in range(3):
-        row = GeneratedSiteCrawlerPayload(
-            id=860 + index,
-            site_crawler_id=41,
-            generated_run_id=30,
-            script_id=12,
-            idempotency_key=f"auto-promote-apply-{index}",
-            payload_storage_key=f"generated-site-crawler-payloads/crawler-41/auto-apply-{index}.json",
-            payload_digest="sha256:" + hashlib.sha256(f"auto-apply-{index}".encode()).hexdigest(),
-            payload_size_bytes=100,
-            payload_content_type="application/json",
-            payload_kind="ai_useful_payload",
-            payload_role="primary",
-            payload_storage_backend="artifact_storage",
-            payload_hash_algorithm="sha256",
-            storage_decision="stored",
-            decision_reason="stored_single_primary_payload",
-            schema_version="schema-v2",
-            selector_version="selector-v2",
-            storage_policy_json=_active_payload_crawler().storage_policy_json,
-        )
-        row.created_at = datetime(2026, 5, 24, 11 + index, 0, tzinfo=UTC)
-        payloads.append(row)
-    db = _PayloadDb(
-        crawler=_active_payload_crawler(
-            field_schema_json={"schema_version": "schema-v2", "selector_version": "selector-v2"}
-        ),
-        run=_generated_run(),
-        existing_payloads=payloads,
-        existing_selector_patch_artifacts=[artifact],
+    rollout = service.selector_patch_deployment_rollout_controller(
+        db,
+        crawler_id=41,
+        apply=True,
+        patch_artifact_id=1007,
+        limit=10,
     )
-
-    result = service.selector_patch_auto_promotion_controller(
+    schedule_activation = service.selector_patch_schedule_activation_controller(
+        db,
+        crawler_id=41,
+        apply=True,
+        patch_artifact_id=1007,
+        limit=10,
+    )
+    schedule_request = service.selector_patch_schedule_request_enqueue_controller(
+        db,
+        crawler_id=41,
+        apply=True,
+        patch_artifact_id=1007,
+        limit=10,
+        now=datetime(2026, 5, 24, 12, 0, tzinfo=UTC),
+    )
+    health = service.selector_patch_health_rollback_controller(
         db,
         crawler_id=41,
         apply=True,
         limit=10,
-        min_holdout_payload_count=3,
-    )
-
-    assert result["controller_decision"] == "promotion_applied"
-    assert result["promoted_patch_artifact_count"] == 1
-    assert artifact.patch_status == "selector_patch_promoted"
-    assert artifact.promotion_status == "approved_for_selector_patch_promotion"
-    assert artifact.promotion_json["auto_promotion_controller"] is True
-    dumped = json.dumps(result)
-    assert "holdout profile met auto promotion policy" not in dumped
-    assert result["promotion_policy"]["explicit_apply_required"] is True
-
-
-def test_selector_patch_auto_promotion_controller_blocks_regression_risk() -> None:
-    service = GeneratedSiteCrawlerService()
-    artifact = GeneratedSiteCrawlerSelectorPatchArtifact(
-        id=1011,
-        patch_artifact_key="c" * 64,
-        materialization_request_id=992,
-        proposal_id=980,
-        approval_id=950,
-        trial_id=901,
-        request_id=755,
-        site_crawler_id=41,
+        min_payload_count=3,
         generated_run_id=30,
-        script_id=12,
-        patch_status="selector_patch_applied_to_crawler_schema",
-        materialization_kind="generated_spec_selector_materialization",
-        patch_storage_key="selector-patches/crawler-41/request-1011/patch.json",
-        patch_digest="sha256:" + ("6" * 64),
-        patch_size_bytes=128,
-        patch_content_type="application/json",
-        patch_schema_version="generated-site-crawler-selector-patch-v1",
-        field_name_hash_prefix=hashlib.sha256(b"body").hexdigest()[:16],
-        selector_hash_prefix=hashlib.sha256(b"main").hexdigest()[:16],
-        patch_json={},
-        verification_status="verified_selector_patch_artifact",
-        application_status="applied_selector_patch_to_crawler_schema",
-        applied_at=datetime(2026, 5, 24, 10, 0, tzinfo=UTC),
-        post_apply_live_trial_status="post_apply_live_payload_trial_passed",
-    )
-    payloads = []
-    for index, decision in enumerate(("stored", "rejected", "rejected")):
-        row = GeneratedSiteCrawlerPayload(
-            id=880 + index,
-            site_crawler_id=41,
-            generated_run_id=30,
-            script_id=12,
-            idempotency_key=f"auto-promote-risk-{index}",
-            payload_storage_key=f"generated-site-crawler-payloads/crawler-41/auto-risk-{index}.json",
-            payload_digest="sha256:" + hashlib.sha256(f"auto-risk-{index}".encode()).hexdigest(),
-            payload_size_bytes=100,
-            payload_content_type="application/json",
-            payload_kind="ai_useful_payload",
-            payload_role="primary",
-            payload_storage_backend="artifact_storage",
-            payload_hash_algorithm="sha256",
-            storage_decision=decision,
-            decision_reason="selector_mismatch" if decision == "rejected" else "stored_single_primary_payload",
-            schema_version="schema-v2",
-            selector_version="selector-v2",
-            storage_policy_json=_active_payload_crawler().storage_policy_json,
-        )
-        row.created_at = datetime(2026, 5, 24, 11 + index, 0, tzinfo=UTC)
-        payloads.append(row)
-    db = _PayloadDb(
-        crawler=_active_payload_crawler(
-            field_schema_json={"schema_version": "schema-v2", "selector_version": "selector-v2"}
-        ),
-        run=_generated_run(),
-        existing_payloads=payloads,
-        existing_selector_patch_artifacts=[artifact],
     )
 
-    result = service.selector_patch_auto_promotion_controller(
-        db,
-        crawler_id=41,
-        apply=True,
-        limit=10,
-        min_holdout_payload_count=3,
-    )
-
-    assert result["controller_decision"] == "no_promotable_selector_patch"
-    assert result["promoted_patch_artifact_count"] == 0
-    assert artifact.patch_status == "selector_patch_applied_to_crawler_schema"
-    assert artifact.promotion_status is None
-
-
-def test_selector_patch_registry_promotion_controller_dry_run_recommends_without_metadata_write() -> None:
-    service = GeneratedSiteCrawlerService()
-    artifact = GeneratedSiteCrawlerSelectorPatchArtifact(
-        id=1012,
-        patch_artifact_key="d" * 64,
-        materialization_request_id=992,
-        proposal_id=980,
-        approval_id=950,
-        trial_id=901,
-        request_id=755,
-        site_crawler_id=41,
-        generated_run_id=30,
-        script_id=12,
-        patch_status="selector_patch_promoted",
-        materialization_kind="generated_spec_selector_materialization",
-        patch_storage_key="selector-patches/crawler-41/request-1012/patch.json",
-        patch_digest="sha256:" + ("7" * 64),
-        patch_size_bytes=128,
-        patch_content_type="application/json",
-        patch_schema_version="generated-site-crawler-selector-patch-v1",
-        field_name_hash_prefix=hashlib.sha256(b"body").hexdigest()[:16],
-        selector_hash_prefix=hashlib.sha256(b"main").hexdigest()[:16],
-        patch_json={},
-        verification_status="verified_selector_patch_artifact",
-        application_status="applied_selector_patch_to_crawler_schema",
-        post_apply_live_trial_status="post_apply_live_payload_trial_passed",
-        promotion_status="approved_for_selector_patch_promotion",
-    )
-    crawler = _active_payload_crawler(
-        field_schema_json={"schema_version": "schema-v2", "selector_version": "selector-v2"},
-        metadata_json={"owner_note": "keep"},
-    )
-    db = _PayloadDb(
-        crawler=crawler,
-        run=_generated_run(),
-        existing_selector_patch_artifacts=[artifact],
-    )
-
-    result = service.selector_patch_registry_promotion_controller(db, crawler_id=41, apply=False)
-
-    assert result["profile"] == "generated-site-crawler-selector-drift-selector-patch-registry-promotion-controller-v1"
-    assert result["controller_decision"] == "registry_promotion_recommended"
-    assert result["registry_updated_count"] == 0
-    assert crawler.metadata_json == {"owner_note": "keep"}
-    assert "selector_patch_last_promoted" not in crawler.field_schema_json
-    dumped = json.dumps(result)
-    assert "selector-patches/crawler-41/request-1012/patch.json" not in dumped
-    assert result["registry_promotion_policy"]["updates_script_registry"] is False
-
-
-def test_selector_patch_registry_promotion_controller_apply_writes_metadata_checkpoint() -> None:
-    service = GeneratedSiteCrawlerService()
-    artifact = GeneratedSiteCrawlerSelectorPatchArtifact(
-        id=1013,
-        patch_artifact_key="e" * 64,
-        materialization_request_id=992,
-        proposal_id=980,
-        approval_id=950,
-        trial_id=901,
-        request_id=755,
-        site_crawler_id=41,
-        generated_run_id=30,
-        script_id=12,
-        patch_status="selector_patch_promoted",
-        materialization_kind="generated_spec_selector_materialization",
-        patch_storage_key="selector-patches/crawler-41/request-1013/patch.json",
-        patch_digest="sha256:" + ("8" * 64),
-        patch_size_bytes=128,
-        patch_content_type="application/json",
-        patch_schema_version="generated-site-crawler-selector-patch-v1",
-        field_name_hash_prefix=hashlib.sha256(b"body").hexdigest()[:16],
-        selector_hash_prefix=hashlib.sha256(b"main").hexdigest()[:16],
-        patch_json={},
-        verification_status="verified_selector_patch_artifact",
-        application_status="applied_selector_patch_to_crawler_schema",
-        post_apply_live_trial_status="post_apply_live_payload_trial_passed",
-        promotion_status="approved_for_selector_patch_promotion",
-    )
-    crawler = _active_payload_crawler(
-        field_schema_json={"schema_version": "schema-v2", "selector_version": "selector-v2"},
-        metadata_json={"owner_note": "keep"},
-    )
-    db = _PayloadDb(
-        crawler=crawler,
-        run=_generated_run(),
-        existing_selector_patch_artifacts=[artifact],
-    )
-
-    result = service.selector_patch_registry_promotion_controller(db, crawler_id=41, apply=True)
-
-    assert result["controller_decision"] == "registry_promotion_applied"
-    assert result["registry_updated_count"] == 1
-    assert crawler.metadata_json["owner_note"] == "keep"
-    registry_record = crawler.metadata_json["selector_patch_registry_promotion"]
-    assert registry_record["registry_metadata_written"] is True
-    assert registry_record["patch_digest_prefix"] == "8888888888888888"
-    assert crawler.field_schema_json["selector_patch_last_promoted"]["patch_digest_prefix"] == "8888888888888888"
-    assert crawler.field_schema_json["selector_patch_last_promoted"]["raw_selector_returned"] is False
-    assert db.committed is True
-    dumped = json.dumps({"result": result, "metadata": crawler.metadata_json, "schema": crawler.field_schema_json})
-    assert "selector-patches/crawler-41/request-1013/patch.json" not in dumped
-    assert "main.article" not in dumped
-
-
-def test_selector_patch_registry_promotion_controller_blocks_unpromoted_patch() -> None:
-    service = GeneratedSiteCrawlerService()
-    artifact = GeneratedSiteCrawlerSelectorPatchArtifact(
-        id=1014,
-        patch_artifact_key="f" * 64,
-        materialization_request_id=992,
-        proposal_id=980,
-        approval_id=950,
-        trial_id=901,
-        request_id=755,
-        site_crawler_id=41,
-        generated_run_id=30,
-        script_id=12,
-        patch_status="selector_patch_applied_to_crawler_schema",
-        materialization_kind="generated_spec_selector_materialization",
-        patch_storage_key="selector-patches/crawler-41/request-1014/patch.json",
-        patch_digest="sha256:" + ("9" * 64),
-        patch_size_bytes=128,
-        patch_content_type="application/json",
-        patch_schema_version="generated-site-crawler-selector-patch-v1",
-        field_name_hash_prefix=hashlib.sha256(b"body").hexdigest()[:16],
-        selector_hash_prefix=hashlib.sha256(b"main").hexdigest()[:16],
-        patch_json={},
-        verification_status="verified_selector_patch_artifact",
-        application_status="applied_selector_patch_to_crawler_schema",
-        post_apply_live_trial_status="post_apply_live_payload_trial_passed",
-        promotion_status="not_reviewed",
-    )
-    crawler = _active_payload_crawler(
-        field_schema_json={"schema_version": "schema-v2", "selector_version": "selector-v2"},
-        metadata_json={},
-    )
-    db = _PayloadDb(
-        crawler=crawler,
-        run=_generated_run(),
-        existing_selector_patch_artifacts=[artifact],
-    )
-
-    result = service.selector_patch_registry_promotion_controller(db, crawler_id=41, apply=True)
-
-    assert result["controller_decision"] == "no_promoted_selector_patch"
-    assert result["registry_updated_count"] == 0
-    assert "selector_patch_registry_promotion" not in crawler.metadata_json
-    assert "selector_patch_last_promoted" not in crawler.field_schema_json
-
-
-def test_selector_patch_script_registry_activation_controller_dry_run_recommends_without_mutation() -> None:
-    service = GeneratedSiteCrawlerService()
-    artifact = GeneratedSiteCrawlerSelectorPatchArtifact(
-        id=1015,
-        patch_artifact_key="a" * 64,
-        materialization_request_id=992,
-        proposal_id=980,
-        approval_id=950,
-        trial_id=901,
-        request_id=755,
-        site_crawler_id=41,
-        generated_run_id=30,
-        script_id=12,
-        patch_status="selector_patch_promoted",
-        materialization_kind="generated_spec_selector_materialization",
-        patch_storage_key="selector-patches/crawler-41/request-1015/patch.json",
-        patch_digest="sha256:" + ("a" * 64),
-        patch_size_bytes=128,
-        patch_content_type="application/json",
-        patch_schema_version="generated-site-crawler-selector-patch-v1",
-        field_name_hash_prefix=hashlib.sha256(b"body").hexdigest()[:16],
-        selector_hash_prefix=hashlib.sha256(b"main").hexdigest()[:16],
-        patch_json={},
-        verification_status="verified_selector_patch_artifact",
-        application_status="applied_selector_patch_to_crawler_schema",
-        post_apply_live_trial_status="post_apply_live_payload_trial_passed",
-        promotion_status="approved_for_selector_patch_promotion",
-    )
-    crawler = _active_payload_crawler(
-        field_schema_json={"schema_version": "schema-v2", "selector_version": "selector-v2"},
-        metadata_json={},
-    )
-    script = CrawlerScript(id=12, script_path="/private/generated.py", status=ScriptStatus.TRIAL, is_active=True)
-    db = _PayloadDb(
-        crawler=crawler,
-        run=_generated_run(),
-        existing_selector_patch_artifacts=[artifact],
-        script=script,
-    )
-    service.selector_patch_registry_promotion_controller(db, crawler_id=41, apply=True)
-    db.committed = False
-
-    result = service.selector_patch_script_registry_activation_controller(db, crawler_id=41, apply=False)
-
-    assert result["profile"] == (
-        "generated-site-crawler-selector-drift-selector-patch-script-registry-activation-controller-v1"
-    )
-    assert result["controller_decision"] == "script_registry_activation_recommended"
-    assert result["script_registry_updated_count"] == 0
-    assert script.status == ScriptStatus.TRIAL
-    assert script.reviewed_at is None
+    assert holdout["holdout_status"] == "skipped_removed_ledger"
+    assert holdout["patch_artifact_count"] == 0
+    assert auto_promotion["controller_decision"] == "skipped_removed_ledger"
+    assert auto_promotion["promoted_patch_artifact_count"] == 0
+    assert registry["registry_updated_count"] == 0
+    assert script_activation["script_registry_updated_count"] == 0
+    assert rollout["deployment_updated_count"] == 0
+    assert schedule_activation["schedule_updated_count"] == 0
+    assert schedule_request["inserted_request_count"] == 0
+    assert "selector_patch_artifact_ledger_removed" in schedule_request["blockers"]
+    assert health["rollback_applied_count"] == 0
+    for result in (
+        holdout,
+        auto_promotion,
+        registry,
+        script_activation,
+        rollout,
+        schedule_activation,
+        schedule_request,
+        health,
+    ):
+        assert result["source"] == "removed_generated_site_crawler_selector_patch_artifact_ledger"
+        assert result["ledger_table"] is None
+        assert result["removed_table"] == "generated_site_crawler_selector_patch_artifacts"
+        assert result["removed_ledger_table_query"] is False
+        assert "generated_site_crawler_selector_patch_artifact_ledger_removed" in result["limitations"]
+    assert db.added == []
     assert db.committed is False
-    dumped = json.dumps(result)
-    assert "/private/generated.py" not in dumped
-    assert "selector-patches/crawler-41/request-1015/patch.json" not in dumped
-
-
-def test_selector_patch_script_registry_activation_controller_apply_activates_script_registry() -> None:
-    service = GeneratedSiteCrawlerService()
-    artifact = GeneratedSiteCrawlerSelectorPatchArtifact(
-        id=1016,
-        patch_artifact_key="b" * 64,
-        materialization_request_id=992,
-        proposal_id=980,
-        approval_id=950,
-        trial_id=901,
-        request_id=755,
-        site_crawler_id=41,
-        generated_run_id=30,
-        script_id=12,
-        patch_status="selector_patch_promoted",
-        materialization_kind="generated_spec_selector_materialization",
-        patch_storage_key="selector-patches/crawler-41/request-1016/patch.json",
-        patch_digest="sha256:" + ("b" * 64),
-        patch_size_bytes=128,
-        patch_content_type="application/json",
-        patch_schema_version="generated-site-crawler-selector-patch-v1",
-        field_name_hash_prefix=hashlib.sha256(b"body").hexdigest()[:16],
-        selector_hash_prefix=hashlib.sha256(b"main").hexdigest()[:16],
-        patch_json={},
-        verification_status="verified_selector_patch_artifact",
-        application_status="applied_selector_patch_to_crawler_schema",
-        post_apply_live_trial_status="post_apply_live_payload_trial_passed",
-        promotion_status="approved_for_selector_patch_promotion",
-    )
-    crawler = _active_payload_crawler(
-        field_schema_json={"schema_version": "schema-v2", "selector_version": "selector-v2"},
-        metadata_json={},
-    )
-    script = CrawlerScript(id=12, script_path="/private/generated.py", status=ScriptStatus.VALIDATED, is_active=False)
-    db = _PayloadDb(
-        crawler=crawler,
-        run=_generated_run(),
-        existing_selector_patch_artifacts=[artifact],
-        script=script,
-    )
-    service.selector_patch_registry_promotion_controller(db, crawler_id=41, apply=True)
-    db.committed = False
-
-    result = service.selector_patch_script_registry_activation_controller(db, crawler_id=41, apply=True)
-
-    assert result["controller_decision"] == "script_registry_activation_applied"
-    assert result["script_registry_updated_count"] == 1
-    assert script.status == ScriptStatus.ACTIVE
-    assert script.is_active is True
-    assert script.reviewed_at is not None
-    assert script.review_note == "selector_patch_script_registry_activation:bbbbbbbbbbbbbbbb"
-    assert result["script_registry_activation_policy"]["updates_script_registry"] is True
-    assert result["script_registry_activation_policy"]["updates_script_source"] is False
-    assert result["script_registry_activation_policy"]["changes_crawler_deployment_status"] is False
-    assert db.committed is True
-    dumped = json.dumps(result)
-    assert "/private/generated.py" not in dumped
-    assert "selector-patches/crawler-41/request-1016/patch.json" not in dumped
-
-
-def test_selector_patch_script_registry_activation_controller_requires_registry_checkpoint() -> None:
-    service = GeneratedSiteCrawlerService()
-    artifact = GeneratedSiteCrawlerSelectorPatchArtifact(
-        id=1017,
-        patch_artifact_key="c" * 64,
-        materialization_request_id=992,
-        proposal_id=980,
-        approval_id=950,
-        trial_id=901,
-        request_id=755,
-        site_crawler_id=41,
-        generated_run_id=30,
-        script_id=12,
-        patch_status="selector_patch_promoted",
-        materialization_kind="generated_spec_selector_materialization",
-        patch_storage_key="selector-patches/crawler-41/request-1017/patch.json",
-        patch_digest="sha256:" + ("c" * 64),
-        patch_size_bytes=128,
-        patch_content_type="application/json",
-        patch_schema_version="generated-site-crawler-selector-patch-v1",
-        field_name_hash_prefix=hashlib.sha256(b"body").hexdigest()[:16],
-        selector_hash_prefix=hashlib.sha256(b"main").hexdigest()[:16],
-        patch_json={},
-        verification_status="verified_selector_patch_artifact",
-        application_status="applied_selector_patch_to_crawler_schema",
-        post_apply_live_trial_status="post_apply_live_payload_trial_passed",
-        promotion_status="approved_for_selector_patch_promotion",
-    )
-    crawler = _active_payload_crawler(
-        field_schema_json={"schema_version": "schema-v2", "selector_version": "selector-v2"},
-        metadata_json={},
-    )
-    script = CrawlerScript(id=12, script_path="/private/generated.py", status=ScriptStatus.VALIDATED, is_active=False)
-    db = _PayloadDb(
-        crawler=crawler,
-        run=_generated_run(),
-        existing_selector_patch_artifacts=[artifact],
-        script=script,
-    )
-
-    result = service.selector_patch_script_registry_activation_controller(db, crawler_id=41, apply=True)
-
-    assert result["controller_decision"] == "registry_checkpoint_required"
-    assert result["registry_checkpoint_match"] is False
-    assert result["script_registry_updated_count"] == 0
-    assert script.status == ScriptStatus.VALIDATED
-    assert script.reviewed_at is None
-
-
-def test_selector_patch_deployment_rollout_controller_dry_run_recommends_without_mutation() -> None:
-    service = GeneratedSiteCrawlerService()
-    artifact = GeneratedSiteCrawlerSelectorPatchArtifact(
-        id=1018,
-        patch_artifact_key="d" * 64,
-        materialization_request_id=992,
-        proposal_id=980,
-        approval_id=950,
-        trial_id=901,
-        request_id=755,
-        site_crawler_id=41,
-        generated_run_id=30,
-        script_id=12,
-        patch_status="selector_patch_promoted",
-        materialization_kind="generated_spec_selector_materialization",
-        patch_storage_key="selector-patches/crawler-41/request-1018/patch.json",
-        patch_digest="sha256:" + ("d" * 64),
-        patch_size_bytes=128,
-        patch_content_type="application/json",
-        patch_schema_version="generated-site-crawler-selector-patch-v1",
-        field_name_hash_prefix=hashlib.sha256(b"body").hexdigest()[:16],
-        selector_hash_prefix=hashlib.sha256(b"main").hexdigest()[:16],
-        patch_json={},
-        verification_status="verified_selector_patch_artifact",
-        application_status="applied_selector_patch_to_crawler_schema",
-        post_apply_live_trial_status="post_apply_live_payload_trial_passed",
-        promotion_status="approved_for_selector_patch_promotion",
-    )
-    crawler = _active_payload_crawler(
-        deployment_status="not_deployed",
-        schedule_status="inactive",
-        field_schema_json={"schema_version": "schema-v2", "selector_version": "selector-v2"},
-        metadata_json={},
-    )
-    script = CrawlerScript(id=12, script_path="/private/generated.py", status=ScriptStatus.ACTIVE, is_active=True)
-    db = _PayloadDb(
-        crawler=crawler,
-        run=_generated_run(),
-        existing_selector_patch_artifacts=[artifact],
-        script=script,
-    )
-    service.selector_patch_registry_promotion_controller(db, crawler_id=41, apply=True)
-    db.committed = False
-
-    result = service.selector_patch_deployment_rollout_controller(db, crawler_id=41, apply=False)
-
-    assert result["profile"] == "generated-site-crawler-selector-drift-selector-patch-deployment-rollout-controller-v1"
-    assert result["controller_decision"] == "deployment_rollout_recommended"
-    assert result["deployment_updated_count"] == 0
-    assert crawler.deployment_status == "not_deployed"
-    assert crawler.schedule_status == "inactive"
-    assert db.committed is False
-    dumped = json.dumps(result)
-    assert "/private/generated.py" not in dumped
-    assert "selector-patches/crawler-41/request-1018/patch.json" not in dumped
-
-
-def test_selector_patch_deployment_rollout_controller_apply_updates_deployment_status_only() -> None:
-    service = GeneratedSiteCrawlerService()
-    artifact = GeneratedSiteCrawlerSelectorPatchArtifact(
-        id=1019,
-        patch_artifact_key="1" * 64,
-        materialization_request_id=992,
-        proposal_id=980,
-        approval_id=950,
-        trial_id=901,
-        request_id=755,
-        site_crawler_id=41,
-        generated_run_id=30,
-        script_id=12,
-        patch_status="selector_patch_promoted",
-        materialization_kind="generated_spec_selector_materialization",
-        patch_storage_key="selector-patches/crawler-41/request-1019/patch.json",
-        patch_digest="sha256:" + ("1" * 64),
-        patch_size_bytes=128,
-        patch_content_type="application/json",
-        patch_schema_version="generated-site-crawler-selector-patch-v1",
-        field_name_hash_prefix=hashlib.sha256(b"body").hexdigest()[:16],
-        selector_hash_prefix=hashlib.sha256(b"main").hexdigest()[:16],
-        patch_json={},
-        verification_status="verified_selector_patch_artifact",
-        application_status="applied_selector_patch_to_crawler_schema",
-        post_apply_live_trial_status="post_apply_live_payload_trial_passed",
-        promotion_status="approved_for_selector_patch_promotion",
-    )
-    crawler = _active_payload_crawler(
-        deployment_status="not_deployed",
-        schedule_status="inactive",
-        field_schema_json={"schema_version": "schema-v2", "selector_version": "selector-v2"},
-        metadata_json={},
-    )
-    script = CrawlerScript(id=12, script_path="/private/generated.py", status=ScriptStatus.ACTIVE, is_active=True)
-    db = _PayloadDb(
-        crawler=crawler,
-        run=_generated_run(),
-        existing_selector_patch_artifacts=[artifact],
-        script=script,
-    )
-    service.selector_patch_registry_promotion_controller(db, crawler_id=41, apply=True)
-    db.committed = False
-
-    result = service.selector_patch_deployment_rollout_controller(db, crawler_id=41, apply=True)
-
-    assert result["controller_decision"] == "deployment_rollout_applied"
-    assert result["deployment_updated_count"] == 1
-    assert crawler.deployment_status == "deployed"
-    assert crawler.schedule_status == "inactive"
-    assert crawler.metadata_json["selector_patch_deployment_rollout"]["patch_digest_prefix"] == "1111111111111111"
-    assert result["deployment_rollout_policy"]["changes_crawler_deployment_status"] is True
-    assert result["deployment_rollout_policy"]["changes_crawler_schedule_status"] is False
-    assert result["deployment_rollout_policy"]["starts_worker_process"] is False
-    assert db.committed is True
-    dumped = json.dumps({"result": result, "metadata": crawler.metadata_json})
-    assert "/private/generated.py" not in dumped
-    assert "selector-patches/crawler-41/request-1019/patch.json" not in dumped
-
-
-def test_selector_patch_deployment_rollout_controller_requires_active_script_registry() -> None:
-    service = GeneratedSiteCrawlerService()
-    artifact = GeneratedSiteCrawlerSelectorPatchArtifact(
-        id=1020,
-        patch_artifact_key="2" * 64,
-        materialization_request_id=992,
-        proposal_id=980,
-        approval_id=950,
-        trial_id=901,
-        request_id=755,
-        site_crawler_id=41,
-        generated_run_id=30,
-        script_id=12,
-        patch_status="selector_patch_promoted",
-        materialization_kind="generated_spec_selector_materialization",
-        patch_storage_key="selector-patches/crawler-41/request-1020/patch.json",
-        patch_digest="sha256:" + ("2" * 64),
-        patch_size_bytes=128,
-        patch_content_type="application/json",
-        patch_schema_version="generated-site-crawler-selector-patch-v1",
-        field_name_hash_prefix=hashlib.sha256(b"body").hexdigest()[:16],
-        selector_hash_prefix=hashlib.sha256(b"main").hexdigest()[:16],
-        patch_json={},
-        verification_status="verified_selector_patch_artifact",
-        application_status="applied_selector_patch_to_crawler_schema",
-        post_apply_live_trial_status="post_apply_live_payload_trial_passed",
-        promotion_status="approved_for_selector_patch_promotion",
-    )
-    crawler = _active_payload_crawler(
-        deployment_status="not_deployed",
-        field_schema_json={"schema_version": "schema-v2", "selector_version": "selector-v2"},
-        metadata_json={},
-    )
-    script = CrawlerScript(id=12, script_path="/private/generated.py", status=ScriptStatus.VALIDATED, is_active=True)
-    db = _PayloadDb(
-        crawler=crawler,
-        run=_generated_run(),
-        existing_selector_patch_artifacts=[artifact],
-        script=script,
-    )
-    service.selector_patch_registry_promotion_controller(db, crawler_id=41, apply=True)
-
-    result = service.selector_patch_deployment_rollout_controller(db, crawler_id=41, apply=True)
-
-    assert result["controller_decision"] == "script_registry_activation_required"
-    assert result["deployment_updated_count"] == 0
-    assert crawler.deployment_status == "not_deployed"
-
-
-def test_selector_patch_schedule_activation_controller_dry_run_recommends_without_mutation() -> None:
-    service = GeneratedSiteCrawlerService()
-    artifact = GeneratedSiteCrawlerSelectorPatchArtifact(
-        id=1021,
-        patch_artifact_key="3" * 64,
-        materialization_request_id=992,
-        proposal_id=980,
-        approval_id=950,
-        trial_id=901,
-        request_id=755,
-        site_crawler_id=41,
-        generated_run_id=30,
-        script_id=12,
-        patch_status="selector_patch_promoted",
-        materialization_kind="generated_spec_selector_materialization",
-        patch_storage_key="selector-patches/crawler-41/request-1021/patch.json",
-        patch_digest="sha256:" + ("3" * 64),
-        patch_size_bytes=128,
-        patch_content_type="application/json",
-        patch_schema_version="generated-site-crawler-selector-patch-v1",
-        field_name_hash_prefix=hashlib.sha256(b"body").hexdigest()[:16],
-        selector_hash_prefix=hashlib.sha256(b"main").hexdigest()[:16],
-        patch_json={},
-        verification_status="verified_selector_patch_artifact",
-        application_status="applied_selector_patch_to_crawler_schema",
-        post_apply_live_trial_status="post_apply_live_payload_trial_passed",
-        promotion_status="approved_for_selector_patch_promotion",
-    )
-    crawler = _active_payload_crawler(
-        deployment_status="deployed",
-        schedule_status="inactive",
-        next_due_at=None,
-        field_schema_json={"schema_version": "schema-v2", "selector_version": "selector-v2"},
-        metadata_json={},
-    )
-    script = CrawlerScript(id=12, script_path="/private/generated.py", status=ScriptStatus.ACTIVE, is_active=True)
-    db = _PayloadDb(
-        crawler=crawler,
-        run=_generated_run(),
-        existing_selector_patch_artifacts=[artifact],
-        script=script,
-    )
-    service.selector_patch_registry_promotion_controller(db, crawler_id=41, apply=True)
-    db.committed = False
-
-    result = service.selector_patch_schedule_activation_controller(db, crawler_id=41, apply=False)
-
-    assert result["profile"] == "generated-site-crawler-selector-drift-selector-patch-schedule-activation-controller-v1"
-    assert result["controller_decision"] == "schedule_activation_recommended"
-    assert result["schedule_updated_count"] == 0
-    assert crawler.schedule_status == "inactive"
-    assert crawler.next_due_at is None
-    assert db.committed is False
-    dumped = json.dumps(result)
-    assert "/private/generated.py" not in dumped
-    assert "selector-patches/crawler-41/request-1021/patch.json" not in dumped
-
-
-def test_selector_patch_schedule_activation_controller_apply_updates_schedule_status_only() -> None:
-    service = GeneratedSiteCrawlerService()
-    artifact = GeneratedSiteCrawlerSelectorPatchArtifact(
-        id=1022,
-        patch_artifact_key="4" * 64,
-        materialization_request_id=992,
-        proposal_id=980,
-        approval_id=950,
-        trial_id=901,
-        request_id=755,
-        site_crawler_id=41,
-        generated_run_id=30,
-        script_id=12,
-        patch_status="selector_patch_promoted",
-        materialization_kind="generated_spec_selector_materialization",
-        patch_storage_key="selector-patches/crawler-41/request-1022/patch.json",
-        patch_digest="sha256:" + ("4" * 64),
-        patch_size_bytes=128,
-        patch_content_type="application/json",
-        patch_schema_version="generated-site-crawler-selector-patch-v1",
-        field_name_hash_prefix=hashlib.sha256(b"body").hexdigest()[:16],
-        selector_hash_prefix=hashlib.sha256(b"main").hexdigest()[:16],
-        patch_json={},
-        verification_status="verified_selector_patch_artifact",
-        application_status="applied_selector_patch_to_crawler_schema",
-        post_apply_live_trial_status="post_apply_live_payload_trial_passed",
-        promotion_status="approved_for_selector_patch_promotion",
-    )
-    crawler = _active_payload_crawler(
-        deployment_status="deployed",
-        schedule_status="inactive",
-        next_due_at=None,
-        field_schema_json={"schema_version": "schema-v2", "selector_version": "selector-v2"},
-        metadata_json={},
-    )
-    script = CrawlerScript(id=12, script_path="/private/generated.py", status=ScriptStatus.ACTIVE, is_active=True)
-    db = _PayloadDb(
-        crawler=crawler,
-        run=_generated_run(),
-        existing_selector_patch_artifacts=[artifact],
-        script=script,
-    )
-    service.selector_patch_registry_promotion_controller(db, crawler_id=41, apply=True)
-    db.committed = False
-
-    result = service.selector_patch_schedule_activation_controller(db, crawler_id=41, apply=True)
-
-    assert result["controller_decision"] == "schedule_activation_applied"
-    assert result["schedule_updated_count"] == 1
-    assert crawler.schedule_status == "active"
-    assert crawler.deployment_status == "deployed"
-    assert crawler.next_due_at is not None
-    assert crawler.metadata_json["selector_patch_schedule_activation"]["patch_digest_prefix"] == "4444444444444444"
-    assert crawler.metadata_json["selector_patch_schedule_activation"]["schedule_request_enqueued"] is False
-    assert result["schedule_activation_policy"]["enqueues_schedule_request"] is False
-    assert result["schedule_activation_policy"]["executes_crawler"] is False
-    assert result["schedule_activation_policy"]["starts_worker_process"] is False
-    assert db.committed is True
-    dumped = json.dumps({"result": result, "metadata": crawler.metadata_json})
-    assert "/private/generated.py" not in dumped
-    assert "selector-patches/crawler-41/request-1022/patch.json" not in dumped
-
-
-def test_selector_patch_schedule_activation_controller_requires_deployment_rollout() -> None:
-    service = GeneratedSiteCrawlerService()
-    artifact = GeneratedSiteCrawlerSelectorPatchArtifact(
-        id=1023,
-        patch_artifact_key="5" * 64,
-        materialization_request_id=992,
-        proposal_id=980,
-        approval_id=950,
-        trial_id=901,
-        request_id=755,
-        site_crawler_id=41,
-        generated_run_id=30,
-        script_id=12,
-        patch_status="selector_patch_promoted",
-        materialization_kind="generated_spec_selector_materialization",
-        patch_storage_key="selector-patches/crawler-41/request-1023/patch.json",
-        patch_digest="sha256:" + ("5" * 64),
-        patch_size_bytes=128,
-        patch_content_type="application/json",
-        patch_schema_version="generated-site-crawler-selector-patch-v1",
-        field_name_hash_prefix=hashlib.sha256(b"body").hexdigest()[:16],
-        selector_hash_prefix=hashlib.sha256(b"main").hexdigest()[:16],
-        patch_json={},
-        verification_status="verified_selector_patch_artifact",
-        application_status="applied_selector_patch_to_crawler_schema",
-        post_apply_live_trial_status="post_apply_live_payload_trial_passed",
-        promotion_status="approved_for_selector_patch_promotion",
-    )
-    crawler = _active_payload_crawler(
-        deployment_status="not_deployed",
-        schedule_status="inactive",
-        field_schema_json={"schema_version": "schema-v2", "selector_version": "selector-v2"},
-        metadata_json={},
-    )
-    script = CrawlerScript(id=12, script_path="/private/generated.py", status=ScriptStatus.ACTIVE, is_active=True)
-    db = _PayloadDb(
-        crawler=crawler,
-        run=_generated_run(),
-        existing_selector_patch_artifacts=[artifact],
-        script=script,
-    )
-    service.selector_patch_registry_promotion_controller(db, crawler_id=41, apply=True)
-
-    result = service.selector_patch_schedule_activation_controller(db, crawler_id=41, apply=True)
-
-    assert result["controller_decision"] == "deployment_rollout_required"
-    assert result["schedule_updated_count"] == 0
-    assert crawler.schedule_status == "inactive"
-
-
-def test_selector_patch_schedule_request_enqueue_controller_dry_run_recommends_without_insert() -> None:
-    service = GeneratedSiteCrawlerService()
-    artifact = GeneratedSiteCrawlerSelectorPatchArtifact(
-        id=1024,
-        patch_artifact_key="6" * 64,
-        materialization_request_id=992,
-        proposal_id=980,
-        approval_id=950,
-        trial_id=901,
-        request_id=755,
-        site_crawler_id=41,
-        generated_run_id=30,
-        script_id=12,
-        patch_status="selector_patch_promoted",
-        materialization_kind="generated_spec_selector_materialization",
-        patch_storage_key="selector-patches/crawler-41/request-1024/patch.json",
-        patch_digest="sha256:" + ("6" * 64),
-        patch_size_bytes=128,
-        patch_content_type="application/json",
-        patch_schema_version="generated-site-crawler-selector-patch-v1",
-        field_name_hash_prefix=hashlib.sha256(b"body").hexdigest()[:16],
-        selector_hash_prefix=hashlib.sha256(b"main").hexdigest()[:16],
-        patch_json={},
-        verification_status="verified_selector_patch_artifact",
-        application_status="applied_selector_patch_to_crawler_schema",
-        post_apply_live_trial_status="post_apply_live_payload_trial_passed",
-        promotion_status="approved_for_selector_patch_promotion",
-    )
-    crawler = _active_payload_crawler(
-        deployment_status="deployed",
-        schedule_status="active",
-        next_due_at=datetime(2026, 5, 23, 10, 0, tzinfo=UTC),
-        field_schema_json={"schema_version": "schema-v2", "selector_version": "selector-v2"},
-        metadata_json={},
-    )
-    script = CrawlerScript(id=12, script_path="/private/generated.py", status=ScriptStatus.ACTIVE, is_active=True)
-    db = _PayloadDb(
-        crawler=crawler,
-        run=_generated_run(),
-        existing_selector_patch_artifacts=[artifact],
-        script=script,
-    )
-    service.selector_patch_registry_promotion_controller(db, crawler_id=41, apply=True)
-    db.committed = False
-
-    result = service.selector_patch_schedule_request_enqueue_controller(
-        db,
-        crawler_id=41,
-        apply=False,
-        now=datetime(2026, 5, 23, 11, 0, tzinfo=UTC),
-    )
-
-    assert result["profile"] == (
-        "generated-site-crawler-selector-drift-selector-patch-schedule-request-enqueue-controller-v1"
-    )
-    assert result["controller_decision"] == "schedule_request_enqueue_recommended"
-    assert result["inserted_request_count"] == 0
-    assert len(db.requests) == 0
-    assert db.committed is False
-    assert result["request"]["request_status"] == "would_insert"
-    dumped = json.dumps(result)
-    assert "/private/generated.py" not in dumped
-    assert "selector-patches/crawler-41/request-1024/patch.json" not in dumped
-
-
-def test_selector_patch_schedule_request_enqueue_controller_apply_inserts_pending_request() -> None:
-    service = GeneratedSiteCrawlerService()
-    artifact = GeneratedSiteCrawlerSelectorPatchArtifact(
-        id=1025,
-        patch_artifact_key="7" * 64,
-        materialization_request_id=992,
-        proposal_id=980,
-        approval_id=950,
-        trial_id=901,
-        request_id=755,
-        site_crawler_id=41,
-        generated_run_id=30,
-        script_id=12,
-        patch_status="selector_patch_promoted",
-        materialization_kind="generated_spec_selector_materialization",
-        patch_storage_key="selector-patches/crawler-41/request-1025/patch.json",
-        patch_digest="sha256:" + ("7" * 64),
-        patch_size_bytes=128,
-        patch_content_type="application/json",
-        patch_schema_version="generated-site-crawler-selector-patch-v1",
-        field_name_hash_prefix=hashlib.sha256(b"body").hexdigest()[:16],
-        selector_hash_prefix=hashlib.sha256(b"main").hexdigest()[:16],
-        patch_json={},
-        verification_status="verified_selector_patch_artifact",
-        application_status="applied_selector_patch_to_crawler_schema",
-        post_apply_live_trial_status="post_apply_live_payload_trial_passed",
-        promotion_status="approved_for_selector_patch_promotion",
-    )
-    crawler = _active_payload_crawler(
-        deployment_status="deployed",
-        schedule_status="active",
-        next_due_at=datetime(2026, 5, 23, 10, 0, tzinfo=UTC),
-        field_schema_json={"schema_version": "schema-v2", "selector_version": "selector-v2"},
-        metadata_json={},
-    )
-    script = CrawlerScript(id=12, script_path="/private/generated.py", status=ScriptStatus.ACTIVE, is_active=True)
-    db = _PayloadDb(
-        crawler=crawler,
-        run=_generated_run(),
-        existing_selector_patch_artifacts=[artifact],
-        script=script,
-    )
-    service.selector_patch_registry_promotion_controller(db, crawler_id=41, apply=True)
-    db.committed = False
-
-    result = service.selector_patch_schedule_request_enqueue_controller(
-        db,
-        crawler_id=41,
-        apply=True,
-        now=datetime(2026, 5, 23, 11, 0, tzinfo=UTC),
-    )
-
-    assert result["controller_decision"] == "schedule_request_enqueued"
-    assert result["inserted_request_count"] == 1
-    assert len(db.requests) == 1
-    request = db.requests[0]
-    assert request.automation_kind == "schedule"
-    assert request.automation_status == "site_crawler_schedule_due"
-    assert request.request_status == "pending"
-    assert request.trigger == "selector_patch_schedule_activation_next_due_at"
-    assert request.request_json["execution_policy"]["launch_crawler"] is False
-    assert result["schedule_request_enqueue_policy"]["claims_worker_request"] is False
-    assert result["schedule_request_enqueue_policy"]["executes_crawler"] is False
-    assert db.committed is True
-    dumped = json.dumps(result)
-    assert "/private/generated.py" not in dumped
-    assert "selector-patches/crawler-41/request-1025/patch.json" not in dumped
-
-
-def test_selector_patch_schedule_request_enqueue_controller_blocks_not_due() -> None:
-    service = GeneratedSiteCrawlerService()
-    artifact = GeneratedSiteCrawlerSelectorPatchArtifact(
-        id=1026,
-        patch_artifact_key="8" * 64,
-        materialization_request_id=992,
-        proposal_id=980,
-        approval_id=950,
-        trial_id=901,
-        request_id=755,
-        site_crawler_id=41,
-        generated_run_id=30,
-        script_id=12,
-        patch_status="selector_patch_promoted",
-        materialization_kind="generated_spec_selector_materialization",
-        patch_storage_key="selector-patches/crawler-41/request-1026/patch.json",
-        patch_digest="sha256:" + ("8" * 64),
-        patch_size_bytes=128,
-        patch_content_type="application/json",
-        patch_schema_version="generated-site-crawler-selector-patch-v1",
-        field_name_hash_prefix=hashlib.sha256(b"body").hexdigest()[:16],
-        selector_hash_prefix=hashlib.sha256(b"main").hexdigest()[:16],
-        patch_json={},
-        verification_status="verified_selector_patch_artifact",
-        application_status="applied_selector_patch_to_crawler_schema",
-        post_apply_live_trial_status="post_apply_live_payload_trial_passed",
-        promotion_status="approved_for_selector_patch_promotion",
-    )
-    crawler = _active_payload_crawler(
-        deployment_status="deployed",
-        schedule_status="active",
-        next_due_at=datetime(2026, 5, 24, 10, 0, tzinfo=UTC),
-        field_schema_json={"schema_version": "schema-v2", "selector_version": "selector-v2"},
-        metadata_json={},
-    )
-    script = CrawlerScript(id=12, script_path="/private/generated.py", status=ScriptStatus.ACTIVE, is_active=True)
-    db = _PayloadDb(
-        crawler=crawler,
-        run=_generated_run(),
-        existing_selector_patch_artifacts=[artifact],
-        script=script,
-    )
-    service.selector_patch_registry_promotion_controller(db, crawler_id=41, apply=True)
-
-    result = service.selector_patch_schedule_request_enqueue_controller(
-        db,
-        crawler_id=41,
-        apply=True,
-        now=datetime(2026, 5, 23, 11, 0, tzinfo=UTC),
-    )
-
-    assert result["controller_decision"] == "schedule_request_enqueue_blocked"
-    assert "next_due_at_not_due" in result["blockers"]
-    assert len(db.requests) == 0
-
-
-def test_selector_patch_profile_and_rollout_controllers_skip_removed_ledger_for_real_session() -> None:
-    service = GeneratedSiteCrawlerService()
-    engine = create_engine("sqlite+pysqlite:///:memory:", future=True)
-    factory = sessionmaker(bind=engine, future=True)
-    db = factory()
-    try:
-        holdout = service.selector_patch_holdout_profile(
-            db,
-            crawler_id=41,
-            limit=10,
-            min_holdout_payload_count=3,
-            max_rejected_payload_rate=0.2,
-            generated_run_id=30,
-        )
-
-        assert holdout["holdout_status"] == "skipped_removed_ledger"
-        assert holdout["ledger_table"] is None
-        assert holdout["removed_table"] == "generated_site_crawler_selector_patch_artifacts"
-        assert holdout["removed_ledger_table_query"] is False
-        assert holdout["patch_artifact_count"] == 0
-        assert holdout["experiment_policy"]["removed_ledger_table_query"] is False
-
-        auto_promotion = service.selector_patch_auto_promotion_controller(
-            db,
-            crawler_id=41,
-            apply=True,
-            limit=10,
-            min_holdout_payload_count=3,
-            max_rejected_payload_rate=0.2,
-            generated_run_id=30,
-        )
-
-        assert auto_promotion["controller_decision"] == "skipped_removed_ledger"
-        assert auto_promotion["promoted_patch_artifact_count"] == 0
-        assert auto_promotion["ledger_table"] is None
-        assert auto_promotion["removed_ledger_table_query"] is False
-        assert auto_promotion["promotion_policy"]["removed_ledger_table_query"] is False
-
-        registry = service.selector_patch_registry_promotion_controller(
-            db,
-            crawler_id=41,
-            apply=True,
-            patch_artifact_id=1007,
-            limit=10,
-        )
-
-        assert registry["controller_decision"] == "skipped_removed_ledger"
-        assert registry["registry_updated_count"] == 0
-        assert registry["removed_table"] == "generated_site_crawler_selector_patch_artifacts"
-        assert registry["removed_ledger_table_query"] is False
-        assert registry["registry_promotion_policy"]["removed_ledger_table_query"] is False
-
-        script_activation = service.selector_patch_script_registry_activation_controller(
-            db,
-            crawler_id=41,
-            apply=True,
-            patch_artifact_id=1007,
-            limit=10,
-        )
-
-        assert script_activation["controller_decision"] == "skipped_removed_ledger"
-        assert script_activation["script_registry_updated_count"] == 0
-        assert script_activation["removed_ledger_table_query"] is False
-        assert script_activation["script_registry_activation_policy"]["removed_ledger_table_query"] is False
-
-        rollout = service.selector_patch_deployment_rollout_controller(
-            db,
-            crawler_id=41,
-            apply=True,
-            patch_artifact_id=1007,
-            limit=10,
-        )
-
-        assert rollout["controller_decision"] == "skipped_removed_ledger"
-        assert rollout["deployment_updated_count"] == 0
-        assert rollout["removed_ledger_table_query"] is False
-        assert rollout["deployment_rollout_policy"]["removed_ledger_table_query"] is False
-
-        schedule_activation = service.selector_patch_schedule_activation_controller(
-            db,
-            crawler_id=41,
-            apply=True,
-            patch_artifact_id=1007,
-            limit=10,
-        )
-
-        assert schedule_activation["controller_decision"] == "skipped_removed_ledger"
-        assert schedule_activation["schedule_updated_count"] == 0
-        assert schedule_activation["removed_ledger_table_query"] is False
-        assert schedule_activation["schedule_activation_policy"]["removed_ledger_table_query"] is False
-
-        schedule_request = service.selector_patch_schedule_request_enqueue_controller(
-            db,
-            crawler_id=41,
-            apply=True,
-            patch_artifact_id=1007,
-            limit=10,
-            now=datetime(2026, 5, 24, 12, 0, tzinfo=UTC),
-        )
-
-        assert schedule_request["controller_decision"] == "skipped_removed_ledger"
-        assert schedule_request["inserted_request_count"] == 0
-        assert schedule_request["removed_ledger_table_query"] is False
-        assert schedule_request["schedule_request_enqueue_policy"]["removed_ledger_table_query"] is False
-        assert "selector_patch_artifact_ledger_removed" in schedule_request["blockers"]
-
-        health = service.selector_patch_health_rollback_controller(
-            db,
-            crawler_id=41,
-            apply=True,
-            limit=10,
-            min_payload_count=3,
-            generated_run_id=30,
-        )
-
-        assert health["controller_decision"] == "skipped_removed_ledger"
-        assert health["rollback_applied_count"] == 0
-        assert health["removed_ledger_table_query"] is False
-        assert health["controller_policy"]["crawler_field_schema_restored"] is False
-        assert health["controller_policy"]["removed_ledger_table_query"] is False
-
-        for result in (
-            holdout,
-            auto_promotion,
-            registry,
-            script_activation,
-            rollout,
-            schedule_activation,
-            schedule_request,
-            health,
-        ):
-            assert result["ledger_table"] is None
-            assert result["removed_table"] == "generated_site_crawler_selector_patch_artifacts"
-            assert "generated_site_crawler_selector_patch_artifact_ledger_removed" in result["limitations"]
-    finally:
-        db.close()
-        engine.dispose()
 
 
 def test_payload_quality_alert_profile_reports_insufficient_evidence() -> None:

@@ -114,7 +114,7 @@ def test_frontier_strategy_descriptor_includes_queue_policy_for_audit() -> None:
 
 def test_frontier_strategy_descriptor_includes_audit_policy_for_storage_bounds() -> None:
     expected = {
-        "source": "frontier_decision_audits",
+        "source": "frontier_attempts.result_json.frontier_decision_audit",
         "candidate_snapshot_profile": "compact-frontier-candidate-snapshot-v1",
         "candidate_snapshot_limit": 25,
         "candidate_snapshot_max_limit": 100,
@@ -213,7 +213,7 @@ def test_frontier_strategy_descriptor_accepts_evaluation_policy_from_json() -> N
         version="single-topic-best-first-v2",
         descriptor_json={
             "evaluation_policy": {
-                "source": "frontier_decision_audits",
+                "source": "frontier_attempts.result_json.frontier_decision_audit",
                 "comparison_mode": "offline-scorecard",
                 "baseline_strategy_version": "single-topic-best-first-v1",
                 "lookback_attempts": 1000,
@@ -225,7 +225,7 @@ def test_frontier_strategy_descriptor_accepts_evaluation_policy_from_json() -> N
     )
 
     assert descriptor.evaluation_policy == {
-        "source": "frontier_decision_audits",
+        "source": "frontier_attempts.result_json.frontier_decision_audit",
         "comparison_mode": "offline-scorecard",
         "baseline_strategy_version": "single-topic-best-first-v1",
         "lookback_attempts": 1000,

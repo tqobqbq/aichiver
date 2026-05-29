@@ -4,7 +4,6 @@ import math
 from datetime import datetime, timedelta, timezone
 import hashlib
 import json
-import secrets
 from urllib import error as urllib_error
 from urllib import request as urllib_request
 from urllib.parse import ParseResult, urlparse
@@ -12,15 +11,22 @@ from urllib.parse import ParseResult, urlparse
 from sqlalchemy import and_, func
 from sqlalchemy.orm import Session
 
+from webarchiver.application.work_queue_lifecycle import (
+    claim_expires_at as _queue_claim_expires_at,
+    claim_token_hash_prefix_from_hash as _queue_claim_token_hash_prefix_from_hash,
+    claim_token_matches as _queue_claim_token_matches,
+    issue_claim_token as _issue_queue_claim_token,
+    retry_due_at as _queue_retry_due_at,
+    validate_max_attempts as _validate_max_attempts,
+    validate_retry_delay_seconds as _validate_retry_delay_seconds,
+    validate_visibility_timeout_seconds as _validate_visibility_timeout_seconds,
+)
 from webarchiver.db.models import (
     CaptureSearchDocument,
     GeneratedSiteCrawlerPayload,
     GetArtifact,
     GetCapture,
     PostCapture,
-    SearchIndexAlertNotification,
-    SearchIndexWorkerFleetRecommendation,
-    SearchIndexWorkerFleetTarget,
     SearchIndexWorkerLease,
     SearchIndexWorkItem,
     TopicFrontierState,
@@ -807,8 +813,7 @@ def enqueue_capture_search_index_work_item(
     normalized_kind = _required_capture_kind(capture_kind)
     normalized_capture_id = _required_positive_int(capture_id, field_name="capture_id")
     normalized_source = _required_queue_text(source, field_name="source", max_length=64)
-    if isinstance(max_attempts, bool) or max_attempts < 1 or max_attempts > 100:
-        raise ValueError("max_attempts must be between 1 and 100")
+    max_attempts = _validate_max_attempts(max_attempts)
     enqueue_now = now or datetime.now(timezone.utc)
     queue_key = _search_index_queue_key(capture_kind=normalized_kind, capture_id=normalized_capture_id)
     existing = db.query(SearchIndexWorkItem).filter(SearchIndexWorkItem.queue_key == queue_key).one_or_none()
@@ -870,10 +875,9 @@ def claim_next_search_index_work_item(
     now: datetime | None = None,
 ) -> dict[str, object]:
     normalized_worker_id = _required_queue_text(worker_id, field_name="worker_id", max_length=255)
-    if isinstance(visibility_timeout_seconds, bool) or not 1 <= visibility_timeout_seconds <= 3600:
-        raise ValueError("visibility_timeout_seconds must be between 1 and 3600")
+    visibility_timeout_seconds = _validate_visibility_timeout_seconds(visibility_timeout_seconds)
     claim_now = now or datetime.now(timezone.utc)
-    lease_expires_at = claim_now + timedelta(seconds=visibility_timeout_seconds)
+    lease_expires_at = _queue_claim_expires_at(claim_now, visibility_timeout_seconds)
     rows = list(
         db.query(SearchIndexWorkItem)
         .filter(
@@ -927,10 +931,8 @@ def process_next_search_index_work_item(
     now: datetime | None = None,
 ) -> dict[str, object]:
     normalized_worker_id = _required_queue_text(worker_id, field_name="worker_id", max_length=255)
-    if isinstance(visibility_timeout_seconds, bool) or not 1 <= visibility_timeout_seconds <= 3600:
-        raise ValueError("visibility_timeout_seconds must be between 1 and 3600")
-    if isinstance(retry_delay_seconds, bool) or not 0 <= retry_delay_seconds <= 86_400:
-        raise ValueError("retry_delay_seconds must be between 0 and 86400")
+    visibility_timeout_seconds = _validate_visibility_timeout_seconds(visibility_timeout_seconds)
+    retry_delay_seconds = _validate_retry_delay_seconds(retry_delay_seconds)
     run_now = now or datetime.now(timezone.utc)
     row = (
         db.query(SearchIndexWorkItem)
@@ -982,7 +984,7 @@ def process_next_search_index_work_item(
         else:
             row.status = "pending"
             completion_result = "retry"
-            row.next_attempt_at = run_now + timedelta(seconds=retry_delay_seconds)
+            row.next_attempt_at = _queue_retry_due_at(run_now, retry_delay_seconds)
         row.claimed_by = None
         row.lease_expires_at = None
         row.last_result_status = "index_error"
@@ -1040,8 +1042,7 @@ def process_claimed_search_index_work_item(
     normalized_work_item_id = _required_positive_int(work_item_id, field_name="work_item_id")
     normalized_worker_id = _required_queue_text(worker_id, field_name="worker_id", max_length=255)
     normalized_claim_token = _required_queue_text(claim_token, field_name="claim_token", max_length=512)
-    if isinstance(retry_delay_seconds, bool) or not 0 <= retry_delay_seconds <= 86_400:
-        raise ValueError("retry_delay_seconds must be between 0 and 86400")
+    retry_delay_seconds = _validate_retry_delay_seconds(retry_delay_seconds)
     process_now = now or datetime.now(timezone.utc)
     row = (
         db.query(SearchIndexWorkItem)
@@ -1096,7 +1097,7 @@ def process_claimed_search_index_work_item(
         else:
             row.status = "pending"
             process_result = "retry"
-            row.next_attempt_at = process_now + timedelta(seconds=retry_delay_seconds)
+            row.next_attempt_at = _queue_retry_due_at(process_now, retry_delay_seconds)
         row.claimed_by = None
         row.lease_expires_at = None
         row.last_result_status = "index_error"
@@ -1483,8 +1484,7 @@ def renew_search_index_work_item_claim(
     normalized_work_item_id = _required_positive_int(work_item_id, field_name="work_item_id")
     normalized_worker_id = _required_queue_text(worker_id, field_name="worker_id", max_length=255)
     normalized_claim_token = _required_queue_text(claim_token, field_name="claim_token", max_length=512)
-    if isinstance(visibility_timeout_seconds, bool) or not 1 <= visibility_timeout_seconds <= 3600:
-        raise ValueError("visibility_timeout_seconds must be between 1 and 3600")
+    visibility_timeout_seconds = _validate_visibility_timeout_seconds(visibility_timeout_seconds)
     renewed_at = now or datetime.now(timezone.utc)
     row = (
         db.query(SearchIndexWorkItem)
@@ -1517,7 +1517,7 @@ def renew_search_index_work_item_claim(
             visibility_timeout_seconds=visibility_timeout_seconds,
             claim_token_hash_prefix=_search_index_work_item_claim_token_hash_prefix(row),
         )
-    row.lease_expires_at = renewed_at + timedelta(seconds=visibility_timeout_seconds)
+    row.lease_expires_at = _queue_claim_expires_at(renewed_at, visibility_timeout_seconds)
     renewal = _record_search_index_work_item_renewal_metadata(
         row,
         worker_id=normalized_worker_id,
@@ -2597,83 +2597,13 @@ def record_search_index_work_item_worker_fleet_recommendation(
         worker_gap_count=_safe_int(scaling_recommendation.get("worker_gap_count")) or 0,
         now=recommendation_now,
     )
-    if _is_sqlalchemy_session(db):
-        execution_policy = _search_worker_fleet_recommendation_execution_policy(ledger_write=False)
-        execution_policy["removed_ledger_table_query"] = False
-        return {
-            "profile": "search-index-work-item-worker-fleet-recommendation-record-v1",
-            "source": "search_index_work_item_worker_fleet_profile",
-            "recommendation_result": "skipped_removed_ledger",
-            "recorded_recommendation_count": 0,
-            "recommendation_id": None,
-            "recommendation_key_hash_prefix": _hash_prefix(recommendation_key),
-            "worker_group": normalized_worker_group,
-            "readiness_status": readiness_status,
-            "recommended_action": recommended_action,
-            "recommended_worker_count": _safe_int(scaling_recommendation.get("recommended_worker_count")) or 0,
-            "healthy_worker_count": _safe_int(scaling_recommendation.get("healthy_worker_count")) or 0,
-            "worker_gap_count": _safe_int(scaling_recommendation.get("worker_gap_count")) or 0,
-            "recommendation": compact_payload,
-            "ledger_table": None,
-            "removed_table": "search_index_worker_fleet_recommendations",
-            "removed_ledger_table_query": False,
-            "execution_policy": execution_policy,
-            "limitations": [
-                *_search_worker_fleet_recommendation_limitations(),
-                "search_index_worker_fleet_recommendation_ledger_removed",
-                "no_persisted_worker_fleet_recommendation_rows",
-            ],
-        }
-    existing = (
-        db.query(SearchIndexWorkerFleetRecommendation)
-        .filter(SearchIndexWorkerFleetRecommendation.recommendation_key == recommendation_key)
-        .one_or_none()
-    )
-    if existing is not None:
-        return {
-            "profile": "search-index-work-item-worker-fleet-recommendation-record-v1",
-            "source": "search_index_worker_fleet_recommendations",
-            "recommendation_result": "skipped_existing_recommendation",
-            "recorded_recommendation_count": 0,
-            "recommendation_id": getattr(existing, "id", None),
-            "recommendation_key_hash_prefix": _hash_prefix(recommendation_key),
-            "worker_group": normalized_worker_group,
-            "readiness_status": readiness_status,
-            "recommended_action": recommended_action,
-            "recommended_worker_count": _safe_int(scaling_recommendation.get("recommended_worker_count")) or 0,
-            "healthy_worker_count": _safe_int(scaling_recommendation.get("healthy_worker_count")) or 0,
-            "worker_gap_count": _safe_int(scaling_recommendation.get("worker_gap_count")) or 0,
-            "recommendation": compact_payload,
-            "execution_policy": _search_worker_fleet_recommendation_execution_policy(ledger_write=False),
-            "limitations": _search_worker_fleet_recommendation_limitations(),
-        }
-
-    fleet_summary = fleet_profile.get("fleet_summary")
-    if not isinstance(fleet_summary, dict):
-        fleet_summary = {}
-    row = SearchIndexWorkerFleetRecommendation(
-        recommendation_key=recommendation_key,
-        worker_group=normalized_worker_group,
-        status="recorded",
-        readiness_status=readiness_status,
-        recommended_action=recommended_action,
-        recommended_worker_count=_safe_int(scaling_recommendation.get("recommended_worker_count")) or 0,
-        healthy_worker_count=_safe_int(scaling_recommendation.get("healthy_worker_count")) or 0,
-        worker_gap_count=_safe_int(scaling_recommendation.get("worker_gap_count")) or 0,
-        ready_backlog_count=_safe_int(fleet_summary.get("ready_backlog_count")) or 0,
-        observed_workload_count=_safe_int(fleet_summary.get("observed_workload_count")) or 0,
-        target_ready_backlog_per_worker=_safe_int(fleet_summary.get("target_ready_backlog_per_worker")) or 0,
-        max_recommended_worker_count=_safe_int(fleet_summary.get("max_recommended_worker_count")) or 0,
-        recommendation_json=compact_payload,
-    )
-    db.add(row)
-    db.flush()
+    execution_policy = _search_worker_fleet_recommendation_execution_policy(ledger_write=False)
+    execution_policy["removed_ledger_table_query"] = False
     return {
         "profile": "search-index-work-item-worker-fleet-recommendation-record-v1",
-        "source": "search_index_worker_fleet_recommendations",
-        "recommendation_result": "recorded",
-        "recorded_recommendation_count": 1,
-        "recommendation_id": getattr(row, "id", None),
+        "source": "search_index_work_item_worker_fleet_profile",
+        "recommendation_result": "skipped_removed_ledger",
+        "recorded_recommendation_count": 0,
         "recommendation_key_hash_prefix": _hash_prefix(recommendation_key),
         "worker_group": normalized_worker_group,
         "readiness_status": readiness_status,
@@ -2682,8 +2612,15 @@ def record_search_index_work_item_worker_fleet_recommendation(
         "healthy_worker_count": _safe_int(scaling_recommendation.get("healthy_worker_count")) or 0,
         "worker_gap_count": _safe_int(scaling_recommendation.get("worker_gap_count")) or 0,
         "recommendation": compact_payload,
-        "execution_policy": _search_worker_fleet_recommendation_execution_policy(ledger_write=True),
-        "limitations": _search_worker_fleet_recommendation_limitations(),
+        "ledger_table": None,
+        "removed_table": "search_index_worker_fleet_recommendations",
+        "removed_ledger_table_query": False,
+        "execution_policy": execution_policy,
+        "limitations": [
+            *_search_worker_fleet_recommendation_limitations(),
+            "search_index_worker_fleet_recommendation_ledger_removed",
+            "no_persisted_worker_fleet_recommendation_rows",
+        ],
     }
 
 
@@ -2700,101 +2637,11 @@ def search_index_worker_fleet_recommendation_profile(
     if worker_group is not None:
         normalized_worker_group = _required_queue_text(worker_group, field_name="worker_group", max_length=96)
     profile_now = now or datetime.now(timezone.utc)
-    if _is_sqlalchemy_session(db):
-        return _removed_search_worker_fleet_recommendation_profile(
-            limit=limit,
-            worker_group=normalized_worker_group,
-            now=profile_now,
-        )
-    query = db.query(SearchIndexWorkerFleetRecommendation)
-    if normalized_worker_group is not None:
-        query = query.filter(SearchIndexWorkerFleetRecommendation.worker_group == normalized_worker_group)
-    rows = list(
-        query.order_by(SearchIndexWorkerFleetRecommendation.created_at.desc(), SearchIndexWorkerFleetRecommendation.id.desc())
-        .limit(limit + 1)
-        .all()
+    return _removed_search_worker_fleet_recommendation_profile(
+        limit=limit,
+        worker_group=normalized_worker_group,
+        now=profile_now,
     )
-    if normalized_worker_group is not None:
-        rows = [
-            row
-            for row in rows
-            if _text_value(getattr(row, "worker_group", None)) == normalized_worker_group
-        ]
-    sampled_rows = rows[:limit]
-    status_counts: dict[str, int] = {}
-    readiness_counts: dict[str, int] = {}
-    action_counts: dict[str, int] = {}
-    latest_created_at: datetime | None = None
-    recommendation_rows: list[dict[str, object]] = []
-    for row in sampled_rows:
-        status = _text_value(getattr(row, "status", None)) or "unknown"
-        readiness_status = _text_value(getattr(row, "readiness_status", None)) or "unknown"
-        recommended_action = _text_value(getattr(row, "recommended_action", None)) or "unknown"
-        status_counts[status] = status_counts.get(status, 0) + 1
-        readiness_counts[readiness_status] = readiness_counts.get(readiness_status, 0) + 1
-        action_counts[recommended_action] = action_counts.get(recommended_action, 0) + 1
-        created_at = _datetime_or_none(getattr(row, "created_at", None), reference=profile_now)
-        if created_at is not None and (latest_created_at is None or created_at > latest_created_at):
-            latest_created_at = created_at
-        recommendation_rows.append(
-            {
-                "recommendation_id": getattr(row, "id", None),
-                "recommendation_key_hash_prefix": _hash_prefix(getattr(row, "recommendation_key", None)),
-                "worker_group": _text_value(getattr(row, "worker_group", None)),
-                "status": status,
-                "readiness_status": readiness_status,
-                "recommended_action": recommended_action,
-                "recommended_worker_count": _safe_int(getattr(row, "recommended_worker_count", None)) or 0,
-                "healthy_worker_count": _safe_int(getattr(row, "healthy_worker_count", None)) or 0,
-                "worker_gap_count": _safe_int(getattr(row, "worker_gap_count", None)) or 0,
-                "ready_backlog_count": _safe_int(getattr(row, "ready_backlog_count", None)) or 0,
-                "observed_workload_count": _safe_int(getattr(row, "observed_workload_count", None)) or 0,
-                "created_at": created_at.isoformat() if created_at is not None else None,
-            }
-        )
-    return {
-        "profile": "search-index-worker-fleet-recommendation-ledger-profile-v1",
-        "source": "search_index_worker_fleet_recommendations",
-        "as_of": profile_now.isoformat(),
-        "worker_group_filter": normalized_worker_group,
-        "sample_coverage": {
-            "limit": limit,
-            "sampled_recommendation_count": len(sampled_rows),
-            "recommendation_sample_truncated": len(rows) > limit,
-        },
-        "recommendation_summary": {
-            "recommendation_count": len(sampled_rows),
-            "latest_created_at": latest_created_at.isoformat() if latest_created_at is not None else None,
-        },
-        "status_counts": status_counts,
-        "readiness_counts": readiness_counts,
-        "recommended_action_counts": action_counts,
-        "recommendation_rows": recommendation_rows,
-        "execution_policy": {
-            "metadata_only": True,
-            "bounded_recommendation_ledger_scan": True,
-            "payload_bytes_read": False,
-            "search_document_write": False,
-            "queue_mutation": False,
-            "worker_process_probe": False,
-            "worker_process_mutation": False,
-            "raw_worker_ids_returned": False,
-        },
-        "limitations": [
-            "search_index_worker_fleet_recommendation_ledger_profile",
-            "bounded_search_index_worker_fleet_recommendation_ledger_profile",
-            "metadata_only_worker_fleet_recommendation_ledger_scan",
-            "not_autoscaler",
-            "not_worker_membership_registry",
-            "not_worker_process_probe",
-            "not_worker_process_mutation",
-            "not_distributed_search_backend",
-            "raw_worker_ids_not_returned",
-            "raw_urls_not_returned",
-            "payload_bytes_not_returned",
-            "artifact_paths_not_returned",
-        ],
-    }
 
 
 def record_search_index_worker_fleet_target(
@@ -2808,7 +2655,6 @@ def record_search_index_worker_fleet_target(
     force_record: bool = False,
     now: datetime | None = None,
 ) -> dict[str, object]:
-    target_now = now or datetime.now(timezone.utc)
     normalized_worker_group = _required_queue_text(worker_group, field_name="worker_group", max_length=96)
     if (
         isinstance(recommendation_limit, bool)
@@ -2830,163 +2676,29 @@ def record_search_index_worker_fleet_target(
         raise ValueError("min_worker_count must be <= max_worker_count")
     if not isinstance(force_record, bool):
         raise ValueError("force_record must be a boolean")
-
-    if _is_sqlalchemy_session(db):
-        execution_policy = _search_worker_fleet_target_execution_policy(ledger_write=False)
-        execution_policy["removed_recommendation_ledger_table_query"] = False
-        execution_policy["removed_target_ledger_table_query"] = False
-        return {
-            "profile": "search-index-worker-fleet-target-record-v1",
-            "source": "search_index_worker_fleet_recommendations",
-            "target_result": "skipped_removed_recommendation_ledger",
-            "recorded_target_count": 0,
-            "target_id": None,
-            "worker_group": normalized_worker_group,
-            "recommendation_ledger_table": None,
-            "target_ledger_table": None,
-            "removed_table": "search_index_worker_fleet_recommendations",
-            "removed_target_table": "search_index_worker_fleet_targets",
-            "removed_ledger_table_query": False,
-            "execution_policy": execution_policy,
-            "limitations": [
-                *_search_worker_fleet_target_limitations(),
-                "search_index_worker_fleet_recommendation_ledger_removed",
-                "search_index_worker_fleet_target_ledger_removed",
-                "no_persisted_worker_fleet_recommendation_rows",
-                "no_persisted_worker_fleet_target_rows",
-            ],
-        }
-
-    recommendation_rows = list(
-        db.query(SearchIndexWorkerFleetRecommendation)
-        .filter(SearchIndexWorkerFleetRecommendation.worker_group == normalized_worker_group)
-        .filter(SearchIndexWorkerFleetRecommendation.status == "recorded")
-        .order_by(
-            SearchIndexWorkerFleetRecommendation.created_at.desc(),
-            SearchIndexWorkerFleetRecommendation.id.desc(),
-        )
-        .limit(recommendation_limit)
-        .all()
-    )
-    latest_recommendation = recommendation_rows[0] if recommendation_rows else None
-    if latest_recommendation is None:
-        return {
-            "profile": "search-index-worker-fleet-target-record-v1",
-            "source": "search_index_worker_fleet_recommendations",
-            "target_result": "skipped_no_recommendation",
-            "recorded_target_count": 0,
-            "worker_group": normalized_worker_group,
-            "execution_policy": _search_worker_fleet_target_execution_policy(ledger_write=False),
-            "limitations": _search_worker_fleet_target_limitations(),
-        }
-
-    recommended_worker_count = _safe_int(getattr(latest_recommendation, "recommended_worker_count", None)) or 0
-    healthy_worker_count = _safe_int(getattr(latest_recommendation, "healthy_worker_count", None)) or 0
-    observed_current_worker_count = current_worker_count if current_worker_count is not None else healthy_worker_count
-    desired_worker_count = max(min_worker_count, min(max_worker_count, recommended_worker_count))
-    orchestration_action = _search_worker_fleet_target_action(
-        desired_worker_count=desired_worker_count,
-        current_worker_count=observed_current_worker_count,
-    )
-    recommended_action = _text_value(getattr(latest_recommendation, "recommended_action", None)) or "unknown"
-    target_payload = _search_worker_fleet_target_payload(
-        latest_recommendation,
-        worker_group=normalized_worker_group,
-        target_recorded_at=target_now,
-        current_worker_count=observed_current_worker_count,
-        desired_worker_count=desired_worker_count,
-        min_worker_count=min_worker_count,
-        max_worker_count=max_worker_count,
-        orchestration_action=orchestration_action,
-    )
-    if orchestration_action == "hold_steady" and not force_record:
-        return {
-            "profile": "search-index-worker-fleet-target-record-v1",
-            "source": "search_index_worker_fleet_recommendations",
-            "target_result": "skipped_no_orchestration_change",
-            "recorded_target_count": 0,
-            "worker_group": normalized_worker_group,
-            "orchestration_action": orchestration_action,
-            "desired_worker_count": desired_worker_count,
-            "current_worker_count": observed_current_worker_count,
-            "recommended_action": recommended_action,
-            "recommended_worker_count": recommended_worker_count,
-            "target": target_payload,
-            "execution_policy": _search_worker_fleet_target_execution_policy(ledger_write=False),
-            "limitations": _search_worker_fleet_target_limitations(),
-        }
-
-    target_key = _search_worker_fleet_target_key(
-        worker_group=normalized_worker_group,
-        source_recommendation_key=getattr(latest_recommendation, "recommendation_key", None),
-        source_recommendation_id=_safe_int(getattr(latest_recommendation, "id", None)),
-        desired_worker_count=desired_worker_count,
-        current_worker_count=observed_current_worker_count,
-        min_worker_count=min_worker_count,
-        max_worker_count=max_worker_count,
-        orchestration_action=orchestration_action,
-        now=target_now,
-    )
-    existing = (
-        db.query(SearchIndexWorkerFleetTarget)
-        .filter(SearchIndexWorkerFleetTarget.target_key == target_key)
-        .one_or_none()
-    )
-    if existing is not None:
-        return {
-            "profile": "search-index-worker-fleet-target-record-v1",
-            "source": "search_index_worker_fleet_targets",
-            "target_result": "skipped_existing_target",
-            "recorded_target_count": 0,
-            "target_id": getattr(existing, "id", None),
-            "target_key_hash_prefix": _hash_prefix(target_key),
-            "worker_group": normalized_worker_group,
-            "orchestration_action": orchestration_action,
-            "desired_worker_count": desired_worker_count,
-            "current_worker_count": observed_current_worker_count,
-            "recommended_action": recommended_action,
-            "recommended_worker_count": recommended_worker_count,
-            "target": target_payload,
-            "execution_policy": _search_worker_fleet_target_execution_policy(ledger_write=False),
-            "limitations": _search_worker_fleet_target_limitations(),
-        }
-
-    row = SearchIndexWorkerFleetTarget(
-        target_key=target_key,
-        worker_group=normalized_worker_group,
-        status="pending",
-        orchestration_action=orchestration_action,
-        desired_worker_count=desired_worker_count,
-        current_worker_count=observed_current_worker_count,
-        min_worker_count=min_worker_count,
-        max_worker_count=max_worker_count,
-        source_recommendation_id=getattr(latest_recommendation, "id", None),
-        source_recommendation_key_hash_prefix=_hash_prefix(getattr(latest_recommendation, "recommendation_key", None)),
-        recommended_action=recommended_action,
-        recommended_worker_count=recommended_worker_count,
-        healthy_worker_count=healthy_worker_count,
-        worker_gap_count=_safe_int(getattr(latest_recommendation, "worker_gap_count", None)) or 0,
-        ready_backlog_count=_safe_int(getattr(latest_recommendation, "ready_backlog_count", None)) or 0,
-        target_json=target_payload,
-    )
-    db.add(row)
-    db.flush()
+    execution_policy = _search_worker_fleet_target_execution_policy(ledger_write=False)
+    execution_policy["removed_recommendation_ledger_table_query"] = False
+    execution_policy["removed_target_ledger_table_query"] = False
     return {
         "profile": "search-index-worker-fleet-target-record-v1",
-        "source": "search_index_worker_fleet_targets",
-        "target_result": "recorded",
-        "recorded_target_count": 1,
-        "target_id": getattr(row, "id", None),
-        "target_key_hash_prefix": _hash_prefix(target_key),
+        "source": "search_index_worker_fleet_recommendations",
+        "target_result": "skipped_removed_recommendation_ledger",
+        "recorded_target_count": 0,
+        "target_id": None,
         "worker_group": normalized_worker_group,
-        "orchestration_action": orchestration_action,
-        "desired_worker_count": desired_worker_count,
-        "current_worker_count": observed_current_worker_count,
-        "recommended_action": recommended_action,
-        "recommended_worker_count": recommended_worker_count,
-        "target": target_payload,
-        "execution_policy": _search_worker_fleet_target_execution_policy(ledger_write=True),
-        "limitations": _search_worker_fleet_target_limitations(),
+        "recommendation_ledger_table": None,
+        "target_ledger_table": None,
+        "removed_table": "search_index_worker_fleet_recommendations",
+        "removed_target_table": "search_index_worker_fleet_targets",
+        "removed_ledger_table_query": False,
+        "execution_policy": execution_policy,
+        "limitations": [
+            *_search_worker_fleet_target_limitations(),
+            "search_index_worker_fleet_recommendation_ledger_removed",
+            "search_index_worker_fleet_target_ledger_removed",
+            "no_persisted_worker_fleet_recommendation_rows",
+            "no_persisted_worker_fleet_target_rows",
+        ],
     }
 
 
@@ -3003,132 +2715,11 @@ def search_index_worker_fleet_target_profile(
     if worker_group is not None:
         normalized_worker_group = _required_queue_text(worker_group, field_name="worker_group", max_length=96)
     profile_now = now or datetime.now(timezone.utc)
-    if _is_sqlalchemy_session(db):
-        return _removed_search_worker_fleet_target_profile(
-            limit=limit,
-            worker_group=normalized_worker_group,
-            now=profile_now,
-        )
-    query = db.query(SearchIndexWorkerFleetTarget)
-    if normalized_worker_group is not None:
-        query = query.filter(SearchIndexWorkerFleetTarget.worker_group == normalized_worker_group)
-    rows = list(
-        query.order_by(SearchIndexWorkerFleetTarget.created_at.desc(), SearchIndexWorkerFleetTarget.id.desc())
-        .limit(limit + 1)
-        .all()
+    return _removed_search_worker_fleet_target_profile(
+        limit=limit,
+        worker_group=normalized_worker_group,
+        now=profile_now,
     )
-    if normalized_worker_group is not None:
-        rows = [
-            row
-            for row in rows
-            if _text_value(getattr(row, "worker_group", None)) == normalized_worker_group
-        ]
-    sampled_rows = rows[:limit]
-    status_counts: dict[str, int] = {}
-    action_counts: dict[str, int] = {}
-    latest_created_at: datetime | None = None
-    target_rows: list[dict[str, object]] = []
-    for row in sampled_rows:
-        status = _text_value(getattr(row, "status", None)) or "unknown"
-        orchestration_action = _text_value(getattr(row, "orchestration_action", None)) or "unknown"
-        status_counts[status] = status_counts.get(status, 0) + 1
-        action_counts[orchestration_action] = action_counts.get(orchestration_action, 0) + 1
-        created_at = _datetime_or_none(getattr(row, "created_at", None), reference=profile_now)
-        claimed_at = _datetime_or_none(getattr(row, "claimed_at", None), reference=profile_now)
-        claim_expires_at = _datetime_or_none(getattr(row, "claim_expires_at", None), reference=profile_now)
-        completed_at = _datetime_or_none(getattr(row, "completed_at", None), reference=profile_now)
-        applied_at = _datetime_or_none(getattr(row, "applied_at", None), reference=profile_now)
-        claim_lease_status = "not_claimed"
-        if status == "claimed":
-            claim_lease_status = (
-                "expired"
-                if claim_expires_at is not None and claim_expires_at <= profile_now
-                else "active"
-            )
-        if created_at is not None and (latest_created_at is None or created_at > latest_created_at):
-            latest_created_at = created_at
-        target_rows.append(
-            {
-                "target_id": getattr(row, "id", None),
-                "target_key_hash_prefix": _hash_prefix(getattr(row, "target_key", None)),
-                "worker_group": _text_value(getattr(row, "worker_group", None)),
-                "status": status,
-                "orchestration_action": orchestration_action,
-                "desired_worker_count": _safe_int(getattr(row, "desired_worker_count", None)) or 0,
-                "current_worker_count": _safe_int(getattr(row, "current_worker_count", None)) or 0,
-                "min_worker_count": _safe_int(getattr(row, "min_worker_count", None)) or 0,
-                "max_worker_count": _safe_int(getattr(row, "max_worker_count", None)) or 0,
-                "source_recommendation_id": getattr(row, "source_recommendation_id", None),
-                "source_recommendation_key_hash_prefix": _text_value(
-                    getattr(row, "source_recommendation_key_hash_prefix", None)
-                ),
-                "recommended_action": _text_value(getattr(row, "recommended_action", None)),
-                "recommended_worker_count": _safe_int(getattr(row, "recommended_worker_count", None)) or 0,
-                "healthy_worker_count": _safe_int(getattr(row, "healthy_worker_count", None)) or 0,
-                "worker_gap_count": _safe_int(getattr(row, "worker_gap_count", None)) or 0,
-                "ready_backlog_count": _safe_int(getattr(row, "ready_backlog_count", None)) or 0,
-                "orchestrator_id_hash_prefix": _text_value(getattr(row, "orchestrator_id_hash_prefix", None)),
-                "claim_token_hash_prefix": _search_worker_fleet_target_claim_token_hash_prefix(row),
-                "claim_lease_status": claim_lease_status,
-                "claimed_at": claimed_at.isoformat() if claimed_at is not None else None,
-                "claim_expires_at": claim_expires_at.isoformat() if claim_expires_at is not None else None,
-                "completed_at": completed_at.isoformat() if completed_at is not None else None,
-                "applied_at": applied_at.isoformat() if applied_at is not None else None,
-                "result_status": _text_value(getattr(row, "result_status", None)),
-                "last_error_kind": _text_value(getattr(row, "last_error_kind", None)),
-                "attempt_count": _safe_int(getattr(row, "attempt_count", None)) or 0,
-                "max_attempts": _safe_int(getattr(row, "max_attempts", None)) or 0,
-                "created_at": created_at.isoformat() if created_at is not None else None,
-            }
-        )
-    return {
-        "profile": "search-index-worker-fleet-target-profile-v1",
-        "source": "search_index_worker_fleet_targets",
-        "as_of": profile_now.isoformat(),
-        "worker_group_filter": normalized_worker_group,
-        "sample_coverage": {
-            "limit": limit,
-            "sampled_target_count": len(sampled_rows),
-            "target_sample_truncated": len(rows) > limit,
-        },
-        "target_summary": {
-            "target_count": len(sampled_rows),
-            "latest_created_at": latest_created_at.isoformat() if latest_created_at is not None else None,
-        },
-        "status_counts": status_counts,
-        "orchestration_action_counts": action_counts,
-        "target_rows": target_rows,
-        "execution_policy": {
-            "metadata_only": True,
-            "bounded_target_ledger_scan": True,
-            "payload_bytes_read": False,
-            "search_document_write": False,
-            "queue_mutation": False,
-            "worker_process_probe": False,
-            "worker_process_mutation": False,
-            "external_orchestrator_invoked": False,
-            "external_orchestrator_completion_recorded": False,
-            "raw_worker_ids_returned": False,
-            "raw_orchestrator_ids_returned": False,
-        },
-        "limitations": [
-            "search_index_worker_fleet_target_profile",
-            "bounded_search_index_worker_fleet_target_profile",
-            "metadata_only_worker_fleet_target_ledger_scan",
-            "orchestrator_handoff_observation_only",
-            "not_kubernetes_api_call",
-            "not_hpa_adapter",
-            "not_worker_membership_registry",
-            "not_worker_process_probe",
-            "not_worker_process_mutation",
-            "not_distributed_search_backend",
-            "raw_worker_ids_not_returned",
-            "raw_orchestrator_ids_not_returned",
-            "raw_urls_not_returned",
-            "payload_bytes_not_returned",
-            "artifact_paths_not_returned",
-        ],
-    }
 
 
 def claim_next_search_index_worker_fleet_target(
@@ -3147,60 +2738,13 @@ def claim_next_search_index_worker_fleet_target(
     normalized_worker_group = None
     if worker_group is not None:
         normalized_worker_group = _required_queue_text(worker_group, field_name="worker_group", max_length=96)
-    if (
-        isinstance(visibility_timeout_seconds, bool)
-        or not isinstance(visibility_timeout_seconds, int)
-        or not 1 <= visibility_timeout_seconds <= 3600
-    ):
-        raise ValueError("visibility_timeout_seconds must be between 1 and 3600")
+    visibility_timeout_seconds = _validate_visibility_timeout_seconds(visibility_timeout_seconds)
     claim_now = now or datetime.now(timezone.utc)
-    if _is_sqlalchemy_session(db):
-        return _removed_search_worker_fleet_target_claim_response(
-            orchestrator_id=normalized_orchestrator_id,
-            worker_group=normalized_worker_group,
-            visibility_timeout_seconds=visibility_timeout_seconds,
-            claimed_at=claim_now,
-        )
-    query = db.query(SearchIndexWorkerFleetTarget).filter(SearchIndexWorkerFleetTarget.status == "pending")
-    if normalized_worker_group is not None:
-        query = query.filter(SearchIndexWorkerFleetTarget.worker_group == normalized_worker_group)
-    rows = list(
-        query.order_by(SearchIndexWorkerFleetTarget.created_at.asc(), SearchIndexWorkerFleetTarget.id.asc())
-        .with_for_update(skip_locked=True)
-        .limit(1)
-        .all()
-    )
-    row = rows[0] if rows else None
-    if row is None:
-        return _search_worker_fleet_target_claim_response(
-            row=None,
-            claim_result="no_pending_target",
-            orchestrator_id=normalized_orchestrator_id,
-            worker_group=normalized_worker_group,
-            visibility_timeout_seconds=visibility_timeout_seconds,
-            claim_token=None,
-            claim_token_hash_prefix=None,
-            claimed_at=claim_now,
-            claim_expires_at=claim_now + timedelta(seconds=visibility_timeout_seconds),
-        )
-
-    claim_token, claim = _claim_search_worker_fleet_target_row(
-        row,
+    return _removed_search_worker_fleet_target_claim_response(
         orchestrator_id=normalized_orchestrator_id,
-        claimed_at=claim_now,
+        worker_group=normalized_worker_group,
         visibility_timeout_seconds=visibility_timeout_seconds,
-    )
-    db.flush()
-    return _search_worker_fleet_target_claim_response(
-        row=row,
-        claim_result="claimed",
-        orchestrator_id=normalized_orchestrator_id,
-        worker_group=_text_value(getattr(row, "worker_group", None)),
-        visibility_timeout_seconds=visibility_timeout_seconds,
-        claim_token=claim_token,
-        claim_token_hash_prefix=claim["claim_token_hash_prefix"],
         claimed_at=claim_now,
-        claim_expires_at=getattr(row, "claim_expires_at", None),
     )
 
 
@@ -3215,13 +2759,13 @@ def complete_search_index_worker_fleet_target(
     error_kind: str | None = None,
     now: datetime | None = None,
 ) -> dict[str, object]:
-    normalized_target_id = _required_positive_int(target_id, field_name="target_id")
+    _required_positive_int(target_id, field_name="target_id")
     normalized_orchestrator_id = _required_queue_text(
         orchestrator_id,
         field_name="orchestrator_id",
         max_length=255,
     )
-    normalized_claim_token = _required_queue_text(claim_token, field_name="claim_token", max_length=512)
+    _required_queue_text(claim_token, field_name="claim_token", max_length=512)
     normalized_completion_status = _required_queue_text(
         completion_status,
         field_name="completion_status",
@@ -3235,92 +2779,12 @@ def complete_search_index_worker_fleet_target(
         or observed_worker_count < 0
     ):
         raise ValueError("observed_worker_count must be >= 0")
-    normalized_error_kind = None
     if error_kind is not None:
-        normalized_error_kind = _required_queue_text(error_kind, field_name="error_kind", max_length=120)
+        _required_queue_text(error_kind, field_name="error_kind", max_length=120)
     complete_now = now or datetime.now(timezone.utc)
-    if _is_sqlalchemy_session(db):
-        result = _search_worker_fleet_target_complete_response(
-            row=None,
-            completion_result="skipped_removed_ledger",
-            orchestrator_id=normalized_orchestrator_id,
-            completed_at=complete_now,
-            lease_status="unknown",
-        )
-        result.update(
-            {
-                "ledger_table": None,
-                "removed_table": "search_index_worker_fleet_targets",
-                "removed_ledger_table_query": False,
-            }
-        )
-        execution_policy = result.get("execution_policy")
-        if isinstance(execution_policy, dict):
-            execution_policy["removed_target_ledger_table_query"] = False
-        limitations = result.get("limitations")
-        if isinstance(limitations, list):
-            limitations.extend(
-                [
-                    "search_index_worker_fleet_target_ledger_removed",
-                    "no_persisted_worker_fleet_target_rows",
-                ]
-            )
-        return result
-    row = (
-        db.query(SearchIndexWorkerFleetTarget)
-        .filter(SearchIndexWorkerFleetTarget.id == normalized_target_id)
-        .with_for_update()
-        .one_or_none()
-    )
-    if row is None:
-        return _search_worker_fleet_target_complete_response(
-            row=None,
-            completion_result="not_found",
-            orchestrator_id=normalized_orchestrator_id,
-            completed_at=complete_now,
-            lease_status="unknown",
-        )
-
-    lease_status = _search_worker_fleet_target_claim_guard(
-        row,
-        orchestrator_id=normalized_orchestrator_id,
-        claim_token=normalized_claim_token,
-        now=complete_now,
-    )
-    if lease_status != "active":
-        return _search_worker_fleet_target_complete_response(
-            row=row,
-            completion_result=lease_status,
-            orchestrator_id=normalized_orchestrator_id,
-            completed_at=complete_now,
-            lease_status=lease_status,
-            claim_token_hash_prefix=_search_worker_fleet_target_claim_token_hash_prefix(row),
-        )
-
-    row.status = normalized_completion_status
-    row.result_status = normalized_completion_status
-    row.last_error_kind = normalized_error_kind
-    row.completed_at = complete_now
-    row.applied_at = complete_now if normalized_completion_status == "applied" else None
-    row.target_json = _search_worker_fleet_target_json_with_completion(
-        row,
-        orchestrator_id=normalized_orchestrator_id,
-        completion_status=normalized_completion_status,
-        completed_at=complete_now,
-        observed_worker_count=observed_worker_count,
-        error_kind=normalized_error_kind,
-    )
-    db.flush()
-    return _search_worker_fleet_target_complete_response(
-        row=row,
-        completion_result="completed",
+    return _removed_search_worker_fleet_target_complete_response(
         orchestrator_id=normalized_orchestrator_id,
         completed_at=complete_now,
-        lease_status="active",
-        completion_status=normalized_completion_status,
-        observed_worker_count=observed_worker_count,
-        error_kind=normalized_error_kind,
-        claim_token_hash_prefix=_search_worker_fleet_target_claim_token_hash_prefix(row),
     )
 
 
@@ -3337,171 +2801,11 @@ def reclaim_expired_search_index_worker_fleet_targets(
     if worker_group is not None:
         normalized_worker_group = _required_queue_text(worker_group, field_name="worker_group", max_length=96)
     reclaim_now = now or datetime.now(timezone.utc)
-    if _is_sqlalchemy_session(db):
-        return _removed_search_worker_fleet_target_reclaim_response(
-            limit=limit,
-            worker_group=normalized_worker_group,
-            now=reclaim_now,
-        )
-    query = db.query(SearchIndexWorkerFleetTarget).filter(
-        SearchIndexWorkerFleetTarget.status == "claimed",
-        SearchIndexWorkerFleetTarget.claim_expires_at <= reclaim_now,
+    return _removed_search_worker_fleet_target_reclaim_response(
+        limit=limit,
+        worker_group=normalized_worker_group,
+        now=reclaim_now,
     )
-    if normalized_worker_group is not None:
-        query = query.filter(SearchIndexWorkerFleetTarget.worker_group == normalized_worker_group)
-    candidate_rows = list(
-        query.order_by(
-            SearchIndexWorkerFleetTarget.claim_expires_at.asc(),
-            SearchIndexWorkerFleetTarget.id.asc(),
-        )
-        .with_for_update(skip_locked=True)
-        .limit(limit)
-        .all()
-    )
-    expired_rows: list[object] = []
-    for row in candidate_rows:
-        if _text_value(getattr(row, "status", None)) != "claimed":
-            continue
-        if normalized_worker_group is not None and _text_value(getattr(row, "worker_group", None)) != normalized_worker_group:
-            continue
-        claim_expires_at = _datetime_or_none(getattr(row, "claim_expires_at", None), reference=reclaim_now)
-        if claim_expires_at is None or claim_expires_at > reclaim_now:
-            continue
-        expired_rows.append(row)
-        if len(expired_rows) >= limit:
-            break
-
-    reclaimed_count = 0
-    failed_count = 0
-    target_rows: list[dict[str, object]] = []
-    for row in expired_rows:
-        claim_expires_at = _datetime_or_none(getattr(row, "claim_expires_at", None), reference=reclaim_now)
-        claim_token_hash_prefix = _search_worker_fleet_target_claim_token_hash_prefix(row)
-        orchestrator_id_hash_prefix = _text_value(getattr(row, "orchestrator_id_hash_prefix", None))
-        attempt_count = _safe_int(getattr(row, "attempt_count", None)) or 0
-        max_attempts = max(1, _safe_int(getattr(row, "max_attempts", None)) or 1)
-        if attempt_count >= max_attempts:
-            reclaim_result = "failed_max_attempts"
-            status = "failed"
-            row.status = status
-            row.result_status = "failed"
-            row.last_error_kind = "target_claim_expired_max_attempts"
-            row.completed_at = reclaim_now
-            row.applied_at = None
-            failed_count += 1
-        else:
-            reclaim_result = "reclaimed"
-            status = "pending"
-            row.status = status
-            row.result_status = "reclaimed"
-            row.last_error_kind = "target_claim_expired"
-            row.completed_at = None
-            row.applied_at = None
-            reclaimed_count += 1
-        target_json = _search_worker_fleet_target_json(row)
-        target_json.update(
-            {
-                "status": status,
-                "last_reclaim": {
-                    "profile": "search-index-worker-fleet-target-expired-claim-reclaim-v1",
-                    "reclaim_result": reclaim_result,
-                    "reclaimed_at": reclaim_now.isoformat(),
-                    "claim_expires_at": claim_expires_at.isoformat() if claim_expires_at is not None else None,
-                    "attempt_count": attempt_count,
-                    "max_attempts": max_attempts,
-                    "orchestrator_id_hash_prefix": orchestrator_id_hash_prefix,
-                    "claim_token_hash_prefix": claim_token_hash_prefix,
-                    "claim_token_hash_only_persisted": True,
-                    "raw_orchestrator_id_persisted": False,
-                    "kubernetes_api_called_by_webarchiver": False,
-                    "worker_process_mutation_by_webarchiver": False,
-                },
-                "external_orchestrator_completion_recorded": False,
-                "kubernetes_api_called_by_webarchiver": False,
-                "worker_process_mutation_by_webarchiver": False,
-            }
-        )
-        row.target_json = target_json
-        row.orchestrator_id_hash = None
-        row.orchestrator_id_hash_prefix = None
-        row.claim_token_hash = None
-        row.claimed_at = None
-        row.claim_expires_at = None
-        target_rows.append(
-            {
-                "target_id": getattr(row, "id", None),
-                "target_key_hash_prefix": _hash_prefix(getattr(row, "target_key", None)),
-                "worker_group": _text_value(getattr(row, "worker_group", None)),
-                "reclaim_result": reclaim_result,
-                "status": status,
-                "orchestration_action": _text_value(getattr(row, "orchestration_action", None)),
-                "desired_worker_count": _safe_int(getattr(row, "desired_worker_count", None)) or 0,
-                "current_worker_count": _safe_int(getattr(row, "current_worker_count", None)) or 0,
-                "attempt_count": attempt_count,
-                "max_attempts": max_attempts,
-                "claim_expires_at": claim_expires_at.isoformat() if claim_expires_at is not None else None,
-                "orchestrator_id_hash_prefix": orchestrator_id_hash_prefix,
-                "claim_token_hash_prefix": claim_token_hash_prefix,
-                "raw_worker_ids_returned": False,
-                "raw_orchestrator_ids_returned": False,
-            }
-        )
-    if expired_rows:
-        db.flush()
-    reclaim_result = "idle" if not expired_rows else "reclaimed"
-    if failed_count and failed_count == len(expired_rows):
-        reclaim_result = "failed"
-    elif failed_count:
-        reclaim_result = "mixed"
-    return {
-        "profile": "search-index-worker-fleet-target-expired-claim-reclaim-v1",
-        "source": "search_index_worker_fleet_targets",
-        "reclaim_result": reclaim_result,
-        "worker_group_filter": normalized_worker_group,
-        "sample_coverage": {
-            "limit": limit,
-            "expired_claim_count": len(expired_rows),
-            "candidate_count": len(candidate_rows),
-            "candidate_sample_truncated": len(candidate_rows) >= limit,
-        },
-        "reclaimed_target_count": reclaimed_count,
-        "failed_target_count": failed_count,
-        "target_rows": target_rows,
-        "execution_policy": {
-            "metadata_only": True,
-            "expired_claim_scan": True,
-            "target_reclaim_mutation": bool(expired_rows),
-            "claim_token_hash_cleared": bool(expired_rows),
-            "external_orchestrator_invoked": False,
-            "kubernetes_api_called": False,
-            "worker_process_probe": False,
-            "worker_process_mutation": False,
-            "search_document_write": False,
-            "queue_mutation": False,
-            "raw_worker_ids_returned": False,
-            "raw_orchestrator_ids_returned": False,
-        },
-        "limitations": [
-            "search_index_worker_fleet_target_expired_claim_reclaim",
-            "bounded_search_index_worker_fleet_target_expired_claim_reclaim",
-            "metadata_only_expired_target_claim_scan",
-            "target_claim_reclaim_only",
-            "claim_token_hash_cleared_on_reclaim",
-            "external_orchestrator_consumption_recovery",
-            "not_kubernetes_api_call",
-            "not_hpa_adapter",
-            "not_autoscaler",
-            "not_worker_membership_registry",
-            "not_worker_process_probe",
-            "not_worker_process_mutation",
-            "not_distributed_search_backend",
-            "raw_worker_ids_not_returned",
-            "raw_orchestrator_ids_not_returned",
-            "raw_urls_not_returned",
-            "payload_bytes_not_returned",
-            "artifact_paths_not_returned",
-        ],
-    }
 
 
 def _removed_search_worker_fleet_recommendation_profile(
@@ -3628,36 +2932,72 @@ def _removed_search_worker_fleet_target_claim_response(
     visibility_timeout_seconds: int,
     claimed_at: datetime,
 ) -> dict[str, object]:
-    result = _search_worker_fleet_target_claim_response(
-        row=None,
-        claim_result="skipped_removed_ledger",
-        orchestrator_id=orchestrator_id,
-        worker_group=worker_group,
-        visibility_timeout_seconds=visibility_timeout_seconds,
-        claim_token=None,
-        claim_token_hash_prefix=None,
-        claimed_at=claimed_at,
-        claim_expires_at=claimed_at + timedelta(seconds=visibility_timeout_seconds),
-    )
-    result.update(
-        {
-            "ledger_table": None,
-            "removed_table": "search_index_worker_fleet_targets",
-            "removed_ledger_table_query": False,
-        }
-    )
-    execution_policy = result.get("execution_policy")
-    if isinstance(execution_policy, dict):
-        execution_policy["removed_target_ledger_table_query"] = False
-    limitations = result.get("limitations")
-    if isinstance(limitations, list):
-        limitations.extend(
-            [
-                "search_index_worker_fleet_target_ledger_removed",
-                "no_persisted_worker_fleet_target_rows",
-            ]
-        )
-    return result
+    orchestrator_hash = _search_worker_fleet_target_orchestrator_hash(orchestrator_id)
+    claim_expires_at = _queue_claim_expires_at(claimed_at, visibility_timeout_seconds)
+    execution_policy = _search_worker_fleet_target_claim_execution_policy(claimed=False)
+    execution_policy["removed_target_ledger_table_query"] = False
+    return {
+        "profile": "search-index-worker-fleet-target-claim-next-v1",
+        "source": "search_index_worker_fleet_targets",
+        "claim_result": "skipped_removed_ledger",
+        "target_id": None,
+        "target_key_hash_prefix": None,
+        "worker_group": worker_group,
+        "orchestrator_id_hash_prefix": orchestrator_hash[:16],
+        "claim_token": None,
+        "claim_token_returned_once": False,
+        "claim_token_hash_prefix": None,
+        "claim_token_hash_only_persisted": True,
+        "visibility_timeout_seconds": visibility_timeout_seconds,
+        "claimed_at": claimed_at.isoformat(),
+        "claim_expires_at": claim_expires_at.isoformat(),
+        "target": None,
+        "ledger_table": None,
+        "removed_table": "search_index_worker_fleet_targets",
+        "removed_ledger_table_query": False,
+        "execution_policy": execution_policy,
+        "limitations": [
+            *_search_worker_fleet_target_claim_limitations(),
+            "search_index_worker_fleet_target_ledger_removed",
+            "no_persisted_worker_fleet_target_rows",
+        ],
+    }
+
+
+def _removed_search_worker_fleet_target_complete_response(
+    *,
+    orchestrator_id: str,
+    completed_at: datetime,
+) -> dict[str, object]:
+    orchestrator_hash = _search_worker_fleet_target_orchestrator_hash(orchestrator_id)
+    execution_policy = _search_worker_fleet_target_completion_execution_policy(completed=False)
+    execution_policy["removed_target_ledger_table_query"] = False
+    return {
+        "profile": "search-index-worker-fleet-target-completion-v1",
+        "source": "search_index_worker_fleet_targets",
+        "completion_result": "skipped_removed_ledger",
+        "completion_status": None,
+        "target_id": None,
+        "target_key_hash_prefix": None,
+        "worker_group": None,
+        "status": None,
+        "lease_status": "unknown",
+        "orchestrator_id_hash_prefix": orchestrator_hash[:16],
+        "claim_token_hash_prefix": None,
+        "claim_token_hash_only_verified": False,
+        "observed_worker_count": None,
+        "error_kind": None,
+        "completed_at": completed_at.isoformat(),
+        "ledger_table": None,
+        "removed_table": "search_index_worker_fleet_targets",
+        "removed_ledger_table_query": False,
+        "execution_policy": execution_policy,
+        "limitations": [
+            *_search_worker_fleet_target_completion_limitations(),
+            "search_index_worker_fleet_target_ledger_removed",
+            "no_persisted_worker_fleet_target_rows",
+        ],
+    }
 
 
 def _removed_search_worker_fleet_target_reclaim_response(
@@ -3837,98 +3177,6 @@ def _search_worker_fleet_recommendation_limitations() -> list[str]:
     ]
 
 
-def _search_worker_fleet_target_action(*, desired_worker_count: int, current_worker_count: int) -> str:
-    if desired_worker_count > current_worker_count:
-        return "scale_out"
-    if desired_worker_count < current_worker_count:
-        return "scale_in"
-    return "hold_steady"
-
-
-def _search_worker_fleet_target_key(
-    *,
-    worker_group: str,
-    source_recommendation_key: object,
-    source_recommendation_id: int | None,
-    desired_worker_count: int,
-    current_worker_count: int,
-    min_worker_count: int,
-    max_worker_count: int,
-    orchestration_action: str,
-    now: datetime,
-) -> str:
-    bucket_at = now
-    if bucket_at.tzinfo is not None:
-        bucket_at = bucket_at.astimezone(timezone.utc)
-    bucket_minute = (bucket_at.minute // 5) * 5
-    bucket_text = bucket_at.replace(minute=bucket_minute, second=0, microsecond=0).isoformat()
-    key_payload = {
-        "worker_group": worker_group,
-        "source_recommendation_key_hash_prefix": _hash_prefix(source_recommendation_key),
-        "source_recommendation_id": source_recommendation_id,
-        "desired_worker_count": desired_worker_count,
-        "current_worker_count": current_worker_count,
-        "min_worker_count": min_worker_count,
-        "max_worker_count": max_worker_count,
-        "orchestration_action": orchestration_action,
-        "five_minute_bucket": bucket_text,
-    }
-    digest = hashlib.sha256(json.dumps(key_payload, sort_keys=True).encode("utf-8")).hexdigest()[:32]
-    return f"search-worker-fleet-target:{digest}"
-
-
-def _search_worker_fleet_target_payload(
-    recommendation: object,
-    *,
-    worker_group: str,
-    target_recorded_at: datetime,
-    current_worker_count: int,
-    desired_worker_count: int,
-    min_worker_count: int,
-    max_worker_count: int,
-    orchestration_action: str,
-) -> dict[str, object]:
-    recommendation_json = getattr(recommendation, "recommendation_json", None)
-    if not isinstance(recommendation_json, dict):
-        recommendation_json = {}
-    return {
-        "profile": "search-index-worker-fleet-target-compact-v1",
-        "source_profile": "search-index-work-item-worker-fleet-recommendation-record-v1",
-        "target_recorded_at": target_recorded_at.isoformat(),
-        "worker_group": worker_group,
-        "status": "pending",
-        "orchestration_action": orchestration_action,
-        "desired_worker_count": desired_worker_count,
-        "current_worker_count": current_worker_count,
-        "min_worker_count": min_worker_count,
-        "max_worker_count": max_worker_count,
-        "source_recommendation_id": getattr(recommendation, "id", None),
-        "source_recommendation_key_hash_prefix": _hash_prefix(getattr(recommendation, "recommendation_key", None)),
-        "recommended_action": _text_value(getattr(recommendation, "recommended_action", None)) or "unknown",
-        "recommended_worker_count": _safe_int(getattr(recommendation, "recommended_worker_count", None)) or 0,
-        "healthy_worker_count": _safe_int(getattr(recommendation, "healthy_worker_count", None)) or 0,
-        "worker_gap_count": _safe_int(getattr(recommendation, "worker_gap_count", None)) or 0,
-        "ready_backlog_count": _safe_int(getattr(recommendation, "ready_backlog_count", None)) or 0,
-        "recommendation_readiness_status": _text_value(getattr(recommendation, "readiness_status", None)) or "unknown",
-        "recommendation_sample": {
-            "profile": recommendation_json.get("profile"),
-            "source_as_of": recommendation_json.get("source_as_of"),
-            "readiness_status": recommendation_json.get("readiness_status"),
-            "scaling_recommendation": recommendation_json.get("scaling_recommendation")
-            if isinstance(recommendation_json.get("scaling_recommendation"), dict)
-            else {},
-        },
-        "external_orchestrator_handoff": True,
-        "external_orchestrator_invoked": False,
-        "kubernetes_api_called": False,
-        "worker_process_mutation": False,
-        "raw_worker_ids_persisted": False,
-        "raw_urls_persisted": False,
-        "payload_bytes_persisted": False,
-        "artifact_paths_persisted": False,
-    }
-
-
 def _search_worker_fleet_target_execution_policy(*, ledger_write: bool) -> dict[str, object]:
     return {
         "metadata_only": True,
@@ -3968,238 +3216,6 @@ def _search_worker_fleet_target_limitations() -> list[str]:
 
 def _search_worker_fleet_target_orchestrator_hash(orchestrator_id: str) -> str:
     return hashlib.sha256(orchestrator_id.encode("utf-8")).hexdigest()
-
-
-def _search_worker_fleet_target_claim_token_hash(claim_token: str) -> str:
-    return hashlib.sha256(claim_token.encode("utf-8")).hexdigest()
-
-
-def _search_worker_fleet_target_json(row: object) -> dict[str, object]:
-    payload = getattr(row, "target_json", None)
-    if isinstance(payload, dict):
-        return dict(payload)
-    return {}
-
-
-def _claim_search_worker_fleet_target_row(
-    row: object,
-    *,
-    orchestrator_id: str,
-    claimed_at: datetime,
-    visibility_timeout_seconds: int,
-) -> tuple[str, dict[str, object]]:
-    claim_token = secrets.token_urlsafe(32)
-    claim_token_hash = _search_worker_fleet_target_claim_token_hash(claim_token)
-    orchestrator_hash = _search_worker_fleet_target_orchestrator_hash(orchestrator_id)
-    claim_expires_at = claimed_at + timedelta(seconds=visibility_timeout_seconds)
-    claim = {
-        "profile": "search-index-worker-fleet-target-claim-v1",
-        "claimed_at": claimed_at.isoformat(),
-        "claim_expires_at": claim_expires_at.isoformat(),
-        "visibility_timeout_seconds": visibility_timeout_seconds,
-        "orchestrator_id_hash_prefix": orchestrator_hash[:16],
-        "claim_token_hash": claim_token_hash,
-        "claim_token_hash_prefix": claim_token_hash[:16],
-        "raw_orchestrator_id_persisted": False,
-        "claim_token_hash_only_persisted": True,
-    }
-    row.status = "claimed"
-    row.orchestrator_id_hash = orchestrator_hash
-    row.orchestrator_id_hash_prefix = orchestrator_hash[:16]
-    row.claim_token_hash = claim_token_hash
-    row.claimed_at = claimed_at
-    row.claim_expires_at = claim_expires_at
-    row.result_status = "claimed"
-    row.last_error_kind = None
-    row.attempt_count = (_safe_int(getattr(row, "attempt_count", None)) or 0) + 1
-    target_json = _search_worker_fleet_target_json(row)
-    target_json.update(
-        {
-            "status": "claimed",
-            "last_claim": claim,
-            "external_orchestrator_claimed": True,
-            "external_orchestrator_completion_recorded": False,
-            "kubernetes_api_called_by_webarchiver": False,
-            "worker_process_mutation_by_webarchiver": False,
-        }
-    )
-    row.target_json = target_json
-    return claim_token, claim
-
-
-def _search_worker_fleet_target_claim_response(
-    *,
-    row: object | None,
-    claim_result: str,
-    orchestrator_id: str,
-    worker_group: str | None,
-    visibility_timeout_seconds: int,
-    claim_token: str | None,
-    claim_token_hash_prefix: str | None,
-    claimed_at: datetime,
-    claim_expires_at: datetime | None,
-) -> dict[str, object]:
-    orchestrator_hash = _search_worker_fleet_target_orchestrator_hash(orchestrator_id)
-    target = _search_worker_fleet_target_public_payload(row) if row is not None else None
-    return {
-        "profile": "search-index-worker-fleet-target-claim-next-v1",
-        "source": "search_index_worker_fleet_targets",
-        "claim_result": claim_result,
-        "target_id": getattr(row, "id", None) if row is not None else None,
-        "target_key_hash_prefix": _hash_prefix(getattr(row, "target_key", None)) if row is not None else None,
-        "worker_group": _text_value(getattr(row, "worker_group", None)) if row is not None else worker_group,
-        "orchestrator_id_hash_prefix": orchestrator_hash[:16],
-        "claim_token": claim_token,
-        "claim_token_returned_once": claim_token is not None,
-        "claim_token_hash_prefix": claim_token_hash_prefix,
-        "claim_token_hash_only_persisted": True,
-        "visibility_timeout_seconds": visibility_timeout_seconds,
-        "claimed_at": claimed_at.isoformat(),
-        "claim_expires_at": claim_expires_at.isoformat() if claim_expires_at is not None else None,
-        "target": target,
-        "execution_policy": _search_worker_fleet_target_claim_execution_policy(claimed=row is not None),
-        "limitations": _search_worker_fleet_target_claim_limitations(),
-    }
-
-
-def _search_worker_fleet_target_public_payload(row: object) -> dict[str, object]:
-    return {
-        "profile": "search-index-worker-fleet-target-public-v1",
-        "target_id": getattr(row, "id", None),
-        "target_key_hash_prefix": _hash_prefix(getattr(row, "target_key", None)),
-        "worker_group": _text_value(getattr(row, "worker_group", None)),
-        "status": _text_value(getattr(row, "status", None)),
-        "orchestration_action": _text_value(getattr(row, "orchestration_action", None)),
-        "desired_worker_count": _safe_int(getattr(row, "desired_worker_count", None)) or 0,
-        "current_worker_count": _safe_int(getattr(row, "current_worker_count", None)) or 0,
-        "min_worker_count": _safe_int(getattr(row, "min_worker_count", None)) or 0,
-        "max_worker_count": _safe_int(getattr(row, "max_worker_count", None)) or 0,
-        "source_recommendation_id": getattr(row, "source_recommendation_id", None),
-        "source_recommendation_key_hash_prefix": _text_value(
-            getattr(row, "source_recommendation_key_hash_prefix", None)
-        ),
-        "recommended_action": _text_value(getattr(row, "recommended_action", None)),
-        "recommended_worker_count": _safe_int(getattr(row, "recommended_worker_count", None)) or 0,
-        "healthy_worker_count": _safe_int(getattr(row, "healthy_worker_count", None)) or 0,
-        "worker_gap_count": _safe_int(getattr(row, "worker_gap_count", None)) or 0,
-        "ready_backlog_count": _safe_int(getattr(row, "ready_backlog_count", None)) or 0,
-        "raw_worker_ids_returned": False,
-        "raw_orchestrator_ids_returned": False,
-        "raw_urls_returned": False,
-        "payload_bytes_returned": False,
-        "artifact_paths_returned": False,
-    }
-
-
-def _search_worker_fleet_target_claim_guard(
-    row: object,
-    *,
-    orchestrator_id: str,
-    claim_token: str,
-    now: datetime,
-) -> str:
-    if _text_value(getattr(row, "status", None)) != "claimed":
-        return "not_claimed"
-    expected_orchestrator_hash = _text_value(getattr(row, "orchestrator_id_hash", None))
-    if expected_orchestrator_hash is None:
-        return "missing_orchestrator_claim"
-    if _search_worker_fleet_target_orchestrator_hash(orchestrator_id) != expected_orchestrator_hash:
-        return "orchestrator_mismatch"
-    expected_claim_token_hash = _text_value(getattr(row, "claim_token_hash", None))
-    if expected_claim_token_hash is None:
-        return "missing_claim_token"
-    if _search_worker_fleet_target_claim_token_hash(claim_token) != expected_claim_token_hash:
-        return "claim_token_mismatch"
-    claim_expires_at = _datetime_or_none(getattr(row, "claim_expires_at", None), reference=now)
-    if claim_expires_at is not None and claim_expires_at <= now:
-        return "lease_expired"
-    return "active"
-
-
-def _search_worker_fleet_target_json_with_completion(
-    row: object,
-    *,
-    orchestrator_id: str,
-    completion_status: str,
-    completed_at: datetime,
-    observed_worker_count: int | None,
-    error_kind: str | None,
-) -> dict[str, object]:
-    orchestrator_hash = _search_worker_fleet_target_orchestrator_hash(orchestrator_id)
-    claim_token_hash_prefix = _search_worker_fleet_target_claim_token_hash_prefix(row)
-    completion = {
-        "profile": "search-index-worker-fleet-target-completion-v1",
-        "completed_at": completed_at.isoformat(),
-        "completion_status": completion_status,
-        "orchestrator_id_hash_prefix": orchestrator_hash[:16],
-        "claim_token_hash_prefix": claim_token_hash_prefix,
-        "observed_worker_count": observed_worker_count,
-        "error_kind": error_kind,
-        "raw_orchestrator_id_persisted": False,
-        "claim_token_hash_only_verified": True,
-        "kubernetes_api_called_by_webarchiver": False,
-        "worker_process_mutation_by_webarchiver": False,
-    }
-    target_json = _search_worker_fleet_target_json(row)
-    target_json.update(
-        {
-            "status": completion_status,
-            "last_completion": completion,
-            "external_orchestrator_completion_recorded": True,
-            "kubernetes_api_called_by_webarchiver": False,
-            "worker_process_mutation_by_webarchiver": False,
-        }
-    )
-    return target_json
-
-
-def _search_worker_fleet_target_complete_response(
-    *,
-    row: object | None,
-    completion_result: str,
-    orchestrator_id: str,
-    completed_at: datetime,
-    lease_status: str,
-    completion_status: str | None = None,
-    observed_worker_count: int | None = None,
-    error_kind: str | None = None,
-    claim_token_hash_prefix: str | None = None,
-) -> dict[str, object]:
-    orchestrator_hash = _search_worker_fleet_target_orchestrator_hash(orchestrator_id)
-    return {
-        "profile": "search-index-worker-fleet-target-completion-v1",
-        "source": "search_index_worker_fleet_targets",
-        "completion_result": completion_result,
-        "completion_status": completion_status,
-        "target_id": getattr(row, "id", None) if row is not None else None,
-        "target_key_hash_prefix": _hash_prefix(getattr(row, "target_key", None)) if row is not None else None,
-        "worker_group": _text_value(getattr(row, "worker_group", None)) if row is not None else None,
-        "status": _text_value(getattr(row, "status", None)) if row is not None else None,
-        "lease_status": lease_status,
-        "orchestrator_id_hash_prefix": orchestrator_hash[:16],
-        "claim_token_hash_prefix": claim_token_hash_prefix,
-        "claim_token_hash_only_verified": completion_result == "completed",
-        "observed_worker_count": observed_worker_count,
-        "error_kind": error_kind,
-        "completed_at": completed_at.isoformat(),
-        "execution_policy": _search_worker_fleet_target_completion_execution_policy(
-            completed=completion_result == "completed"
-        ),
-        "limitations": _search_worker_fleet_target_completion_limitations(),
-    }
-
-
-def _search_worker_fleet_target_claim_token_hash_prefix(row: object) -> str | None:
-    claim_token_hash = _text_value(getattr(row, "claim_token_hash", None))
-    if claim_token_hash is not None:
-        return claim_token_hash[:16]
-    target_json = _search_worker_fleet_target_json(row)
-    last_claim = target_json.get("last_claim")
-    if isinstance(last_claim, dict):
-        claim_token_hash_prefix = _text_value(last_claim.get("claim_token_hash_prefix"))
-        if claim_token_hash_prefix is not None:
-            return claim_token_hash_prefix
-    return None
 
 
 def _search_worker_fleet_target_claim_execution_policy(*, claimed: bool) -> dict[str, object]:
@@ -4871,134 +3887,6 @@ def _post_search_alert_webhook_payload(
         return None, type(exc).__name__
 
 
-def _search_alert_notification_execution_policy(*, notification_delivery: bool) -> dict[str, object]:
-    return {
-        "notification_delivery": notification_delivery,
-        "durable_notification_queue": True,
-        "delivery_ledger": True,
-        "dry_run_default": True,
-        "https_required_by_default": True,
-        "low_cardinality_payload_only": True,
-        "payload_bytes_read": False,
-        "search_document_write": False,
-        "webhook_url_hash_only_persisted": True,
-        "webhook_url_returned": False,
-        "auto_remediation": False,
-    }
-
-
-def _search_alert_notification_limitations() -> list[str]:
-    return [
-        "search_index_work_item_alert_notification_delivery_queue",
-        "bounded_single_notification_delivery",
-        "low_cardinality_notification_payload",
-        "webhook_url_hash_only_persisted",
-        "webhook_url_required_at_delivery_time",
-        "not_raw_webhook_url_store",
-        "not_secret_manager",
-        "not_alertmanager_delivery",
-        "not_on_call_rotation_system",
-        "not_auto_remediation",
-        "raw_urls_not_returned",
-        "worker_ids_not_returned",
-        "claim_tokens_not_returned",
-        "payload_bytes_not_returned",
-        "artifact_paths_not_returned",
-    ]
-
-
-def _is_sqlalchemy_session(db: object) -> bool:
-    return isinstance(db, Session)
-
-
-def _removed_search_index_alert_notification_queue_profile(
-    *,
-    limit: int,
-    target_key: str | None,
-    now: datetime,
-) -> dict[str, object]:
-    return {
-        "profile": "search-index-alert-notification-queue-profile-v1",
-        "source": "search_index_work_item_runbook_profile",
-        "queue_table": None,
-        "removed_table": "search_index_alert_notifications",
-        "removed_queue_table_query": False,
-        "queue_status": "skipped_removed_queue",
-        "as_of": now.isoformat(),
-        "target_key_filter": target_key,
-        "sample_coverage": {
-            "limit": limit,
-            "sampled_notification_count": 0,
-            "notification_sample_truncated": False,
-        },
-        "notification_status_counts": {"skipped_removed_queue": 1},
-        "alert_status_counts": {},
-        "notification_kind_counts": {},
-        "error_kind_counts": {},
-        "http_status_counts": {},
-        "delivery_summary": {
-            "pending_due_count": 0,
-            "pending_delayed_count": 0,
-            "retry_pending_count": 0,
-            "sent_count": 0,
-            "failed_count": 0,
-            "oldest_due_age_seconds": None,
-            "oldest_pending_created_age_seconds": None,
-        },
-        "notification_profiles": [],
-        "execution_policy": {
-            "metadata_only": True,
-            "bounded_notification_sample": False,
-            "removed_queue_table_query": False,
-            "payload_bytes_read": False,
-            "search_document_write": False,
-            "queue_mutation": False,
-            "notification_delivery": False,
-            "webhook_url_returned": False,
-            "webhook_url_hash_only_returned": True,
-        },
-        "limitations": [
-            "search_index_alert_notification_queue_removed",
-            "no_persisted_notification_queue_rows",
-            "metadata_only_notification_queue_sample",
-            "not_notification_delivery",
-            "not_secret_manager",
-            "not_alertmanager_delivery",
-            "not_on_call_rotation_system",
-            "webhook_url_hash_only_returned",
-            "raw_webhook_urls_not_returned",
-            "raw_urls_not_returned",
-            "worker_ids_not_returned",
-            "claim_tokens_not_returned",
-            "payload_bytes_not_returned",
-            "artifact_paths_not_returned",
-        ],
-    }
-
-
-def _search_alert_notification_key(
-    *,
-    target_key: str,
-    min_status: str,
-    alert_status: str,
-    action_count: int,
-    now: datetime,
-) -> str:
-    bucket_at = now
-    if bucket_at.tzinfo is not None:
-        bucket_at = bucket_at.astimezone(timezone.utc)
-    bucket_text = bucket_at.replace(minute=0, second=0, microsecond=0).isoformat()
-    key_payload = {
-        "target_key": target_key,
-        "min_status": min_status,
-        "alert_status": alert_status,
-        "action_count": action_count,
-        "hour_bucket": bucket_text,
-    }
-    digest = hashlib.sha256(json.dumps(key_payload, sort_keys=True).encode("utf-8")).hexdigest()[:32]
-    return f"search-alert:{digest}"
-
-
 def deliver_search_index_work_item_alert_webhook(
     db: Session,
     *,
@@ -5095,483 +3983,6 @@ def deliver_search_index_work_item_alert_webhook(
     }
 
 
-def enqueue_search_index_work_item_alert_notification(
-    db: Session,
-    *,
-    webhook_url: str,
-    target_key: str = "default",
-    min_status: str = "warning",
-    max_attempts: int = 3,
-    limit: int = 100,
-    expiring_soon_seconds: int = 60,
-    heartbeat_stale_after_seconds: int = 120,
-    allow_insecure_http: bool = False,
-    now: datetime | None = None,
-) -> dict[str, object]:
-    enqueue_now = now or datetime.now(timezone.utc)
-    target_key_text = _required_queue_text(target_key, field_name="target_key", max_length=96)
-    webhook_url_text, parsed_url = _validated_webhook_url(webhook_url, allow_insecure_http=allow_insecure_http)
-    if min_status not in {"warning", "critical"}:
-        raise ValueError("min_status must be warning or critical")
-    if isinstance(max_attempts, bool) or not 1 <= max_attempts <= 10:
-        raise ValueError("max_attempts must be between 1 and 10")
-
-    runbook_profile = search_index_work_item_runbook_profile(
-        db,
-        limit=limit,
-        expiring_soon_seconds=expiring_soon_seconds,
-        heartbeat_stale_after_seconds=heartbeat_stale_after_seconds,
-        now=enqueue_now,
-    )
-    alert_status = _text_value(runbook_profile.get("runbook_status")) or "unknown"
-    notification_required = _search_alert_status_meets_minimum(alert_status, min_status)
-    payload = _search_work_item_alert_webhook_payload(runbook_profile, min_status=min_status)
-    if not notification_required:
-        return {
-            "profile": "search-index-work-item-alert-notification-enqueue-v1",
-            "source": "search_index_work_item_runbook_profile",
-            "enqueue_result": "skipped_below_threshold",
-            "enqueued_notification_count": 0,
-            "notification_required": False,
-            "alert_status": alert_status,
-            "min_status": min_status,
-            "target_key": target_key_text,
-            "target_url_hash_prefix": _hash_prefix(webhook_url_text),
-            "payload_profile": payload["profile"],
-            "execution_policy": _search_alert_notification_execution_policy(notification_delivery=False),
-            "limitations": _search_alert_notification_limitations(),
-        }
-
-    notification_key = _search_alert_notification_key(
-        target_key=target_key_text,
-        min_status=min_status,
-        alert_status=alert_status,
-        action_count=_safe_int(runbook_profile.get("recommended_action_count")) or 0,
-        now=enqueue_now,
-    )
-    if _is_sqlalchemy_session(db):
-        execution_policy = _search_alert_notification_execution_policy(notification_delivery=False)
-        execution_policy["durable_notification_queue"] = False
-        execution_policy["delivery_ledger"] = False
-        execution_policy["removed_queue_table_query"] = False
-        return {
-            "profile": "search-index-work-item-alert-notification-enqueue-v1",
-            "source": "search_index_work_item_runbook_profile",
-            "enqueue_result": "skipped_removed_queue",
-            "enqueued_notification_count": 0,
-            "notification_id": None,
-            "notification_key_hash_prefix": _hash_prefix(notification_key),
-            "notification_required": True,
-            "alert_status": alert_status,
-            "min_status": min_status,
-            "target_key": target_key_text,
-            "target_url_hash_prefix": _hash_prefix(webhook_url_text),
-            "payload_profile": payload["profile"],
-            "queue_table": None,
-            "removed_table": "search_index_alert_notifications",
-            "removed_queue_table_query": False,
-            "execution_policy": execution_policy,
-            "limitations": [
-                *_search_alert_notification_limitations(),
-                "search_index_alert_notification_queue_removed",
-                "no_persisted_notification_queue_rows",
-            ],
-        }
-    existing = (
-        db.query(SearchIndexAlertNotification)
-        .filter(SearchIndexAlertNotification.notification_key == notification_key)
-        .one_or_none()
-    )
-    if existing is not None:
-        return {
-            "profile": "search-index-work-item-alert-notification-enqueue-v1",
-            "source": "search_index_work_item_runbook_profile",
-            "enqueue_result": "skipped_existing_notification",
-            "enqueued_notification_count": 0,
-            "notification_id": getattr(existing, "id", None),
-            "notification_key_hash_prefix": _hash_prefix(notification_key),
-            "notification_required": True,
-            "alert_status": alert_status,
-            "min_status": min_status,
-            "target_key": target_key_text,
-            "target_url_hash_prefix": _hash_prefix(webhook_url_text),
-            "payload_profile": payload["profile"],
-            "execution_policy": _search_alert_notification_execution_policy(notification_delivery=False),
-            "limitations": _search_alert_notification_limitations(),
-        }
-
-    row = SearchIndexAlertNotification(
-        notification_key=notification_key,
-        target_key=target_key_text,
-        target_url_hash_prefix=_hash_prefix(webhook_url_text) or "",
-        notification_kind="search_work_item_slo",
-        status="pending",
-        min_status=min_status,
-        alert_status=alert_status,
-        attempt_count=0,
-        max_attempts=max_attempts,
-        next_attempt_at=enqueue_now,
-        payload_json=payload,
-        delivery_json={
-            "profile": "search-index-work-item-alert-notification-delivery-metadata-v1",
-            "webhook_scheme": parsed_url.scheme,
-            "webhook_url_persisted": False,
-            "webhook_url_hash_prefix": _hash_prefix(webhook_url_text),
-            "created_from_runbook_profile": runbook_profile.get("profile"),
-        },
-    )
-    db.add(row)
-    db.flush()
-    return {
-        "profile": "search-index-work-item-alert-notification-enqueue-v1",
-        "source": "search_index_work_item_runbook_profile",
-        "enqueue_result": "enqueued",
-        "enqueued_notification_count": 1,
-        "notification_id": getattr(row, "id", None),
-        "notification_key_hash_prefix": _hash_prefix(notification_key),
-        "notification_required": True,
-        "alert_status": alert_status,
-        "min_status": min_status,
-        "target_key": target_key_text,
-        "target_url_hash_prefix": _hash_prefix(webhook_url_text),
-        "payload_profile": payload["profile"],
-        "execution_policy": _search_alert_notification_execution_policy(notification_delivery=False),
-        "limitations": _search_alert_notification_limitations(),
-    }
-
-
-def deliver_next_search_index_work_item_alert_notification(
-    db: Session,
-    *,
-    webhook_url: str,
-    target_key: str = "default",
-    dry_run: bool = True,
-    retry_delay_seconds: int = 300,
-    timeout_seconds: int = 5,
-    allow_insecure_http: bool = False,
-    now: datetime | None = None,
-) -> dict[str, object]:
-    delivery_now = now or datetime.now(timezone.utc)
-    target_key_text = _required_queue_text(target_key, field_name="target_key", max_length=96)
-    webhook_url_text, parsed_url = _validated_webhook_url(webhook_url, allow_insecure_http=allow_insecure_http)
-    if isinstance(retry_delay_seconds, bool) or not 0 <= retry_delay_seconds <= 86_400:
-        raise ValueError("retry_delay_seconds must be between 0 and 86400")
-    if isinstance(timeout_seconds, bool) or not 1 <= timeout_seconds <= 30:
-        raise ValueError("timeout_seconds must be between 1 and 30")
-    if _is_sqlalchemy_session(db):
-        execution_policy = _search_alert_notification_execution_policy(notification_delivery=False)
-        execution_policy["durable_notification_queue"] = False
-        execution_policy["delivery_ledger"] = False
-        execution_policy["removed_queue_table_query"] = False
-        return {
-            "profile": "search-index-work-item-alert-notification-delivery-v1",
-            "source": "search_index_work_item_runbook_profile",
-            "delivery_result": "skipped_removed_queue",
-            "dry_run": dry_run,
-            "sent": False,
-            "target_key": target_key_text,
-            "target_url_hash_prefix": _hash_prefix(webhook_url_text),
-            "queue_table": None,
-            "removed_table": "search_index_alert_notifications",
-            "removed_queue_table_query": False,
-            "execution_policy": execution_policy,
-            "limitations": [
-                *_search_alert_notification_limitations(),
-                "search_index_alert_notification_queue_removed",
-                "no_persisted_notification_queue_rows",
-            ],
-        }
-    rows = list(
-        db.query(SearchIndexAlertNotification)
-        .filter(
-            SearchIndexAlertNotification.status == "pending",
-            SearchIndexAlertNotification.target_key == target_key_text,
-            SearchIndexAlertNotification.next_attempt_at <= delivery_now,
-        )
-        .order_by(SearchIndexAlertNotification.next_attempt_at.asc(), SearchIndexAlertNotification.id.asc())
-        .with_for_update(skip_locked=True)
-        .limit(2)
-        .all()
-    )
-    due_rows = [
-        row
-        for row in rows
-        if _text_value(getattr(row, "status", None)) == "pending"
-        and _text_value(getattr(row, "target_key", None)) == target_key_text
-        and (_datetime_or_none(getattr(row, "next_attempt_at", None), reference=delivery_now) or delivery_now)
-        <= delivery_now
-    ]
-    if not due_rows:
-        return {
-            "profile": "search-index-work-item-alert-notification-delivery-v1",
-            "source": "search_index_alert_notifications",
-            "delivery_result": "idle",
-            "dry_run": dry_run,
-            "sent": False,
-            "target_key": target_key_text,
-            "target_url_hash_prefix": _hash_prefix(webhook_url_text),
-            "execution_policy": _search_alert_notification_execution_policy(notification_delivery=False),
-            "limitations": _search_alert_notification_limitations(),
-        }
-    row = due_rows[0]
-    expected_url_hash_prefix = _text_value(getattr(row, "target_url_hash_prefix", None))
-    actual_url_hash_prefix = _hash_prefix(webhook_url_text)
-    if expected_url_hash_prefix != actual_url_hash_prefix:
-        return {
-            "profile": "search-index-work-item-alert-notification-delivery-v1",
-            "source": "search_index_alert_notifications",
-            "delivery_result": "target_url_hash_mismatch",
-            "dry_run": dry_run,
-            "sent": False,
-            "notification_id": getattr(row, "id", None),
-            "target_key": target_key_text,
-            "target_url_hash_prefix": actual_url_hash_prefix,
-            "expected_target_url_hash_prefix": expected_url_hash_prefix,
-            "execution_policy": _search_alert_notification_execution_policy(notification_delivery=False),
-            "limitations": _search_alert_notification_limitations(),
-        }
-
-    payload = getattr(row, "payload_json", None)
-    if not isinstance(payload, dict):
-        payload = {"profile": "search-index-work-item-alert-webhook-payload-v1", "payload_missing": True}
-    delivery_result = "dry_run"
-    sent = False
-    http_status: int | None = None
-    error_kind: str | None = None
-    if not dry_run:
-        http_status, error_kind = _post_search_alert_webhook_payload(
-            webhook_url_text,
-            payload,
-            timeout_seconds=timeout_seconds,
-        )
-        sent = http_status is not None and 200 <= http_status < 300
-        row.attempt_count = (_safe_int(getattr(row, "attempt_count", None)) or 0) + 1
-        row.last_attempt_at = delivery_now
-        row.last_http_status = http_status
-        row.last_error_kind = error_kind
-        if sent:
-            delivery_result = "sent"
-            row.status = "sent"
-            row.delivered_at = delivery_now
-        else:
-            max_attempts = _safe_int(getattr(row, "max_attempts", None)) or 3
-            if row.attempt_count >= max_attempts:
-                delivery_result = "failed"
-                row.status = "failed"
-            else:
-                delivery_result = "retry_scheduled"
-                row.status = "pending"
-                row.next_attempt_at = delivery_now + timedelta(seconds=retry_delay_seconds)
-        row.delivery_json = {
-            "profile": "search-index-work-item-alert-notification-delivery-result-v1",
-            "delivery_result": delivery_result,
-            "webhook_scheme": parsed_url.scheme,
-            "webhook_url_persisted": False,
-            "webhook_url_hash_prefix": actual_url_hash_prefix,
-            "attempt_count": row.attempt_count,
-            "http_status": http_status,
-            "error_kind": error_kind,
-        }
-        db.flush()
-    return {
-        "profile": "search-index-work-item-alert-notification-delivery-v1",
-        "source": "search_index_alert_notifications",
-        "delivery_result": delivery_result,
-        "dry_run": dry_run,
-        "sent": sent,
-        "notification_id": getattr(row, "id", None),
-        "notification_status": getattr(row, "status", None),
-        "attempt_count": getattr(row, "attempt_count", None),
-        "target_key": target_key_text,
-        "target_url_hash_prefix": actual_url_hash_prefix,
-        "payload_profile": payload.get("profile"),
-        "http_status": http_status,
-        "error_kind": error_kind,
-        "execution_policy": _search_alert_notification_execution_policy(
-            notification_delivery=bool(not dry_run),
-        ),
-        "limitations": _search_alert_notification_limitations(),
-    }
-
-
-def search_index_alert_notification_queue_profile(
-    db: Session,
-    *,
-    limit: int = 100,
-    target_key: str | None = None,
-    now: datetime | None = None,
-) -> dict[str, object]:
-    if isinstance(limit, bool) or not 1 <= limit <= 1000:
-        raise ValueError("limit must be between 1 and 1000")
-    target_key_text = None
-    if target_key is not None:
-        target_key_text = _required_queue_text(target_key, field_name="target_key", max_length=96)
-    profile_now = now or datetime.now(timezone.utc)
-    if _is_sqlalchemy_session(db):
-        return _removed_search_index_alert_notification_queue_profile(
-            limit=limit,
-            target_key=target_key_text,
-            now=profile_now,
-        )
-    query = db.query(SearchIndexAlertNotification)
-    if target_key_text is not None:
-        query = query.filter(SearchIndexAlertNotification.target_key == target_key_text)
-    rows = list(
-        query.order_by(
-            SearchIndexAlertNotification.next_attempt_at.asc().nullslast(),
-            SearchIndexAlertNotification.id.asc(),
-        )
-        .limit(limit + 1)
-        .all()
-    )
-    if target_key_text is not None:
-        rows = [row for row in rows if _text_value(getattr(row, "target_key", None)) == target_key_text]
-    sampled_rows = rows[:limit]
-
-    status_counts: dict[str, int] = {}
-    alert_status_counts: dict[str, int] = {}
-    notification_kind_counts: dict[str, int] = {}
-    error_kind_counts: dict[str, int] = {}
-    http_status_counts: dict[str, int] = {}
-    pending_due_count = 0
-    pending_delayed_count = 0
-    retry_pending_count = 0
-    sent_count = 0
-    failed_count = 0
-    oldest_due_age_seconds: int | None = None
-    oldest_pending_created_age_seconds: int | None = None
-    notification_profiles: list[dict[str, object]] = []
-
-    for row in sampled_rows:
-        status = _text_value(getattr(row, "status", None)) or "unknown"
-        status_counts[status] = status_counts.get(status, 0) + 1
-        alert_status = _text_value(getattr(row, "alert_status", None)) or "unknown"
-        alert_status_counts[alert_status] = alert_status_counts.get(alert_status, 0) + 1
-        notification_kind = _text_value(getattr(row, "notification_kind", None)) or "unknown"
-        notification_kind_counts[notification_kind] = notification_kind_counts.get(notification_kind, 0) + 1
-        error_kind = _text_value(getattr(row, "last_error_kind", None))
-        if error_kind is not None:
-            error_kind_counts[error_kind] = error_kind_counts.get(error_kind, 0) + 1
-        http_status = _safe_int(getattr(row, "last_http_status", None))
-        if http_status is not None:
-            http_status_key = str(http_status)
-            http_status_counts[http_status_key] = http_status_counts.get(http_status_key, 0) + 1
-
-        attempt_count = _safe_int(getattr(row, "attempt_count", None)) or 0
-        next_attempt_at = _datetime_or_none(getattr(row, "next_attempt_at", None), reference=profile_now)
-        seconds_until_next_attempt = _seconds_until(profile_now, next_attempt_at)
-        due_lag_seconds = None
-        if status == "pending" and next_attempt_at is not None:
-            if next_attempt_at <= profile_now:
-                pending_due_count += 1
-                due_lag_seconds = max(0, int((profile_now - next_attempt_at).total_seconds()))
-                oldest_due_age_seconds = max(oldest_due_age_seconds or 0, due_lag_seconds)
-            else:
-                pending_delayed_count += 1
-            if attempt_count > 0:
-                retry_pending_count += 1
-        elif status == "sent":
-            sent_count += 1
-        elif status == "failed":
-            failed_count += 1
-
-        created_at = _datetime_or_none(getattr(row, "created_at", None), reference=profile_now)
-        pending_created_age_seconds = None
-        if status == "pending" and created_at is not None:
-            pending_created_age_seconds = max(0, int((profile_now - created_at).total_seconds()))
-            oldest_pending_created_age_seconds = max(
-                oldest_pending_created_age_seconds or 0,
-                pending_created_age_seconds,
-            )
-
-        payload = getattr(row, "payload_json", None)
-        if not isinstance(payload, dict):
-            payload = {}
-        delivery = getattr(row, "delivery_json", None)
-        if not isinstance(delivery, dict):
-            delivery = {}
-        notification_profiles.append(
-            {
-                "notification_id": getattr(row, "id", None),
-                "notification_key_hash_prefix": _hash_prefix(getattr(row, "notification_key", None)),
-                "target_key": _text_value(getattr(row, "target_key", None)),
-                "target_url_hash_prefix": _text_value(getattr(row, "target_url_hash_prefix", None)),
-                "notification_kind": notification_kind,
-                "status": status,
-                "min_status": _text_value(getattr(row, "min_status", None)),
-                "alert_status": alert_status,
-                "attempt_count": attempt_count,
-                "max_attempts": _safe_int(getattr(row, "max_attempts", None)),
-                "seconds_until_next_attempt": seconds_until_next_attempt,
-                "due_lag_seconds": due_lag_seconds,
-                "pending_created_age_seconds": pending_created_age_seconds,
-                "last_http_status": http_status,
-                "last_error_kind": error_kind,
-                "payload_profile": _text_value(payload.get("profile")),
-                "delivery_profile": _text_value(delivery.get("profile")),
-                "webhook_url_returned": False,
-                "raw_urls_returned": False,
-                "worker_ids_returned": False,
-                "claim_tokens_returned": False,
-                "payload_bytes_returned": False,
-                "artifact_paths_returned": False,
-            }
-        )
-
-    return {
-        "profile": "search-index-alert-notification-queue-profile-v1",
-        "source": "search_index_alert_notifications",
-        "as_of": profile_now.isoformat(),
-        "target_key_filter": target_key_text,
-        "sample_coverage": {
-            "limit": limit,
-            "sampled_notification_count": len(sampled_rows),
-            "notification_sample_truncated": len(rows) > limit,
-        },
-        "notification_status_counts": status_counts,
-        "alert_status_counts": alert_status_counts,
-        "notification_kind_counts": notification_kind_counts,
-        "error_kind_counts": error_kind_counts,
-        "http_status_counts": http_status_counts,
-        "delivery_summary": {
-            "pending_due_count": pending_due_count,
-            "pending_delayed_count": pending_delayed_count,
-            "retry_pending_count": retry_pending_count,
-            "sent_count": sent_count,
-            "failed_count": failed_count,
-            "oldest_due_age_seconds": oldest_due_age_seconds,
-            "oldest_pending_created_age_seconds": oldest_pending_created_age_seconds,
-        },
-        "notification_profiles": notification_profiles,
-        "execution_policy": {
-            "metadata_only": True,
-            "bounded_notification_sample": True,
-            "payload_bytes_read": False,
-            "search_document_write": False,
-            "queue_mutation": False,
-            "notification_delivery": False,
-            "webhook_url_returned": False,
-            "webhook_url_hash_only_returned": True,
-        },
-        "limitations": [
-            "bounded_search_index_alert_notification_queue_profile",
-            "metadata_only_notification_queue_sample",
-            "not_full_notification_queue_scan",
-            "not_notification_delivery",
-            "not_secret_manager",
-            "not_alertmanager_delivery",
-            "not_on_call_rotation_system",
-            "webhook_url_hash_only_returned",
-            "raw_webhook_urls_not_returned",
-            "raw_urls_not_returned",
-            "worker_ids_not_returned",
-            "claim_tokens_not_returned",
-            "payload_bytes_not_returned",
-            "artifact_paths_not_returned",
-        ],
-    }
-
-
 def reclaim_expired_search_index_work_items(
     db: Session,
     *,
@@ -5581,8 +3992,7 @@ def reclaim_expired_search_index_work_items(
 ) -> dict[str, object]:
     if isinstance(limit, bool) or not 1 <= limit <= 1000:
         raise ValueError("limit must be between 1 and 1000")
-    if isinstance(retry_delay_seconds, bool) or not 0 <= retry_delay_seconds <= 86_400:
-        raise ValueError("retry_delay_seconds must be between 0 and 86400")
+    retry_delay_seconds = _validate_retry_delay_seconds(retry_delay_seconds)
     reclaim_now = now or datetime.now(timezone.utc)
     rows = list(
         db.query(SearchIndexWorkItem)
@@ -5619,7 +4029,7 @@ def reclaim_expired_search_index_work_items(
             reclaim_result = "dead_lettered"
         else:
             row.status = "pending"
-            row.next_attempt_at = reclaim_now + timedelta(seconds=retry_delay_seconds)
+            row.next_attempt_at = _queue_retry_due_at(reclaim_now, retry_delay_seconds)
             row.last_result_status = "lease_expired_reclaimed"
             reclaimed_count += 1
             reclaim_result = "reclaimed"
@@ -5690,8 +4100,7 @@ def enqueue_missing_capture_search_index_work_items(
     if isinstance(limit, bool) or not 1 <= limit <= 1000:
         raise ValueError("limit must be between 1 and 1000")
     normalized_source = _required_queue_text(source, field_name="source", max_length=64)
-    if isinstance(max_attempts, bool) or not 1 <= max_attempts <= 100:
-        raise ValueError("max_attempts must be between 1 and 100")
+    max_attempts = _validate_max_attempts(max_attempts)
     sweep_now = now or datetime.now(timezone.utc)
     candidates = _search_index_missing_capture_candidates(db, limit=limit + 1)
     sampled_candidates = candidates[:limit]
@@ -6439,14 +4848,6 @@ def _search_index_queue_key(*, capture_kind: str, capture_id: int) -> str:
     return f"search-index:{digest}"
 
 
-def _generate_search_index_work_item_claim_token() -> str:
-    return secrets.token_urlsafe(32)
-
-
-def _search_index_work_item_claim_token_hash(claim_token: str) -> str:
-    return hashlib.sha256(claim_token.encode("utf-8")).hexdigest()
-
-
 def _claim_search_index_work_item_row(
     row: object,
     *,
@@ -6456,10 +4857,9 @@ def _claim_search_index_work_item_row(
 ) -> tuple[str, dict[str, object]]:
     row.status = "claimed"
     row.claimed_by = worker_id
-    row.lease_expires_at = claimed_at + timedelta(seconds=visibility_timeout_seconds)
+    row.lease_expires_at = _queue_claim_expires_at(claimed_at, visibility_timeout_seconds)
     row.attempt_count = (_safe_int(getattr(row, "attempt_count", None)) or 0) + 1
-    claim_token = _generate_search_index_work_item_claim_token()
-    claim_token_hash = _search_index_work_item_claim_token_hash(claim_token)
+    claim_token = _issue_queue_claim_token()
     claim = _record_search_index_work_item_claim_metadata(
         row,
         worker_id=worker_id,
@@ -6467,9 +4867,10 @@ def _claim_search_index_work_item_row(
         lease_expires_at=row.lease_expires_at,
         visibility_timeout_seconds=visibility_timeout_seconds,
         attempt_count=_safe_int(getattr(row, "attempt_count", None)) or 0,
-        claim_token_hash=claim_token_hash,
+        claim_token_hash=claim_token.token_hash,
+        claim_token_hash_prefix=claim_token.token_hash_prefix,
     )
-    return claim_token, claim
+    return claim_token.token, claim
 
 
 def _record_search_index_work_item_claim_metadata(
@@ -6481,6 +4882,7 @@ def _record_search_index_work_item_claim_metadata(
     visibility_timeout_seconds: int,
     attempt_count: int,
     claim_token_hash: str,
+    claim_token_hash_prefix: str,
 ) -> dict[str, object]:
     claim = {
         "profile": "search-index-work-item-claim-metadata-v1",
@@ -6490,7 +4892,7 @@ def _record_search_index_work_item_claim_metadata(
         "visibility_timeout_seconds": visibility_timeout_seconds,
         "attempt_count": attempt_count,
         "claim_token_hash": claim_token_hash,
-        "claim_token_hash_prefix": claim_token_hash[:16],
+        "claim_token_hash_prefix": claim_token_hash_prefix,
         "claim_token_hash_only_persisted": True,
         "raw_claim_token_persisted": False,
         "payload_bytes_read": False,
@@ -6585,7 +4987,7 @@ def _search_index_work_item_claim_guard(
     claim_token_hash = _text_value(claim_metadata.get("claim_token_hash") if claim_metadata else None)
     if claim_token_hash is None:
         return "claim_token_missing"
-    if _search_index_work_item_claim_token_hash(claim_token) != claim_token_hash:
+    if not _queue_claim_token_matches(claim_token=claim_token, expected_hash=claim_token_hash):
         return "claim_token_mismatch"
     return "active"
 
@@ -6627,7 +5029,7 @@ def _search_index_work_item_claim_token_hash_prefix_from_metadata(metadata: dict
     claim_token_hash = _text_value(claim.get("claim_token_hash"))
     if claim_token_hash is None:
         return None
-    return claim_token_hash[:16]
+    return _queue_claim_token_hash_prefix_from_hash(claim_token_hash)
 
 
 def _search_index_work_item_claim_summary_from_metadata(metadata: dict[str, object]) -> dict[str, object] | None:

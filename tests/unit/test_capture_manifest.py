@@ -46,7 +46,7 @@ from webarchiver.application.capture_manifest import (
     capture_wacz_cdxj_shard_index_plan,
     capture_wacz_package_index_plan,
 )
-from webarchiver.db.models import GetArtifact, GetCapture, PostArtifact, PostCapture, PreservationEventLog
+from webarchiver.db.models import GetArtifact, GetCapture, PostArtifact, PostCapture
 
 
 def test_pending_response_body_storage_plan_estimates_wal_savings_for_compressed_external_body_store() -> None:
@@ -1103,7 +1103,7 @@ def test_capture_preservation_event_log_capacity_plan_rejects_invalid_inputs() -
         raise AssertionError(f"expected ValueError for {kwargs}")
 
 
-def test_record_capture_preservation_event_writes_compact_append_only_event_without_raw_identifiers() -> None:
+def test_record_capture_preservation_event_returns_removed_ledger_evidence_without_write() -> None:
     db = MagicMock()
     object_identifier = "https://example.com/raw/page.html"
     agent_identifier = "operator@example.com"
@@ -1129,32 +1129,34 @@ def test_record_capture_preservation_event_writes_compact_append_only_event_with
         artifact_id=11,
     )
 
-    row = db.add.call_args.args[0]
-    assert isinstance(row, PreservationEventLog)
-    assert row.event_key.startswith("preservation-event:")
-    assert row.preservation_event_id == "preservation-event:test-1"
-    assert row.event_day == "2026-05-24"
-    assert row.event_type == "fixity_check"
-    assert row.event_outcome == "success"
-    assert row.event_detail_bucket == "verified"
-    assert row.object_identifier_hash_prefix == hashlib.sha256(object_identifier.encode("utf-8")).hexdigest()[:16]
-    assert row.object_digest_prefix == digest[:16]
-    assert row.payload_digest_prefix == digest[:16]
-    assert row.object_size_bucket == "2KiB"
-    assert row.linking_agent_identifier_hash_prefix == hashlib.sha256(agent_identifier.encode("utf-8")).hexdigest()[:16]
-    assert row.related_capture_kind == "get"
-    assert row.related_capture_id == 7
-    assert row.artifact_kind == "get"
-    assert row.artifact_id == 11
-    assert row.event_json["raw_object_identifier_persisted"] is False
-    assert row.event_json["payload_bytes_persisted"] is False
-    db.commit.assert_called_once_with()
-    db.refresh.assert_called_once_with(row)
-    assert result["profile"] == "premis-inspired-compact-preservation-event-log-write-v1"
-    assert result["event_log_policy"]["append_only"] is True
+    db.add.assert_not_called()
+    db.commit.assert_not_called()
+    db.refresh.assert_not_called()
+    assert result["profile"] == "premis-inspired-compact-preservation-event-log-removed-v1"
+    assert result["source"] == "removed_preservation_event_log"
+    assert result["event_key"].startswith("preservation-event:")
+    assert result["preservation_event_id"] == "preservation-event:test-1"
+    assert result["event_day"] == "2026-05-24"
+    assert result["event_type"] == "fixity_check"
+    assert result["event_outcome"] == "success"
+    assert result["event_detail_bucket"] == "verified"
+    assert result["object_identifier_hash_prefix"] == hashlib.sha256(object_identifier.encode("utf-8")).hexdigest()[:16]
+    assert result["object_digest_prefix"] == digest[:16]
+    assert result["payload_digest_prefix"] == digest[:16]
+    assert result["object_size_bucket"] == "2KiB"
+    assert result["linking_agent_identifier_hash_prefix"] == hashlib.sha256(agent_identifier.encode("utf-8")).hexdigest()[:16]
+    assert result["related_capture_kind"] == "get"
+    assert result["related_capture_id"] == 7
+    assert result["artifact_kind"] == "get"
+    assert result["artifact_id"] == 11
+    assert result["event_json"]["raw_object_identifier_persisted"] is False
+    assert result["event_json"]["payload_bytes_persisted"] is False
+    assert result["removed_ledger_table_query"] is False
+    assert result["event_log_write_skipped"] is True
+    assert result["event_log_policy"]["append_only"] is False
     assert result["event_log_policy"]["object_identifier_stored_as_hash"] is True
-    assert "compact_preservation_event_writer" in result["limitations"]
-    serialized = json.dumps(result, sort_keys=True) + json.dumps(row.event_json, sort_keys=True)
+    assert "preservation_event_log_removed_from_final_schema" in result["limitations"]
+    serialized = json.dumps(result, sort_keys=True)
     assert object_identifier not in serialized
     assert agent_identifier not in serialized
     assert "raw/page.html" not in serialized

@@ -582,7 +582,7 @@ def frontier_worker_lease_plan(
             ],
         },
         "ready_queue_claim_evidence": {
-            "fields": ["worker_id", "worker_lease_generation", "frontier_lease_id", "frontier_attempt_id"],
+            "fields": ["worker_id", "worker_lease_generation", "claim_marker_id", "frontier_attempt_id"],
             "heartbeat_history_persisted_in_hot_row": False,
         },
         "per_attempt_claim_boundary": {
@@ -593,7 +593,7 @@ def frontier_worker_lease_plan(
         },
         "reclaim_model": {
             "expired_worker_generation_action": "scan_owned_ready_rows_then_validate_attempt_claim_markers",
-            "late_result_guard": ["frontier_lease_id", "frontier_attempt_id"],
+            "late_result_guard": ["claim_marker_id", "frontier_attempt_id"],
         },
         "limitations": [
             "capacity_plan_only",
@@ -686,7 +686,7 @@ def frontier_service_contract_plan(
                     "topic_score_bucket",
                     "worker_id",
                     "worker_lease_generation",
-                    "frontier_lease_id",
+                    "claim_marker_id",
                 ],
             },
             "set_urls": {
@@ -703,7 +703,7 @@ def frontier_service_contract_plan(
                     "source_url_id",
                     "target_url_digest64",
                     "attempt_id",
-                    "frontier_lease_id",
+                    "claim_marker_id",
                     "status",
                     "http_status_bucket",
                     "topic_score_bucket",

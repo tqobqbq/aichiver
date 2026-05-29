@@ -12,7 +12,7 @@ Run these commands from the repository root:
 
 ```bash
 python3 -m pytest -q
-docker compose config
+python3 -m webarchiver.main print-config
 python3 -m webarchiver.main productization-gate
 ```
 
@@ -29,7 +29,7 @@ make gate
 ## What The Gate Covers
 
 - Python package import and unit contracts through `python3 -m pytest -q`
-- Compose syntax and service wiring through `docker compose config`
+- local Python configuration resolution through `python3 -m webarchiver.main print-config`
 - PostgreSQL connectivity through the readiness snapshot
 - database migration readiness through the operator startup path
 - configured non-placeholder `WEBARCHIVER_SECRET_KEY`
@@ -41,7 +41,7 @@ make gate
 
 These are environmental blockers, not green status:
 
-- Docker is required to validate and run `docker-compose.yml`.
+- Local PostgreSQL and Python are required; Docker is not part of the supported runtime path.
 - PostgreSQL must be running and reachable at `WEBARCHIVER_DATABASE_URL`.
 - `alembic upgrade head` must complete against that database.
 - `WEBARCHIVER_SECRET_KEY` must be generated and must not be a documented placeholder.
@@ -55,19 +55,12 @@ For local productization validation:
 ```bash
 make secret
 cp .env.example .env
-make postgres-up
-make migrate
-make bootstrap
-make gate
+make local-migrate
+make local-bootstrap
+make local-gate
 ```
 
-For container validation:
-
-```bash
-docker compose up --build app
-```
-
-The app service waits for the PostgreSQL healthcheck, runs migrations, starts
+The local sequence expects PostgreSQL to already be running at `WEBARCHIVER_DATABASE_URL`, runs migrations, starts
 `webarchiver serve`, and exposes `/health` on `${WEBARCHIVER_HTTP_PORT:-8000}`.
 
 ## No GitHub Actions Workflows

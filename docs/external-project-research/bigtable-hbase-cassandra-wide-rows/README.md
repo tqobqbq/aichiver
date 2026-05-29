@@ -31,7 +31,7 @@
 ## 边界
 
 - This is capacity planning and schema-shape evidence, not a new runtime storage engine.
-- It does not replace `topic_frontier_states`, `frontier_attempts`, `frontier_leases`, or `frontier_decision_audits`.
+- It does not replace `topic_frontier_states`, `frontier_attempts`, ready queue claim markers, or embedded `frontier_attempts.result_json.frontier_decision_audit` evidence.
 - It does not store raw URL strings in the hot queue plan; raw URLs remain outside the compact hot key path.
 - It is not a durable request queue implementation, worker lease, compaction policy, or attempt retention policy.
 - The ready bucket scan plan assumes uniform distribution; it is not a runtime queue scan, hotspot detector, or proof that production traffic will be evenly distributed.

@@ -22,7 +22,7 @@ WebArchiver 的目标规模是 10^9 URL × 10^11 capture attempts。单 Postgres
 
 ## 与 WebArchiver 的差异
 
-- Citus 不支持跨 shard `FOREIGN KEY`，除非两端都是 reference table 或 co-located。WebArchiver 当前 FK 密集（`frontier_attempts.url_id -> urls.id`、`frontier_leases.url_id`、`topic_link_edges.source_url_id`），上 Citus 前必须先选定 colocation group。
+- Citus 不支持跨 shard `FOREIGN KEY`，除非两端都是 reference table 或 co-located。WebArchiver 当前 FK 密集（`frontier_attempts.url_id -> urls.id`、`frontier_ready_queue.url_id`、`topic_link_edges.source_url_id`），上 Citus 前必须先选定 colocation group。
 - Citus 不支持 `SERIAL`/`BIGSERIAL`（在多节点环境下会冲突），需要改为 `bigint` + 应用侧 ID 生成（snowflake / xid / `next_id_from_distributed_sequence`）。
 - Citus 不支持 `LISTEN/NOTIFY` 跨节点。WebArchiver 如果在 worker pool 中使用 LISTEN/NOTIFY 进行 wake-up，必须改为 polling 或 pgmq。
 - Citus enterprise 才有 columnar storage、Citus MX 多 coordinator；社区版只有单 coordinator。
@@ -32,7 +32,7 @@ WebArchiver 的目标规模是 10^9 URL × 10^11 capture attempts。单 Postgres
 - 写入 `docs/external-project-research/citus/README.md`，作为后续 sharding migration 路径的参照基线。
 - 不在本轮引入 Citus 依赖；只在新表设计、新索引设计时主动选择 distribution column 候选（`url_id`、`apex_domain_id`、`canonical_hash_prefix`），避免后续 sharding 时撞墙。
 - 当前所有迁移已经使用了 `apex_domain_id` / `full_domain_id` 外键，与 Citus colocation pattern 高度兼容。
-- 本轮继续落地：新增 `frontier_citus_distribution_plan()` 和 `GET /api/frontier/citus-distribution-plan`，返回 `citus-inspired-frontier-distribution-plan-v1`。该 plan 把 `urls`、`topic_frontier_states`、`frontier_ready_queue`、`frontier_attempts` 和 `frontier_leases` 规划到 `distribution_model=citus_co_located_frontier_hot_tables_by_host_hash`，主分布列为 `host_hash_prefix`，colocation group 为 `frontier_host_locality`；`reference_table_candidates` 包含 `topic_scorer_versions`、`frontier_strategy_versions`、`route_packages`、`domain_route_packages` 和 `codebooks`。limitations 明确 `not_citus_extension_install`、`not_distributed_table_migration`、`not_shard_rebalance_operation`、`not_application_id_generator`、`not_cross_shard_foreign_key_validation` 和 `not_runtime_query_router`。
+- 本轮继续落地：新增 `frontier_citus_distribution_plan()` 和 `GET /api/frontier/citus-distribution-plan`，返回 `citus-inspired-frontier-distribution-plan-v1`。该 plan 把 `urls`、`topic_frontier_states`、`frontier_ready_queue` 和 `frontier_attempts` 规划到 `distribution_model=citus_co_located_frontier_hot_tables_by_host_hash`，主分布列为 `host_hash_prefix`，colocation group 为 `frontier_host_locality`；旧 `frontier_leases` 表不再是 hot table 规划对象，`claim_marker_id` 是 attempts / ready queue / result commit evidence 的当前 claim marker identity。`reference_table_candidates` 包含 `topic_scorer_versions`、`frontier_strategy_versions`、`route_packages`、`domain_route_packages` 和 `codebooks`。limitations 明确 `not_citus_extension_install`、`not_distributed_table_migration`、`not_shard_rebalance_operation`、`not_application_id_generator`、`not_cross_shard_foreign_key_validation` 和 `not_runtime_query_router`。
 
 ## 后续建议
 

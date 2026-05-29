@@ -14,7 +14,7 @@ WebArchiver 的 frontier ready queue 正在从 projection diagnostic 走向 runt
 ## 可借鉴点
 
 - Claim 不等于删除。claim 后必须有 visibility / lease timeout，否则 worker crash 会让 ready row 永久卡住。
-- 长任务需要 renewal / heartbeat 语义。SQS 用 `ChangeMessageVisibility` 延长或缩短单条消息可见性；WebArchiver 当前对应 `POST /api/frontier/leases/{lease_id}/renew`。
+- 长任务需要 renewal / heartbeat 语义。SQS 用 `ChangeMessageVisibility` 延长或缩短单条消息可见性；WebArchiver 当前对应 `POST /api/frontier/ready-queue/claim-markers/{claim_marker_id}/renew`。
 - Visibility timeout 不是 exactly-once。SQS standard queue 仍是 at-least-once delivery；WebArchiver 也必须保留 late worker result / duplicate claim 风险 evidence。
 - 多次失败需要 dead-letter / max receive policy。WebArchiver 当前还没有 dead-letter queue 或 max-stalled policy，所以必须在 evidence 中明确标记。
 
@@ -26,7 +26,7 @@ WebArchiver 的 frontier ready queue 正在从 projection diagnostic 走向 runt
 
 ## 本轮落地
 
-- `expire_stale_leases()` 在过期 `frontier_leases` 和 selected `frontier_attempts` 后，会查找同 URL、`crawl_status=claimed` 且 `row_key_json.claim.frontier_lease_id` 匹配的 `frontier_ready_queue` row。
+- `reclaim_expired_ready_queue_claims()` 现在从 `frontier_ready_queue.row_key_json.claim.claim_expires_at` 找到 stale claim marker，同步过期 matching selected `frontier_attempts`，再 requeue 同 URL、`crawl_status=claimed` 且 `row_key_json.claim.claim_marker_id` 匹配的 ready row。
 - 匹配 row 会被改回 `crawl_status=retry`，`ready_at` / `ready_bucket` 更新到 reclaim 时间，使它重新进入 `claim-preview` / `claim-next` 的 ready scan。
 - row 的 `row_key_json.claim` 会标记 `status=expired`、`expired_at` 和 `requeued_at`；`row_key_json.reclaim.profile=sqs-bullmq-inspired-ready-queue-visibility-reclaim-v1` 记录当前仍不是后台 reclaim scheduler、dead-letter queue 或 exactly-once commit。单行 claim 和 claim-next 候选扫描已使用 `SKIP LOCKED`，claim-next 已用 locked candidate helper 避免 public re-query，但仍不是单 SQL visibility-timeout dequeue。
 - Generated crawler automation request ledger 也开始采用同一 visibility 思路：`POST /api/generated-scripts/automation-requests/{request_id}/claim` 只把 pending request 变成 claimed，写入 `claim_expires_at` 和 token hash evidence。该 endpoint 返回 `temporal-sqs-inspired-generated-crawler-automation-request-claim-v1`，但 limitations 明确 `claim_only`、`not_worker_heartbeat`、`not_claim_renewal`、`not_completion_protocol` 和 `not_crawler_execution`，因此只是可见性 claim，不是完整 worker queue runtime。

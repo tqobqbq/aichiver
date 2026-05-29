@@ -144,43 +144,46 @@ def test_generated_scripts_route_exists() -> None:
     assert callable(
         getattr(routes_generated_scripts, "list_generated_site_crawler_payload_quality_webhook_payload_profile", None)
     )
-    assert callable(
-        getattr(routes_generated_scripts, "enqueue_generated_site_crawler_payload_quality_alert_notification", None)
-    )
-    assert callable(
+    assert getattr(routes_generated_scripts, "enqueue_generated_site_crawler_payload_quality_alert_notification", None) is None
+    assert (
         getattr(
             routes_generated_scripts,
             "list_generated_site_crawler_payload_quality_alert_notification_queue_profile",
             None,
         )
+        is None
     )
-    assert callable(
+    assert (
         getattr(
             routes_generated_scripts,
             "list_generated_site_crawler_payload_quality_alert_notification_queue_alert_profile",
             None,
         )
+        is None
     )
-    assert callable(
+    assert (
         getattr(
             routes_generated_scripts,
             "claim_next_generated_site_crawler_payload_quality_alert_notification",
             None,
         )
+        is None
     )
-    assert callable(
+    assert (
         getattr(
             routes_generated_scripts,
             "reclaim_expired_generated_site_crawler_payload_quality_alert_notification_claims",
             None,
         )
+        is None
     )
-    assert callable(
+    assert (
         getattr(
             routes_generated_scripts,
             "record_generated_site_crawler_payload_quality_alert_notification_delivery_result",
             None,
         )
+        is None
     )
     assert callable(
         getattr(routes_generated_scripts, "list_generated_site_crawler_payload_selector_drift_repair_profile", None)
@@ -2234,223 +2237,6 @@ def test_list_generated_site_crawler_payload_quality_webhook_payload_profile_rou
             assert getattr(exc, "detail") == "min_payload_count must be a positive integer"
         else:
             raise AssertionError("expected 400")
-
-
-def test_enqueue_generated_site_crawler_payload_quality_alert_notification_route_delegates_payload() -> None:
-    db = MagicMock()
-    expected = {
-        "profile": "generated-site-crawler-payload-quality-alert-notification-enqueue-v1",
-        "enqueue_result": "enqueued",
-    }
-
-    with patch(
-        "webarchiver.api.routes_generated_scripts.site_crawler_service.enqueue_payload_quality_alert_notification",
-        return_value=expected,
-    ) as mock_enqueue:
-        result = routes_generated_scripts.enqueue_generated_site_crawler_payload_quality_alert_notification(
-            {
-                "target_key": "ops-primary",
-                "target_endpoint_hash_prefix": "a" * 16,
-                "limit": 25,
-                "site_crawler_id": 41,
-                "generated_run_id": 30,
-                "min_payload_count": 5,
-                "min_status": "critical",
-                "max_attempts": 4,
-            },
-            db=db,
-        )
-
-    assert result == expected
-    mock_enqueue.assert_called_once_with(
-        db,
-        target_key="ops-primary",
-        target_endpoint_hash_prefix="a" * 16,
-        limit=25,
-        site_crawler_id=41,
-        generated_run_id=30,
-        min_payload_count=5,
-        min_status="critical",
-        max_attempts=4,
-    )
-
-
-def test_list_generated_site_crawler_payload_quality_alert_notification_queue_profile_route_delegates() -> None:
-    db = MagicMock()
-    expected = {
-        "profile": "generated-site-crawler-payload-quality-alert-notification-queue-profile-v1",
-        "notification_count": 1,
-    }
-
-    with patch(
-        "webarchiver.api.routes_generated_scripts.site_crawler_service.payload_quality_alert_notification_queue_profile",
-        return_value=expected,
-    ) as mock_profile:
-        result = routes_generated_scripts.list_generated_site_crawler_payload_quality_alert_notification_queue_profile(
-            limit=25,
-            target_key="ops-primary",
-            db=db,
-        )
-
-    assert result == expected
-    mock_profile.assert_called_once_with(db, limit=25, target_key="ops-primary")
-
-
-def test_list_generated_site_crawler_payload_quality_alert_notification_queue_alert_profile_route_delegates() -> None:
-    db = MagicMock()
-    expected = {
-        "profile": "generated-site-crawler-payload-quality-alert-notification-queue-alert-profile-v1",
-        "alert_status": "warning",
-    }
-
-    with patch(
-        "webarchiver.api.routes_generated_scripts.site_crawler_service.payload_quality_alert_notification_queue_alert_profile",
-        return_value=expected,
-    ) as mock_profile:
-        result = routes_generated_scripts.list_generated_site_crawler_payload_quality_alert_notification_queue_alert_profile(
-            limit=25,
-            target_key="ops-primary",
-            pending_due_warning_threshold=2,
-            pending_due_critical_threshold=20,
-            oldest_due_age_warning_seconds=60,
-            oldest_due_age_critical_seconds=600,
-            retry_pending_warning_threshold=3,
-            retry_pending_critical_threshold=30,
-            claimed_expired_warning_threshold=4,
-            claimed_expired_critical_threshold=40,
-            failed_warning_threshold=5,
-            failed_critical_threshold=50,
-            db=db,
-        )
-
-    assert result == expected
-    mock_profile.assert_called_once_with(
-        db,
-        limit=25,
-        target_key="ops-primary",
-        pending_due_warning_threshold=2,
-        pending_due_critical_threshold=20,
-        oldest_due_age_warning_seconds=60,
-        oldest_due_age_critical_seconds=600,
-        retry_pending_warning_threshold=3,
-        retry_pending_critical_threshold=30,
-        claimed_expired_warning_threshold=4,
-        claimed_expired_critical_threshold=40,
-        failed_warning_threshold=5,
-        failed_critical_threshold=50,
-    )
-
-
-def test_list_generated_site_crawler_payload_quality_alert_notification_queue_alert_profile_route_maps_validation_to_400() -> None:
-    db = MagicMock()
-
-    with patch(
-        "webarchiver.api.routes_generated_scripts.site_crawler_service.payload_quality_alert_notification_queue_alert_profile",
-        side_effect=ValueError("pending_due_warning_threshold must be <= pending_due_critical_threshold"),
-    ):
-        try:
-            routes_generated_scripts.list_generated_site_crawler_payload_quality_alert_notification_queue_alert_profile(
-                limit=25,
-                db=db,
-            )
-        except routes_generated_scripts.HTTPException as exc:
-            assert exc.status_code == 400
-            assert "pending_due_warning_threshold" in str(exc.detail)
-        else:
-            raise AssertionError("expected HTTPException")
-
-
-def test_claim_next_generated_site_crawler_payload_quality_alert_notification_route_delegates() -> None:
-    db = MagicMock()
-    expected = {
-        "profile": "generated-site-crawler-payload-quality-alert-notification-claim-next-v1",
-        "claim_next_result": "claimed",
-    }
-
-    with patch(
-        "webarchiver.api.routes_generated_scripts.site_crawler_service.claim_next_payload_quality_alert_notification",
-        return_value=expected,
-    ) as mock_claim:
-        result = routes_generated_scripts.claim_next_generated_site_crawler_payload_quality_alert_notification(
-            {
-                "worker_id": "payload-quality-notifier-a",
-                "target_key": "ops-primary",
-                "visibility_timeout_seconds": 120,
-            },
-            db=db,
-        )
-
-    assert result == expected
-    mock_claim.assert_called_once_with(
-        db,
-        worker_id="payload-quality-notifier-a",
-        target_key="ops-primary",
-        visibility_timeout_seconds=120,
-    )
-
-
-def test_reclaim_expired_generated_site_crawler_payload_quality_alert_notification_claims_route_delegates() -> None:
-    db = MagicMock()
-    expected = {
-        "profile": "generated-site-crawler-payload-quality-alert-notification-expired-claim-reclaim-v1",
-        "reclaimed_count": 1,
-    }
-
-    with patch(
-        "webarchiver.api.routes_generated_scripts.site_crawler_service.reclaim_expired_payload_quality_alert_notification_claims",
-        return_value=expected,
-    ) as mock_reclaim:
-        result = routes_generated_scripts.reclaim_expired_generated_site_crawler_payload_quality_alert_notification_claims(
-            {
-                "limit": 25,
-                "retry_delay_seconds": 120,
-            },
-            db=db,
-        )
-
-    assert result == expected
-    mock_reclaim.assert_called_once_with(
-        db,
-        limit=25,
-        retry_delay_seconds=120,
-    )
-
-
-def test_record_generated_site_crawler_payload_quality_alert_notification_delivery_result_route_delegates() -> None:
-    db = MagicMock()
-    expected = {
-        "profile": "generated-site-crawler-payload-quality-alert-notification-delivery-record-v1",
-        "delivery_result": "sent",
-    }
-
-    with patch(
-        "webarchiver.api.routes_generated_scripts.site_crawler_service.record_payload_quality_alert_notification_delivery_result",
-        return_value=expected,
-    ) as mock_record:
-        result = routes_generated_scripts.record_generated_site_crawler_payload_quality_alert_notification_delivery_result(
-            701,
-            {
-                "delivery_result": "sent",
-                "http_status": 202,
-                "error_kind": "none",
-                "retry_delay_seconds": 120,
-                "worker_id": "payload-quality-notifier-a",
-                "claim_token": "claim-token",
-            },
-            db=db,
-        )
-
-    assert result == expected
-    mock_record.assert_called_once_with(
-        db,
-        notification_id=701,
-        delivery_result="sent",
-        http_status=202,
-        error_kind="none",
-        retry_delay_seconds=120,
-        worker_id="payload-quality-notifier-a",
-        claim_token="claim-token",
-    )
 
 
 def test_list_generated_site_crawler_payload_selector_drift_repair_profile_route_delegates_filters() -> None:

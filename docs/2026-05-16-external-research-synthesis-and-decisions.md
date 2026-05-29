@@ -111,16 +111,16 @@
 - frontier state update runtime 还需要 checkpoint / recovery tail 边界；对照 Apache Flink stateful stream processing 后，当前新增 `frontier_checkpoint_recovery_plan()` 和 `GET /api/frontier/checkpoint-recovery-plan`，用 `flink-kafka-inspired-frontier-checkpoint-recovery-plan-v1` 估算 latest frontier state checkpoint、per-checkpoint update delta 和 recovery replay tail，limitations 包含 `not_runtime_checkpoint`、`not_worker_lease`、`not_exactly_once_guarantee` 和 `not_failure_detector`，避免把 compacted state plan 误当成可恢复 worker runtime。
 - 诊断规划之外，runtime run-next 也需要稳定的 claim/update 词汇；对照 Apache StormCrawler / Nutch 的 scheduler/fetch/update stage、Frontera backend feedback 和 Crawlee request lifecycle 后，当前新增 `FrontierClaimUpdate` contract。`frontier_attempts.result_json.frontier_claim_update` 和同步 `frontier_leases.result_json.frontier_claim_update` 会记录 `profile=frontier-claim-update-contract-v1`、`scheduler_claim` / `capture_execute` / `frontier_state_update` stage names，以及 attempt terminal status 到 lease terminal status 的显式映射。`expire_stale_leases()` 也复用该 contract，把 worker loss / manual reclaim 的 expired lease 和关联 selected attempt 写成同一 stage vocabulary。它是现有同步 run-next lease/attempt 生命周期的 evidence boundary，不是新的异步 durable queue、worker lease service 或 exactly-once state update runtime。
 - 对照 BullMQ stalled jobs 和 SQS visibility timeout 后，`expire_stale_leases()` 的 expired result 还会记录 `frontier_reclaim_evidence.profile=sqs-bullmq-inspired-stalled-claim-reclaim-v1`，把当前 `visibility_timeout_seconds`、bounded `reclaim_limit`、`reclaim_action=expire_claim_and_selected_attempt`、`requeues_url_immediately=false`、`at_least_once_risk=true` 和 limitations 落进 lease / attempt result。这样 operator 能看到 reclaim 可由手动 endpoint 或 in-process background maintenance 驱动，但仍不是分布式 stalled job scanner、dead-letter queue 或 lock renewal protocol。
-- 本轮继续补齐：新增 Amazon SQS external research note。对照 SQS visibility timeout 后，`expire_stale_leases()` 会在过期 ready-queue claim 时查找同 URL、`crawl_status=claimed` 且 `row_key_json.claim.frontier_lease_id` 匹配的 `frontier_ready_queue` row，把它改回 `retry`、更新 `ready_at` / `ready_bucket`，并写入 `row_key_json.reclaim.profile=sqs-bullmq-inspired-ready-queue-visibility-reclaim-v1`。这让 hot queue row 不会在 worker crash 后永久 stuck claimed；limitations 仍明确没有 dead-letter queue、lock renewal protocol 或 exactly-once commit。单行 claim 与 claim-next 候选扫描现在都使用 `SKIP LOCKED`，claim-next 已走 locked candidate helper，但仍不是单语句 visibility-timeout dequeue。
-- 本轮继续补齐：新增 FoundationDB external research note。对照 ordered transactional keyspace 后，ready-queue claim response 现在返回 `frontier_lease_token` 和 `frontier_lease_expires_at`，让后续 worker 可以直接续期 lease 或提交带 token 的结果；token 仍只存于 `frontier_leases`，不复制进 compact hot row。当前 claim 仍是应用层事务串联，不是 FoundationDB 式跨 key CAS；单行 claim 和 claim-next 候选扫描使用 PostgreSQL `SKIP LOCKED` 降低多 worker 竞争，claim-next 已使用 locked candidate helper，但仍不是数据库内单语句 dequeue。
+- 本轮继续补齐：新增 Amazon SQS external research note。对照 SQS visibility timeout 后，`reclaim_expired_ready_queue_claims()` 会在过期 ready-queue claim 时查找同 URL、`crawl_status=claimed` 且 `row_key_json.claim.claim_marker_id` 匹配的 `frontier_ready_queue` row，把它改回 `retry`、更新 `ready_at` / `ready_bucket`，并写入 `row_key_json.reclaim.profile=sqs-bullmq-inspired-ready-queue-visibility-reclaim-v1` 和 `claim_marker_id`。这让 hot queue row 不会在 worker crash 后永久 stuck claimed；limitations 仍明确没有 dead-letter queue、lock renewal protocol 或 exactly-once commit。单行 claim 与 claim-next 候选扫描现在都使用 `SKIP LOCKED`，claim-next 已走 locked candidate helper，但仍不是单语句 visibility-timeout dequeue。
+- 本轮继续补齐：新增 FoundationDB external research note。对照 ordered transactional keyspace 后，ready-queue claim response 现在返回 `claim_token` 和 `claim_expires_at`，让后续 worker 可以直接续期 claim 或提交带 token 的结果；DB 只在 compact hot row 保存 `claim_token_hash` / prefix，不保存 raw token。当前 claim 仍是应用层事务串联，不是 FoundationDB 式跨 key CAS；单行 claim 和 claim-next 候选扫描使用 PostgreSQL `SKIP LOCKED` 降低多 worker 竞争，claim-next 已使用 locked candidate helper，但仍不是数据库内单语句 dequeue。
 - 本轮继续补齐：`FrontierRunner.sync_frontier_ready_queue()` 现在使用 `limit + 1` projection probe，只 materialize 前 `limit` 条，并返回 `projection_limit`、`projected_count` 和 `projection_truncated`。这让 ready queue 手动补热、后台 `tick_ready_queue_sync()` 和请求路径冷队列兜底都能明确表达 bounded sync 是否还有后续候选，避免十亿级 frontier 下把一次补热误判为完整队列同步。
 - 本轮继续补齐：新增 `FrontierRunner.run_next_from_frontier_ready_queue()` 和 `POST /api/frontier/ready-queue/{ready_queue_id}/run-next`，作为 ready queue 到同步执行路径的 opt-in bridge。它先 claim 指定 ready row，再执行 URL；非 trial 成功 capture 会完成同一 lease / attempt、释放 host in-flight、记录 success learning event、把 ready row 移到 revisit/next eligible time；执行异常会标记 lease / attempt failed、释放 host in-flight、记录 failure learning event、把 ready row 改回 retry；trial quota blocked 会完成为 `blocked_trial_quota`，把 ready row 标为 blocked 以避免立即重复 claim；`TrialCapturedResult` 和 `ScriptExecutionResult(is_trial=True)` 都会完成同一 lease / attempt、释放 host in-flight，并把 ready row 延后为 revisit，但不把 trial capture 当作正式 frontier success 写入。返回 payload 会带 `default_run_next_source=frontier_ready_queue` 和 `claim_locking_evidence.profile=postgres-skip-locked-ready-queue-claim-locking-v1`，limitations 保留 `single_row_ready_queue_execution_only`、`not_single_sql_dequeue_update` 和 `not_exactly_once_commit`；默认 `/api/frontier/run-next` 已切换为 ready-queue-first，ready queue 补热可由后台维护周期性执行而不只依赖手动 endpoint 或请求兜底。默认 `/api/frontier/run-next` 也接受 `worker_id` + `worker_lease_generation`，worker-bound run-next 不会回退到 runtime projection fallback；原子多 worker claim loop / exactly-once commit 仍是后续工作。
 - 本轮继续补齐：新增 Kubernetes Leases external research note，并落地 `frontier_worker_lease_plan()` / `GET /api/frontier/worker-lease-plan`。它补的是 worker/shard liveness，不是单 URL visibility timeout：future 轻量 worker lease 记录 holder identity、owned shard/host partition、lease generation、renewed/expires time 和 transition count；per-attempt commit 仍由 `frontier_leases`、attempt id 和 lease token 约束。当前 endpoint 是 capacity diagnostic；随后新增 0034 `frontier_worker_leases`、`POST /api/frontier/worker-leases/acquire` 和 `POST /api/frontier/worker-leases/{shard_id}/renew`，把 holder generation 和 heartbeat renewal 变成最小 runtime primitive。ready queue claim / claim-next / ready-row run-next / 默认 run-next 现在可选提交 `worker_id` + `worker_lease_generation`，匹配同 shard active 未过期 lease 后会在响应与 `row_key_json.claim.worker_claim_evidence.profile=kubernetes-inspired-ready-queue-worker-claim-v1` 写入 compact evidence；worker-bound claim-next 会先按 active worker lease owned shard set 过滤 hot queue scan，并返回 `worker_shard_filter_evidence.profile=kubernetes-inspired-ready-queue-worker-shard-filter-v1`；`frontier_worker_leases` 同步新增 `ix_frontier_worker_leases_worker_generation_status_expires`，支撑 `worker_id + lease_generation + status + expires_at` 的 active/unexpired lease lookup，避免 worker-bound claim-next 为找 owned shard 退化成全局 lease 或 ready row scan；ready-row run-next 还会把 evidence 透传到 execution response、attempt/lease result 和 `row_key_json.run_next`。新增 `FrontierRunner.frontier_worker_tick()` / `POST /api/frontier/worker-tick` 后，外部 worker supervisor 可以提交 `worker_id`、`shard_id` 和 `worker_lease_generation`，让系统先续约 matching active/unexpired worker lease，再执行一次同 shard worker-bound ready queue run-next；过期 generation 返回 `worker_lease_not_active`，不能被 tick 续活。响应 `profile=kubernetes-inspired-frontier-worker-tick-v1`，返回 `ran`、`no_claimable_ready_queue_item` 或 `worker_lease_not_active`，并保留 `single_synchronous_tick_only`、`not_background_worker_daemon`、`not_leader_election` 和 `not_exactly_once_worker_side_effect` limitations。worker-bound run-next 不会回退到 runtime projection fallback；`FrontierRunner(require_ready_queue_worker_lease=True)` 会启用 ready queue worker lease policy 并在 claim 路径进入数据库前强制提交 worker lease 字段，默认运行时仍兼容未提交 worker evidence 的 claim，heartbeat history 已明确不进入十亿级 hot queue row。
 - 本轮继续补齐：worker lease / worker tick / worker-bound claim 的 `worker_id` 现在会在 API 和 service 边界去除首尾空白，空白 worker id 会被拒绝。该改动避免同一 worker 因输入空白差异在 `frontier_worker_leases`、`worker_claim_evidence` 和 ready queue shard ownership 查询中分裂成多个身份；不改变 lease generation、worker membership 或 claim ordering。
-- 对照 Temporal Activity heartbeat 和 BullMQ lock renewal 后，当前新增 `FrontierRunner.renew_frontier_lease()` 和 `POST /api/frontier/leases/{lease_id}/renew`。它要求 matching `lease_token` 且只续期 `claimed` lease，把 `expires_at` 延长一个 lease TTL，并在 `result_json.frontier_lease_renewal.profile=bullmq-temporal-inspired-lease-renewal-v1` 写入 renewed/expires 时间、visibility timeout、token requirement 和 limitations。该 endpoint 是显式 visibility extension，不是后台 heartbeat loop、worker liveness probe 或 exactly-once commit protocol。
-- 对照 Temporal 的 Activity timeout / retry 会产生重复执行风险后，terminal attempt result 现在还会写入 `frontier_result_commit.profile=temporal-inspired-frontier-result-commit-v1`，用 lease id、attempt id 和 URL id 形成 compact `commit_key`，并明确 `at_least_once_risk=true` 和 `not_exactly_once_commit`。stale lease reclaim 过期 selected attempt 时也会写入该 evidence；lease-level expired result 仍只记录通用 reclaim evidence。本轮继续补齐 0035 `frontier_result_commits`，用 `uq_frontier_result_commits_commit_key` 提供 terminal result commit 的 unique commit-key ledger；稳定主键的 PostgreSQL terminal attempt / stale-reclaimed selected attempt 会通过 `INSERT ... ON CONFLICT DO NOTHING RETURNING id` 写入 `frontier-result-commit-ledger-entry-v1` compact row，重复 key 会标记 `ledger_status=already_recorded`。这避免 duplicate commit key 并发冲突回滚 terminal attempt，但仍不是完整 worker side-effect exactly-once commit；缺少稳定 id 的兼容 evidence-only 路径仍会保留 `not_frontier_result_commit_ledger_write`，非 PostgreSQL / mock fallback 仍会用 `not_atomic_database_upsert` 标明兼容路径不是原子 upsert。
-- 对照 BullMQ stalled job operator 视角后，当前新增 `FrontierRunner.frontier_lease_health_profile()` 和 `GET /api/frontier/lease-health-profile`，返回 `bullmq-sqs-inspired-frontier-lease-health-profile-v1`。它在 bounded recent lease sample 上汇总 status counts、stale / renewable claimed counts、renewal / reclaim evidence coverage 和 claimed age buckets，用于观察 lease pressure；limitations 明确它不是 full queue scan、worker liveness probe 或 dead-letter queue。
-- 本轮继续补齐：`frontier_lease_health_profile()` 现在返回 `sample_coverage`，包含 `lease_limit`、`sampled_lease_count` 和 `lease_sample_truncated`。实现使用 `limit + 1` probe 判断最近 lease sample 是否还有后续行，只聚合前 `limit` 条，避免千亿次抓取后的 lease 诊断被误读为完整 queue / worker 状态。测试：`test_frontier_lease_health_profile_summarizes_bounded_claim_visibility`。
+- 对照 Temporal Activity heartbeat 和 BullMQ lock renewal 后，当前入口已收敛为 `FrontierRunner.renew_ready_queue_claim_marker()` 和 `POST /api/frontier/ready-queue/claim-markers/{claim_marker_id}/renew`。它要求 matching `claim_token` 且只续期 `claimed` claim marker，把 `claim_expires_at` 延长一个 claim TTL，并在 `frontier_ready_queue.row_key_json.claim.claim_renewal.profile=bullmq-temporal-inspired-claim-renewal-v1` 写入 renewed/expires 时间、visibility timeout、token requirement 和 limitations。该 endpoint 是显式 visibility extension，不是后台 heartbeat loop、worker liveness probe 或 exactly-once commit protocol。
+- 对照 Temporal 的 Activity timeout / retry 会产生重复执行风险后，terminal attempt result 现在还会写入 `frontier_result_commit.profile=temporal-inspired-frontier-result-commit-v1`，用 claim marker id、attempt id 和 URL id 形成 compact `commit_key`，并明确 `at_least_once_risk=true` 和 `not_exactly_once_commit`。expired ready-row claim reclaim 过期 selected attempt 时也会写入该 evidence；claim-marker-level expired result 仍只记录通用 reclaim evidence。本轮继续补齐 0035 `frontier_result_commits`，用 `uq_frontier_result_commits_commit_key` 提供 terminal result commit 的 unique commit-key ledger；稳定主键的 PostgreSQL terminal attempt / stale-reclaimed selected attempt 会通过 `INSERT ... ON CONFLICT DO NOTHING RETURNING id` 写入 `frontier-result-commit-ledger-entry-v1` compact row，重复 key 会标记 `ledger_status=already_recorded`。这避免 duplicate commit key 并发冲突回滚 terminal attempt，但仍不是完整 worker side-effect exactly-once commit；缺少稳定 id 的兼容 evidence-only 路径仍会保留 `not_frontier_result_commit_ledger_write`，非 PostgreSQL / mock fallback 仍会用 `not_atomic_database_upsert` 标明兼容路径不是原子 upsert。
+- 对照 BullMQ stalled job operator 视角后，当前新增 `FrontierRunner.frontier_ready_queue_claim_marker_health_profile()` 和 `GET /api/frontier/ready-queue/claim-markers/health-profile`，返回 `bullmq-sqs-inspired-ready-queue-claim-marker-health-profile-v1`。它在 bounded recent claim marker sample 上汇总 status counts、stale / renewable claimed counts、renewal / reclaim evidence coverage 和 claimed age buckets，用于观察 claim marker pressure；limitations 明确它不是 full queue scan、worker liveness probe 或 dead-letter queue。
+- 本轮继续补齐：`frontier_ready_queue_claim_marker_health_profile()` 现在返回 `sample_coverage`，包含 `claim_marker_limit`、`sampled_claim_marker_count` 和 `claim_marker_sample_truncated`。实现使用 `limit + 1` probe 判断最近 claim marker sample 是否还有后续行，只聚合前 `limit` 条，避免千亿次抓取后的 claim marker 诊断被误读为完整 queue / worker 状态。测试：`test_frontier_ready_queue_claim_marker_health_profile_summarizes_bounded_claim_visibility`。
 - 本轮继续补齐：对照 ACHE focused crawler 的 page/link relevance signal 和 Apache Nutch OPIC scoring 后，`frontier_ready_queue` 新增 `topic_score_bucket`（0-10 整数桶，由 `topic_hit_score // 10` clamp 得到）和 `branch_yield_score`（整数）两列，并新增 `ix_frontier_ready_queue_topic_claim_ordering` 复合索引。`sync_frontier_ready_queue_item()` 写入两列并把 `claim_ordering_evidence.profile=frontier-ready-queue-topic-aware-claim-ordering-v1` 注入 `row_key_json`，limitations 包含 `bucketed_topic_score_only`、`not_runtime_recompute_at_claim` 和 `not_replacement_for_priority_score`。`claim_next_frontier_ready_queue_item()` 与 `frontier_ready_queue_claim_preview()` 把排序键从 `(shard_id, ready_bucket, ready_at, priority_desc, url_id)` 升级为 `(shard_id, ready_bucket, topic_score_bucket DESC, branch_yield_score DESC, ready_at, priority_desc, url_id)`，让同 ready bucket 内主题相关性高、branch yield 高的 URL 优先被 claim。`ready_bucket` 仍是排序键第二位，避免低主题分 URL 被无限期插队。该改动不引入运行时主题重算、bandit 调度或 ML 训练，分桶证据也不替代 `priority_score`。
 - sitemap discovery 应和 robots 一样属于调度层原语；`lastmod`、`changefreq`、`priority` 只能作为可审计 hint，不能绕过 topic relevance、host budget 或 branch yield。
 - robots evaluation 应支持从已获取 body 生成结构化 policy result；本轮新增 `evaluate_robots_policy()`，返回 `allowed`、`crawl_delay_seconds`、`request_rate` 和 `source=robots_body`，并用 `RobotsPolicyResult.to_evidence_json()` 输出稳定 evidence JSON。`FrontierStrategyDescriptor` 也新增 `robots_policy`，把 `respect_allow_disallow`、`respect_crawl_delay` 和 `respect_request_rate` 写入 policy snapshot / decision audit；`run-next` 的 attempt/result audit 会记录 `robots_policy_evidence`，当前缺少持久 robots body 时明确标记 `not_evaluated` / `robots_body_not_available`。本轮继续补齐：frontier projection 会读取 `ApexDomain.notes_json["robots_txt_body"]`，用同一个 `evaluate_robots_policy()` 生成 evidence；disallowed URL 会被投影为 `robots-disallowed` suppression；allowed URL 若仍处于 `Crawl-delay` 窗口，会按同 apex 最近一次 attempt 生成 `next_eligible_at`、状态投影为 blocked，并写入 `robots-crawl-delay` reason tag；allowed URL 若触发 `Request-rate` 滑动窗口，也会投影为 blocked、写入 `robots-request-rate` reason tag，并继续保留 request-rate evidence；selected attempt/result 会记录来自 `apex_domain.notes_json.robots_txt_body` 的 allow、crawl-delay 和 request-rate evidence。
@@ -2428,12 +2428,12 @@ WebArchiver 的竞争力不在于单独复制 Wayback、Google crawler 或 LLM s
 - 新增迁移 0086，为 `generated_learning_snapshot_export_results` 增加私有 `artifact_storage_key`、`artifact_storage_key_hash_prefix`、`artifact_size_bytes` 和 `artifact_content_type`，让 compact artifact 后续可按 ledger 恢复读取；API / profile 只返回 `artifact_digest_prefix`、`artifact_storage_key_hash_prefix` 和 size bucket / byte count，不返回 raw storage key。
 - 新增 `GeneratedScriptRunService.process_claimed_learning_snapshot_export_work_item()` / `POST /api/generated-scripts/learning-snapshot-export-work-items/{work_item_id}/process-claimed`，响应 `delta-openlineage-inspired-generated-learning-snapshot-export-work-item-process-claimed-v1`，只在 claim guard 通过后基于 existing work item metadata 写 `delta-openlineage-inspired-generated-learning-snapshot-compact-artifact-v1` content-addressed compact JSON artifact，把 `delta-openlineage-inspired-generated-learning-snapshot-compact-artifact-write-v1` artifact write evidence 写入 `delta-openlineage-inspired-generated-learning-snapshot-export-result-record-v1` result ledger，可选 complete work item。
 - 新增 `GeneratedScriptRunService.learning_snapshot_export_worker_tick()` / `POST /api/generated-scripts/learning-snapshot-export-worker-tick`，响应 `delta-openlineage-temporal-inspired-generated-learning-snapshot-export-worker-tick-v1`，单次同步 claim 一个 pending row 并在服务内部调用 process-claimed，响应不返回 raw claim token。
-- 新增 `webarchiver generated-learning-snapshot-export-worker-daemon` / compose profile `generated-learning-snapshot-export-worker`，输出 `generated-learning-snapshot-export-worker-daemon-run-v1`，循环调用 worker tick 并汇总 claimed / processed / result ledger / completion / idle counts。
+- 新增 `webarchiver generated-learning-snapshot-export-worker-daemon` / 本机 daemon preset `generated-learning-snapshot-export-worker`，输出 `generated-learning-snapshot-export-worker-daemon-run-v1`，循环调用 worker tick 并汇总 claimed / processed / result ledger / completion / idle counts。
 - 新增 `GeneratedScriptRunService.learning_snapshot_export_result_profile()` / `GET /api/generated-scripts/learning-snapshot-export-result-profile`，响应 `delta-openlineage-inspired-generated-learning-snapshot-export-result-profile-v1`。
 - 新增 `GeneratedScriptRunService.learning_snapshot_export_artifact_fixity_profile()` / `GET /api/generated-scripts/learning-snapshot-export-artifact-fixity-profile`，响应 `delta-openlineage-inspired-generated-learning-snapshot-export-artifact-fixity-profile-v1`，bounded 读取 result ledger 私有 artifact pointer 指向的 compact JSON object，校验 digest prefix、size 和 compact artifact schema；row profile 为 `delta-openlineage-inspired-generated-learning-snapshot-export-artifact-fixity-row-v1`。
 - 新增 `GeneratedScriptRunService.record_learning_snapshot_export_artifact_fixity()` / `POST /api/generated-scripts/learning-snapshot-export-artifact-fixity-records`，响应 `delta-openlineage-inspired-generated-learning-snapshot-export-artifact-fixity-record-batch-v1`，把 `delta-openlineage-inspired-generated-learning-snapshot-export-artifact-fixity-record-v1` 写回 result JSON。
 - result ledger / processor / worker tick / daemon / fixity profile / fixity record 不保存或返回 raw URL、正文、字段值、脚本源码、prompt、completion、request input 或 API key；result ledger 私有保存 artifact storage key 以便恢复，API 不返回 raw storage key；limitations 明确 `single_synchronous_worker_tick`、`single_process_generated_learning_snapshot_export_worker_daemon`、`claim_token_not_returned`、`not_worker_daemon`、`compact_snapshot_artifact_writer_only`、`bounded_learning_snapshot_export_artifact_fixity_profile`、`bounded_learning_snapshot_export_artifact_fixity_record`、`compact_json_artifact_verification`、`raw_storage_key_not_returned`、`not_raw_sample_snapshot_writer`、`not_delta_table`、`not_lineage_server`、`not_raw_sample_warehouse`、`not_training_job` 和 `not_model_registry`。
-- 测试：`test_process_claimed_learning_snapshot_export_work_item_records_result_and_completes`、`test_learning_snapshot_export_worker_tick_claims_processes_and_hides_raw_claim_token`、`test_run_generated_learning_snapshot_export_worker_daemon_ticks_without_claim_token`、`test_learning_snapshot_export_result_profile_returns_bounded_results`、`test_learning_snapshot_export_artifact_fixity_profile_verifies_compact_artifacts_without_raw_keys`、`test_record_learning_snapshot_export_artifact_fixity_persists_summary_without_raw_keys`、`test_generated_crawler_learning_snapshot_export_work_item_process_claimed_route_delegates_payload`、`test_generated_crawler_learning_snapshot_export_worker_tick_route_delegates_payload`、`test_main_generated_learning_snapshot_export_worker_daemon_prints_summary`、`test_docker_compose_defines_optional_generated_learning_snapshot_export_worker_profile`、`test_generated_crawler_learning_snapshot_export_result_profile_route_delegates_filters`、`test_generated_crawler_learning_snapshot_export_artifact_fixity_profile_route_delegates_filters`、`test_generated_crawler_learning_snapshot_export_artifact_fixity_record_route_delegates_payload` 和 `test_generated_learning_snapshot_export_results_table_exposes_compact_columns`。
+- 测试：`test_process_claimed_learning_snapshot_export_work_item_records_result_and_completes`、`test_learning_snapshot_export_worker_tick_claims_processes_and_hides_raw_claim_token`、`test_run_generated_learning_snapshot_export_worker_daemon_ticks_without_claim_token`、`test_learning_snapshot_export_result_profile_returns_bounded_results`、`test_learning_snapshot_export_artifact_fixity_profile_verifies_compact_artifacts_without_raw_keys`、`test_record_learning_snapshot_export_artifact_fixity_persists_summary_without_raw_keys`、`test_generated_crawler_learning_snapshot_export_work_item_process_claimed_route_delegates_payload`、`test_generated_crawler_learning_snapshot_export_worker_tick_route_delegates_payload`、`test_main_generated_learning_snapshot_export_worker_daemon_prints_summary`、local daemon/deployment baseline、`test_generated_crawler_learning_snapshot_export_result_profile_route_delegates_filters`、`test_generated_crawler_learning_snapshot_export_artifact_fixity_profile_route_delegates_filters`、`test_generated_crawler_learning_snapshot_export_artifact_fixity_record_route_delegates_payload` 和 `test_generated_learning_snapshot_export_results_table_exposes_compact_columns`。
 
 ### 12.74v 第三轮已实现：generated crawler recurring schedule capacity plan（迭代 72v）
 
@@ -2757,7 +2757,7 @@ WebArchiver 的竞争力不在于单独复制 Wayback、Google crawler 或 LLM s
 - profile 为 `pgmq-inspired-ready-queue-single-sql-claim-plan-v1`，claim model 为 `select_for_update_skip_locked_plus_update_returning_visibility_timeout`。
 - plan 按 `expected_ready_row_count`、`expected_claims_per_second`、`visibility_timeout_seconds`、`average_claim_row_bytes`、`shard_count` 和 `worker_count` 估算 ready rows per shard、claims/sec per shard/worker、`estimated_in_flight_visibility_row_count` 和 `estimated_claim_state_gibibytes`。
 - `single_sql_claim_contract.reference_model=pgmq_read_select_for_update_skip_locked_update_vt_returning`，candidate selection 必须保持 `claim_order_policy`，mutation 是 same-statement ready row claim + visibility timeout update，returning shape 包含 ready queue id、URL/state/domain/shard ids、lease/attempt ids 和 `claim_expires_at`。
-- migration requirements 明确 `add_or_reuse_claim_expires_at_visibility_column`、`single_statement_candidate_lock_and_claim_update`、`stale_projection_rejection_before_attempt_creation`、`host_budget_capacity_check_before_returning_claim`、`idempotent_result_commit_key_remains_frontier_lease_attempt_url` 和 `manual_rollout_after_claim_pressure_profile_is_healthy`。
+- migration requirements 明确 `add_or_reuse_claim_expires_at_visibility_column`、`single_statement_candidate_lock_and_claim_update`、`stale_projection_rejection_before_attempt_creation`、`host_budget_capacity_check_before_returning_claim`、`idempotent_result_commit_key_remains_claim_marker_attempt_url` 和 `manual_rollout_after_claim_pressure_profile_is_healthy`。
 - limitations 明确 `capacity_plan_only`、`contract_plan_only`、`not_pgmq_extension_install`、`not_single_sql_claim_runtime`、`not_ready_queue_migration`、`not_visibility_timeout_column_migration`、`not_background_reclaim_scheduler`、`not_claim_order_change`、`not_frontier_claim`、`not_crawler_execution`、`not_exactly_once_commit`、`raw_urls_not_returned` 和 `raw_worker_identity_not_returned`。
 - 测试：`test_frontier_ready_queue_single_sql_claim_plan_sizes_pgmq_style_visibility_claim`、`test_frontier_ready_queue_single_sql_claim_plan_rejects_invalid_inputs`、`test_frontier_ready_queue_single_sql_claim_plan_route_delegates_to_runner` 和 `test_frontier_ready_queue_single_sql_claim_plan_route_rejects_invalid_request`。
 
@@ -2798,11 +2798,11 @@ WebArchiver 的竞争力不在于单独复制 Wayback、Google crawler 或 LLM s
 - 新增 `docs/external-project-research/sidekiq/README.md`，记录 Sidekiq small job args、at-least-once retry、idempotent and transactional job side effect、reliability / retry boundary，以及 WebArchiver 不引入 Sidekiq / Redis runtime 的适配边界。
 - 新增 `FrontierRunner.frontier_ready_queue_worker_commit_profile()` 和 HTTP `GET /api/frontier/ready-queue/worker-commit-profile?limit=100&attempt_limit=100&shard_id=7`。
 - profile 为 `sidekiq-temporal-inspired-frontier-worker-commit-profile-v1`，source 为 `frontier_ready_queue_and_frontier_attempts`。
-- ready-row sample 只读取当前 claimed `frontier_ready_queue` rows，按 `limit + 1` 判断 `claimed_ready_row_sample_truncated`；`worker_claim_coverage` 汇总 `worker_claim_evidence`、claim payload、`frontier_lease_id`、`frontier_attempt_id`、non-claimed claim status 和 `worker_lease_policy_required`。
+- ready-row sample 只读取当前 claimed `frontier_ready_queue` rows，按 `limit + 1` 判断 `claimed_ready_row_sample_truncated`；`worker_claim_coverage` 汇总 `worker_claim_evidence`、claim payload、`claim_marker_id`、`frontier_attempt_id`、non-claimed claim status 和 `worker_lease_policy_required`。
 - terminal-attempt sample 只读取最近 terminal `frontier_attempts`，按 `attempt_limit + 1` 判断 `terminal_attempt_sample_truncated`；`result_commit_coverage` 汇总 `frontier_result_commit` evidence、commit key、`ledger_status`、`frontier_result_commits` ledger row、attempt status counts 和 ledger status counts。
-- `idempotency_contract.reference_model=sidekiq_at_least_once_idempotent_jobs`，并记录 `current_commit_evidence=frontier_result_commit`、`ledger_table=frontier_result_commits`、`unique_constraint=uq_frontier_result_commits_commit_key`、`commit_key_scope=frontier_lease_attempt_url`、`worker_claim_source=frontier_worker_leases` 和 `retry_policy=late_or_duplicate_worker_results_must_reuse_commit_key`。
+- `idempotency_contract.reference_model=sidekiq_at_least_once_idempotent_jobs`，并记录 `current_commit_evidence=frontier_result_commit`、`ledger_table=frontier_result_commits`、`unique_constraint=uq_frontier_result_commits_commit_key`、`commit_key_scope=claim_marker_attempt_url`、`worker_claim_source=frontier_worker_leases` 和 `retry_policy=late_or_duplicate_worker_results_must_reuse_commit_key`。
 - terminal attempt profile 只返回 `commit_key_digest_prefix`，不返回 raw commit key；ready row profile 不返回 raw worker identity；整体不返回 raw URL 或 payload bytes。
-- limitations 明确 `read_only_profile`、`bounded_claimed_ready_rows_only`、`bounded_recent_terminal_attempts_only`、`not_live_claim`、`not_worker_tick`、`not_lease_renewal`、`not_result_commit_writer`、`not_exactly_once_commit`、`raw_urls_not_returned`、`raw_worker_identity_not_returned` 和 `payload_bytes_not_read`。
+- limitations 明确 `read_only_profile`、`bounded_claimed_ready_rows_only`、`bounded_recent_terminal_attempts_only`、`not_live_claim`、`not_worker_tick`、`not_claim_renewal`、`not_result_commit_writer`、`not_exactly_once_commit`、`raw_urls_not_returned`、`raw_worker_identity_not_returned` 和 `payload_bytes_not_read`。
 - 文档同步 `docs/architecture.md`、`docs/operator-quickstart.md`、`docs/schema.md`、external research index 和 Sidekiq research note。
 - 测试：`test_frontier_ready_queue_worker_commit_profile_summarizes_worker_claim_and_commit_coverage`、`test_frontier_ready_queue_worker_commit_profile_rejects_invalid_inputs`、`test_frontier_ready_queue_worker_commit_profile_route_delegates_to_runner`、route mount 和 documentation baseline 覆盖。
 
@@ -3197,17 +3197,17 @@ WebArchiver 的竞争力不在于单独复制 Wayback、Google crawler 或 LLM s
 - 文档同步 `docs/architecture.md`、`docs/schema.md`、`docs/operator-quickstart.md` 和 `docs/maturity-gap-analysis.md`。
 - 测试：`test_verify_next_artifact_storage_payload_fixity_work_item_consumes_queue_and_writes_result_ledger`、`test_verify_next_artifact_storage_payload_fixity_work_item_retries_read_error` 和 `test_run_artifact_storage_payload_fixity_work_item_verifier_daemon_consumes_until_max_ticks` 覆盖。
 
-### 12.95au 主线一 compact preservation event log writer（迭代 95au）
+### 12.95au 主线一 compact preservation event log removed ledger（迭代 95au，2026-05-28 收敛）
 
-承接 PREMIS / Archivematica preservation event log capacity plan，本轮把 preservation event ledger 从 sizing 推进到最小持久 writer。关键边界是：这是 compact append-only event fact，不是 full PREMIS store、METS writer、format registry、rights workflow、payload verifier、repair executor 或访问控制系统。
+承接 PREMIS / Archivematica preservation event log capacity plan，早期曾把 preservation event ledger 从 sizing 推进到最小持久 writer。2026-05-28 按“不追求旧数据兼容，历史数据可删，只要最优代码”收敛后，`preservation_event_log` 不再属于最终 schema；入口保留为 removed-ledger evidence，不写 DB row。
 
-- 新增迁移 0054 和 ORM `PreservationEventLog` / `preservation_event_log`。
-- 表字段保存 `event_key`、`preservation_event_id`、event day/type/outcome/detail bucket、object identifier sha256 hash / prefix、object/payload digest prefix、size bucket、agent/linking object hash prefix、capture/artifact 关联和 compact `event_json`。
-- 新增 `record_capture_preservation_event()` 和 HTTP `POST /api/captures/preservation-event-log`，返回 `premis-inspired-compact-preservation-event-log-write-v1`。
-- ledger policy 明确 `append_only=true`、`object_identifier_stored_as_hash=true`、`raw_url_persisted=false`、`raw_object_identifier_persisted=false`、`payload_bytes_persisted=false`、`artifact_path_persisted=false`、`raw_event_detail_persisted=false`。
-- limitations 明确 `compact_preservation_event_writer`、`single_event_append_only`、`not_full_premis_store`、`not_mets_writer`、`not_format_registry`、`not_rights_management_system`、`not_payload_fixity_verifier`、`not_repair_execution` 和 `not_access_control_decision`。
+- 删除 ORM `PreservationEventLog` / `preservation_event_log` 运行依赖，不再通过 `webarchiver.db.models` 暴露该旧类名。
+- `record_capture_preservation_event()` 和 HTTP `POST /api/captures/preservation-event-log` 返回 `premis-inspired-compact-preservation-event-log-removed-v1`。
+- 响应仍保存 hash-only event summary：`event_key`、`preservation_event_id`、event day/type/outcome/detail bucket、object identifier sha256 hash prefix、object/payload digest prefix、size bucket、agent/linking object hash prefix、capture/artifact 关联和 compact `event_json`。
+- ledger policy 明确 `append_only=false`、`object_identifier_stored_as_hash=true`、`raw_url_persisted=false`、`raw_object_identifier_persisted=false`、`payload_bytes_persisted=false`、`artifact_path_persisted=false`、`raw_event_detail_persisted=false`、`removed_ledger_table_query=false` 和 `event_log_write_skipped=true`。
+- limitations 明确 `preservation_event_log_removed_from_final_schema`、`removed_ledger_table_query_false`、`no_preservation_event_row_written`、`not_full_premis_store`、`not_mets_writer`、`not_format_registry`、`not_rights_management_system`、`not_payload_fixity_verifier`、`not_repair_execution` 和 `not_access_control_decision`。
 - 文档同步 `docs/architecture.md`、`docs/operator-quickstart.md`、`docs/schema.md` 和 `docs/maturity-gap-analysis.md`。
-- 测试：`test_record_capture_preservation_event_writes_compact_append_only_event_without_raw_identifiers`、`test_record_capture_preservation_event_rejects_invalid_input_without_write`、route delegation / 400 tests、`test_preservation_event_log_table_columns_and_indexes`、`test_preservation_event_log_migration_metadata` 和 documentation baseline 覆盖。
+- 测试：`test_record_capture_preservation_event_returns_removed_ledger_evidence_without_write`、`test_record_capture_preservation_event_rejects_invalid_input_without_write`、route delegation / 400 tests 和 documentation baseline 覆盖。
 
 ### 12.95av 主线二/四 durable search index work queue（迭代 95av）
 
@@ -3224,15 +3224,15 @@ WebArchiver 的竞争力不在于单独复制 Wayback、Google crawler 或 LLM s
 
 ### 12.95aw 主线二/四 search index work item daemon（迭代 95aw）
 
-承接 95av 的 durable search index work queue，本轮把单次 `search-index-work-item` 消费推进到可由 compose profile 长期运行的单进程 daemon。关键边界是：这是 queue consumer loop，不是 search worker fleet、覆盖率修复 sweeper、Lucene/Tantivy/OpenSearch/Vespa writer、segment merge scheduler 或 query fanout executor。
+承接 95av 的 durable search index work queue，本轮把单次 `search-index-work-item` 消费推进到可由 本机 daemon preset 长期运行的单进程 daemon。关键边界是：这是 queue consumer loop，不是 search worker fleet、覆盖率修复 sweeper、Lucene/Tantivy/OpenSearch/Vespa writer、segment merge scheduler 或 query fanout executor。
 
 - 新增 CLI `search-index-work-item-daemon --worker-id ... --tick-interval-seconds ... --visibility-timeout-seconds ... --retry-delay-seconds ... --max-ticks ...`。
 - 新增 `run_search_index_work_item_daemon()`，每 tick 创建 session，调用 `process_next_search_index_work_item()`，成功提交，异常回滚；默认每 tick 消费 1 个到期 work item，并可用 `--max-work-items-per-tick` / `WEBARCHIVER_SEARCH_INDEX_WORK_ITEM_MAX_WORK_ITEMS_PER_TICK` 提高到 bounded tick 批量。
 - 输出 profile 为 `search-index-work-item-daemon-run-v1`，汇总 `indexed_count_total`、`completed_work_item_count_total`、`retried_work_item_count_total`、`failed_work_item_count_total`、`idle_tick_count_total` 和 `tick_result_counts`。
-- 新增 docker compose profile `search-index-work-item`，执行 `webarchiver search-index-work-item-daemon`，并暴露 `WEBARCHIVER_SEARCH_INDEX_WORK_ITEM_WORKER_ID`、`WEBARCHIVER_SEARCH_INDEX_WORK_ITEM_TICK_INTERVAL_SECONDS`、`WEBARCHIVER_SEARCH_INDEX_WORK_ITEM_VISIBILITY_TIMEOUT_SECONDS` 和 `WEBARCHIVER_SEARCH_INDEX_WORK_ITEM_RETRY_DELAY_SECONDS`。
+- 新增 本机 daemon preset `search-index-work-item`，执行 `webarchiver search-index-work-item-daemon`，并暴露 `WEBARCHIVER_SEARCH_INDEX_WORK_ITEM_WORKER_ID`、`WEBARCHIVER_SEARCH_INDEX_WORK_ITEM_TICK_INTERVAL_SECONDS`、`WEBARCHIVER_SEARCH_INDEX_WORK_ITEM_VISIBILITY_TIMEOUT_SECONDS` 和 `WEBARCHIVER_SEARCH_INDEX_WORK_ITEM_RETRY_DELAY_SECONDS`。
 - limitations 明确 `single_process_search_index_work_item_daemon`、`single_search_index_work_item_consumer`、`bounded_search_index_work_items_per_tick`、`durable_incremental_search_index_queue`、`bounded_payload_preview_read`、`postgres_fts_capture_search_documents_only`、`not_distributed_search_backend`、`not_lucene_tantivy_opensearch_vespa_writer`、`not_segment_merge_scheduler`、`not_query_fanout_executor` 和 `not_exactly_once_worker_runtime`。
 - 文档同步 `docs/architecture.md`、`docs/operator-quickstart.md`、`docs/schema.md` 和 `docs/maturity-gap-analysis.md`。
-- 测试：parser / dispatch、daemon success / rollback、compose asset 和 documentation baseline 覆盖。
+- 测试：parser / dispatch、daemon success / rollback、local deployment asset 和 documentation baseline 覆盖。
 
 ### 12.95ax 主线二/四 search index work queue lag profile（迭代 95ax）
 
@@ -3271,7 +3271,7 @@ WebArchiver 的竞争力不在于单独复制 Wayback、Google crawler 或 LLM s
 - `start()` 会在 background maintenance enabled 时启动 `_search_index_coverage_repair_loop()`，按 `WEBARCHIVER_SEARCH_INDEX_COVERAGE_REPAIR_INTERVAL_SECONDS` 周期运行。
 - `/health` 的 `background_maintenance` snapshot 新增 `search_index_coverage_repair` 子任务，暴露 tick/error/advisory lock 状态。
 - 多实例部署可用 `WEBARCHIVER_BACKGROUND_MAINTENANCE_ADVISORY_LOCKS_ENABLED=true`，该 tick 使用 advisory lock key `background-maintenance:search-index-coverage-repair`。
-- `.env.example` 和 docker compose `background-maintenance` profile 新增 `WEBARCHIVER_SEARCH_INDEX_COVERAGE_REPAIR_INTERVAL_SECONDS` / `WEBARCHIVER_SEARCH_INDEX_COVERAGE_REPAIR_BATCH_SIZE`。
+- `.env.example` 和 本机 CLI `background-maintenance` profile 新增 `WEBARCHIVER_SEARCH_INDEX_COVERAGE_REPAIR_INTERVAL_SECONDS` / `WEBARCHIVER_SEARCH_INDEX_COVERAGE_REPAIR_BATCH_SIZE`。
 - 文档同步 `docs/architecture.md`、`docs/operator-quickstart.md`、`docs/schema.md` 和 `docs/maturity-gap-analysis.md`。
 - 测试：`test_tick_search_index_coverage_repair_enqueues_missing_documents_and_commits`、failure / advisory lock tests、enabled loop test、env parsing、deployment assets 和 documentation baseline 覆盖。
 
@@ -3310,7 +3310,7 @@ WebArchiver 的竞争力不在于单独复制 Wayback、Google crawler 或 LLM s
 - `start()` 会在 background maintenance enabled 时启动 `_search_index_work_item_reclaim_loop()`，按 `WEBARCHIVER_SEARCH_INDEX_WORK_ITEM_RECLAIM_INTERVAL_SECONDS` 周期运行。
 - `/health` 的 `background_maintenance` snapshot 新增 `search_index_work_item_reclaim` 子任务，暴露 tick/error/advisory lock 状态。
 - 多实例部署可用 `WEBARCHIVER_BACKGROUND_MAINTENANCE_ADVISORY_LOCKS_ENABLED=true`，该 tick 使用 advisory lock key `background-maintenance:search-index-work-item-reclaim`。
-- `.env.example` 和 docker compose `background-maintenance` profile 新增 `WEBARCHIVER_SEARCH_INDEX_WORK_ITEM_RECLAIM_INTERVAL_SECONDS` / `WEBARCHIVER_SEARCH_INDEX_WORK_ITEM_RECLAIM_BATCH_SIZE` / `WEBARCHIVER_SEARCH_INDEX_WORK_ITEM_RECLAIM_RETRY_DELAY_SECONDS`。
+- `.env.example` 和 本机 CLI `background-maintenance` profile 新增 `WEBARCHIVER_SEARCH_INDEX_WORK_ITEM_RECLAIM_INTERVAL_SECONDS` / `WEBARCHIVER_SEARCH_INDEX_WORK_ITEM_RECLAIM_BATCH_SIZE` / `WEBARCHIVER_SEARCH_INDEX_WORK_ITEM_RECLAIM_RETRY_DELAY_SECONDS`。
 - 文档同步 `docs/architecture.md`、`docs/operator-quickstart.md`、`docs/schema.md` 和 `docs/maturity-gap-analysis.md`。
 - 测试：`test_tick_search_index_work_item_reclaim_reclaims_expired_claims_and_commits`、failure / advisory lock tests、enabled loop test、env parsing、deployment assets 和 documentation baseline 覆盖。
 
@@ -3319,7 +3319,7 @@ WebArchiver 的竞争力不在于单独复制 Wayback、Google crawler 或 LLM s
 承接 durable search index work queue consumer daemon，本轮把单进程 daemon 从固定每 tick 一个 work item 推进到可配置 bounded tick 批量。关键边界是：这仍是 single-process consumer，不是 worker fleet、exactly-once runtime、distributed search backend 或 Lucene/Tantivy/OpenSearch/Vespa writer。
 
 - `run_search_index_work_item_daemon()` 新增 `max_work_items_per_tick` 参数，默认 1，允许 1 到 100。
-- CLI `search-index-work-item-daemon` 新增 `--max-work-items-per-tick`；compose profile `search-index-work-item` 新增 `WEBARCHIVER_SEARCH_INDEX_WORK_ITEM_MAX_WORK_ITEMS_PER_TICK`，默认 1。
+- CLI `search-index-work-item-daemon` 新增 `--max-work-items-per-tick`；本机 daemon preset `search-index-work-item` 新增 `WEBARCHIVER_SEARCH_INDEX_WORK_ITEM_MAX_WORK_ITEMS_PER_TICK`，默认 1。
 - 每个 daemon tick 最多调用 `process_next_search_index_work_item()` N 次；每个 work item 仍使用独立 session / commit / rollback / close，遇到 idle 后结束本 tick，避免长事务吞下整条队列。
 - daemon summary 新增 `max_work_items_per_tick`、`work_item_consumer_call_count_total`，execution policy 新增 `bounded_work_items_per_tick=true` 和 `max_work_items_per_tick`。
 - limitations 新增 `bounded_search_index_work_items_per_tick`，同时保留 `single_process_search_index_work_item_daemon`、`single_search_index_work_item_consumer`、`not_distributed_search_backend` 和 `not_exactly_once_worker_runtime`。
@@ -3370,7 +3370,7 @@ WebArchiver 的竞争力不在于单独复制 Wayback、Google crawler 或 LLM s
 - 新增 `BackgroundMaintenanceService.tick_frontier_attempt_cold_export_manifest()`，按 configured cutoff age 计算 `cutoff_before`，调用 `FrontierRunner.record_frontier_attempt_cold_export_manifest()`。
 - 新增后台维护配置和 env：`WEBARCHIVER_FRONTIER_ATTEMPT_COLD_EXPORT_MANIFEST_INTERVAL_SECONDS`、`WEBARCHIVER_FRONTIER_ATTEMPT_COLD_EXPORT_MANIFEST_BATCH_SIZE`、`WEBARCHIVER_FRONTIER_ATTEMPT_COLD_EXPORT_MANIFEST_CUTOFF_AGE_SECONDS`。
 - `/health` 暴露 `background_maintenance.frontier_attempt_cold_export_manifest`，多实例 advisory lock key 为 `background-maintenance:frontier-attempt-cold-export-manifest`。
-- `.env.example` 和 compose `background-maintenance` profile 同步默认值，独立 `background-maintenance-daemon` 会复用该 tick。
+- `.env.example` 同步默认值，独立 `background-maintenance-daemon` 会复用该 tick。
 - 文档同步 `docs/architecture.md`、`docs/operator-quickstart.md`、`docs/schema.md` 和 `docs/maturity-gap-analysis.md`，明确仍未实现真实 cold writer / TTL / retention / hot-row 删除。
 - 测试：background maintenance tick、env parsing、loop invocation、deployment assets 和 documentation baseline 覆盖。
 
@@ -3394,7 +3394,7 @@ WebArchiver 的竞争力不在于单独复制 Wayback、Google crawler 或 LLM s
 - 新增 `BackgroundMaintenanceService.tick_frontier_attempt_cold_export_artifact()`。
 - 新增 env：`WEBARCHIVER_FRONTIER_ATTEMPT_COLD_EXPORT_ARTIFACT_INTERVAL_SECONDS` 和 `WEBARCHIVER_FRONTIER_ATTEMPT_COLD_EXPORT_ARTIFACT_BATCH_SIZE`。
 - `/health` 暴露 `background_maintenance.frontier_attempt_cold_export_artifact`，多实例 advisory lock key 为 `background-maintenance:frontier-attempt-cold-export-artifact`。
-- `.env.example` 和 compose `background-maintenance` profile 同步默认值。
+- `.env.example` 同步默认值。
 - 文档同步 `docs/architecture.md`、`docs/operator-quickstart.md`、`docs/schema.md` 和 `docs/maturity-gap-analysis.md`。
 - 测试：runner bounded batch、background maintenance tick/env/loop、deployment assets 和 documentation baseline 覆盖。
 
@@ -3554,102 +3554,70 @@ WebArchiver 的竞争力不在于单独复制 Wayback、Google crawler 或 LLM s
 - 文档同步 `docs/architecture.md`、`docs/operator-quickstart.md`、`docs/schema.md` 和 `docs/maturity-gap-analysis.md`。
 - 测试：writer cross-crawler duplicate skip、ORM index metadata、migration metadata 覆盖。
 
-### 12.95bv 主线三 useful payload MinHash/LSH band index writer（迭代 95bv）
+### 12.95bv 主线三 useful payload MinHash/LSH band ledger removed（迭代 95bv 更新）
 
-承接 useful payload cross-crawler exact signature skip 和此前 MinHash/LSH capacity / feed readiness plan，本轮把近重复索引从 plan 推进到最小 runtime writer。关键边界是：当前只为成功 stored 的 useful payload 写 compact LSH band rows，不执行 LSH query、不自动 storage skip、不删除 payload，也不是语义近重复系统。
+承接三主线简化目标，本轮撤销 useful payload MinHash/LSH runtime ledger，把近重复写入路径收敛到 exact normalized signature 和字段 digest。关键边界是：`generated_site_crawler_payload_lsh_bands` 是历史迁移表，final schema 已删除；payload writer 不再产生 band rows，也不保留旧 fake-row 类名。
 
-- 新增 migration 0058 和 ORM `GeneratedSiteCrawlerPayloadLshBand` / `generated_site_crawler_payload_lsh_bands`。
-- 表字段保存 `payload_id`、`site_crawler_id`、`generated_run_id`、`content_signature`、`band_index`、`band_hash`、`shingle_count`、`minhash_permutation_count`、`lsh_band_count`、`signature_digest_prefix` 和 compact `band_json`。
-- 唯一约束 `uq_generated_site_crawler_payload_lsh_bands_payload_band` 防止同一 payload 的 band 重复写入。
-- 索引 `ix_generated_site_crawler_payload_lsh_bands_band(band_index, band_hash, created_at)` 支撑未来全局 candidate lookup，`ix_generated_site_crawler_payload_lsh_bands_crawler_band(site_crawler_id, band_index, band_hash)` 支撑站点内 lookup，`ix_generated_site_crawler_payload_lsh_bands_payload(payload_id)` 支撑回溯。
-- `GeneratedSiteCrawlerService.record_useful_payload()` 支持 storage policy `minhash_lsh_index_enabled=true`；成功 `stored` 后按 `minhash-lsh-token-shingle-v1` 写 band rows，默认 `minhash_permutation_count=32`、`lsh_band_count=8`，并要求 permutation count 可被 band count 整除。
-- band writer 只使用 normalized payload 的 token shingles 和 deterministic SHA-256 MinHash，row 中不保存 raw payload、raw text、raw URL、field values 或 payload storage key。
-- writer response 的 `storage_contract` 返回 `minhash_lsh_index_enabled`、`minhash_permutation_count` 和 `lsh_band_count`，并返回 `lsh_band_count` 作为本次写入 evidence。
-- limitations 明确 `minhash_lsh_index_writer_only`，当前仍不是 LSH query runtime、storage-skip decision、payload deletion、semantic dedupe、crawler executor 或 repair controller。
-- 文档同步 `docs/architecture.md`、`docs/operator-quickstart.md`、`docs/schema.md` 和 `docs/maturity-gap-analysis.md`。
-- 测试：writer band rows、ORM table/index metadata、migration metadata 和 Alembic head 覆盖。
+- `GeneratedSiteCrawlerService.record_useful_payload()` 仍记录 `content_signature_algorithm=normalized-payload-sha256-v1` 与 `content_signature`。
+- `minhash_lsh_index_enabled=true` 现在 fail fast，错误文本包含 `storage_policy.minhash_lsh_index_enabled is no longer supported` 和 `generated_site_crawler_payload_lsh_bands has been removed`。
+- `minhash_permutation_count` 和 `lsh_band_count` 只作为 policy normalization / removed-profile 默认值保留，不代表 active runtime index。
+- writer response limitation 改为 `minhash_lsh_index_removed`，不再声明 active band writer。
+- 测试覆盖：`test_record_useful_payload_rejects_removed_minhash_lsh_policy`、removed table final-schema metadata 和 documentation baseline。
 
-### 12.95bw 主线三 useful payload LSH candidate profile（迭代 95bw）
+### 12.95bw 主线三 useful payload LSH candidate profile removed-ledger surface（迭代 95bw 更新）
 
-承接 95bv 的 `generated_site_crawler_payload_lsh_bands` runtime writer，本轮补上只读 bounded candidate lookup profile。关键边界是：它只基于 band collision 生成候选，不读取 payload body、不做相似度验证、不写 storage-skip decision、不删除 payload，也不是 semantic dedupe runtime。
+`GeneratedSiteCrawlerService.payload_lsh_candidate_profile()` 和 HTTP `GET /api/generated-scripts/site-crawlers/payload-lsh-candidate-profile` 仍保留 operator surface 与 `generated-site-crawler-payload-lsh-candidate-profile-v1` response shape，但不查询旧 LSH table。
 
-- 新增 `GeneratedSiteCrawlerService.payload_lsh_candidate_profile()`。
-- 新增 HTTP `GET /api/generated-scripts/site-crawlers/payload-lsh-candidate-profile?limit=100&site_crawler_id=41`。
-- profile 为 `generated-site-crawler-payload-lsh-candidate-profile-v1`，source 为 `generated_site_crawler_payload_lsh_bands`。
-- profile 读取 bounded recent `generated_site_crawler_payload_lsh_bands` rows，可按 `site_crawler_id` / `generated_run_id` 过滤。
-- 对 sampled band rows 按相同 `band_index + band_hash` 做 bounded index-key bucket lookup 生成 candidate pairs，避免只读 profile 全表扫描 LSH ledger。
-- 响应汇总 `candidate_band_lookup_count`、`candidate_band_lookup_limit`、`candidate_band_lookup_truncated_count`、`candidate_pair_count`、`same_crawler_candidate_pair_count`、`cross_crawler_candidate_pair_count`、`multi_band_candidate_pair_count`、`candidate_strength_counts` 和 `band_collision_counts`。
-- bounded `candidate_profiles` 只返回 payload id、candidate payload id、crawler/run id、band hash prefix、content signature prefix、shingle count bucket、`shared_lsh_band_count`、`lsh_band_overlap_ratio`、`lsh_band_overlap_ratio_bucket`、`candidate_strength_bucket`、`candidate_review_status`、MinHash permutation count 和 LSH band count；不返回 payload storage key、raw payload、raw text、raw URL 或 field values。
-- profile policy 明确 `candidate_generation_only=true`、`candidate_verification_evidence_only=true`、`storage_skip_decision=false`、`payload_delete_decision=false`。
-- limitations 明确 `read_only_profile`、`bounded_recent_lsh_band_rows_only`、`bounded_lsh_band_key_bucket_lookups_only`、`band_collision_strength_only`、`lsh_band_overlap_evidence_only`、`not_full_lsh_index_scan`、`not_payload_body_reader`、`candidate_generation_only`、`not_similarity_verification`、`not_payload_level_similarity_verification`、`not_storage_skip_decision`、`not_payload_delete_decision` 和 `not_semantic_dedupe_runtime`。
-- 文档同步 `docs/architecture.md`、`docs/operator-quickstart.md`、`docs/schema.md` 和 `docs/maturity-gap-analysis.md`。
-- 测试：service candidate profile、route delegation/error、route mount 和 documentation baseline 覆盖。
+- response 返回 `source_status=skipped_removed_ledger`、`ledger_table=null`、`removed_table=generated_site_crawler_payload_lsh_bands` 和 `removed_ledger_table_query=false`。
+- candidate counters 固定为 removed state，例如 `candidate_pair_count=0`、`candidate_band_lookup_count=0` 和空 `candidate_profiles`。
+- limitations 包含 `candidate_generation_unavailable_without_lsh_band_ledger`、`candidate_verification_evidence_only`、`not_similarity_verification`、`not_payload_level_similarity_verification`、`not_storage_skip_decision` 和 `not_payload_delete_decision`。
+- 它不读取 payload body、不返回 payload storage key、不写 storage-skip decision、不删除 payload，也不是 semantic dedupe runtime。
+- 测试覆盖：`test_payload_lsh_candidate_profile_skips_removed_ledger_for_real_session`。
 
-### 12.95bx 主线三 useful payload LSH similarity verification profile（迭代 95bx）
+### 12.95bx 主线三 useful payload LSH similarity verification profile removed-ledger surface（迭代 95bx 更新）
 
-承接 95bw 的 bounded LSH candidate profile，本轮把候选审核推进到最小 payload-level similarity evidence。关键边界是：它会 bounded 读取外置 payload 对象来计算 normalized shingle Jaccard similarity，但不返回 payload body / storage key，不持久化 verification ledger，不写 storage-skip decision，不删除 payload，也不是 embedding 或 semantic dedupe runtime。
+`GeneratedSiteCrawlerService.payload_lsh_similarity_verification_profile()` 和 HTTP `GET /api/generated-scripts/site-crawlers/payload-lsh-similarity-verification-profile` 仍返回 `generated-site-crawler-payload-lsh-similarity-verification-profile-v1`，但由于 candidate ledger 已删除，不再读取外置 payload 对象。
 
-- 新增 `GeneratedSiteCrawlerService.payload_lsh_similarity_verification_profile()`。
-- 新增 HTTP `GET /api/generated-scripts/site-crawlers/payload-lsh-similarity-verification-profile?limit=20&site_crawler_id=41&max_payload_bytes=262144`。
-- profile 为 `generated-site-crawler-payload-lsh-similarity-verification-profile-v1`，source 为 `generated_site_crawler_payload_lsh_bands_and_external_payload_objects`。
-- profile 先复用 bounded LSH candidate profile，再按 payload id 回查 `generated_site_crawler_payloads`，只读取 `storage_decision=stored`、存在 `payload_storage_key` 且 `payload_size_bytes <= max_payload_bytes` 的外置 payload 对象。
-- 响应汇总 `verified_candidate_pair_count`、`payload_read_count`、`payload_read_bytes`、`verification_status_counts`、`similarity_bucket_counts` 和 `candidate_source`。
-- bounded `candidate_profiles` 只返回 payload id、candidate payload id、crawler id、digest prefix、size bucket、LSH evidence、`similarity_score`、`similarity_bucket` 和 `verification_status`；不返回 payload storage key、payload body、raw URL、raw text 或 field values。
-- profile policy 明确 `candidate_verification_evidence_only=true`、`reads_payload_body=true`、`returns_payload_body=false`、`returns_payload_storage_key=false`、`storage_skip_decision=false`、`payload_delete_decision=false`。
-- limitations 明确 `bounded_lsh_candidate_pairs_only`、`bounded_external_payload_reads_only`、`payload_storage_key_not_returned`、`payload_body_not_returned`、`normalized_shingle_jaccard_only`、`not_semantic_similarity`、`not_embedding_similarity`、`not_storage_skip_decision`、`not_payload_delete_decision` 和 `not_semantic_dedupe_runtime`。
-- 测试：service similarity verification、large payload skip、route delegation/error、route mount 和 documentation baseline 覆盖。
+- response 返回 `source_status=skipped_removed_ledger`、`removed_table=generated_site_crawler_payload_lsh_bands`、`removed_ledger_table_query=false`、`verified_candidate_pair_count=0` 和 `payload_read_count=0`。
+- `candidate_source` 指向 removed candidate profile，并保留 `candidate_verification_unavailable_without_lsh_band_ledger` evidence。
+- limitations 继续明确 `payload_storage_key_not_returned`、`payload_body_not_returned`、`not_semantic_similarity`、`not_embedding_similarity`、`not_storage_skip_decision` 和 `not_payload_delete_decision`。
+- 测试覆盖：`test_payload_lsh_similarity_verification_paths_skip_removed_ledgers_for_real_session`。
 
-### 12.95by 主线三 useful payload similarity verification ledger（迭代 95by）
+### 12.95by 主线三 useful payload similarity verification ledger removed（迭代 95by 更新）
 
-承接 95bx 的只读 payload-level similarity evidence，本轮把 bounded verification evidence 写入 compact ledger。关键边界是：ledger 只持久化 payload pair、分数、状态和 compact evidence，不保存 payload body / storage key，不写 storage-skip decision，不删除 payload，也不是 semantic dedupe runtime。
+0059 历史迁移中的 `generated_site_crawler_payload_similarity_verifications` final schema 已删除，旧 fake-row 类名也不再保留。`GeneratedSiteCrawlerService.record_payload_lsh_similarity_verifications()` 和 HTTP `POST /api/generated-scripts/site-crawlers/payload-lsh-similarity-verifications` 仍返回 `generated-site-crawler-payload-lsh-similarity-verification-ledger-v1`，但不持久化 ledger。
 
-- 新增 migration 0059 和 ORM `GeneratedSiteCrawlerPayloadSimilarityVerification` / `generated_site_crawler_payload_similarity_verifications`。
-- 新增 `GeneratedSiteCrawlerService.record_payload_lsh_similarity_verifications()`。
-- 新增 HTTP `POST /api/generated-scripts/site-crawlers/payload-lsh-similarity-verifications?limit=20&site_crawler_id=41&max_payload_bytes=262144`。
-- ledger profile 为 `generated-site-crawler-payload-lsh-similarity-verification-ledger-v1`，source 为 `generated_site_crawler_payload_similarity_verifications`。
-- 记录前会执行 bounded similarity verification profile；每条 ledger row 保存 payload id、candidate payload id、crawler ids、source profile、verification status、similarity score / bucket、shared LSH band count、band-overlap ratio、`max_payload_bytes`、payload read bytes 和 compact `evidence_json`。
-- `verification_key` 由 payload pair + source profile + max bytes 派生；唯一约束 `uq_gscpsv_key` 防止重复记录同一 verification evidence。
-- 索引 `ix_gscpsv_payload`、`ix_gscpsv_candidate` 和 `ix_gscpsv_status` 支撑按 payload 和 verification status 复盘。
-- limitations 明确 `bounded_similarity_verification_ledger_write`、`candidate_verification_evidence_only`、`payload_storage_key_not_returned`、`payload_body_not_returned`、`not_storage_skip_decision`、`not_payload_delete_decision` 和 `not_semantic_dedupe_runtime`。
-- 测试：DB table/index/migration metadata、service ledger write/idempotency、route delegation/error、route mount 和 documentation baseline 覆盖。
+- response 返回 `source_status=skipped_removed_ledger`、`removed_table=generated_site_crawler_payload_similarity_verifications`、`removed_candidate_table=generated_site_crawler_payload_lsh_bands` 和 `removed_ledger_table_query=false`。
+- `ledger_policy.similarity_verification_ledger_write=false`，`recorded_verification_count=0`，`already_recorded_verification_count=0`。
+- limitations 包含 `no_persisted_similarity_verification_rows`、`generated_site_crawler_payload_similarity_verification_ledger_removed`、`payload_storage_key_not_returned`、`payload_body_not_returned`、`not_storage_skip_decision` 和 `not_payload_delete_decision`。
+- 测试覆盖：removed ledger service path、route delegation/error、route mount 和 documentation baseline。
 
-### 12.95bz 主线三 useful payload similarity storage gate preview（迭代 95bz）
+### 12.95bz 主线三 useful payload similarity storage gate preview removed-ledger surface（迭代 95bz 更新）
 
-承接 95by 的 compact verification ledger，本轮补上正式 storage policy gate 之前的 dry-run preview。关键边界是：它只读取 ledger 并生成 would-skip evidence，不修改 payload row、不写 storage decision、不删除对象。
+`GeneratedSiteCrawlerService.payload_similarity_storage_gate_preview()` 和 HTTP `GET /api/generated-scripts/site-crawlers/payload-similarity-storage-gate-preview` 仍保留 `generated-site-crawler-payload-similarity-storage-gate-preview-v1` dry-run surface，但不读取已删除 verification ledger。
 
-- 新增 `GeneratedSiteCrawlerService.payload_similarity_storage_gate_preview()`。
-- 新增 HTTP `GET /api/generated-scripts/site-crawlers/payload-similarity-storage-gate-preview?limit=20&site_crawler_id=41&min_similarity_score=0.9`。
-- profile 为 `generated-site-crawler-payload-similarity-storage-gate-preview-v1`，source 为 `generated_site_crawler_payload_similarity_verifications`。
-- profile 只扫描 bounded recent verification rows，可按 `site_crawler_id` 过滤，并筛选 `verified_high_similarity` / `verified_likely_similarity` 且 `similarity_score >= min_similarity_score` 的 rows。
-- bounded candidate profiles 只返回 verification id/key prefix、`would_skip_payload_id`、`duplicate_of_payload_id`、crawler ids、verification status、similarity score / bucket、shared band count 和 band-overlap ratio；不返回 payload storage key、payload body、raw URL 或 raw text。
-- gate policy 明确 `preview_only=true`、`storage_skip_decision=false`、`payload_delete_decision=false`、`requires_explicit_storage_policy_gate=true`。
-- limitations 明确 `dry_run_only`、`bounded_similarity_verification_rows_only`、`not_payload_writer_gate`、`not_storage_skip_decision`、`not_payload_delete_decision`、`payload_storage_key_not_returned` 和 `payload_body_not_returned`。
-- 测试：service preview、route delegation/error、route mount 和 documentation baseline 覆盖。
+- response 返回 `source_status=skipped_removed_ledger`、`removed_table=generated_site_crawler_payload_similarity_verifications`、`removed_ledger_table_query=false`、`sampled_verification_count=0` 和 `would_skip_payload_count=0`。
+- `gate_policy.preview_only=true`、`storage_skip_decision=false`、`payload_delete_decision=false` 且 `removed_similarity_verification_ledger_table_query=false`。
+- limitations 包含 `dry_run_only`、`no_persisted_similarity_verification_rows`、`not_payload_writer_gate`、`not_storage_skip_decision` 和 `not_payload_delete_decision`。
+- 测试覆盖：`test_payload_similarity_storage_gate_preview_skips_removed_verification_ledger_for_real_session`。
 
-### 12.95ca 主线三 useful payload similarity storage skip writer gate（迭代 95ca）
+### 12.95ca 主线三 useful payload similarity storage skip policy removed（迭代 95ca 更新）
 
-承接 95bz 的 dry-run gate preview，本轮把 same-crawler similarity skip 接入 useful payload writer 的显式 storage policy gate。关键边界是：只有站点 policy 同时开启 `minhash_lsh_index_enabled=true` 和 `similarity_storage_skip_enabled=true` 时生效；它不做跨 crawler similarity skip、不删除已有 payload、不返回 payload storage key 或 payload body，也不是 semantic dedupe runtime。
+payload-level write-time similarity skip 不再有 backing LSH / verification ledgers，因此 writer policy fail fast，而不是 silently ignoring configuration。
 
-- `GeneratedSiteCrawlerService.record_useful_payload()` 在写对象前会计算新 payload 的 MinHash/LSH band hashes。
-- writer 会按同 crawler 既有 `generated_site_crawler_payload_lsh_bands` 做 bounded candidate lookup，最多检查 `similarity_storage_skip_candidate_limit` 个候选 payload。
-- 对候选 stored payload，writer 会读取外置 payload 对象并计算 normalized token-shingle Jaccard similarity。
-- 若 `similarity_score >= similarity_storage_skip_min_score`，新 row 写为 `storage_decision=skipped`、`decision_reason=verified_similarity_match`、`near_duplicate_decision=skipped_verified_similarity`，并设置 `duplicate_of_payload_id`。
-- compact provenance 会记录 `similarity_storage_gate.profile=generated-site-crawler-payload-similarity-storage-gate-write-evidence-v1`、duplicate payload id、similarity score / bucket、shared LSH band count、阈值和 `payload_storage_key_returned=false` / `payload_body_returned=false`。
-- skipped row 不写新 `payload_storage_key`，不会写新 LSH band rows，也不会删除已有对象。
-- `storage_policy_json` / storage contract summary 会记录 `similarity_storage_skip_enabled`、`similarity_storage_skip_min_score` 和 `similarity_storage_skip_candidate_limit`。
-- 测试覆盖 writer gate 命中后不写对象、写 duplicate pointer、写 compact provenance，并回归 exact signature skip 不被覆盖。
+- `similarity_storage_skip_enabled=true` 触发 `storage_policy.similarity_storage_skip_enabled is no longer supported`。
+- error 同时指出 `generated_site_crawler_payload_lsh_bands` 和 `generated_site_crawler_payload_similarity_verifications` 已删除。
+- writer 不读取 candidate payload、不计算 payload-level normalized-shingle similarity、不写 payload-level similarity skip provenance。
+- 测试覆盖：`test_record_useful_payload_rejects_removed_similarity_policy`。
 
-### 12.95cb 主线三 cross-crawler useful payload similarity storage skip gate（迭代 95cb）
+### 12.95cb 主线三 cross-crawler payload similarity storage skip policy removed（迭代 95cb 更新）
 
-承接 95ca 的 same-crawler write-time similarity gate，本轮把跨 crawler 候选范围做成显式二级开关。关键边界是：`similarity_storage_skip_enabled=true` 仍是总开关；只有再设置 `cross_crawler_similarity_storage_skip_enabled=true` 时，writer 才会把 LSH band lookup 从同 crawler 扩展到全局 candidate rows。它不改变 exact signature gate，不删除旧 payload，不返回 payload storage key 或 payload body，也不是 semantic / embedding dedupe runtime。
+`storage_policy.cross_crawler_similarity_storage_skip_enabled` 同样已失去 backing ledger。该 flag 为 true 时也由同一 fail-fast path 拦截，避免 operator 误以为跨 crawler LSH similarity skip 仍 active。
 
-- `storage_policy_json` / storage contract summary 新增 `cross_crawler_similarity_storage_skip_enabled`。
-- policy normalization 要求 `cross_crawler_similarity_storage_skip_enabled=true` 必须同时启用 `similarity_storage_skip_enabled=true`，而 similarity skip 本身仍要求 `minhash_lsh_index_enabled=true`。
-- `GeneratedSiteCrawlerService.record_useful_payload()` 的 write-time LSH candidate lookup 默认保留同 crawler scope；开启 cross flag 后不再按 `site_crawler_id` 过滤 band rows。
-- 命中同 crawler 候选时仍写 `decision_reason=verified_similarity_match` / `near_duplicate_decision=skipped_verified_similarity`。
-- 命中其它 crawler 候选时写 `decision_reason=cross_crawler_similarity_match` / `near_duplicate_decision=skipped_cross_crawler_similarity`，并设置 `duplicate_of_payload_id`。
-- compact provenance 的 `similarity_storage_gate` 记录 `candidate_scope=cross_crawler`、`duplicate_site_crawler_id`、`cross_crawler_similarity_storage_skip_enabled=true`、similarity score / bucket 和 shared LSH band count；不记录 payload storage key、payload body、raw URL 或 raw text。
-- 测试覆盖跨 crawler similarity gate 命中后不写对象、写 duplicate pointer、写 cross-crawler decision 和 compact provenance。
+- cross-crawler exact signature skip 仍由 `cross_crawler_exact_signature_skip_enabled` 和 `ix_generated_site_crawler_payloads_global_signature` 支撑。
+- cross-crawler field digest skip 仍由 `cross_crawler_field_similarity_storage_skip_enabled` 支撑。
+- cross-crawler payload-level LSH similarity skip 已删除，只保留 removed-ledger evidence。
+- 测试覆盖：`test_record_useful_payload_rejects_removed_cross_crawler_similarity_policy`。
 
 ### 12.95cc 主线三 useful payload field evidence minimization gate（迭代 95cc）
 
@@ -3850,29 +3818,29 @@ WebArchiver 的竞争力不在于单独复制 Wayback、Google crawler 或 LLM s
 
 ### 12.74td.10 Payload quality notification reclaim background tick
 
-- 新增 `BackgroundMaintenanceService.tick_generated_payload_quality_notification_reclaim()`，按配置周期调用 `GeneratedSiteCrawlerService.reclaim_expired_payload_quality_alert_notification_claims()`。
-- 新增配置 `WEBARCHIVER_GENERATED_PAYLOAD_QUALITY_NOTIFICATION_RECLAIM_INTERVAL_SECONDS`、`WEBARCHIVER_GENERATED_PAYLOAD_QUALITY_NOTIFICATION_RECLAIM_BATCH_SIZE` 和 `WEBARCHIVER_GENERATED_PAYLOAD_QUALITY_NOTIFICATION_RECLAIM_RETRY_DELAY_SECONDS`，并接入 `.env.example` / compose。
-- `/health` 的 background maintenance snapshot 现在暴露 `background_maintenance.generated_payload_quality_notification_reclaim`；多实例可用 advisory lock key `background-maintenance:generated-payload-quality-notification-reclaim` 降低重复 reclaim tick。
-- 该后台 tick 只做 metadata-only stuck-claim recovery；不发送 webhook、不读取 payload body、不保存/返回 raw webhook URL、不探测外部通知 worker。
-- 测试：background maintenance tick success/noop/error/advisory lock、enabled loop invocation、env parsing 和 deployment asset baseline。
+- 历史实现曾新增 `BackgroundMaintenanceService.tick_generated_payload_quality_notification_reclaim()`，按配置周期调用 `GeneratedSiteCrawlerService.reclaim_expired_payload_quality_alert_notification_claims()`；后续该 durable notification reclaim runtime 已随队列删除。
+- 历史实现曾新增配置 `WEBARCHIVER_GENERATED_PAYLOAD_QUALITY_NOTIFICATION_RECLAIM_INTERVAL_SECONDS`、`WEBARCHIVER_GENERATED_PAYLOAD_QUALITY_NOTIFICATION_RECLAIM_BATCH_SIZE` 和 `WEBARCHIVER_GENERATED_PAYLOAD_QUALITY_NOTIFICATION_RECLAIM_RETRY_DELAY_SECONDS`，并接入 `.env.example`；后续 durable notification queue runtime surface 已删除，当前只保留 stateless alert / runbook / webhook payload preview。
+- 历史 `/health` background maintenance snapshot 曾暴露 `background_maintenance.generated_payload_quality_notification_reclaim`；后续该 health task 已删除。
+- 该历史后台 tick 只做 metadata-only stuck-claim recovery；不发送 webhook、不读取 payload body、不保存/返回 raw webhook URL、不探测外部通知 worker。
+- 历史测试：background maintenance tick success/noop/error/advisory lock、enabled loop invocation、env parsing 和 deployment asset baseline；当前基线保留的是 durable notification queue removed evidence。
 
 ### 12.74td.11 Payload quality notification dry-run worker daemon
 
-- 新增 `GeneratedSiteCrawlerService.payload_quality_alert_notification_worker_tick()`，把 claim-next、dry-run delivery placeholder 和 delivery-result 回写串成单个 bounded tick。
-- 新增 CLI `webarchiver generated-site-crawler-payload-quality-alert-notification-worker-daemon` 和 compose profile `generated-payload-quality-notification-worker`；默认每 tick 领取最多一个 due notification，并以 `retry_scheduled` / `dry_run_notification_delivery_not_sent` 回写，不发送 webhook。
-- worker daemon 返回值经 public payload sanitizer 去除 raw claim token；service tick 内部只用一次 raw claim token 完成 matching worker/token/lease 回写，响应不返回 raw token、不保存 raw webhook URL、不读取 payload body。
-- 新增 `.env.example` 默认项 `WEBARCHIVER_GENERATED_PAYLOAD_QUALITY_NOTIFICATION_WORKER_*`，覆盖 worker id、target key、tick interval、visibility timeout、retry delay 和 per-tick 上限。
-- limitations 明确 `dry_run_delivery_placeholder_only`、`not_webhook_sender`、`not_secret_manager`、`not_alertmanager_delivery`、`not_distributed_notification_worker_fleet` 和 `not_exactly_once_worker_runtime`。
-- 测试：service worker tick claim/idle、CLI parser/main delegation、daemon loop raw-token redaction 和 deployment asset baseline。
+- 历史实现曾新增 `GeneratedSiteCrawlerService.payload_quality_alert_notification_worker_tick()`，把 claim-next、dry-run delivery placeholder 和 delivery-result 回写串成单个 bounded tick；后续已随 durable notification queue 删除。
+- 历史实现曾新增 CLI `webarchiver generated-site-crawler-payload-quality-alert-notification-worker-daemon` 和本机 daemon preset `generated-payload-quality-notification-worker`；后续已随 durable notification queue 删除，不再作为当前运行入口。
+- 历史 worker daemon 返回值经 public payload sanitizer 去除 raw claim token；service tick 内部只用一次 raw claim token 完成 matching worker/token/lease 回写，响应不返回 raw token、不保存 raw webhook URL、不读取 payload body。
+- 历史实现曾新增 `.env.example` 默认项 `WEBARCHIVER_GENERATED_PAYLOAD_QUALITY_NOTIFICATION_WORKER_*`；后续已随 notification worker runtime 删除，不再作为当前本机环境配置。
+- 历史 limitations 明确 `dry_run_delivery_placeholder_only`、`not_webhook_sender`、`not_secret_manager`、`not_alertmanager_delivery`、`not_distributed_notification_worker_fleet` 和 `not_exactly_once_worker_runtime`。
+- 历史测试：service worker tick claim/idle、CLI parser/main delegation、daemon loop raw-token redaction 和 deployment asset baseline；当前基线保留的是 stateless alert / webhook preview surface。
 
 ### 12.74td.12 Payload quality notification controlled send worker
 
-- `webarchiver generated-site-crawler-payload-quality-alert-notification-worker-daemon` 新增显式 `--send`、`--webhook-url`、`--timeout-seconds` 和 `--allow-insecure-http`；默认仍 dry-run，不传 `--send` 时不要求 webhook URL。
-- 新增 CLI 层 helper `deliver_next_generated_site_crawler_payload_quality_alert_notification()`，在单个 transaction 内 claim due notification、校验可选 `target_endpoint_hash_prefix`、HTTP POST 低基数 payload、再用 matching worker/claim token 回写 sent / retry_scheduled / failed。
-- raw webhook URL 只来自 CLI/进程配置，不进入 public API、不写 DB、不出现在 daemon result；响应只返回 webhook URL hash prefix。raw claim token 只在内部用于 delivery-result guard，不从 delivery tick / daemon 返回。
-- compose profile 新增 `WEBARCHIVER_GENERATED_PAYLOAD_QUALITY_NOTIFICATION_WORKER_WEBHOOK_URL`、`WEBARCHIVER_GENERATED_PAYLOAD_QUALITY_NOTIFICATION_WORKER_SEND`、`WEBARCHIVER_GENERATED_PAYLOAD_QUALITY_NOTIFICATION_WORKER_ALLOW_INSECURE_HTTP` 和 `WEBARCHIVER_GENERATED_PAYLOAD_QUALITY_NOTIFICATION_WORKER_TIMEOUT_SECONDS`。只有 `SEND=true` 时 shell wrapper 才附加 `--send`。
-- limitations 仍明确 `not_secret_manager`、`not_alertmanager_delivery`、`not_on_call_rotation_system`、`not_distributed_notification_worker_fleet` 和 `not_exactly_once_worker_runtime`；这是受控单进程 webhook sender，不是完整通知平台。
-- 测试：controlled send success、target endpoint hash mismatch retry、daemon explicit send loop、parser/main delegation、compose/env baseline。
+- 历史实现曾为 `webarchiver generated-site-crawler-payload-quality-alert-notification-worker-daemon` 增加显式 `--send`、`--webhook-url`、`--timeout-seconds` 和 `--allow-insecure-http`；后续已删除该 worker runtime，当前 webhook 只保留 stateless payload preview / explicit external delivery boundary。
+- 历史实现曾新增 CLI 层 helper `deliver_next_generated_site_crawler_payload_quality_alert_notification()`，在单个 transaction 内 claim due notification、校验可选 `target_endpoint_hash_prefix`、HTTP POST 低基数 payload、再用 matching worker/claim token 回写 sent / retry_scheduled / failed；后续已随 durable notification queue 删除。
+- 历史 raw webhook URL 只来自 CLI/进程配置，不进入 public API、不写 DB、不出现在 daemon result；响应只返回 webhook URL hash prefix。raw claim token 只在内部用于 delivery-result guard，不从 delivery tick / daemon 返回。
+- 历史本机 daemon preset 曾新增 `WEBARCHIVER_GENERATED_PAYLOAD_QUALITY_NOTIFICATION_WORKER_WEBHOOK_URL`、`WEBARCHIVER_GENERATED_PAYLOAD_QUALITY_NOTIFICATION_WORKER_SEND`、`WEBARCHIVER_GENERATED_PAYLOAD_QUALITY_NOTIFICATION_WORKER_ALLOW_INSECURE_HTTP` 和 `WEBARCHIVER_GENERATED_PAYLOAD_QUALITY_NOTIFICATION_WORKER_TIMEOUT_SECONDS`；当前这些 worker 配置不再是支持的运行面。
+- 历史 limitations 明确 `not_secret_manager`、`not_alertmanager_delivery`、`not_on_call_rotation_system`、`not_distributed_notification_worker_fleet` 和 `not_exactly_once_worker_runtime`；它曾是受控单进程 webhook sender，不是完整通知平台。
+- 测试：controlled send success、target endpoint hash mismatch retry、daemon explicit send loop、parser/main delegation、env/deployment baseline；后续 durable notification worker 删除后，当前基线只保留 stateless alert / webhook preview surface。
 
 ### 12.74td.13 Payload quality notification queue lag summary
 
@@ -3959,7 +3927,7 @@ WebArchiver 的竞争力不在于单独复制 Wayback、Google crawler 或 LLM s
 
 - 新增 `FrontierRunner.frontier_ready_queue_lag_runbook_profile()` / `GET /api/frontier/ready-queue/lag-runbook-profile`。
 - 该 profile 复用 ready queue lag alert profile，把 sampled ready row、oldest lag 和 sample truncation 的 warning/critical alert 映射为 `recommended_actions`、`operator_steps`、相关 CLI/API 和 `automation_policy.auto_remediation=false`。
-- 对 sampled ready row 压力建议同时检查 lag profile、claim pressure profile 和 worker daemon 数量；对 oldest lag 建议按 shard / ready bucket 定位 backlog，并检查 host budget 或 worker lease pressure；对 sample truncation 建议提高 limit 或按 shard 缩窄观察，避免把 bounded sample 当成精确 queue depth。
+- 对 sampled ready row 压力建议同时检查 lag profile、claim pressure profile 和 worker daemon 数量；对 oldest lag 建议按 shard / ready bucket 定位 backlog，并检查 host budget 或 worker claim marker pressure；对 sample truncation 建议提高 limit 或按 shard 缩窄观察，避免把 bounded sample 当成精确 queue depth。
 - 响应只读 bounded ready queue metadata，不加 row lock、不 claim、不写 queue、不执行 auto-remediation、不返回 raw URL。
 - limitations 明确 `metadata_only_runbook_profile`、`derived_from_frontier_ready_queue_lag_alert_profile`、`operator_guidance_only`、`not_auto_remediation`、`not_worker_process_probe`、`not_worker_lease` 和 `raw_urls_not_returned`。
 - 测试：`test_frontier_ready_queue_lag_runbook_profile_maps_alerts_to_operator_actions_without_raw_urls`、route delegation、400 mapping 和 route mount baseline。

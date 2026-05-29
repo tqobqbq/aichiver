@@ -1,6 +1,6 @@
 # 本地开发环境（不用 Docker）
 
-适用于 2026-05-26 之后的本地直装路径。Docker 配置仍然保留但不再是主流程。
+适用于 2026-05-26 之后的本地直装路径。仓库不再保留 Dockerfile / docker-compose 作为运行入口；开发、迁移、测试和守护进程都走本机 Python、PostgreSQL 和 Make targets。
 
 ## 1. PostgreSQL
 
@@ -135,7 +135,7 @@ make ai-smoke    # 真实调一次，确认 token & quota 都可用
 | `make local-run-topic ARGS="--max-iterations 15 --max-seconds 240"` | 读取 `.env.local` 后运行三支柱集成入口 |
 | `make local-serve` | 本地 readiness 模式启动 API |
 
-注意 `make compose-config`、`make postgres-up`、`make app-up` 仍依赖 docker，本地路径不需要。
+仓库已移除 `make compose-config`、`make postgres-up`、`make app-up` 等 Docker targets。本机数据库需要由系统服务或你自己的进程管理。
 
 ## 9. 本机运行验证记录
 

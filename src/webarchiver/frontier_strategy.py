@@ -132,7 +132,7 @@ DEFAULT_FRONTIER_STRATEGY = FrontierStrategyDescriptor(
         "session_pool": "not_configured",
     },
     audit_policy={
-        "source": "frontier_decision_audits",
+        "source": "frontier_attempts.result_json.frontier_decision_audit",
         "candidate_snapshot_profile": "compact-frontier-candidate-snapshot-v1",
         "candidate_snapshot_limit": 25,
         "candidate_snapshot_max_limit": 100,

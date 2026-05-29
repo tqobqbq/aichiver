@@ -17,16 +17,16 @@ from webarchiver.api.routes_frontier import (
     host_politeness_token_bucket_plan,
     host_priority_bucket_plan,
     frontier_crawl_trap_pressure_profile,
-    frontier_decision_audits,
+    frontier_attempt_decision_evidence,
     frontier_page,
     frontier_host_budgets,
     frontier_cardinality_observation_profile,
     frontier_generate_readiness_profile,
     frontier_host_pacing_profile,
     frontier_jobs,
-    frontier_lease_health_profile,
+    frontier_ready_queue_claim_marker_health_profile,
     frontier_learning_events,
-    frontier_leases,
+    frontier_ready_queue_claim_markers,
     export_frontier_attempt_cold_export_artifact,
     export_frontier_attempt_full_fidelity_cold_export_artifact,
     record_frontier_attempt_cold_export_manifest,
@@ -49,13 +49,6 @@ from webarchiver.api.routes_frontier import (
     frontier_ready_queue_lag_prometheus_metrics,
     frontier_ready_queue_lag_prometheus_alert_rules,
     frontier_ready_queue_lag_webhook_payload_profile,
-    frontier_ready_queue_lag_notification_enqueue_preview,
-    frontier_ready_queue_lag_notification_enqueue,
-    frontier_ready_queue_lag_notification_queue_profile,
-    claim_next_frontier_ready_queue_lag_notification,
-    record_frontier_ready_queue_lag_notification_delivery_result,
-    reclaim_expired_frontier_ready_queue_lag_notification_claims,
-    frontier_ready_queue_lag_notification_worker_tick,
     frontier_ready_queue_lag_profile,
     frontier_ready_queue_claim_preview,
     frontier_ready_queue_reconcile,
@@ -71,14 +64,7 @@ from webarchiver.api.routes_frontier import (
     frontier_worker_lease_liveness_prometheus_metrics,
     frontier_worker_lease_liveness_prometheus_alert_rules,
     frontier_worker_lease_liveness_webhook_payload_profile,
-    frontier_worker_lease_liveness_notification_enqueue_preview,
-    frontier_worker_lease_liveness_notification_enqueue,
-    frontier_worker_lease_liveness_notification_queue_profile,
-    claim_next_frontier_worker_lease_liveness_notification,
-    record_frontier_worker_lease_liveness_notification_delivery_result,
-    reclaim_expired_frontier_worker_lease_liveness_notification_claims,
-    frontier_worker_lease_liveness_notification_worker_tick,
-    renew_frontier_lease,
+    renew_frontier_ready_queue_claim_marker,
     renew_frontier_worker_lease,
     frontier_topic_calibration_drift_profile,
     url_opic_cash_capacity_plan,
@@ -109,7 +95,7 @@ from webarchiver.api.routes_frontier import (
     url_tiered_seen_filter_plan,
 )
 from webarchiver.application.frontier import FrontierRunner
-from webarchiver.db.models import FrontierAttempt, TopicFrontierState, Url
+from webarchiver.db.models import FrontierAttempt, FrontierReadyQueue, TopicFrontierState, Url
 from webarchiver.scheduler.url_identity import (
     frontier_citus_distribution_plan,
     frontier_checkpoint_recovery_plan,
@@ -136,7 +122,7 @@ def _create_frontier_attempts_sqlite_table(connection: object) -> None:
                 crawl_job_id INTEGER NOT NULL,
                 url_id INTEGER NOT NULL,
                 topic_frontier_state_id INTEGER,
-                frontier_lease_id INTEGER,
+                claim_marker_id INTEGER,
                 status VARCHAR(64) NOT NULL,
                 selected_priority INTEGER NOT NULL,
                 selected_topic_score INTEGER NOT NULL,
@@ -248,10 +234,10 @@ def test_frontier_routes_exist() -> None:
     assert callable(url_seen_filter_plan)
     assert callable(url_tiered_seen_filter_plan)
     assert callable(getattr(routes_frontier, "next_frontier_decision", None))
-    assert callable(frontier_decision_audits)
-    assert callable(frontier_leases)
-    assert callable(frontier_lease_health_profile)
-    assert callable(getattr(routes_frontier, "expire_stale_frontier_leases", None))
+    assert callable(frontier_attempt_decision_evidence)
+    assert callable(frontier_ready_queue_claim_markers)
+    assert callable(frontier_ready_queue_claim_marker_health_profile)
+    assert callable(getattr(routes_frontier, "reclaim_expired_frontier_ready_queue_claims", None))
     assert callable(acquire_frontier_worker_lease)
     assert callable(frontier_worker_lease_liveness_profile)
     assert callable(renew_frontier_worker_lease)
@@ -739,371 +725,6 @@ def test_frontier_ready_queue_lag_webhook_payload_profile_route_maps_value_error
         except routes_frontier.HTTPException as exc:
             assert exc.status_code == 400
             assert exc.detail == "min_status must be warning or critical"
-        else:  # pragma: no cover - defensive assertion clarity
-            raise AssertionError("expected HTTPException")
-
-
-def test_frontier_ready_queue_lag_notification_enqueue_preview_route_delegates_to_runner() -> None:
-    db = MagicMock()
-    expected = {
-        "profile": "nats-jetstream-inspired-frontier-ready-queue-lag-notification-enqueue-preview-v1",
-        "enqueue_recommended": True,
-    }
-
-    with patch(
-        "webarchiver.api.routes_frontier.service.frontier_runner.frontier_ready_queue_lag_notification_enqueue_preview",
-        return_value=expected,
-    ) as mock_preview:
-        result = frontier_ready_queue_lag_notification_enqueue_preview(
-            target_key="ops-primary",
-            limit=25,
-            shard_id=7,
-            min_status="critical",
-            ready_row_sample_count_warning_threshold=2,
-            ready_row_sample_count_critical_threshold=10,
-            oldest_ready_lag_warning_seconds=120,
-            oldest_ready_lag_critical_seconds=600,
-            ready_row_sample_truncated_warning_threshold=1,
-            ready_row_sample_truncated_critical_threshold=1,
-            db=db,
-        )
-
-    assert result == expected
-    mock_preview.assert_called_once_with(
-        db,
-        target_key="ops-primary",
-        limit=25,
-        shard_id=7,
-        min_status="critical",
-        ready_row_sample_count_warning_threshold=2,
-        ready_row_sample_count_critical_threshold=10,
-        oldest_ready_lag_warning_seconds=120,
-        oldest_ready_lag_critical_seconds=600,
-        ready_row_sample_truncated_warning_threshold=1,
-        ready_row_sample_truncated_critical_threshold=1,
-    )
-
-
-def test_frontier_ready_queue_lag_notification_enqueue_preview_route_maps_value_error_to_400() -> None:
-    db = MagicMock()
-
-    with patch(
-        "webarchiver.api.routes_frontier.service.frontier_runner.frontier_ready_queue_lag_notification_enqueue_preview",
-        side_effect=ValueError("target_key must be a low-cardinality token"),
-    ):
-        try:
-            frontier_ready_queue_lag_notification_enqueue_preview(
-                target_key="https://alerts.example.test/frontier-ready-queue",
-                db=db,
-            )
-        except routes_frontier.HTTPException as exc:
-            assert exc.status_code == 400
-            assert exc.detail == "target_key must be a low-cardinality token"
-        else:  # pragma: no cover - defensive assertion clarity
-            raise AssertionError("expected HTTPException")
-
-
-def test_frontier_ready_queue_lag_notification_enqueue_route_delegates_to_runner() -> None:
-    db = MagicMock()
-    expected = {
-        "profile": "nats-jetstream-inspired-frontier-ready-queue-lag-notification-enqueue-v1",
-        "enqueue_result": "enqueued",
-    }
-
-    with patch(
-        "webarchiver.api.routes_frontier.service.frontier_runner.frontier_ready_queue_lag_notification_enqueue",
-        return_value=expected,
-    ) as mock_enqueue:
-        result = frontier_ready_queue_lag_notification_enqueue(
-            target_key="ops-primary",
-            limit=25,
-            shard_id=7,
-            min_status="critical",
-            max_attempts=4,
-            ready_row_sample_count_warning_threshold=2,
-            ready_row_sample_count_critical_threshold=10,
-            oldest_ready_lag_warning_seconds=120,
-            oldest_ready_lag_critical_seconds=600,
-            ready_row_sample_truncated_warning_threshold=1,
-            ready_row_sample_truncated_critical_threshold=1,
-            db=db,
-        )
-
-    assert result == expected
-    mock_enqueue.assert_called_once_with(
-        db,
-        target_key="ops-primary",
-        limit=25,
-        shard_id=7,
-        min_status="critical",
-        max_attempts=4,
-        ready_row_sample_count_warning_threshold=2,
-        ready_row_sample_count_critical_threshold=10,
-        oldest_ready_lag_warning_seconds=120,
-        oldest_ready_lag_critical_seconds=600,
-        ready_row_sample_truncated_warning_threshold=1,
-        ready_row_sample_truncated_critical_threshold=1,
-    )
-
-
-def test_frontier_ready_queue_lag_notification_enqueue_route_maps_value_error_to_400() -> None:
-    db = MagicMock()
-
-    with patch(
-        "webarchiver.api.routes_frontier.service.frontier_runner.frontier_ready_queue_lag_notification_enqueue",
-        side_effect=ValueError("max_attempts must be between 1 and 10"),
-    ):
-        try:
-            frontier_ready_queue_lag_notification_enqueue(max_attempts=0, db=db)
-        except routes_frontier.HTTPException as exc:
-            assert exc.status_code == 400
-            assert exc.detail == "max_attempts must be between 1 and 10"
-        else:  # pragma: no cover - defensive assertion clarity
-            raise AssertionError("expected HTTPException")
-
-
-def test_frontier_ready_queue_lag_notification_queue_profile_route_delegates_to_runner() -> None:
-    db = MagicMock()
-    expected = {
-        "profile": "nats-jetstream-inspired-frontier-ready-queue-lag-notification-queue-profile-v1",
-        "notification_count": 2,
-    }
-
-    with patch(
-        "webarchiver.api.routes_frontier.service.frontier_runner.frontier_ready_queue_lag_notification_queue_profile",
-        return_value=expected,
-    ) as mock_profile:
-        result = frontier_ready_queue_lag_notification_queue_profile(
-            limit=25,
-            target_key="ops-primary",
-            db=db,
-        )
-
-    assert result == expected
-    mock_profile.assert_called_once_with(
-        db,
-        limit=25,
-        target_key="ops-primary",
-    )
-
-
-def test_frontier_ready_queue_lag_notification_queue_profile_route_maps_value_error_to_400() -> None:
-    db = MagicMock()
-
-    with patch(
-        "webarchiver.api.routes_frontier.service.frontier_runner.frontier_ready_queue_lag_notification_queue_profile",
-        side_effect=ValueError("limit must be between 1 and 10000"),
-    ):
-        try:
-            frontier_ready_queue_lag_notification_queue_profile(limit=0, db=db)
-        except routes_frontier.HTTPException as exc:
-            assert exc.status_code == 400
-            assert exc.detail == "limit must be between 1 and 10000"
-        else:  # pragma: no cover - defensive assertion clarity
-            raise AssertionError("expected HTTPException")
-
-
-def test_claim_next_frontier_ready_queue_lag_notification_route_delegates_to_runner() -> None:
-    db = MagicMock()
-    expected = {
-        "profile": "nats-jetstream-inspired-frontier-ready-queue-lag-notification-claim-next-v1",
-        "claim_next_result": "claimed",
-    }
-
-    with patch(
-        "webarchiver.api.routes_frontier.service.frontier_runner.claim_next_frontier_ready_queue_lag_notification",
-        return_value=expected,
-    ) as mock_claim:
-        result = claim_next_frontier_ready_queue_lag_notification(
-            worker_id="frontier-lag-notifier-a",
-            target_key="ops-primary",
-            visibility_timeout_seconds=120,
-            db=db,
-        )
-
-    assert result == expected
-    mock_claim.assert_called_once_with(
-        db,
-        worker_id="frontier-lag-notifier-a",
-        target_key="ops-primary",
-        visibility_timeout_seconds=120,
-    )
-
-
-def test_claim_next_frontier_ready_queue_lag_notification_route_maps_value_error_to_400() -> None:
-    db = MagicMock()
-
-    with patch(
-        "webarchiver.api.routes_frontier.service.frontier_runner.claim_next_frontier_ready_queue_lag_notification",
-        side_effect=ValueError("visibility_timeout_seconds must be between 1 and 3600"),
-    ):
-        try:
-            claim_next_frontier_ready_queue_lag_notification(
-                worker_id="frontier-lag-notifier-a",
-                visibility_timeout_seconds=0,
-                db=db,
-            )
-        except routes_frontier.HTTPException as exc:
-            assert exc.status_code == 400
-            assert exc.detail == "visibility_timeout_seconds must be between 1 and 3600"
-        else:  # pragma: no cover - defensive assertion clarity
-            raise AssertionError("expected HTTPException")
-
-
-def test_record_frontier_ready_queue_lag_notification_delivery_result_route_delegates_to_runner() -> None:
-    db = MagicMock()
-    expected = {
-        "profile": "nats-jetstream-inspired-frontier-ready-queue-lag-notification-delivery-record-v1",
-        "delivery_result": "sent",
-    }
-
-    with patch(
-        "webarchiver.api.routes_frontier.service.frontier_runner.record_frontier_ready_queue_lag_notification_delivery_result",
-        return_value=expected,
-    ) as mock_record:
-        result = record_frontier_ready_queue_lag_notification_delivery_result(
-            901,
-            {
-                "delivery_result": "sent",
-                "http_status": 202,
-                "error_kind": "none",
-                "retry_delay_seconds": 120,
-                "worker_id": "frontier-lag-notifier-a",
-                "claim_token": "claim-token",
-            },
-            db=db,
-        )
-
-    assert result == expected
-    mock_record.assert_called_once_with(
-        db,
-        notification_id=901,
-        delivery_result="sent",
-        http_status=202,
-        error_kind="none",
-        retry_delay_seconds=120,
-        worker_id="frontier-lag-notifier-a",
-        claim_token="claim-token",
-    )
-
-
-def test_record_frontier_ready_queue_lag_notification_delivery_result_route_maps_value_error_to_400() -> None:
-    db = MagicMock()
-
-    with patch(
-        "webarchiver.api.routes_frontier.service.frontier_runner.record_frontier_ready_queue_lag_notification_delivery_result",
-        side_effect=ValueError("notification not found"),
-    ):
-        try:
-            record_frontier_ready_queue_lag_notification_delivery_result(
-                901,
-                {"delivery_result": "sent"},
-                db=db,
-            )
-        except routes_frontier.HTTPException as exc:
-            assert exc.status_code == 400
-            assert exc.detail == "notification not found"
-        else:  # pragma: no cover - defensive assertion clarity
-            raise AssertionError("expected HTTPException")
-
-
-def test_reclaim_expired_frontier_ready_queue_lag_notification_claims_route_delegates_to_runner() -> None:
-    db = MagicMock()
-    expected = {
-        "profile": "nats-jetstream-inspired-frontier-ready-queue-lag-notification-expired-claim-reclaim-v1",
-        "reclaimed_count": 1,
-    }
-
-    with patch(
-        "webarchiver.api.routes_frontier.service.frontier_runner.reclaim_expired_frontier_ready_queue_lag_notification_claims",
-        return_value=expected,
-    ) as mock_reclaim:
-        result = reclaim_expired_frontier_ready_queue_lag_notification_claims(
-            {
-                "limit": 25,
-                "retry_delay_seconds": 120,
-            },
-            db=db,
-        )
-
-    assert result == expected
-    mock_reclaim.assert_called_once_with(
-        db,
-        limit=25,
-        retry_delay_seconds=120,
-    )
-
-
-def test_reclaim_expired_frontier_ready_queue_lag_notification_claims_route_maps_value_error_to_400() -> None:
-    db = MagicMock()
-
-    with patch(
-        "webarchiver.api.routes_frontier.service.frontier_runner.reclaim_expired_frontier_ready_queue_lag_notification_claims",
-        side_effect=ValueError("retry_delay_seconds must be between 0 and 86400"),
-    ):
-        try:
-            reclaim_expired_frontier_ready_queue_lag_notification_claims(
-                {"retry_delay_seconds": -1},
-                db=db,
-            )
-        except routes_frontier.HTTPException as exc:
-            assert exc.status_code == 400
-            assert exc.detail == "retry_delay_seconds must be between 0 and 86400"
-        else:  # pragma: no cover - defensive assertion clarity
-            raise AssertionError("expected HTTPException")
-
-
-def test_frontier_ready_queue_lag_notification_worker_tick_route_delegates_to_runner() -> None:
-    db = MagicMock()
-    expected = {
-        "profile": "nats-jetstream-inspired-frontier-ready-queue-lag-notification-worker-tick-v1",
-        "worker_tick_result": "dry_run_retry_scheduled",
-    }
-
-    with patch(
-        "webarchiver.api.routes_frontier.service.frontier_runner.frontier_ready_queue_lag_notification_worker_tick",
-        return_value=expected,
-    ) as mock_tick:
-        result = frontier_ready_queue_lag_notification_worker_tick(
-            {
-                "worker_id": "frontier-lag-notifier-a",
-                "target_key": "ops-primary",
-                "visibility_timeout_seconds": 120,
-                "retry_delay_seconds": 45,
-                "dry_run": True,
-            },
-            db=db,
-        )
-
-    assert result == expected
-    mock_tick.assert_called_once_with(
-        db,
-        worker_id="frontier-lag-notifier-a",
-        target_key="ops-primary",
-        visibility_timeout_seconds=120,
-        retry_delay_seconds=45,
-        dry_run=True,
-    )
-
-
-def test_frontier_ready_queue_lag_notification_worker_tick_route_maps_value_error_to_400() -> None:
-    db = MagicMock()
-
-    with patch(
-        "webarchiver.api.routes_frontier.service.frontier_runner.frontier_ready_queue_lag_notification_worker_tick",
-        side_effect=ValueError("frontier ready queue lag notification worker only supports dry_run=True"),
-    ):
-        try:
-            frontier_ready_queue_lag_notification_worker_tick(
-                {
-                    "worker_id": "frontier-lag-notifier-a",
-                    "dry_run": False,
-                },
-                db=db,
-            )
-        except routes_frontier.HTTPException as exc:
-            assert exc.status_code == 400
-            assert exc.detail == "frontier ready queue lag notification worker only supports dry_run=True"
         else:  # pragma: no cover - defensive assertion clarity
             raise AssertionError("expected HTTPException")
 
@@ -1876,7 +1497,7 @@ def test_frontier_worker_lease_plan_returns_kubernetes_inspired_compact_shape() 
         ],
     }
     assert result["ready_queue_claim_evidence"] == {
-        "fields": ["worker_id", "worker_lease_generation", "frontier_lease_id", "frontier_attempt_id"],
+        "fields": ["worker_id", "worker_lease_generation", "claim_marker_id", "frontier_attempt_id"],
         "heartbeat_history_persisted_in_hot_row": False,
     }
     assert result["per_attempt_claim_boundary"] == {
@@ -1886,7 +1507,7 @@ def test_frontier_worker_lease_plan_returns_kubernetes_inspired_compact_shape() 
         "not_replaced_by_worker_lease": True,
     }
     assert result["reclaim_model"]["expired_worker_generation_action"] == "scan_owned_ready_rows_then_validate_attempt_claim_markers"
-    assert result["reclaim_model"]["late_result_guard"] == ["frontier_lease_id", "frontier_attempt_id"]
+    assert result["reclaim_model"]["late_result_guard"] == ["claim_marker_id", "frontier_attempt_id"]
     assert result["limitations"] == [
         "capacity_plan_only",
         "not_runtime_worker_loop",
@@ -3616,19 +3237,26 @@ def test_next_frontier_decision_returns_runner_decision_payload() -> None:
     mock_decision.assert_called_once_with(db)
 
 
-def test_frontier_decision_audits_returns_recent_persisted_decisions() -> None:
+def test_frontier_attempt_decision_evidence_returns_recent_embedded_attempt_decisions() -> None:
     created_at = datetime(2026, 5, 12, 9, 30, tzinfo=UTC)
-    row = SimpleNamespace(
+    row = FrontierAttempt(
         id=10,
-        decision_kind="run_next",
+        crawl_job_id=1,
+        url_id=4,
         status="captured",
-        reason="selected",
-        selected_url_id=4,
-        selected_url="https://example.com/page",
-        selected_status="queued",
-        decision_json={"selected": {"frontier_id": 4}},
-        counts_json={"total": 1, "eligible": 1, "blocked": 0, "suppressed": 0},
-        result_json={"capture_id": 44, "capture_kind": "get"},
+        result_json={
+            "frontier_decision_audit": {
+                "decision_kind": "run_next",
+                "status": "captured",
+                "reason": "selected",
+                "selected_url_id": 4,
+                "selected_url": "https://example.com/page",
+                "selected_status": "queued",
+                "decision_json": {"selected": {"frontier_id": 4}},
+                "counts_json": {"total": 1, "eligible": 1, "blocked": 0, "suppressed": 0},
+                "result_json": {"capture_id": 44, "capture_kind": "get"},
+            }
+        },
         created_at=created_at,
     )
     query = MagicMock()
@@ -3636,28 +3264,29 @@ def test_frontier_decision_audits_returns_recent_persisted_decisions() -> None:
     db = MagicMock()
     db.query.return_value = query
 
-    result = frontier_decision_audits(db=db)
+    result = frontier_attempt_decision_evidence(db=db)
 
     assert result == {
         "items": [
-            {
-                "id": 10,
-                "decision_kind": "run_next",
-                "status": "captured",
-                "reason": "selected",
-                "selected_url_id": 4,
-                "selected_url": "https://example.com/page",
-                "selected_status": "queued",
-                "decision": {"selected": {"frontier_id": 4}},
-                "counts": {"total": 1, "eligible": 1, "blocked": 0, "suppressed": 0},
-                "result": {"capture_id": 44, "capture_kind": "get"},
-                "created_at": "2026-05-12T09:30:00+00:00",
-            }
-        ]
-    }
+                {
+                    "id": 10,
+                    "frontier_attempt_id": 10,
+                    "decision_kind": "run_next",
+                    "status": "captured",
+                    "reason": "selected",
+                    "selected_url_id": 4,
+                    "selected_status": "queued",
+                    "decision": {"selected": {"frontier_id": 4}},
+                    "counts": {"total": 1, "eligible": 1, "blocked": 0, "suppressed": 0},
+                    "result": {"capture_id": 44, "capture_kind": "get"},
+                    "created_at": "2026-05-12T09:30:00+00:00",
+                    "source": "frontier_attempts.result_json.frontier_decision_audit",
+                }
+            ]
+        }
 
 
-def test_frontier_decision_audits_reads_embedded_attempt_audits_with_real_session() -> None:
+def test_frontier_attempt_decision_evidence_reads_embedded_attempt_audits_with_real_session() -> None:
     engine = create_engine("sqlite+pysqlite:///:memory:", future=True)
     with engine.begin() as connection:
         _create_frontier_attempts_sqlite_table(connection)
@@ -3691,7 +3320,7 @@ def test_frontier_decision_audits_reads_embedded_attempt_audits_with_real_sessio
         )
         db.commit()
 
-        result = frontier_decision_audits(db=db)
+        result = frontier_attempt_decision_evidence(db=db)
 
         assert result["items"] == [
             {
@@ -3714,40 +3343,43 @@ def test_frontier_decision_audits_reads_embedded_attempt_audits_with_real_sessio
         engine.dispose()
 
 
-def test_frontier_leases_returns_recent_persisted_leases() -> None:
+def test_frontier_ready_queue_claim_markers_returns_recent_claim_markers() -> None:
     created_at = datetime(2026, 5, 12, 9, 30, tzinfo=UTC)
-    finished_at = datetime(2026, 5, 12, 9, 31, tzinfo=UTC)
     expires_at = datetime(2026, 5, 12, 9, 40, tzinfo=UTC)
-    row = SimpleNamespace(
+    row = FrontierReadyQueue(
         id=12,
         url_id=4,
-        url="https://example.com/page",
-        lease_token="abc123",
-        status="completed",
-        expires_at=expires_at,
-        finished_at=finished_at,
-        result_json={"capture_id": 44, "capture_kind": "get"},
-        created_at=created_at,
+        crawl_status="claimed",
+        row_key_json={
+            "claim": {
+                "claim_marker_id": 12,
+                "status": "claimed",
+                "claim_expires_at": expires_at.isoformat(),
+                "claimed_at": created_at.isoformat(),
+                "claim_renewal": {"status": "renewed"},
+            }
+        },
     )
     query = MagicMock()
-    query.order_by.return_value.limit.return_value.all.return_value = [row]
+    query.filter.return_value.order_by.return_value.limit.return_value.all.return_value = [row]
     db = MagicMock()
     db.query.return_value = query
 
-    result = frontier_leases(db=db)
+    result = frontier_ready_queue_claim_markers(db=db)
 
     assert result == {
         "items": [
             {
-                "id": 12,
+                "claim_marker_id": 12,
+                "ready_queue_id": 12,
                 "url_id": 4,
-                "url": "https://example.com/page",
-                "lease_token": "abc123",
-                "status": "completed",
-                "expires_at": "2026-05-12T09:40:00+00:00",
-                "finished_at": "2026-05-12T09:31:00+00:00",
-                "result": {"capture_id": 44, "capture_kind": "get"},
-                "created_at": "2026-05-12T09:30:00+00:00",
+                "status": "claimed",
+                "claim_expires_at": "2026-05-12T09:40:00+00:00",
+                "claimed_at": "2026-05-12T09:30:00+00:00",
+                "frontier_attempt_id": None,
+                "claim_token_hash_prefix": None,
+                "renewal": {"status": "renewed"},
+                "source": "frontier_ready_queue.row_key_json.claim",
             }
         ]
     }
@@ -3762,7 +3394,7 @@ def test_frontier_attempts_returns_recent_attempt_facts() -> None:
         crawl_job_id=7,
         url_id=11,
         topic_frontier_state_id=13,
-        frontier_lease_id=17,
+        claim_marker_id=17,
         status="captured",
         selected_priority=80,
         selected_topic_score=70,
@@ -3789,7 +3421,7 @@ def test_frontier_attempts_returns_recent_attempt_facts() -> None:
         "crawl_job_id": 7,
         "url_id": 11,
         "topic_frontier_state_id": 13,
-        "frontier_lease_id": 17,
+        "claim_marker_id": 17,
         "status": "captured",
         "selected_priority": 80,
         "selected_topic_score": 70,
@@ -3851,8 +3483,8 @@ def test_record_frontier_attempt_cold_export_manifest_route_rejects_invalid_cuto
 def test_export_frontier_attempt_cold_export_artifact_route_delegates_manifest_id_and_export_key() -> None:
     db = MagicMock()
     expected = {
-        "profile": "frontier-attempt-cold-export-artifact-write-v1",
-        "ledger_status": "artifact_exported",
+        "profile": "frontier-attempt-cold-export-artifact-removed-v1",
+        "ledger_status": "removed_ledger_error",
     }
 
     with patch(
@@ -3890,8 +3522,8 @@ def test_export_frontier_attempt_cold_export_artifact_route_rejects_invalid_mani
 def test_export_frontier_attempt_full_fidelity_cold_export_artifact_route_delegates_lookup() -> None:
     db = MagicMock()
     expected = {
-        "profile": "frontier-attempt-full-fidelity-cold-export-artifact-write-v1",
-        "ledger_status": "full_fidelity_artifact_exported",
+        "profile": "frontier-attempt-full-fidelity-cold-export-artifact-removed-v1",
+        "ledger_status": "removed_ledger_error",
     }
 
     with patch(
@@ -4248,18 +3880,18 @@ def test_frontier_host_pacing_profile_route_delegates_to_runner() -> None:
     mock_profile.assert_called_once_with(db, limit=25)
 
 
-def test_frontier_lease_health_profile_route_delegates_to_runner() -> None:
+def test_frontier_ready_queue_claim_marker_health_profile_route_delegates_to_runner() -> None:
     db = MagicMock()
     expected = {
-        "profile": "bullmq-sqs-inspired-frontier-lease-health-profile-v1",
-        "sampled_lease_count": 3,
+        "profile": "bullmq-sqs-inspired-ready-queue-claim-marker-health-profile-v1",
+        "sampled_claim_marker_count": 3,
     }
 
     with patch(
-        "webarchiver.api.routes_frontier.service.frontier_runner.frontier_lease_health_profile",
+        "webarchiver.api.routes_frontier.service.frontier_runner.frontier_ready_queue_claim_marker_health_profile",
         return_value=expected,
     ) as mock_profile:
-        result = frontier_lease_health_profile(limit=25, db=db)
+        result = frontier_ready_queue_claim_marker_health_profile(limit=25, db=db)
 
     assert result == expected
     mock_profile.assert_called_once_with(db, limit=25)
@@ -4387,10 +4019,10 @@ def test_pause_resume_and_finish_crawl_job_routes_delegate_to_runner() -> None:
     mock_finish.assert_called_once_with(db, 9, stop_reason="operator")
 
 
-def test_expire_stale_frontier_leases_returns_marked_expired_leases() -> None:
+def test_reclaim_expired_frontier_ready_queue_claims_returns_marked_expired_claims() -> None:
     db = MagicMock()
-    expire_stale_frontier_leases = getattr(routes_frontier, "expire_stale_frontier_leases", None)
-    assert callable(expire_stale_frontier_leases)
+    reclaim_expired_claims = getattr(routes_frontier, "reclaim_expired_frontier_ready_queue_claims", None)
+    assert callable(reclaim_expired_claims)
     finished_at = datetime(2026, 5, 12, 10, 0, tzinfo=UTC)
     expires_at = datetime(2026, 5, 12, 9, 50, tzinfo=UTC)
     created_at = datetime(2026, 5, 12, 9, 40, tzinfo=UTC)
@@ -4402,36 +4034,35 @@ def test_expire_stale_frontier_leases_returns_marked_expired_leases() -> None:
         status="expired",
         expires_at=expires_at,
         finished_at=finished_at,
-        result_json={"status": "expired", "reason": "lease_expired"},
+        result_json={"status": "expired", "reason": "claim_expired"},
         created_at=created_at,
     )
 
     with patch(
-        "webarchiver.api.routes_frontier.service.frontier_runner.expire_stale_leases",
+        "webarchiver.api.routes_frontier.service.frontier_runner.reclaim_expired_ready_queue_claims",
         return_value=[row],
     ) as mock_expire:
-        result = expire_stale_frontier_leases(db=db)
+        result = reclaim_expired_claims(db=db)
 
     mock_expire.assert_called_once_with(db)
     assert result == {
-        "expired_count": 1,
+        "expired_claim_count": 1,
         "items": [
             {
-                "id": 12,
+                "claim_marker_id": 12,
                 "url_id": 4,
-                "url": "https://example.com/page",
-                "lease_token": "expired-token",
                 "status": "expired",
-                "expires_at": "2026-05-12T09:50:00+00:00",
+                "claim_expires_at": "2026-05-12T09:50:00+00:00",
                 "finished_at": "2026-05-12T10:00:00+00:00",
-                "result": {"status": "expired", "reason": "lease_expired"},
+                "result": {"status": "expired", "reason": "claim_expired"},
                 "created_at": "2026-05-12T09:40:00+00:00",
+                "source": "frontier_ready_queue.row_key_json.claim",
             }
         ],
     }
 
 
-def test_renew_frontier_lease_route_delegates_with_token_and_serializes_lease() -> None:
+def test_renew_frontier_ready_queue_claim_marker_route_delegates_with_token_and_serializes_marker() -> None:
     db = MagicMock()
     renewed_at = datetime(2026, 5, 12, 10, 0, tzinfo=UTC)
     expires_at = datetime(2026, 5, 12, 10, 10, tzinfo=UTC)
@@ -4449,22 +4080,21 @@ def test_renew_frontier_lease_route_delegates_with_token_and_serializes_lease() 
     )
 
     with patch(
-        "webarchiver.api.routes_frontier.service.frontier_runner.renew_frontier_lease",
+        "webarchiver.api.routes_frontier.service.frontier_runner.renew_ready_queue_claim_marker",
         return_value=row,
     ) as mock_renew:
-        result = renew_frontier_lease(12, {"lease_token": "active-token"}, db=db)
+        result = renew_frontier_ready_queue_claim_marker(12, {"claim_token": "active-token"}, db=db)
 
-    mock_renew.assert_called_once_with(db, lease_id=12, lease_token="active-token")
+    mock_renew.assert_called_once_with(db, claim_marker_id=12, claim_token="active-token")
     assert result == {
-        "id": 12,
+        "claim_marker_id": 12,
         "url_id": 4,
-        "url": "https://example.com/page",
-        "lease_token": "active-token",
         "status": "claimed",
-        "expires_at": "2026-05-12T10:10:00+00:00",
+        "claim_expires_at": "2026-05-12T10:10:00+00:00",
         "finished_at": None,
         "result": {"status": "renewed", "renewed_at": "2026-05-12T10:00:00+00:00"},
         "created_at": "2026-05-12T09:40:00+00:00",
+        "source": "frontier_ready_queue.row_key_json.claim",
     }
 
 
@@ -4804,317 +4434,6 @@ def test_frontier_worker_lease_liveness_webhook_payload_profile_route_delegates_
     assert result is expected
 
 
-def test_frontier_worker_lease_liveness_notification_enqueue_preview_route_delegates_thresholds() -> None:
-    db = MagicMock()
-    expected = {
-        "profile": "kubernetes-inspired-frontier-worker-lease-liveness-notification-enqueue-preview-v1",
-        "enqueue_recommended": True,
-    }
-
-    with patch(
-        "webarchiver.api.routes_frontier.service.frontier_runner.frontier_worker_lease_liveness_notification_enqueue_preview",
-        return_value=expected,
-    ) as mock_profile:
-        result = frontier_worker_lease_liveness_notification_enqueue_preview(
-            target_key="ops-primary",
-            limit=25,
-            shard_id=3,
-            min_status="critical",
-            expiring_soon_warning_threshold=2,
-            expiring_soon_critical_threshold=20,
-            expired_active_warning_threshold=3,
-            expired_active_critical_threshold=30,
-            oldest_expired_active_age_warning_seconds=60,
-            oldest_expired_active_age_critical_seconds=600,
-            db=db,
-        )
-
-    mock_profile.assert_called_once_with(
-        db,
-        target_key="ops-primary",
-        limit=25,
-        shard_id=3,
-        min_status="critical",
-        expiring_soon_warning_threshold=2,
-        expiring_soon_critical_threshold=20,
-        expired_active_warning_threshold=3,
-        expired_active_critical_threshold=30,
-        oldest_expired_active_age_warning_seconds=60,
-        oldest_expired_active_age_critical_seconds=600,
-    )
-    assert result is expected
-
-
-def test_frontier_worker_lease_liveness_notification_enqueue_route_delegates_thresholds() -> None:
-    db = MagicMock()
-    expected = {
-        "profile": "kubernetes-inspired-frontier-worker-lease-liveness-notification-enqueue-v1",
-        "enqueue_result": "enqueued",
-    }
-
-    with patch(
-        "webarchiver.api.routes_frontier.service.frontier_runner.frontier_worker_lease_liveness_notification_enqueue",
-        return_value=expected,
-    ) as mock_enqueue:
-        result = frontier_worker_lease_liveness_notification_enqueue(
-            target_key="ops-primary",
-            limit=25,
-            shard_id=3,
-            min_status="critical",
-            max_attempts=4,
-            expiring_soon_warning_threshold=2,
-            expiring_soon_critical_threshold=20,
-            expired_active_warning_threshold=3,
-            expired_active_critical_threshold=30,
-            oldest_expired_active_age_warning_seconds=60,
-            oldest_expired_active_age_critical_seconds=600,
-            db=db,
-        )
-
-    mock_enqueue.assert_called_once_with(
-        db,
-        target_key="ops-primary",
-        limit=25,
-        shard_id=3,
-        min_status="critical",
-        max_attempts=4,
-        expiring_soon_warning_threshold=2,
-        expiring_soon_critical_threshold=20,
-        expired_active_warning_threshold=3,
-        expired_active_critical_threshold=30,
-        oldest_expired_active_age_warning_seconds=60,
-        oldest_expired_active_age_critical_seconds=600,
-    )
-    assert result is expected
-
-
-def test_frontier_worker_lease_liveness_notification_queue_profile_route_delegates_filters() -> None:
-    db = MagicMock()
-    expected = {
-        "profile": "kubernetes-inspired-frontier-worker-lease-liveness-notification-queue-profile-v1",
-        "notification_count": 1,
-    }
-
-    with patch(
-        "webarchiver.api.routes_frontier.service.frontier_runner.frontier_worker_lease_liveness_notification_queue_profile",
-        return_value=expected,
-    ) as mock_profile:
-        result = frontier_worker_lease_liveness_notification_queue_profile(
-            limit=25,
-            target_key="ops-primary",
-            db=db,
-        )
-
-    mock_profile.assert_called_once_with(
-        db,
-        limit=25,
-        target_key="ops-primary",
-    )
-    assert result is expected
-
-
-def test_claim_next_frontier_worker_lease_liveness_notification_route_delegates_inputs() -> None:
-    db = MagicMock()
-    expected = {
-        "profile": "kubernetes-inspired-frontier-worker-lease-liveness-notification-claim-next-v1",
-        "claim_next_result": "claimed",
-    }
-
-    with patch(
-        "webarchiver.api.routes_frontier.service.frontier_runner.claim_next_frontier_worker_lease_liveness_notification",
-        return_value=expected,
-    ) as mock_claim:
-        result = claim_next_frontier_worker_lease_liveness_notification(
-            worker_id="liveness-notifier-a",
-            target_key="ops-primary",
-            visibility_timeout_seconds=120,
-            db=db,
-        )
-
-    mock_claim.assert_called_once_with(
-        db,
-        worker_id="liveness-notifier-a",
-        target_key="ops-primary",
-        visibility_timeout_seconds=120,
-    )
-    assert result is expected
-
-
-def test_claim_next_frontier_worker_lease_liveness_notification_route_rejects_invalid_request() -> None:
-    db = MagicMock()
-
-    with patch(
-        "webarchiver.api.routes_frontier.service.frontier_runner.claim_next_frontier_worker_lease_liveness_notification",
-        side_effect=ValueError("visibility_timeout_seconds must be between 1 and 3600"),
-    ):
-        try:
-            claim_next_frontier_worker_lease_liveness_notification(
-                worker_id="liveness-notifier-a",
-                visibility_timeout_seconds=0,
-                db=db,
-            )
-        except routes_frontier.HTTPException as exc:
-            assert exc.status_code == 400
-            assert exc.detail == "visibility_timeout_seconds must be between 1 and 3600"
-        else:
-            raise AssertionError("expected HTTPException")
-
-
-def test_record_frontier_worker_lease_liveness_notification_delivery_result_route_delegates_to_runner() -> None:
-    db = MagicMock()
-    expected = {
-        "profile": "kubernetes-inspired-frontier-worker-lease-liveness-notification-delivery-record-v1",
-        "delivery_result": "sent",
-    }
-
-    with patch(
-        "webarchiver.api.routes_frontier.service.frontier_runner.record_frontier_worker_lease_liveness_notification_delivery_result",
-        return_value=expected,
-    ) as mock_record:
-        result = record_frontier_worker_lease_liveness_notification_delivery_result(
-            902,
-            {
-                "delivery_result": "sent",
-                "http_status": 202,
-                "error_kind": "none",
-                "retry_delay_seconds": 120,
-                "worker_id": "frontier-liveness-notifier-a",
-                "claim_token": "claim-token",
-            },
-            db=db,
-        )
-
-    assert result == expected
-    mock_record.assert_called_once_with(
-        db,
-        notification_id=902,
-        delivery_result="sent",
-        http_status=202,
-        error_kind="none",
-        retry_delay_seconds=120,
-        worker_id="frontier-liveness-notifier-a",
-        claim_token="claim-token",
-    )
-
-
-def test_record_frontier_worker_lease_liveness_notification_delivery_result_route_maps_value_error_to_400() -> None:
-    db = MagicMock()
-
-    with patch(
-        "webarchiver.api.routes_frontier.service.frontier_runner.record_frontier_worker_lease_liveness_notification_delivery_result",
-        side_effect=ValueError("notification not found"),
-    ):
-        try:
-            record_frontier_worker_lease_liveness_notification_delivery_result(
-                902,
-                {"delivery_result": "sent"},
-                db=db,
-            )
-        except routes_frontier.HTTPException as exc:
-            assert exc.status_code == 400
-            assert exc.detail == "notification not found"
-        else:
-            raise AssertionError("expected HTTPException")
-
-
-def test_reclaim_expired_frontier_worker_lease_liveness_notification_claims_route_delegates_inputs() -> None:
-    db = MagicMock()
-    expected = {
-        "profile": "kubernetes-inspired-frontier-worker-lease-liveness-notification-expired-claim-reclaim-v1",
-        "processed_count": 1,
-    }
-
-    with patch(
-        "webarchiver.api.routes_frontier.service.frontier_runner.reclaim_expired_frontier_worker_lease_liveness_notification_claims",
-        return_value=expected,
-    ) as mock_reclaim:
-        result = reclaim_expired_frontier_worker_lease_liveness_notification_claims(
-            {"limit": 25, "retry_delay_seconds": 120},
-            db=db,
-        )
-
-    assert result == expected
-    mock_reclaim.assert_called_once_with(
-        db,
-        limit=25,
-        retry_delay_seconds=120,
-    )
-
-
-def test_reclaim_expired_frontier_worker_lease_liveness_notification_claims_route_maps_value_error_to_400() -> None:
-    db = MagicMock()
-
-    with patch(
-        "webarchiver.api.routes_frontier.service.frontier_runner.reclaim_expired_frontier_worker_lease_liveness_notification_claims",
-        side_effect=ValueError("retry_delay_seconds must be between 0 and 86400"),
-    ):
-        try:
-            reclaim_expired_frontier_worker_lease_liveness_notification_claims(
-                {"retry_delay_seconds": -1},
-                db=db,
-            )
-        except routes_frontier.HTTPException as exc:
-            assert exc.status_code == 400
-            assert exc.detail == "retry_delay_seconds must be between 0 and 86400"
-        else:
-            raise AssertionError("expected HTTPException")
-
-
-def test_frontier_worker_lease_liveness_notification_worker_tick_route_delegates_to_runner() -> None:
-    db = MagicMock()
-    expected = {
-        "profile": "kubernetes-inspired-frontier-worker-lease-liveness-notification-worker-tick-v1",
-        "worker_tick_result": "dry_run_retry_scheduled",
-    }
-
-    with patch(
-        "webarchiver.api.routes_frontier.service.frontier_runner.frontier_worker_lease_liveness_notification_worker_tick",
-        return_value=expected,
-    ) as mock_tick:
-        result = frontier_worker_lease_liveness_notification_worker_tick(
-            {
-                "worker_id": "frontier-liveness-notifier-a",
-                "target_key": "ops-primary",
-                "visibility_timeout_seconds": 120,
-                "retry_delay_seconds": 45,
-                "dry_run": True,
-            },
-            db=db,
-        )
-
-    assert result == expected
-    mock_tick.assert_called_once_with(
-        db,
-        worker_id="frontier-liveness-notifier-a",
-        target_key="ops-primary",
-        visibility_timeout_seconds=120,
-        retry_delay_seconds=45,
-        dry_run=True,
-    )
-
-
-def test_frontier_worker_lease_liveness_notification_worker_tick_route_maps_value_error_to_400() -> None:
-    db = MagicMock()
-
-    with patch(
-        "webarchiver.api.routes_frontier.service.frontier_runner.frontier_worker_lease_liveness_notification_worker_tick",
-        side_effect=ValueError("frontier worker lease liveness notification worker only supports dry_run=True"),
-    ):
-        try:
-            frontier_worker_lease_liveness_notification_worker_tick(
-                {
-                    "worker_id": "frontier-liveness-notifier-a",
-                    "dry_run": False,
-                },
-                db=db,
-            )
-        except routes_frontier.HTTPException as exc:
-            assert exc.status_code == 400
-            assert exc.detail == "frontier worker lease liveness notification worker only supports dry_run=True"
-        else:
-            raise AssertionError("expected HTTPException")
-
-
 def test_frontier_worker_lease_liveness_profile_route_rejects_invalid_request() -> None:
     db = MagicMock()
 
@@ -5194,25 +4513,6 @@ def test_frontier_worker_lease_liveness_webhook_payload_profile_route_rejects_in
         except routes_frontier.HTTPException as exc:
             assert exc.status_code == 400
             assert exc.detail == "min_status must be warning or critical"
-        else:
-            raise AssertionError("expected HTTPException")
-
-
-def test_frontier_worker_lease_liveness_notification_enqueue_preview_route_rejects_invalid_request() -> None:
-    db = MagicMock()
-
-    with patch(
-        "webarchiver.api.routes_frontier.service.frontier_runner.frontier_worker_lease_liveness_notification_enqueue_preview",
-        side_effect=ValueError("target_key must be a low-cardinality token"),
-    ):
-        try:
-            frontier_worker_lease_liveness_notification_enqueue_preview(
-                target_key="https://alerts.example.test/frontier",
-                db=db,
-            )
-        except routes_frontier.HTTPException as exc:
-            assert exc.status_code == 400
-            assert exc.detail == "target_key must be a low-cardinality token"
         else:
             raise AssertionError("expected HTTPException")
 

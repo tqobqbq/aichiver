@@ -29,7 +29,7 @@ WebArchiver 的 frontier hot queue 需要在十亿级 URL 上按 key 顺序扫�
 ## 本轮落地
 
 - ready-queue claim response 现在返回 `frontier_lease_token` 和 `frontier_lease_expires_at`，让后续 worker 可以直接调用 lease renewal 或提交带 token 的 result，而不是再查一遍 lease list。
-- 该 token 不复制进 `frontier_ready_queue.row_key_json`，避免 hot row value 扩大；token 仍由 `frontier_leases` 持有。
+- 该 token 的原文只在 claim payload 中返回一次；DB 仅在 `frontier_ready_queue.row_key_json.claim` 保存 token hash / prefix、claim expiry、attempt id 和兼容 `claim_marker_id` marker，避免恢复旧 `frontier_leases` 表。
 
 ## 后续建议
 

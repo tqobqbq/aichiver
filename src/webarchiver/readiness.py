@@ -244,14 +244,14 @@ def build_readiness_snapshot(db: Session, *, settings: Settings | None = None) -
             domain_id = getattr(item.apex_domain, "id", None)
             active_cooldown_domains.add(id(item.apex_domain) if domain_id is None else domain_id)
 
-    stale_claimed_lease_count = _stale_claimed_ready_queue_count(db, now=now)
+    stale_claimed_claim_count = _stale_claimed_ready_queue_count(db, now=now)
 
     scheduler = {
         "frontier_item_count": len(projected_items),
         "status_counts": scheduler_status_counts,
         "suppression_counts": dict(suppression_counts),
         "cooldown_domain_count": len(active_cooldown_domains),
-        "stale_claimed_lease_count": stale_claimed_lease_count,
+        "stale_claimed_claim_count": stale_claimed_claim_count,
         "projection_available": True,
         "domain_budget_visible": True,
     }

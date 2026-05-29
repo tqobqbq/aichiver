@@ -35,7 +35,7 @@ WebArchiver 正在把 frontier 从同步 `run_next()` 选择器推进到可审�
 
 ## 对本项目的启发
 
-- 本轮已在 `FrontierRunner.run_next()` 的成功结果、`frontier_attempts.result_json` 和 `frontier_decision_audits.result_json` 中加入 `discovery_fanout_summary`。
+- 本轮已在 `FrontierRunner.run_next()` 的成功结果和 `frontier_attempts.result_json.frontier_decision_audit` 中加入 `discovery_fanout_summary`。
 - `discovery_fanout_summary.profile=irlbot-inspired-discovery-fanout-v1`，source 为 `capture_result_discovery_evidence`。
 - 摘要字段包括 `discovered_count`、`preview_count`、`preview_truncated`、`fanout_bucket` 和 `raw_url_list_persisted=false`。
 - `fanout_bucket` 目前是 count-only bucket：`none`、`low`、`medium`、`high`、`very_high`。

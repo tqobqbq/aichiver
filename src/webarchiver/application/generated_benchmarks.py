@@ -3,18 +3,11 @@ from __future__ import annotations
 import hashlib
 from typing import Any
 
-from sqlalchemy.orm import Session
-
 from webarchiver.extract.schemas import ExtractionSchema
-from webarchiver.db.models import GeneratedScriptBenchmarkDataset, GeneratedScriptBenchmarkUrl
-
-
-def _is_sqlalchemy_session(db: object) -> bool:
-    return isinstance(db, Session)
 
 
 def record_generated_script_benchmark_dataset(
-    db: Session,
+    db: object,
     *,
     name: str,
     urls: list[str | dict[str, Any]],
@@ -27,32 +20,7 @@ def record_generated_script_benchmark_dataset(
     normalized_rows = [row for row in normalized_rows if row["url"]]
     if not normalized_rows:
         raise ValueError("benchmark dataset urls must include at least one non-empty URL")
-    if _is_sqlalchemy_session(db):
-        return _removed_benchmark_dataset_response(url_count=len(normalized_rows))
-    dataset = GeneratedScriptBenchmarkDataset(
-        name=name,
-        description=description,
-        apex_domain=apex_domain,
-        source=source,
-        metadata_json=metadata,
-    )
-    db.add(dataset)
-    flush = getattr(db, "flush", None)
-    if callable(flush):
-        flush()
-    dataset_id = int(getattr(dataset, "id", 0) or 0)
-    for row_payload in normalized_rows:
-        row_payload["dataset_id"] = dataset_id
-        db.add(
-            GeneratedScriptBenchmarkUrl(
-                dataset_id=dataset_id,
-                url=row_payload["url"],
-                expected_capture_kind=row_payload["expected_capture_kind"],
-                metadata_json=row_payload["metadata"],
-                url_digest_prefix=hashlib.sha256(str(row_payload["url"]).encode("utf-8")).hexdigest()[:16],
-            )
-        )
-    return dataset
+    return _removed_benchmark_dataset_response(url_count=len(normalized_rows))
 
 
 def _removed_benchmark_dataset_response(*, url_count: int = 0) -> dict[str, object]:
@@ -69,38 +37,10 @@ def _removed_benchmark_dataset_response(*, url_count: int = 0) -> dict[str, obje
     }
 
 
-def serialize_generated_script_benchmark_dataset(
-    dataset: object,
-    *,
-    urls: list[object] | None = None,
-) -> dict[str, object]:
-    return {
-        "id": dataset.id,
-        "name": dataset.name,
-        "description": dataset.description,
-        "apex_domain": dataset.apex_domain,
-        "source": dataset.source,
-        "metadata": dataset.metadata_json,
-        "urls": [serialize_generated_script_benchmark_url(row) for row in urls or []],
-        "created_at": dataset.created_at.isoformat() if getattr(dataset, "created_at", None) else None,
-    }
-
-
-def serialize_generated_script_benchmark_url(row: object) -> dict[str, object]:
-    return {
-        "id": row.id,
-        "dataset_id": row.dataset_id,
-        "url": row.url,
-        "expected_capture_kind": row.expected_capture_kind,
-        "metadata": row.metadata_json,
-        "created_at": row.created_at.isoformat() if getattr(row, "created_at", None) else None,
-    }
-
-
 class GeneratedScriptBenchmarkDatasetService:
     def create_dataset(
         self,
-        db: Session,
+    db: object,
         *,
         name: str,
         urls: list[str | dict[str, Any]],
@@ -109,7 +49,7 @@ class GeneratedScriptBenchmarkDatasetService:
         source: str = "manual",
         metadata: dict | None = None,
     ) -> dict[str, object]:
-        dataset = record_generated_script_benchmark_dataset(
+        return record_generated_script_benchmark_dataset(
             db,
             name=name,
             urls=urls,
@@ -118,34 +58,12 @@ class GeneratedScriptBenchmarkDatasetService:
             source=source,
             metadata=metadata,
         )
-        if isinstance(dataset, dict) and dataset.get("status") == "removed":
-            return dataset
-        return serialize_generated_script_benchmark_dataset(dataset, urls=self._dataset_url_rows(db, dataset_id=dataset.id))
 
-    def get_dataset_urls(self, db: Session, *, dataset_id: int) -> list[str]:
-        if _is_sqlalchemy_session(db):
-            raise ValueError("generated script benchmark dataset tables were removed from the final schema")
-        return [row.url for row in self._dataset_url_rows(db, dataset_id=dataset_id)]
+    def get_dataset_urls(self, db: object, *, dataset_id: int) -> list[str]:
+        raise ValueError("generated script benchmark dataset tables were removed from the final schema")
 
-    def get_dataset_cases(self, db: Session, *, dataset_id: int) -> list[dict[str, object]]:
-        if _is_sqlalchemy_session(db):
-            raise ValueError("generated script benchmark dataset tables were removed from the final schema")
-        return [
-            {
-                "url": row.url,
-                "expected_capture_kind": row.expected_capture_kind,
-                "metadata": row.metadata_json,
-            }
-            for row in self._dataset_url_rows(db, dataset_id=dataset_id)
-        ]
-
-    def _dataset_url_rows(self, db: Session, *, dataset_id: int) -> list[object]:
-        return (
-            db.query(GeneratedScriptBenchmarkUrl)
-            .filter(GeneratedScriptBenchmarkUrl.dataset_id == dataset_id)
-            .order_by(GeneratedScriptBenchmarkUrl.id.asc())
-            .all()
-        )
+    def get_dataset_cases(self, db: object, *, dataset_id: int) -> list[dict[str, object]]:
+        raise ValueError("generated script benchmark dataset tables were removed from the final schema")
 
 
 def score_evaluation_against_benchmark_cases(evaluation: dict, cases: list[dict[str, object]]) -> dict:
