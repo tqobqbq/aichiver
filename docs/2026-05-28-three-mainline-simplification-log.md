@@ -213,6 +213,9 @@
 - src 78995→77464；tests 文件总行数 127446→86415。tests 2296 passed / 3 skipped。
 - 遗留（里程碑 5 之二）：这些端点的后端 `*_plan` / `*_capacity_plan` 函数现已孤立，可对 frontier.py / generated_runs.py / indexing.py / topic_review.py / capture_manifest.py 做可达性清理回收行数。
 
+134. **回收 `capture_manifest.py` 中被孤立的 `*-plan` 后端函数（里程碑 5 之二）**：`*-plan` 端点删除后，其后端函数变为孤立。对纯模块函数文件 `application/capture_manifest.py`（144 个函数、无类）做可达性裁剪，root 自动取自其它 src 文件对它的直接导入名（routes_captures 14 个 + routes_replay 1 个），删除 17 个不可达函数。5192→3223 行（−1969）。pyflakes 清理未用 import，删除引用被删名字的测试后 tests 2296 passed / 3 skipped。src→75495。
+- ⚠️ 经验：模块可达性裁剪器仅对"直接名导入"安全；frontier.py 通过"模块名导入"`from webarchiver.application import frontier_X` + `frontier_X.func()` 使用约 37 个 frontier_* 辅助模块，对它们用该裁剪器会误删活函数，故本轮未动 frontier_* 与含类的模块。
+
 ## 后续优先级
 
 1. 扩大 `work_queue_lifecycle` 覆盖面，把 heartbeat、complete、reclaim 的重复实现逐步收敛，不急于合表。
