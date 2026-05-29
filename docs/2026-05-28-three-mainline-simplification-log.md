@@ -20,7 +20,7 @@
 
 - 网页保存主线：`ArchiveService.capture_url()` 通过脚本/route package 抓取，保存 `urls`、`get_artifacts` / `post_artifacts`、`get_captures` / `post_captures`，并提供 replay/render 入口。
 - 主题 frontier 主线：`FrontierRunner.run_next()` 使用 `topic_frontier_states`、`frontier_ready_queue`、`frontier_attempts`、`frontier_result_commits`、`frontier_worker_leases` 和 `branch_yield_metrics` 支撑优先级、host budget、attempt 证据和学习反馈。
-- AI 站点爬虫主线：generated workflow 生成/注册/试跑脚本，`generated_crawler_automation_requests`、`generated_site_crawlers`、`generated_site_crawler_payloads` 和 payload extraction work queue 支撑站点级 crawler、调度请求和有用信息 payload。
+- AI 站点爬虫主线：generated workflow 生成/注册/试跑脚本，`generated_site_crawlers`、`generated_site_crawler_payloads` 和 schedule-only 的 `generated_crawler_automation_requests` lifecycle queue 支撑站点级 crawler、调度请求和有用信息 payload。
 
 ## 本轮收敛
 
@@ -255,9 +255,101 @@
 
 142. **文档瘦身之二（M8 deep）**：删除只断言陈旧文档内容（描述已删子系统）的 doc-content 测试 `test_documentation_baseline.py`（156KB）与 `test_operator_quickstart_doc.py`（59KB）——它们锁死过时文档、阻碍简化。随后删除已无任何测试引用的陈旧/归档文档：`operator-quickstart.md`（486KB，被 setup-local + README 运行段取代）、`maturity-gap-analysis.md`（210KB）、`docs/external-project-research/`（1.6MB 外部研究归档）。清理 README / repository-structure / script-authoring 的失效链接。保留 schema.md / architecture.md（仍被行为测试引用，待后续精简重写）与 synthesis（历史 canonical）。docs 5.3M→1.9M（会话累计），test 行数 127446→67604。tests 1925 passed / 3 skipped。
 
+143. **删除 generated site crawler selector repair / patch 旧控制面**：进一步收敛 pillar-3。站点 crawler 不再暴露 selector drift repair request、candidate selector trial、approval/proposal/materialization、patch artifact verify/apply/trial/promotion/rollback 或 patch controller 端点；`GeneratedSiteCrawlerService` 删除对应 fail-closed/removed-ledger 方法与孤立 helper。保留真实 AI 修复闭环在 `GeneratedScriptWorkflow`：`max_evaluation_repair_cycles` + `build_evaluation_repair_feedback` 继续用 compact evaluation evidence 重新生成脚本。保留站点 crawler 核心 registry/schedule/useful-payload writer，删除引用旧控制面的测试并把 route mount 断言改为不存在。
+
+144. **删除通用 generated crawler automation planner/recorder**：`generated_crawler_automation_requests` 不再承载 generic schedule/sensor/repair 候选规划，也不再由 `POST /api/generated-scripts/automation-requests` 批量写入。保留的是站点 crawler schedule request 的 lifecycle queue：`POST /site-crawlers/schedule-requests` 入队，`GET /automation-requests` 与 claim/heartbeat/renew/complete/reclaim/retry/requeue 动作继续服务 schedule worker；`automation_kind` 收敛为唯一合法值 `schedule`。同步删除 deployment/promotion profile、automation plan/ledger 常量、孤立 helper 和对应测试。
+
+145. **删除 frontier Prometheus / alert-rule 观测面**：继续收敛 pillar-2，删除 `GET /api/frontier/ready-queue/lag-prometheus-{metrics,alert-rules}` 与 `GET /api/frontier/worker-leases/liveness-prometheus-{metrics,alert-rules}`。`FrontierRunner` 只保留真实调度所需的 ready-queue lag / worker-lease liveness bounded profile 计算，删除 stateless alert/runbook/Prometheus/webhook helper 栈和对应测试；ready-queue sync/claim/reclaim、worker lease acquire/renew/tick 与 run-next 调度语义不变。
+
+146. **删除 frontier attempt cold-export / hot-row-delete / restore 控制面**：pillar-2 不再维护旧 `frontier_attempt_cold_export_manifests` removed-ledger stub。删除 cold-export manifest/artifact/full-fidelity artifact、artifact fixity、hot-row delete candidate/delete、full-fidelity restore API；删除 `FrontierRunner` 对应委托方法和 `application.frontier_cold_export` 模块；background maintenance 不再有 cold-export manifest/artifact tick、配置或 env var。旧表名只保留为已删除 schema/test 词汇和历史记录，真实 frontier 运行证据继续落在 attempts / ready queue / worker leases / result commits。
+
+147. **删除 generated benchmark dataset removed-ledger 控制面**：pillar-3 不再接受 `benchmark_dataset_id`，也不再实例化 `GeneratedScriptBenchmarkDatasetService` 或保留 `record_generated_script_benchmark_dataset()` removed-ledger stub。`GeneratedScriptWorkflow` 改为只接收 inline `benchmark_cases`，缺省 trial URL 时直接从这些 case 取 URL，并继续用 `score_evaluation_against_benchmark_cases()` 做字段、site-structure 和 useful-content quality 评分；run summary / lineage vocabulary 从 `benchmark_dataset` 改为 `inline_benchmark_cases`。旧 `generated_script_benchmark_datasets` / `generated_script_benchmark_urls` 只作为已删除表名留在 schema/test 断言和历史记录里。
+
+148. **删除 capture preservation-event-log removed-ledger 控制面**：pillar-1 保留真正的 capture list/execute/get/manifest/dependency-index/export.warc/export.wacz/render、WACZ integrity 和 revisit candidate；删除 `POST /api/captures/preservation-event-log`、`record_capture_preservation_event()` 及其 private PREMIS/hash/bucket helper。旧 `preservation_event_log` 只作为已删除表名保留在 schema/test 断言和历史记录里，不再有 removed-ledger response 或 route test。
+
+149. **删除 generated AI quota / budget removed-ledger 控制路径**：pillar-3 的脚本生成入口不再读取 `WEBARCHIVER_AI_TOKEN_QUOTA_*` 或 `WEBARCHIVER_AI_BUDGET_APPROVAL_*` 环境 gate，也不再在 workflow 结束后记录 non-persisted quota ledger。删除 `GeneratedScriptRunService.enforce_ai_call_token_quota()` / `enforce_ai_budget_approval()`、quota ledger recorder、provider-call gate 注入点和 provider price / billing residual marker constants；旧 `generated_ai_call_quota_ledgers`、`generated_ai_budget_approvals`、`generated_ai_provider_price_versions`、`generated_ai_provider_billing_reconciliations` 只作为已删除 schema/test 词汇和历史记录保留。
+
+150. **删除 generated payload LSH / similarity 旧策略字段**：pillar-3 的 useful-payload writer 不再在 storage contract 中保存或返回 `minhash_lsh_index_enabled`、`minhash_permutation_count`、`lsh_band_count`、`similarity_storage_skip_enabled`、`cross_crawler_similarity_storage_skip_enabled`、`similarity_storage_skip_min_score` 或 `similarity_storage_skip_candidate_limit`。删除这些字段对应的 fail-fast normalizer 和测试；payload 去重仍保留可运行的 exact content signature skip、cross-crawler exact signature skip 与字段 digest similarity gate。
+
+151. **移除 frontier worker lease 证据中的旧表名**：`frontier_worker_leases` 和 URL identity capacity plan 的 per-attempt claim boundary 不再输出 `removed_table=frontier_leases`。运行时 evidence 直接列出当前 claim marker sources：`frontier_ready_queue.row_key_json.claim`、`frontier_attempts.claim_marker_id`、`frontier_result_commits.claim_marker_id`，并明确 worker lease 只表示 worker liveness。
+
+152. **删除 AI extractor Python 兼容 alias**：删除只做转发的 `src/webarchiver/ai/extractor_generator.py`，同时删除 `webarchiver.ai.script_generator.generate_extractor = generate_script` 旧 Python alias 和对应测试。用户可见 CLI `generate-extractor` 命令保留；内部 Python API 只保留明确的 `generate_script()`。
+
+153. **删除 `application` 包级懒 re-export 兼容层**：`src/webarchiver/application/__init__.py` 不再通过 `__getattr__` 懒加载 `ArchiveService`、`FrontierRunner`、`GeneratedScriptWorkflow`、`ScriptExecutionService` 等编排类，也不再暴露包级 `__all__`。仓库内部无 `from webarchiver.application import ArchiveService` 这类调用；正常子模块导入 `from webarchiver.application import frontier_x` 不受影响。新代码直接导入具体 `webarchiver.application.*` 模块，避免再生成一个包级 Python import 兼容面。
+
+154. **删除 extract 包旧命名 alias**：`webarchiver.extract.schemas` 不再暴露 `ExtractorValidationReport` / `ExtractorScriptContract`，`webarchiver.extract.runtime` 不再暴露 `ExtractorRuntime`。当前生成脚本验证主线使用 `ScriptValidationReport`、`ScriptContract`、`ScriptValidationRuntime`；对应测试改为覆盖新命名，避免继续保留 extractor 时代的 Python alias。
+
+155. **统一 generated capability policy 到 runtime capability 词汇**：生成脚本 plan / policy 不再接受或输出 `http_get`、`html_parse`、`link_discovery`、`render_view`、`structured_extraction` 旧能力名，也删除 `normalize_legacy_generated_capabilities()` 与 `runtime_capability_mapping` 证据。`capability_policy.requested_capabilities` 直接使用 `requests_fetch`、`extract_structured`、`collect_links`、`browser_*`、`emit_*` 等 runtime capability；`schema_declaration` 仅保留为 non-runtime schema evidence。Generated Spec v1 编译出的 script plan 也直接携带 runtime capability，并显式补齐默认 transport 所需的 `requests_fetch`。
+
+156. **删除脚本 hook 的 `workspace_id` 参数**：项目已无多 workspace 模型，脚本运行契约不再传入硬编码 `workspace_id=0`。`CrawlerScript` protocol、baseline/post baseline、示例域名脚本、`ScriptContext`、worker runtime、script execution 和 scripts API 都改为 `simulate_schema(script_id)`、`apply_schema(script_id)`、`capture_url(script_id, url, **kwargs)`、`analyze_html(script_id, capture_kind, capture_id)`。同时删除 `ExtensionCapturePayload.workspace_id` 和测试/文档中的旧 hook 签名词汇。
+
+157. **删除入库的 AI 生成脚本运行产物**：删除 `scripts/generated/` 下 7 个已生成 `.py` 文件（含 tmp demo、baka-tsuki demo、fc2/wato 自动生成结果），只保留 `__init__.py`。这些文件是本机运行产物，不是源码契约，而且仍携带旧 capability policy 词汇；后续由脚本生成流程按需写入本机 `scripts/generated/`，`.gitignore` 已忽略该目录下生成的 `.py`。
+
+158. **删除 frontier run-next 的 runtime projection fallback**：`FrontierRunner.run_next()` 不再接受 `allow_runtime_projection_fallback`，API runtime 也不再读取 `WEBARCHIVER_FRONTIER_RUN_NEXT_ALLOW_RUNTIME_PROJECTION_FALLBACK`。运行时执行路径收敛为：先 claim `frontier_ready_queue`，无可 claim 行时 `sync_frontier_ready_queue(limit=100)`，再重试 ready-queue claim 一次；不会再直接从 `project_frontier()` 投影执行 URL。这样 pillar-2 的 durable scheduling truth 只剩 ready queue claim / attempt / result commit / worker lease 证据，删除了重复 host-budget、attempt finish、trial outcome 和 decision-audit 执行分支及其 fallback-only 测试。
+
+159. **删除 structured table 的 `public_compat` placement**：pillar-3 的站点爬虫结构化表不再支持审核后直接落到 `public` 的兼容模式。`StructuredTablePlacementContext` 只保留 `package_version`，public DDL 如果没有 package_id/package_version placement 会 fail fast；成功审核后的 action 固定为 `promoted_package_schema_ddl_allowed`，目标 schema 是 `pkg_{package_id}_v{package_version}` 或审核显式给出的 promoted schema。这样 AI 生成站点爬虫的自有结构化表和 package version 绑定，避免全局 public 表名兼容分支和旧 placement 证据继续扩散。
+
+160. **删除 route package blocked URL 的 `fallback` 状态**：trial quota 阻塞 URL 的状态机收敛为 `blocked_trial_quota` -> `released`。trial package 晋升和拒绝都会释放 quota block 并清理 URL frontier marker；拒绝只表示该 generated package 不能污染正式归档，不再把 URL 停在单独的 fallback parking 状态。同步删除 `RoutePackageBlockedUrlStatus.FALLBACK`、schema enum 测试值和 rollout 文档中的 fallback 标记叙述。
+
+161. **删除 route package quota unblock 的旧 marker 兼容分支**：当前 trial quota block 会把 `Url.last_error_kind` 写成 `blocked_trial_quota:{route_package_blocked_url_id}`，释放时只按这些 id-scoped marker 清理。`RoutePackageService._release_blocked_urls_for_trial_run()` 不再用 URL + 旧 `last_error_kind == "blocked_trial_quota"` 的 OR 条件兼容历史 marker，删除了 `legacy_blocked_urls` 分支和 `and_/or_` 依赖；没有旧数据兼容目标时，释放逻辑只保留当前可审计 blocked-row identity。
+
+162. **删除 Generated Spec v1 的 Python fallback metadata**：`GeneratedSpecV1` 不再接受 `action_plan.fallback_strategy` 或 `python_fallback_script`，review summary / workflow graph / comparable dict 也不再输出 fallback script 证据。`compile_generated_spec_to_script_plan()` 固定使用 `generated_{record_type}` 作为脚本名，并把 validation note 改为 typed-spec trial generation；prompt 不再要求模型提供 fallback script metadata。这样 pillar-3 的 AI 站点爬虫生成契约收敛为单一 typed spec，不再混入“spec 失败时另给 Python fallback 名称”的第二套控制面。
+
+163. **删除单 URL 执行的外部 router fallback**：`ScriptExecutionService.execute_url()` 在没有 governed route package selection 时不再调用 `scripts/router.py` / `resolve_script_for_url()`，而是直接查找已注册的 `scripts/domain/requests_baseline.py` 并执行。`script_loader.resolve_script_for_url()`、`_load_router_module()` 和相关测试已删除。这样 pillar-1 的默认单 URL 保存路径只剩 route package selection 或注册 baseline 两种入口，避免外部全局 router 继续作为隐藏兼容控制面。
+
+164. **删除顶层 router map/admin 过渡面**：删除顶层 `scripts/router.py`、`src/webarchiver/router_admin.py` 和未挂载的 `src/webarchiver/api/routes_router.py`，同时移除 `WEBARCHIVER_ROUTER_FILE_PATH`/`DEFAULT_ROUTER_FILE_PATH` 设置、API runtime 的 `RouterService`、生成脚本 workflow 中的 `router_registered`/`router_target` 证据、review dashboard / script summary 中的旧 `mapped_domains` 证据，以及只验证 router viewer 存在的测试。受治理 route package 内部的 `scripts/<folder_id>/router.py` 仍是 package entrypoint；删除的是顶层全局 router map 兼容控制面。
+
+165. **删除根级 `scripts_bridge` 动态加载桥**：baseline/domain/generated 脚本不再通过 `webarchiver.scripts_bridge` 动态加载 `scripts/system/baseline_script_base.py` / `post_script_base.py`。静态脚本与 `script_templates.render_script_template()` 改为直接导入 `scripts.system.baseline_script_base.BaselineCrawlerScript` 或 `scripts.system.post_script_base.PostBaselineCrawlerScript`，并删除 `src/webarchiver/scripts_bridge.py`、`test_scripts_bridge.py` 和桥接存在性测试。这样脚本基类入口只剩 `scripts/system/*`，不再保留一个根级 Python re-export/配置根目录兼容面。
+
+166. **删除提交到仓库的示例 route package 目录**：删除 `scripts/1/manifest.json`、`router.py`、`capture_detail.py`、`capture_listing.py`。route package e2e 测试改为在 `tmp_path` 下创建临时 package fixture，并通过 patch `get_script_root()` 验证 create/review/activate/execute 全链路。这样仓库源码只保留 baseline/domain/system/generated 目录；受治理 route package 目录由本机生成/治理流程创建，不再把硬编码 folder_id=1 demo package 当作源码契约。
+
+167. **删除根级 `GovernanceService` wrapper**：删除 `src/webarchiver/governance.py` 和只覆盖 wrapper 边界的 `test_governance.py`。`ScriptContext` 不再实例化 `GovernanceService`，而是直接调用 `script_helpers.record_script_trial()`、`get_script_trial_summary()` 和 `can_enable_real_ddl()`；API 侧继续使用 `api.runtime.ScriptGovernanceService` 这个 HTTP 组装服务，结构化表 DDL gate 继续由 `structured_tables.decide_ddl_gate()` 覆盖。这样脚本治理只保留 helper/API runtime 两个真实入口，不再维护根级 service facade 和 rollback/trust-state 旧 wrapper 面。
+
+168. **删除旧清理 tombstone 测试**：删除只断言旧文件不存在的 `test_auth_cleanup.py`、`test_script_persistence_cleanup.py` 和 `test_script_routes_cleanup.py`，并移除 `test_api_deps.py` / `test_api_runtime_aliases.py` 中的 bearer helper、workspace route 负向断言。当前入口、schema 和 API mount 仍由对应功能测试覆盖；已删除的认证、持久化、DB-backed script route 历史面不再通过一批一文件一断言的测试固定在维护成本里。
+
+169. **把域名预算 helper 移入 scheduler 边界**：删除根级 `src/webarchiver/domain_stats.py`，新增 `src/webarchiver/scheduler/domain_budget.py` 承载 `current_budget_score()`、cooldown 计算和 domain success/failure 记录。frontier runner、frontier/domain API routes、baseline/post baseline 脚本基类和测试都改为直接导入 scheduler helper。这样 pillar-2 的 host budget / cooldown 行为落在调度包下，不再占用根级支持模块位置。
+
+170. **把生成脚本 capability policy 移入 AI 包**：删除根级 `src/webarchiver/generated_policy.py`，新增 `src/webarchiver/ai/generated_policy.py` 承载 generated-script transport、capability validation 和 runtime capability policy 组装。`application/script_generation.py` 与 Claude provider 直接导入 AI 包内 helper。这样 pillar-3 的生成策略收敛到 `ai/` 边界，不再把 AI crawler policy 暴露成根级模块。
+
+171. **删除未接入 runtime 的 sitemap frontier ingest helper**：删除根级 `src/webarchiver/sitemap_frontier_ingest.py` 和只调用它的 `test_sitemap_frontier_ingest.py`。当前 runtime 没有 route、worker 或 scheduler path 调用这组 helper；保留并继续测试 `scheduler/sitemaps.py` 的 sitemap/robots 解析，以及把原文件里有价值的 frontier URL identity 断言迁到新的 `test_url_identity.py`。这样 pillar-2 保留已接入的 URL identity / parser 原语，去掉未使用的 frontier state/event 写入岛。
+
+172. **把 topic term matching 移入 scoring 包**：删除根级 `src/webarchiver/topic_terms.py`，新增 `src/webarchiver/scoring/topic_terms.py`，并让 `topic_link_scorer` 与测试直接从 scoring 包导入 `any_term_matches()`。这个 helper 只服务 topic link scoring，不再作为根级 topic API 暴露。
+
+173. **删除未使用的根级 security helper 和 cryptography 依赖**：删除 `src/webarchiver/security.py` 与只覆盖该孤立 helper 的 `test_security.py`，并从 `pyproject.toml` 移除 `cryptography` 依赖。当前多用户 auth/token helper 已删除，CLI secret 生成与队列 claim token 已复用 `application.work_queue_lifecycle.issue_claim_token()`；不再保留未接入 runtime 的 `CredentialCipher` / `hash_token` 旧面。
+
+174. **把 topic link observation writer 移入 graph 包**：删除根级 `src/webarchiver/discovery_observations.py`，新增 `src/webarchiver/graph/topic_link_observations.py` 承载 `record_topic_link_observation()` 与 `TopicLinkEdge` upsert/update。`ScriptContext` 直接从 graph 包导入该 writer；link graph edge stream / feature snapshot 已在 `graph/topic_link_edges.py`。这样 pillar-2 的 discovery observation 写入与 graph 读取同属 `graph/` 边界，不再占用根级 helper。
+
+175. **把 render context / interpretation 移入 replay 包**：删除根级 `src/webarchiver/render_context.py` 和 `src/webarchiver/render_interpretation.py`，移动为 `src/webarchiver/replay/render_context.py` 与 `src/webarchiver/replay/render_interpretation.py`。baseline render view、CLI sample decode 和 render tests 均改为直接导入 `webarchiver.replay.*`。这样 pillar-1 的 capture replay / render 解码逻辑归入 Wayback-like replay 边界，不再作为根级 helper 暴露。
+
+176. **把 topic profile loader 移入 scoring 包**：删除根级 `src/webarchiver/topic_profile.py`，移动为 `src/webarchiver/scoring/topic_profile.py`。topic link scorer、baseline discovery scoring、CLI topic commands 和 tests 均改为直接导入 scoring 包。这样 pillar-2 的 topic profile 配置类型、term matching 和 link scorer 同属 `scoring/` 边界，不再把 topic profile 作为根级 API 暴露。
+
+177. **把 topic learning / review services 移入 application 边界**：删除根级 `src/webarchiver/topic_learning.py` 和 `src/webarchiver/topic_review.py`，移动为 `src/webarchiver/application/topic_learning.py` 与 `src/webarchiver/application/topic_review.py`。API runtime 与测试直接导入 application service。这样 pillar-2 的主动学习、scorer activation、branch-yield recompute 和人工 review queue 服务进入规范编排层，不再作为根级 service 模块暴露。
+
+178. **把 frontier strategy descriptor 移入 scheduler 包**：删除根级 `src/webarchiver/frontier_strategy.py`，移动为 `src/webarchiver/scheduler/frontier_strategy.py`。frontier runner、strategy comparison/version helpers、scorecard replay/profile 和测试都直接导入 scheduler 包。这样 pillar-2 的 frontier ranking/pacing/focus/refetch/robots/render/evaluation/queue/audit policy descriptor 与其他调度原语同属 `scheduler/`，不再作为根级模块暴露。
+
+179. **把 domain identity helper 移入 scheduler 包**：删除根级 `src/webarchiver/domains.py`，移动为 `src/webarchiver/scheduler/domain_identity.py`。shared storage、script execution 和 public-suffix/domain tests 直接导入 scheduler helper；`domain_identity` 继续复用 `scheduler.url_identity` 的 PSL-aware `registered_domain()` / `apex_components()`。这样 pillar-2 host budget 与 storage domain grouping 的 identity 规则归入调度 URL identity 边界，不再作为根级模块暴露。
+
+180. **把 readable text fallback 移入 extract 包**：删除根级 `src/webarchiver/readable_text.py`，移动为 `src/webarchiver/extract/readable_text.py`。search indexer、archive service、capture manifest 和 readable-text tests 直接导入 extract 包内 helper；不保留根级兼容 shim。这样 pillar-1 archive/search 的 fallback readable text、readability signal、useful-text signature 和 template-noise metadata 归入 extraction 产品能力边界，不再作为根级模块暴露。
+
+181. **把 codebook helper 移入 db 包**：删除根级 `src/webarchiver/codebooks.py`，移动为 `src/webarchiver/db/codebooks.py`。DB bootstrap、shared storage 和 script helper 直接导入 db 包内 `scheme_codes` / `request_method_codes` / `content_type_codes`。这些 helper 只是 ORM codebook row lookup / create 包装，归入数据库边界比根级公共模块更准确，也避免脚本系统继续把 DB lookup 细节固定为根级 API。
+
+182. **把动态脚本运行 helper 收敛到 script_runtime 包**：删除根级 `src/webarchiver/script_loader.py`、`script_context.py`、`script_helpers.py`、`script_templates.py`，新增 `src/webarchiver/script_runtime/{loader,context,helpers,templates}.py`。baseline/post baseline 脚本、worker runtime、script execution、API runtime、route package service、readiness 和测试都直接导入新包路径；不保留根级兼容 shim。这样 pillar-3 生成脚本与 route package 执行所需的 loader/context/review/template 辅助面形成单一源码边界，动态脚本文件本身继续留在根部 `scripts/`。
+
+183. **把 runtime capability policy 移入 script_runtime 包**：删除根级 `src/webarchiver/runtime_capabilities.py`，移动为 `src/webarchiver/script_runtime/capabilities.py`。AI generated policy、generated workflow 和 runtime capability tests 直接导入新包路径；不保留根级兼容 shim。这样 generated/trusted 脚本的 runtime capability vocabulary、requests-only/selective-render/browser-first policy 和 browser escalation decision 与 script loader/context/template 同属动态脚本运行边界，不再作为根级公共模块暴露。
+
+184. **删除未接入 runtime 的 structured table DDL helper**：删除根级 `src/webarchiver/structured_tables.py` 和只覆盖它的 `test_structured_table_governance.py`。当前运行时没有 API、worker、script base、generated workflow 或 route package path 调用 `StructuredTableSpec` / `decide_ddl_gate()`；脚本 DDL gate 的真实入口仍是 `script_runtime.helpers.can_enable_real_ddl()`、worker `apply_schema` 和 route-package trial schema isolation。pillar-3 保留 useful payload + package trial/promotion 主线，不再维护一套未接入执行路径的 standalone structured table DDL contract。
+
+185. **把 script-facing shared storage helper 移入 storage 包**：删除根级 `src/webarchiver/shared_storage.py`，移动为 `src/webarchiver/storage/shared.py`。`ScriptContext`、replay routes 和 storage/script-context tests 直接导入 storage 包路径；不保留根级兼容 shim。该模块承载 URL/domain upsert、content-addressed GET/POST artifact storage、pending network response body encode/decode/consume，属于 pillar-1 capture/artifact storage 边界，不再作为根级过渡 helper 暴露。
+
+186. **把 readiness snapshot 移入 application 边界**：删除根级 `src/webarchiver/readiness.py`，移动为 `src/webarchiver/application/readiness.py`。readiness API route、CLI main 和 readiness tests 直接导入 application module；不保留根级兼容 shim。该模块聚合 scheduler projection、governance/trial state、route package selection、search index visibility、AI provider config 和 production secret checks，属于跨模块运行状态编排，不再作为根级支持模块暴露。
+
+187. **收紧活跃安全/架构文档的容器表述**：`docs/architecture.md` 与 `docs/security.md` 不再把 `container sandbox` 作为后续隔离方向描述；trial package 隔离明确为本机 worker process + restricted PostgreSQL role / trial schema search path。后续增强方向写成本机进程权限、network egress policy 和 OS-level resource boundary；Docker / compose 仍不是项目运行前提。对应文档测试改为验证 hostile-code sandbox 边界和本机 worker/DB 隔离表述。
+
+188. **把 generated crawler automation request 的 lifecycle 写入收敛到共享 helper**：`application/work_queue_lifecycle.py` 新增 row-agnostic claim snapshot、claim apply、active-claim validation、renewal、completion 和 stale reclaim helper；`GeneratedScriptRunService` 的 claim / claim-next / heartbeat / complete / renew / reclaim 不再各自手写 claim_count、claim_token_hash、claim_expires_at、previous_claim 与 clear-claim 字段更新。该切片保持 API response profile 和 schedule-only automation request 表不变，只消除 pillar-3 crawler automation worker queue 中最重复的状态转换代码，为后续 frontier / generated site crawler queue 复用同一 lifecycle 语义留下入口。
+
 ## 后续优先级
 
-1. 扩大 `work_queue_lifecycle` 覆盖面，把 heartbeat、complete、reclaim 的重复实现逐步收敛，不急于合表。
+1. 继续把 frontier / generated site crawler queue 的 claim、renew、complete、reclaim 迁到 `work_queue_lifecycle`，不急于合表。
 2. 拆分 `application/frontier.py`：核心 `run_next/project/sync/claim` 留主文件，cold export、notification、capacity plan 移到子模块。
 3. 统一 GET/POST capture 与 artifact 的读写 helper，减少双分支扩散，暂不迁表。
 4. 清理文档中残留的历史 Docker / compose 描述和已删除表的旧叙述。

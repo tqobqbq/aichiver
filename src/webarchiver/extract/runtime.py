@@ -24,12 +24,6 @@ class ScriptValidationRuntime:
             field_fill_rate=fill_rates,
             average_fill_rate=average_fill_rate,
         )
-
-
-# Backward-compatibility alias for old test and call sites during transition.
-ExtractorRuntime = ScriptValidationRuntime
-
-
 def _contract_key_fields(contract: ScriptContract) -> list[str]:
     if contract.key_fields:
         return list(contract.key_fields)

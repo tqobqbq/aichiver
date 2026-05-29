@@ -19,7 +19,7 @@ from webarchiver.db.models import (
     TopicScorerVersion,
     Url,
 )
-from webarchiver.topic_learning import TopicLearningService
+from webarchiver.application.topic_learning import TopicLearningService
 
 
 def _create_frontier_attempts_sqlite_table(connection: object) -> None:

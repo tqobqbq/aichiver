@@ -13,13 +13,13 @@ def test_post_baseline_script_exists() -> None:
     assert (Path(__file__).resolve().parents[2] / "scripts" / "domain" / "post_baseline.py").exists()
 
 
-def test_baseline_capture_constructors_do_not_use_removed_workspace_id_column() -> None:
+def test_baseline_capture_constructors_use_current_capture_schema() -> None:
     root = Path(__file__).resolve().parents[2]
 
-    assert "GetCapture(\n                workspace_id=workspace_id" not in (
+    assert "GetCapture(\n                url_id=url_row.id" in (
         root / "scripts" / "system" / "baseline_script_base.py"
     ).read_text()
-    assert "PostCapture(\n                workspace_id=workspace_id" not in (
+    assert "PostCapture(\n                url_id=request_url_row.id" in (
         root / "scripts" / "system" / "post_script_base.py"
     ).read_text()
 
@@ -94,7 +94,7 @@ def test_baseline_ingests_playwright_network_urls_as_routed_crawl_candidates() -
 
 def test_baseline_discovered_url_preview_includes_link_context_and_topic_evidence() -> None:
     from scripts.system.baseline_script_base import BaselineCrawlerScript
-    from webarchiver.topic_profile import TopicProfile
+    from webarchiver.scoring.topic_profile import TopicProfile
 
     class FakeContext:
         db = None
@@ -266,9 +266,8 @@ def test_baseline_capture_consumes_pending_network_response_before_transport(mon
     class FakeContext:
         artifact_bytes: bytes | None = None
 
-        def __init__(self, db, workspace_id: int, script_id: int) -> None:
+        def __init__(self, db, script_id: int) -> None:
             self.db = db
-            self.workspace_id = workspace_id
             self.script_id = script_id
 
         def consume_pending_network_response(self, url: str, method_name: str = "get"):
@@ -306,7 +305,7 @@ def test_baseline_capture_consumes_pending_network_response_before_transport(mon
     monkeypatch.setattr("scripts.system.baseline_script_base.ScriptContext", FakeContext)
     monkeypatch.setattr("scripts.system.baseline_script_base.record_domain_success", lambda apex: None)
 
-    result = Script().capture_url(0, 9, "https://cdn.example.com/app.js")
+    result = Script().capture_url(9, "https://cdn.example.com/app.js")
 
     assert result["capture_kind"] == "get"
     assert result["artifact_id"] == 34

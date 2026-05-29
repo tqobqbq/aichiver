@@ -1,5 +1,5 @@
-from webarchiver import readable_text
-from webarchiver.readable_text import READABLE_TEXT_EXTRACTION_DESCRIPTOR, readable_text_preview
+from webarchiver.extract import readable_text
+from webarchiver.extract.readable_text import READABLE_TEXT_EXTRACTION_DESCRIPTOR, readable_text_preview
 
 
 def test_readable_text_preview_returns_plain_text_unchanged() -> None:

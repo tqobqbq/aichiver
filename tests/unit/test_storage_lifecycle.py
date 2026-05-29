@@ -2,13 +2,10 @@ from __future__ import annotations
 
 from datetime import datetime, timedelta, timezone
 import hashlib
-import json
 from types import SimpleNamespace
 from unittest.mock import MagicMock
 
-import pytest
-from sqlalchemy import create_engine, text
-from sqlalchemy.orm import sessionmaker
+from sqlalchemy import text
 
 from webarchiver.application.storage_lifecycle import audit_artifact_storage, cleanup_orphan_artifacts, repair_missing_artifact_storage_references
 from webarchiver.db.models import (
@@ -686,5 +683,4 @@ def _create_storage_cost_observation_sqlite_tables(connection: object) -> None:
             """
         )
     )
-
 

@@ -161,9 +161,9 @@ def test_health_includes_low_cardinality_operations_profile_without_raw_runtime_
     assert "stack" not in profile_text
 
 
-def test_app_routes_include_router_domains_frontier_generated_executions_overview_and_review_dashboard() -> None:
+def test_app_routes_include_domains_frontier_generated_executions_overview_and_review_dashboard() -> None:
     paths = {route.path for route in app.router.routes}
-    assert '/api/router' in paths
+    assert '/api/router' not in paths
     assert '/api/domains' in paths
     assert '/api/frontier' in paths
     assert '/api/frontier/jobs' in paths
@@ -171,17 +171,17 @@ def test_app_routes_include_router_domains_frontier_generated_executions_overvie
     assert '/api/frontier/jobs/{job_id}/resume' in paths
     assert '/api/frontier/jobs/{job_id}/finish' in paths
     assert '/api/frontier/attempts' in paths
-    assert '/api/frontier/attempts/cold-export-manifests' in paths
-    assert '/api/frontier/attempts/cold-export-artifacts' in paths
-    assert '/api/frontier/attempts/full-fidelity-cold-export-artifacts' in paths
+    assert '/api/frontier/attempts/cold-export-manifests' not in paths
+    assert '/api/frontier/attempts/cold-export-artifacts' not in paths
+    assert '/api/frontier/attempts/full-fidelity-cold-export-artifacts' not in paths
     assert '/api/frontier/attempts/cold-export-artifact-fixity-profile' not in paths
-    assert '/api/frontier/attempts/cold-export-artifact-fixity-records' in paths
+    assert '/api/frontier/attempts/cold-export-artifact-fixity-records' not in paths
     assert '/api/frontier/attempts/hot-row-delete-candidate-profile' not in paths
-    assert '/api/frontier/attempts/hot-row-delete-candidate-records' in paths
-    assert '/api/frontier/attempts/hot-row-deletes' in paths
+    assert '/api/frontier/attempts/hot-row-delete-candidate-records' not in paths
+    assert '/api/frontier/attempts/hot-row-deletes' not in paths
     assert '/api/frontier/attempts/cold-restore-verification-profile' not in paths
     assert '/api/frontier/attempts/full-fidelity-cold-restore-verification-profile' not in paths
-    assert '/api/frontier/attempts/full-fidelity-restores' in paths
+    assert '/api/frontier/attempts/full-fidelity-restores' not in paths
     assert '/api/frontier/attempts/cold-restore-plan' not in paths
     assert '/api/frontier/host-budgets' in paths
     assert '/api/frontier/host-pacing-profile' not in paths
@@ -201,8 +201,8 @@ def test_app_routes_include_router_domains_frontier_generated_executions_overvie
     assert '/api/frontier/ready-queue/claim-preview' in paths
     assert '/api/frontier/ready-queue/lag-alert-profile' not in paths
     assert '/api/frontier/ready-queue/lag-runbook-profile' not in paths
-    assert '/api/frontier/ready-queue/lag-prometheus-metrics' in paths
-    assert '/api/frontier/ready-queue/lag-prometheus-alert-rules' in paths
+    assert '/api/frontier/ready-queue/lag-prometheus-metrics' not in paths
+    assert '/api/frontier/ready-queue/lag-prometheus-alert-rules' not in paths
     assert '/api/frontier/ready-queue/lag-webhook-payload-profile' not in paths
     assert '/api/frontier/ready-queue/lag-notification-enqueue-preview' not in paths
     assert '/api/frontier/ready-queue/lag-notifications-enqueue' not in paths
@@ -224,8 +224,8 @@ def test_app_routes_include_router_domains_frontier_generated_executions_overvie
     assert '/api/frontier/worker-leases/liveness-profile' not in paths
     assert '/api/frontier/worker-leases/liveness-alert-profile' not in paths
     assert '/api/frontier/worker-leases/liveness-runbook-profile' not in paths
-    assert '/api/frontier/worker-leases/liveness-prometheus-metrics' in paths
-    assert '/api/frontier/worker-leases/liveness-prometheus-alert-rules' in paths
+    assert '/api/frontier/worker-leases/liveness-prometheus-metrics' not in paths
+    assert '/api/frontier/worker-leases/liveness-prometheus-alert-rules' not in paths
     assert '/api/frontier/worker-leases/liveness-webhook-payload-profile' not in paths
     assert '/api/frontier/worker-leases/liveness-notification-enqueue-preview' not in paths
     assert '/api/frontier/worker-leases/liveness-notifications-enqueue' not in paths
@@ -315,32 +315,32 @@ def test_app_routes_include_router_domains_frontier_generated_executions_overvie
     assert '/api/generated-scripts/site-crawlers/payload-quality-alert-notification-reclaim-expired' not in paths
     assert '/api/generated-scripts/site-crawlers/payload-quality-alert-notifications/{notification_id}/delivery-result' not in paths
     assert '/api/generated-scripts/site-crawlers/payload-selector-drift-repair-profile' not in paths
-    assert '/api/generated-scripts/site-crawlers/{crawler_id}/selector-drift-repair-requests' in paths
-    assert '/api/generated-scripts/site-crawlers/selector-drift-repair-requests/{request_id}/process-claimed' in paths
+    assert '/api/generated-scripts/site-crawlers/{crawler_id}/selector-drift-repair-requests' not in paths
+    assert '/api/generated-scripts/site-crawlers/selector-drift-repair-requests/{request_id}/process-claimed' not in paths
     assert '/api/generated-scripts/site-crawlers/selector-drift-repair-requests/{request_id}/trial-profile' not in paths
     assert '/api/generated-scripts/site-crawlers/selector-drift-repair-requests/{request_id}/candidate-selector-trial-profile' not in paths
-    assert '/api/generated-scripts/site-crawlers/selector-drift-repair-requests/{request_id}/candidate-selector-trials' in paths
-    assert '/api/generated-scripts/site-crawlers/selector-repair-trials/{trial_id}/approval' in paths
-    assert '/api/generated-scripts/site-crawlers/selector-repair-approvals/{approval_id}/update-proposal' in paths
-    assert '/api/generated-scripts/site-crawlers/selector-update-proposals/{proposal_id}/materialization-requests' in paths
-    assert '/api/generated-scripts/site-crawlers/selector-materialization-requests/{materialization_request_id}/process' in paths
-    assert '/api/generated-scripts/site-crawlers/selector-materialization-requests/{materialization_request_id}/materialize-deterministic-patch-artifact' in paths
-    assert '/api/generated-scripts/site-crawlers/selector-materialization-requests/{materialization_request_id}/patch-artifacts' in paths
-    assert '/api/generated-scripts/site-crawlers/selector-patch-artifacts/{patch_artifact_id}/verify' in paths
-    assert '/api/generated-scripts/site-crawlers/selector-patch-artifacts/{patch_artifact_id}/apply' in paths
-    assert '/api/generated-scripts/site-crawlers/selector-patch-artifacts/{patch_artifact_id}/post-apply-trial' in paths
-    assert '/api/generated-scripts/site-crawlers/selector-patch-artifacts/{patch_artifact_id}/post-apply-source-trial' in paths
-    assert '/api/generated-scripts/site-crawlers/selector-patch-artifacts/{patch_artifact_id}/post-apply-live-payload-trial' in paths
-    assert '/api/generated-scripts/site-crawlers/selector-patch-artifacts/{patch_artifact_id}/promotion-review' in paths
-    assert '/api/generated-scripts/site-crawlers/selector-patch-artifacts/{patch_artifact_id}/rollback' in paths
-    assert '/api/generated-scripts/site-crawlers/{crawler_id}/selector-patch-health-rollback-controller' in paths
+    assert '/api/generated-scripts/site-crawlers/selector-drift-repair-requests/{request_id}/candidate-selector-trials' not in paths
+    assert '/api/generated-scripts/site-crawlers/selector-repair-trials/{trial_id}/approval' not in paths
+    assert '/api/generated-scripts/site-crawlers/selector-repair-approvals/{approval_id}/update-proposal' not in paths
+    assert '/api/generated-scripts/site-crawlers/selector-update-proposals/{proposal_id}/materialization-requests' not in paths
+    assert '/api/generated-scripts/site-crawlers/selector-materialization-requests/{materialization_request_id}/process' not in paths
+    assert '/api/generated-scripts/site-crawlers/selector-materialization-requests/{materialization_request_id}/materialize-deterministic-patch-artifact' not in paths
+    assert '/api/generated-scripts/site-crawlers/selector-materialization-requests/{materialization_request_id}/patch-artifacts' not in paths
+    assert '/api/generated-scripts/site-crawlers/selector-patch-artifacts/{patch_artifact_id}/verify' not in paths
+    assert '/api/generated-scripts/site-crawlers/selector-patch-artifacts/{patch_artifact_id}/apply' not in paths
+    assert '/api/generated-scripts/site-crawlers/selector-patch-artifacts/{patch_artifact_id}/post-apply-trial' not in paths
+    assert '/api/generated-scripts/site-crawlers/selector-patch-artifacts/{patch_artifact_id}/post-apply-source-trial' not in paths
+    assert '/api/generated-scripts/site-crawlers/selector-patch-artifacts/{patch_artifact_id}/post-apply-live-payload-trial' not in paths
+    assert '/api/generated-scripts/site-crawlers/selector-patch-artifacts/{patch_artifact_id}/promotion-review' not in paths
+    assert '/api/generated-scripts/site-crawlers/selector-patch-artifacts/{patch_artifact_id}/rollback' not in paths
+    assert '/api/generated-scripts/site-crawlers/{crawler_id}/selector-patch-health-rollback-controller' not in paths
     assert '/api/generated-scripts/site-crawlers/{crawler_id}/selector-patch-holdout-profile' not in paths
-    assert '/api/generated-scripts/site-crawlers/{crawler_id}/selector-patch-auto-promotion-controller' in paths
-    assert '/api/generated-scripts/site-crawlers/{crawler_id}/selector-patch-registry-promotion-controller' in paths
-    assert '/api/generated-scripts/site-crawlers/{crawler_id}/selector-patch-script-registry-activation-controller' in paths
-    assert '/api/generated-scripts/site-crawlers/{crawler_id}/selector-patch-deployment-rollout-controller' in paths
-    assert '/api/generated-scripts/site-crawlers/{crawler_id}/selector-patch-schedule-activation-controller' in paths
-    assert '/api/generated-scripts/site-crawlers/{crawler_id}/selector-patch-schedule-request-enqueue-controller' in paths
+    assert '/api/generated-scripts/site-crawlers/{crawler_id}/selector-patch-auto-promotion-controller' not in paths
+    assert '/api/generated-scripts/site-crawlers/{crawler_id}/selector-patch-registry-promotion-controller' not in paths
+    assert '/api/generated-scripts/site-crawlers/{crawler_id}/selector-patch-script-registry-activation-controller' not in paths
+    assert '/api/generated-scripts/site-crawlers/{crawler_id}/selector-patch-deployment-rollout-controller' not in paths
+    assert '/api/generated-scripts/site-crawlers/{crawler_id}/selector-patch-schedule-activation-controller' not in paths
+    assert '/api/generated-scripts/site-crawlers/{crawler_id}/selector-patch-schedule-request-enqueue-controller' not in paths
     assert '/api/generated-scripts/site-crawlers/payload-extraction-work-items/{work_item_id}/heartbeat' not in paths
     assert '/api/generated-scripts/site-crawlers/payload-extraction-work-items/{work_item_id}/renew' not in paths
     assert '/api/generated-scripts/site-crawlers/payload-extraction-work-items/liveness-profile' not in paths
@@ -359,7 +359,8 @@ def test_app_routes_include_router_domains_frontier_generated_executions_overvie
         if route.path == '/api/generated-scripts/automation-requests'
         for method in getattr(route, "methods", set())
     }
-    assert {"GET", "POST"}.issubset(generated_request_methods)
+    assert "GET" in generated_request_methods
+    assert "POST" not in generated_request_methods
     generated_site_crawler_methods = {
         method
         for route in app.router.routes
@@ -370,7 +371,6 @@ def test_app_routes_include_router_domains_frontier_generated_executions_overvie
     assert '/api/executions/recent' in paths
     assert '/api/overview' in paths
     assert '/api/review-dashboard/{script_id}' in paths
-    assert '/api/router/register' not in paths
     assert '/api/workspaces' not in paths
     assert '/api/workspaces/bootstrap' not in paths
     assert '/api/auth/status' in paths
@@ -392,7 +392,7 @@ def test_app_routes_include_router_domains_frontier_generated_executions_overvie
     assert '/api/captures/payload-fixity-verifier-profile' not in paths
     assert '/api/captures/preservation-replica-quorum-plan' not in paths
     assert '/api/captures/preservation-event-log-capacity-plan' not in paths
-    assert '/api/captures/preservation-event-log' in paths
+    assert '/api/captures/preservation-event-log' not in paths
     assert '/api/captures/zstd-dictionary-training-plan' not in paths
     assert '/api/captures/payload-digest-index-key' in paths
     assert '/api/captures/payload-digest-index-observation-profile' not in paths

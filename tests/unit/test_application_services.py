@@ -138,7 +138,6 @@ def test_application_generated_workflow_supports_explicit_dependency_injection()
         return_value={"script_name": "generated_from_injection", "script_path": "/tmp/generated_from_injection.py"}
     )
     register_generated_script_fn = MagicMock(return_value=SimpleNamespace(id=4, status=SimpleNamespace(value="draft")))
-    get_router_map_fn = MagicMock(return_value={"example.com": "generated/generated_from_injection.py"})
     db = MagicMock()
 
     workflow = GeneratedScriptWorkflow(
@@ -147,7 +146,6 @@ def test_application_generated_workflow_supports_explicit_dependency_injection()
         analyze_domain_fn=analyze_domain_fn,
         generate_script_fn=generate_script_fn,
         register_generated_script_fn=register_generated_script_fn,
-        get_router_map_fn=get_router_map_fn,
     )
     result = workflow.create_and_optionally_trial(
         db,
@@ -174,6 +172,4 @@ def test_application_generated_workflow_supports_explicit_dependency_injection()
     assert result["registration"] == {
         "script_id": 4,
         "status": "draft",
-        "router_registered": True,
-        "router_target": "generated/generated_from_injection.py",
     }

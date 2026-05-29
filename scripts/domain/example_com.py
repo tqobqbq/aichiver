@@ -3,7 +3,7 @@ from __future__ import annotations
 from selectolax.parser import HTMLParser
 
 from webarchiver.capture.requests_capture import fetch_url
-from webarchiver.scripts_bridge import BaselineCrawlerScript
+from scripts.system.baseline_script_base import BaselineCrawlerScript
 
 
 class ExampleComScript(BaselineCrawlerScript):
@@ -24,7 +24,7 @@ class ExampleComScript(BaselineCrawlerScript):
             score += 5
         return score
 
-    def analyze_html(self, workspace_id: int, script_id: int, capture_kind: str, capture_id: int) -> dict:
+    def analyze_html(self, script_id: int, capture_kind: str, capture_id: int) -> dict:
         from webarchiver.db.models import GetCapture, GetArtifact
         from webarchiver.db.session import SessionLocal
 

@@ -1,3 +1,4 @@
+from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import MagicMock
 
@@ -5,7 +6,7 @@ import pytest
 
 from webarchiver.application.script_execution import ScriptExecutionService
 from webarchiver.application.script_execution import TrialBlockedResult, TrialExecutionError
-from webarchiver.script_loader import SCRIPT_ROOT
+from webarchiver.script_runtime.loader import SCRIPT_ROOT
 
 
 def _settings(*, hard_isolation: bool = False, trial_database_url: str | None = None) -> SimpleNamespace:
@@ -25,20 +26,25 @@ def test_execute_url_method_exists() -> None:
     assert callable(service.execute_url)
 
 
-def test_execute_url_calls_execute_with_script_without_workspace_id() -> None:
+def test_execute_url_calls_execute_with_registered_baseline_script() -> None:
     db = MagicMock()
-    module = type("Module", (), {"__file__": "/tmp/script.py"})()
+    apex_domain = SimpleNamespace(id=5, apex_hostname="example.com")
+    apex_query = MagicMock()
+    apex_query.filter.return_value.one_or_none.return_value = apex_domain
+    script = SimpleNamespace(id=5, script_path="/scripts/domain/requests_baseline.py")
+    script_query = MagicMock()
+    script_query.filter.return_value.one_or_none.return_value = script
+    db.query.side_effect = [apex_query, script_query]
+
     fake_registry = MagicMock()
     fake_registry.resolve.return_value = None
     service = ScriptExecutionService(
         registry_getter=lambda: fake_registry,
-        resolve_script_for_url_fn=lambda url: module,
+        get_script_root_fn=lambda: Path("/scripts"),
     )
-    script = SimpleNamespace(id=5)
     expected = object()
     execute_with_script_calls: list[tuple[object, str, int]] = []
 
-    db.query.return_value.filter.return_value.one_or_none.return_value = script
     service.execute_with_script = (
         lambda db_arg, *, url, script_id: execute_with_script_calls.append((db_arg, url, script_id)) or expected
     )
@@ -48,6 +54,9 @@ def test_execute_url_calls_execute_with_script_without_workspace_id() -> None:
     assert result is expected
     assert execute_with_script_calls == [(db, "https://example.com", 5)]
     fake_registry.resolve.assert_called_once_with(5)
+    script_filter = script_query.filter.call_args.args[0]
+    assert getattr(script_filter.left, "key", None) == "script_path"
+    assert script_filter.right.value == "/scripts/domain/requests_baseline.py"
 
 
 def test_execute_with_script_can_run_capture_in_worker_boundary() -> None:
@@ -821,7 +830,7 @@ def test_execute_url_raises_clear_error_when_trial_claim_lacks_trial_run_metadat
         raise AssertionError("Expected RuntimeError for malformed allowed trial claim")
 
 
-def test_execute_url_falls_back_to_legacy_when_no_route_package() -> None:
+def test_execute_url_uses_registered_baseline_when_no_route_package() -> None:
     db = MagicMock()
 
     # ApexDomain lookup returns a row
@@ -829,8 +838,8 @@ def test_execute_url_falls_back_to_legacy_when_no_route_package() -> None:
     apex_query = MagicMock()
     apex_query.filter.return_value.one_or_none.return_value = apex_domain
 
-    # CrawlerScript lookup for legacy path
-    script = SimpleNamespace(id=5)
+    # CrawlerScript lookup for the registered baseline path.
+    script = SimpleNamespace(id=5, script_path="/scripts/domain/requests_baseline.py")
     script_query = MagicMock()
     script_query.filter.return_value.one_or_none.return_value = script
 
@@ -839,10 +848,9 @@ def test_execute_url_falls_back_to_legacy_when_no_route_package() -> None:
     fake_registry = MagicMock()
     fake_registry.resolve.return_value = None
 
-    module = type("Module", (), {"__file__": "/tmp/script.py"})()
     service = ScriptExecutionService(
         registry_getter=lambda: fake_registry,
-        resolve_script_for_url_fn=lambda url: module,
+        get_script_root_fn=lambda: Path("/scripts"),
     )
 
     expected = object()
@@ -854,3 +862,6 @@ def test_execute_url_falls_back_to_legacy_when_no_route_package() -> None:
     assert result is expected
     assert calls == [(db, "https://example.com", 5)]
     fake_registry.resolve.assert_called_once_with(7)
+    script_filter = script_query.filter.call_args.args[0]
+    assert getattr(script_filter.left, "key", None) == "script_path"
+    assert script_filter.right.value == "/scripts/domain/requests_baseline.py"

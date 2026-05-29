@@ -3,73 +3,7 @@ from unittest.mock import ANY, MagicMock, patch
 from fastapi.testclient import TestClient
 
 from webarchiver.api.app import create_app
-from webarchiver.api.routes_captures import capture_dependency_index, capture_manifest, execute_capture, export_capture_package, export_capture_revisit_candidate_profile, export_capture_wacz, export_capture_wacz_integrity_profile, export_capture_warc, get_capture, list_captures, payload_digest_index_key, preservation_event_log_record, render_capture
-
-
-
-
-
-
-def test_preservation_event_log_record_route_returns_removed_ledger_evidence() -> None:
-    db = MagicMock()
-    expected = {"profile": "premis-inspired-compact-preservation-event-log-removed-v1"}
-
-    with patch(
-        "webarchiver.api.routes_captures.record_capture_preservation_event",
-        return_value=expected,
-    ) as record:
-        result = preservation_event_log_record(
-            event_type="fixity_check",
-            event_outcome="success",
-            object_identifier="object-a",
-            event_detail_bucket="verified",
-            event_id="preservation-event:test-1",
-            object_digest="a" * 64,
-            payload_digest="a" * 64,
-            object_size_bytes=128,
-            linking_agent_identifier="agent-a",
-            linking_object_identifier="capture:get:7",
-            related_capture_kind="get",
-            related_capture_id=7,
-            artifact_kind="get",
-            artifact_id=11,
-            db=db,
-        )
-
-    assert result == expected
-    record.assert_called_once_with(
-        db,
-        event_type="fixity_check",
-        object_identifier="object-a",
-        event_outcome="success",
-        event_detail_bucket="verified",
-        event_id="preservation-event:test-1",
-        object_digest="a" * 64,
-        payload_digest="a" * 64,
-        object_size_bytes=128,
-        linking_agent_identifier="agent-a",
-        linking_object_identifier="capture:get:7",
-        related_capture_kind="get",
-        related_capture_id=7,
-        artifact_kind="get",
-        artifact_id=11,
-    )
-
-
-def test_preservation_event_log_record_route_rejects_invalid_inputs() -> None:
-    db = MagicMock()
-
-    with patch(
-        "webarchiver.api.routes_captures.record_capture_preservation_event",
-        side_effect=ValueError("object_identifier is required"),
-    ):
-        try:
-            preservation_event_log_record(event_type="fixity_check", object_identifier="", db=db)
-        except Exception as exc:
-            assert getattr(exc, "status_code", None) == 400
-            assert getattr(exc, "detail", None) == "object_identifier is required"
-            return
-    raise AssertionError("expected HTTPException")
+from webarchiver.api.routes_captures import capture_dependency_index, capture_manifest, execute_capture, export_capture_package, export_capture_revisit_candidate_profile, export_capture_wacz, export_capture_wacz_integrity_profile, export_capture_warc, get_capture, list_captures, payload_digest_index_key, render_capture
 
 
 def test_payload_digest_index_key_route_returns_compact_key_descriptor() -> None:
@@ -165,7 +99,7 @@ def test_revisit_candidate_profile_route_returns_404_when_capture_is_missing() -
             raise AssertionError("expected 404")
 
 
-def test_list_captures_returns_items_without_workspace_id() -> None:
+def test_list_captures_returns_items() -> None:
     get_item = type(
         "GetCaptureRow",
         (),
@@ -223,7 +157,7 @@ def test_list_captures_returns_items_without_workspace_id() -> None:
     ]
 
 
-def test_execute_capture_calls_service_without_workspace_id() -> None:
+def test_execute_capture_calls_service() -> None:
     db = MagicMock()
     expected = {"capture_id": 9}
 
@@ -257,7 +191,7 @@ def test_execute_capture_accepts_null_proxy_id_from_ui() -> None:
     mock_capture.assert_called_once_with(ANY, url="https://example.com")
 
 
-def test_get_capture_returns_payload_without_workspace_id() -> None:
+def test_get_capture_returns_payload() -> None:
     capture = type(
         "GetCaptureRow",
         (),
@@ -295,7 +229,7 @@ def test_get_capture_returns_payload_without_workspace_id() -> None:
     }
 
 
-def test_render_capture_calls_service_without_workspace_id() -> None:
+def test_render_capture_calls_service() -> None:
     db = MagicMock()
 
     with patch("webarchiver.api.routes_captures.service.render_capture", return_value="<html>ok</html>") as mock_render:
@@ -305,7 +239,7 @@ def test_render_capture_calls_service_without_workspace_id() -> None:
     mock_render.assert_called_once_with(db, capture_kind="get", capture_id=7)
 
 
-def test_capture_manifest_returns_page_manifest_without_workspace_id() -> None:
+def test_capture_manifest_returns_page_manifest() -> None:
     db = MagicMock()
     expected = {"capture": {"id": 7}, "artifacts": [], "replay": {"replay_ready": False}}
 
@@ -331,7 +265,7 @@ def test_capture_dependency_index_returns_replay_interpretation_without_full_exp
     mock_index.assert_called_once_with(db, capture_kind="get", capture_id=7)
 
 
-def test_export_capture_package_returns_manifest_package_without_workspace_id() -> None:
+def test_export_capture_package_returns_manifest_package() -> None:
     db = MagicMock()
     expected = {"package_kind": "capture_export", "manifest": {"capture": {"id": 7}}}
 

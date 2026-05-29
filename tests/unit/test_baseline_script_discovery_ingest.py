@@ -8,7 +8,7 @@ from unittest.mock import Mock
 
 from webarchiver.db.enums import TopicTermApprovalStatus
 from webarchiver.db.models import TopicFrontierState, TopicScorerVersion, TopicTermCandidate, Url
-from webarchiver.topic_profile import TopicProfile
+from webarchiver.scoring.topic_profile import TopicProfile
 
 _WORKTREE_ROOT = Path(__file__).resolve().parents[2]
 _SCRIPT_PATH = _WORKTREE_ROOT / "scripts" / "system" / "baseline_script_base.py"

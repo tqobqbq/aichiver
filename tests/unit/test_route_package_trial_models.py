@@ -41,7 +41,7 @@ def test_route_package_blocked_urls_table_contract() -> None:
         "released_at",
         "created_at",
     }
-    assert table.columns["status"].type.enums == ["blocked_trial_quota", "released", "fallback"]
+    assert table.columns["status"].type.enums == ["blocked_trial_quota", "released"]
     assert "ix_rp_blocked_urls_package_status" in {idx.name for idx in table.indexes}
     fk_targets = {str(fk.target_fullname) for fk in table.columns["package_id"].foreign_keys}
     assert "domain_route_packages.id" in fk_targets

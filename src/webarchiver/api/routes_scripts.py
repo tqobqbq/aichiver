@@ -43,10 +43,7 @@ def script_summary(script_id: int, db: Session = Depends(db_session)) -> dict[st
     script = db.query(CrawlerScript).filter(CrawlerScript.id == script_id).one_or_none()
     if script is None:
         raise HTTPException(status_code=404, detail="script not found")
-    router_map = governance_service.get_router_map()
-    mapped_domains = [domain for domain, target in router_map.items() if target.endswith(script.script_path.split('/scripts/', 1)[-1])]
     summary = governance_service.get_script_trial_summary(db, script_id)
-    summary["mapped_domains"] = mapped_domains
     summary["is_active"] = script.is_active
     return summary
 
@@ -74,7 +71,7 @@ def enable_script_ddl(script_id: int, db: Session = Depends(db_session)) -> dict
     if not governance_service.can_enable_real_ddl(db, script_id):
         raise HTTPException(status_code=409, detail="script has not passed trial gate")
     module = governance_service.load_script_module(script.script_path)
-    result = module.apply_schema(workspace_id=0, script_id=script_id)
+    result = module.apply_schema(script_id=script_id)
     return {"script_id": script_id, "ddl_enabled": True, "result": result}
 
 

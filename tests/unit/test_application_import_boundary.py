@@ -45,9 +45,7 @@ def test_api_route_modules_prefer_shared_api_runtime_and_readiness_uses_applicat
     assert "from webarchiver.api.runtime import" in scripts_route
     assert "archive_service" in scripts_route
     assert "script_governance_service" in scripts_route
-    assert "from webarchiver.api.runtime import router_service" in _read(
-        "src/webarchiver/api/routes_router.py"
-    )
+    assert not (ROOT / "src/webarchiver/api/routes_router.py").exists()
     assert "from webarchiver.api.runtime import review_dashboard_service" in _read(
         "src/webarchiver/api/routes_review_dashboard.py"
     )
@@ -65,7 +63,7 @@ def test_api_route_modules_prefer_shared_api_runtime_and_readiness_uses_applicat
     assert "generated_script_workflow" in generated_scripts_route
     assert "generated_script_file_service" in generated_scripts_route
     assert "from webarchiver.application.frontier import FrontierRunner" in _read(
-        "src/webarchiver/readiness.py"
+        "src/webarchiver/application/readiness.py"
     )
     assert not (ROOT / "src/webarchiver/api/routes_workspaces.py").exists()
 
@@ -133,5 +131,3 @@ def test_application_modules_do_not_import_root_compatibility_orchestration() ->
             assert forbidden_import not in source, (
                 f"{relative_path} should not import {forbidden_import}"
             )
-
-

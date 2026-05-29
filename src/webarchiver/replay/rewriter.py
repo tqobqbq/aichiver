@@ -2,7 +2,6 @@ from __future__ import annotations
 
 import json
 import re
-from html import escape
 from urllib.parse import quote, urljoin, urlsplit
 
 from selectolax.parser import HTMLParser

@@ -4,7 +4,7 @@ from typing import Any
 from urllib.parse import urlsplit
 
 from webarchiver.application import frontier_scorecard_metrics
-from webarchiver.frontier_strategy import DEFAULT_FRONTIER_STRATEGY, FrontierStrategyDescriptor
+from webarchiver.scheduler.frontier_strategy import DEFAULT_FRONTIER_STRATEGY, FrontierStrategyDescriptor
 from webarchiver.scheduler.url_identity import canonical_frontier_key
 
 

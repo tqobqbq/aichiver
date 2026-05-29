@@ -18,7 +18,7 @@ from webarchiver.db.models import (
     PostCapture,
     ScriptTrial,
 )
-from webarchiver.script_helpers import meets_trial_gate
+from webarchiver.script_runtime.helpers import meets_trial_gate
 from webarchiver.settings import DEFAULT_SECRET_KEY, Settings, get_settings
 
 _SCHEDULER_STATUSES = ("queued", "blocked", "retry", "revisit")

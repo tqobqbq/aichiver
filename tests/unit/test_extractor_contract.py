@@ -1,8 +1,8 @@
 import pytest
 
 from webarchiver.extract import schemas as extract_schemas
-from webarchiver.extract.runtime import ExtractorRuntime
-from webarchiver.extract.schemas import ExtractorScriptContract
+from webarchiver.extract.runtime import ScriptValidationRuntime
+from webarchiver.extract.schemas import ScriptContract
 
 
 def _schema_classes():
@@ -13,9 +13,9 @@ def _schema_classes():
     return extraction_field, extraction_schema
 
 
-def test_extractor_contract_uses_fill_rate() -> None:
-    runtime = ExtractorRuntime()
-    contract = ExtractorScriptContract(
+def test_script_contract_uses_fill_rate() -> None:
+    runtime = ScriptValidationRuntime()
+    contract = ScriptContract(
         script_source="def extract(page):\n    return {'title': page.get('title')}\n",
         key_fields=["title", "author"],
         record_type="article",
@@ -55,8 +55,8 @@ def test_extraction_schema_rejects_duplicate_fields_and_unknown_key_fields() -> 
 
 def test_script_contract_uses_extraction_schema_key_fields_for_fill_rate() -> None:
     ExtractionField, ExtractionSchema = _schema_classes()
-    runtime = ExtractorRuntime()
-    contract = ExtractorScriptContract(
+    runtime = ScriptValidationRuntime()
+    contract = ScriptContract(
         script_source="def extract(page):\n    return {'title': page.get('title')}\n",
         extraction_schema=ExtractionSchema(
             record_type="article",

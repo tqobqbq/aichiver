@@ -42,9 +42,12 @@ WebArchiver 当前目标不是“把所有抓取逻辑收进平台”，而是�
 - `archive_service.py`
 - `script_execution.py`
 - `frontier.py`
+- `readiness.py`
 - `generated_workflow.py`
 - `script_generation.py`
 - `storage_lifecycle.py`
+- `topic_learning.py`
+- `topic_review.py`
 
 ### `src/webarchiver/api/`
 
@@ -63,6 +66,7 @@ FastAPI 的 HTTP 边界。这里负责：
 
 - ORM 模型
 - 枚举
+- codebook lookup helper
 - session
 - bootstrap
 
@@ -95,8 +99,11 @@ trial 包的 restricted subprocess runtime，负责：
 共享 crawl policy 原语，负责：
 
 - frontier heuristics
+- frontier strategy descriptors
+- domain identity helpers
 - cooldown / retry / revisit
 - robots
+- sitemap parsing and URL identity helpers
 - recrawl helpers
 
 平台共享调度属于这里，领域特有抓取策略仍属于 trusted package。
@@ -107,9 +114,20 @@ trial 包的 restricted subprocess runtime，负责：
 
 - `link_features.py` — 链接特征提取
 - `link_scorer.py` — 链接评分
+- `topic_profile.py` — topic profile config model / loader
+- `topic_terms.py` — topic term normalization / matching
 - `page_value.py` — 页面价值评估
 
 后续 frontier 增强时，这一目录的评分信号可能扩展为 frontier decision scorer。
+
+### `src/webarchiver/graph/`
+
+Topic frontier 的 link graph 构件：
+
+- `topic_link_edges.py` — compact edge stream, graph feature snapshot, host/domain graph profiles
+- `topic_link_observations.py` — topic link observation writes and edge upsert/update
+
+它属于 pillar-2 的 topic frontier learning 边界，不应作为根级 helper 扩散。
 
 ### `src/webarchiver/capture/`、`src/webarchiver/parsing/`、`src/webarchiver/storage/`
 
@@ -118,6 +136,7 @@ trial 包的 restricted subprocess runtime，负责：
 - transport 和 normalize
 - HTML / links / metadata / comments 等解析
 - local / s3 artifact backend
+- `storage/shared.py` — script-facing URL/domain upsert, content-addressed GET/POST artifact storage, pending network response body encoding/decoding
 
 这些目录应保持为可复用构件层，而不是新编排层。
 
@@ -126,6 +145,7 @@ trial 包的 restricted subprocess runtime，负责：
 AI 分析与脚本生成支持代码。新命名方向以脚本生成为主：
 
 - `domain_analysis.py`
+- `generated_policy.py`
 - `script_generator.py`
 - `providers/`
 
@@ -137,6 +157,7 @@ AI 分析与脚本生成支持代码。新命名方向以脚本生成为主：
 
 - search / indexing（`capture_search_documents` 持久搜索文档由 `search-reindex` 重建，覆盖 GET/POST capture 与 `site_payload` useful payload）
 - extract / validate / rollback
+- `extract/readable_text.py` — archive/search fallback readable text extraction, readability signal, useful-text signature and template-noise metadata
 
 它们是特性包，不应演化成第二套编排层。
 
@@ -160,31 +181,38 @@ AI 分析与脚本生成支持代码。新命名方向以脚本生成为主：
 
 - `extension_ingest.py`
 
+### `src/webarchiver/script_runtime/`
+
+动态脚本运行契约的源代码边界：
+
+- `loader.py` — script root resolution and Python module loading
+- `context.py` — `ScriptContext` platform helper surface exposed to trusted scripts
+- `helpers.py` — script trial metadata, review, DDL gate and codebook helpers
+- `templates.py` — generated script template rendering/writing
+- `capabilities.py` — runtime capability vocabulary and browser escalation policy for generated/trusted script execution
+
+动态脚本文件本身仍位于仓库根部 `scripts/`，不要把 domain/generated package 代码回迁到 `src/`。
+
 ### `src/webarchiver/web/`
 
 轻量 Web 静态资源目录，包含模板和 CSS/JS，用于根路由的简单 HTML 页面。不是当前架构的核心边界。
 
 ### 根级 `src/webarchiver/*.py`
 
-根级模块里同时存在四类内容：
+根级模块里仍存在几类内容：
 
-- 仍然合理的公共模块，例如 `settings.py`、`paths.py`、`codebooks.py`
-- 渲染与证据解释层，例如 `render_context.py`、`render_interpretation.py`
-- 脚本治理与信任层，例如 `governance.py`
-- 兼容 facade，例如 `service.py`、`frontier_runner.py`、`generated_workflow.py`、`script_service.py`、`script_generation.py`；仓库内部新代码和主要行为测试应默认使用 `application/` 入口
-- 历史方向残留，例如 `router_admin.py`
-- 支持性模块，例如 `domain_stats.py`、`domains.py`、`readiness.py`、`shared_storage.py`、`scripts_bridge.py`、`security.py`
+- 仍然合理的公共模块，例如 `settings.py`、`paths.py`
 
-新代码应尽量避免继续扩大这一层。`application/` 已经是规范边界；根级仍保留兼容或历史模块，但不应再作为新编排实现入口。
+新代码应尽量避免继续扩大这一层。`application/` 已经是规范编排边界；根级 orchestration facade 已删除，剩余根级模块必须有明确领域职责。调度预算 helper 与 domain identity 位于 `src/webarchiver/scheduler/`，render context / interpretation 位于 `src/webarchiver/replay/`，script loader/context/helper/template/capability policy 位于 `src/webarchiver/script_runtime/`，readiness snapshot 位于 `src/webarchiver/application/`，都不是根级模块。
 
 ### `scripts/`
 
 动态脚本运行目录。当前子目录包括：
 
 - `scripts/domain/`：基线和手写脚本
-- `scripts/generated/`：AI 生成脚本
+- `scripts/generated/`：AI 生成脚本的本机输出目录（仓库只保留 `__init__.py`，生成的 `.py` 不入库）
 - `scripts/system/`：脚本共享基类和契约
-- `scripts/<folder_id>/`：受治理 route package 目录，包含轻量 `manifest.json` 与 `router.py`
+- `scripts/<folder_id>/`：本机生成/创建的受治理 route package 目录，包含轻量 `manifest.json` 与 `router.py`；仓库不再提交示例 folder-id package
 
 动态加载脚本应继续留在这里，而不是回迁到 `src/`。
 
@@ -225,9 +253,11 @@ AI 分析与脚本生成支持代码。新命名方向以脚本生成为主：
 
 ### 动态脚本契约入口
 
-- `src/webarchiver/script_loader.py`
-- `src/webarchiver/script_context.py`
-- `src/webarchiver/script_helpers.py`
+- `src/webarchiver/script_runtime/loader.py`
+- `src/webarchiver/script_runtime/context.py`
+- `src/webarchiver/script_runtime/helpers.py`
+- `src/webarchiver/script_runtime/templates.py`
+- `src/webarchiver/script_runtime/capabilities.py`
 - `scripts/system/script_contract.py`
 - `scripts/system/baseline_script_base.py`
 - `scripts/system/post_script_base.py`
@@ -236,7 +266,7 @@ AI 分析与脚本生成支持代码。新命名方向以脚本生成为主：
 
 ### 1. 根级模块仍然偏平
 
-`application/` 已经是规范边界；根级仍保留兼容或历史模块，但不应再作为新编排实现入口。
+`application/` 已经是规范编排边界；根级 orchestration facade 已删除，剩余根级模块应继续按职责迁移或裁剪。
 
 ### 2. 旧 router 流与 governed route package 流并存
 

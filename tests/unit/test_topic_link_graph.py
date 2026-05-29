@@ -8,7 +8,6 @@ from webarchiver.graph.topic_link_edges import (
     build_topic_graph_feature_snapshot,
     build_topic_graph_host_domain_feature_profile,
     build_topic_link_arc_stream,
-    topic_link_graph_compression_capacity_plan,
 )
 
 
@@ -336,5 +335,4 @@ def _edge(
         source_url=source_url,
         target_url=target_url,
     )
-
 

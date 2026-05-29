@@ -28,7 +28,7 @@
 - 新编排优先落到 `src/webarchiver/application/`
 - 新治理逻辑优先落到 `src/webarchiver/route_packages/`
 - route package trial 是当前默认受治理路径
-- 对未纳入治理选择的域名，允许保留外部 router 回退
+- 对未纳入治理选择的域名，使用已注册的 requests baseline；顶层 `scripts/router.py` 已删除
 
 ## 非协商约束
 
@@ -78,14 +78,14 @@
 目标：
 
 - `application/` 真正成为新编排代码入口
-- 根级兼容模块进一步变薄
+- 根级 orchestration facade 删除，`application/__init__.py` 也不保留包级 Python import 兼容 re-export
 - API route 不再各自构建 service
 - 清理死代码和空别名模块
 
 交付物：
 
-- `ArchiveService`、`ScriptExecutionService`、`FrontierRunner`、`GeneratedScriptWorkflow` 通过 application 导入
-- 根级 wrapper 只保留兼容责任
+- `ArchiveService`、`ScriptExecutionService`、`FrontierRunner`、`GeneratedScriptWorkflow` 从具体 `application.*` 模块导入
+- 不再新增根级 wrapper；剩余根级模块必须有明确领域职责
 - route handler 共享 `api/runtime.py`（当前 `api/runtime.py` 已组装 archive、generated workflow、generated script file、route package、router、review dashboard、search、script governance、脚本模板等共享对象）
 - 已删除 `persistence.py`（空占位）、`config.py`（空别名）
 - 已删除 `scripts/system/shared_storage.py`（旧版死代码）
@@ -95,14 +95,14 @@
 目标：
 
 - route package control plane 成为默认主路径
-- 旧 `scripts/router.py` 明确退化为兼容回退
+- 无 governed selection 时固定走已注册 requests baseline
 
 交付物：
 
 - 更清晰的 active / trial selection 规则
-- 更清晰的 fallback 规则
+- 更清晰的 baseline 默认执行规则
 - operator 能看到 trial、promotion、rejection、rollback 的完整操作路径
-- `POST /api/router/register` 端点已移除，路由注册统一走 route-packages API
+- `/api/router` 和 `POST /api/router/register` 端点已移除，路由治理统一走 route-packages API
 
 ### 阶段 4：收敛数据模型现实差异
 

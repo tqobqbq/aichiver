@@ -3,7 +3,6 @@ from __future__ import annotations
 from datetime import UTC, datetime
 import hashlib
 import json
-import math
 from io import BytesIO
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
@@ -14,86 +13,8 @@ from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.orm import sessionmaker
 import pytest
 
-from webarchiver.application.capture_manifest import build_capture_dependency_index, build_capture_export_package, build_capture_manifest, build_capture_wacz, build_capture_warc, capture_payload_digest_index_key, capture_revisit_candidate_profile, capture_wacz_integrity_profile, record_capture_preservation_event
-from webarchiver.db.models import GetArtifact, GetCapture, PostArtifact, PostCapture
-
-
-
-
-
-
-def test_record_capture_preservation_event_returns_removed_ledger_evidence_without_write() -> None:
-    db = MagicMock()
-    object_identifier = "https://example.com/raw/page.html"
-    agent_identifier = "operator@example.com"
-    digest = "a" * 64
-    event_time = datetime(2026, 5, 24, 12, 0, tzinfo=UTC)
-
-    result = record_capture_preservation_event(
-        db,
-        event_type="fixity_check",
-        event_outcome="success",
-        object_identifier=object_identifier,
-        event_detail_bucket="verified",
-        event_id="preservation-event:test-1",
-        event_time=event_time,
-        object_digest=f"sha256:{digest}",
-        payload_digest=digest,
-        object_size_bytes=1025,
-        linking_agent_identifier=agent_identifier,
-        linking_object_identifier="capture:get:7",
-        related_capture_kind="get",
-        related_capture_id=7,
-        artifact_kind="get",
-        artifact_id=11,
-    )
-
-    db.add.assert_not_called()
-    db.commit.assert_not_called()
-    db.refresh.assert_not_called()
-    assert result["profile"] == "premis-inspired-compact-preservation-event-log-removed-v1"
-    assert result["source"] == "removed_preservation_event_log"
-    assert result["event_key"].startswith("preservation-event:")
-    assert result["preservation_event_id"] == "preservation-event:test-1"
-    assert result["event_day"] == "2026-05-24"
-    assert result["event_type"] == "fixity_check"
-    assert result["event_outcome"] == "success"
-    assert result["event_detail_bucket"] == "verified"
-    assert result["object_identifier_hash_prefix"] == hashlib.sha256(object_identifier.encode("utf-8")).hexdigest()[:16]
-    assert result["object_digest_prefix"] == digest[:16]
-    assert result["payload_digest_prefix"] == digest[:16]
-    assert result["object_size_bucket"] == "2KiB"
-    assert result["linking_agent_identifier_hash_prefix"] == hashlib.sha256(agent_identifier.encode("utf-8")).hexdigest()[:16]
-    assert result["related_capture_kind"] == "get"
-    assert result["related_capture_id"] == 7
-    assert result["artifact_kind"] == "get"
-    assert result["artifact_id"] == 11
-    assert result["event_json"]["raw_object_identifier_persisted"] is False
-    assert result["event_json"]["payload_bytes_persisted"] is False
-    assert result["removed_ledger_table_query"] is False
-    assert result["event_log_write_skipped"] is True
-    assert result["event_log_policy"]["append_only"] is False
-    assert result["event_log_policy"]["object_identifier_stored_as_hash"] is True
-    assert "preservation_event_log_removed_from_final_schema" in result["limitations"]
-    serialized = json.dumps(result, sort_keys=True)
-    assert object_identifier not in serialized
-    assert agent_identifier not in serialized
-    assert "raw/page.html" not in serialized
-
-
-def test_record_capture_preservation_event_rejects_invalid_input_without_write() -> None:
-    db = MagicMock()
-
-    with pytest.raises(ValueError, match="event_outcome must be one of"):
-        record_capture_preservation_event(
-            db,
-            event_type="fixity_check",
-            event_outcome="maybe",
-            object_identifier="object-a",
-        )
-
-    db.add.assert_not_called()
-    db.commit.assert_not_called()
+from webarchiver.application.capture_manifest import build_capture_dependency_index, build_capture_export_package, build_capture_manifest, build_capture_wacz, build_capture_warc, capture_payload_digest_index_key, capture_revisit_candidate_profile, capture_wacz_integrity_profile
+from webarchiver.db.models import GetArtifact, GetCapture, PostCapture
 
 
 def test_capture_revisit_candidate_profile_prefers_persisted_digest_index() -> None:

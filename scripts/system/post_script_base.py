@@ -9,22 +9,21 @@ from selectolax.parser import HTMLParser
 from webarchiver.db.enums import CaptureStatus, TriggerType
 from webarchiver.db.models import GetArtifact, PostCapture
 from webarchiver.db.session import SessionLocal
-from webarchiver.domain_stats import record_domain_success
-from webarchiver.script_context import ScriptContext
+from webarchiver.scheduler.domain_budget import record_domain_success
+from webarchiver.script_runtime.context import ScriptContext
 
 
 class PostBaselineCrawlerScript:
     script_tables = ["post_baseline_records"]
 
-    def simulate_schema(self, workspace_id: int, script_id: int) -> dict:
-        _ = workspace_id
+    def simulate_schema(self, script_id: int) -> dict:
         _ = script_id
         return {"mode": "simulate", "tables": self.script_tables, "status": "ok"}
 
-    def apply_schema(self, workspace_id: int, script_id: int) -> dict:
+    def apply_schema(self, script_id: int) -> dict:
         db = SessionLocal()
         try:
-            ctx = ScriptContext(db=db, workspace_id=workspace_id, script_id=script_id)
+            ctx = ScriptContext(db=db, script_id=script_id)
             return {
                 "mode": "apply",
                 "status": "allowed" if ctx.can_enable_real_ddl() else "pending-trials-or-review",
@@ -38,10 +37,10 @@ class PostBaselineCrawlerScript:
         request_content_type = kwargs.get("request_content_type") or "application/x-www-form-urlencoded"
         return request_body, request_content_type
 
-    def capture_url(self, workspace_id: int, script_id: int, url: str, **kwargs) -> dict:
+    def capture_url(self, script_id: int, url: str, **kwargs) -> dict:
         db = SessionLocal()
         try:
-            ctx = ScriptContext(db=db, workspace_id=workspace_id, script_id=script_id)
+            ctx = ScriptContext(db=db, script_id=script_id)
             request_body, request_content_type = self.build_request(url, **kwargs)
             request_url_row = ctx.get_or_create_url(url, method_name="post")
             with httpx.Client(follow_redirects=True) as client:
@@ -89,8 +88,7 @@ class PostBaselineCrawlerScript:
         finally:
             db.close()
 
-    def analyze_html(self, workspace_id: int, script_id: int, capture_kind: str, capture_id: int) -> dict:
-        _ = workspace_id
+    def analyze_html(self, script_id: int, capture_kind: str, capture_id: int) -> dict:
         _ = script_id
         return {"capture_kind": capture_kind, "capture_id": capture_id, "status": "stored"}
 

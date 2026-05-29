@@ -3,7 +3,7 @@
 以下问题仍值得在后续实现前确认，它们会直接影响实现顺序或接口边界：
 
 - ~~身份与工作区模型是要尽快补齐 ORM 与 API，还是暂时继续以迁移存在为主、产品面延后？~~ 已决策：移除身份与工作区模型，项目不需要多用户多工作区
-- ~~历史 `script_routes` 方向是保留为兼容桥接，还是明确退休？~~ 已决策：明确退休，保留 `scripts/router.py` 作为兼容回退，route package selection 作为治理主路径
+- ~~历史 `script_routes` 方向是保留为兼容桥接，还是明确退休？~~ 已决策：明确退休，route package selection 作为治理主路径；没有治理选择时使用已注册 requests baseline，顶层 `scripts/router.py` 已删除
 - ~~`sites`、`sessions`、`search` 这些轻量挂载面在近阶段要补成真实产品面，还是继续保持占位？~~ 已决策：`search` 保留并连接真实查询服务；`sites`、`sessions` 空占位 API 先删除，待真实产品面再引入
 - ~~route package 的 package manifest 是否要尽快显式化，而不是继续主要依赖 hook 约定？~~ 已决策：先采用轻量 `scripts/<folder_id>/manifest.json` 元数据契约，只声明 package kind、folder id、`router.py` entrypoint 和 `route_url` capability；暂不引入完整 reviewed route-rule 对象
 - ~~operator bootstrap 是否需要正式 CLI 或挂载 API，而不是只存在内部 service 能力？~~ 已决策：先提供 `python3 -m webarchiver.main bootstrap` CLI
@@ -15,7 +15,7 @@
 - ~~`shared_storage.py` 的 `workspace_id` 引用~~：旧版 `scripts/system/shared_storage.py` 已删除
 - ~~`DomainRoutePackage` 状态值命名~~：已决策并落地，代码已引入 `validated` 和 `rolled_back`
 - ~~`search/service.py` 引用不存在的 `error_message` 列~~：已修复，搜索改用实际存在的 capture / URL 状态字段
-- ~~`POST /api/router/register` 端点~~：已移除；路由注册统一走 `route-packages` API
+- ~~`/api/router` 与 `POST /api/router/register` 端点~~：已移除；路由治理统一走 `route-packages` API
 - ~~`persistence.py`、`config.py` 等空/别名模块~~：已清理删除
 
 ## 2026-05-16 外部项目对照后已确认的问题

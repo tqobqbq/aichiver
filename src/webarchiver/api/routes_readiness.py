@@ -4,7 +4,7 @@ from fastapi import APIRouter, Depends
 from sqlalchemy.orm import Session
 
 from webarchiver.api.deps import db_session
-from webarchiver.readiness import build_readiness_snapshot
+from webarchiver.application.readiness import build_readiness_snapshot
 
 router = APIRouter(prefix="/api/readiness", tags=["readiness"])
 

@@ -7,3 +7,5 @@ extension/
 .env
 .env.local
 src/webarchiver.egg-info/
+scripts/generated/*.py
+!scripts/generated/__init__.py

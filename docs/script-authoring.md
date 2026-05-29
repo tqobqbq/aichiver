@@ -17,10 +17,10 @@ trial route package 在信任边界上是例外：worker 会在受限 trial 数�
 
 当前文档契约要求脚本至少暴露：
 
-- `simulate_schema(workspace_id, script_id)`
-- `apply_schema(workspace_id, script_id)`
-- `capture_url(workspace_id, script_id, url, **kwargs)`
-- `analyze_html(workspace_id, script_id, capture_kind, capture_id)`
+- `simulate_schema(script_id)`
+- `apply_schema(script_id)`
+- `capture_url(script_id, url, **kwargs)`
+- `analyze_html(script_id, capture_kind, capture_id)`
 - `render_view(capture_id)`
 
 当前运行时仍然主要依赖 hook 名称约定，因此新增 hook 时必须同步修改文档、模板、helper 和测试。
@@ -54,10 +54,6 @@ review 阶段会校验：
 
 `router.py` 仍需导出可调用的 `route_url(url)`。轻量 manifest 的目的只是让包元数据可审计、可 diff，并避免继续完全依赖隐式文件约定。
 
-### `workspace_id` 参数
-
-`workspace_id` 在所有调用点均硬编码为 `0`。项目不需要多工作区隔离，该参数保留仅为接口签名稳定性，脚本作者可以忽略它。
-
 ### `analyze_html` hook
 
 `analyze_html` 用于对已抓取页面进行批量分析。平台在爬取到大量同域名 URL 时触发此 hook，对已存储的 capture 进行结构化分析（例如识别列表页与详情页的关系、提取重复模板特征、评估页面价值）。脚本作者应实现此 hook 以支持域名级别的批量分析能力。
@@ -85,6 +81,7 @@ Selector choices should be treated as reviewable artifacts, not disposable strin
 - 真实 DDL 只在满足以下条件后开放：
   - 至少 10 次成功且自验证通过的 trial
   - 存在人工审核元数据
+- route package trial 写入必须留在隔离 trial schema；正式 DDL 继续通过 `apply_schema()` 和治理 API 执行
 
 应优先使用平台提供的受控 helper，而不是自行拼装 DDL gate 逻辑。
 
@@ -104,7 +101,7 @@ Selector choices should be treated as reviewable artifacts, not disposable strin
 - GET artifact 持久化（`store_get_artifact`）
 - POST artifact 持久化（`store_post_artifact`）
 
-注意：`ScriptContext` 的 domain/URL/artifact 方法底层调用 `src/webarchiver/shared_storage.py`。
+注意：`ScriptContext` 的 domain/URL/artifact 方法底层调用 `src/webarchiver/storage/shared.py`。
 
 ## Trial 与 Trusted 的能力边界
 
@@ -151,7 +148,7 @@ Reviewed and promoted packages 会走正常 trusted execution path，而不再�
 
 当前模板生成入口在：
 
-- `src/webarchiver/script_templates.py`
+- `src/webarchiver/script_runtime/templates.py`
 
 模板应优先体现：
 

@@ -66,11 +66,9 @@ make replay-capture KIND=get ID=11 OUTPUT=.artifacts/zentan-replay.html
 ArchiveService.capture_url(db, url)        (application/archive_service.py:87)
   └─ ScriptExecutionService.execute_url    (application/script_execution.py:101)
      ├─ 1. apex 命中 route_packages → governed route + trial 流程
-     └─ 2. fallback → script_loader.resolve_script_for_url(url)
-        └─ scripts/router.py route_url(url)
-           └─ scripts/domain/requests_baseline.py
-              └─ webarchiver.capture.requests_capture.fetch_url(url)
-                 └─ httpx GET → CaptureResult{raw_bytes, status_code, headers, html?}
+     └─ 2. 无 governed selection → 已注册 scripts/domain/requests_baseline.py
+        └─ webarchiver.capture.requests_capture.fetch_url(url)
+           └─ httpx GET → CaptureResult{raw_bytes, status_code, headers, html?}
         ↓
    BaselineCrawlerScript.capture_url
       ├─ 写 urls / apex_domains / full_domains
@@ -82,7 +80,7 @@ ArchiveService.capture_url(db, url)        (application/archive_service.py:87)
 
 ## Charset detection（G1 内引入）
 
-之前 `webarchiver.render_interpretation.build_render_context` 只尝试 UTF-8 解
+之前 `webarchiver.replay.render_interpretation.build_render_context` 只尝试 UTF-8 解
 码。日文 fc2 站点几乎都是 Shift_JIS，会触发 fallback stub "utf-8 decode failed"，
 导致 replay 看到的是空壳。
 
@@ -118,8 +116,8 @@ ArchiveService.capture_url(db, url)        (application/archive_service.py:87)
 - 浏览器扩展提交路径（`web/extension/`）没有重新接通；G1 限于 CLI/HTTP 主链路。
 - POST 表单/认证抓取走 `domain/post_baseline.py`，G1 用的是 requests baseline。
 - Playwright 渲染路径（需要 JS 的页面）需 `playwright install chromium`，已经装
-  好，但默认路由用的是 requests；要切到 Playwright 需在 `scripts/router.py` 显式
-  把该 apex 映射到 `playwright_baseline.py`。
+  好；无治理选择的默认执行固定使用已注册 requests baseline。要切到 Playwright，
+  应通过 route package 治理路径让该 apex 选择 Playwright 脚本。
 - route package 治理路径仍按 `application/script_execution.py:101` 的逻辑工作，
   G1 没有改动。
 

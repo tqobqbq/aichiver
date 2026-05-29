@@ -1,13 +1,10 @@
-import hashlib
-import json
 from datetime import UTC, datetime
 from types import SimpleNamespace
 
-from sqlalchemy import create_engine, text
-from sqlalchemy.orm import sessionmaker
+from sqlalchemy import text
 
 from webarchiver.db.models import CaptureSearchDocument, GeneratedSiteCrawlerPayload, GetArtifact, GetCapture, PostCapture, TopicFrontierState, Url
-from webarchiver.readable_text import READABLE_TEXT_EXTRACTION_DESCRIPTOR
+from webarchiver.extract.readable_text import READABLE_TEXT_EXTRACTION_DESCRIPTOR
 from webarchiver.search.indexing import build_search_document
 
 

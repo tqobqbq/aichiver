@@ -6,7 +6,7 @@ from sqlalchemy.orm import Session
 
 from webarchiver.db.enums import ScriptStatus
 from webarchiver.db.models import CrawlerScript
-from webarchiver.generated_policy import (
+from webarchiver.ai.generated_policy import (
     ALLOWED_GENERATED_TRANSPORTS,
     build_generated_capability_policy,
     validate_generated_script_name,
@@ -14,7 +14,7 @@ from webarchiver.generated_policy import (
     validate_generated_transport,
 )
 from webarchiver.paths import DEFAULT_GENERATED_SCRIPTS_DIR
-from webarchiver.script_templates import write_script_template
+from webarchiver.script_runtime.templates import write_script_template
 from webarchiver.settings import get_settings
 
 

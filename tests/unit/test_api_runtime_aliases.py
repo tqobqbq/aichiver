@@ -1,5 +1,3 @@
-from pathlib import Path
-
 from webarchiver.api import runtime
 from webarchiver.api import (
     routes_captures,
@@ -9,14 +7,10 @@ from webarchiver.api import (
     routes_overview,
     routes_review_dashboard,
     routes_route_packages,
-    routes_router,
     routes_script_templates,
     routes_scripts,
     routes_search,
 )
-
-
-ROOT = Path(__file__).resolve().parents[2]
 
 
 def test_route_modules_share_api_runtime_archive_service() -> None:
@@ -28,30 +22,8 @@ def test_route_modules_share_api_runtime_archive_service() -> None:
     assert routes_scripts.governance_service is runtime.script_governance_service
 
 
-def test_frontier_runner_from_env_disables_runtime_projection_fallback_by_default(
-    monkeypatch,
-) -> None:
-    monkeypatch.delenv(
-        "WEBARCHIVER_FRONTIER_RUN_NEXT_ALLOW_RUNTIME_PROJECTION_FALLBACK",
-        raising=False,
-    )
-
-    runner = runtime._frontier_runner_from_env()
-
-    assert runner.allow_runtime_projection_fallback is False
-
-
-def test_frontier_runner_from_env_can_enable_runtime_projection_fallback_for_legacy_compatibility(
-    monkeypatch,
-) -> None:
-    monkeypatch.setenv(
-        "WEBARCHIVER_FRONTIER_RUN_NEXT_ALLOW_RUNTIME_PROJECTION_FALLBACK",
-        "true",
-    )
-
-    runner = runtime._frontier_runner_from_env()
-
-    assert runner.allow_runtime_projection_fallback is True
+def test_frontier_runner_factory_builds_runtime_frontier_runner() -> None:
+    assert isinstance(runtime._frontier_runner_from_env(), runtime.FrontierRunner)
 
 
 def test_generated_scripts_route_shares_api_runtime_workflow() -> None:
@@ -76,13 +48,5 @@ def test_route_packages_route_shares_api_runtime_route_package_service() -> None
     assert routes_route_packages.service is runtime.route_package_service
 
 
-def test_router_route_shares_api_runtime_router_service() -> None:
-    assert routes_router.service is runtime.router_service
-
-
 def test_review_dashboard_route_shares_api_runtime_review_dashboard_service() -> None:
     assert routes_review_dashboard.service is runtime.review_dashboard_service
-
-
-def test_workspace_route_module_is_removed() -> None:
-    assert not (ROOT / "src/webarchiver/api/routes_workspaces.py").exists()

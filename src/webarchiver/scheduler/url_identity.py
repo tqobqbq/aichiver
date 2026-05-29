@@ -586,10 +586,13 @@ def frontier_worker_lease_plan(
             "heartbeat_history_persisted_in_hot_row": False,
         },
         "per_attempt_claim_boundary": {
-            "table": None,
             "purpose": "url_attempt_visibility_and_result_commit_evidence_embedded_in_attempts_and_ready_queue_claims",
-            "removed_table": "frontier_leases",
-            "not_replaced_by_worker_lease": True,
+            "current_sources": [
+                "frontier_ready_queue.row_key_json.claim",
+                "frontier_attempts.claim_marker_id",
+                "frontier_result_commits.claim_marker_id",
+            ],
+            "worker_lease_scope": "worker_liveness_only",
         },
         "reclaim_model": {
             "expired_worker_generation_action": "scan_owned_ready_rows_then_validate_attempt_claim_markers",

@@ -7,7 +7,7 @@ from unittest.mock import MagicMock, patch
 
 import pytest
 
-import webarchiver.readiness as readiness
+import webarchiver.application.readiness as readiness
 from webarchiver.api.routes_readiness import get_readiness
 from webarchiver.ai.codex_config import CodexAIConfig, CodexAIConfigError
 from webarchiver.db.enums import ScriptStatus
@@ -20,8 +20,8 @@ from webarchiver.db.models import (
     PostCapture,
     ScriptTrial,
 )
-from webarchiver.readiness import build_readiness_snapshot
-from webarchiver.script_helpers import TRIAL_SUCCESS_THRESHOLD
+from webarchiver.application.readiness import build_readiness_snapshot
+from webarchiver.script_runtime.helpers import TRIAL_SUCCESS_THRESHOLD
 from webarchiver.settings import Settings
 
 
@@ -115,10 +115,10 @@ def test_build_readiness_snapshot_returns_full_ready_payload_contract() -> None:
     stub_governance_queries(db)
 
     with patch(
-        "webarchiver.readiness.FrontierRunner.project_frontier",
+        "webarchiver.application.readiness.FrontierRunner.project_frontier",
         return_value=projected_items,
     ) as mock_project_frontier, patch(
-        "webarchiver.readiness.build_ai_provider_status",
+        "webarchiver.application.readiness.build_ai_provider_status",
         return_value={
             "status": "configured",
             "model": "gpt-5.5",
@@ -279,10 +279,10 @@ def test_build_readiness_snapshot_aggregates_scheduler_projection() -> None:
     stub_governance_queries(db)
 
     with patch(
-        "webarchiver.readiness.FrontierRunner.project_frontier",
+        "webarchiver.application.readiness.FrontierRunner.project_frontier",
         return_value=projected_items,
     ) as mock_project_frontier, patch(
-        "webarchiver.readiness.build_ai_provider_status",
+        "webarchiver.application.readiness.build_ai_provider_status",
         return_value={
             "status": "configured",
             "model": "gpt-5.5",
@@ -410,7 +410,7 @@ def test_build_readiness_snapshot_counts_unique_active_cooldown_domains() -> Non
     stub_governance_queries(db)
 
     with patch(
-        "webarchiver.readiness.FrontierRunner.project_frontier",
+        "webarchiver.application.readiness.FrontierRunner.project_frontier",
         return_value=projected_items,
     ):
         snapshot = build_readiness_snapshot(
@@ -437,7 +437,7 @@ def test_build_readiness_snapshot_exposes_stale_claimed_ready_queue_count() -> N
     )
 
     with patch(
-        "webarchiver.readiness.FrontierRunner.project_frontier",
+        "webarchiver.application.readiness.FrontierRunner.project_frontier",
         return_value=[],
     ):
         snapshot = build_readiness_snapshot(
@@ -454,10 +454,10 @@ def test_build_readiness_snapshot_requires_non_default_production_secret_without
     stub_governance_queries(db)
 
     with patch(
-        "webarchiver.readiness.FrontierRunner.project_frontier",
+        "webarchiver.application.readiness.FrontierRunner.project_frontier",
         return_value=[],
     ), patch(
-        "webarchiver.readiness.build_ai_provider_status",
+        "webarchiver.application.readiness.build_ai_provider_status",
         return_value={
             "status": "configured",
             "model": "gpt-5.5",
@@ -488,10 +488,10 @@ def test_build_readiness_snapshot_rejects_documented_placeholder_secret() -> Non
     stub_governance_queries(db)
 
     with patch(
-        "webarchiver.readiness.FrontierRunner.project_frontier",
+        "webarchiver.application.readiness.FrontierRunner.project_frontier",
         return_value=[],
     ), patch(
-        "webarchiver.readiness.build_ai_provider_status",
+        "webarchiver.application.readiness.build_ai_provider_status",
         return_value={
             "status": "configured",
             "model": "gpt-5.5",
@@ -518,10 +518,10 @@ def test_build_readiness_snapshot_local_mode_does_not_block_on_secret_or_ai_prov
     stub_governance_queries(db)
 
     with patch(
-        "webarchiver.readiness.FrontierRunner.project_frontier",
+        "webarchiver.application.readiness.FrontierRunner.project_frontier",
         return_value=[],
     ), patch(
-        "webarchiver.readiness.build_ai_provider_status",
+        "webarchiver.application.readiness.build_ai_provider_status",
         return_value={
             "status": "not_configured",
             "error": "missing provider",
@@ -546,7 +546,7 @@ def test_build_readiness_snapshot_exposes_search_index_document_count() -> None:
     stub_governance_queries(db, search_document_count=4)
 
     with patch(
-        "webarchiver.readiness.FrontierRunner.project_frontier",
+        "webarchiver.application.readiness.FrontierRunner.project_frontier",
         return_value=[],
     ):
         snapshot = build_readiness_snapshot(db)
@@ -566,7 +566,7 @@ def test_build_readiness_snapshot_exposes_search_index_backlog_count() -> None:
     stub_governance_queries(db, search_document_count=4, get_capture_count=3, post_capture_count=3)
 
     with patch(
-        "webarchiver.readiness.FrontierRunner.project_frontier",
+        "webarchiver.application.readiness.FrontierRunner.project_frontier",
         return_value=[],
     ):
         snapshot = build_readiness_snapshot(db)
@@ -601,7 +601,7 @@ def test_build_readiness_snapshot_reports_search_schema_drift_without_raising() 
     db.query.side_effect = query_side_effect
 
     with patch(
-        "webarchiver.readiness.FrontierRunner.project_frontier",
+        "webarchiver.application.readiness.FrontierRunner.project_frontier",
         return_value=[],
     ):
         snapshot = build_readiness_snapshot(db)
@@ -659,10 +659,10 @@ def test_build_readiness_snapshot_aggregates_governance_state() -> None:
     )
 
     with patch(
-        "webarchiver.readiness.FrontierRunner.project_frontier",
+        "webarchiver.application.readiness.FrontierRunner.project_frontier",
         return_value=[],
     ), patch(
-        "webarchiver.readiness.build_ai_provider_status",
+        "webarchiver.application.readiness.build_ai_provider_status",
         return_value={
             "status": "configured",
             "model": "gpt-5.5",
@@ -734,7 +734,7 @@ def test_build_readiness_snapshot_aggregates_route_package_governance_state() ->
     stub_governance_queries(db, route_package_rows=route_package_rows)
 
     with patch(
-        "webarchiver.readiness.FrontierRunner.project_frontier",
+        "webarchiver.application.readiness.FrontierRunner.project_frontier",
         return_value=[],
     ):
         snapshot = build_readiness_snapshot(db)
@@ -768,7 +768,7 @@ def test_build_readiness_snapshot_counts_operationally_active_unreviewed_scripts
     stub_governance_queries(db, script_rows=script_rows)
 
     with patch(
-        "webarchiver.readiness.FrontierRunner.project_frontier",
+        "webarchiver.application.readiness.FrontierRunner.project_frontier",
         return_value=[],
     ):
         snapshot = build_readiness_snapshot(db)

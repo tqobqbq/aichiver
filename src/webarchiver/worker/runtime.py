@@ -6,11 +6,11 @@ from sqlalchemy.orm import Session
 
 from webarchiver.db.models import CrawlerScript
 from webarchiver.db.session import bind_trial_schema, reset_trial_schema
-from webarchiver.script_loader import ScriptNotFoundError, get_script_root, load_script_module
+from webarchiver.script_runtime.loader import ScriptNotFoundError, get_script_root, load_script_module
 from webarchiver.worker.contracts import ApplySchemaRequest, CaptureRequest, TrialCaptureRequest, WorkerResult
 
 
-_CAPTURE_RESERVED_KEYS = {"workspace_id", "script_id", "url"}
+_CAPTURE_RESERVED_KEYS = {"script_id", "url"}
 
 
 def _validate_capture_identity(result: object) -> None:
@@ -27,7 +27,6 @@ def run_capture(db: Session, request: CaptureRequest) -> WorkerResult:
         module = load_script_module(script.script_path)
         capture_fn = getattr(module, "capture_url")
         result = capture_fn(
-            workspace_id=0,
             script_id=request.script_id,
             url=request.url,
             **filtered_extra,
@@ -57,14 +56,13 @@ def run_trial_capture(request: TrialCaptureRequest) -> WorkerResult:
         module = load_script_module(script_path)
         capture_fn = getattr(module, "capture_url")
         result = capture_fn(
-            workspace_id=0,
             script_id=script_id,
             url=request.url,
             **filtered_extra,
         )
         _validate_capture_identity(result)
         return WorkerResult(ok=True, payload={})
-    except Exception as exc:
+    except Exception:
         return WorkerResult(ok=False, error="trial capture failed")
     finally:
         if token is not None:
@@ -76,7 +74,7 @@ def run_apply_schema(db: Session, request: ApplySchemaRequest) -> WorkerResult:
         script = db.query(CrawlerScript).filter(CrawlerScript.id == request.script_id).one()
         module = load_script_module(script.script_path)
         apply_fn = getattr(module, "apply_schema")
-        result = apply_fn(workspace_id=0, script_id=request.script_id)
+        result = apply_fn(script_id=request.script_id)
         return WorkerResult(ok=True, payload=result)
     except Exception as exc:
         return WorkerResult(ok=False, error=str(exc))

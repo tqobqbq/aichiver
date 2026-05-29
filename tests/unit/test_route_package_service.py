@@ -383,8 +383,6 @@ def test_claim_trial_execution_blocks_when_quota_is_exhausted() -> None:
 
 
 def test_claim_trial_execution_starts_trial_run_when_missing() -> None:
-    from webarchiver.db.models import RoutePackageTrialRun
-
     db = MagicMock()
     package = SimpleNamespace(id=5, status="validated", folder_id=1, version=2)
 
@@ -648,7 +646,8 @@ def test_promote_trial_run_renames_schema_releases_blocked_urls_and_clears_front
     marker_filter_args = marker_query.filter.call_args.args
     assert len(marker_filter_args) == 1
     assert "last_error_kind" in str(marker_filter_args[0])
-    assert " OR " in str(marker_filter_args[0])
+    assert marker_filter_args[0].right.value == ["blocked_trial_quota:1", "blocked_trial_quota:2"]
+    assert " OR " not in str(marker_filter_args[0])
     released_query.filter.return_value.update.assert_called_once()
     update_values = released_query.filter.return_value.update.call_args.args[0]
     assert update_values["status"] is RoutePackageBlockedUrlStatus.RELEASED
@@ -691,7 +690,7 @@ def test_promote_trial_run_requires_accepted_trial_run() -> None:
     db.commit.assert_not_called()
 
 
-def test_reject_trial_run_drops_schema_marks_blocked_urls_fallback_and_clears_frontier_marker() -> None:
+def test_reject_trial_run_drops_schema_releases_blocked_urls_and_clears_frontier_marker() -> None:
     from webarchiver.db.enums import RoutePackageBlockedUrlStatus, RoutePackageTrialStatus
     from webarchiver.db.models import RoutePackageBlockedUrl, RoutePackageTrialRun
 
@@ -718,8 +717,8 @@ def test_reject_trial_run_drops_schema_marks_blocked_urls_fallback_and_clears_fr
     blocked_query = MagicMock()
     blocked_query.filter.return_value.all.return_value = blocked_rows
     marker_query = MagicMock()
-    fallback_query = MagicMock()
-    db.query.side_effect = [package_query, trial_query, current_query, blocked_query, marker_query, fallback_query]
+    released_query = MagicMock()
+    db.query.side_effect = [package_query, trial_query, current_query, blocked_query, marker_query, released_query]
 
     service = RoutePackageService()
     with patch("webarchiver.route_packages.service.RoutePackageTrialStaging") as staging_cls:
@@ -742,10 +741,11 @@ def test_reject_trial_run_drops_schema_marks_blocked_urls_fallback_and_clears_fr
     marker_filter_args = marker_query.filter.call_args.args
     assert len(marker_filter_args) == 1
     assert "last_error_kind" in str(marker_filter_args[0])
-    assert " OR " in str(marker_filter_args[0])
-    fallback_query.filter.return_value.update.assert_called_once()
-    update_values = fallback_query.filter.return_value.update.call_args.args[0]
-    assert update_values["status"] is RoutePackageBlockedUrlStatus.FALLBACK
+    assert marker_filter_args[0].right.value == ["blocked_trial_quota:11"]
+    assert " OR " not in str(marker_filter_args[0])
+    released_query.filter.return_value.update.assert_called_once()
+    update_values = released_query.filter.return_value.update.call_args.args[0]
+    assert update_values["status"] is RoutePackageBlockedUrlStatus.RELEASED
     assert update_values["released_at"] == trial.rejected_at
     db.commit.assert_called_once()
     db.refresh.assert_called_once_with(trial)

@@ -1,4 +1,3 @@
-from pathlib import Path
 from unittest.mock import MagicMock, patch
 
 from webarchiver.application.archive_service import ArchiveService
@@ -42,7 +41,7 @@ def test_run_next_frontier_forwards_worker_lease_claim_fields() -> None:
     )
 
 
-def test_capture_url_uses_script_execution_without_workspace_id() -> None:
+def test_capture_url_uses_script_execution() -> None:
     db = MagicMock()
     execution_result = type(
         "ExecutionResult",
@@ -106,7 +105,7 @@ def test_capture_url_sets_selected_proxy_context() -> None:
     mock_proxy_context.assert_called_once_with("http://proxy.local:8080")
 
 
-def test_capture_url_with_script_uses_script_execution_without_workspace_id() -> None:
+def test_capture_url_with_script_uses_script_execution() -> None:
     db = MagicMock()
     execution_result = type(
         "ExecutionResult",
@@ -215,7 +214,7 @@ def test_capture_url_serializes_trial_execution_failure() -> None:
     }
 
 
-def test_render_capture_uses_script_execution_without_workspace_id() -> None:
+def test_render_capture_uses_script_execution() -> None:
     db = MagicMock()
     service = ArchiveService()
     service.script_execution = MagicMock()
@@ -227,7 +226,7 @@ def test_render_capture_uses_script_execution_without_workspace_id() -> None:
     service.script_execution.render_capture.assert_called_once_with(db, capture_kind="get", capture_id=3)
 
 
-def test_run_next_frontier_uses_runner_without_workspace_id() -> None:
+def test_run_next_frontier_uses_runner() -> None:
     db = MagicMock()
     service = ArchiveService()
     service.frontier_runner = MagicMock()

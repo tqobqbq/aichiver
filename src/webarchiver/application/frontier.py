@@ -21,7 +21,6 @@ from webarchiver.application.script_execution import (
 from webarchiver.db.models import ApexDomain, CaptureSearchDocument, CrawlJob, FrontierAttempt, FrontierLearningEvent, FrontierReadyQueue, FrontierResultCommit, FrontierStrategyVersion, FrontierWorkerLease, FullDomain, HostBudgetState, TopicScorerVersion, TopicFrontierState, Url
 from webarchiver.application.frontier_evidence import FrontierDecisionEvidence, FrontierClaimMarker
 from webarchiver.application import frontier_branch_yield
-from webarchiver.application import frontier_cold_export
 from webarchiver.application import frontier_capture_result_evidence
 from webarchiver.application import frontier_content_signature
 from webarchiver.application import frontier_decision_audit
@@ -42,14 +41,14 @@ from webarchiver.application import frontier_strategy_comparison
 from webarchiver.application import frontier_strategy_versions
 from webarchiver.application import frontier_worker_lease_liveness
 from webarchiver.application.work_queue_lifecycle import claim_expires_at as _work_queue_claim_expires_at, claim_token_matches as _work_queue_claim_token_matches, issue_claim_token as _issue_work_queue_claim_token
-from webarchiver.domain_stats import record_domain_failure, record_domain_success
-from webarchiver.frontier_strategy import (
+from webarchiver.scheduler.frontier_strategy import (
     DEFAULT_FRONTIER_STRATEGY,
     FrontierStrategyDescriptor,
     frontier_strategy_descriptor_from_json,
     frontier_strategy_descriptor,
     validate_frontier_strategy_descriptor_json,
 )
+from webarchiver.scheduler.domain_budget import record_domain_failure, record_domain_success
 from webarchiver.scheduler.path_heuristics import (
     LatestUrlState,
     PathHeuristicHints,
@@ -175,12 +174,9 @@ class FrontierRunner:
         is_revisit_candidate_fn: Callable[[LatestUrlState], bool] = is_revisit_candidate,
         monotonic_fn: Callable[[], float] = perf_counter,
         require_ready_queue_worker_lease: bool = False,
-        allow_runtime_projection_fallback: bool = False,
     ) -> None:
         if not isinstance(require_ready_queue_worker_lease, bool):
             raise ValueError("require_ready_queue_worker_lease must be a boolean")
-        if not isinstance(allow_runtime_projection_fallback, bool):
-            raise ValueError("allow_runtime_projection_fallback must be a boolean")
         self.script_execution = script_execution or ScriptExecutionService()
         self._evaluate_path_heuristics = evaluate_path_heuristics_fn
         self._record_domain_failure = record_domain_failure_fn
@@ -189,7 +185,6 @@ class FrontierRunner:
         self._is_revisit_candidate = is_revisit_candidate_fn
         self._monotonic = monotonic_fn
         self.require_ready_queue_worker_lease = require_ready_queue_worker_lease
-        self.allow_runtime_projection_fallback = allow_runtime_projection_fallback
         self._runtime_frontier_strategy = DEFAULT_FRONTIER_STRATEGY
         self._runtime_frontier_strategy_resolution: dict[str, object] | None = None
         self._runtime_frontier_strategy_source = "default"
@@ -898,132 +893,6 @@ class FrontierRunner:
         }
 
 
-    def record_frontier_attempt_cold_export_manifest(
-        self,
-        db: Session,
-        *,
-        cutoff_before: datetime,
-        limit: int = 1000,
-        partition_key: str | None = None,
-        now: datetime | None = None,
-    ) -> dict[str, object]:
-        return frontier_cold_export.record_frontier_attempt_cold_export_manifest(
-            db,
-            cutoff_before=cutoff_before,
-            limit=limit,
-            partition_key=partition_key,
-            now=now,
-        )
-
-    def export_frontier_attempt_cold_export_artifact(
-        self,
-        db: Session,
-        *,
-        manifest_id: int | None = None,
-        export_key: str | None = None,
-        storage: Any | None = None,
-        now: datetime | None = None,
-    ) -> dict[str, object]:
-        """Write a compact cold-export artifact for an existing attempt manifest ledger row."""
-
-        return frontier_cold_export.export_frontier_attempt_cold_export_artifact(
-            manifest_id=manifest_id,
-            export_key=export_key,
-        )
-
-    def export_frontier_attempt_full_fidelity_cold_export_artifact(
-        self,
-        db: Session,
-        *,
-        manifest_id: int | None = None,
-        export_key: str | None = None,
-        storage: Any | None = None,
-        now: datetime | None = None,
-    ) -> dict[str, object]:
-        """Write a full-fidelity JSONL artifact for hot frontier_attempt rows before deletion."""
-
-        return frontier_cold_export.export_frontier_attempt_full_fidelity_cold_export_artifact(
-            manifest_id=manifest_id,
-            export_key=export_key,
-        )
-
-    def export_pending_frontier_attempt_cold_export_artifacts(
-        self,
-        db: Session,
-        *,
-        limit: int = 10,
-        storage: Any | None = None,
-        now: datetime | None = None,
-    ) -> dict[str, object]:
-        """Write cold-export artifacts for a bounded batch of recorded manifest rows."""
-
-        return frontier_cold_export.export_pending_frontier_attempt_cold_export_artifacts(
-            limit=limit,
-            now=now,
-        )
-
-
-    def record_frontier_attempt_cold_export_artifact_fixity(
-        self,
-        db: Session,
-        *,
-        limit: int = 100,
-        storage: Any | None = None,
-        now: datetime | None = None,
-    ) -> dict[str, object]:
-        """Verify cold-export artifacts and persist compact fixity evidence to the manifest ledger."""
-
-        return frontier_cold_export.record_frontier_attempt_cold_export_artifact_fixity(
-            limit=limit,
-            now=now,
-        )
-
-
-    def record_frontier_attempt_hot_row_delete_candidates(
-        self,
-        db: Session,
-        *,
-        limit: int = 100,
-        now: datetime | None = None,
-    ) -> dict[str, object]:
-        """Persist compact hot-row deletion candidate evidence for verified cold-export manifests."""
-
-        return frontier_cold_export.record_frontier_attempt_hot_row_delete_candidates(
-            limit=limit,
-            now=now,
-        )
-
-    def execute_frontier_attempt_hot_row_deletes(
-        self,
-        db: Session,
-        *,
-        limit: int = 100,
-        now: datetime | None = None,
-    ) -> dict[str, object]:
-        """Delete bounded hot frontier_attempt rows whose verified cold-export evidence is rechecked."""
-
-        return frontier_cold_export.execute_frontier_attempt_hot_row_deletes(
-            limit=limit,
-            now=now,
-        )
-
-
-    def restore_frontier_attempts_from_full_fidelity_cold_export(
-        self,
-        db: Session,
-        *,
-        limit: int = 100,
-        storage: Any | None = None,
-        now: datetime | None = None,
-    ) -> dict[str, object]:
-        """Restore bounded deleted frontier_attempt rows from verified full-fidelity cold artifacts."""
-
-        return frontier_cold_export.restore_frontier_attempts_from_full_fidelity_cold_export(
-            limit=limit,
-            now=now,
-        )
-
-
     def frontier_ready_queue_lag_profile(
         self,
         db: Session,
@@ -1063,104 +932,6 @@ class FrontierRunner:
             ready_at_lte=ready_at_lte,
             sample_truncated=len(rows) > limit,
         )
-
-    def frontier_ready_queue_lag_alert_profile(
-        self,
-        db: Session,
-        *,
-        limit: int = 1000,
-        shard_id: int | None = None,
-        ready_row_sample_count_warning_threshold: int = 1,
-        ready_row_sample_count_critical_threshold: int = 10_000,
-        oldest_ready_lag_warning_seconds: int = 300,
-        oldest_ready_lag_critical_seconds: int = 1800,
-        ready_row_sample_truncated_warning_threshold: int = 1,
-        ready_row_sample_truncated_critical_threshold: int = 1,
-        now: datetime | None = None,
-    ) -> dict[str, object]:
-        frontier_ready_queue_lag.validate_alert_thresholds(
-            ready_row_sample_count_warning_threshold=ready_row_sample_count_warning_threshold,
-            ready_row_sample_count_critical_threshold=ready_row_sample_count_critical_threshold,
-            oldest_ready_lag_warning_seconds=oldest_ready_lag_warning_seconds,
-            oldest_ready_lag_critical_seconds=oldest_ready_lag_critical_seconds,
-            ready_row_sample_truncated_warning_threshold=ready_row_sample_truncated_warning_threshold,
-            ready_row_sample_truncated_critical_threshold=ready_row_sample_truncated_critical_threshold,
-        )
-        lag_profile = self.frontier_ready_queue_lag_profile(
-            db,
-            limit=limit,
-            shard_id=shard_id,
-            now=now,
-        )
-        return frontier_ready_queue_lag.alert_profile(
-            lag_profile,
-            ready_row_sample_count_warning_threshold=ready_row_sample_count_warning_threshold,
-            ready_row_sample_count_critical_threshold=ready_row_sample_count_critical_threshold,
-            oldest_ready_lag_warning_seconds=oldest_ready_lag_warning_seconds,
-            oldest_ready_lag_critical_seconds=oldest_ready_lag_critical_seconds,
-            ready_row_sample_truncated_warning_threshold=ready_row_sample_truncated_warning_threshold,
-            ready_row_sample_truncated_critical_threshold=ready_row_sample_truncated_critical_threshold,
-        )
-
-    def frontier_ready_queue_lag_runbook_profile(
-        self,
-        db: Session,
-        *,
-        limit: int = 1000,
-        shard_id: int | None = None,
-        ready_row_sample_count_warning_threshold: int = 1,
-        ready_row_sample_count_critical_threshold: int = 10_000,
-        oldest_ready_lag_warning_seconds: int = 300,
-        oldest_ready_lag_critical_seconds: int = 1800,
-        ready_row_sample_truncated_warning_threshold: int = 1,
-        ready_row_sample_truncated_critical_threshold: int = 1,
-        now: datetime | None = None,
-    ) -> dict[str, object]:
-        alert_profile = self.frontier_ready_queue_lag_alert_profile(
-            db,
-            limit=limit,
-            shard_id=shard_id,
-            ready_row_sample_count_warning_threshold=ready_row_sample_count_warning_threshold,
-            ready_row_sample_count_critical_threshold=ready_row_sample_count_critical_threshold,
-            oldest_ready_lag_warning_seconds=oldest_ready_lag_warning_seconds,
-            oldest_ready_lag_critical_seconds=oldest_ready_lag_critical_seconds,
-            ready_row_sample_truncated_warning_threshold=ready_row_sample_truncated_warning_threshold,
-            ready_row_sample_truncated_critical_threshold=ready_row_sample_truncated_critical_threshold,
-            now=now,
-        )
-        return frontier_ready_queue_lag.runbook_profile(alert_profile)
-
-    def frontier_ready_queue_lag_prometheus_metrics(
-        self,
-        db: Session,
-        *,
-        limit: int = 1000,
-        shard_id: int | None = None,
-        ready_row_sample_count_warning_threshold: int = 1,
-        ready_row_sample_count_critical_threshold: int = 10_000,
-        oldest_ready_lag_warning_seconds: int = 300,
-        oldest_ready_lag_critical_seconds: int = 1800,
-        ready_row_sample_truncated_warning_threshold: int = 1,
-        ready_row_sample_truncated_critical_threshold: int = 1,
-        now: datetime | None = None,
-    ) -> dict[str, object]:
-        runbook_profile = self.frontier_ready_queue_lag_runbook_profile(
-            db,
-            limit=limit,
-            shard_id=shard_id,
-            ready_row_sample_count_warning_threshold=ready_row_sample_count_warning_threshold,
-            ready_row_sample_count_critical_threshold=ready_row_sample_count_critical_threshold,
-            oldest_ready_lag_warning_seconds=oldest_ready_lag_warning_seconds,
-            oldest_ready_lag_critical_seconds=oldest_ready_lag_critical_seconds,
-            ready_row_sample_truncated_warning_threshold=ready_row_sample_truncated_warning_threshold,
-            ready_row_sample_truncated_critical_threshold=ready_row_sample_truncated_critical_threshold,
-            now=now,
-        )
-        return frontier_ready_queue_lag.prometheus_metrics(runbook_profile)
-
-    def frontier_ready_queue_lag_prometheus_alert_rules(self) -> dict[str, object]:
-        return frontier_ready_queue_lag.prometheus_alert_rules()
-
 
     def reconcile_frontier_ready_queue(
         self,
@@ -2504,314 +2275,7 @@ class FrontierRunner:
         ready_queue_result = self.run_next_from_frontier_ready_queue(db, **ready_queue_kwargs)
         if ready_queue_result is not None:
             return ready_queue_result
-        if worker_id is not None:
-            return None
-        if not self.allow_runtime_projection_fallback:
-            return None
-        fallback_result = self._run_next_from_projection_fallback(db, crawl_job_id=crawl_job_id)
-        if fallback_result is None:
-            return None
-        return self._with_default_run_next_source(fallback_result, "runtime_projection_fallback")
-
-    def _run_next_from_projection_fallback(self, db: Session, *, crawl_job_id: int | None = None) -> dict[str, object] | None:
-        self._runtime_frontier_strategy = self._active_frontier_strategy(db)
-        self._runtime_frontier_strategy_source = self._active_frontier_strategy_source
-        projected = self.project_frontier(db, limit=100, include_suppressed=False)
-        executable = [item for item in projected if frontier_decision_audit.is_executable_projection(item)]
-        now = datetime.now(UTC)
-        crawl_job: CrawlJob | None = None
-        if crawl_job_id is not None:
-            crawl_job = self._ensure_active_crawl_job(db, crawl_job_id=crawl_job_id, now=now)
-        chosen: RuntimeFrontierItem | None = None
-        host_budget_state: HostBudgetState | None = None
-        host_budget_policy_blocked = False
-        for item in executable:
-            candidate_budget = self._ensure_host_budget_state(db, item.apex_domain)
-            self._sync_host_budget_yield(candidate_budget, item, now=now)
-            if not frontier_host_budget_policy.policy_allows(state=candidate_budget, now=now):
-                host_budget_policy_blocked = True
-                continue
-            if self._host_budget_has_capacity(candidate_budget):
-                chosen = item
-                host_budget_state = candidate_budget
-                break
-        if chosen is None:
-            reason = (
-                "host_budget_policy"
-                if host_budget_policy_blocked
-                else "host_budget_concurrency"
-                if executable
-                else "no_eligible_candidates"
-                if projected
-                else "no_candidates"
-            )
-            empty_payload = {"status": "no_eligible", "reason": reason}
-            self._attach_frontier_decision_audit(
-                empty_payload,
-                decision_kind="run_next",
-                projected=projected,
-                selected=None,
-                status="no_eligible",
-                reason=reason,
-            )
-            db.commit()
-            return None
-
-        attempt_count = chosen.attempt_count + 1
-        if crawl_job is None:
-            crawl_job = self._ensure_active_crawl_job(db, crawl_job_id=None, now=now)
-        if getattr(crawl_job, "scorer_version", None) is None:
-            crawl_job.scorer_version = chosen.scorer_version
-        frontier_state = self._ensure_runtime_frontier_state(db, chosen, now=now)
-        if frontier_state is not None:
-            self._mark_frontier_selected(frontier_state, now=now)
-        self._claim_host_budget_capacity(host_budget_state)
-        lease = self._claim_ready_queue_marker(chosen, now=now)
-        attempt = self._record_frontier_attempt(
-            db,
-            crawl_job=crawl_job,
-            item=chosen,
-            frontier_state=frontier_state,
-            lease=lease,
-            host_budget_state=host_budget_state,
-            now=now,
-        )
-        self._flush_if_possible(db)
-
-        chosen.url.last_attempted_at = now
-        db.commit()
-
-        execution_started_at = self._monotonic()
-        try:
-            result = self.script_execution.execute_url(db, url=chosen.url.original_url, url_id=chosen.url.id)
-        except TrialExecutionError as exc:
-            error_kind = _runtime_error_kind(exc.error_kind)
-            payload = {
-                "status": "trial_failed",
-                "package_id": exc.package_id,
-                "trial_run_id": exc.trial_run_id,
-                "error_kind": error_kind,
-                "reason": exc.reason,
-            }
-            recorded_payload = self._with_run_policy_evidence(payload, chosen)
-            self._attach_frontier_decision_audit(
-                recorded_payload,
-                decision_kind="run_next",
-                projected=projected,
-                selected=chosen,
-                status="trial_failed",
-                reason=exc.reason,
-            )
-            self._finish_frontier_attempt(
-                attempt,
-                status="trial_failed",
-                result=recorded_payload,
-                error_kind=error_kind,
-                error_message=exc.reason,
-                db=db,
-                lease=lease,
-            )
-            self._release_host_budget_capacity(host_budget_state)
-            self._finish_ready_queue_claim_marker(lease, status="failed", result=recorded_payload)
-            db.commit()
-            return payload
-        except Exception as exc:
-            payload = {"status": "failed", "error_kind": type(exc).__name__, "error": str(exc)}
-            recorded_payload = self._with_run_policy_evidence(payload, chosen)
-            chosen.url.consecutive_failures += 1
-            chosen.url.last_error_kind = type(exc).__name__
-            if frontier_state is not None:
-                self._mark_frontier_failure(frontier_state, now=now)
-            self._record_domain_failure(chosen.apex_domain, attempt_count=attempt_count, now=now)
-            before_budget = self._host_budget_state_snapshot(host_budget_state)
-            self._mark_host_budget_failure(host_budget_state, chosen.apex_domain, now=now)
-            self._release_host_budget_capacity(host_budget_state)
-            after_budget = self._host_budget_state_snapshot(host_budget_state)
-            self._attach_frontier_decision_audit(
-                recorded_payload,
-                decision_kind="run_next",
-                projected=projected,
-                selected=chosen,
-                status="failed",
-                reason=type(exc).__name__,
-            )
-            self._finish_frontier_attempt(
-                attempt,
-                status="failed",
-                result=recorded_payload,
-                error_kind=type(exc).__name__,
-                error_message=str(exc),
-                db=db,
-                lease=lease,
-            )
-            self._record_frontier_learning_event(
-                db,
-                event_type="frontier_attempt_failure",
-                item=chosen,
-                frontier_state=frontier_state,
-                attempt=attempt,
-                crawl_job=crawl_job,
-                host_budget_state=host_budget_state,
-                before_json={"host_budget": before_budget},
-                after_json={"host_budget": after_budget},
-                evidence_json={"result": recorded_payload},
-                effective_at=now,
-            )
-            self._finish_ready_queue_claim_marker(lease, status="failed", result=recorded_payload)
-            db.commit()
-            raise
-
-        if isinstance(result, TrialBlockedResult):
-            payload = {
-                "status": "blocked_trial_quota",
-                "package_id": result.package_id,
-                "trial_run_id": result.trial_run_id,
-                "blocked_url_id": result.blocked_url_id,
-                "reason": result.reason,
-            }
-            recorded_payload = self._with_run_policy_evidence(payload, chosen)
-            self._attach_frontier_decision_audit(
-                recorded_payload,
-                decision_kind="run_next",
-                projected=projected,
-                selected=chosen,
-                status="blocked_trial_quota",
-                reason=result.reason,
-            )
-            self._finish_frontier_attempt(
-                attempt,
-                status="blocked_trial_quota",
-                result=recorded_payload,
-                db=db,
-                lease=lease,
-            )
-            self._release_host_budget_capacity(host_budget_state)
-            self._finish_ready_queue_claim_marker(lease, status="blocked", result=recorded_payload)
-            db.commit()
-            return payload
-
-        if isinstance(result, TrialCapturedResult):
-            payload = {
-                "status": result.status,
-                "package_id": result.package_id,
-                "trial_run_id": result.trial_run_id,
-            }
-            recorded_payload = self._with_run_policy_evidence(payload, chosen)
-            self._attach_frontier_decision_audit(
-                recorded_payload,
-                decision_kind="run_next",
-                projected=projected,
-                selected=chosen,
-                status=result.status,
-                reason="selected",
-            )
-            self._finish_frontier_attempt(
-                attempt,
-                status=result.status,
-                result=recorded_payload,
-                db=db,
-                lease=lease,
-            )
-            self._release_host_budget_capacity(host_budget_state)
-            self._finish_ready_queue_claim_marker(lease, status="completed", result=recorded_payload)
-            db.commit()
-            return payload
-
-        if result.is_trial:
-            payload = {
-                "status": "trial_captured",
-                "capture_id": result.capture_id,
-                "capture_kind": result.capture_kind,
-                "script_id": result.script_id,
-                "script_path": result.script_path,
-                "trial_run_id": result.trial_run_id,
-            }
-            recorded_payload = self._with_run_policy_evidence(payload, chosen)
-            self._attach_frontier_decision_audit(
-                recorded_payload,
-                decision_kind="run_next",
-                projected=projected,
-                selected=chosen,
-                status="trial_captured",
-                reason="selected",
-            )
-            self._finish_frontier_attempt(
-                attempt,
-                status="trial_captured",
-                result=recorded_payload,
-                db=db,
-                lease=lease,
-            )
-            self._release_host_budget_capacity(host_budget_state)
-            self._finish_ready_queue_claim_marker(lease, status="completed", result=recorded_payload)
-            db.commit()
-            return payload
-
-        execution_latency_ms = self._execution_latency_ms(execution_started_at)
-        chosen.url.last_success_at = now
-        chosen.url.last_capture_id = result.capture_id
-        chosen.url.last_http_status = None
-        chosen.url.last_error_kind = None
-        chosen.url.consecutive_failures = 0
-        if frontier_state is not None:
-            self._mark_frontier_success(
-                frontier_state,
-                now=now,
-                revisit_hint=getattr(chosen.hints, "revisit_hint", "normal"),
-                content_signature=frontier_content_signature.content_signature(result.result),
-            )
-        self._record_domain_success(chosen.apex_domain, now=now)
-        before_budget = self._host_budget_state_snapshot(host_budget_state)
-        self._mark_host_budget_success(
-            host_budget_state,
-            chosen.apex_domain,
-            now=now,
-            execution_latency_ms=execution_latency_ms,
-        )
-        self._release_host_budget_capacity(host_budget_state)
-        after_budget = self._host_budget_state_snapshot(host_budget_state)
-        payload = {
-            "capture_id": result.capture_id,
-            "capture_kind": result.capture_kind,
-            "script_id": result.script_id,
-            "script_path": result.script_path,
-            "execution_latency_ms": execution_latency_ms,
-        }
-        payload.update(frontier_capture_result_evidence.capture_result_evidence(result.result))
-        recorded_payload = self._with_run_policy_evidence(payload, chosen)
-        self._attach_frontier_decision_audit(
-            recorded_payload,
-            decision_kind="run_next",
-            projected=projected,
-            selected=chosen,
-            status="captured",
-            reason="selected",
-        )
-        self._update_attempt_host_budget_snapshot(attempt, host_budget_state)
-        self._finish_frontier_attempt(
-            attempt,
-            status="captured",
-            result=recorded_payload,
-            db=db,
-            lease=lease,
-        )
-        self._record_frontier_learning_event(
-            db,
-            event_type="frontier_attempt_success",
-            item=chosen,
-            frontier_state=frontier_state,
-            attempt=attempt,
-            crawl_job=crawl_job,
-            host_budget_state=host_budget_state,
-            before_json={"host_budget": before_budget},
-            after_json={"host_budget": after_budget},
-            evidence_json={"result": recorded_payload},
-            effective_at=now,
-        )
-        self._finish_ready_queue_claim_marker(lease, status="completed", result=recorded_payload)
-        db.commit()
-
-        return payload
+        return None
 
     def _candidate_rows(
         self,
@@ -4042,104 +3506,6 @@ class FrontierRunner:
             sample_truncated=len(rows) > limit,
         )
 
-    def frontier_worker_lease_liveness_alert_profile(
-        self,
-        db: Session,
-        *,
-        limit: int = 100,
-        shard_id: int | None = None,
-        expiring_soon_warning_threshold: int = 1,
-        expiring_soon_critical_threshold: int = 100,
-        expired_active_warning_threshold: int = 1,
-        expired_active_critical_threshold: int = 10,
-        oldest_expired_active_age_warning_seconds: int = 300,
-        oldest_expired_active_age_critical_seconds: int = 1800,
-        now: datetime | None = None,
-    ) -> dict[str, object]:
-        frontier_worker_lease_liveness.validate_alert_thresholds(
-            expiring_soon_warning_threshold=expiring_soon_warning_threshold,
-            expiring_soon_critical_threshold=expiring_soon_critical_threshold,
-            expired_active_warning_threshold=expired_active_warning_threshold,
-            expired_active_critical_threshold=expired_active_critical_threshold,
-            oldest_expired_active_age_warning_seconds=oldest_expired_active_age_warning_seconds,
-            oldest_expired_active_age_critical_seconds=oldest_expired_active_age_critical_seconds,
-        )
-        liveness_profile = self.frontier_worker_lease_liveness_profile(
-            db,
-            limit=limit,
-            shard_id=shard_id,
-            now=now,
-        )
-        return frontier_worker_lease_liveness.alert_profile(
-            liveness_profile,
-            expiring_soon_warning_threshold=expiring_soon_warning_threshold,
-            expiring_soon_critical_threshold=expiring_soon_critical_threshold,
-            expired_active_warning_threshold=expired_active_warning_threshold,
-            expired_active_critical_threshold=expired_active_critical_threshold,
-            oldest_expired_active_age_warning_seconds=oldest_expired_active_age_warning_seconds,
-            oldest_expired_active_age_critical_seconds=oldest_expired_active_age_critical_seconds,
-        )
-
-    def frontier_worker_lease_liveness_runbook_profile(
-        self,
-        db: Session,
-        *,
-        limit: int = 100,
-        shard_id: int | None = None,
-        expiring_soon_warning_threshold: int = 1,
-        expiring_soon_critical_threshold: int = 100,
-        expired_active_warning_threshold: int = 1,
-        expired_active_critical_threshold: int = 10,
-        oldest_expired_active_age_warning_seconds: int = 300,
-        oldest_expired_active_age_critical_seconds: int = 1800,
-        now: datetime | None = None,
-    ) -> dict[str, object]:
-        alert_profile = self.frontier_worker_lease_liveness_alert_profile(
-            db,
-            limit=limit,
-            shard_id=shard_id,
-            expiring_soon_warning_threshold=expiring_soon_warning_threshold,
-            expiring_soon_critical_threshold=expiring_soon_critical_threshold,
-            expired_active_warning_threshold=expired_active_warning_threshold,
-            expired_active_critical_threshold=expired_active_critical_threshold,
-            oldest_expired_active_age_warning_seconds=oldest_expired_active_age_warning_seconds,
-            oldest_expired_active_age_critical_seconds=oldest_expired_active_age_critical_seconds,
-            now=now,
-        )
-        return frontier_worker_lease_liveness.runbook_profile(alert_profile)
-
-    def frontier_worker_lease_liveness_prometheus_metrics(
-        self,
-        db: Session,
-        *,
-        limit: int = 100,
-        shard_id: int | None = None,
-        expiring_soon_warning_threshold: int = 1,
-        expiring_soon_critical_threshold: int = 100,
-        expired_active_warning_threshold: int = 1,
-        expired_active_critical_threshold: int = 10,
-        oldest_expired_active_age_warning_seconds: int = 300,
-        oldest_expired_active_age_critical_seconds: int = 1800,
-        now: datetime | None = None,
-    ) -> dict[str, object]:
-        runbook_profile = self.frontier_worker_lease_liveness_runbook_profile(
-            db,
-            limit=limit,
-            shard_id=shard_id,
-            expiring_soon_warning_threshold=expiring_soon_warning_threshold,
-            expiring_soon_critical_threshold=expiring_soon_critical_threshold,
-            expired_active_warning_threshold=expired_active_warning_threshold,
-            expired_active_critical_threshold=expired_active_critical_threshold,
-            oldest_expired_active_age_warning_seconds=oldest_expired_active_age_warning_seconds,
-            oldest_expired_active_age_critical_seconds=oldest_expired_active_age_critical_seconds,
-            now=now,
-        )
-        return frontier_worker_lease_liveness.prometheus_metrics(runbook_profile)
-
-    def frontier_worker_lease_liveness_prometheus_alert_rules(self) -> dict[str, object]:
-        return frontier_worker_lease_liveness.prometheus_alert_rules()
-
-
     def frontier_worker_tick(
         self,
         db: Session,
@@ -4249,10 +3615,13 @@ class FrontierRunner:
                 "heartbeat_history_persisted_in_hot_row": False,
             },
             "per_attempt_claim_boundary": {
-                "table": None,
-                "removed_table": "frontier_leases",
+                "current_sources": [
+                    "frontier_ready_queue.row_key_json.claim",
+                    "frontier_attempts.claim_marker_id",
+                    "frontier_result_commits.claim_marker_id",
+                ],
                 "purpose": "attempt_ready_queue_and_result_commit_claim_marker",
-                "not_replaced_by_worker_lease": True,
+                "worker_lease_scope": "worker_liveness_only",
             },
             "limitations": [
                 "not_frontier_claim",

@@ -151,8 +151,8 @@ make ai-smoke    # 真实调一次，确认 token & quota 都可用
   可正常运行，frontier loop 单次 capture 成功。
 - 完整链路命令
   `make local-run-topic ARGS="--max-iterations 3 --max-seconds 180 --extractor-top-apex 1 --extractor-min-captures 2"`
-  已跑通 seed、frontier 和 AI extractor 三阶段；`auto_fc2_com_extractor` 在 run `5`
-  中以 `all_trials_succeeded` 被 accepted。
+  已跑通 seed、frontier 和 AI extractor 三阶段；生成脚本写入本机 `scripts/generated/`
+  并在 run `5` 中以 `all_trials_succeeded` 被 accepted。生成的 `.py` 是运行产物，不作为源码入库。
 - `make replay-capture ID=62 OUTPUT=.artifacts/full-run-capture-62.html` 已验证保存后的
   capture 可回放渲染。
 - `scheduler.robots.fetch_robots_txt()` 已提供可注入的 robots.txt 获取 helper；

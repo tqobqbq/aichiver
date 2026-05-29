@@ -16,7 +16,7 @@ from webarchiver.api.deps import db_session
 from webarchiver.api.runtime import archive_service
 from webarchiver.application.capture_manifest import build_capture_export_package
 from webarchiver.db.models import ContentTypeCode, GetArtifact, GetCapture, PendingNetworkResponse, PostCapture
-from webarchiver.shared_storage import pending_network_response_body
+from webarchiver.storage.shared import pending_network_response_body
 from webarchiver.replay.export import decide_replay_rewrite
 from webarchiver.replay.memento import cdxj_lookup_key_evidence, cdxj_timestamp, cdxj_urlkey, memento_headers_for_capture, memento_timemap_entry_for_capture, timemap_link_relations
 from webarchiver.replay.urlkey_index import (

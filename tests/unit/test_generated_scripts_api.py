@@ -7,7 +7,7 @@ from webarchiver.ai.codex_config import CodexAIConfigError
 from webarchiver.ai.providers.claude import LLMProviderError, LLMProviderOutputError
 
 
-def test_create_generated_script_passes_trial_urls_without_workspace_id() -> None:
+def test_create_generated_script_passes_trial_urls() -> None:
     db = MagicMock()
     expected = {"script_id": 3}
 
@@ -31,15 +31,15 @@ def test_create_generated_script_passes_trial_urls_without_workspace_id() -> Non
         suggested_script_name=None,
         apex_domain="example.com",
         trial_urls=["https://example.com/article"],
-        benchmark_dataset_id=None,
+        benchmark_cases=None,
         summarize_samples=False,
         use_generated_spec=False,
     )
 
 
-def test_create_generated_script_passes_benchmark_dataset_id() -> None:
+def test_create_generated_script_passes_inline_benchmark_cases() -> None:
     db = MagicMock()
-    expected = {"script_id": 3, "benchmark_dataset_id": 9}
+    expected = {"script_id": 3, "benchmark_case_count": 1}
 
     with patch(
         "webarchiver.api.routes_generated_scripts.workflow.create_and_optionally_trial",
@@ -48,7 +48,13 @@ def test_create_generated_script_passes_benchmark_dataset_id() -> None:
         result = create_generated_script(
             {
                 "samples": [{"url": "https://example.com"}],
-                "benchmark_dataset_id": 9,
+                "benchmark_cases": [
+                    {
+                        "url": " https://example.com/article ",
+                        "expected_capture_kind": "get",
+                        "metadata": {"kind": "article"},
+                    }
+                ],
             },
             db,
         )
@@ -60,88 +66,19 @@ def test_create_generated_script_passes_benchmark_dataset_id() -> None:
         suggested_script_name=None,
         apex_domain=None,
         trial_urls=None,
-        benchmark_dataset_id=9,
+        benchmark_cases=[
+            {
+                "url": "https://example.com/article",
+                "expected_capture_kind": "get",
+                "metadata": {"kind": "article"},
+            }
+        ],
         summarize_samples=False,
         use_generated_spec=False,
     )
 
 
-def test_create_generated_script_enforces_enabled_ai_token_quota_before_workflow() -> None:
-    db = MagicMock()
-    quota_profile = {
-        "profile": "openai-responses-generated-ai-call-token-quota-enforcement-v1",
-        "decision": "allowed",
-    }
-
-    with patch.dict(
-        "os.environ",
-        {
-            "WEBARCHIVER_AI_TOKEN_QUOTA_ENFORCEMENT_ENABLED": "true",
-            "WEBARCHIVER_AI_TOKEN_QUOTA_MAX_TOKENS": "1000",
-            "WEBARCHIVER_AI_TOKEN_QUOTA_WINDOW_SECONDS": "3600",
-            "WEBARCHIVER_AI_TOKEN_QUOTA_REQUEST_ESTIMATE_TOKENS": "250",
-        },
-    ):
-        with patch(
-            "webarchiver.api.routes_generated_scripts.run_service.enforce_ai_call_token_quota",
-            return_value=quota_profile,
-        ) as mock_enforce:
-            with patch(
-                "webarchiver.api.routes_generated_scripts.workflow.create_and_optionally_trial",
-                return_value={"script_id": 3},
-            ) as mock_create:
-                result = create_generated_script({"samples": [{"url": "https://example.com"}]}, db)
-
-    assert result == {"script_id": 3}
-    mock_enforce.assert_called_once_with(
-        db,
-        max_tokens=1000,
-        window_seconds=3600,
-        requested_tokens=250,
-    )
-    mock_create.assert_called_once()
-
-
-def test_create_generated_script_blocks_over_ai_token_quota_before_workflow() -> None:
-    db = MagicMock()
-    quota_profile = {
-        "profile": "openai-responses-generated-ai-call-token-quota-enforcement-v1",
-        "decision": "blocked",
-        "used_tokens": 900,
-        "requested_tokens": 250,
-        "max_tokens": 1000,
-    }
-
-    with patch.dict(
-        "os.environ",
-        {
-            "WEBARCHIVER_AI_TOKEN_QUOTA_ENFORCEMENT_ENABLED": "true",
-            "WEBARCHIVER_AI_TOKEN_QUOTA_MAX_TOKENS": "1000",
-        },
-    ):
-        with patch(
-            "webarchiver.api.routes_generated_scripts.run_service.enforce_ai_call_token_quota",
-            return_value=quota_profile,
-        ) as mock_enforce:
-            with patch("webarchiver.api.routes_generated_scripts.workflow.create_and_optionally_trial") as mock_create:
-                try:
-                    create_generated_script({"samples": [{"url": "https://example.com"}]}, db)
-                except routes_generated_scripts.HTTPException as exc:
-                    assert exc.status_code == 429
-                    assert exc.detail == quota_profile
-                else:
-                    raise AssertionError("expected HTTPException")
-
-    mock_enforce.assert_called_once_with(
-        db,
-        max_tokens=1000,
-        window_seconds=3600,
-        requested_tokens=0,
-    )
-    mock_create.assert_not_called()
-
-
-def test_create_generated_script_rejects_non_positive_benchmark_dataset_id_before_workflow() -> None:
+def test_create_generated_script_rejects_invalid_benchmark_cases_before_workflow() -> None:
     db = MagicMock()
 
     with patch("webarchiver.api.routes_generated_scripts.workflow.create_and_optionally_trial") as mock_create:
@@ -149,13 +86,13 @@ def test_create_generated_script_rejects_non_positive_benchmark_dataset_id_befor
             create_generated_script(
                 {
                     "samples": [{"url": "https://example.com"}],
-                    "benchmark_dataset_id": 0,
+                    "benchmark_cases": [{"url": 0}],
                 },
                 db,
             )
         except Exception as exc:
             assert getattr(exc, "status_code") == 400
-            assert getattr(exc, "detail") == "benchmark_dataset_id must be a positive integer"
+            assert getattr(exc, "detail") == "benchmark_cases must contain string url values"
         else:
             raise AssertionError("expected 400")
 
@@ -185,7 +122,7 @@ def test_create_generated_script_passes_summarize_samples_flag() -> None:
         suggested_script_name=None,
         apex_domain=None,
         trial_urls=None,
-        benchmark_dataset_id=None,
+        benchmark_cases=None,
         summarize_samples=True,
         use_generated_spec=False,
     )
@@ -214,7 +151,7 @@ def test_create_generated_script_passes_use_generated_spec_flag() -> None:
         suggested_script_name=None,
         apex_domain=None,
         trial_urls=None,
-        benchmark_dataset_id=None,
+        benchmark_cases=None,
         summarize_samples=False,
         use_generated_spec=True,
     )
@@ -503,1069 +440,6 @@ def test_record_generated_site_crawler_useful_payload_route_maps_service_errors(
             raise AssertionError("expected 400")
 
 
-def test_enqueue_generated_site_crawler_selector_drift_repair_requests_route_delegates_body() -> None:
-    db = MagicMock()
-    expected = {
-        "profile": "generated-site-crawler-selector-drift-repair-request-enqueue-v1",
-        "inserted_request_count": 1,
-    }
-
-    with patch(
-        "webarchiver.api.routes_generated_scripts.site_crawler_service.enqueue_selector_drift_repair_requests",
-        return_value=expected,
-    ) as mock_enqueue:
-        result = routes_generated_scripts.enqueue_generated_site_crawler_selector_drift_repair_requests(
-            41,
-            {
-                "limit": 25,
-                "generated_run_id": 30,
-                "min_payload_count": 5,
-                "field_missing_rate_threshold": 0.75,
-            },
-            db=db,
-        )
-
-    assert result == expected
-    mock_enqueue.assert_called_once_with(
-        db,
-        site_crawler_id=41,
-        limit=25,
-        generated_run_id=30,
-        min_payload_count=5,
-        field_missing_rate_threshold=0.75,
-    )
-
-
-def test_enqueue_generated_site_crawler_selector_drift_repair_requests_route_maps_missing_to_404() -> None:
-    db = MagicMock()
-
-    with patch(
-        "webarchiver.api.routes_generated_scripts.site_crawler_service.enqueue_selector_drift_repair_requests",
-        side_effect=LookupError("generated site crawler not found"),
-    ):
-        try:
-            routes_generated_scripts.enqueue_generated_site_crawler_selector_drift_repair_requests(404, {}, db=db)
-        except Exception as exc:
-            assert getattr(exc, "status_code") == 404
-            assert getattr(exc, "detail") == "generated site crawler not found"
-        else:
-            raise AssertionError("expected 404")
-
-
-def test_process_claimed_generated_site_crawler_selector_drift_repair_request_route_delegates_token_guard() -> None:
-    db = MagicMock()
-    expected = {
-        "profile": "generated-site-crawler-selector-drift-repair-request-process-claimed-v1",
-        "process_result": "completed_plan_only",
-    }
-
-    with patch(
-        "webarchiver.api.routes_generated_scripts.site_crawler_service.process_claimed_selector_drift_repair_request",
-        return_value=expected,
-    ) as mock_process:
-        result = routes_generated_scripts.process_claimed_generated_site_crawler_selector_drift_repair_request(
-            751,
-            {"worker_id": "repair-worker-a", "claim_token": "claim-token"},
-            db=db,
-        )
-
-    assert result == expected
-    mock_process.assert_called_once_with(
-        db,
-        request_id=751,
-        worker_id="repair-worker-a",
-        claim_token="claim-token",
-    )
-
-
-def test_process_claimed_generated_site_crawler_selector_drift_repair_request_route_maps_validation_to_400() -> None:
-    db = MagicMock()
-
-    try:
-        routes_generated_scripts.process_claimed_generated_site_crawler_selector_drift_repair_request(
-            751,
-            {"worker_id": "repair-worker-a"},
-            db=db,
-        )
-    except Exception as exc:
-        assert getattr(exc, "status_code") == 400
-        assert getattr(exc, "detail") == "claim_token is required"
-    else:
-        raise AssertionError("expected 400")
-
-
-def test_record_generated_site_crawler_selector_drift_candidate_selector_trials_route_delegates() -> None:
-    db = MagicMock()
-    expected = {
-        "profile": "generated-site-crawler-selector-drift-candidate-selector-trial-ledger-v1",
-        "recorded_trial_count": 1,
-    }
-
-    with patch(
-        "webarchiver.api.routes_generated_scripts.site_crawler_service.record_selector_drift_candidate_selector_trials",
-        return_value=expected,
-    ) as mock_record:
-        result = routes_generated_scripts.record_generated_site_crawler_selector_drift_candidate_selector_trials(
-            755,
-            limit=25,
-            max_source_bytes=4096,
-            max_candidate_selectors=6,
-            min_candidate_success_rate=0.75,
-            db=db,
-        )
-
-    assert result == expected
-    mock_record.assert_called_once_with(
-        db,
-        request_id=755,
-        limit=25,
-        max_source_bytes=4096,
-        max_candidate_selectors=6,
-        min_candidate_success_rate=0.75,
-    )
-
-
-def test_record_generated_site_crawler_selector_drift_candidate_selector_trials_route_maps_validation_to_400() -> None:
-    db = MagicMock()
-
-    with patch(
-        "webarchiver.api.routes_generated_scripts.site_crawler_service.record_selector_drift_candidate_selector_trials",
-        side_effect=ValueError("max_candidate_selectors must be between 1 and 20"),
-    ):
-        try:
-            routes_generated_scripts.record_generated_site_crawler_selector_drift_candidate_selector_trials(
-                755,
-                max_candidate_selectors=0,
-                db=db,
-            )
-        except Exception as exc:
-            assert getattr(exc, "status_code") == 400
-            assert getattr(exc, "detail") == "max_candidate_selectors must be between 1 and 20"
-        else:
-            raise AssertionError("expected 400")
-
-
-def test_approve_generated_site_crawler_selector_repair_trial_route_delegates() -> None:
-    db = MagicMock()
-    expected = {
-        "profile": "generated-site-crawler-selector-drift-candidate-selector-trial-approval-v1",
-        "approval_status": "approved_for_selector_update_proposal",
-    }
-
-    with patch(
-        "webarchiver.api.routes_generated_scripts.site_crawler_service.approve_selector_drift_candidate_selector_trial",
-        return_value=expected,
-    ) as mock_approve:
-        result = routes_generated_scripts.approve_generated_site_crawler_selector_repair_trial(
-            901,
-            {
-                "decision": "approve",
-                "reviewer_id": "selector-reviewer@example.test",
-                "review_note": "safe to propose",
-            },
-            db=db,
-        )
-
-    assert result == expected
-    mock_approve.assert_called_once_with(
-        db,
-        trial_id=901,
-        decision="approve",
-        reviewer_id="selector-reviewer@example.test",
-        review_note="safe to propose",
-    )
-
-
-def test_approve_generated_site_crawler_selector_repair_trial_route_maps_validation_to_400() -> None:
-    db = MagicMock()
-
-    try:
-        routes_generated_scripts.approve_generated_site_crawler_selector_repair_trial(
-            901,
-            {"reviewer_id": "selector-reviewer@example.test"},
-            db=db,
-        )
-    except Exception as exc:
-        assert getattr(exc, "status_code") == 400
-        assert getattr(exc, "detail") == "decision is required"
-    else:
-        raise AssertionError("expected 400")
-
-
-def test_approve_generated_site_crawler_selector_repair_trial_route_maps_missing_to_404() -> None:
-    db = MagicMock()
-
-    with patch(
-        "webarchiver.api.routes_generated_scripts.site_crawler_service.approve_selector_drift_candidate_selector_trial",
-        side_effect=LookupError("selector repair trial not found"),
-    ):
-        try:
-            routes_generated_scripts.approve_generated_site_crawler_selector_repair_trial(
-                999,
-                {"decision": "approve", "reviewer_id": "selector-reviewer@example.test"},
-                db=db,
-            )
-        except Exception as exc:
-            assert getattr(exc, "status_code") == 404
-            assert getattr(exc, "detail") == "selector repair trial not found"
-        else:
-            raise AssertionError("expected 404")
-
-
-def test_record_generated_site_crawler_selector_update_proposal_route_delegates() -> None:
-    db = MagicMock()
-    expected = {
-        "profile": "generated-site-crawler-selector-drift-selector-update-proposal-v1",
-        "proposal_status": "pending_selector_materialization",
-    }
-
-    with patch(
-        "webarchiver.api.routes_generated_scripts.site_crawler_service.record_selector_drift_selector_update_proposal",
-        return_value=expected,
-    ) as mock_record:
-        result = routes_generated_scripts.record_generated_site_crawler_selector_update_proposal(
-            950,
-            db=db,
-        )
-
-    assert result == expected
-    mock_record.assert_called_once_with(db, approval_id=950)
-
-
-def test_record_generated_site_crawler_selector_update_proposal_route_maps_missing_to_404() -> None:
-    db = MagicMock()
-
-    with patch(
-        "webarchiver.api.routes_generated_scripts.site_crawler_service.record_selector_drift_selector_update_proposal",
-        side_effect=LookupError("selector repair approval not found"),
-    ):
-        try:
-            routes_generated_scripts.record_generated_site_crawler_selector_update_proposal(999, db=db)
-        except Exception as exc:
-            assert getattr(exc, "status_code") == 404
-            assert getattr(exc, "detail") == "selector repair approval not found"
-        else:
-            raise AssertionError("expected 404")
-
-
-def test_record_generated_site_crawler_selector_materialization_request_route_delegates() -> None:
-    db = MagicMock()
-    expected = {
-        "profile": "generated-site-crawler-selector-drift-selector-materialization-request-v1",
-        "materialization_status": "pending",
-    }
-
-    with patch(
-        "webarchiver.api.routes_generated_scripts.site_crawler_service.record_selector_drift_selector_materialization_request",
-        return_value=expected,
-    ) as mock_record:
-        result = routes_generated_scripts.record_generated_site_crawler_selector_materialization_request(
-            980,
-            {"materialization_kind": "manual_selector_materialization"},
-            db=db,
-        )
-
-    assert result == expected
-    mock_record.assert_called_once_with(
-        db,
-        proposal_id=980,
-        materialization_kind="manual_selector_materialization",
-    )
-
-
-def test_record_generated_site_crawler_selector_materialization_request_route_maps_missing_to_404() -> None:
-    db = MagicMock()
-
-    with patch(
-        "webarchiver.api.routes_generated_scripts.site_crawler_service.record_selector_drift_selector_materialization_request",
-        side_effect=LookupError("selector update proposal not found"),
-    ):
-        try:
-            routes_generated_scripts.record_generated_site_crawler_selector_materialization_request(999, db=db)
-        except Exception as exc:
-            assert getattr(exc, "status_code") == 404
-            assert getattr(exc, "detail") == "selector update proposal not found"
-        else:
-            raise AssertionError("expected 404")
-
-
-def test_process_generated_site_crawler_selector_materialization_request_route_delegates() -> None:
-    db = MagicMock()
-    expected = {
-        "profile": "generated-site-crawler-selector-drift-selector-materialization-plan-v1",
-        "materialization_status": "materialization_plan_recorded",
-    }
-
-    with patch(
-        "webarchiver.api.routes_generated_scripts.site_crawler_service.process_selector_drift_selector_materialization_request",
-        return_value=expected,
-    ) as mock_process:
-        result = routes_generated_scripts.process_generated_site_crawler_selector_materialization_request(990, db=db)
-
-    assert result == expected
-    mock_process.assert_called_once_with(db, materialization_request_id=990)
-
-
-def test_process_generated_site_crawler_selector_materialization_request_route_maps_missing_to_404() -> None:
-    db = MagicMock()
-
-    with patch(
-        "webarchiver.api.routes_generated_scripts.site_crawler_service.process_selector_drift_selector_materialization_request",
-        side_effect=LookupError("selector materialization request not found"),
-    ):
-        try:
-            routes_generated_scripts.process_generated_site_crawler_selector_materialization_request(999, db=db)
-        except Exception as exc:
-            assert getattr(exc, "status_code") == 404
-            assert getattr(exc, "detail") == "selector materialization request not found"
-        else:
-            raise AssertionError("expected 404")
-
-
-def test_materialize_generated_site_crawler_selector_deterministic_patch_artifact_route_delegates() -> None:
-    db = MagicMock()
-    expected = {
-        "profile": "generated-site-crawler-selector-drift-selector-materialization-patch-artifact-v1",
-        "materialization_status": "selector_patch_artifact_materialized",
-    }
-
-    with patch(
-        "webarchiver.api.routes_generated_scripts.site_crawler_service.materialize_selector_drift_deterministic_patch_artifact",
-        return_value=expected,
-    ) as mock_materialize:
-        result = routes_generated_scripts.materialize_generated_site_crawler_selector_deterministic_patch_artifact(
-            990,
-            {"limit": 25, "max_source_bytes": 4096, "max_candidate_selectors": 6},
-            db=db,
-        )
-
-    assert result == expected
-    mock_materialize.assert_called_once_with(
-        db,
-        materialization_request_id=990,
-        limit=25,
-        max_source_bytes=4096,
-        max_candidate_selectors=6,
-    )
-
-
-def test_materialize_generated_site_crawler_selector_deterministic_patch_artifact_route_maps_missing_to_404() -> None:
-    db = MagicMock()
-
-    with patch(
-        "webarchiver.api.routes_generated_scripts.site_crawler_service.materialize_selector_drift_deterministic_patch_artifact",
-        side_effect=LookupError("selector materialization request not found"),
-    ):
-        try:
-            routes_generated_scripts.materialize_generated_site_crawler_selector_deterministic_patch_artifact(
-                999,
-                db=db,
-            )
-        except Exception as exc:
-            assert getattr(exc, "status_code") == 404
-            assert getattr(exc, "detail") == "selector materialization request not found"
-        else:
-            raise AssertionError("expected 404")
-
-
-def test_record_generated_site_crawler_selector_patch_artifact_route_delegates() -> None:
-    db = MagicMock()
-    expected = {
-        "profile": "generated-site-crawler-selector-drift-selector-patch-artifact-v1",
-        "patch_status": "selector_patch_artifact_recorded",
-    }
-
-    with patch(
-        "webarchiver.api.routes_generated_scripts.site_crawler_service.record_selector_drift_selector_patch_artifact",
-        return_value=expected,
-    ) as mock_record:
-        result = routes_generated_scripts.record_generated_site_crawler_selector_patch_artifact(
-            992,
-            {
-                "patch_storage_key": "selector-patches/crawler-41/request-992/patch.json",
-                "patch_digest": "sha256:" + ("a" * 64),
-                "patch_size_bytes": 512,
-            },
-            db=db,
-        )
-
-    assert result == expected
-    mock_record.assert_called_once_with(
-        db,
-        materialization_request_id=992,
-        patch_storage_key="selector-patches/crawler-41/request-992/patch.json",
-        patch_digest="sha256:" + ("a" * 64),
-        patch_size_bytes=512,
-        patch_content_type="application/json",
-        patch_schema_version="generated-site-crawler-selector-patch-v1",
-    )
-
-
-def test_record_generated_site_crawler_selector_patch_artifact_route_maps_missing_to_404() -> None:
-    db = MagicMock()
-
-    with patch(
-        "webarchiver.api.routes_generated_scripts.site_crawler_service.record_selector_drift_selector_patch_artifact",
-        side_effect=LookupError("selector materialization request not found"),
-    ):
-        try:
-            routes_generated_scripts.record_generated_site_crawler_selector_patch_artifact(
-                999,
-                {
-                    "patch_storage_key": "selector-patches/missing/patch.json",
-                    "patch_digest": "sha256:" + ("b" * 64),
-                    "patch_size_bytes": 128,
-                },
-                db=db,
-            )
-        except Exception as exc:
-            assert getattr(exc, "status_code") == 404
-            assert getattr(exc, "detail") == "selector materialization request not found"
-        else:
-            raise AssertionError("expected 404")
-
-
-def test_verify_generated_site_crawler_selector_patch_artifact_route_delegates() -> None:
-    db = MagicMock()
-    expected = {
-        "profile": "generated-site-crawler-selector-drift-selector-patch-artifact-verification-v1",
-        "verification_status": "verified_selector_patch_artifact",
-    }
-
-    with patch(
-        "webarchiver.api.routes_generated_scripts.site_crawler_service.verify_selector_drift_selector_patch_artifact",
-        return_value=expected,
-    ) as mock_verify:
-        result = routes_generated_scripts.verify_generated_site_crawler_selector_patch_artifact(
-            994,
-            {"max_patch_bytes": 4096},
-            db=db,
-        )
-
-    assert result == expected
-    mock_verify.assert_called_once_with(db, patch_artifact_id=994, max_patch_bytes=4096)
-
-
-def test_verify_generated_site_crawler_selector_patch_artifact_route_maps_missing_to_404() -> None:
-    db = MagicMock()
-
-    with patch(
-        "webarchiver.api.routes_generated_scripts.site_crawler_service.verify_selector_drift_selector_patch_artifact",
-        side_effect=LookupError("selector patch artifact not found"),
-    ):
-        try:
-            routes_generated_scripts.verify_generated_site_crawler_selector_patch_artifact(999, db=db)
-        except Exception as exc:
-            assert getattr(exc, "status_code") == 404
-            assert getattr(exc, "detail") == "selector patch artifact not found"
-        else:
-            raise AssertionError("expected 404")
-
-
-def test_apply_generated_site_crawler_selector_patch_artifact_route_delegates() -> None:
-    db = MagicMock()
-    expected = {
-        "profile": "generated-site-crawler-selector-drift-selector-patch-apply-v1",
-        "application_status": "applied_selector_patch_to_crawler_schema",
-    }
-
-    with patch(
-        "webarchiver.api.routes_generated_scripts.site_crawler_service.apply_selector_drift_selector_patch_artifact",
-        return_value=expected,
-    ) as mock_apply:
-        result = routes_generated_scripts.apply_generated_site_crawler_selector_patch_artifact(
-            996,
-            {"max_patch_bytes": 4096},
-            db=db,
-        )
-
-    assert result == expected
-    mock_apply.assert_called_once_with(db, patch_artifact_id=996, max_patch_bytes=4096)
-
-
-def test_apply_generated_site_crawler_selector_patch_artifact_route_maps_missing_to_404() -> None:
-    db = MagicMock()
-
-    with patch(
-        "webarchiver.api.routes_generated_scripts.site_crawler_service.apply_selector_drift_selector_patch_artifact",
-        side_effect=LookupError("selector patch artifact not found"),
-    ):
-        try:
-            routes_generated_scripts.apply_generated_site_crawler_selector_patch_artifact(999, db=db)
-        except Exception as exc:
-            assert getattr(exc, "status_code") == 404
-            assert getattr(exc, "detail") == "selector patch artifact not found"
-        else:
-            raise AssertionError("expected 404")
-
-
-def test_post_apply_trial_generated_site_crawler_selector_patch_artifact_route_delegates() -> None:
-    db = MagicMock()
-    expected = {
-        "profile": "generated-site-crawler-selector-drift-selector-patch-post-apply-trial-v1",
-        "post_apply_trial_status": "post_apply_schema_trial_passed",
-    }
-
-    with patch(
-        "webarchiver.api.routes_generated_scripts.site_crawler_service.post_apply_trial_selector_drift_selector_patch_artifact",
-        return_value=expected,
-    ) as mock_trial:
-        result = routes_generated_scripts.post_apply_trial_generated_site_crawler_selector_patch_artifact(
-            998,
-            {"max_patch_bytes": 4096},
-            db=db,
-        )
-
-    assert result == expected
-    mock_trial.assert_called_once_with(db, patch_artifact_id=998, max_patch_bytes=4096)
-
-
-def test_post_apply_trial_generated_site_crawler_selector_patch_artifact_route_maps_missing_to_404() -> None:
-    db = MagicMock()
-
-    with patch(
-        "webarchiver.api.routes_generated_scripts.site_crawler_service.post_apply_trial_selector_drift_selector_patch_artifact",
-        side_effect=LookupError("selector patch artifact not found"),
-    ):
-        try:
-            routes_generated_scripts.post_apply_trial_generated_site_crawler_selector_patch_artifact(999, db=db)
-        except Exception as exc:
-            assert getattr(exc, "status_code") == 404
-            assert getattr(exc, "detail") == "selector patch artifact not found"
-        else:
-            raise AssertionError("expected 404")
-
-
-def test_post_apply_source_trial_generated_site_crawler_selector_patch_artifact_route_delegates() -> None:
-    db = MagicMock()
-    expected = {
-        "profile": "generated-site-crawler-selector-drift-selector-patch-post-apply-source-trial-v1",
-        "post_apply_source_trial_status": "post_apply_source_dom_trial_passed",
-    }
-
-    with patch(
-        "webarchiver.api.routes_generated_scripts.site_crawler_service.post_apply_source_trial_selector_drift_selector_patch_artifact",
-        return_value=expected,
-    ) as mock_trial:
-        result = routes_generated_scripts.post_apply_source_trial_generated_site_crawler_selector_patch_artifact(
-            998,
-            {
-                "limit": 5,
-                "max_source_bytes": 4096,
-                "max_patch_bytes": 2048,
-                "min_success_rate": 0.75,
-            },
-            db=db,
-        )
-
-    assert result == expected
-    mock_trial.assert_called_once_with(
-        db,
-        patch_artifact_id=998,
-        limit=5,
-        max_source_bytes=4096,
-        max_patch_bytes=2048,
-        min_success_rate=0.75,
-    )
-
-
-def test_post_apply_source_trial_generated_site_crawler_selector_patch_artifact_route_maps_missing_to_404() -> None:
-    db = MagicMock()
-
-    with patch(
-        "webarchiver.api.routes_generated_scripts.site_crawler_service.post_apply_source_trial_selector_drift_selector_patch_artifact",
-        side_effect=LookupError("selector patch artifact not found"),
-    ):
-        try:
-            routes_generated_scripts.post_apply_source_trial_generated_site_crawler_selector_patch_artifact(999, db=db)
-        except Exception as exc:
-            assert getattr(exc, "status_code") == 404
-            assert getattr(exc, "detail") == "selector patch artifact not found"
-        else:
-            raise AssertionError("expected 404")
-
-
-def test_post_apply_live_payload_trial_generated_site_crawler_selector_patch_artifact_route_delegates() -> None:
-    db = MagicMock()
-    expected = {
-        "profile": "generated-site-crawler-selector-drift-selector-patch-post-apply-live-payload-trial-v1",
-        "post_apply_live_trial_status": "post_apply_live_payload_trial_passed",
-    }
-
-    with patch(
-        "webarchiver.api.routes_generated_scripts.site_crawler_service.post_apply_live_payload_trial_selector_drift_selector_patch_artifact",
-        return_value=expected,
-    ) as mock_trial:
-        result = routes_generated_scripts.post_apply_live_payload_trial_generated_site_crawler_selector_patch_artifact(
-            998,
-            {
-                "limit": 5,
-                "max_source_bytes": 4096,
-                "max_text_chars": 2048,
-                "min_field_coverage_ratio": 0.75,
-            },
-            db=db,
-        )
-
-    assert result == expected
-    mock_trial.assert_called_once_with(
-        db,
-        patch_artifact_id=998,
-        limit=5,
-        max_source_bytes=4096,
-        max_text_chars=2048,
-        min_field_coverage_ratio=0.75,
-    )
-
-
-def test_post_apply_live_payload_trial_generated_site_crawler_selector_patch_artifact_route_maps_missing_to_404() -> None:
-    db = MagicMock()
-
-    with patch(
-        "webarchiver.api.routes_generated_scripts.site_crawler_service.post_apply_live_payload_trial_selector_drift_selector_patch_artifact",
-        side_effect=LookupError("selector patch artifact not found"),
-    ):
-        try:
-            routes_generated_scripts.post_apply_live_payload_trial_generated_site_crawler_selector_patch_artifact(
-                999,
-                db=db,
-            )
-        except Exception as exc:
-            assert getattr(exc, "status_code") == 404
-            assert getattr(exc, "detail") == "selector patch artifact not found"
-        else:
-            raise AssertionError("expected 404")
-
-
-def test_review_generated_site_crawler_selector_patch_artifact_promotion_route_delegates() -> None:
-    db = MagicMock()
-    expected = {
-        "profile": "generated-site-crawler-selector-drift-selector-patch-promotion-review-v1",
-        "promotion_status": "approved_for_selector_patch_promotion",
-    }
-
-    with patch(
-        "webarchiver.api.routes_generated_scripts.site_crawler_service.review_selector_drift_selector_patch_promotion",
-        return_value=expected,
-    ) as mock_review:
-        result = routes_generated_scripts.review_generated_site_crawler_selector_patch_artifact_promotion(
-            998,
-            {
-                "decision": "approve",
-                "reviewer_id": "selector-reviewer@example.test",
-                "review_note": "promote after dry run",
-            },
-            db=db,
-        )
-
-    assert result == expected
-    mock_review.assert_called_once_with(
-        db,
-        patch_artifact_id=998,
-        decision="approve",
-        reviewer_id="selector-reviewer@example.test",
-        review_note="promote after dry run",
-    )
-
-
-def test_review_generated_site_crawler_selector_patch_artifact_promotion_route_maps_missing_to_404() -> None:
-    db = MagicMock()
-
-    with patch(
-        "webarchiver.api.routes_generated_scripts.site_crawler_service.review_selector_drift_selector_patch_promotion",
-        side_effect=LookupError("selector patch artifact not found"),
-    ):
-        try:
-            routes_generated_scripts.review_generated_site_crawler_selector_patch_artifact_promotion(
-                999,
-                {"decision": "approve", "reviewer_id": "selector-reviewer@example.test"},
-                db=db,
-            )
-        except Exception as exc:
-            assert getattr(exc, "status_code") == 404
-            assert getattr(exc, "detail") == "selector patch artifact not found"
-        else:
-            raise AssertionError("expected 404")
-
-
-def test_rollback_generated_site_crawler_selector_patch_artifact_route_delegates() -> None:
-    db = MagicMock()
-    expected = {
-        "profile": "generated-site-crawler-selector-drift-selector-patch-rollback-v1",
-        "rollback_status": "rolled_back_selector_patch",
-    }
-
-    with patch(
-        "webarchiver.api.routes_generated_scripts.site_crawler_service.rollback_selector_drift_selector_patch_artifact",
-        return_value=expected,
-    ) as mock_rollback:
-        result = routes_generated_scripts.rollback_generated_site_crawler_selector_patch_artifact(
-            1006,
-            {
-                "reviewer_id": "selector-reviewer@example.test",
-                "rollback_reason": "post promotion regression",
-            },
-            db=db,
-        )
-
-    assert result == expected
-    mock_rollback.assert_called_once_with(
-        db,
-        patch_artifact_id=1006,
-        reviewer_id="selector-reviewer@example.test",
-        rollback_reason="post promotion regression",
-    )
-
-
-def test_rollback_generated_site_crawler_selector_patch_artifact_route_maps_missing_to_404() -> None:
-    db = MagicMock()
-
-    with patch(
-        "webarchiver.api.routes_generated_scripts.site_crawler_service.rollback_selector_drift_selector_patch_artifact",
-        side_effect=LookupError("selector patch artifact not found"),
-    ):
-        try:
-            routes_generated_scripts.rollback_generated_site_crawler_selector_patch_artifact(
-                999,
-                {"reviewer_id": "selector-reviewer@example.test"},
-                db=db,
-            )
-        except Exception as exc:
-            assert getattr(exc, "status_code") == 404
-            assert getattr(exc, "detail") == "selector patch artifact not found"
-        else:
-            raise AssertionError("expected 404")
-
-
-def test_selector_patch_health_rollback_controller_route_delegates() -> None:
-    db = MagicMock()
-    expected = {
-        "profile": "generated-site-crawler-selector-drift-selector-patch-health-rollback-controller-v1",
-        "controller_decision": "rollback_applied",
-    }
-
-    with patch(
-        "webarchiver.api.routes_generated_scripts.site_crawler_service.selector_patch_health_rollback_controller",
-        return_value=expected,
-    ) as mock_controller:
-        result = routes_generated_scripts.run_generated_site_crawler_selector_patch_health_rollback_controller(
-            41,
-            {
-                "apply": True,
-                "limit": 25,
-                "min_payload_count": 5,
-                "generated_run_id": 30,
-            },
-            db=db,
-        )
-
-    assert result == expected
-    mock_controller.assert_called_once_with(
-        db,
-        crawler_id=41,
-        apply=True,
-        limit=25,
-        min_payload_count=5,
-        generated_run_id=30,
-    )
-
-
-def test_selector_patch_health_rollback_controller_route_maps_missing_to_404() -> None:
-    db = MagicMock()
-
-    with patch(
-        "webarchiver.api.routes_generated_scripts.site_crawler_service.selector_patch_health_rollback_controller",
-        side_effect=LookupError("generated site crawler not found"),
-    ):
-        try:
-            routes_generated_scripts.run_generated_site_crawler_selector_patch_health_rollback_controller(
-                999,
-                {"apply": False},
-                db=db,
-            )
-        except Exception as exc:
-            assert getattr(exc, "status_code") == 404
-            assert getattr(exc, "detail") == "generated site crawler not found"
-        else:
-            raise AssertionError("expected 404")
-
-
-def test_selector_patch_auto_promotion_controller_route_maps_missing_to_404() -> None:
-    db = MagicMock()
-
-    with patch(
-        "webarchiver.api.routes_generated_scripts.site_crawler_service.selector_patch_auto_promotion_controller",
-        side_effect=LookupError("generated site crawler not found"),
-    ):
-        try:
-            routes_generated_scripts.run_generated_site_crawler_selector_patch_auto_promotion_controller(
-                999,
-                {"apply": False},
-                db=db,
-            )
-        except Exception as exc:
-            assert getattr(exc, "status_code") == 404
-            assert getattr(exc, "detail") == "generated site crawler not found"
-        else:
-            raise AssertionError("expected 404")
-
-
-def test_selector_patch_registry_promotion_controller_route_delegates() -> None:
-    db = MagicMock()
-    expected = {
-        "profile": "generated-site-crawler-selector-drift-selector-patch-registry-promotion-controller-v1",
-        "controller_decision": "registry_promotion_applied",
-    }
-
-    with patch(
-        "webarchiver.api.routes_generated_scripts.site_crawler_service.selector_patch_registry_promotion_controller",
-        return_value=expected,
-    ) as mock_controller:
-        result = routes_generated_scripts.run_generated_site_crawler_selector_patch_registry_promotion_controller(
-            41,
-            {
-                "apply": True,
-                "patch_artifact_id": 1013,
-                "limit": 25,
-            },
-            db=db,
-        )
-
-    assert result == expected
-    mock_controller.assert_called_once_with(
-        db,
-        crawler_id=41,
-        apply=True,
-        patch_artifact_id=1013,
-        limit=25,
-    )
-
-
-def test_selector_patch_registry_promotion_controller_route_maps_missing_to_404() -> None:
-    db = MagicMock()
-
-    with patch(
-        "webarchiver.api.routes_generated_scripts.site_crawler_service.selector_patch_registry_promotion_controller",
-        side_effect=LookupError("generated site crawler not found"),
-    ):
-        try:
-            routes_generated_scripts.run_generated_site_crawler_selector_patch_registry_promotion_controller(
-                999,
-                {"apply": False},
-                db=db,
-            )
-        except Exception as exc:
-            assert getattr(exc, "status_code") == 404
-            assert getattr(exc, "detail") == "generated site crawler not found"
-        else:
-            raise AssertionError("expected 404")
-
-
-def test_selector_patch_script_registry_activation_controller_route_delegates() -> None:
-    db = MagicMock()
-    expected = {
-        "profile": "generated-site-crawler-selector-drift-selector-patch-script-registry-activation-controller-v1",
-        "controller_decision": "script_registry_activation_applied",
-    }
-
-    with patch(
-        "webarchiver.api.routes_generated_scripts.site_crawler_service.selector_patch_script_registry_activation_controller",
-        return_value=expected,
-    ) as mock_controller:
-        result = routes_generated_scripts.run_generated_site_crawler_selector_patch_script_registry_activation_controller(
-            41,
-            {
-                "apply": True,
-                "patch_artifact_id": 1013,
-                "limit": 25,
-            },
-            db=db,
-        )
-
-    assert result == expected
-    mock_controller.assert_called_once_with(
-        db,
-        crawler_id=41,
-        apply=True,
-        patch_artifact_id=1013,
-        limit=25,
-    )
-
-
-def test_selector_patch_script_registry_activation_controller_route_maps_missing_to_404() -> None:
-    db = MagicMock()
-
-    with patch(
-        "webarchiver.api.routes_generated_scripts.site_crawler_service.selector_patch_script_registry_activation_controller",
-        side_effect=LookupError("crawler script not found"),
-    ):
-        try:
-            routes_generated_scripts.run_generated_site_crawler_selector_patch_script_registry_activation_controller(
-                999,
-                {"apply": False},
-                db=db,
-            )
-        except Exception as exc:
-            assert getattr(exc, "status_code") == 404
-            assert getattr(exc, "detail") == "crawler script not found"
-        else:
-            raise AssertionError("expected 404")
-
-
-def test_selector_patch_deployment_rollout_controller_route_delegates() -> None:
-    db = MagicMock()
-    expected = {
-        "profile": "generated-site-crawler-selector-drift-selector-patch-deployment-rollout-controller-v1",
-        "controller_decision": "deployment_rollout_applied",
-    }
-
-    with patch(
-        "webarchiver.api.routes_generated_scripts.site_crawler_service.selector_patch_deployment_rollout_controller",
-        return_value=expected,
-    ) as mock_controller:
-        result = routes_generated_scripts.run_generated_site_crawler_selector_patch_deployment_rollout_controller(
-            41,
-            {
-                "apply": True,
-                "patch_artifact_id": 1013,
-                "limit": 25,
-            },
-            db=db,
-        )
-
-    assert result == expected
-    mock_controller.assert_called_once_with(
-        db,
-        crawler_id=41,
-        apply=True,
-        patch_artifact_id=1013,
-        limit=25,
-    )
-
-
-def test_selector_patch_deployment_rollout_controller_route_maps_missing_to_404() -> None:
-    db = MagicMock()
-
-    with patch(
-        "webarchiver.api.routes_generated_scripts.site_crawler_service.selector_patch_deployment_rollout_controller",
-        side_effect=LookupError("generated site crawler not found"),
-    ):
-        try:
-            routes_generated_scripts.run_generated_site_crawler_selector_patch_deployment_rollout_controller(
-                999,
-                {"apply": False},
-                db=db,
-            )
-        except Exception as exc:
-            assert getattr(exc, "status_code") == 404
-            assert getattr(exc, "detail") == "generated site crawler not found"
-        else:
-            raise AssertionError("expected 404")
-
-
-def test_selector_patch_schedule_activation_controller_route_delegates() -> None:
-    db = MagicMock()
-    expected = {
-        "profile": "generated-site-crawler-selector-drift-selector-patch-schedule-activation-controller-v1",
-        "controller_decision": "schedule_activation_applied",
-    }
-
-    with patch(
-        "webarchiver.api.routes_generated_scripts.site_crawler_service.selector_patch_schedule_activation_controller",
-        return_value=expected,
-    ) as mock_controller:
-        result = routes_generated_scripts.run_generated_site_crawler_selector_patch_schedule_activation_controller(
-            41,
-            {
-                "apply": True,
-                "patch_artifact_id": 1013,
-                "limit": 25,
-            },
-            db=db,
-        )
-
-    assert result == expected
-    mock_controller.assert_called_once_with(
-        db,
-        crawler_id=41,
-        apply=True,
-        patch_artifact_id=1013,
-        limit=25,
-    )
-
-
-def test_selector_patch_schedule_activation_controller_route_maps_missing_to_404() -> None:
-    db = MagicMock()
-
-    with patch(
-        "webarchiver.api.routes_generated_scripts.site_crawler_service.selector_patch_schedule_activation_controller",
-        side_effect=LookupError("generated site crawler not found"),
-    ):
-        try:
-            routes_generated_scripts.run_generated_site_crawler_selector_patch_schedule_activation_controller(
-                999,
-                {"apply": False},
-                db=db,
-            )
-        except Exception as exc:
-            assert getattr(exc, "status_code") == 404
-            assert getattr(exc, "detail") == "generated site crawler not found"
-        else:
-            raise AssertionError("expected 404")
-
-
-def test_selector_patch_schedule_request_enqueue_controller_route_delegates() -> None:
-    db = MagicMock()
-    expected = {
-        "profile": "generated-site-crawler-selector-drift-selector-patch-schedule-request-enqueue-controller-v1",
-        "controller_decision": "schedule_request_enqueued",
-    }
-
-    with patch(
-        "webarchiver.api.routes_generated_scripts.site_crawler_service.selector_patch_schedule_request_enqueue_controller",
-        return_value=expected,
-    ) as mock_controller:
-        result = routes_generated_scripts.run_generated_site_crawler_selector_patch_schedule_request_enqueue_controller(
-            41,
-            {
-                "apply": True,
-                "patch_artifact_id": 1013,
-                "limit": 25,
-                "now": "2026-05-23T11:00:00+00:00",
-            },
-            db=db,
-        )
-
-    assert result == expected
-    mock_controller.assert_called_once()
-    _, kwargs = mock_controller.call_args
-    assert kwargs["crawler_id"] == 41
-    assert kwargs["apply"] is True
-    assert kwargs["patch_artifact_id"] == 1013
-    assert kwargs["limit"] == 25
-    assert kwargs["now"].isoformat() == "2026-05-23T11:00:00+00:00"
-
-
-def test_selector_patch_schedule_request_enqueue_controller_route_maps_missing_to_404() -> None:
-    db = MagicMock()
-
-    with patch(
-        "webarchiver.api.routes_generated_scripts.site_crawler_service.selector_patch_schedule_request_enqueue_controller",
-        side_effect=LookupError("generated site crawler not found"),
-    ):
-        try:
-            routes_generated_scripts.run_generated_site_crawler_selector_patch_schedule_request_enqueue_controller(
-                999,
-                {"apply": False},
-                db=db,
-            )
-        except Exception as exc:
-            assert getattr(exc, "status_code") == 404
-            assert getattr(exc, "detail") == "generated site crawler not found"
-        else:
-            raise AssertionError("expected 404")
-
-
 def test_get_generated_site_crawler_route_returns_404_for_missing_registry_row() -> None:
     db = MagicMock()
 
@@ -1642,12 +516,12 @@ def test_generated_crawler_automation_requests_route_lists_automation_kind_filte
         result = routes_generated_scripts.list_generated_crawler_automation_requests(
             limit=25,
             status="pending",
-            automation_kind="repair",
+            automation_kind="schedule",
             db=db,
         )
 
     assert result == expected
-    mock_list.assert_called_once_with(db, limit=25, status="pending", automation_kind="repair")
+    mock_list.assert_called_once_with(db, limit=25, status="pending", automation_kind="schedule")
 
 
 def test_generated_crawler_automation_requests_route_rejects_invalid_automation_kind_before_service() -> None:
@@ -1665,7 +539,7 @@ def test_generated_crawler_automation_requests_route_rejects_invalid_automation_
             )
         except Exception as exc:
             assert getattr(exc, "status_code") == 400
-            assert getattr(exc, "detail") == "automation_kind must be schedule, sensor, or repair"
+            assert getattr(exc, "detail") == "automation_kind must be schedule"
         else:
             raise AssertionError("expected 400")
 
@@ -1815,7 +689,7 @@ def test_retry_requeue_ready_generated_crawler_automation_requests_route_delegat
             {
                 "reviewer": "dana",
                 "limit": 25,
-                "automation_kind": "repair",
+                "automation_kind": "schedule",
                 "max_retry_count": 5,
                 "initial_backoff_seconds": 60,
                 "max_backoff_seconds": 900,
@@ -1828,7 +702,7 @@ def test_retry_requeue_ready_generated_crawler_automation_requests_route_delegat
         db,
         reviewer="dana",
         limit=25,
-        automation_kind="repair",
+        automation_kind="schedule",
         max_retry_count=5,
         initial_backoff_seconds=60,
         max_backoff_seconds=900,
@@ -1848,7 +722,7 @@ def test_retry_requeue_ready_generated_crawler_automation_requests_route_rejects
             ({"reviewer": "dana", "limit": "20"}, "limit must be an integer"),
             (
                 {"reviewer": "dana", "automation_kind": "unknown"},
-                "automation_kind must be schedule, sensor, or repair",
+                "automation_kind must be schedule",
             ),
         ):
             try:
@@ -1908,12 +782,12 @@ def test_requeue_dead_letter_generated_crawler_automation_requests_route_delegat
         return_value=expected,
     ) as mock_requeue:
         result = routes_generated_scripts.requeue_dead_letter_generated_crawler_automation_requests(
-            {"reviewer": "erin", "limit": 5, "automation_kind": "repair"},
+            {"reviewer": "erin", "limit": 5, "automation_kind": "schedule"},
             db=db,
         )
 
     assert result == expected
-    mock_requeue.assert_called_once_with(db, reviewer="erin", limit=5, automation_kind="repair")
+    mock_requeue.assert_called_once_with(db, reviewer="erin", limit=5, automation_kind="schedule")
 
 
 def test_requeue_dead_letter_generated_crawler_automation_requests_route_rejects_invalid_input() -> None:
@@ -1925,7 +799,7 @@ def test_requeue_dead_letter_generated_crawler_automation_requests_route_rejects
     ) as mock_requeue:
         for payload, detail in (
             ({"reviewer": " "}, "reviewer is required"),
-            ({"reviewer": "erin", "automation_kind": "crawler"}, "automation_kind must be schedule, sensor, or repair"),
+            ({"reviewer": "erin", "automation_kind": "crawler"}, "automation_kind must be schedule"),
         ):
             try:
                 routes_generated_scripts.requeue_dead_letter_generated_crawler_automation_requests(payload, db=db)
@@ -1992,15 +866,15 @@ def test_generated_crawler_automation_request_claim_next_route_delegates_automat
         return_value=expected,
     ) as mock_claim_next:
         result = routes_generated_scripts.claim_next_generated_crawler_automation_request(
-            {"worker_id": "repair-worker", "automation_kind": "repair", "visibility_timeout_seconds": 45},
+            {"worker_id": "schedule-worker", "automation_kind": "schedule", "visibility_timeout_seconds": 45},
             db=db,
         )
 
     assert result == expected
     mock_claim_next.assert_called_once_with(
         db,
-        worker_id="repair-worker",
-        automation_kind="repair",
+        worker_id="schedule-worker",
+        automation_kind="schedule",
         automation_status=None,
         visibility_timeout_seconds=45,
     )
@@ -2016,9 +890,9 @@ def test_generated_crawler_automation_request_claim_next_route_delegates_automat
     ) as mock_claim_next:
         result = routes_generated_scripts.claim_next_generated_crawler_automation_request(
             {
-                "worker_id": "repair-worker",
-                "automation_kind": "repair",
-                "automation_status": "selector_drift_repair_candidate",
+                "worker_id": "schedule-worker",
+                "automation_kind": "schedule",
+                "automation_status": "site_crawler_schedule_due",
                 "visibility_timeout_seconds": 45,
             },
             db=db,
@@ -2027,9 +901,9 @@ def test_generated_crawler_automation_request_claim_next_route_delegates_automat
     assert result == expected
     mock_claim_next.assert_called_once_with(
         db,
-        worker_id="repair-worker",
-        automation_kind="repair",
-        automation_status="selector_drift_repair_candidate",
+        worker_id="schedule-worker",
+        automation_kind="schedule",
+        automation_status="site_crawler_schedule_due",
         visibility_timeout_seconds=45,
     )
 
@@ -2047,7 +921,7 @@ def test_generated_crawler_automation_request_claim_next_route_rejects_invalid_a
             )
         except Exception as exc:
             assert getattr(exc, "status_code") == 400
-            assert getattr(exc, "detail") == "automation_kind must be schedule, sensor, or repair"
+            assert getattr(exc, "detail") == "automation_kind must be schedule"
         else:
             raise AssertionError("expected 400")
 
@@ -2368,7 +1242,7 @@ def test_create_generated_script_passes_max_evaluation_repair_cycles() -> None:
         suggested_script_name=None,
         apex_domain=None,
         trial_urls=None,
-        benchmark_dataset_id=None,
+        benchmark_cases=None,
         summarize_samples=False,
         use_generated_spec=True,
         max_evaluation_repair_cycles=1,
@@ -2570,7 +1444,7 @@ def test_create_generated_script_returns_staged_workflow_payload() -> None:
         "profile": {"stage": "profile"},
         "generation": {"stage": "generate"},
         "evaluation": {"stage": "evaluate", "acceptance": {"status": "accepted", "reason": "all_trials_succeeded"}},
-        "registration": {"script_id": 5, "status": "draft", "router_registered": False, "router_target": None},
+        "registration": {"script_id": 5, "status": "draft"},
         "provider": "claude",
         "pipeline_stage": "evaluate",
         "acceptance": {"status": "accepted", "reason": "all_trials_succeeded"},

@@ -50,8 +50,7 @@ def _valid_spec_payload() -> dict[str, object]:
                 {"name": "fetch", "capability": "requests_fetch", "description": "Fetch article HTML"},
                 {"name": "extract", "capability": "extract_structured", "description": "Extract article fields"},
                 {"name": "enqueue", "capability": "emit_discovered_url", "description": "Queue related links"},
-            ],
-            "fallback_strategy": "python_fallback",
+            ]
         },
         "capability_policy": {
             "requested_capabilities": [
@@ -65,10 +64,6 @@ def _valid_spec_payload() -> dict[str, object]:
                 "extract_structured",
                 "emit_discovered_url",
             ],
-        },
-        "python_fallback_script": {
-            "script_name": "example_news_fallback",
-            "reason": "Pagination needs custom handling if declarative routing fails.",
         },
     }
 
@@ -108,9 +103,7 @@ def test_generated_spec_v1_normalizes_policy_and_produces_review_summary() -> No
             "extraction_step_count": 1,
             "link_step_count": 0,
             "emit_step_count": 1,
-            "fallback_strategy": "python_fallback",
         },
-        "fallback_script": "example_news_fallback",
     }
 
 
@@ -272,15 +265,12 @@ def test_generated_spec_validation_feedback_groups_paths_and_repair_instructions
                 "capability": "browser_navigate",
                 "description": "Open the listing page",
             }
-        ],
-        "fallback_strategy": "manual_review",
+        ]
     }
     payload["capability_policy"] = {
         "requested_capabilities": ["browser_navigate"],
         "allowed_capabilities": ["browser_navigate"],
     }
-    payload["python_fallback_script"] = None
-
     with pytest.raises(ValidationError) as exc:
         GeneratedSpecV1.model_validate(payload)
 
@@ -306,16 +296,15 @@ def test_generated_spec_validation_feedback_groups_paths_and_repair_instructions
     ]
 
 
-def test_generated_spec_v1_comparable_dict_is_stable_and_excludes_freeform_fallback_reason() -> None:
+def test_generated_spec_v1_comparable_dict_is_stable_for_semantically_same_payload() -> None:
     first = GeneratedSpecV1.model_validate(_valid_spec_payload()).comparable_dict()
     payload = _valid_spec_payload()
-    fallback = payload["python_fallback_script"]
-    assert isinstance(fallback, dict)
-    fallback["reason"] = "Different prose from a later model run."
+    site_profile = payload["site_profile"]
+    assert isinstance(site_profile, dict)
+    site_profile["domains"] = [" example.com ", "example.com"]
     second = GeneratedSpecV1.model_validate(payload).comparable_dict()
 
     assert first == second
-    assert "reason" not in first["python_fallback_script"]
 
 
 def test_generated_spec_v1_accepts_route_package_style_matcher_payload() -> None:
@@ -406,22 +395,19 @@ def test_generated_spec_v1_accepts_proxy_fetch_without_browser_action() -> None:
         "steps": [
             {"name": "fetch-through-platform-proxy", "capability": "proxy_fetch", "description": "Fetch via platform proxy"},
             {"name": "extract", "capability": "extract_structured", "description": "Extract article fields"},
-        ],
-        "fallback_strategy": "manual_review",
+        ]
     }
     payload["capability_policy"] = {
         "requested_capabilities": ["proxy_fetch", "extract_structured"],
         "allowed_capabilities": ["proxy_fetch", "extract_structured"],
     }
-    payload["python_fallback_script"] = None
-
     plan = compile_generated_spec_to_script_plan(GeneratedSpecV1.model_validate(payload))
 
     assert plan["template_hints"]["generated_spec_review_summary"]["requested_capabilities"] == [
         "proxy_fetch",
         "extract_structured",
     ]
-    assert "http_get" in plan["requested_capabilities"]
+    assert "requests_fetch" in plan["requested_capabilities"]
 
 
 def test_generated_spec_v1_accepts_matching_browser_action_tool_name() -> None:
@@ -439,15 +425,12 @@ def test_generated_spec_v1_accepts_matching_browser_action_tool_name() -> None:
                     "acceptance": "Latest articles are visible",
                 },
             }
-        ],
-        "fallback_strategy": "manual_review",
+        ]
     }
     payload["capability_policy"] = {
         "requested_capabilities": ["browser_click"],
         "allowed_capabilities": ["browser_click"],
     }
-    payload["python_fallback_script"] = None
-
     plan = compile_generated_spec_to_script_plan(GeneratedSpecV1.model_validate(payload))
 
     assert plan["template_hints"]["generated_spec_browser_action_plan"] == [
@@ -478,15 +461,12 @@ def test_generated_spec_v1_compiles_browser_action_observation_instruction() -> 
                     "acceptance": "Latest articles are visible",
                 },
             }
-        ],
-        "fallback_strategy": "manual_review",
+        ]
     }
     payload["capability_policy"] = {
         "requested_capabilities": ["browser_click"],
         "allowed_capabilities": ["browser_click"],
     }
-    payload["python_fallback_script"] = None
-
     plan = compile_generated_spec_to_script_plan(GeneratedSpecV1.model_validate(payload))
 
     assert plan["template_hints"]["generated_spec_browser_action_plan"] == [
@@ -518,15 +498,12 @@ def test_generated_spec_v1_rejects_mismatched_browser_action_tool_name() -> None
                     "acceptance": "Latest articles are visible",
                 },
             }
-        ],
-        "fallback_strategy": "manual_review",
+        ]
     }
     payload["capability_policy"] = {
         "requested_capabilities": ["browser_click"],
         "allowed_capabilities": ["browser_click"],
     }
-    payload["python_fallback_script"] = None
-
     with pytest.raises(ValidationError, match="browser_action.tool_name must be browser.click for browser_click"):
         GeneratedSpecV1.model_validate(payload)
 
@@ -540,20 +517,17 @@ def test_generated_spec_v1_rejects_browser_capability_without_browser_action() -
                 "capability": "browser_navigate",
                 "description": "Open the listing page in a browser session",
             }
-        ],
-        "fallback_strategy": "manual_review",
+        ]
     }
     payload["capability_policy"] = {
         "requested_capabilities": ["browser_navigate"],
         "allowed_capabilities": ["browser_navigate"],
     }
-    payload["python_fallback_script"] = None
-
     with pytest.raises(ValidationError, match="browser capability step requires browser_action"):
         GeneratedSpecV1.model_validate(payload)
 
 
-def test_compile_generated_spec_maps_browser_screenshot_to_render_view_capability() -> None:
+def test_compile_generated_spec_preserves_browser_screenshot_runtime_capability() -> None:
     payload = _valid_spec_payload()
     payload["action_plan"] = {
         "steps": [
@@ -568,21 +542,18 @@ def test_compile_generated_spec_maps_browser_screenshot_to_render_view_capabilit
                 },
             },
             {"name": "extract", "capability": "extract_structured", "description": "Extract article fields"},
-        ],
-        "fallback_strategy": "manual_review",
+        ]
     }
     payload["capability_policy"] = {
         "requested_capabilities": ["browser_screenshot", "extract_structured"],
         "allowed_capabilities": ["browser_screenshot", "extract_structured"],
     }
-    payload["python_fallback_script"] = None
-
     plan = compile_generated_spec_to_script_plan(GeneratedSpecV1.model_validate(payload))
 
-    assert "render_view" in plan["requested_capabilities"]
+    assert "browser_screenshot" in plan["requested_capabilities"]
 
 
-def test_compile_generated_spec_maps_browser_type_to_render_view_capability() -> None:
+def test_compile_generated_spec_preserves_browser_type_runtime_capability() -> None:
     payload = _valid_spec_payload()
     payload["action_plan"] = {
         "steps": [
@@ -597,26 +568,15 @@ def test_compile_generated_spec_maps_browser_type_to_render_view_capability() ->
                 },
             },
             {"name": "extract", "capability": "extract_structured", "description": "Extract article fields"},
-        ],
-        "fallback_strategy": "manual_review",
+        ]
     }
     payload["capability_policy"] = {
         "requested_capabilities": ["browser_type", "extract_structured"],
         "allowed_capabilities": ["browser_type", "extract_structured"],
     }
-    payload["python_fallback_script"] = None
-
     plan = compile_generated_spec_to_script_plan(GeneratedSpecV1.model_validate(payload))
 
-    assert "render_view" in plan["requested_capabilities"]
-
-
-def test_generated_spec_v1_rejects_fallback_script_without_reason() -> None:
-    payload = _valid_spec_payload()
-    payload["python_fallback_script"] = {"script_name": "example_news_fallback"}
-
-    with pytest.raises(ValidationError, match="fallback reason must be non-empty"):
-        GeneratedSpecV1.model_validate(payload)
+    assert "browser_type" in plan["requested_capabilities"]
 
 
 def test_generated_spec_v1_rejects_save_policy_without_useful_information() -> None:
@@ -643,5 +603,3 @@ def test_generated_spec_v1_rejects_save_policy_without_evidence_requirements() -
 
     with pytest.raises(ValidationError, match="save_policy evidence_requirements must include at least one item"):
         GeneratedSpecV1.model_validate(payload)
-
-

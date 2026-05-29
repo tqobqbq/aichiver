@@ -3,8 +3,8 @@ from __future__ import annotations
 from dataclasses import dataclass
 
 from webarchiver.scoring.link_features import LinkFeatures
-from webarchiver.topic_profile import TopicProfile
-from webarchiver.topic_terms import any_term_matches
+from webarchiver.scoring.topic_terms import any_term_matches
+from webarchiver.scoring.topic_profile import TopicProfile
 
 
 TOPIC_LINK_SCORER_VERSION = "topic-link-rule-v1"

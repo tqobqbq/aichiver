@@ -2,7 +2,7 @@ from __future__ import annotations
 
 from sqlalchemy.orm import Session
 
-from webarchiver.codebooks import request_method_codes, scheme_codes
+from webarchiver.db.codebooks import request_method_codes, scheme_codes
 from webarchiver.db.enums import ScriptStatus
 from webarchiver.db.models import CrawlerScript
 from webarchiver.db.session import Base, engine

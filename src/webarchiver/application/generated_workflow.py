@@ -10,16 +10,13 @@ from webarchiver.ai.providers.claude import ClaudeProvider
 from webarchiver.ai.site_structure import build_site_structure
 from webarchiver.application.archive_service import ArchiveService
 from webarchiver.application.generated_benchmarks import (
-    GeneratedScriptBenchmarkDatasetService,
+    normalize_benchmark_cases,
     score_evaluation_against_benchmark_cases,
 )
 from webarchiver.application.generated_runs import record_generated_script_run
-from webarchiver.application.generated_runs import record_generated_ai_call_quota_ledger_rows
-from webarchiver.router_admin import get_router_map
-from webarchiver.runtime_capabilities import RuntimeMode, decide_browser_escalation
+from webarchiver.script_runtime.capabilities import RuntimeMode, decide_browser_escalation
 from webarchiver.application.script_generation import generate_script_file
 from webarchiver.application.script_generation import register_generated_script
-from webarchiver.db.models import GeneratedScriptRun
 
 
 class GeneratedScriptWorkflow:
@@ -33,9 +30,6 @@ class GeneratedScriptWorkflow:
         generate_script_from_plan_fn: Callable[[dict], dict] | None = None,
         register_generated_script_fn: Callable[[Session, str], Any] = register_generated_script,
         record_generated_run_fn: Callable[..., Any] = record_generated_script_run,
-        record_ai_call_quota_ledger_fn: Callable[..., Any] = record_generated_ai_call_quota_ledger_rows,
-        get_router_map_fn: Callable[[], dict[str, str]] = get_router_map,
-        benchmark_dataset_service: GeneratedScriptBenchmarkDatasetService | None = None,
     ) -> None:
         self.provider = provider or ClaudeProvider()
         self.archive_service = archive_service or ArchiveService()
@@ -44,9 +38,6 @@ class GeneratedScriptWorkflow:
         self._generate_script_from_plan = generate_script_from_plan_fn or _generate_script_from_plan
         self._register_generated_script = register_generated_script_fn
         self._record_generated_run = record_generated_run_fn
-        self._record_ai_call_quota_ledger = record_ai_call_quota_ledger_fn
-        self._get_router_map = get_router_map_fn
-        self.benchmark_dataset_service = benchmark_dataset_service or GeneratedScriptBenchmarkDatasetService()
 
     def create_and_optionally_trial(
         self,
@@ -56,12 +47,11 @@ class GeneratedScriptWorkflow:
         suggested_script_name: str | None = None,
         apex_domain: str | None = None,
         trial_urls: list[str] | None = None,
-        benchmark_dataset_id: int | None = None,
+        benchmark_cases: list[str | dict[str, Any]] | None = None,
         summarize_samples: bool = False,
         use_generated_spec: bool = False,
         max_repair_attempts: int = 0,
         max_evaluation_repair_cycles: int = 0,
-        provider_call_gate_fn: Callable[[Session, str], None] | None = None,
     ) -> dict[str, object]:
         if isinstance(max_repair_attempts, bool) or max_repair_attempts < 0:
             raise ValueError("max_repair_attempts must be >= 0")
@@ -69,33 +59,25 @@ class GeneratedScriptWorkflow:
             raise ValueError("max_evaluation_repair_cycles must be >= 0")
         samples = _validate_samples(samples)
         model_samples = _samples_with_site_structure(samples)
-        sample_summaries = (
-            _summarize_samples(self.provider, model_samples, db=db, provider_call_gate_fn=provider_call_gate_fn)
-            if summarize_samples
-            else []
-        )
+        sample_summaries = _summarize_samples(self.provider, model_samples) if summarize_samples else []
         model_samples = _samples_with_summaries(model_samples, sample_summaries) if sample_summaries else model_samples
-        _enforce_provider_call_gate(db, provider_call_gate_fn, "profile")
         profile = self._analyze_domain(self.provider, model_samples)
         if suggested_script_name:
             profile["suggested_script_name"] = suggested_script_name
         generated_spec_payload: dict[str, object] | None = None
         if use_generated_spec:
-            _enforce_provider_call_gate(db, provider_call_gate_fn, "generate_spec")
             generated_spec_payload, generation = self._generate_from_generated_spec(
                 profile=profile,
                 model_samples=model_samples,
                 max_repair_attempts=max_repair_attempts,
             )
         else:
-            _enforce_provider_call_gate(db, provider_call_gate_fn, "generate")
             generation = self._generate_script(self.provider, profile, model_samples)
         script = self._register_generated_script(db, generation["script_path"])
         effective_trial_urls = trial_urls
-        benchmark_cases: list[dict[str, object]] = []
-        if effective_trial_urls is None and benchmark_dataset_id is not None:
-            benchmark_cases = self.benchmark_dataset_service.get_dataset_cases(db, dataset_id=benchmark_dataset_id)
-            effective_trial_urls = [str(case["url"]) for case in benchmark_cases]
+        normalized_benchmark_cases = normalize_benchmark_cases(benchmark_cases) if benchmark_cases is not None else []
+        if effective_trial_urls is None and normalized_benchmark_cases:
+            effective_trial_urls = [str(case["url"]) for case in normalized_benchmark_cases]
         evaluate_kwargs: dict[str, object] = {
             "archive_service": self.archive_service,
             "db": db,
@@ -109,10 +91,9 @@ class GeneratedScriptWorkflow:
         if extraction_schema is not None:
             evaluate_kwargs["extraction_schema"] = extraction_schema
         evaluation = self.provider.evaluate(**evaluate_kwargs)
-        if benchmark_cases and isinstance(evaluation, dict):
-            evaluation = score_evaluation_against_benchmark_cases(evaluation, benchmark_cases)
-        if benchmark_dataset_id is not None and isinstance(evaluation, dict):
-            evaluation["benchmark_dataset_id"] = benchmark_dataset_id
+        if normalized_benchmark_cases and isinstance(evaluation, dict):
+            evaluation = score_evaluation_against_benchmark_cases(evaluation, normalized_benchmark_cases)
+            evaluation["benchmark_case_count"] = len(normalized_benchmark_cases)
             evaluation["benchmark_trial_urls"] = effective_trial_urls or []
         evaluation_repair_attempts: list[dict[str, object]] = []
         cumulative_evaluation_repair_feedback: list[dict[str, object]] = []
@@ -122,7 +103,6 @@ class GeneratedScriptWorkflow:
                 if evaluation_repair_feedback is None:
                     break
                 cumulative_evaluation_repair_feedback.append(evaluation_repair_feedback)
-                _enforce_provider_call_gate(db, provider_call_gate_fn, "generate_spec_repair")
                 generated_spec_payload, generation = self._generate_from_generated_spec(
                     profile=profile,
                     model_samples=model_samples,
@@ -143,10 +123,9 @@ class GeneratedScriptWorkflow:
                 if extraction_schema is not None:
                     evaluate_kwargs["extraction_schema"] = extraction_schema
                 evaluation = self.provider.evaluate(**evaluate_kwargs)
-                if benchmark_cases and isinstance(evaluation, dict):
-                    evaluation = score_evaluation_against_benchmark_cases(evaluation, benchmark_cases)
-                if benchmark_dataset_id is not None and isinstance(evaluation, dict):
-                    evaluation["benchmark_dataset_id"] = benchmark_dataset_id
+                if normalized_benchmark_cases and isinstance(evaluation, dict):
+                    evaluation = score_evaluation_against_benchmark_cases(evaluation, normalized_benchmark_cases)
+                    evaluation["benchmark_case_count"] = len(normalized_benchmark_cases)
                     evaluation["benchmark_trial_urls"] = effective_trial_urls or []
                 evaluation_repair_attempts.append(
                     {
@@ -157,7 +136,6 @@ class GeneratedScriptWorkflow:
                         "acceptance": evaluation.get("acceptance") if isinstance(evaluation, dict) else None,
                     }
                 )
-        router_map = self._get_router_map()
         acceptance = evaluation.get("acceptance") if isinstance(evaluation, dict) else None
         lineage = {}
         for sample_summary in sample_summaries:
@@ -179,8 +157,6 @@ class GeneratedScriptWorkflow:
         registration = {
             "script_id": script.id,
             "status": script.status.value,
-            "router_registered": bool(apex_domain and router_map.get(apex_domain)),
-            "router_target": router_map.get(apex_domain) if apex_domain else None,
         }
         runtime_capability_evidence = _runtime_capability_evidence(generation)
         if runtime_capability_evidence and isinstance(generation, dict):
@@ -201,7 +177,7 @@ class GeneratedScriptWorkflow:
             "acceptance": acceptance,
             "lineage": lineage,
             "runtime_capability_evidence": runtime_capability_evidence,
-            "benchmark_dataset_id": benchmark_dataset_id,
+            "benchmark_case_count": len(normalized_benchmark_cases),
             "script_id": script.id,
             "script_path": generation["script_path"],
             "script_name": generation["script_name"],
@@ -250,8 +226,6 @@ class GeneratedScriptWorkflow:
         if sample_summaries:
             run_kwargs["sample_summaries"] = sample_summaries
         run = self._record_generated_run(db, **run_kwargs)
-        if isinstance(run, GeneratedScriptRun):
-            self._record_ai_call_quota_ledger(db, [run], commit=False)
         result["run_id"] = run.id
         return result
 
@@ -290,25 +264,11 @@ class GeneratedScriptWorkflow:
 def _summarize_samples(
     provider: Any,
     samples: list[dict],
-    *,
-    db: Session,
-    provider_call_gate_fn: Callable[[Session, str], None] | None,
 ) -> list[dict]:
     summaries: list[dict] = []
     for sample in samples:
-        _enforce_provider_call_gate(db, provider_call_gate_fn, "summarize_page")
         summaries.append(provider.summarize_page(_sample_snapshot(sample)))
     return summaries
-
-
-def _enforce_provider_call_gate(
-    db: Session,
-    provider_call_gate_fn: Callable[[Session, str], None] | None,
-    provider_stage: str,
-) -> None:
-    if provider_call_gate_fn is None:
-        return
-    provider_call_gate_fn(db, provider_stage)
 
 
 def _validate_samples(samples: list[dict]) -> list[dict]:
@@ -397,7 +357,6 @@ def _runtime_capability_evidence(generation: object) -> dict[str, object]:
                 "runtime_policy_version",
                 "runtime_capabilities",
                 "non_runtime_capabilities",
-                "runtime_capability_mapping",
                 "runtime_capability_decision",
             )
             if key in candidate
@@ -430,7 +389,7 @@ def _extraction_schema_for_evaluation(
     Prefer the compiled plan's ``template_hints.extraction_schema`` (which
     matches what the script will actually try to emit), falling back to the
     generated spec's ``extraction_spec`` payload. Returns ``None`` when no
-    schema is available so the legacy code path stays unchanged.
+    schema is available, allowing evaluation to run without schema validation.
     """
 
     if isinstance(generation, dict):

@@ -707,7 +707,7 @@ def test_sqlalchemy_enum_columns_store_public_values() -> None:
         ("post_captures", "trigger_type"): ["seed", "recrawl", "plugin", "manual"],
         ("post_captures", "status"): ["pending", "running", "completed", "failed"],
         ("route_package_trial_runs", "status"): ["running", "promoted", "rejected"],
-        ("route_package_blocked_urls", "status"): ["blocked_trial_quota", "released", "fallback"],
+        ("route_package_blocked_urls", "status"): ["blocked_trial_quota", "released"],
     }
 
     for (table_name, column_name), values in expected_values.items():

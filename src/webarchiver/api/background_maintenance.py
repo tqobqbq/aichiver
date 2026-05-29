@@ -32,14 +32,6 @@ are otherwise only run on explicit operator API hits:
   optionally reclaims expired generated payload extraction work item claims,
   without reading payload bytes, running extractors, or probing worker
   processes.
-* ``FrontierRunner.record_frontier_attempt_cold_export_manifest`` — optionally
-  records bounded terminal frontier attempt cold-export manifests for attempts
-  older than a configured cutoff, without reading payload bytes or deleting hot
-  rows.
-* ``FrontierRunner.export_pending_frontier_attempt_cold_export_artifacts`` —
-  optionally writes compact cold-export artifacts for recorded manifests,
-  without reading webpage payload bytes or deleting hot rows.
-
 This module exposes a small ``BackgroundMaintenanceService`` plus a
 ``maintenance_lifespan`` async context manager so ``create_app()`` can opt in
 to the background loop with one call. The service is **disabled by default**;
@@ -56,7 +48,6 @@ import hashlib
 import logging
 import os
 from dataclasses import dataclass, field
-from datetime import UTC, datetime, timedelta
 from typing import Any, Callable
 
 from sqlalchemy import text
@@ -82,13 +73,6 @@ _DEFAULT_GENERATED_PAYLOAD_WORKER_LEASE_EXPIRE_STALE_BATCH_SIZE = 100
 _DEFAULT_GENERATED_PAYLOAD_WORK_ITEM_RECLAIM_INTERVAL_SECONDS = 30.0
 _DEFAULT_GENERATED_PAYLOAD_WORK_ITEM_RECLAIM_BATCH_SIZE = 100
 _DEFAULT_GENERATED_PAYLOAD_WORK_ITEM_RECLAIM_RETRY_DELAY_SECONDS = 300
-_DEFAULT_FRONTIER_ATTEMPT_COLD_EXPORT_MANIFEST_INTERVAL_SECONDS = 3600.0
-_DEFAULT_FRONTIER_ATTEMPT_COLD_EXPORT_MANIFEST_BATCH_SIZE = 1000
-_DEFAULT_FRONTIER_ATTEMPT_COLD_EXPORT_MANIFEST_CUTOFF_AGE_SECONDS = 86400
-_DEFAULT_FRONTIER_ATTEMPT_COLD_EXPORT_ARTIFACT_INTERVAL_SECONDS = 3600.0
-_DEFAULT_FRONTIER_ATTEMPT_COLD_EXPORT_ARTIFACT_BATCH_SIZE = 10
-
-
 @dataclass(frozen=True)
 class BackgroundWorkerTickAssignment:
     """A static worker lease generation that this process is allowed to tick.
@@ -148,21 +132,6 @@ class BackgroundMaintenanceConfig:
     generated_crawler_automation_stale_reclaim_max_stalled_count: int = (
         _DEFAULT_GENERATED_CRAWLER_AUTOMATION_STALE_RECLAIM_MAX_STALLED_COUNT
     )
-    frontier_attempt_cold_export_manifest_interval_seconds: float = (
-        _DEFAULT_FRONTIER_ATTEMPT_COLD_EXPORT_MANIFEST_INTERVAL_SECONDS
-    )
-    frontier_attempt_cold_export_manifest_batch_size: int = (
-        _DEFAULT_FRONTIER_ATTEMPT_COLD_EXPORT_MANIFEST_BATCH_SIZE
-    )
-    frontier_attempt_cold_export_manifest_cutoff_age_seconds: int = (
-        _DEFAULT_FRONTIER_ATTEMPT_COLD_EXPORT_MANIFEST_CUTOFF_AGE_SECONDS
-    )
-    frontier_attempt_cold_export_artifact_interval_seconds: float = (
-        _DEFAULT_FRONTIER_ATTEMPT_COLD_EXPORT_ARTIFACT_INTERVAL_SECONDS
-    )
-    frontier_attempt_cold_export_artifact_batch_size: int = (
-        _DEFAULT_FRONTIER_ATTEMPT_COLD_EXPORT_ARTIFACT_BATCH_SIZE
-    )
     advisory_locks_enabled: bool = False
 
     def __post_init__(self) -> None:
@@ -204,25 +173,6 @@ class BackgroundMaintenanceConfig:
             or self.generated_crawler_automation_stale_reclaim_max_stalled_count < 1
         ):
             raise ValueError("generated_crawler_automation_stale_reclaim_max_stalled_count must be >= 1")
-        if self.frontier_attempt_cold_export_manifest_interval_seconds <= 0:
-            raise ValueError("frontier_attempt_cold_export_manifest_interval_seconds must be > 0")
-        if (
-            isinstance(self.frontier_attempt_cold_export_manifest_batch_size, bool)
-            or self.frontier_attempt_cold_export_manifest_batch_size < 1
-        ):
-            raise ValueError("frontier_attempt_cold_export_manifest_batch_size must be >= 1")
-        if (
-            isinstance(self.frontier_attempt_cold_export_manifest_cutoff_age_seconds, bool)
-            or self.frontier_attempt_cold_export_manifest_cutoff_age_seconds < 1
-        ):
-            raise ValueError("frontier_attempt_cold_export_manifest_cutoff_age_seconds must be >= 1")
-        if self.frontier_attempt_cold_export_artifact_interval_seconds <= 0:
-            raise ValueError("frontier_attempt_cold_export_artifact_interval_seconds must be > 0")
-        if (
-            isinstance(self.frontier_attempt_cold_export_artifact_batch_size, bool)
-            or self.frontier_attempt_cold_export_artifact_batch_size < 1
-        ):
-            raise ValueError("frontier_attempt_cold_export_artifact_batch_size must be >= 1")
         self.frontier_worker_tick_assignments = tuple(self.frontier_worker_tick_assignments)
 
 
@@ -286,12 +236,6 @@ class BackgroundMaintenanceService:
         self._generated_crawler_automation_stale_reclaim_status = _TaskStatus(
             name="generated_crawler_automation_stale_reclaim"
         )
-        self._frontier_attempt_cold_export_manifest_status = _TaskStatus(
-            name="frontier_attempt_cold_export_manifest"
-        )
-        self._frontier_attempt_cold_export_artifact_status = _TaskStatus(
-            name="frontier_attempt_cold_export_artifact"
-        )
 
     @property
     def config(self) -> BackgroundMaintenanceConfig:
@@ -343,18 +287,6 @@ class BackgroundMaintenanceService:
             "generated_crawler_automation_stale_reclaim": (
                 self._generated_crawler_automation_stale_reclaim_status.snapshot(
                     enabled=generated_crawler_automation_stale_reclaim_enabled,
-                    advisory_locks_enabled=self._config.advisory_locks_enabled,
-                )
-            ),
-            "frontier_attempt_cold_export_manifest": (
-                self._frontier_attempt_cold_export_manifest_status.snapshot(
-                    enabled=self._config.enabled,
-                    advisory_locks_enabled=self._config.advisory_locks_enabled,
-                )
-            ),
-            "frontier_attempt_cold_export_artifact": (
-                self._frontier_attempt_cold_export_artifact_status.snapshot(
-                    enabled=self._config.enabled,
                     advisory_locks_enabled=self._config.advisory_locks_enabled,
                 )
             ),
@@ -549,67 +481,6 @@ class BackgroundMaintenanceService:
         finally:
             self._generated_crawler_automation_stale_reclaim_status.tick_count += 1
 
-
-    def tick_frontier_attempt_cold_export_manifest(self) -> None:
-        """Run one synchronous tick of terminal frontier attempt cold-export manifest recording."""
-
-        def record_manifest(session: Any) -> None:
-            cutoff_before = datetime.now(UTC) - timedelta(
-                seconds=self._config.frontier_attempt_cold_export_manifest_cutoff_age_seconds
-            )
-            self._frontier_runner.record_frontier_attempt_cold_export_manifest(
-                session,
-                cutoff_before=cutoff_before,
-                limit=self._config.frontier_attempt_cold_export_manifest_batch_size,
-                partition_key=None,
-            )
-
-        try:
-            self._run_with_optional_advisory_lock(
-                status=self._frontier_attempt_cold_export_manifest_status,
-                lock_key="background-maintenance:frontier-attempt-cold-export-manifest",
-                work=record_manifest,
-            )
-        except Exception as exc:  # pragma: no cover - logged for ops visibility
-            self._frontier_attempt_cold_export_manifest_status.error_count += 1
-            self._frontier_attempt_cold_export_manifest_status.last_error = f"{type(exc).__name__}: {exc}"
-            logger.warning(
-                "background frontier attempt cold-export manifest tick failed: %s: %s",
-                type(exc).__name__,
-                exc,
-            )
-        else:
-            self._frontier_attempt_cold_export_manifest_status.last_error = None
-        finally:
-            self._frontier_attempt_cold_export_manifest_status.tick_count += 1
-
-    def tick_frontier_attempt_cold_export_artifact(self) -> None:
-        """Run one synchronous tick of pending frontier attempt cold-export artifact writing."""
-
-        try:
-            self._run_with_optional_advisory_lock(
-                status=self._frontier_attempt_cold_export_artifact_status,
-                lock_key="background-maintenance:frontier-attempt-cold-export-artifact",
-                work=lambda session: (
-                    self._frontier_runner.export_pending_frontier_attempt_cold_export_artifacts(
-                        session,
-                        limit=self._config.frontier_attempt_cold_export_artifact_batch_size,
-                    )
-                ),
-            )
-        except Exception as exc:  # pragma: no cover - logged for ops visibility
-            self._frontier_attempt_cold_export_artifact_status.error_count += 1
-            self._frontier_attempt_cold_export_artifact_status.last_error = f"{type(exc).__name__}: {exc}"
-            logger.warning(
-                "background frontier attempt cold-export artifact tick failed: %s: %s",
-                type(exc).__name__,
-                exc,
-            )
-        else:
-            self._frontier_attempt_cold_export_artifact_status.last_error = None
-        finally:
-            self._frontier_attempt_cold_export_artifact_status.tick_count += 1
-
     def tick_frontier_worker(self) -> None:
         """Run one synchronous tick across configured frontier worker assignments."""
 
@@ -751,8 +622,6 @@ class BackgroundMaintenanceService:
             self._tasks.append(asyncio.create_task(self._generated_site_crawler_schedule_cursor_advance_loop()))
         if self._generated_script_run_service is not None:
             self._tasks.append(asyncio.create_task(self._generated_crawler_automation_stale_reclaim_loop()))
-        self._tasks.append(asyncio.create_task(self._frontier_attempt_cold_export_manifest_loop()))
-        self._tasks.append(asyncio.create_task(self._frontier_attempt_cold_export_artifact_loop()))
         if self._config.frontier_worker_tick_assignments:
             self._tasks.append(asyncio.create_task(self._frontier_worker_tick_loop()))
 
@@ -852,32 +721,6 @@ class BackgroundMaintenanceService:
             except asyncio.CancelledError:  # pragma: no cover - task cancellation
                 break
 
-
-    async def _frontier_attempt_cold_export_manifest_loop(self) -> None:
-        assert self._stop_event is not None
-        interval = self._config.frontier_attempt_cold_export_manifest_interval_seconds
-        while not self._stop_event.is_set():
-            await asyncio.to_thread(self.tick_frontier_attempt_cold_export_manifest)
-            try:
-                await asyncio.wait_for(self._stop_event.wait(), timeout=interval)
-            except asyncio.TimeoutError:
-                continue
-            except asyncio.CancelledError:  # pragma: no cover - task cancellation
-                break
-
-    async def _frontier_attempt_cold_export_artifact_loop(self) -> None:
-        assert self._stop_event is not None
-        interval = self._config.frontier_attempt_cold_export_artifact_interval_seconds
-        while not self._stop_event.is_set():
-            await asyncio.to_thread(self.tick_frontier_attempt_cold_export_artifact)
-            try:
-                await asyncio.wait_for(self._stop_event.wait(), timeout=interval)
-            except asyncio.TimeoutError:
-                continue
-            except asyncio.CancelledError:  # pragma: no cover - task cancellation
-                break
-
-
 @contextlib.asynccontextmanager
 async def maintenance_lifespan(service: BackgroundMaintenanceService):
     """Async context manager that drives ``start``/``stop`` for FastAPI lifespan."""
@@ -968,26 +811,6 @@ def build_default_background_maintenance_service() -> BackgroundMaintenanceServi
             generated_crawler_automation_stale_reclaim_max_stalled_count=_env_int(
                 "WEBARCHIVER_GENERATED_CRAWLER_AUTOMATION_STALE_RECLAIM_MAX_STALLED_COUNT",
                 default=_DEFAULT_GENERATED_CRAWLER_AUTOMATION_STALE_RECLAIM_MAX_STALLED_COUNT,
-            ),
-            frontier_attempt_cold_export_manifest_interval_seconds=_env_float(
-                "WEBARCHIVER_FRONTIER_ATTEMPT_COLD_EXPORT_MANIFEST_INTERVAL_SECONDS",
-                default=_DEFAULT_FRONTIER_ATTEMPT_COLD_EXPORT_MANIFEST_INTERVAL_SECONDS,
-            ),
-            frontier_attempt_cold_export_manifest_batch_size=_env_int(
-                "WEBARCHIVER_FRONTIER_ATTEMPT_COLD_EXPORT_MANIFEST_BATCH_SIZE",
-                default=_DEFAULT_FRONTIER_ATTEMPT_COLD_EXPORT_MANIFEST_BATCH_SIZE,
-            ),
-            frontier_attempt_cold_export_manifest_cutoff_age_seconds=_env_int(
-                "WEBARCHIVER_FRONTIER_ATTEMPT_COLD_EXPORT_MANIFEST_CUTOFF_AGE_SECONDS",
-                default=_DEFAULT_FRONTIER_ATTEMPT_COLD_EXPORT_MANIFEST_CUTOFF_AGE_SECONDS,
-            ),
-            frontier_attempt_cold_export_artifact_interval_seconds=_env_float(
-                "WEBARCHIVER_FRONTIER_ATTEMPT_COLD_EXPORT_ARTIFACT_INTERVAL_SECONDS",
-                default=_DEFAULT_FRONTIER_ATTEMPT_COLD_EXPORT_ARTIFACT_INTERVAL_SECONDS,
-            ),
-            frontier_attempt_cold_export_artifact_batch_size=_env_int(
-                "WEBARCHIVER_FRONTIER_ATTEMPT_COLD_EXPORT_ARTIFACT_BATCH_SIZE",
-                default=_DEFAULT_FRONTIER_ATTEMPT_COLD_EXPORT_ARTIFACT_BATCH_SIZE,
             ),
             advisory_locks_enabled=_env_bool("WEBARCHIVER_BACKGROUND_MAINTENANCE_ADVISORY_LOCKS_ENABLED"),
         ),

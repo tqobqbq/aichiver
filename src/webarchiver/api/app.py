@@ -24,7 +24,6 @@ from webarchiver.api.routes_proxies import router as proxies_router
 from webarchiver.api.routes_replay import router as replay_router
 from webarchiver.api.routes_route_packages import router as route_packages_router
 from webarchiver.api.routes_readiness import router as readiness_router
-from webarchiver.api.routes_router import router as router_router
 from webarchiver.api.routes_review_dashboard import router as review_dashboard_router
 from webarchiver.api.routes_scripts import router as scripts_router
 from webarchiver.api.routes_script_templates import router as script_templates_router
@@ -84,7 +83,6 @@ def create_app(
     app.include_router(scripts_router)
     app.include_router(script_templates_router)
     app.include_router(generated_scripts_router)
-    app.include_router(router_router)
     app.include_router(search_router)
     app.include_router(topic_review_router)
     app.include_router(proxies_router)

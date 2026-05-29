@@ -19,7 +19,7 @@ rollout 的最小治理单元是 route package，而不只是单个 generated sc
 
 当前 MVP 已实现 `promote_all` 整体 schema 晋升。promotion 前必须先得到 `accepted` trial run；任何 trial 执行失败都会把该 run 标为 `needs_review`，不能直接晋升。selected promotion is reserved for a later phase。
 
-当 quota 用尽时，URL 会进入 `blocked_trial_quota`。包被晋升后，这批 URL 会被释放；包被拒绝后，这批 URL 会被 marked `fallback` for later handling。
+当 quota 用尽时，URL 会进入 `blocked_trial_quota`。包被晋升或拒绝后，这批 URL 都会被释放；拒绝只表示该 trial package 不能污染正式归档，不再维护单独的 fallback parking 状态。
 
 ## 目标
 
@@ -136,7 +136,7 @@ v1 倾向在强自验证之后允许更自动的推进，但仍必须保留人�
 - promotion requires `acceptance_status=accepted`
 - `blocked_trial_quota`
 - `promote_all`
-- rejection 后的 `fallback` 标记
+- rejection 后释放 trial quota block，URL 回到正常调度路径
 - artifact namespace metadata
 
 后续阶段再决定的内容：

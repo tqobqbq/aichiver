@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 from webarchiver.capture.requests_capture import fetch_url
-from webarchiver.scripts_bridge import BaselineCrawlerScript
+from scripts.system.baseline_script_base import BaselineCrawlerScript
 
 
 class RequestsBaselineScript(BaselineCrawlerScript):

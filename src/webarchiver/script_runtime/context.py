@@ -5,14 +5,16 @@ from dataclasses import dataclass
 from sqlalchemy.orm import Session
 
 from webarchiver.db.models import CrawlerScript
-from webarchiver.discovery_observations import record_topic_link_observation
-from webarchiver.governance import GovernanceService
-from webarchiver.script_helpers import (
+from webarchiver.graph.topic_link_observations import record_topic_link_observation
+from webarchiver.script_runtime.helpers import (
+    can_enable_real_ddl,
+    get_script_trial_summary,
     get_or_create_content_type_code,
     get_or_create_method_code,
     get_or_create_scheme_code,
+    record_script_trial,
 )
-from webarchiver.shared_storage import (
+from webarchiver.storage.shared import (
     get_or_create_apex_domain,
     get_or_create_full_domain,
     get_or_create_url,
@@ -28,21 +30,20 @@ from webarchiver.shared_storage import (
 class ScriptContext:
     db: Session
     script_id: int
-    workspace_id: int = 0
 
     def get_script(self) -> CrawlerScript | None:
         return self.db.query(CrawlerScript).filter(CrawlerScript.id == self.script_id).one_or_none()
 
     def can_enable_real_ddl(self) -> bool:
-        return GovernanceService().can_enable_ddl(self.db, self.script_id)
+        return can_enable_real_ddl(self.db, self.script_id)
 
     def trial_summary(self) -> dict[str, object]:
-        return GovernanceService().get_trial_summary(self.db, self.script_id)
+        return get_script_trial_summary(self.db, self.script_id)
 
     def record_trial(self, *, capture_kind: str, capture_id: int | None, success: bool, self_validation_passed: bool, validation_report_json: dict | None):
-        return GovernanceService().record_trial(
+        return record_script_trial(
             self.db,
-            self.script_id,
+            script_id=self.script_id,
             capture_kind=capture_kind,
             capture_id=capture_id,
             success=success,

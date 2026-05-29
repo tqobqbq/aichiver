@@ -5,8 +5,8 @@ from webarchiver.scoring.topic_link_scorer import (
     score_topic_link_with_parameters,
 )
 from webarchiver.scoring.topic_scorer_versions import DEFAULT_TOPIC_SCORER_PARAMETERS, scorer_parameters_from_json
-from webarchiver.topic_profile import TopicProfile
-from webarchiver.topic_terms import any_term_matches
+from webarchiver.scoring.topic_terms import any_term_matches
+from webarchiver.scoring.topic_profile import TopicProfile
 
 
 def test_any_term_matches_accepts_text_then_terms() -> None:

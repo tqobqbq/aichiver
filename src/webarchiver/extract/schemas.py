@@ -66,8 +66,3 @@ class ScriptContract(BaseModel):
     key_fields: list[str] = Field(default_factory=list, description="Key fields selected by AI for this script.")
     save_only_key_information: bool = True
     include_comments_by_default: bool = True
-
-
-# Backward-compatibility aliases for older names used before the script-driven refactor.
-ExtractorValidationReport = ScriptValidationReport
-ExtractorScriptContract = ScriptContract

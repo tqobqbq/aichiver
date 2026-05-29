@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from webarchiver.frontier_strategy import DEFAULT_FRONTIER_STRATEGY
+from webarchiver.scheduler.frontier_strategy import DEFAULT_FRONTIER_STRATEGY
 
 
 METRIC_WEIGHTS = {

@@ -10,9 +10,7 @@ from sqlalchemy import create_engine
 from sqlalchemy.orm import sessionmaker
 
 import webarchiver.application.generated_runs as generated_runs_module
-from webarchiver.db.enums import ScriptStatus
 from webarchiver.db.models import (
-    CrawlerScript,
     GeneratedCrawlerAutomationRequest,
     GeneratedScriptRun,
 )
@@ -2711,246 +2709,17 @@ class _PromptModelOfflineReplayWorkItemDb:
         self.committed = True
 
 
-def test_enforce_ai_call_token_quota_fails_closed_without_removed_ledger() -> None:
-    now = datetime(2026, 5, 20, 12, 0, tzinfo=timezone.utc)
-    service = GeneratedScriptRunService()
-
-    result = service.enforce_ai_call_token_quota(
-        _GeneratedRunRowsDb([]),
-        max_tokens=1_000,
-        window_seconds=3_600,
-        requested_tokens=400,
-        now=now,
-    )
-
-    assert result["profile"] == "openai-responses-generated-ai-call-token-quota-enforcement-v1"
-    assert result["decision"] == "blocked"
-    assert result["used_tokens"] == 0
-    assert result["requested_tokens"] == 400
-    assert result["projected_tokens"] == 400
-    assert result["over_budget_tokens"] == 0
-    assert result["removed_table"] == "generated_ai_call_quota_ledgers"
-    assert result["removed_ledger_table_query"] is False
-    assert "removed_quota_ledger_unavailable" in result["block_reasons"]
-    dumped = json.dumps(result, sort_keys=True)
-    assert "https://example.com" not in dumped
-    assert "must-not-copy" not in dumped
-
-
-def test_record_generated_crawler_automation_requests_dedupes_by_run_key_without_launching_runs() -> None:
-    scripts = [
-        SimpleNamespace(id=21, status=ScriptStatus.ACTIVE, is_active=True, script_path="scripts/generated/active.py"),
-        SimpleNamespace(id=22, status=ScriptStatus.TRIAL, is_active=True, script_path="scripts/generated/review.py"),
-        SimpleNamespace(id=23, status=ScriptStatus.TRIAL, is_active=True, script_path="scripts/generated/repair.py"),
-    ]
-    good_trial = {
-        "success": True,
-        "result": {
-            "saved_records": [{"title": "Must not leak", "url": "https://private.example/article/1"}],
-            "record_identity": {"key_fields": ["url"], "record_type": "article"},
-            "readability_signal": {
-                "is_probably_readable": True,
-                "template_noise_ratio": 0.1,
-                "useful_text_signature": {"digest": "digest-good"},
-            },
-        },
-        "benchmark_expectation": {
-            "quality_expectations": [
-                {"metric": "max_template_noise_ratio", "expected": 0.25, "actual": 0.1, "passed": True}
-            ],
-            "schema_field_expectations": [{"field": "title", "passed": True}],
-        },
-    }
-    bad_trial = {
-        "success": True,
-        "result": {
-            "fields": {"title": "Template"},
-            "readability_signal": {"is_probably_readable": False, "template_noise_ratio": 0.9},
-        },
-        "benchmark_expectation": {
-            "quality_expectations": [
-                {"metric": "max_template_noise_ratio", "expected": 0.25, "actual": 0.9, "passed": False}
-            ],
-            "schema_field_expectations": [{"field": "title", "passed": False, "actual": "must-not-copy"}],
-        },
-    }
-    runs = [
-        SimpleNamespace(
-            id=501,
-            script_id=21,
-            provider="claude",
-            pipeline_stage="evaluate",
-            status="generated",
-            model="gpt-5.5",
-            provider_id="codex_local",
-            provider_name="codex-local",
-            wire_api="responses",
-            acceptance_status="accepted",
-            acceptance_reason="benchmark_expectations_passed",
-            samples_json=[],
-            profile_json={},
-            generation_json={"stage": "generate"},
-            evaluation_json={"stage": "evaluate", "trial_results": [good_trial]},
-            created_at=None,
-        ),
-        SimpleNamespace(
-            id=502,
-            script_id=22,
-            provider="claude",
-            pipeline_stage="evaluate",
-            status="generated",
-            model="gpt-5.5",
-            provider_id="codex_local",
-            provider_name="codex-local",
-            wire_api="responses",
-            acceptance_status="accepted",
-            acceptance_reason="benchmark_expectations_passed",
-            samples_json=[],
-            profile_json={},
-            generation_json={"stage": "generate"},
-            evaluation_json={"stage": "evaluate", "trial_results": [good_trial]},
-            created_at=None,
-        ),
-        SimpleNamespace(
-            id=503,
-            script_id=23,
-            provider="claude",
-            pipeline_stage="evaluate",
-            status="generated",
-            model="gpt-5.5",
-            provider_id="codex_local",
-            provider_name="codex-local",
-            wire_api="responses",
-            acceptance_status="needs_review",
-            acceptance_reason="benchmark_expectations_failed",
-            samples_json=[],
-            profile_json={},
-            generation_json={"stage": "generate"},
-            evaluation_json={"stage": "evaluate", "trial_results": [bad_trial]},
-            created_at=None,
-        ),
-    ]
-    existing = SimpleNamespace(
-        id=701,
-        run_key="generated-crawler:schedule:script-21:run-501:status-active",
-        script_id=21,
-        latest_run_id=501,
-        automation_kind="schedule",
-        automation_status="schedule_candidate",
-        deployment_status="active",
-        trigger="active_script_periodic_run",
-        request_status="pending",
-        request_json={"run_key_policy": {"advisory_only": True}},
-    )
-    db = _GeneratedAutomationRequestDb(
-        {
-            CrawlerScript: scripts,
-            GeneratedScriptRun: runs,
-            GeneratedCrawlerAutomationRequest: [existing],
-        }
-    )
-    service = GeneratedScriptRunService()
-
-    result = service.record_generated_crawler_automation_requests(db, limit=10)
-
-    assert db.committed is True
-    assert db.queries == [
-        CrawlerScript,
-        GeneratedScriptRun,
-        GeneratedCrawlerAutomationRequest,
-        GeneratedCrawlerAutomationRequest,
-        GeneratedCrawlerAutomationRequest,
-    ]
-    assert len(db.added) == 2
-    assert [row.run_key for row in db.added] == [
-        "generated-crawler:sensor:script-22:run-502:status-ready_for_review",
-        "generated-crawler:repair:script-23:run-503:status-needs_repair",
-    ]
-    assert db.added[0].request_status == "pending"
-    assert db.added[0].request_json["execution_policy"]["launch_crawler"] is False
-    assert db.added[0].request_json["run_key_policy"]["dedupe_scope"] == (
-        "automation_kind_script_id_latest_run_id_deployment_status"
-    )
-    assert db.added[1].request_json["candidate"]["blockers"] == ["validation_failures_present"]
-    assert result == {
-        "profile": "temporal-inspired-generated-crawler-automation-request-ledger-v1",
-        "source": "generated_crawler_automation_plan",
-        "request_limit": 10,
-        "input_candidate_count": 3,
-        "input_candidate_total_count": 3,
-        "input_candidate_truncated": False,
-        "request_count": 3,
-        "inserted_request_count": 2,
-        "already_recorded_request_count": 1,
-        "request_status_counts": {"already_recorded": 1, "inserted": 2},
-        "requests": [
-            {
-                "request_id": 701,
-                "run_key": "generated-crawler:schedule:script-21:run-501:status-active",
-                "script_id": 21,
-                "latest_run_id": 501,
-                "automation_kind": "schedule",
-                "automation_status": "schedule_candidate",
-                "deployment_status": "active",
-                "trigger": "active_script_periodic_run",
-                "request_status": "already_recorded",
-            },
-            {
-                "request_id": 800,
-                "run_key": "generated-crawler:sensor:script-22:run-502:status-ready_for_review",
-                "script_id": 22,
-                "latest_run_id": 502,
-                "automation_kind": "sensor",
-                "automation_status": "sensor_candidate",
-                "deployment_status": "ready_for_review",
-                "trigger": "deployment_ready_for_manual_review",
-                "request_status": "inserted",
-            },
-            {
-                "request_id": 801,
-                "run_key": "generated-crawler:repair:script-23:run-503:status-needs_repair",
-                "script_id": 23,
-                "latest_run_id": 503,
-                "automation_kind": "repair",
-                "automation_status": "repair_candidate",
-                "deployment_status": "needs_repair",
-                "trigger": "validation_blockers_present",
-                "request_status": "inserted",
-            },
-        ],
-        "limitations": [
-            "request_ledger_only",
-            "derived_from_automation_plan",
-            "not_workflow_runtime",
-            "not_schedule_daemon",
-            "not_crawler_execution",
-            "not_persistent_cursor_store",
-            "not_atomic_database_upsert",
-            "not_auto_script_promotion",
-            "not_raw_validation_store",
-            "raw_urls_not_returned",
-            "raw_script_source_not_returned",
-        ],
-    }
-    dumped = json.dumps(result)
-    assert "https://private.example" not in dumped
-    assert "Must not leak" not in dumped
-    assert "Template" not in dumped
-    assert "must-not-copy" not in dumped
-    assert "scripts/generated" not in dumped
-
-
 def test_list_generated_crawler_automation_requests_filters_pending_with_bounded_preview() -> None:
     rows = [
         SimpleNamespace(
             id=701,
-            run_key="generated-crawler:schedule:script-21:run-501:status-active",
+            run_key="generated-site-crawler:schedule:crawler-21:script-21:run-501:due-20260521T100000Z",
             script_id=21,
             latest_run_id=501,
             automation_kind="schedule",
-            automation_status="schedule_candidate",
-            deployment_status="active",
-            trigger="active_script_periodic_run",
+            automation_status="site_crawler_schedule_due",
+            deployment_status="deployed",
+            trigger="generated_site_crawler_next_due_at",
             request_status="pending",
             requested_at=datetime(2026, 5, 21, 10, 0, tzinfo=timezone.utc),
             request_json={
@@ -2960,39 +2729,39 @@ def test_list_generated_crawler_automation_requests_filters_pending_with_bounded
         ),
         SimpleNamespace(
             id=702,
-            run_key="generated-crawler:sensor:script-22:run-502:status-ready_for_review",
+            run_key="generated-site-crawler:schedule:crawler-22:script-22:run-502:due-20260521T100100Z",
             script_id=22,
             latest_run_id=502,
-            automation_kind="sensor",
-            automation_status="sensor_candidate",
-            deployment_status="ready_for_review",
-            trigger="deployment_ready_for_manual_review",
+            automation_kind="schedule",
+            automation_status="site_crawler_schedule_due",
+            deployment_status="deployed",
+            trigger="generated_site_crawler_next_due_at",
             request_status="pending",
             requested_at=datetime(2026, 5, 21, 10, 1, tzinfo=timezone.utc),
             request_json={},
         ),
         SimpleNamespace(
             id=703,
-            run_key="generated-crawler:repair:script-23:run-503:status-needs_repair",
+            run_key="generated-site-crawler:schedule:crawler-23:script-23:run-503:due-20260521T100200Z",
             script_id=23,
             latest_run_id=503,
-            automation_kind="repair",
-            automation_status="repair_candidate",
-            deployment_status="needs_repair",
-            trigger="validation_blockers_present",
+            automation_kind="schedule",
+            automation_status="site_crawler_schedule_due",
+            deployment_status="deployed",
+            trigger="generated_site_crawler_next_due_at",
             request_status="pending",
             requested_at=datetime(2026, 5, 21, 10, 2, tzinfo=timezone.utc),
             request_json={},
         ),
         SimpleNamespace(
             id=704,
-            run_key="generated-crawler:repair:script-24:run-504:status-needs_repair",
+            run_key="generated-site-crawler:schedule:crawler-24:script-24:run-504:due-20260521T100300Z",
             script_id=24,
             latest_run_id=504,
-            automation_kind="repair",
-            automation_status="repair_candidate",
-            deployment_status="needs_repair",
-            trigger="validation_blockers_present",
+            automation_kind="schedule",
+            automation_status="site_crawler_schedule_due",
+            deployment_status="deployed",
+            trigger="generated_site_crawler_next_due_at",
             request_status="claimed",
             requested_at=datetime(2026, 5, 21, 10, 3, tzinfo=timezone.utc),
             request_json={},
@@ -3013,29 +2782,29 @@ def test_list_generated_crawler_automation_requests_filters_pending_with_bounded
         "request_count": 2,
         "request_truncated": True,
         "request_status_counts": {"pending": 2},
-        "automation_kind_counts": {"schedule": 1, "sensor": 1},
+        "automation_kind_counts": {"schedule": 2},
         "requests": [
             {
                 "request_id": 701,
-                "run_key": "generated-crawler:schedule:script-21:run-501:status-active",
+                "run_key": "generated-site-crawler:schedule:crawler-21:script-21:run-501:due-20260521T100000Z",
                 "script_id": 21,
                 "latest_run_id": 501,
                 "automation_kind": "schedule",
-                "automation_status": "schedule_candidate",
-                "deployment_status": "active",
-                "trigger": "active_script_periodic_run",
+                "automation_status": "site_crawler_schedule_due",
+                "deployment_status": "deployed",
+                "trigger": "generated_site_crawler_next_due_at",
                 "request_status": "pending",
                 "requested_at": "2026-05-21T10:00:00+00:00",
             },
             {
                 "request_id": 702,
-                "run_key": "generated-crawler:sensor:script-22:run-502:status-ready_for_review",
+                "run_key": "generated-site-crawler:schedule:crawler-22:script-22:run-502:due-20260521T100100Z",
                 "script_id": 22,
                 "latest_run_id": 502,
-                "automation_kind": "sensor",
-                "automation_status": "sensor_candidate",
-                "deployment_status": "ready_for_review",
-                "trigger": "deployment_ready_for_manual_review",
+                "automation_kind": "schedule",
+                "automation_status": "site_crawler_schedule_due",
+                "deployment_status": "deployed",
+                "trigger": "generated_site_crawler_next_due_at",
                 "request_status": "pending",
                 "requested_at": "2026-05-21T10:01:00+00:00",
             },
@@ -3065,39 +2834,39 @@ def test_list_generated_crawler_automation_requests_filters_by_automation_kind()
     rows = [
         SimpleNamespace(
             id=711,
-            run_key="generated-crawler:schedule:script-31:run-511:status-active",
+            run_key="generated-site-crawler:schedule:crawler-31:script-31:run-511:due-20260521T101000Z",
             script_id=31,
             latest_run_id=511,
             automation_kind="schedule",
-            automation_status="schedule_candidate",
-            deployment_status="active",
-            trigger="active_script_periodic_run",
+            automation_status="site_crawler_schedule_due",
+            deployment_status="deployed",
+            trigger="generated_site_crawler_next_due_at",
             request_status="pending",
             requested_at=datetime(2026, 5, 21, 10, 10, tzinfo=timezone.utc),
             request_json={"candidate": {"url": "https://private.example/schedule"}},
         ),
         SimpleNamespace(
             id=712,
-            run_key="generated-crawler:repair:script-32:run-512:status-needs_repair",
+            run_key="generated-site-crawler:schedule:crawler-32:script-32:run-512:due-20260521T101100Z",
             script_id=32,
             latest_run_id=512,
-            automation_kind="repair",
-            automation_status="repair_candidate",
-            deployment_status="needs_repair",
-            trigger="validation_blockers_present",
+            automation_kind="schedule",
+            automation_status="site_crawler_schedule_due",
+            deployment_status="deployed",
+            trigger="generated_site_crawler_next_due_at",
             request_status="pending",
             requested_at=datetime(2026, 5, 21, 10, 11, tzinfo=timezone.utc),
             request_json={"candidate": {"url": "https://private.example/repair"}},
         ),
         SimpleNamespace(
             id=713,
-            run_key="generated-crawler:repair:script-33:run-513:status-needs_repair",
+            run_key="generated-site-crawler:schedule:crawler-33:script-33:run-513:due-20260521T101200Z",
             script_id=33,
             latest_run_id=513,
-            automation_kind="repair",
-            automation_status="repair_candidate",
-            deployment_status="needs_repair",
-            trigger="validation_blockers_present",
+            automation_kind="schedule",
+            automation_status="site_crawler_schedule_due",
+            deployment_status="deployed",
+            trigger="generated_site_crawler_next_due_at",
             request_status="claimed",
             requested_at=datetime(2026, 5, 21, 10, 12, tzinfo=timezone.utc),
             request_json={"candidate": {"url": "https://private.example/claimed"}},
@@ -3110,25 +2879,37 @@ def test_list_generated_crawler_automation_requests_filters_by_automation_kind()
         db,
         limit=20,
         status="pending",
-        automation_kind="repair",
+        automation_kind=" schedule ",
     )
 
     assert db.committed is False
     assert result["request_status_filter"] == "pending"
-    assert result["automation_kind_filter"] == "repair"
-    assert result["request_count"] == 1
-    assert result["request_status_counts"] == {"pending": 1}
-    assert result["automation_kind_counts"] == {"repair": 1}
+    assert result["automation_kind_filter"] == "schedule"
+    assert result["request_count"] == 2
+    assert result["request_status_counts"] == {"pending": 2}
+    assert result["automation_kind_counts"] == {"schedule": 2}
     assert result["requests"] == [
         {
+            "request_id": 711,
+            "run_key": "generated-site-crawler:schedule:crawler-31:script-31:run-511:due-20260521T101000Z",
+            "script_id": 31,
+            "latest_run_id": 511,
+            "automation_kind": "schedule",
+            "automation_status": "site_crawler_schedule_due",
+            "deployment_status": "deployed",
+            "trigger": "generated_site_crawler_next_due_at",
+            "request_status": "pending",
+            "requested_at": "2026-05-21T10:10:00+00:00",
+        },
+        {
             "request_id": 712,
-            "run_key": "generated-crawler:repair:script-32:run-512:status-needs_repair",
+            "run_key": "generated-site-crawler:schedule:crawler-32:script-32:run-512:due-20260521T101100Z",
             "script_id": 32,
             "latest_run_id": 512,
-            "automation_kind": "repair",
-            "automation_status": "repair_candidate",
-            "deployment_status": "needs_repair",
-            "trigger": "validation_blockers_present",
+            "automation_kind": "schedule",
+            "automation_status": "site_crawler_schedule_due",
+            "deployment_status": "deployed",
+            "trigger": "generated_site_crawler_next_due_at",
             "request_status": "pending",
             "requested_at": "2026-05-21T10:11:00+00:00",
         }
@@ -3145,7 +2926,7 @@ def test_requeue_failed_generated_crawler_automation_request_resets_terminal_sta
         script_id=55,
         latest_run_id=705,
         automation_kind="schedule",
-        automation_status="schedule_candidate",
+        automation_status="site_crawler_schedule_due",
         deployment_status="active",
         trigger="active_script_periodic_run",
         request_status="failed",
@@ -3229,7 +3010,7 @@ def test_requeue_failed_generated_crawler_automation_request_resets_terminal_sta
             "script_id": 55,
             "latest_run_id": 705,
             "automation_kind": "schedule",
-            "automation_status": "schedule_candidate",
+            "automation_status": "site_crawler_schedule_due",
             "deployment_status": "active",
             "trigger": "active_script_periodic_run",
             "request_status": "pending",
@@ -3269,7 +3050,7 @@ def test_retry_requeue_failed_generated_crawler_automation_request_requeues_read
         script_id=81,
         latest_run_id=781,
         automation_kind="schedule",
-        automation_status="schedule_candidate",
+        automation_status="site_crawler_schedule_due",
         deployment_status="active",
         trigger="active_script_periodic_run",
         request_status="failed",
@@ -3375,13 +3156,13 @@ def test_retry_requeue_failed_generated_crawler_automation_request_refuses_waiti
     now = datetime(2026, 5, 21, 13, 0, tzinfo=timezone.utc)
     waiting_row = SimpleNamespace(
         id=782,
-        run_key="generated-crawler:sensor:script-82:run-782:status-ready",
+        run_key="generated-site-crawler:schedule:crawler-82:script-82:run-782:due-20260521T090500Z",
         script_id=82,
         latest_run_id=782,
-        automation_kind="sensor",
-        automation_status="sensor_candidate",
-        deployment_status="ready_for_review",
-        trigger="trial_ready_sensor",
+        automation_kind="schedule",
+        automation_status="site_crawler_schedule_due",
+        deployment_status="deployed",
+        trigger="generated_site_crawler_next_due_at",
         request_status="failed",
         requested_at=datetime(2026, 5, 21, 9, 5, tzinfo=timezone.utc),
         claimed_by_worker="lost-worker",
@@ -3397,13 +3178,13 @@ def test_retry_requeue_failed_generated_crawler_automation_request_refuses_waiti
     )
     review_row = SimpleNamespace(
         id=783,
-        run_key="generated-crawler:repair:script-83:run-783:status-needs_repair",
+        run_key="generated-site-crawler:schedule:crawler-83:script-83:run-783:due-20260521T090500Z",
         script_id=83,
         latest_run_id=783,
-        automation_kind="repair",
-        automation_status="repair_candidate",
-        deployment_status="needs_repair",
-        trigger="validation_blockers_present",
+        automation_kind="schedule",
+        automation_status="site_crawler_schedule_due",
+        deployment_status="deployed",
+        trigger="generated_site_crawler_next_due_at",
         request_status="failed",
         requested_at=datetime(2026, 5, 21, 9, 5, tzinfo=timezone.utc),
         claimed_by_worker="lost-worker",
@@ -3490,7 +3271,7 @@ def test_retry_requeue_ready_generated_crawler_automation_requests_requeues_only
         script_id=84,
         latest_run_id=784,
         automation_kind="schedule",
-        automation_status="schedule_candidate",
+        automation_status="site_crawler_schedule_due",
         deployment_status="active",
         trigger="active_script_periodic_run",
         request_status="failed",
@@ -3513,7 +3294,7 @@ def test_retry_requeue_ready_generated_crawler_automation_requests_requeues_only
         script_id=85,
         latest_run_id=785,
         automation_kind="schedule",
-        automation_status="schedule_candidate",
+        automation_status="site_crawler_schedule_due",
         deployment_status="active",
         trigger="active_script_periodic_run",
         request_status="failed",
@@ -3531,13 +3312,13 @@ def test_retry_requeue_ready_generated_crawler_automation_requests_requeues_only
     )
     review_row = SimpleNamespace(
         id=786,
-        run_key="generated-crawler:repair:script-86:run-786:status-needs_repair",
+        run_key="generated-site-crawler:schedule:crawler-86:script-86:run-786:due-20260521T090700Z",
         script_id=86,
         latest_run_id=786,
-        automation_kind="repair",
-        automation_status="repair_candidate",
-        deployment_status="needs_repair",
-        trigger="validation_blockers_present",
+        automation_kind="schedule",
+        automation_status="site_crawler_schedule_due",
+        deployment_status="deployed",
+        trigger="generated_site_crawler_next_due_at",
         request_status="failed",
         requested_at=datetime(2026, 5, 21, 9, 7, tzinfo=timezone.utc),
         claimed_by_worker="review-worker",
@@ -3625,7 +3406,7 @@ def test_retry_requeue_ready_generated_crawler_automation_requests_requeues_only
     assert "j" * 64 not in dumped
 
 
-def test_retry_requeue_ready_generated_crawler_automation_requests_filters_kind_and_commits_only_when_mutated() -> None:
+def test_retry_requeue_ready_generated_crawler_automation_requests_accepts_schedule_filter_and_commits_only_when_mutated() -> None:
     now = datetime(2026, 5, 21, 14, 0, tzinfo=timezone.utc)
     schedule_row = SimpleNamespace(
         id=787,
@@ -3636,33 +3417,23 @@ def test_retry_requeue_ready_generated_crawler_automation_requests_filters_kind_
         completion_status="failed",
         completion_json={"summary": {"reason": "worker_failed"}},
     )
-    repair_row = SimpleNamespace(
-        id=788,
-        automation_kind="repair",
-        request_status="failed",
-        claim_count=1,
-        completed_at=now - timedelta(hours=1),
-        completion_status="failed",
-        completion_json={"summary": {"reason": "worker_failed"}},
-    )
-    db = _GeneratedAutomationRequestDb({GeneratedCrawlerAutomationRequest: [schedule_row, repair_row]})
+    db = _GeneratedAutomationRequestDb({GeneratedCrawlerAutomationRequest: [schedule_row]})
     service = GeneratedScriptRunService()
 
     result = service.retry_requeue_ready_generated_crawler_automation_requests(
         db,
         reviewer="dana",
         limit=20,
-        automation_kind=" repair ",
+        automation_kind=" schedule ",
         now=now,
     )
 
     assert db.committed is True
-    assert schedule_row.request_status == "failed"
-    assert repair_row.request_status == "pending"
-    assert result["automation_kind_filter"] == "repair"
+    assert schedule_row.request_status == "pending"
+    assert result["automation_kind_filter"] == "schedule"
     assert result["sampled_failed_request_count"] == 1
     assert result["retry_requeued_count"] == 1
-    assert result["execution_policy"]["automation_kind_filter"] == "repair"
+    assert result["execution_policy"]["automation_kind_filter"] == "schedule"
 
     waiting_only_row = SimpleNamespace(
         id=789,
@@ -3720,7 +3491,7 @@ def test_requeue_dead_letter_generated_crawler_automation_requests_requeues_only
         script_id=90,
         latest_run_id=790,
         automation_kind="schedule",
-        automation_status="schedule_candidate",
+        automation_status="site_crawler_schedule_due",
         deployment_status="active",
         trigger="active_script_periodic_run",
         request_status="failed",
@@ -3745,22 +3516,22 @@ def test_requeue_dead_letter_generated_crawler_automation_requests_requeues_only
     )
     ordinary_failed_row = SimpleNamespace(
         id=791,
-        run_key="generated-crawler:repair:script-91:run-791:status-needs_repair",
+        run_key="generated-site-crawler:schedule:crawler-91:script-91:run-791:due-20260521T090600Z",
         script_id=91,
         latest_run_id=791,
-        automation_kind="repair",
-        automation_status="repair_candidate",
-        deployment_status="needs_repair",
-        trigger="validation_blockers_present",
+        automation_kind="schedule",
+        automation_status="site_crawler_schedule_due",
+        deployment_status="deployed",
+        trigger="generated_site_crawler_next_due_at",
         request_status="failed",
         requested_at=datetime(2026, 5, 21, 9, 6, tzinfo=timezone.utc),
-        claimed_by_worker="repair-worker",
+        claimed_by_worker="schedule-worker",
         claimed_at=datetime(2026, 5, 21, 12, 0, tzinfo=timezone.utc),
         claim_expires_at=datetime(2026, 5, 21, 12, 5, tzinfo=timezone.utc),
         claim_token_hash="l" * 64,
         claim_token_hash_prefix="l" * 16,
         claim_count=1,
-        claim_json={"worker_id": "repair-worker"},
+        claim_json={"worker_id": "schedule-worker"},
         completed_at=datetime(2026, 5, 21, 12, 45, tzinfo=timezone.utc),
         completion_status="failed",
         completion_json={"summary": {"reason": "schema_validation_failed", "error_type": "ValidationError"}},
@@ -3830,7 +3601,7 @@ def test_requeue_dead_letter_generated_crawler_automation_requests_requeues_only
                 "script_id": 90,
                 "latest_run_id": 790,
                 "automation_kind": "schedule",
-                "automation_status": "schedule_candidate",
+                "automation_status": "site_crawler_schedule_due",
                 "deployment_status": "active",
                 "trigger": "active_script_periodic_run",
                 "request_status": "pending",
@@ -3840,7 +3611,7 @@ def test_requeue_dead_letter_generated_crawler_automation_requests_requeues_only
         "skipped_request_profiles": [
             {
                 "request_id": 791,
-                "automation_kind": "repair",
+                "automation_kind": "schedule",
                 "request_status": "failed",
                 "completion_profile": "missing_completion_profile",
                 "failure_reason": "schema_validation_failed",
@@ -3877,13 +3648,13 @@ def test_requeue_dead_letter_generated_crawler_automation_requests_requeues_only
     assert "https://private.example" not in dumped
     assert "must-not-leak" not in dumped
     assert "lost-worker" not in dumped
-    assert "repair-worker" not in dumped
+    assert "schedule-worker" not in dumped
     assert "k" * 16 not in dumped
     assert "k" * 64 not in dumped
     assert "l" * 64 not in dumped
 
 
-def test_requeue_dead_letter_generated_crawler_automation_requests_filters_kind_and_commits_only_when_mutated() -> None:
+def test_requeue_dead_letter_generated_crawler_automation_requests_accepts_schedule_filter_and_commits_only_when_mutated() -> None:
     now = datetime(2026, 5, 21, 15, 0, tzinfo=timezone.utc)
     schedule_row = SimpleNamespace(
         id=792,
@@ -3897,36 +3668,23 @@ def test_requeue_dead_letter_generated_crawler_automation_requests_filters_kind_
             "failure_reason": "max_stalled_count_exceeded",
         },
     )
-    repair_row = SimpleNamespace(
-        id=793,
-        automation_kind="repair",
-        request_status="failed",
-        claim_count=3,
-        completed_at=now - timedelta(hours=1),
-        completion_status="failed",
-        completion_json={
-            "profile": "temporal-sqs-bullmq-inspired-generated-crawler-automation-request-dead-letter-metadata-v1",
-            "failure_reason": "max_stalled_count_exceeded",
-        },
-    )
-    db = _GeneratedAutomationRequestDb({GeneratedCrawlerAutomationRequest: [schedule_row, repair_row]})
+    db = _GeneratedAutomationRequestDb({GeneratedCrawlerAutomationRequest: [schedule_row]})
     service = GeneratedScriptRunService()
 
     result = service.requeue_dead_letter_generated_crawler_automation_requests(
         db,
         reviewer="frank",
         limit=20,
-        automation_kind=" repair ",
+        automation_kind=" schedule ",
         now=now,
     )
 
     assert db.committed is True
-    assert schedule_row.request_status == "failed"
-    assert repair_row.request_status == "pending"
-    assert result["automation_kind_filter"] == "repair"
+    assert schedule_row.request_status == "pending"
+    assert result["automation_kind_filter"] == "schedule"
     assert result["sampled_failed_request_count"] == 1
     assert result["dead_letter_requeued_count"] == 1
-    assert result["execution_policy"]["automation_kind_filter"] == "repair"
+    assert result["execution_policy"]["automation_kind_filter"] == "schedule"
 
     ordinary_failed_row = SimpleNamespace(
         id=794,
@@ -3957,7 +3715,7 @@ def test_requeue_dead_letter_generated_crawler_automation_requests_rejects_inval
 
     for kwargs, message in (
         ({"reviewer": " "}, "reviewer is required"),
-        ({"reviewer": "erin", "automation_kind": "crawler"}, "automation_kind must be schedule, sensor, or repair"),
+        ({"reviewer": "erin", "automation_kind": "crawler"}, "automation_kind must be schedule"),
     ):
         try:
             service.requeue_dead_letter_generated_crawler_automation_requests(
@@ -3981,7 +3739,7 @@ def test_claim_generated_crawler_automation_request_marks_pending_with_visibilit
         script_id=21,
         latest_run_id=501,
         automation_kind="schedule",
-        automation_status="schedule_candidate",
+        automation_status="site_crawler_schedule_due",
         deployment_status="active",
         trigger="active_script_periodic_run",
         request_status="pending",
@@ -4046,7 +3804,7 @@ def test_claim_generated_crawler_automation_request_marks_pending_with_visibilit
             "script_id": 21,
             "latest_run_id": 501,
             "automation_kind": "schedule",
-            "automation_status": "schedule_candidate",
+            "automation_status": "site_crawler_schedule_due",
             "deployment_status": "active",
             "trigger": "active_script_periodic_run",
             "request_status": "claimed",
@@ -4081,13 +3839,13 @@ def test_claim_generated_crawler_automation_request_marks_pending_with_visibilit
 def test_claim_generated_crawler_automation_request_rejects_non_pending_without_mutation() -> None:
     row = SimpleNamespace(
         id=702,
-        run_key="generated-crawler:sensor:script-22:run-502:status-ready_for_review",
+        run_key="generated-site-crawler:schedule:crawler-22:script-22:run-502:due-20260521T100100Z",
         script_id=22,
         latest_run_id=502,
-        automation_kind="sensor",
-        automation_status="sensor_candidate",
-        deployment_status="ready_for_review",
-        trigger="deployment_ready_for_manual_review",
+        automation_kind="schedule",
+        automation_status="site_crawler_schedule_due",
+        deployment_status="deployed",
+        trigger="generated_site_crawler_next_due_at",
         request_status="claimed",
         requested_at=datetime(2026, 5, 21, 10, 1, tzinfo=timezone.utc),
         request_json={},
@@ -4127,7 +3885,7 @@ def test_claim_next_generated_crawler_automation_request_claims_oldest_pending_w
         script_id=31,
         latest_run_id=601,
         automation_kind="schedule",
-        automation_status="schedule_candidate",
+        automation_status="site_crawler_schedule_due",
         deployment_status="active",
         trigger="active_script_periodic_run",
         request_status="pending",
@@ -4147,7 +3905,7 @@ def test_claim_next_generated_crawler_automation_request_claims_oldest_pending_w
         script_id=32,
         latest_run_id=602,
         automation_kind="schedule",
-        automation_status="schedule_candidate",
+        automation_status="site_crawler_schedule_due",
         deployment_status="active",
         trigger="active_script_periodic_run",
         request_status="pending",
@@ -4214,7 +3972,7 @@ def test_claim_next_generated_crawler_automation_request_claims_oldest_pending_w
             "script_id": 31,
             "latest_run_id": 601,
             "automation_kind": "schedule",
-            "automation_status": "schedule_candidate",
+            "automation_status": "site_crawler_schedule_due",
             "deployment_status": "active",
             "trigger": "active_script_periodic_run",
             "request_status": "claimed",
@@ -4272,17 +4030,17 @@ def test_claim_next_generated_crawler_automation_request_returns_no_pending_with
     assert result["request"] is None
 
 
-def test_claim_next_generated_crawler_automation_request_filters_pending_by_automation_kind() -> None:
+def test_claim_next_generated_crawler_automation_request_accepts_schedule_kind_filter() -> None:
     now = datetime(2026, 5, 21, 12, 0, tzinfo=timezone.utc)
     schedule_row = SimpleNamespace(
         id=733,
-        run_key="generated-crawler:schedule:script-35:run-605:status-active",
+        run_key="generated-site-crawler:schedule:crawler-35:script-35:run-605:due-20260521T080000Z",
         script_id=35,
         latest_run_id=605,
         automation_kind="schedule",
-        automation_status="schedule_candidate",
-        deployment_status="active",
-        trigger="active_script_periodic_run",
+        automation_status="site_crawler_schedule_due",
+        deployment_status="deployed",
+        trigger="generated_site_crawler_next_due_at",
         request_status="pending",
         requested_at=datetime(2026, 5, 21, 8, 0, tzinfo=timezone.utc),
         request_json={"candidate": {"url": "https://private.example/schedule"}},
@@ -4294,49 +4052,28 @@ def test_claim_next_generated_crawler_automation_request_filters_pending_by_auto
         claim_count=0,
         claim_json={},
     )
-    repair_row = SimpleNamespace(
-        id=734,
-        run_key="generated-crawler:repair:script-36:run-606:status-needs_repair",
-        script_id=36,
-        latest_run_id=606,
-        automation_kind="repair",
-        automation_status="repair_candidate",
-        deployment_status="needs_repair",
-        trigger="validation_blockers_present",
-        request_status="pending",
-        requested_at=datetime(2026, 5, 21, 9, 0, tzinfo=timezone.utc),
-        request_json={"candidate": {"url": "https://private.example/repair"}},
-        claimed_by_worker=None,
-        claimed_at=None,
-        claim_expires_at=None,
-        claim_token_hash=None,
-        claim_token_hash_prefix=None,
-        claim_count=0,
-        claim_json={},
-    )
-    db = _GeneratedAutomationRequestDb({GeneratedCrawlerAutomationRequest: [schedule_row, repair_row]})
+    db = _GeneratedAutomationRequestDb({GeneratedCrawlerAutomationRequest: [schedule_row]})
     service = GeneratedScriptRunService()
 
     result = service.claim_next_generated_crawler_automation_request(
         db,
-        worker_id="repair-worker",
-        automation_kind=" repair ",
+        worker_id="schedule-worker",
+        automation_kind=" schedule ",
         visibility_timeout_seconds=45,
         now=now,
     )
 
     assert db.committed is True
-    assert schedule_row.request_status == "pending"
-    assert repair_row.request_status == "claimed"
-    assert repair_row.claimed_by_worker == "repair-worker"
+    assert schedule_row.request_status == "claimed"
+    assert schedule_row.claimed_by_worker == "schedule-worker"
     assert result["claim_next_result"] == "claimed"
-    assert result["request_id"] == 734
-    assert result["automation_kind_filter"] == "repair"
-    assert result["request"]["automation_kind"] == "repair"
+    assert result["request_id"] == 733
+    assert result["automation_kind_filter"] == "schedule"
+    assert result["request"]["automation_kind"] == "schedule"
     assert result["execution_policy"] == {
         "launch_crawler": False,
         "claim_next_only": True,
-        "automation_kind_filter": "repair",
+        "automation_kind_filter": "schedule",
     }
     dumped = json.dumps(result)
     assert "https://private.example" not in dumped
@@ -4344,15 +4081,15 @@ def test_claim_next_generated_crawler_automation_request_filters_pending_by_auto
 
 def test_claim_next_generated_crawler_automation_request_filters_pending_by_automation_status() -> None:
     now = datetime(2026, 5, 21, 12, 0, tzinfo=timezone.utc)
-    generic_repair = SimpleNamespace(
+    waiting_schedule = SimpleNamespace(
         id=735,
-        run_key="generated-crawler:repair:script-36:run-606:status-needs_repair",
+        run_key="generated-site-crawler:schedule:crawler-36:script-36:run-606:due-20260521T080000Z",
         script_id=36,
         latest_run_id=606,
-        automation_kind="repair",
-        automation_status="repair_candidate",
-        deployment_status="needs_repair",
-        trigger="validation_blockers_present",
+        automation_kind="schedule",
+        automation_status="site_crawler_schedule_waiting",
+        deployment_status="deployed",
+        trigger="generated_site_crawler_next_due_at",
         request_status="pending",
         requested_at=datetime(2026, 5, 21, 8, 0, tzinfo=timezone.utc),
         request_json={},
@@ -4364,15 +4101,15 @@ def test_claim_next_generated_crawler_automation_request_filters_pending_by_auto
         claim_count=0,
         claim_json={},
     )
-    selector_repair = SimpleNamespace(
+    due_schedule = SimpleNamespace(
         id=736,
-        run_key="generated-site-crawler-selector-drift-repair:crawler-12:run-606:schema-v1:selector-v1",
+        run_key="generated-site-crawler:schedule:crawler-37:script-36:run-606:due-20260521T090000Z",
         script_id=36,
         latest_run_id=606,
-        automation_kind="repair",
-        automation_status="selector_drift_repair_candidate",
-        deployment_status="needs_repair",
-        trigger="generated_site_crawler_payload_selector_drift",
+        automation_kind="schedule",
+        automation_status="site_crawler_schedule_due",
+        deployment_status="deployed",
+        trigger="generated_site_crawler_next_due_at",
         request_status="pending",
         requested_at=datetime(2026, 5, 21, 9, 0, tzinfo=timezone.utc),
         request_json={},
@@ -4384,30 +4121,30 @@ def test_claim_next_generated_crawler_automation_request_filters_pending_by_auto
         claim_count=0,
         claim_json={},
     )
-    db = _GeneratedAutomationRequestDb({GeneratedCrawlerAutomationRequest: [generic_repair, selector_repair]})
+    db = _GeneratedAutomationRequestDb({GeneratedCrawlerAutomationRequest: [waiting_schedule, due_schedule]})
     service = GeneratedScriptRunService()
 
     result = service.claim_next_generated_crawler_automation_request(
         db,
-        worker_id="repair-worker",
-        automation_kind="repair",
-        automation_status=" selector_drift_repair_candidate ",
+        worker_id="schedule-worker",
+        automation_kind="schedule",
+        automation_status=" site_crawler_schedule_due ",
         visibility_timeout_seconds=45,
         now=now,
     )
 
     assert db.committed is True
-    assert generic_repair.request_status == "pending"
-    assert selector_repair.request_status == "claimed"
+    assert waiting_schedule.request_status == "pending"
+    assert due_schedule.request_status == "claimed"
     assert result["claim_next_result"] == "claimed"
     assert result["request_id"] == 736
-    assert result["automation_kind_filter"] == "repair"
-    assert result["automation_status_filter"] == "selector_drift_repair_candidate"
+    assert result["automation_kind_filter"] == "schedule"
+    assert result["automation_status_filter"] == "site_crawler_schedule_due"
     assert result["execution_policy"] == {
         "launch_crawler": False,
         "claim_next_only": True,
-        "automation_kind_filter": "repair",
-        "automation_status_filter": "selector_drift_repair_candidate",
+        "automation_kind_filter": "schedule",
+        "automation_status_filter": "site_crawler_schedule_due",
     }
 
 
@@ -4421,7 +4158,7 @@ def test_complete_generated_crawler_automation_request_closes_claim_with_token_w
         script_id=23,
         latest_run_id=503,
         automation_kind="schedule",
-        automation_status="schedule_candidate",
+        automation_status="site_crawler_schedule_due",
         deployment_status="active",
         trigger="active_script_periodic_run",
         request_status="claimed",
@@ -4488,7 +4225,7 @@ def test_complete_generated_crawler_automation_request_closes_claim_with_token_w
             "script_id": 23,
             "latest_run_id": 503,
             "automation_kind": "schedule",
-            "automation_status": "schedule_candidate",
+            "automation_status": "site_crawler_schedule_due",
             "deployment_status": "active",
             "trigger": "active_script_periodic_run",
             "request_status": "completed",
@@ -4528,13 +4265,13 @@ def test_complete_generated_crawler_automation_request_rejects_bad_token_without
     claim_token_hash = hashlib.sha256(claim_token.encode("utf-8")).hexdigest()
     row = SimpleNamespace(
         id=704,
-        run_key="generated-crawler:repair:script-24:run-504:status-needs_repair",
+        run_key="generated-site-crawler:schedule:crawler-24:script-24:run-504:due-20260521T100300Z",
         script_id=24,
         latest_run_id=504,
-        automation_kind="repair",
-        automation_status="repair_candidate",
-        deployment_status="needs_repair",
-        trigger="repair_needed",
+        automation_kind="schedule",
+        automation_status="site_crawler_schedule_due",
+        deployment_status="deployed",
+        trigger="generated_site_crawler_next_due_at",
         request_status="claimed",
         requested_at=datetime(2026, 5, 21, 10, 3, tzinfo=timezone.utc),
         request_json={},
@@ -4582,7 +4319,7 @@ def test_heartbeat_generated_crawler_automation_request_records_progress_without
         script_id=33,
         latest_run_id=603,
         automation_kind="schedule",
-        automation_status="schedule_candidate",
+        automation_status="site_crawler_schedule_due",
         deployment_status="active",
         trigger="active_script_periodic_run",
         request_status="claimed",
@@ -4652,7 +4389,7 @@ def test_heartbeat_generated_crawler_automation_request_records_progress_without
             "script_id": 33,
             "latest_run_id": 603,
             "automation_kind": "schedule",
-            "automation_status": "schedule_candidate",
+            "automation_status": "site_crawler_schedule_due",
             "deployment_status": "active",
             "trigger": "active_script_periodic_run",
             "request_status": "claimed",
@@ -4695,7 +4432,7 @@ def test_heartbeat_generated_crawler_automation_request_rejects_bad_token_withou
         script_id=34,
         latest_run_id=604,
         automation_kind="schedule",
-        automation_status="schedule_candidate",
+        automation_status="site_crawler_schedule_due",
         deployment_status="active",
         trigger="active_script_periodic_run",
         request_status="claimed",
@@ -4736,7 +4473,7 @@ def test_renew_generated_crawler_automation_request_extends_claim_with_token_wit
         script_id=25,
         latest_run_id=505,
         automation_kind="schedule",
-        automation_status="schedule_candidate",
+        automation_status="site_crawler_schedule_due",
         deployment_status="active",
         trigger="active_script_periodic_run",
         request_status="claimed",
@@ -4809,7 +4546,7 @@ def test_renew_generated_crawler_automation_request_extends_claim_with_token_wit
             "script_id": 25,
             "latest_run_id": 505,
             "automation_kind": "schedule",
-            "automation_status": "schedule_candidate",
+            "automation_status": "site_crawler_schedule_due",
             "deployment_status": "active",
             "trigger": "active_script_periodic_run",
             "request_status": "claimed",
@@ -4848,13 +4585,13 @@ def test_renew_generated_crawler_automation_request_rejects_expired_claim_withou
     claim_token_hash = hashlib.sha256(claim_token.encode("utf-8")).hexdigest()
     row = SimpleNamespace(
         id=706,
-        run_key="generated-crawler:sensor:script-26:run-506:status-ready_for_review",
+        run_key="generated-site-crawler:schedule:crawler-26:script-26:run-506:due-20260521T100600Z",
         script_id=26,
         latest_run_id=506,
-        automation_kind="sensor",
-        automation_status="sensor_candidate",
-        deployment_status="ready_for_review",
-        trigger="deployment_ready_for_manual_review",
+        automation_kind="schedule",
+        automation_status="site_crawler_schedule_due",
+        deployment_status="deployed",
+        trigger="generated_site_crawler_next_due_at",
         request_status="claimed",
         requested_at=datetime(2026, 5, 21, 10, 6, tzinfo=timezone.utc),
         request_json={},
@@ -4897,7 +4634,7 @@ def test_reclaim_stale_generated_crawler_automation_requests_requeues_expired_cl
         script_id=25,
         latest_run_id=505,
         automation_kind="schedule",
-        automation_status="schedule_candidate",
+        automation_status="site_crawler_schedule_due",
         deployment_status="active",
         trigger="active_script_periodic_run",
         request_status="claimed",
@@ -4916,13 +4653,13 @@ def test_reclaim_stale_generated_crawler_automation_requests_requeues_expired_cl
     )
     unexpired = SimpleNamespace(
         id=706,
-        run_key="generated-crawler:sensor:script-26:run-506:status-ready_for_review",
+        run_key="generated-site-crawler:schedule:crawler-26:script-26:run-506:due-20260521T100600Z",
         script_id=26,
         latest_run_id=506,
-        automation_kind="sensor",
-        automation_status="sensor_candidate",
-        deployment_status="ready_for_review",
-        trigger="deployment_ready_for_manual_review",
+        automation_kind="schedule",
+        automation_status="site_crawler_schedule_due",
+        deployment_status="deployed",
+        trigger="generated_site_crawler_next_due_at",
         request_status="claimed",
         requested_at=datetime(2026, 5, 21, 10, 6, tzinfo=timezone.utc),
         request_json={},
@@ -4983,7 +4720,7 @@ def test_reclaim_stale_generated_crawler_automation_requests_requeues_expired_cl
                 "script_id": 25,
                 "latest_run_id": 505,
                 "automation_kind": "schedule",
-                "automation_status": "schedule_candidate",
+                "automation_status": "site_crawler_schedule_due",
                 "deployment_status": "active",
                 "trigger": "active_script_periodic_run",
                 "request_status": "pending",
@@ -5031,7 +4768,7 @@ def test_reclaim_stale_generated_crawler_automation_requests_dead_letters_over_m
         script_id=29,
         latest_run_id=509,
         automation_kind="schedule",
-        automation_status="schedule_candidate",
+        automation_status="site_crawler_schedule_due",
         deployment_status="active",
         trigger="active_script_periodic_run",
         request_status="claimed",
@@ -5050,13 +4787,13 @@ def test_reclaim_stale_generated_crawler_automation_requests_dead_letters_over_m
     )
     under_stalled = SimpleNamespace(
         id=710,
-        run_key="generated-crawler:repair:script-30:run-510:status-needs_repair",
+        run_key="generated-site-crawler:schedule:crawler-30:script-30:run-510:due-20260521T101000Z",
         script_id=30,
         latest_run_id=510,
-        automation_kind="repair",
-        automation_status="repair_candidate",
-        deployment_status="needs_repair",
-        trigger="validation_blockers_present",
+        automation_kind="schedule",
+        automation_status="site_crawler_schedule_due",
+        deployment_status="deployed",
+        trigger="generated_site_crawler_next_due_at",
         request_status="claimed",
         requested_at=datetime(2026, 5, 21, 10, 10, tzinfo=timezone.utc),
         request_json={},
@@ -5139,7 +4876,7 @@ def test_reclaim_stale_generated_crawler_automation_requests_dead_letters_over_m
                 "script_id": 29,
                 "latest_run_id": 509,
                 "automation_kind": "schedule",
-                "automation_status": "schedule_candidate",
+                "automation_status": "site_crawler_schedule_due",
                 "deployment_status": "active",
                 "trigger": "active_script_periodic_run",
                 "request_status": "failed",
@@ -5154,13 +4891,13 @@ def test_reclaim_stale_generated_crawler_automation_requests_dead_letters_over_m
             },
             {
                 "request_id": 710,
-                "run_key": "generated-crawler:repair:script-30:run-510:status-needs_repair",
+                "run_key": "generated-site-crawler:schedule:crawler-30:script-30:run-510:due-20260521T101000Z",
                 "script_id": 30,
                 "latest_run_id": 510,
-                "automation_kind": "repair",
-                "automation_status": "repair_candidate",
-                "deployment_status": "needs_repair",
-                "trigger": "validation_blockers_present",
+                "automation_kind": "schedule",
+                "automation_status": "site_crawler_schedule_due",
+                "deployment_status": "deployed",
+                "trigger": "generated_site_crawler_next_due_at",
                 "request_status": "pending",
                 "requested_at": "2026-05-21T10:10:00+00:00",
                 "claimed_by_worker": None,
@@ -5208,7 +4945,7 @@ def test_reclaim_stale_generated_crawler_automation_requests_skips_unexpired_and
             script_id=27,
             latest_run_id=507,
             automation_kind="schedule",
-            automation_status="schedule_candidate",
+            automation_status="site_crawler_schedule_due",
             deployment_status="active",
             trigger="active_script_periodic_run",
             request_status="claimed",
@@ -5227,13 +4964,13 @@ def test_reclaim_stale_generated_crawler_automation_requests_skips_unexpired_and
         ),
         SimpleNamespace(
             id=708,
-            run_key="generated-crawler:repair:script-28:run-508:status-needs_repair",
+            run_key="generated-site-crawler:schedule:crawler-28:script-28:run-508:due-20260521T100800Z",
             script_id=28,
             latest_run_id=508,
-            automation_kind="repair",
-            automation_status="repair_candidate",
-            deployment_status="needs_repair",
-            trigger="repair_needed",
+            automation_kind="schedule",
+            automation_status="site_crawler_schedule_due",
+            deployment_status="deployed",
+            trigger="generated_site_crawler_next_due_at",
             request_status="failed",
             requested_at=datetime(2026, 5, 21, 10, 8, tzinfo=timezone.utc),
             request_json={},
@@ -5473,7 +5210,7 @@ def test_serialize_generated_script_run_summary_includes_platform_storage_summar
         generation_json={"stage": "generate"},
         evaluation_json={
             "stage": "evaluate",
-            "benchmark_dataset_id": 44,
+            "benchmark_case_count": 2,
             "trial_results": [
                 {
                     "url": "https://example.com/article/1",
@@ -5517,8 +5254,8 @@ def test_serialize_generated_script_run_summary_includes_platform_storage_summar
             "lineage_present": True,
         },
         "default_request_queue": {
-            "source": "benchmark_dataset",
-            "benchmark_dataset_id": 44,
+            "source": "inline_benchmark_cases",
+            "benchmark_case_count": 2,
             "request_count": 2,
         },
     }
@@ -5562,7 +5299,7 @@ def test_serialize_generated_script_run_includes_platform_storage_summary() -> N
 
     assert result["platform_storage_summary"]["default_request_queue"] == {
         "source": "inline_trial_urls",
-        "benchmark_dataset_id": None,
+        "benchmark_case_count": 0,
         "request_count": 1,
     }
     assert result["platform_storage_summary"]["default_dataset"]["capture_kinds"] == ["post"]
@@ -5591,7 +5328,7 @@ def test_serialize_generated_script_run_includes_compact_pipeline_lineage_summar
         generation_json={"stage": "generate", "generated_spec": {"spec_version": "2026-05-16.1"}},
         evaluation_json={
             "stage": "evaluate",
-            "benchmark_dataset_id": 44,
+            "benchmark_case_count": 2,
             "trial_results": [
                 {
                     "url": "https://example.com/article/1",
@@ -5643,7 +5380,7 @@ def test_serialize_generated_script_run_includes_compact_pipeline_lineage_summar
             },
             {
                 "namespace": "webarchiver.generated_scripts",
-                "name": "benchmark_dataset:44",
+                "name": "inline_benchmark_cases",
                 "item_count": 2,
                 "contains_raw_urls": True,
                 "raw_values_in_summary": False,

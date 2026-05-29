@@ -2,9 +2,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from datetime import UTC, datetime
-from pathlib import Path
 
-from sqlalchemy import and_, or_
 from sqlalchemy.orm import Session
 
 from webarchiver.db.enums import RoutePackageBlockedUrlStatus, RoutePackageTrialStatus
@@ -13,7 +11,7 @@ from webarchiver.route_packages.manifest import RoutePackageManifestError, ensur
 from webarchiver.route_packages.repository import RoutePackageRepository
 from webarchiver.route_packages.trial_staging import RoutePackageTrialStaging
 from webarchiver.scheduler.path_heuristics import trial_quota_blocked_error_kind
-from webarchiver.script_loader import get_script_root, load_script_module
+from webarchiver.script_runtime.loader import get_script_root, load_script_module
 from webarchiver.settings import get_settings
 
 
@@ -300,7 +298,7 @@ class RoutePackageService:
             db,
             package_id=package_id,
             trial_run_id=trial_run_id,
-            status=RoutePackageBlockedUrlStatus.FALLBACK,
+            status=RoutePackageBlockedUrlStatus.RELEASED,
             released_at=now,
         )
         package.status = "rejected"
@@ -362,19 +360,10 @@ class RoutePackageService:
             .all()
         )
         blocked_markers = [trial_quota_blocked_error_kind(row.id) for row in blocked_urls if row.id is not None]
-        legacy_blocked_urls = [row.url for row in blocked_urls]
-        if blocked_markers or legacy_blocked_urls:
+        if blocked_markers:
             (
                 db.query(Url)
-                .filter(
-                    or_(
-                        Url.last_error_kind.in_(blocked_markers),
-                        and_(
-                            Url.original_url.in_(legacy_blocked_urls),
-                            Url.last_error_kind == "blocked_trial_quota",
-                        ),
-                    ),
-                )
+                .filter(Url.last_error_kind.in_(blocked_markers))
                 .update({"last_error_kind": None}, synchronize_session=False)
             )
         (

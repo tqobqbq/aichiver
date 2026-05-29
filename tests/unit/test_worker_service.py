@@ -5,7 +5,7 @@ from types import SimpleNamespace
 import pytest
 from pydantic import ValidationError
 
-from webarchiver.script_loader import SCRIPT_ROOT
+from webarchiver.script_runtime.loader import SCRIPT_ROOT
 from webarchiver.worker.contracts import ApplySchemaRequest, CaptureRequest, TrialCaptureRequest
 from webarchiver.worker.runtime import run_apply_schema, run_capture
 
@@ -73,7 +73,6 @@ def test_run_capture_success(monkeypatch) -> None:
     assert result.ok
     assert result.payload == {"capture": "ok"}
     assert captured[0]["custom"] == "value"
-    assert captured[0]["workspace_id"] == 0
 
 
 def test_run_capture_reserved_keys_filtered(monkeypatch) -> None:
@@ -91,12 +90,11 @@ def test_run_capture_reserved_keys_filtered(monkeypatch) -> None:
     request = CaptureRequest(
         url="https://example.com",
         script_id=4,
-        extra={"workspace_id": 99, "script_id": 77, "url": "https://override", "extra": "keep"},
+        extra={"script_id": 77, "url": "https://override", "extra": "keep"},
     )
     result = run_capture(session, request)
 
     assert result.ok
-    assert called_args[0]["workspace_id"] == 0
     assert called_args[0]["script_id"] == 4
     assert called_args[0]["url"] == "https://example.com"
     assert called_args[0]["extra"] == "keep"
@@ -136,7 +134,8 @@ def test_run_capture_returns_false_on_failure(monkeypatch, scenario: str, expect
 
 
 def test_run_apply_schema_success(monkeypatch) -> None:
-    def apply_schema(workspace_id: int, script_id: int) -> dict[str, object]:
+    def apply_schema(script_id: int) -> dict[str, object]:
+        assert script_id == 13
         return {"schema": "applied"}
 
     module = SimpleNamespace(apply_schema=apply_schema)
@@ -188,7 +187,6 @@ def test_run_trial_capture_routes_and_executes_script_inside_worker(monkeypatch)
     assert loaded_paths == [TRIAL_ROUTER_PATH, TRIAL_SCRIPT_PATH]
     assert captured == [
         {
-            "workspace_id": 0,
             "script_id": 42,
             "url": "https://example.com/a",
             "custom": "value",
@@ -205,7 +203,7 @@ def test_run_trial_capture_uses_configured_script_root(monkeypatch, tmp_path) ->
     loaded_paths: list[str] = []
 
     monkeypatch.setattr(
-        "webarchiver.script_loader.get_settings",
+        "webarchiver.script_runtime.loader.get_settings",
         lambda: SimpleNamespace(scripts_root=str(configured_root)),
     )
 
@@ -276,10 +274,9 @@ def test_run_trial_capture_filters_reserved_extra_keys(monkeypatch) -> None:
 
     monkeypatch.setattr("webarchiver.worker.runtime.load_script_module", load_script_module)
 
-    result = run_trial_capture(_trial_capture_request(extra={"workspace_id": 99, "script_id": 100, "url": "https://override", "kept": "yes"}))
+    result = run_trial_capture(_trial_capture_request(extra={"script_id": 100, "url": "https://override", "kept": "yes"}))
 
     assert result.ok is True
-    assert captured[0]["workspace_id"] == 0
     assert captured[0]["script_id"] == 42
     assert captured[0]["url"] == "https://example.com/a"
     assert captured[0]["kept"] == "yes"
@@ -809,7 +806,7 @@ def test_worker_execution_service_context_manager_calls_shutdown(monkeypatch) ->
     executor = ExecutorFake()
     monkeypatch.setattr(service_mod, "ProcessPoolExecutor", lambda **kwargs: executor)
 
-    with service_mod.WorkerExecutionService() as _svc:
+    with service_mod.WorkerExecutionService():
         pass
 
     assert executor.shutdown_called_with is not None

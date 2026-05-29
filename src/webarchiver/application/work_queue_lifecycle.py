@@ -13,6 +13,37 @@ class ClaimToken:
     token_hash_prefix: str
 
 
+@dataclass(frozen=True, slots=True)
+class AppliedClaim:
+    token: str
+    token_hash: str
+    token_hash_prefix: str
+    claim_count: int
+
+
+@dataclass(frozen=True, slots=True)
+class ActiveClaimValidation:
+    result: str | None
+    claim_token_hash_prefix: str | None
+    claim_expires_at: datetime | None
+
+    @property
+    def ok(self) -> bool:
+        return self.result is None
+
+    def claim_expires_at_or(self, fallback: datetime) -> datetime:
+        return self.claim_expires_at if self.claim_expires_at is not None else fallback
+
+
+@dataclass(frozen=True, slots=True)
+class StaleClaimReclaim:
+    previous_claim: dict[str, object]
+    claim_count: int
+    dead_letter: bool
+    request_status: str
+    reclaim_action: str
+
+
 def claim_token_hash(claim_token: str) -> str:
     return hashlib.sha256(claim_token.encode("utf-8")).hexdigest()
 
@@ -129,7 +160,194 @@ def claim_token_matches(*, claim_token: str, expected_hash: str | None) -> bool:
     return claim_token_hash(claim_token) == expected_hash
 
 
+def row_claim_count(row: object) -> int:
+    value = getattr(row, "claim_count", None)
+    if isinstance(value, bool):
+        return 0
+    if isinstance(value, int):
+        return value
+    return 0
+
+
+def claim_metadata_snapshot(row: object) -> dict[str, object]:
+    return {
+        "claimed_by_worker": _optional_text(getattr(row, "claimed_by_worker", None)),
+        "claimed_at": _datetime_isoformat(getattr(row, "claimed_at", None)),
+        "claim_expires_at": _datetime_isoformat(getattr(row, "claim_expires_at", None)),
+        "claim_token_hash_prefix": _optional_text(getattr(row, "claim_token_hash_prefix", None)),
+        "claim_count": row_claim_count(row),
+    }
+
+
+def apply_claim(
+    row: object,
+    *,
+    worker_id: str,
+    claimed_at: datetime,
+    claim_expires_at: datetime,
+    claim_token: ClaimToken | None = None,
+    status_field: str = "request_status",
+) -> AppliedClaim:
+    claim_token = claim_token or issue_claim_token()
+    claim_count = row_claim_count(row) + 1
+    setattr(row, status_field, "claimed")
+    setattr(row, "claimed_by_worker", worker_id)
+    setattr(row, "claimed_at", claimed_at)
+    setattr(row, "claim_expires_at", claim_expires_at)
+    setattr(row, "claim_token_hash", claim_token.token_hash)
+    setattr(row, "claim_token_hash_prefix", claim_token.token_hash_prefix)
+    setattr(row, "claim_count", claim_count)
+    return AppliedClaim(
+        token=claim_token.token,
+        token_hash=claim_token.token_hash,
+        token_hash_prefix=claim_token.token_hash_prefix,
+        claim_count=claim_count,
+    )
+
+
+def claim_metadata_json(
+    *,
+    profile: str,
+    worker_id: str,
+    claimed_at: datetime,
+    claim_expires_at: datetime,
+    visibility_timeout_seconds: int,
+    claim_token_hash_prefix: str,
+    claim_count: int,
+    execution_policy: dict[str, object] | None = None,
+    extra_metadata: dict[str, object] | None = None,
+) -> dict[str, object]:
+    payload: dict[str, object] = {
+        "profile": profile,
+        "worker_id": worker_id,
+        "claimed_at": claimed_at.isoformat(),
+        "claim_expires_at": claim_expires_at.isoformat(),
+        "visibility_timeout_seconds": visibility_timeout_seconds,
+        "claim_token_hash_prefix": claim_token_hash_prefix,
+        "claim_count": claim_count,
+    }
+    if extra_metadata:
+        payload.update(extra_metadata)
+    if execution_policy is not None:
+        payload["execution_policy"] = execution_policy
+    return payload
+
+
+def validate_active_claim(
+    row: object,
+    *,
+    worker_id: str,
+    claim_token: str,
+    now: datetime,
+    inactive_result: str,
+    status_field: str = "request_status",
+) -> ActiveClaimValidation:
+    claim_token_hash_prefix = _optional_text(getattr(row, "claim_token_hash_prefix", None))
+    current_claim_expires_at = getattr(row, "claim_expires_at", None)
+    claim_expires_at_value = current_claim_expires_at if isinstance(current_claim_expires_at, datetime) else None
+    if _optional_text(getattr(row, status_field, None)) != "claimed":
+        return ActiveClaimValidation(inactive_result, claim_token_hash_prefix, claim_expires_at_value)
+    if _optional_text(getattr(row, "claimed_by_worker", None)) != worker_id:
+        return ActiveClaimValidation("worker_mismatch", claim_token_hash_prefix, claim_expires_at_value)
+    if claim_has_expired(current_claim_expires_at, now):
+        return ActiveClaimValidation("claim_expired", claim_token_hash_prefix, claim_expires_at_value)
+    expected_claim_token_hash = _optional_text(getattr(row, "claim_token_hash", None))
+    if not claim_token_matches(claim_token=claim_token, expected_hash=expected_claim_token_hash):
+        return ActiveClaimValidation("claim_token_mismatch", claim_token_hash_prefix, claim_expires_at_value)
+    return ActiveClaimValidation(None, claim_token_hash_prefix, claim_expires_at_value)
+
+
+def apply_claim_renewal(
+    row: object,
+    *,
+    profile: str,
+    worker_id: str,
+    renewed_at: datetime,
+    claim_expires_at: datetime,
+    visibility_timeout_seconds: int,
+    claim_token_hash_prefix: str | None,
+    execution_policy: dict[str, object] | None = None,
+    extra_metadata: dict[str, object] | None = None,
+) -> dict[str, object]:
+    previous_claim = claim_metadata_snapshot(row)
+    setattr(row, "claim_expires_at", claim_expires_at)
+    payload: dict[str, object] = {
+        "profile": profile,
+        "worker_id": worker_id,
+        "renewed_at": renewed_at.isoformat(),
+        "previous_claim": previous_claim,
+        "claim_expires_at": claim_expires_at.isoformat(),
+        "visibility_timeout_seconds": visibility_timeout_seconds,
+        "claim_token_hash_prefix": claim_token_hash_prefix,
+        "claim_count": row_claim_count(row),
+    }
+    if extra_metadata:
+        payload.update(extra_metadata)
+    if execution_policy is not None:
+        payload["execution_policy"] = execution_policy
+    setattr(row, "claim_json", payload)
+    return previous_claim
+
+
+def apply_claim_completion(
+    row: object,
+    *,
+    completion_status: str,
+    completed_at: datetime,
+    completion_json: dict[str, object],
+    status_field: str = "request_status",
+) -> None:
+    setattr(row, status_field, completion_status)
+    setattr(row, "completed_at", completed_at)
+    setattr(row, "completion_status", completion_status)
+    setattr(row, "completion_json", completion_json)
+
+
+def clear_claim(row: object) -> None:
+    setattr(row, "claimed_by_worker", None)
+    setattr(row, "claimed_at", None)
+    setattr(row, "claim_expires_at", None)
+    setattr(row, "claim_token_hash", None)
+    setattr(row, "claim_token_hash_prefix", None)
+
+
+def apply_stale_claim_reclaim(
+    row: object,
+    *,
+    max_stalled_count: int,
+    pending_status: str = "pending",
+    dead_letter_status: str = "failed",
+    status_field: str = "request_status",
+) -> StaleClaimReclaim:
+    previous_claim = claim_metadata_snapshot(row)
+    claim_count = row_claim_count(row)
+    dead_letter = claim_count >= max_stalled_count
+    request_status = dead_letter_status if dead_letter else pending_status
+    setattr(row, status_field, request_status)
+    clear_claim(row)
+    return StaleClaimReclaim(
+        previous_claim=previous_claim,
+        claim_count=claim_count,
+        dead_letter=dead_letter,
+        request_status=request_status,
+        reclaim_action="dead_letter_failed" if dead_letter else "requeue_pending",
+    )
+
+
 def _validate_hash_prefix_length(value: int) -> int:
     if isinstance(value, bool) or not 1 <= value <= 64:
         raise ValueError("hash_prefix_length must be between 1 and 64")
     return value
+
+
+def _optional_text(value: object) -> str | None:
+    if value is None:
+        return None
+    text = str(value).strip()
+    return text or None
+
+
+def _datetime_isoformat(value: object) -> str | None:
+    if isinstance(value, datetime):
+        return value.isoformat()
+    return None

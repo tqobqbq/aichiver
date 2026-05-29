@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 from webarchiver.capture.playwright_capture import capture_with_playwright
-from webarchiver.scripts_bridge import BaselineCrawlerScript
+from scripts.system.baseline_script_base import BaselineCrawlerScript
 
 
 class PlaywrightBaselineScript(BaselineCrawlerScript):

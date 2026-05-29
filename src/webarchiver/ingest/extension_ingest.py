@@ -7,7 +7,6 @@ from webarchiver.parsing.links import ExtractedLink
 
 @dataclass(slots=True)
 class ExtensionCapturePayload:
-    workspace_id: int
     url: str
     title: str | None
     html: str | None

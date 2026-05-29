@@ -25,9 +25,8 @@ from webarchiver.db.models import ReplayUrlkeyCaptureIndex, GetCapture, PendingN
 from webarchiver.replay.memento import (
     cdxj_lookup_key_evidence,
     memento_timemap_entry_for_capture,
-    replay_urlkey_index_plan,
 )
-from webarchiver.shared_storage import encode_pending_response_body
+from webarchiver.storage.shared import encode_pending_response_body
 
 
 class _FakeReplayQuery:

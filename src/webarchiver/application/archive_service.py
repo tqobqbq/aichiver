@@ -16,7 +16,7 @@ from webarchiver.capture.proxy_context import use_capture_proxy
 from webarchiver.db.bootstrap import create_tables, ensure_codebooks, ensure_seed_script_registration
 from webarchiver.db.models import CrawlProxy, GetArtifact, GetCapture, PostCapture
 from webarchiver.application.payload_digest_index import upsert_capture_payload_digest_index
-from webarchiver.readable_text import READABLE_TEXT_EXTRACTION_DESCRIPTOR, readability_signal
+from webarchiver.extract.readable_text import READABLE_TEXT_EXTRACTION_DESCRIPTOR, readability_signal
 from webarchiver.replay.urlkey_index import upsert_replay_urlkey_capture_index
 from webarchiver.settings import get_settings
 from webarchiver.storage.factory import build_artifact_storage

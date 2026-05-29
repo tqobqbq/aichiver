@@ -45,7 +45,7 @@ def test_approve_script_passes_review_note_to_helper() -> None:
     mock_review.assert_called_once_with(db, script_id=7, review_note="ok", activate=True)
 
 
-def test_trial_batch_uses_urls_without_workspace_id() -> None:
+def test_trial_batch_uses_urls() -> None:
     db = MagicMock()
 
     with patch(

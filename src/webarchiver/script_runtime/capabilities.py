@@ -78,14 +78,6 @@ BROWSER_CAPABILITIES = frozenset(
 SELECTIVE_RENDER_CAPABILITIES = REQUESTS_ONLY_CAPABILITIES | BROWSER_CAPABILITIES
 BROWSER_FIRST_CAPABILITIES = SELECTIVE_RENDER_CAPABILITIES
 ALL_CAPABILITIES = tuple(capability.value for capability in RuntimeCapability)
-LEGACY_GENERATED_CAPABILITY_ALIASES = {
-    "http_get": RuntimeCapability.REQUESTS_FETCH.value,
-    "html_parse": RuntimeCapability.EXTRACT_STRUCTURED.value,
-    "link_discovery": RuntimeCapability.COLLECT_LINKS.value,
-    "structured_extraction": RuntimeCapability.EXTRACT_STRUCTURED.value,
-    "render_view": RuntimeCapability.BROWSER_NAVIGATE.value,
-}
-LEGACY_NON_RUNTIME_CAPABILITIES = frozenset({"schema_declaration"})
 
 _MODE_CAPABILITIES = {
     RuntimeMode.REQUESTS_ONLY: REQUESTS_ONLY_CAPABILITIES,
@@ -137,17 +129,6 @@ def evaluate_runtime_capability_policy(
         blocked_capabilities=[*unknown, *mode_blocked],
         reasons=reasons,
     )
-
-
-def normalize_legacy_generated_capabilities(values: Sequence[RuntimeCapability | str]) -> list[str]:
-    normalized: list[str] = []
-    for capability in _normalize_capabilities(values):
-        if capability in LEGACY_NON_RUNTIME_CAPABILITIES:
-            continue
-        mapped = LEGACY_GENERATED_CAPABILITY_ALIASES.get(capability, capability)
-        if mapped not in normalized:
-            normalized.append(mapped)
-    return normalized
 
 
 def decide_browser_escalation(

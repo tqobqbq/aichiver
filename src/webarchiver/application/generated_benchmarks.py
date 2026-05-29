@@ -6,64 +6,12 @@ from typing import Any
 from webarchiver.extract.schemas import ExtractionSchema
 
 
-def record_generated_script_benchmark_dataset(
-    db: object,
-    *,
-    name: str,
-    urls: list[str | dict[str, Any]],
-    description: str | None = None,
-    apex_domain: str | None = None,
-    source: str = "manual",
-    metadata: dict | None = None,
-) -> dict[str, object]:
-    normalized_rows = [_benchmark_url_row(dataset_id=0, item=item) for item in urls]
+def normalize_benchmark_cases(cases: list[str | dict[str, Any]]) -> list[dict[str, object]]:
+    normalized_rows = [_benchmark_case_row(item=item) for item in cases]
     normalized_rows = [row for row in normalized_rows if row["url"]]
     if not normalized_rows:
-        raise ValueError("benchmark dataset urls must include at least one non-empty URL")
-    return _removed_benchmark_dataset_response(url_count=len(normalized_rows))
-
-
-def _removed_benchmark_dataset_response(*, url_count: int = 0) -> dict[str, object]:
-    return {
-        "profile": "generated-script-benchmark-dataset-removed-v1",
-        "status": "removed",
-        "reason": "generated script benchmark dataset tables were removed from the final schema",
-        "record_status": "not_persisted_removed_ledger",
-        "removed_tables": ["generated_script_benchmark_datasets", "generated_script_benchmark_urls"],
-        "removed_ledger_table_query": False,
-        "input_url_count": url_count,
-        "datasets": [],
-        "urls": [],
-    }
-
-
-class GeneratedScriptBenchmarkDatasetService:
-    def create_dataset(
-        self,
-    db: object,
-        *,
-        name: str,
-        urls: list[str | dict[str, Any]],
-        description: str | None = None,
-        apex_domain: str | None = None,
-        source: str = "manual",
-        metadata: dict | None = None,
-    ) -> dict[str, object]:
-        return record_generated_script_benchmark_dataset(
-            db,
-            name=name,
-            urls=urls,
-            description=description,
-            apex_domain=apex_domain,
-            source=source,
-            metadata=metadata,
-        )
-
-    def get_dataset_urls(self, db: object, *, dataset_id: int) -> list[str]:
-        raise ValueError("generated script benchmark dataset tables were removed from the final schema")
-
-    def get_dataset_cases(self, db: object, *, dataset_id: int) -> list[dict[str, object]]:
-        raise ValueError("generated script benchmark dataset tables were removed from the final schema")
+        raise ValueError("benchmark_cases must include at least one non-empty URL")
+    return normalized_rows
 
 
 def score_evaluation_against_benchmark_cases(evaluation: dict, cases: list[dict[str, object]]) -> dict:
@@ -111,12 +59,11 @@ def score_evaluation_against_benchmark_cases(evaluation: dict, cases: list[dict[
     return scored
 
 
-def _benchmark_url_row(*, dataset_id: int, item: str | dict[str, Any]) -> dict[str, object]:
+def _benchmark_case_row(*, item: str | dict[str, Any]) -> dict[str, object]:
     normalized = _normalize_benchmark_url_item(item)
     if normalized is None:
-        raise ValueError("benchmark dataset urls must include at least one non-empty URL")
+        raise ValueError("benchmark_cases must include at least one non-empty URL")
     return {
-        "dataset_id": dataset_id,
         "url": str(normalized["url"]),
         "expected_capture_kind": normalized["expected_capture_kind"],
         "metadata": normalized["metadata"],
@@ -127,13 +74,13 @@ def _normalize_benchmark_url_item(item: str | dict[str, Any]) -> dict[str, objec
     if isinstance(item, dict):
         raw_url = item.get("url")
         if not isinstance(raw_url, str):
-            raise ValueError("benchmark dataset urls must contain string url values")
+            raise ValueError("benchmark_cases must contain string url values")
         url = raw_url.strip()
         expected_capture_kind = item.get("expected_capture_kind")
         metadata = item.get("metadata") if isinstance(item.get("metadata"), dict) else item.get("metadata_json")
     else:
         if not isinstance(item, str):
-            raise ValueError("benchmark dataset urls must contain strings or objects with string url")
+            raise ValueError("benchmark_cases must contain strings or objects with string url")
         url = item.strip()
         expected_capture_kind = None
         metadata = None

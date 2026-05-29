@@ -115,7 +115,7 @@ AI 在本项目中不是单纯做摘要或结构化抽取，而是直接参与�
 - 领域行为由脚本或路由包承载
 - 主程序负责选择执行单元、提供受控上下文、记录治理证据
 - 路由选择首先看受治理的 route package 选择
-- 对没有受治理选择的域名，允许回退到外部 Python router 文件
+- 对没有受治理选择的域名，执行已注册的 `domain/requests_baseline.py`
 - 主文档不再把数据库路由表视为默认未来方向
 
 ## 信任与治理模型
@@ -141,6 +141,8 @@ AI 在本项目中不是单纯做摘要或结构化抽取，而是直接参与�
 - 同时存在人工审核元数据
 - 之后才允许真实 DDL
 
+route package trial 写入通过隔离 trial schema 承载；晋升后的脚本继续通过 `apply_schema()` 与治理 API 执行 DDL，不再保留未接入 runtime 的 standalone structured-table placement helper。
+
 这个门控属于平台治理职责，脚本作者不应绕开它自造规则。
 
 ## Frontier 与调度模型
@@ -155,7 +157,7 @@ AI 在本项目中不是单纯做摘要或结构化抽取，而是直接参与�
 - `host_budget_states` 表保存调度层的 host/domain 预算状态：host key、状态、冷却、近期成功/失败、crawl count、in-flight、allowed concurrency、latency/yield 扩展字段和最近策略更新来源。
 - `topic_frontier_states` 保存单 topic frontier 的持久调度状态：发现深度、来源、当前 crawl status、优先级、topic score、不确定性、抑制原因、retry/revisit 时间和 selection/success/failure 计数。
 
-`topic_frontier_states` 不是持久化队列表，也不是完整的成熟调度系统。运行时仍由 `FrontierRunner.project_frontier()` 从 URL、域名和 frontier state 计算当前投影，再选择下一条可执行 URL。执行证据收敛到 `frontier_attempts`、`frontier_result_commits` 和 ready queue claim metadata；旧 `frontier_leases` / `frontier_decision_audits` 是已删除表名，不是队列真相，也不是新 schema 目标。对外证据读取从 `frontier_attempts.result_json.frontier_decision_audit` 和 `frontier_ready_queue.row_key_json.claim` 派生，不恢复旧 fake-row 形状。
+`topic_frontier_states` 不是执行队列表。运行时由 `FrontierRunner.project_frontier()` 从 URL、域名和 frontier state 计算当前投影，再由 `sync_frontier_ready_queue()` 物化到 `frontier_ready_queue`；`run_next()` 只从 ready queue claim 后执行，不再保留 runtime projection fallback 执行分支。执行证据收敛到 `frontier_attempts`、`frontier_result_commits` 和 ready queue claim metadata；旧 `frontier_leases` / `frontier_decision_audits` 是已删除表名，不是队列真相，也不是新 schema 目标。对外证据读取从 `frontier_attempts.result_json.frontier_decision_audit` 和 `frontier_ready_queue.row_key_json.claim` 派生，不恢复旧 fake-row 形状。
 
 下一阶段需要补齐：
 

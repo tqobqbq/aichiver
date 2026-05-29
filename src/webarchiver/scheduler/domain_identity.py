@@ -4,7 +4,6 @@ from urllib.parse import urlparse, urlsplit
 
 from webarchiver.scheduler.url_identity import (
     apex_components,
-    canonical_frontier_key,
     registered_domain,
 )
 

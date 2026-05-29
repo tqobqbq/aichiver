@@ -1,6 +1,6 @@
 import ast
 
-from webarchiver.script_templates import render_script_template
+from webarchiver.script_runtime.templates import render_script_template
 
 
 def test_render_script_template_contains_class_name() -> None:
@@ -42,7 +42,7 @@ def test_render_script_template_exposes_capability_policy_metadata() -> None:
             'capability_policy': {
                 'policy_version': '2026-05-12.1',
                 'status': 'allowed',
-                'requested_capabilities': ['http_get'],
+                'requested_capabilities': ['requests_fetch'],
             }
         },
     )

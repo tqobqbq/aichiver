@@ -8,9 +8,9 @@ import struct
 from types import SimpleNamespace
 from urllib.parse import urlsplit
 
-from webarchiver.codebooks import content_type_codes, request_method_codes, scheme_codes
+from webarchiver.db.codebooks import content_type_codes, request_method_codes, scheme_codes
 from webarchiver.db.models import ApexDomain, FullDomain, GetArtifact, PendingNetworkResponse, PostArtifact, Url
-from webarchiver.domains import extract_domain_parts
+from webarchiver.scheduler.domain_identity import extract_domain_parts
 from webarchiver.storage.factory import build_artifact_storage
 from webarchiver.storage.payload_contract import artifact_payload_columns, artifact_payload_contract
 

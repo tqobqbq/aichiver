@@ -3,7 +3,7 @@ from __future__ import annotations
 import gzip
 from datetime import UTC, datetime
 
-from webarchiver.scheduler.sitemaps import parse_robots_sitemaps, parse_sitemap, sitemap_refresh_capacity_plan
+from webarchiver.scheduler.sitemaps import parse_robots_sitemaps, parse_sitemap
 
 
 def test_parse_xml_urlset_extracts_frontier_hints() -> None:

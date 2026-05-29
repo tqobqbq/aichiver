@@ -89,9 +89,10 @@ restricted PostgreSQL role 应只获得：
 这个模式的边界必须讲清楚：
 
 - 它在 trial role correctly restricted 时提供项目数据库写隔离
-- 它不是 container sandbox
+- 它不是完整 hostile-code sandbox
 - 它不是 network egress policy
 - 它不是 OS-level resource boundary
+- 项目当前支持本机 worker process + 数据库角色/搜索路径隔离，不把 Docker / compose 作为运行前提
 
 ## 合规控制
 

@@ -5,7 +5,7 @@ The frontier's host-budget aggregation depends on grouping URLs by their
 ``.split('.')[-2:]`` collapses every ``*.co.uk`` site into one bucket and
 every ``*.github.io`` project into another, which destroys per-tenant
 fairness once the crawler grows beyond a single TLD. These tests pin the
-public-suffix-aware semantics that ``webarchiver.domains.extract_apex_domain``
+public-suffix-aware semantics that ``webarchiver.scheduler.domain_identity.extract_apex_domain``
 and ``webarchiver.scheduler.url_identity.registered_domain`` must hold.
 """
 
@@ -15,7 +15,7 @@ import hashlib
 
 import pytest
 
-from webarchiver.domains import extract_apex_domain, extract_domain_parts
+from webarchiver.scheduler.domain_identity import extract_apex_domain, extract_domain_parts
 import webarchiver.scheduler.url_identity as url_identity
 from webarchiver.scheduler.url_identity import apex_components, public_suffix_identity_profile, registered_domain
 

@@ -1,10 +1,10 @@
 from types import SimpleNamespace
-from unittest.mock import MagicMock
+from unittest.mock import MagicMock, call as mock_call
 from pathlib import Path
 
 from webarchiver.application.frontier import FrontierRunner
 from webarchiver.application.frontier_decision_audit import serialize_decision_item
-from webarchiver.application.script_execution import ScriptExecutionService, TrialCapturedResult
+from webarchiver.application.script_execution import ScriptExecutionService
 
 
 def test_application_script_execution_service_supports_dependency_injection() -> None:
@@ -44,29 +44,7 @@ def test_application_script_execution_service_supports_dependency_injection() ->
 
 def test_application_frontier_runner_supports_dependency_injection() -> None:
     db = MagicMock()
-    apex = SimpleNamespace(id=1, apex_hostname="example.com", cooldown_until=None, success_count=0, failure_count=0, crawl_count=0)
-    full = SimpleNamespace(id=1, apex_domain_id=1, subdomain=None)
-    url = SimpleNamespace(
-        id=1,
-        original_url="https://example.com/a",
-        last_attempted_at=None,
-        last_success_at=None,
-        last_capture_id=None,
-        last_http_status=None,
-        last_error_kind=None,
-        consecutive_failures=0,
-    )
-    query = MagicMock()
-    query.join.return_value = query
-    query.outerjoin.return_value = query
-    query.filter.return_value = query
-    query.order_by.return_value = query
-    query.limit.return_value = query
-    query.all.return_value = [(url, full, apex)]
-    db.query.return_value = query
-
     script_execution = MagicMock()
-    script_execution.execute_url.return_value = TrialCapturedResult(package_id=5, trial_run_id=9)
     evaluate_path_heuristics_fn = MagicMock(
         return_value=SimpleNamespace(
             priority_hint=50,
@@ -85,23 +63,24 @@ def test_application_frontier_runner_supports_dependency_injection() -> None:
         record_domain_success_fn=record_domain_success_fn,
         is_retry_candidate_fn=lambda latest_state: False,
         is_revisit_candidate_fn=lambda latest_state: False,
-        allow_runtime_projection_fallback=True,
     )
-    runner.run_next_from_frontier_ready_queue = MagicMock(return_value=None)
+    ready_result = {
+        "profile": "cassandra-rocksdb-inspired-frontier-ready-queue-run-next-v1",
+        "status": "trial_captured",
+        "package_id": 5,
+        "trial_run_id": 9,
+        "default_run_next_source": "frontier_ready_queue",
+    }
+    runner.run_next_from_frontier_ready_queue = MagicMock(side_effect=[None, ready_result])
     runner.sync_frontier_ready_queue = MagicMock(return_value={"synced_count": 0})
 
     result = runner.run_next(db)
 
-    assert result == {
-        "status": "trial_captured",
-        "package_id": 5,
-        "trial_run_id": 9,
-        "default_run_next_source": "runtime_projection_fallback",
-    }
-    assert runner.run_next_from_frontier_ready_queue.call_count == 2
+    assert result == ready_result
+    assert runner.run_next_from_frontier_ready_queue.call_args_list == [mock_call(db), mock_call(db)]
     runner.sync_frontier_ready_queue.assert_called_once_with(db, limit=100)
-    evaluate_path_heuristics_fn.assert_called_once()
-    script_execution.execute_url.assert_called_once_with(db, url="https://example.com/a", url_id=1)
+    evaluate_path_heuristics_fn.assert_not_called()
+    script_execution.execute_url.assert_not_called()
     record_domain_failure_fn.assert_not_called()
     record_domain_success_fn.assert_not_called()
 

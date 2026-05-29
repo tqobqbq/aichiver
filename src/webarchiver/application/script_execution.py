@@ -7,11 +7,11 @@ from typing import Any, Callable
 from sqlalchemy.orm import Session
 
 from webarchiver.db.models import ApexDomain, CrawlerScript, GetCapture, PostCapture
-from webarchiver.domains import extract_apex_domain
+from webarchiver.scheduler.domain_identity import extract_apex_domain
 from webarchiver.route_packages import _get_registry
 from webarchiver.route_packages.service import RoutePackageService
 from webarchiver.route_packages.trial_staging import RoutePackageTrialStaging
-from webarchiver.script_loader import ScriptNotFoundError, get_script_root, load_script_module, resolve_script_for_url
+from webarchiver.script_runtime.loader import ScriptNotFoundError, get_script_root, load_script_module
 from webarchiver.settings import get_settings
 from webarchiver.worker.contracts import CaptureRequest, TrialCaptureRequest
 from webarchiver.worker.service import WorkerExecutionService
@@ -82,7 +82,6 @@ class ScriptExecutionService:
         registry_getter: Callable[[], Any] = _get_registry,
         extract_apex_domain_fn: Callable[[str], str] = extract_apex_domain,
         load_script_module_fn: Callable[[str], Any] = load_script_module,
-        resolve_script_for_url_fn: Callable[[str], Any] = resolve_script_for_url,
         get_script_root_fn: Callable[[], Path] = get_script_root,
         settings_provider: Callable[[], Any] = get_settings,
         worker_execution_factory: Callable[[], WorkerExecutionService] = WorkerExecutionService,
@@ -93,7 +92,6 @@ class ScriptExecutionService:
         self._registry_getter = registry_getter
         self._extract_apex_domain = extract_apex_domain_fn
         self._load_script_module = load_script_module_fn
-        self._resolve_script_for_url = resolve_script_for_url_fn
         self._get_script_root = get_script_root_fn
         self._settings_provider = settings_provider
         self._worker_execution_factory = worker_execution_factory
@@ -165,10 +163,10 @@ class ScriptExecutionService:
                     raise ValueError(f"Unsupported route package selection status: {selection.status}")
 
                 return self._execute_route_package_selection(db, url=url, selection=selection)
-        module = self._resolve_script_for_url(url)
-        script = db.query(CrawlerScript).filter(CrawlerScript.script_path == (module.__file__ or "")).one_or_none()
+        script_path = str(self._get_script_root() / "domain" / "requests_baseline.py")
+        script = db.query(CrawlerScript).filter(CrawlerScript.script_path == script_path).one_or_none()
         if script is None:
-            raise ScriptNotFoundError(f"Script not registered for path: {module.__file__}")
+            raise ScriptNotFoundError(f"Baseline script not registered for path: {script_path}")
         return self.execute_with_script(db, url=url, script_id=script.id)
 
     def _execute_route_package_selection(
@@ -285,7 +283,7 @@ class ScriptExecutionService:
                 trial_run_id=trial_run_id,
             )
         module = self._load_script_module(script_path)
-        result = module.capture_url(workspace_id=0, script_id=script_id, url=url)
+        result = module.capture_url(script_id=script_id, url=url)
         capture_kind = result.get("capture_kind")
         capture_id = result.get("capture_id")
         if not capture_kind or capture_id is None:

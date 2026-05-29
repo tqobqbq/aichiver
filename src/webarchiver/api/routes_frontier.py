@@ -17,7 +17,7 @@ from webarchiver.db.models import (
     TopicFrontierState,
     Url,
 )
-from webarchiver.domain_stats import current_budget_score
+from webarchiver.scheduler.domain_budget import current_budget_score
 from webarchiver.scheduler.url_identity import frontier_url_seen_filter_key as build_frontier_url_seen_filter_key
 
 router = APIRouter(prefix="/api/frontier", tags=["frontier"])
@@ -370,39 +370,6 @@ def renew_frontier_worker_lease(
     return _serialize_frontier_worker_lease(row)
 
 
-@router.get("/worker-leases/liveness-prometheus-metrics")
-def frontier_worker_lease_liveness_prometheus_metrics(
-    limit: int = 100,
-    shard_id: int | None = None,
-    expiring_soon_warning_threshold: int = 1,
-    expiring_soon_critical_threshold: int = 100,
-    expired_active_warning_threshold: int = 1,
-    expired_active_critical_threshold: int = 10,
-    oldest_expired_active_age_warning_seconds: int = 300,
-    oldest_expired_active_age_critical_seconds: int = 1800,
-    db: Session = Depends(db_session),
-) -> dict[str, object]:
-    try:
-        return service.frontier_runner.frontier_worker_lease_liveness_prometheus_metrics(
-            db,
-            limit=limit,
-            shard_id=shard_id,
-            expiring_soon_warning_threshold=expiring_soon_warning_threshold,
-            expiring_soon_critical_threshold=expiring_soon_critical_threshold,
-            expired_active_warning_threshold=expired_active_warning_threshold,
-            expired_active_critical_threshold=expired_active_critical_threshold,
-            oldest_expired_active_age_warning_seconds=oldest_expired_active_age_warning_seconds,
-            oldest_expired_active_age_critical_seconds=oldest_expired_active_age_critical_seconds,
-        )
-    except ValueError as exc:
-        raise HTTPException(status_code=400, detail=str(exc)) from exc
-
-
-@router.get("/worker-leases/liveness-prometheus-alert-rules")
-def frontier_worker_lease_liveness_prometheus_alert_rules() -> dict[str, object]:
-    return service.frontier_runner.frontier_worker_lease_liveness_prometheus_alert_rules()
-
-
 @router.post("/worker-tick")
 def frontier_worker_tick(
     payload: dict[str, object] | None = Body(default=None),
@@ -457,152 +424,6 @@ def _serialize_frontier_attempt(row: FrontierAttempt) -> dict[str, object]:
 def frontier_attempts(db: Session = Depends(db_session)) -> dict[str, list[dict[str, object]]]:
     rows = db.query(FrontierAttempt).order_by(FrontierAttempt.id.desc()).limit(50).all()
     return {"items": [_serialize_frontier_attempt(row) for row in rows]}
-
-
-@router.post("/attempts/cold-export-manifests")
-def record_frontier_attempt_cold_export_manifest(
-    payload: dict[str, object] | None = Body(default=None),
-    db: Session = Depends(db_session),
-) -> dict[str, object]:
-    body = payload if isinstance(payload, dict) else {}
-    cutoff_raw = body.get("cutoff_before")
-    if not isinstance(cutoff_raw, str) or not cutoff_raw.strip():
-        raise HTTPException(status_code=400, detail="cutoff_before is required")
-    try:
-        cutoff_before = datetime.fromisoformat(cutoff_raw.replace("Z", "+00:00"))
-    except ValueError as exc:
-        raise HTTPException(status_code=400, detail="cutoff_before must be an ISO datetime") from exc
-    limit = body.get("limit", 1000)
-    if not isinstance(limit, int) or isinstance(limit, bool):
-        raise HTTPException(status_code=400, detail="limit must be an integer")
-    partition_key = body.get("partition_key")
-    try:
-        return service.frontier_runner.record_frontier_attempt_cold_export_manifest(
-            db,
-            cutoff_before=cutoff_before,
-            limit=limit,
-            partition_key=str(partition_key) if partition_key is not None else None,
-        )
-    except ValueError as exc:
-        raise HTTPException(status_code=400, detail=str(exc)) from exc
-
-
-@router.post("/attempts/cold-export-artifacts")
-def export_frontier_attempt_cold_export_artifact(
-    payload: dict[str, object] | None = Body(default=None),
-    db: Session = Depends(db_session),
-) -> dict[str, object]:
-    body = payload if isinstance(payload, dict) else {}
-    manifest_id_raw = body.get("manifest_id")
-    export_key_raw = body.get("export_key")
-    manifest_id: int | None = None
-    if manifest_id_raw is not None:
-        if not isinstance(manifest_id_raw, int) or isinstance(manifest_id_raw, bool):
-            raise HTTPException(status_code=400, detail="manifest_id must be an integer")
-        manifest_id = manifest_id_raw
-    export_key = str(export_key_raw).strip() if export_key_raw is not None else None
-    try:
-        return service.frontier_runner.export_frontier_attempt_cold_export_artifact(
-            db,
-            manifest_id=manifest_id,
-            export_key=export_key,
-        )
-    except ValueError as exc:
-        raise HTTPException(status_code=400, detail=str(exc)) from exc
-
-
-@router.post("/attempts/full-fidelity-cold-export-artifacts")
-def export_frontier_attempt_full_fidelity_cold_export_artifact(
-    payload: dict[str, object] | None = Body(default=None),
-    db: Session = Depends(db_session),
-) -> dict[str, object]:
-    body = payload if isinstance(payload, dict) else {}
-    manifest_id = body.get("manifest_id")
-    export_key = body.get("export_key")
-    if manifest_id is not None and (not isinstance(manifest_id, int) or isinstance(manifest_id, bool)):
-        raise HTTPException(status_code=400, detail="manifest_id must be an integer")
-    if export_key is not None and not isinstance(export_key, str):
-        raise HTTPException(status_code=400, detail="export_key must be a string")
-    try:
-        return service.frontier_runner.export_frontier_attempt_full_fidelity_cold_export_artifact(
-            db,
-            manifest_id=manifest_id,
-            export_key=export_key,
-        )
-    except ValueError as exc:
-        raise HTTPException(status_code=400, detail=str(exc)) from exc
-
-
-@router.post("/attempts/cold-export-artifact-fixity-records")
-def record_frontier_attempt_cold_export_artifact_fixity(
-    payload: dict[str, object] | None = Body(default=None),
-    db: Session = Depends(db_session),
-) -> dict[str, object]:
-    body = payload if isinstance(payload, dict) else {}
-    limit = body.get("limit", 100)
-    if not isinstance(limit, int) or isinstance(limit, bool):
-        raise HTTPException(status_code=400, detail="limit must be an integer")
-    try:
-        return service.frontier_runner.record_frontier_attempt_cold_export_artifact_fixity(
-            db,
-            limit=limit,
-        )
-    except ValueError as exc:
-        raise HTTPException(status_code=400, detail=str(exc)) from exc
-
-
-@router.post("/attempts/hot-row-delete-candidate-records")
-def record_frontier_attempt_hot_row_delete_candidates(
-    payload: dict[str, object] | None = Body(default=None),
-    db: Session = Depends(db_session),
-) -> dict[str, object]:
-    body = payload if isinstance(payload, dict) else {}
-    limit = body.get("limit", 100)
-    if not isinstance(limit, int) or isinstance(limit, bool):
-        raise HTTPException(status_code=400, detail="limit must be an integer")
-    try:
-        return service.frontier_runner.record_frontier_attempt_hot_row_delete_candidates(
-            db,
-            limit=limit,
-        )
-    except ValueError as exc:
-        raise HTTPException(status_code=400, detail=str(exc)) from exc
-
-
-@router.post("/attempts/hot-row-deletes")
-def execute_frontier_attempt_hot_row_deletes(
-    payload: dict[str, object] | None = Body(default=None),
-    db: Session = Depends(db_session),
-) -> dict[str, object]:
-    body = payload if isinstance(payload, dict) else {}
-    limit = body.get("limit", 100)
-    if not isinstance(limit, int) or isinstance(limit, bool):
-        raise HTTPException(status_code=400, detail="limit must be an integer")
-    try:
-        return service.frontier_runner.execute_frontier_attempt_hot_row_deletes(
-            db,
-            limit=limit,
-        )
-    except ValueError as exc:
-        raise HTTPException(status_code=400, detail=str(exc)) from exc
-
-
-@router.post("/attempts/full-fidelity-restores")
-def restore_frontier_attempts_from_full_fidelity_cold_export(
-    payload: dict[str, object] | None = Body(default=None),
-    db: Session = Depends(db_session),
-) -> dict[str, object]:
-    body = payload if isinstance(payload, dict) else {}
-    limit = body.get("limit", 100)
-    if not isinstance(limit, int) or isinstance(limit, bool):
-        raise HTTPException(status_code=400, detail="limit must be an integer")
-    try:
-        return service.frontier_runner.restore_frontier_attempts_from_full_fidelity_cold_export(
-            db,
-            limit=limit,
-        )
-    except ValueError as exc:
-        raise HTTPException(status_code=400, detail=str(exc)) from exc
 
 
 def _serialize_host_budget_state(row: HostBudgetState) -> dict[str, object]:
@@ -832,39 +653,6 @@ def frontier_ready_queue_claim_preview(
         )
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
-
-
-@router.get("/ready-queue/lag-prometheus-metrics")
-def frontier_ready_queue_lag_prometheus_metrics(
-    limit: int = 1000,
-    shard_id: int | None = None,
-    ready_row_sample_count_warning_threshold: int = 1,
-    ready_row_sample_count_critical_threshold: int = 10_000,
-    oldest_ready_lag_warning_seconds: int = 300,
-    oldest_ready_lag_critical_seconds: int = 1800,
-    ready_row_sample_truncated_warning_threshold: int = 1,
-    ready_row_sample_truncated_critical_threshold: int = 1,
-    db: Session = Depends(db_session),
-) -> dict[str, object]:
-    try:
-        return service.frontier_runner.frontier_ready_queue_lag_prometheus_metrics(
-            db,
-            limit=limit,
-            shard_id=shard_id,
-            ready_row_sample_count_warning_threshold=ready_row_sample_count_warning_threshold,
-            ready_row_sample_count_critical_threshold=ready_row_sample_count_critical_threshold,
-            oldest_ready_lag_warning_seconds=oldest_ready_lag_warning_seconds,
-            oldest_ready_lag_critical_seconds=oldest_ready_lag_critical_seconds,
-            ready_row_sample_truncated_warning_threshold=ready_row_sample_truncated_warning_threshold,
-            ready_row_sample_truncated_critical_threshold=ready_row_sample_truncated_critical_threshold,
-        )
-    except ValueError as exc:
-        raise HTTPException(status_code=400, detail=str(exc)) from exc
-
-
-@router.get("/ready-queue/lag-prometheus-alert-rules")
-def frontier_ready_queue_lag_prometheus_alert_rules() -> dict[str, object]:
-    return service.frontier_runner.frontier_ready_queue_lag_prometheus_alert_rules()
 
 
 @router.post("/ready-queue/reconcile")

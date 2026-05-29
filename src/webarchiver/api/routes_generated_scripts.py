@@ -1,8 +1,6 @@
 from __future__ import annotations
 
 import json
-import math
-import os
 from datetime import datetime, timezone
 
 from fastapi import APIRouter, Depends, HTTPException
@@ -12,7 +10,6 @@ from webarchiver.ai.codex_config import CodexAIConfigError
 from webarchiver.ai.providers.claude import LLMProviderError, LLMProviderOutputError
 from webarchiver.api.deps import db_session
 from webarchiver.api.runtime import (
-    generated_script_benchmark_dataset_service,
     generated_script_file_service,
     generated_script_run_service,
     generated_site_crawler_service,
@@ -22,7 +19,6 @@ from webarchiver.api.runtime import (
 router = APIRouter(prefix="/api/generated-scripts", tags=["generated-scripts"])
 file_service = generated_script_file_service
 run_service = generated_script_run_service
-benchmark_dataset_service = generated_script_benchmark_dataset_service
 workflow = generated_script_workflow
 site_crawler_service = generated_site_crawler_service
 
@@ -34,7 +30,7 @@ def create_generated_script(payload: dict[str, object], db: Session = Depends(db
         raise HTTPException(status_code=400, detail="samples must be a list")
     samples = _normalize_samples(raw_samples)
     trial_urls = _normalize_trial_urls(payload.get("trial_urls"))
-    benchmark_dataset_id = _optional_int(payload.get("benchmark_dataset_id"))
+    benchmark_cases = _normalize_benchmark_cases(payload.get("benchmark_cases"))
     summarize_samples = _optional_bool(payload.get("summarize_samples"), field_name="summarize_samples")
     use_generated_spec = _optional_bool(payload.get("use_generated_spec"), field_name="use_generated_spec")
     max_repair_attempts = _optional_non_negative_int(
@@ -48,7 +44,7 @@ def create_generated_script(payload: dict[str, object], db: Session = Depends(db
         "suggested_script_name": str(payload.get("suggested_script_name") or "").strip() or None,
         "apex_domain": str(payload.get("apex_domain") or "").strip().lower() or None,
         "trial_urls": trial_urls,
-        "benchmark_dataset_id": benchmark_dataset_id,
+        "benchmark_cases": benchmark_cases,
         "summarize_samples": summarize_samples,
         "use_generated_spec": use_generated_spec,
     }
@@ -56,10 +52,6 @@ def create_generated_script(payload: dict[str, object], db: Session = Depends(db
         workflow_kwargs["max_repair_attempts"] = max_repair_attempts
     if max_evaluation_repair_cycles:
         workflow_kwargs["max_evaluation_repair_cycles"] = max_evaluation_repair_cycles
-    provider_call_gate_fn = _generated_script_ai_budget_approval_gate_fn()
-    if provider_call_gate_fn is not None:
-        workflow_kwargs["provider_call_gate_fn"] = provider_call_gate_fn
-    _enforce_generated_script_ai_token_quota(db)
     try:
         return workflow.create_and_optionally_trial(db, **workflow_kwargs)
     except LLMProviderOutputError as exc:
@@ -103,14 +95,6 @@ def list_generated_crawler_automation_requests(
         status=status,
         automation_kind=_optional_automation_kind(automation_kind),
     )
-
-
-@router.post("/automation-requests")
-def record_generated_crawler_automation_requests(
-    limit: int = 20,
-    db: Session = Depends(db_session),
-) -> dict[str, object]:
-    return run_service.record_generated_crawler_automation_requests(db, limit=_bounded_limit(limit))
 
 
 @router.post("/automation-requests/reclaim-stale")
@@ -462,484 +446,6 @@ def record_generated_site_crawler_useful_payload(
         raise HTTPException(status_code=400, detail=str(exc)) from exc
 
 
-@router.post("/site-crawlers/{crawler_id}/selector-drift-repair-requests")
-def enqueue_generated_site_crawler_selector_drift_repair_requests(
-    crawler_id: int,
-    payload: dict[str, object] | None = None,
-    db: Session = Depends(db_session),
-) -> dict[str, object]:
-    body = payload or {}
-    try:
-        return site_crawler_service.enqueue_selector_drift_repair_requests(
-            db,
-            site_crawler_id=crawler_id,
-            limit=_bounded_limit(int(body.get("limit", 20))),
-            generated_run_id=body.get("generated_run_id"),
-            min_payload_count=int(body.get("min_payload_count", 3)),
-            field_missing_rate_threshold=float(body.get("field_missing_rate_threshold", 0.5)),
-        )
-    except LookupError as exc:
-        raise HTTPException(status_code=404, detail=str(exc)) from exc
-    except (TypeError, ValueError) as exc:
-        raise HTTPException(status_code=400, detail=str(exc)) from exc
-
-
-@router.post("/site-crawlers/selector-drift-repair-requests/{request_id}/process-claimed")
-def process_claimed_generated_site_crawler_selector_drift_repair_request(
-    request_id: int,
-    payload: dict[str, object],
-    db: Session = Depends(db_session),
-) -> dict[str, object]:
-    try:
-        return site_crawler_service.process_claimed_selector_drift_repair_request(
-            db,
-            request_id=request_id,
-            worker_id=_required_text(payload.get("worker_id"), field_name="worker_id"),
-            claim_token=_required_text(payload.get("claim_token"), field_name="claim_token"),
-        )
-    except ValueError as exc:
-        raise HTTPException(status_code=400, detail=str(exc)) from exc
-
-
-@router.post("/site-crawlers/selector-drift-repair-requests/{request_id}/candidate-selector-trials")
-def record_generated_site_crawler_selector_drift_candidate_selector_trials(
-    request_id: int,
-    limit: int = 20,
-    max_source_bytes: int = 262_144,
-    max_candidate_selectors: int = 8,
-    min_candidate_success_rate: float = 0.8,
-    db: Session = Depends(db_session),
-) -> dict[str, object]:
-    try:
-        return site_crawler_service.record_selector_drift_candidate_selector_trials(
-            db,
-            request_id=request_id,
-            limit=_bounded_limit(limit),
-            max_source_bytes=max_source_bytes,
-            max_candidate_selectors=max_candidate_selectors,
-            min_candidate_success_rate=min_candidate_success_rate,
-        )
-    except ValueError as exc:
-        raise HTTPException(status_code=400, detail=str(exc)) from exc
-
-
-@router.post("/site-crawlers/selector-repair-trials/{trial_id}/approval")
-def approve_generated_site_crawler_selector_repair_trial(
-    trial_id: int,
-    payload: dict[str, object],
-    db: Session = Depends(db_session),
-) -> dict[str, object]:
-    try:
-        return site_crawler_service.approve_selector_drift_candidate_selector_trial(
-            db,
-            trial_id=trial_id,
-            decision=_required_text(payload.get("decision"), field_name="decision"),
-            reviewer_id=_required_text(payload.get("reviewer_id"), field_name="reviewer_id", max_length=255),
-            review_note=_optional_text_token(payload.get("review_note"), field_name="review_note", max_length=1000),
-        )
-    except LookupError as exc:
-        raise HTTPException(status_code=404, detail=str(exc)) from exc
-    except ValueError as exc:
-        raise HTTPException(status_code=400, detail=str(exc)) from exc
-
-
-@router.post("/site-crawlers/selector-repair-approvals/{approval_id}/update-proposal")
-def record_generated_site_crawler_selector_update_proposal(
-    approval_id: int,
-    db: Session = Depends(db_session),
-) -> dict[str, object]:
-    try:
-        return site_crawler_service.record_selector_drift_selector_update_proposal(
-            db,
-            approval_id=approval_id,
-        )
-    except LookupError as exc:
-        raise HTTPException(status_code=404, detail=str(exc)) from exc
-    except ValueError as exc:
-        raise HTTPException(status_code=400, detail=str(exc)) from exc
-
-
-@router.post("/site-crawlers/selector-update-proposals/{proposal_id}/materialization-requests")
-def record_generated_site_crawler_selector_materialization_request(
-    proposal_id: int,
-    payload: dict[str, object] | None = None,
-    db: Session = Depends(db_session),
-) -> dict[str, object]:
-    body = payload or {}
-    try:
-        return site_crawler_service.record_selector_drift_selector_materialization_request(
-            db,
-            proposal_id=proposal_id,
-            materialization_kind=str(body.get("materialization_kind") or "generated_spec_selector_materialization"),
-        )
-    except LookupError as exc:
-        raise HTTPException(status_code=404, detail=str(exc)) from exc
-    except ValueError as exc:
-        raise HTTPException(status_code=400, detail=str(exc)) from exc
-
-
-@router.post("/site-crawlers/selector-materialization-requests/{materialization_request_id}/process")
-def process_generated_site_crawler_selector_materialization_request(
-    materialization_request_id: int,
-    db: Session = Depends(db_session),
-) -> dict[str, object]:
-    try:
-        return site_crawler_service.process_selector_drift_selector_materialization_request(
-            db,
-            materialization_request_id=materialization_request_id,
-        )
-    except LookupError as exc:
-        raise HTTPException(status_code=404, detail=str(exc)) from exc
-    except ValueError as exc:
-        raise HTTPException(status_code=400, detail=str(exc)) from exc
-
-
-@router.post("/site-crawlers/selector-materialization-requests/{materialization_request_id}/materialize-deterministic-patch-artifact")
-def materialize_generated_site_crawler_selector_deterministic_patch_artifact(
-    materialization_request_id: int,
-    payload: dict[str, object] | None = None,
-    db: Session = Depends(db_session),
-) -> dict[str, object]:
-    body = payload or {}
-    try:
-        return site_crawler_service.materialize_selector_drift_deterministic_patch_artifact(
-            db,
-            materialization_request_id=materialization_request_id,
-            limit=int(body.get("limit") or 20),
-            max_source_bytes=int(body.get("max_source_bytes") or 262_144),
-            max_candidate_selectors=int(body.get("max_candidate_selectors") or 8),
-        )
-    except LookupError as exc:
-        raise HTTPException(status_code=404, detail=str(exc)) from exc
-    except ValueError as exc:
-        raise HTTPException(status_code=400, detail=str(exc)) from exc
-
-
-@router.post("/site-crawlers/selector-materialization-requests/{materialization_request_id}/patch-artifacts")
-def record_generated_site_crawler_selector_patch_artifact(
-    materialization_request_id: int,
-    payload: dict[str, object],
-    db: Session = Depends(db_session),
-) -> dict[str, object]:
-    try:
-        return site_crawler_service.record_selector_drift_selector_patch_artifact(
-            db,
-            materialization_request_id=materialization_request_id,
-            patch_storage_key=_required_text(payload.get("patch_storage_key"), field_name="patch_storage_key", max_length=1024),
-            patch_digest=_required_text(payload.get("patch_digest"), field_name="patch_digest", max_length=160),
-            patch_size_bytes=_required_positive_int(payload.get("patch_size_bytes"), field_name="patch_size_bytes"),
-            patch_content_type=_required_text(
-                payload.get("patch_content_type") or "application/json",
-                field_name="patch_content_type",
-                max_length=120,
-            ),
-            patch_schema_version=_required_text(
-                payload.get("patch_schema_version") or "generated-site-crawler-selector-patch-v1",
-                field_name="patch_schema_version",
-                max_length=96,
-            ),
-        )
-    except LookupError as exc:
-        raise HTTPException(status_code=404, detail=str(exc)) from exc
-    except ValueError as exc:
-        raise HTTPException(status_code=400, detail=str(exc)) from exc
-
-
-@router.post("/site-crawlers/selector-patch-artifacts/{patch_artifact_id}/verify")
-def verify_generated_site_crawler_selector_patch_artifact(
-    patch_artifact_id: int,
-    payload: dict[str, object] | None = None,
-    db: Session = Depends(db_session),
-) -> dict[str, object]:
-    body = payload or {}
-    try:
-        return site_crawler_service.verify_selector_drift_selector_patch_artifact(
-            db,
-            patch_artifact_id=patch_artifact_id,
-            max_patch_bytes=int(body.get("max_patch_bytes") or 65_536),
-        )
-    except LookupError as exc:
-        raise HTTPException(status_code=404, detail=str(exc)) from exc
-    except ValueError as exc:
-        raise HTTPException(status_code=400, detail=str(exc)) from exc
-
-
-@router.post("/site-crawlers/selector-patch-artifacts/{patch_artifact_id}/apply")
-def apply_generated_site_crawler_selector_patch_artifact(
-    patch_artifact_id: int,
-    payload: dict[str, object] | None = None,
-    db: Session = Depends(db_session),
-) -> dict[str, object]:
-    body = payload or {}
-    try:
-        return site_crawler_service.apply_selector_drift_selector_patch_artifact(
-            db,
-            patch_artifact_id=patch_artifact_id,
-            max_patch_bytes=int(body.get("max_patch_bytes") or 65_536),
-        )
-    except LookupError as exc:
-        raise HTTPException(status_code=404, detail=str(exc)) from exc
-    except ValueError as exc:
-        raise HTTPException(status_code=400, detail=str(exc)) from exc
-
-
-@router.post("/site-crawlers/selector-patch-artifacts/{patch_artifact_id}/post-apply-trial")
-def post_apply_trial_generated_site_crawler_selector_patch_artifact(
-    patch_artifact_id: int,
-    payload: dict[str, object] | None = None,
-    db: Session = Depends(db_session),
-) -> dict[str, object]:
-    body = payload or {}
-    try:
-        return site_crawler_service.post_apply_trial_selector_drift_selector_patch_artifact(
-            db,
-            patch_artifact_id=patch_artifact_id,
-            max_patch_bytes=int(body.get("max_patch_bytes") or 65_536),
-        )
-    except LookupError as exc:
-        raise HTTPException(status_code=404, detail=str(exc)) from exc
-    except ValueError as exc:
-        raise HTTPException(status_code=400, detail=str(exc)) from exc
-
-
-@router.post("/site-crawlers/selector-patch-artifacts/{patch_artifact_id}/post-apply-source-trial")
-def post_apply_source_trial_generated_site_crawler_selector_patch_artifact(
-    patch_artifact_id: int,
-    payload: dict[str, object] | None = None,
-    db: Session = Depends(db_session),
-) -> dict[str, object]:
-    body = payload or {}
-    try:
-        return site_crawler_service.post_apply_source_trial_selector_drift_selector_patch_artifact(
-            db,
-            patch_artifact_id=patch_artifact_id,
-            limit=int(body.get("limit") or 20),
-            max_source_bytes=int(body.get("max_source_bytes") or 262_144),
-            max_patch_bytes=int(body.get("max_patch_bytes") or 65_536),
-            min_success_rate=float(body.get("min_success_rate") or 0.8),
-        )
-    except LookupError as exc:
-        raise HTTPException(status_code=404, detail=str(exc)) from exc
-    except ValueError as exc:
-        raise HTTPException(status_code=400, detail=str(exc)) from exc
-
-
-@router.post("/site-crawlers/selector-patch-artifacts/{patch_artifact_id}/post-apply-live-payload-trial")
-def post_apply_live_payload_trial_generated_site_crawler_selector_patch_artifact(
-    patch_artifact_id: int,
-    payload: dict[str, object] | None = None,
-    db: Session = Depends(db_session),
-) -> dict[str, object]:
-    body = payload or {}
-    try:
-        return site_crawler_service.post_apply_live_payload_trial_selector_drift_selector_patch_artifact(
-            db,
-            patch_artifact_id=patch_artifact_id,
-            limit=int(body.get("limit") or 20),
-            max_source_bytes=int(body.get("max_source_bytes") or 262_144),
-            max_text_chars=int(body.get("max_text_chars") or 65_536),
-            min_field_coverage_ratio=float(body.get("min_field_coverage_ratio") or 0.8),
-        )
-    except LookupError as exc:
-        raise HTTPException(status_code=404, detail=str(exc)) from exc
-    except ValueError as exc:
-        raise HTTPException(status_code=400, detail=str(exc)) from exc
-
-
-@router.post("/site-crawlers/selector-patch-artifacts/{patch_artifact_id}/promotion-review")
-def review_generated_site_crawler_selector_patch_artifact_promotion(
-    patch_artifact_id: int,
-    payload: dict[str, object],
-    db: Session = Depends(db_session),
-) -> dict[str, object]:
-    try:
-        return site_crawler_service.review_selector_drift_selector_patch_promotion(
-            db,
-            patch_artifact_id=patch_artifact_id,
-            decision=_required_text(payload.get("decision"), field_name="decision", max_length=32),
-            reviewer_id=_required_text(payload.get("reviewer_id"), field_name="reviewer_id", max_length=255),
-            review_note=_optional_text_token(payload.get("review_note"), field_name="review_note", max_length=1000),
-        )
-    except LookupError as exc:
-        raise HTTPException(status_code=404, detail=str(exc)) from exc
-    except ValueError as exc:
-        raise HTTPException(status_code=400, detail=str(exc)) from exc
-
-
-@router.post("/site-crawlers/selector-patch-artifacts/{patch_artifact_id}/rollback")
-def rollback_generated_site_crawler_selector_patch_artifact(
-    patch_artifact_id: int,
-    payload: dict[str, object],
-    db: Session = Depends(db_session),
-) -> dict[str, object]:
-    try:
-        return site_crawler_service.rollback_selector_drift_selector_patch_artifact(
-            db,
-            patch_artifact_id=patch_artifact_id,
-            reviewer_id=_required_text(payload.get("reviewer_id"), field_name="reviewer_id", max_length=255),
-            rollback_reason=_optional_text_token(
-                payload.get("rollback_reason"),
-                field_name="rollback_reason",
-                max_length=1000,
-            ),
-        )
-    except LookupError as exc:
-        raise HTTPException(status_code=404, detail=str(exc)) from exc
-    except ValueError as exc:
-        raise HTTPException(status_code=400, detail=str(exc)) from exc
-
-
-@router.post("/site-crawlers/{crawler_id}/selector-patch-health-rollback-controller")
-def run_generated_site_crawler_selector_patch_health_rollback_controller(
-    crawler_id: int,
-    payload: dict[str, object] | None = None,
-    db: Session = Depends(db_session),
-) -> dict[str, object]:
-    body = payload or {}
-    try:
-        return site_crawler_service.selector_patch_health_rollback_controller(
-            db,
-            crawler_id=crawler_id,
-            apply=_optional_bool(body.get("apply"), field_name="apply"),
-            limit=int(body.get("limit") or 20),
-            min_payload_count=int(body.get("min_payload_count") or 3),
-            generated_run_id=body.get("generated_run_id"),
-        )
-    except LookupError as exc:
-        raise HTTPException(status_code=404, detail=str(exc)) from exc
-    except (TypeError, ValueError) as exc:
-        raise HTTPException(status_code=400, detail=str(exc)) from exc
-
-
-@router.post("/site-crawlers/{crawler_id}/selector-patch-auto-promotion-controller")
-def run_generated_site_crawler_selector_patch_auto_promotion_controller(
-    crawler_id: int,
-    payload: dict[str, object] | None = None,
-    db: Session = Depends(db_session),
-) -> dict[str, object]:
-    body = payload or {}
-    try:
-        return site_crawler_service.selector_patch_auto_promotion_controller(
-            db,
-            crawler_id=crawler_id,
-            apply=_optional_bool(body.get("apply"), field_name="apply"),
-            limit=int(body.get("limit") or 20),
-            min_holdout_payload_count=int(body.get("min_holdout_payload_count") or 10),
-            max_rejected_payload_rate=float(body.get("max_rejected_payload_rate") or 0.2),
-            generated_run_id=body.get("generated_run_id"),
-        )
-    except LookupError as exc:
-        raise HTTPException(status_code=404, detail=str(exc)) from exc
-    except (TypeError, ValueError) as exc:
-        raise HTTPException(status_code=400, detail=str(exc)) from exc
-
-
-@router.post("/site-crawlers/{crawler_id}/selector-patch-registry-promotion-controller")
-def run_generated_site_crawler_selector_patch_registry_promotion_controller(
-    crawler_id: int,
-    payload: dict[str, object] | None = None,
-    db: Session = Depends(db_session),
-) -> dict[str, object]:
-    body = payload or {}
-    try:
-        return site_crawler_service.selector_patch_registry_promotion_controller(
-            db,
-            crawler_id=crawler_id,
-            apply=_optional_bool(body.get("apply"), field_name="apply"),
-            patch_artifact_id=body.get("patch_artifact_id"),
-            limit=int(body.get("limit") or 20),
-        )
-    except LookupError as exc:
-        raise HTTPException(status_code=404, detail=str(exc)) from exc
-    except (TypeError, ValueError) as exc:
-        raise HTTPException(status_code=400, detail=str(exc)) from exc
-
-
-@router.post("/site-crawlers/{crawler_id}/selector-patch-script-registry-activation-controller")
-def run_generated_site_crawler_selector_patch_script_registry_activation_controller(
-    crawler_id: int,
-    payload: dict[str, object] | None = None,
-    db: Session = Depends(db_session),
-) -> dict[str, object]:
-    body = payload or {}
-    try:
-        return site_crawler_service.selector_patch_script_registry_activation_controller(
-            db,
-            crawler_id=crawler_id,
-            apply=_optional_bool(body.get("apply"), field_name="apply"),
-            patch_artifact_id=body.get("patch_artifact_id"),
-            limit=int(body.get("limit") or 20),
-        )
-    except LookupError as exc:
-        raise HTTPException(status_code=404, detail=str(exc)) from exc
-    except (TypeError, ValueError) as exc:
-        raise HTTPException(status_code=400, detail=str(exc)) from exc
-
-
-@router.post("/site-crawlers/{crawler_id}/selector-patch-deployment-rollout-controller")
-def run_generated_site_crawler_selector_patch_deployment_rollout_controller(
-    crawler_id: int,
-    payload: dict[str, object] | None = None,
-    db: Session = Depends(db_session),
-) -> dict[str, object]:
-    body = payload or {}
-    try:
-        return site_crawler_service.selector_patch_deployment_rollout_controller(
-            db,
-            crawler_id=crawler_id,
-            apply=_optional_bool(body.get("apply"), field_name="apply"),
-            patch_artifact_id=body.get("patch_artifact_id"),
-            limit=int(body.get("limit") or 20),
-        )
-    except LookupError as exc:
-        raise HTTPException(status_code=404, detail=str(exc)) from exc
-    except (TypeError, ValueError) as exc:
-        raise HTTPException(status_code=400, detail=str(exc)) from exc
-
-
-@router.post("/site-crawlers/{crawler_id}/selector-patch-schedule-activation-controller")
-def run_generated_site_crawler_selector_patch_schedule_activation_controller(
-    crawler_id: int,
-    payload: dict[str, object] | None = None,
-    db: Session = Depends(db_session),
-) -> dict[str, object]:
-    body = payload or {}
-    try:
-        return site_crawler_service.selector_patch_schedule_activation_controller(
-            db,
-            crawler_id=crawler_id,
-            apply=_optional_bool(body.get("apply"), field_name="apply"),
-            patch_artifact_id=body.get("patch_artifact_id"),
-            limit=int(body.get("limit") or 20),
-        )
-    except LookupError as exc:
-        raise HTTPException(status_code=404, detail=str(exc)) from exc
-    except (TypeError, ValueError) as exc:
-        raise HTTPException(status_code=400, detail=str(exc)) from exc
-
-
-@router.post("/site-crawlers/{crawler_id}/selector-patch-schedule-request-enqueue-controller")
-def run_generated_site_crawler_selector_patch_schedule_request_enqueue_controller(
-    crawler_id: int,
-    payload: dict[str, object] | None = None,
-    db: Session = Depends(db_session),
-) -> dict[str, object]:
-    body = payload or {}
-    try:
-        return site_crawler_service.selector_patch_schedule_request_enqueue_controller(
-            db,
-            crawler_id=crawler_id,
-            apply=_optional_bool(body.get("apply"), field_name="apply"),
-            patch_artifact_id=body.get("patch_artifact_id"),
-            limit=int(body.get("limit") or 20),
-            now=_optional_datetime_field(body.get("now"), field_name="now"),
-        )
-    except LookupError as exc:
-        raise HTTPException(status_code=404, detail=str(exc)) from exc
-    except (TypeError, ValueError) as exc:
-        raise HTTPException(status_code=400, detail=str(exc)) from exc
-
-
 @router.get("/site-crawlers/{crawler_id}")
 def get_generated_site_crawler(crawler_id: int, db: Session = Depends(db_session)) -> dict[str, object]:
     row = site_crawler_service.get_site_crawler(db, crawler_id)
@@ -1002,18 +508,6 @@ def diff_generated_scripts(script_name: str, other_script_name: str) -> dict[str
         raise HTTPException(status_code=404, detail="one or both generated scripts not found") from exc
 
 
-def _optional_int(value: object) -> int | None:
-    if value in (None, ""):
-        return None
-    try:
-        result = int(value)
-    except (TypeError, ValueError) as exc:
-        raise HTTPException(status_code=400, detail="benchmark_dataset_id must be an integer") from exc
-    if result < 1:
-        raise HTTPException(status_code=400, detail="benchmark_dataset_id must be a positive integer")
-    return result
-
-
 def _required_positive_int(value: object, *, field_name: str) -> int:
     if isinstance(value, bool) or not isinstance(value, int):
         raise HTTPException(status_code=400, detail=f"{field_name} must be a positive integer")
@@ -1028,24 +522,6 @@ def _optional_positive_int(value: object, *, field_name: str) -> int | None:
     return _required_positive_int(value, field_name=field_name)
 
 
-def _optional_non_negative_float(value: object, *, field_name: str) -> float | None:
-    if value in (None, ""):
-        return None
-    if isinstance(value, bool) or not isinstance(value, (int, float)):
-        raise HTTPException(status_code=400, detail=f"{field_name} must be a non-negative number")
-    parsed = float(value)
-    if parsed < 0:
-        raise HTTPException(status_code=400, detail=f"{field_name} must be a non-negative number")
-    return parsed
-
-
-def _required_non_negative_float(value: object, *, field_name: str) -> float:
-    parsed = _optional_non_negative_float(value, field_name=field_name)
-    if parsed is None:
-        raise HTTPException(status_code=400, detail=f"{field_name} is required")
-    return parsed
-
-
 def _optional_text_value(value: object, *, default: str | None) -> str | None:
     if value in (None, ""):
         return default
@@ -1056,118 +532,6 @@ def _optional_text_value(value: object, *, default: str | None) -> str | None:
 
 
 def _optional_query_text(value: str | None) -> str | None:
-    if value is None:
-        return None
-    text = value.strip()
-    return text or None
-
-
-def _enforce_generated_script_ai_token_quota(db: Session) -> None:
-    if os.getenv("WEBARCHIVER_AI_TOKEN_QUOTA_ENFORCEMENT_ENABLED", "").strip().lower() not in {
-        "1",
-        "true",
-        "yes",
-        "on",
-    }:
-        return
-    max_tokens = _optional_env_positive_int("WEBARCHIVER_AI_TOKEN_QUOTA_MAX_TOKENS")
-    if max_tokens is None:
-        return
-    window_seconds = _optional_env_positive_int("WEBARCHIVER_AI_TOKEN_QUOTA_WINDOW_SECONDS") or 3600
-    requested_tokens = _optional_env_non_negative_int("WEBARCHIVER_AI_TOKEN_QUOTA_REQUEST_ESTIMATE_TOKENS") or 0
-    quota_profile = run_service.enforce_ai_call_token_quota(
-        db,
-        max_tokens=max_tokens,
-        window_seconds=window_seconds,
-        requested_tokens=requested_tokens,
-    )
-    if quota_profile.get("decision") == "blocked":
-        raise HTTPException(status_code=429, detail=quota_profile)
-
-
-def _generated_script_ai_budget_approval_gate_fn():
-    if os.getenv("WEBARCHIVER_AI_BUDGET_APPROVAL_ENFORCEMENT_ENABLED", "").strip().lower() not in {
-        "1",
-        "true",
-        "yes",
-        "on",
-    }:
-        return None
-
-    def _gate(db: Session, provider_stage: str) -> None:
-        _enforce_generated_script_ai_budget_approval(db, provider_stage=provider_stage)
-
-    return _gate
-
-
-def _enforce_generated_script_ai_budget_approval(db: Session, *, provider_stage: str | None = None) -> None:
-    budget_scope = os.getenv("WEBARCHIVER_AI_BUDGET_APPROVAL_SCOPE", "generatedscripts").strip()
-    if not budget_scope:
-        raise HTTPException(status_code=503, detail="WEBARCHIVER_AI_BUDGET_APPROVAL_SCOPE is required")
-    requested_tokens = _optional_env_non_negative_int("WEBARCHIVER_AI_BUDGET_APPROVAL_REQUEST_ESTIMATE_TOKENS")
-    if requested_tokens is None:
-        requested_tokens = _optional_env_non_negative_int("WEBARCHIVER_AI_TOKEN_QUOTA_REQUEST_ESTIMATE_TOKENS") or 0
-    requested_cost = _optional_env_non_negative_float("WEBARCHIVER_AI_BUDGET_APPROVAL_REQUEST_ESTIMATE_COST") or 0.0
-    lookback_seconds = _optional_env_positive_int("WEBARCHIVER_AI_BUDGET_APPROVAL_LOOKBACK_SECONDS") or 3600
-    approval_limit = _optional_env_positive_int("WEBARCHIVER_AI_BUDGET_APPROVAL_LIMIT") or 1000
-    provider = _optional_env_text("WEBARCHIVER_AI_BUDGET_APPROVAL_PROVIDER")
-    model = _optional_env_text("WEBARCHIVER_AI_BUDGET_APPROVAL_MODEL")
-    approval_profile = run_service.enforce_ai_budget_approval(
-        db,
-        budget_scope=budget_scope,
-        requested_tokens=requested_tokens,
-        requested_cost=requested_cost,
-        provider=provider,
-        model=model,
-        provider_stage=provider_stage,
-        lookback_seconds=lookback_seconds,
-        approval_limit=approval_limit,
-    )
-    if approval_profile.get("decision") == "blocked":
-        raise HTTPException(status_code=429, detail=approval_profile)
-
-
-def _optional_env_positive_int(name: str) -> int | None:
-    value = os.getenv(name)
-    if value is None or value.strip() == "":
-        return None
-    try:
-        parsed = int(value)
-    except ValueError as exc:
-        raise HTTPException(status_code=503, detail=f"{name} must be a positive integer") from exc
-    if parsed < 1:
-        raise HTTPException(status_code=503, detail=f"{name} must be a positive integer")
-    return parsed
-
-
-def _optional_env_non_negative_int(name: str) -> int | None:
-    value = os.getenv(name)
-    if value is None or value.strip() == "":
-        return None
-    try:
-        parsed = int(value)
-    except ValueError as exc:
-        raise HTTPException(status_code=503, detail=f"{name} must be a non-negative integer") from exc
-    if parsed < 0:
-        raise HTTPException(status_code=503, detail=f"{name} must be a non-negative integer")
-    return parsed
-
-
-def _optional_env_non_negative_float(name: str) -> float | None:
-    value = os.getenv(name)
-    if value is None or value.strip() == "":
-        return None
-    try:
-        parsed = float(value)
-    except ValueError as exc:
-        raise HTTPException(status_code=503, detail=f"{name} must be a non-negative number") from exc
-    if not math.isfinite(parsed) or parsed < 0:
-        raise HTTPException(status_code=503, detail=f"{name} must be a non-negative number")
-    return parsed
-
-
-def _optional_env_text(name: str) -> str | None:
-    value = os.getenv(name)
     if value is None:
         return None
     text = value.strip()
@@ -1297,12 +661,12 @@ def _optional_automation_kind(value: object) -> str | None:
     if value is None:
         return None
     if not isinstance(value, str):
-        raise HTTPException(status_code=400, detail="automation_kind must be schedule, sensor, or repair")
+        raise HTTPException(status_code=400, detail="automation_kind must be schedule")
     automation_kind = value.strip()
     if not automation_kind:
         return None
-    if automation_kind not in {"schedule", "sensor", "repair"}:
-        raise HTTPException(status_code=400, detail="automation_kind must be schedule, sensor, or repair")
+    if automation_kind != "schedule":
+        raise HTTPException(status_code=400, detail="automation_kind must be schedule")
     return automation_kind
 
 
@@ -1472,13 +836,17 @@ def _normalize_trial_urls(value: object) -> list[str] | None:
     return normalized
 
 
-def _normalize_benchmark_urls(urls: list[object]) -> list[str | dict[str, object]]:
+def _normalize_benchmark_cases(value: object) -> list[str | dict[str, object]] | None:
+    if value is None:
+        return None
+    if not isinstance(value, list):
+        raise HTTPException(status_code=400, detail="benchmark_cases must be a list")
     normalized: list[str | dict[str, object]] = []
-    for item in urls:
+    for item in value:
         if isinstance(item, dict):
             raw_url = item.get("url")
             if not isinstance(raw_url, str):
-                raise HTTPException(status_code=400, detail="urls must contain string url values")
+                raise HTTPException(status_code=400, detail="benchmark_cases must contain string url values")
             url = raw_url.strip()
             if not url:
                 continue
@@ -1487,10 +855,13 @@ def _normalize_benchmark_urls(urls: list[object]) -> list[str | dict[str, object
             normalized.append(normalized_item)
         else:
             if not isinstance(item, str):
-                raise HTTPException(status_code=400, detail="urls must contain strings or objects with string url")
+                raise HTTPException(
+                    status_code=400,
+                    detail="benchmark_cases must contain strings or objects with string url",
+                )
             url = item.strip()
             if url:
                 normalized.append(url)
     if not normalized:
-        raise HTTPException(status_code=400, detail="urls must include at least one non-empty URL")
+        raise HTTPException(status_code=400, detail="benchmark_cases must include at least one non-empty URL")
     return normalized

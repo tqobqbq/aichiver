@@ -50,7 +50,7 @@ def test_rollout_describes_package_promotion() -> None:
     assert "promote_all" in rollout
     assert "blocked_trial_quota" in rollout
     assert "selected promotion is reserved for a later phase" in rollout
-    assert "fallback" in rollout
+    assert "URL 回到正常调度路径" in rollout
     assert "artifact namespace metadata" in rollout
 
 
@@ -64,7 +64,8 @@ def test_security_and_architecture_describe_trial_db_role_isolation() -> None:
     assert "USAGE" in security
     assert "CREATE" in security
     assert "sequence privileges" in security
-    assert "container sandbox" in security
+    assert "完整 hostile-code sandbox" in security
+    assert "本机 worker process + 数据库角色/搜索路径隔离" in security
     assert "network egress policy" in security
     assert "OS-level resource boundary" in security
     assert "worker process receives the trial database URL as its project database URL" in architecture

@@ -27,13 +27,11 @@ def test_generated_workflow_returns_staged_metadata() -> None:
         }
     )
     register_generated_script_fn = MagicMock(return_value=script)
-    get_router_map_fn = MagicMock(return_value={})
     workflow = GeneratedScriptWorkflow(
         provider=provider,
         analyze_domain_fn=analyze_domain_fn,
         generate_script_fn=generate_script_fn,
         register_generated_script_fn=register_generated_script_fn,
-        get_router_map_fn=get_router_map_fn,
     )
     result = workflow.create_and_optionally_trial(
         db,
@@ -59,6 +57,4 @@ def test_generated_workflow_returns_staged_metadata() -> None:
     assert result["registration"] == {
         "script_id": 9,
         "status": "draft",
-        "router_registered": False,
-        "router_target": None,
     }

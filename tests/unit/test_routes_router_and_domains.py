@@ -1,9 +1,7 @@
-from webarchiver.api.routes_router import show_router_map
 from webarchiver.api.routes_domains import domain_public_suffix_identity_profile, list_apex_domains
 
 
-def test_router_and_domains_routes_exist() -> None:
-    assert callable(show_router_map)
+def test_domains_routes_exist() -> None:
     assert callable(list_apex_domains)
     assert callable(domain_public_suffix_identity_profile)
 

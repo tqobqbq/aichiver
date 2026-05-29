@@ -6,8 +6,8 @@ from types import SimpleNamespace
 
 from scripts.system.baseline_script_base import BaselineCrawlerScript
 from webarchiver.db.models import ContentTypeCode, GetArtifact, GetCapture
-from webarchiver.render_context import RenderContext, RenderContextArtifactMissing, RenderContextNotFound
-from webarchiver.render_interpretation import build_render_context
+from webarchiver.replay.render_context import RenderContext, RenderContextArtifactMissing, RenderContextNotFound
+from webarchiver.replay.render_interpretation import build_render_context
 
 
 @dataclass(slots=True)
@@ -215,7 +215,7 @@ def test_build_render_context_reads_artifact_via_storage_and_prefers_persisted_c
         content_type_codes=[_make_content_type_code(code_id=81, name="text/html")],
     )
 
-    monkeypatch.setattr("webarchiver.render_interpretation.build_artifact_storage", lambda: storage, raising=False)
+    monkeypatch.setattr("webarchiver.replay.render_interpretation.build_artifact_storage", lambda: storage, raising=False)
 
     context = build_render_context(db_session, capture_id=capture.id)
 
@@ -267,7 +267,7 @@ def test_build_render_context_returns_artifact_missing_when_matching_artifact_is
         ],
     )
 
-    monkeypatch.setattr("webarchiver.render_interpretation.build_artifact_storage", lambda: storage, raising=False)
+    monkeypatch.setattr("webarchiver.replay.render_interpretation.build_artifact_storage", lambda: storage, raising=False)
 
     result = build_render_context(db_session, capture_id=capture.id)
 
@@ -283,7 +283,7 @@ def test_build_render_context_returns_artifact_missing_when_storage_object_is_go
     storage = _FakeArtifactStorage({})
     db_session = _FakeSession(captures=[capture], artifacts=[artifact])
 
-    monkeypatch.setattr("webarchiver.render_interpretation.build_artifact_storage", lambda: storage, raising=False)
+    monkeypatch.setattr("webarchiver.replay.render_interpretation.build_artifact_storage", lambda: storage, raising=False)
 
     result = build_render_context(db_session, capture_id=capture.id)
 
@@ -303,7 +303,7 @@ def test_build_render_context_requires_storage_read_interface(monkeypatch, tmp_p
     db_session = _FakeSession(captures=[capture], artifacts=[artifact])
 
     monkeypatch.setattr(
-        "webarchiver.render_interpretation.build_artifact_storage",
+        "webarchiver.replay.render_interpretation.build_artifact_storage",
         lambda: _RootOnlyStorage(storage_root),
         raising=False,
     )
@@ -325,7 +325,7 @@ def test_build_render_context_normalizes_decode_failure(monkeypatch) -> None:
     storage = _FakeArtifactStorage({artifact.storage_path: b"\xff\xfe\x00\x80"})
     db_session = _FakeSession(captures=[capture], artifacts=[artifact])
 
-    monkeypatch.setattr("webarchiver.render_interpretation.build_artifact_storage", lambda: storage, raising=False)
+    monkeypatch.setattr("webarchiver.replay.render_interpretation.build_artifact_storage", lambda: storage, raising=False)
 
     context = build_render_context(db_session, capture_id=capture.id)
 
@@ -351,7 +351,7 @@ def test_build_render_context_decodes_shift_jis_text_html_via_header_charset(mon
     storage = _FakeArtifactStorage({artifact.storage_path: payload})
     db_session = _FakeSession(captures=[capture], artifacts=[artifact])
 
-    monkeypatch.setattr("webarchiver.render_interpretation.build_artifact_storage", lambda: storage, raising=False)
+    monkeypatch.setattr("webarchiver.replay.render_interpretation.build_artifact_storage", lambda: storage, raising=False)
 
     context = build_render_context(db_session, capture_id=capture.id)
 
@@ -377,7 +377,7 @@ def test_build_render_context_decodes_shift_jis_via_meta_charset_when_header_mis
     storage = _FakeArtifactStorage({artifact.storage_path: payload})
     db_session = _FakeSession(captures=[capture], artifacts=[artifact])
 
-    monkeypatch.setattr("webarchiver.render_interpretation.build_artifact_storage", lambda: storage, raising=False)
+    monkeypatch.setattr("webarchiver.replay.render_interpretation.build_artifact_storage", lambda: storage, raising=False)
 
     context = build_render_context(db_session, capture_id=capture.id)
 
@@ -399,7 +399,7 @@ def test_build_render_context_skips_encoding_fallbacks_for_binary_content_type(m
     storage = _FakeArtifactStorage({artifact.storage_path: b"\x80\x90\xa0\xb0"})
     db_session = _FakeSession(captures=[capture], artifacts=[artifact])
 
-    monkeypatch.setattr("webarchiver.render_interpretation.build_artifact_storage", lambda: storage, raising=False)
+    monkeypatch.setattr("webarchiver.replay.render_interpretation.build_artifact_storage", lambda: storage, raising=False)
 
     context = build_render_context(db_session, capture_id=capture.id)
 
@@ -712,7 +712,7 @@ def test_baseline_render_preserves_decode_failure_fallback(monkeypatch) -> None:
 
 
 
-def test_baseline_render_returns_standard_not_found(monkeypatch) -> None:
+def test_baseline_render_returns_standard_not_found_from_context(monkeypatch) -> None:
     script = BaselineCrawlerScript()
 
     monkeypatch.setattr(

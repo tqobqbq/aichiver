@@ -16,7 +16,7 @@ from webarchiver.db.models import (
     Url,
 )
 from webarchiver.extract.page_type_classifier import classify_page_type
-from webarchiver.readable_text import READABLE_TEXT_EXTRACTION_DESCRIPTOR, readability_signal, readable_text_preview
+from webarchiver.extract.readable_text import READABLE_TEXT_EXTRACTION_DESCRIPTOR, readability_signal, readable_text_preview
 from webarchiver.storage.factory import build_artifact_storage
 
 _SEARCH_ARTIFACT_PREVIEW_BYTES = 65536

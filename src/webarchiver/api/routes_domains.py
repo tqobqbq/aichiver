@@ -5,7 +5,11 @@ from sqlalchemy.orm import Session
 
 from webarchiver.api.deps import db_session
 from webarchiver.db.models import ApexDomain, CrawlerScript, FullDomain, GetCapture, PostCapture, Url
-from webarchiver.domain_stats import compute_failure_cooldown_minutes, compute_success_cooldown_seconds, current_budget_score
+from webarchiver.scheduler.domain_budget import (
+    compute_failure_cooldown_minutes,
+    compute_success_cooldown_seconds,
+    current_budget_score,
+)
 from webarchiver.scheduler.url_identity import public_suffix_identity_profile
 
 router = APIRouter(prefix="/api/domains", tags=["domains"])

@@ -14,7 +14,7 @@ from webarchiver.db.models import (
     TopicTermCandidate,
     Url,
 )
-from webarchiver.topic_review import TopicReviewService
+from webarchiver.application.topic_review import TopicReviewService
 
 
 class _FakeReviewQuery:

@@ -6,7 +6,7 @@ from sqlalchemy.orm import Session
 
 from webarchiver.api.deps import db_session
 from webarchiver.api.runtime import archive_service
-from webarchiver.application.capture_manifest import build_capture_dependency_index, build_capture_export_package, build_capture_manifest, build_capture_warc, build_capture_wacz, capture_wacz_integrity_profile, capture_payload_digest_index_key, record_capture_preservation_event, capture_revisit_candidate_profile
+from webarchiver.application.capture_manifest import build_capture_dependency_index, build_capture_export_package, build_capture_manifest, build_capture_warc, build_capture_wacz, capture_wacz_integrity_profile, capture_payload_digest_index_key, capture_revisit_candidate_profile
 from webarchiver.db.models import CrawlerScript, GetCapture, PostCapture
 
 router = APIRouter(prefix="/api/captures", tags=["captures"])
@@ -56,46 +56,6 @@ def list_captures(db: Session = Depends(db_session)) -> dict[str, list]:
         for item in post_items
     ]
     return {"items": items}
-
-
-@router.post("/preservation-event-log")
-def preservation_event_log_record(
-    event_type: str,
-    object_identifier: str,
-    event_outcome: str = "success",
-    event_detail_bucket: str | None = None,
-    event_id: str | None = None,
-    object_digest: str | None = None,
-    payload_digest: str | None = None,
-    object_size_bytes: int | None = None,
-    linking_agent_identifier: str | None = None,
-    linking_object_identifier: str | None = None,
-    related_capture_kind: str | None = None,
-    related_capture_id: int | None = None,
-    artifact_kind: str | None = None,
-    artifact_id: int | None = None,
-    db: Session = Depends(db_session),
-) -> dict[str, object]:
-    try:
-        return record_capture_preservation_event(
-            db,
-            event_type=event_type,
-            object_identifier=object_identifier,
-            event_outcome=event_outcome,
-            event_detail_bucket=event_detail_bucket,
-            event_id=event_id,
-            object_digest=object_digest,
-            payload_digest=payload_digest,
-            object_size_bytes=object_size_bytes,
-            linking_agent_identifier=linking_agent_identifier,
-            linking_object_identifier=linking_object_identifier,
-            related_capture_kind=related_capture_kind,
-            related_capture_id=related_capture_id,
-            artifact_kind=artifact_kind,
-            artifact_id=artifact_id,
-        )
-    except ValueError as exc:
-        raise HTTPException(status_code=400, detail=str(exc)) from exc
 
 
 @router.get("/payload-digest-index-key")

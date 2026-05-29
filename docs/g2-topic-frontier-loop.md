@@ -27,7 +27,7 @@
 }
 ```
 
-`webarchiver.topic_profile.load_topic_profile` 读这个文件；baseline 抓取脚本
+`webarchiver.scoring.topic_profile.load_topic_profile` 读这个文件；baseline 抓取脚本
 通过 `webarchiver.scoring.topic_link_scorer.score_topic_link` 对发现的链接打分。
 
 ### 2. 三个 CLI 命令
@@ -110,8 +110,9 @@ FrontierRunner.run_next(db)                                (application/frontier
  │               ├─ write get_captures / get_artifacts
  │               └─ extract_links → topic_link_scorer.score
  │                   └─ ensure_topic_frontier_state(...) UPSERT
- └─ sync_frontier_ready_queue(db, limit=100)               (frontier.py:2405)
-     └─ INSERT new topic_frontier_states rows into frontier_ready_queue
+ └─ if no row was claimable: sync_frontier_ready_queue(db, limit=100)
+     └─ materialize eligible topic_frontier_states rows into frontier_ready_queue,
+        then retry ready-queue claim once
 ```
 
 ## 修复的 schema drift（顺手做的事）

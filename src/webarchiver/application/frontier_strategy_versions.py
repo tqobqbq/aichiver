@@ -2,7 +2,7 @@ from __future__ import annotations
 
 from typing import Any
 
-from webarchiver.frontier_strategy import DEFAULT_FRONTIER_STRATEGY, validate_frontier_strategy_descriptor_json
+from webarchiver.scheduler.frontier_strategy import DEFAULT_FRONTIER_STRATEGY, validate_frontier_strategy_descriptor_json
 
 
 def candidate_inputs(

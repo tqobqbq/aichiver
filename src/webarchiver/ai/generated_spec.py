@@ -5,19 +5,9 @@ from typing import Literal
 from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator, model_validator
 
 from webarchiver.extract.schemas import ExtractionSchema
-from webarchiver.generated_policy import validate_generated_script_name
 
 _DEFAULT_REQUESTS_TRANSPORT = "webarchiver.capture.requests_capture.fetch_url"
-_RUNTIME_TO_LEGACY_CAPABILITY = {
-    "requests_fetch": "http_get",
-    "proxy_fetch": "http_get",
-    "browser_navigate": "render_view",
-    "browser_type": "render_view",
-    "browser_screenshot": "render_view",
-    "extract_structured": "structured_extraction",
-    "collect_links": "link_discovery",
-    "emit_discovered_url": "link_discovery",
-}
+_DEFAULT_TRANSPORT_CAPABILITY = "requests_fetch"
 
 
 GeneratedSpecCapability = Literal[
@@ -319,7 +309,6 @@ class ActionPlanSpec(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     steps: list[ActionPlanStep]
-    fallback_strategy: Literal["none", "python_fallback", "manual_review"] = "none"
 
     @model_validator(mode="after")
     def validate_steps(self) -> "ActionPlanSpec":
@@ -352,26 +341,6 @@ class CapabilityPolicySpec(BaseModel):
         return self
 
 
-class PythonFallbackScriptSpec(BaseModel):
-    model_config = ConfigDict(extra="forbid")
-
-    script_name: str
-    reason: str = Field(default="", validate_default=True)
-
-    @field_validator("script_name")
-    @classmethod
-    def _validate_script_name(cls, value: str) -> str:
-        return validate_generated_script_name(value)
-
-    @field_validator("reason")
-    @classmethod
-    def _validate_reason(cls, value: str) -> str:
-        text = value.strip()
-        if not text:
-            raise ValueError("fallback reason must be non-empty")
-        return text
-
-
 class GeneratedSpecV1(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
@@ -382,7 +351,6 @@ class GeneratedSpecV1(BaseModel):
     save_policy: SavePolicySpec
     action_plan: ActionPlanSpec
     capability_policy: CapabilityPolicySpec
-    python_fallback_script: PythonFallbackScriptSpec | None = None
 
     @model_validator(mode="after")
     def validate_cross_references(self) -> "GeneratedSpecV1":
@@ -392,8 +360,6 @@ class GeneratedSpecV1(BaseModel):
         for step in self.action_plan.steps:
             if step.capability not in self.capability_policy.requested_capabilities:
                 raise ValueError(f"action capability not requested: {step.capability}")
-        if self.action_plan.fallback_strategy == "python_fallback" and self.python_fallback_script is None:
-            raise ValueError("python_fallback strategy requires python_fallback_script")
         return self
 
     def review_summary(self) -> dict[str, object]:
@@ -415,7 +381,6 @@ class GeneratedSpecV1(BaseModel):
             "capability_status": self.capability_policy.status,
             "browser_action_count": len(_browser_action_plan_steps(self)),
             "workflow_graph": _workflow_graph_summary(self),
-            "fallback_script": self.python_fallback_script.script_name if self.python_fallback_script else None,
         }
         browser_observation_count = len(
             [
@@ -441,9 +406,6 @@ class GeneratedSpecV1(BaseModel):
 
     def comparable_dict(self) -> dict[str, object]:
         payload = self.model_dump(mode="json", exclude_none=True)
-        fallback = payload.get("python_fallback_script")
-        if isinstance(fallback, dict):
-            payload["python_fallback_script"] = {"script_name": fallback["script_name"]}
         _drop_empty_route_matcher_lists(payload)
         return payload
 
@@ -478,12 +440,8 @@ def _drop_empty_route_matcher_lists(payload: dict[str, object]) -> None:
 
 
 def compile_generated_spec_to_script_plan(spec: GeneratedSpecV1) -> dict[str, object]:
-    script_name = (
-        spec.python_fallback_script.script_name
-        if spec.python_fallback_script is not None
-        else f"generated_{spec.extraction_spec.record_type}"
-    )
-    requested_capabilities = _legacy_capabilities_for_spec(spec)
+    script_name = f"generated_{spec.extraction_spec.record_type}"
+    requested_capabilities = _capabilities_for_compiled_plan(spec)
     extraction_schema = spec.extraction_spec.model_dump(mode="json", exclude_none=False)
     return {
         "script_name": script_name,
@@ -501,7 +459,7 @@ def compile_generated_spec_to_script_plan(spec: GeneratedSpecV1) -> dict[str, ob
             "generated_spec_selector_artifacts": _selector_artifact_payload(spec),
         },
         "validation_notes": [
-            "compiled from GeneratedSpecV1 for trial fallback path",
+            "compiled from GeneratedSpecV1 for trial script generation",
             "review save_policy useful_information/template_noise before promotion",
         ],
         "requested_capabilities": requested_capabilities,
@@ -569,11 +527,6 @@ def _generated_spec_repair_instructions(errors: list[dict[str, object]]) -> list
             _append_unique(
                 instructions,
                 "Add every action_plan capability to capability_policy.requested_capabilities.",
-            )
-        if "python_fallback strategy requires python_fallback_script" in message:
-            _append_unique(
-                instructions,
-                "Add python_fallback_script with script_name and reason, or change fallback_strategy.",
             )
     if not instructions:
         instructions.append("Return JSON that matches the GeneratedSpecV1 schema and fixes the listed paths.")
@@ -647,7 +600,6 @@ def _workflow_graph_summary(spec: GeneratedSpecV1) -> dict[str, object]:
         "emit_step_count": len(
             [capability for capability in capabilities if capability in {"emit_capture", "emit_discovered_url"}]
         ),
-        "fallback_strategy": spec.action_plan.fallback_strategy,
     }
 
 
@@ -689,15 +641,34 @@ def _browser_tool_for_capability(capability: GeneratedSpecCapability) -> str | N
     return f"browser.{action}"
 
 
-def _legacy_capabilities_for_spec(spec: GeneratedSpecV1) -> list[str]:
-    legacy: list[str] = []
+def _capabilities_for_compiled_plan(spec: GeneratedSpecV1) -> list[str]:
+    capabilities: list[str] = []
+
+    if _DEFAULT_TRANSPORT_CAPABILITY not in capabilities:
+        capabilities.append(_DEFAULT_TRANSPORT_CAPABILITY)
+
     for capability in spec.capability_policy.requested_capabilities:
-        mapped = _RUNTIME_TO_LEGACY_CAPABILITY.get(capability)
-        if mapped and mapped not in legacy:
-            legacy.append(mapped)
+        if capability not in capabilities:
+            capabilities.append(capability)
+
     if spec.extraction_spec.fields:
-        for capability in ("structured_extraction", "schema_declaration"):
-            if capability not in legacy:
-                legacy.append(capability)
-    order = ["http_get", "structured_extraction", "schema_declaration", "link_discovery", "render_view"]
-    return sorted(legacy, key=lambda item: order.index(item) if item in order else len(order))
+        for capability in ("extract_structured", "schema_declaration"):
+            if capability not in capabilities:
+                capabilities.append(capability)
+
+    order = [
+        "requests_fetch",
+        "proxy_fetch",
+        "extract_structured",
+        "schema_declaration",
+        "collect_links",
+        "emit_capture",
+        "emit_discovered_url",
+        "browser_navigate",
+        "browser_click",
+        "browser_type",
+        "browser_wait",
+        "browser_scroll",
+        "browser_screenshot",
+    ]
+    return sorted(capabilities, key=lambda item: order.index(item) if item in order else len(order))

@@ -55,7 +55,7 @@ Phase 3  extractor_generation  (可选 --no-extractor)
   └─ 每个 apex 取最早的 2xx capture 当 sample
      └─ GeneratedScriptWorkflow.create_and_optionally_trial
         ├─ provider.profile + provider.generate（gpt-5.5 via codex aixj_vip1）
-        ├─ 写 scripts/generated/auto_<apex>_extractor.py
+        ├─ 写本机 scripts/generated/auto_<apex>_extractor.py（生成物不入库）
         ├─ INSERT crawler_scripts (status='trial')
         ├─ provider.evaluate（trial_url = 该 sample 的 final_url）
         └─ INSERT generated_script_runs (provider, acceptance_status, ...)
@@ -80,7 +80,7 @@ python3 -m webarchiver.main run-topic --no-seed \
 | elapsed | 29.4 s |
 | stop_reason | max_iterations |
 
-**Phase 3 extractor_generation**
+**Phase 3 extractor_generation（历史运行记录；生成脚本为本机产物，不作为源码保留）**
 
 | apex | capture_count | sample_capture_id | script | run_id | acceptance |
 |---|---|---|---|---|---|
@@ -119,8 +119,8 @@ python3 -m webarchiver.main run-topic --no-seed \
   里的 capture 也被算进 captures 总数。如果要严格审计本次 run，需要按 created_at >=
   run_started 过滤。
 - 自动生成的 extractor 默认 status='trial'，没自动走治理流程晋升为 'active'。
-  长期方案是 trial → benchmark dataset 评分 → 人工 approve → 写进
-  `scripts/router.py` 或 route_packages registry。
+  长期方案是 trial → inline benchmark cases 评分 → 人工 approve → 写进
+  route_packages registry；未治理 apex 继续走已注册 requests baseline。
 
 ## 下次跑
 

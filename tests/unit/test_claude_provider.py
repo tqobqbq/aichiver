@@ -11,7 +11,7 @@ import pytest
 
 from webarchiver.ai.codex_config import CodexAIConfig
 from webarchiver.ai.generated_spec import GeneratedSpecV1
-from webarchiver.ai.prompts import GENERATED_SPEC_PROMPT, SCRIPT_GENERATION_PROMPT
+from webarchiver.ai.prompts import GENERATED_SPEC_PROMPT
 from webarchiver.ai.providers.claude import (
     ClaudeProvider,
     CircuitBreakerOpenError,
@@ -25,11 +25,11 @@ from webarchiver.ai.providers.claude import (
 
 
 REQUESTS_CAPABILITIES = [
-    "http_get",
-    "html_parse",
-    "link_discovery",
+    "requests_fetch",
+    "extract_structured",
+    "collect_links",
     "schema_declaration",
-    "render_view",
+    "browser_navigate",
 ]
 
 
@@ -627,7 +627,7 @@ def test_claude_provider_generate_validates_and_forwards_extraction_schema() -> 
                 "render_label": "generated:generated_example",
                 "template_hints": {"article_bias": True},
                 "validation_notes": ["uses requests baseline"],
-                "requested_capabilities": [*REQUESTS_CAPABILITIES, "structured_extraction"],
+                "requested_capabilities": REQUESTS_CAPABILITIES,
                 "extraction_schema": {
                     "record_type": "article",
                     "fields": [
@@ -673,7 +673,7 @@ def test_claude_provider_generate_validates_and_forwards_extraction_schema() -> 
     assert extra_logic["render_label"] == "generated:generated_example"
     assert extra_logic["extraction_schema"] == expected_schema
     assert extra_logic["capability_policy"]["status"] == "allowed"
-    assert "structured_extraction" in extra_logic["capability_policy"]["requested_capabilities"]
+    assert "extract_structured" in extra_logic["capability_policy"]["requested_capabilities"]
     assert result["generation_plan"]["extraction_schema"] == expected_schema
 
 
@@ -721,16 +721,11 @@ def test_claude_provider_generate_spec_calls_responses_api_and_validates_generat
                     "steps": [
                         {"name": "fetch", "capability": "requests_fetch", "description": "Fetch HTML"},
                         {"name": "extract", "capability": "extract_structured", "description": "Extract fields"},
-                    ],
-                    "fallback_strategy": "python_fallback",
+                    ]
                 },
                 "capability_policy": {
                     "requested_capabilities": ["requests_fetch", "extract_structured"],
                     "allowed_capabilities": ["requests_fetch", "extract_structured"],
-                },
-                "python_fallback_script": {
-                    "script_name": "example_news_fallback",
-                    "reason": "Compiled fallback trial path.",
                 },
             }
         ]
@@ -756,7 +751,7 @@ def test_claude_provider_generate_spec_calls_responses_api_and_validates_generat
     assert result["status"] == "generated_spec"
     assert result["generated_spec"]["site_profile"]["domains"] == ["example.com"]
     assert result["review_summary"]["route_matcher_styles"] == ["route_package"]
-    assert result["compiled_script_plan"]["script_name"] == "example_news_fallback"
+    assert result["compiled_script_plan"]["script_name"] == "generated_article_record"
     assert result["prompt"]["key"] == "webarchiver.generated_spec_v1"
     assert result["prompt"]["schema_name"] == "webarchiver_generated_spec_v1"
     assert responses.calls[0]["text"]["format"]["name"] == GENERATED_SPEC_PROMPT.schema_name
@@ -806,8 +801,7 @@ def test_claude_provider_generate_spec_error_includes_repair_feedback() -> None:
                             "capability": "browser_navigate",
                             "description": "Open the listing page",
                         }
-                    ],
-                    "fallback_strategy": "manual_review",
+                    ]
                 },
                 "capability_policy": {
                     "requested_capabilities": ["browser_navigate"],
@@ -940,7 +934,7 @@ def test_claude_provider_generate_rejects_missing_requested_capabilities() -> No
         ({"transport": "os.system"}, "transport must be an allowed generated-script transport"),
         ({"script_tables": ["generated_records", "../escape"]}, "script_tables must contain safe Python identifiers"),
         (
-            {"requested_capabilities": ["http_get", "filesystem_write"]},
+            {"requested_capabilities": ["requests_fetch", "filesystem_write"]},
             "unsupported capability: filesystem_write",
         ),
     ],
@@ -990,7 +984,7 @@ def test_claude_provider_generate_rejects_invalid_extraction_schema() -> None:
                 "render_label": "generated:generated_example",
                 "template_hints": {},
                 "validation_notes": [],
-                "requested_capabilities": [*REQUESTS_CAPABILITIES, "structured_extraction"],
+                "requested_capabilities": REQUESTS_CAPABILITIES,
                 "extraction_schema": {
                     "record_type": "article",
                     "fields": [{"name": "title", "field_type": "string", "required": True}],
@@ -1224,16 +1218,11 @@ _VALID_GENERATED_SPEC_PAYLOAD = {
         "steps": [
             {"name": "fetch", "capability": "requests_fetch", "description": "Fetch HTML"},
             {"name": "extract", "capability": "extract_structured", "description": "Extract fields"},
-        ],
-        "fallback_strategy": "python_fallback",
+        ]
     },
     "capability_policy": {
         "requested_capabilities": ["requests_fetch", "extract_structured"],
         "allowed_capabilities": ["requests_fetch", "extract_structured"],
-    },
-    "python_fallback_script": {
-        "script_name": "example_news_fallback",
-        "reason": "Compiled fallback trial path.",
     },
 }
 

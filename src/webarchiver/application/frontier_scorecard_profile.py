@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 from webarchiver.application import frontier_scorecard_evidence
-from webarchiver.frontier_strategy import DEFAULT_FRONTIER_STRATEGY, FrontierStrategyDescriptor
+from webarchiver.scheduler.frontier_strategy import DEFAULT_FRONTIER_STRATEGY, FrontierStrategyDescriptor
 
 
 def scorecard_profile(

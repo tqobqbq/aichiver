@@ -26,7 +26,7 @@ from webarchiver.application.storage_lifecycle import (
 )
 from webarchiver.application.work_queue_lifecycle import issue_claim_token
 from webarchiver.db.session import SessionLocal
-from webarchiver.readiness import build_ai_provider_status, build_readiness_snapshot
+from webarchiver.application.readiness import build_ai_provider_status, build_readiness_snapshot
 from webarchiver.search.indexing import rebuild_search_documents
 from webarchiver.settings import get_settings
 
@@ -182,7 +182,7 @@ def build_parser() -> argparse.ArgumentParser:
     generate_extractor_parser.add_argument(
         "--use-generated-spec",
         action="store_true",
-        help="Use the Generated Spec v1 pipeline (typed schema + repair attempts) instead of legacy generate().",
+        help="Use the Generated Spec v1 pipeline with typed schema and repair attempts.",
     )
     generate_extractor_parser.add_argument(
         "--summarize-samples",
@@ -453,7 +453,7 @@ def main() -> None:
         return
 
     if args.command == "seed-topic":
-        from webarchiver.topic_profile import load_topic_profile
+        from webarchiver.scoring.topic_profile import load_topic_profile
 
         profile = load_topic_profile(get_settings())
         if args.reset:
@@ -535,7 +535,7 @@ def main() -> None:
         return
 
     if args.command == "topic-summary":
-        from webarchiver.topic_profile import load_topic_profile
+        from webarchiver.scoring.topic_profile import load_topic_profile
 
         profile = load_topic_profile(get_settings())
         with SessionLocal() as db:
@@ -613,7 +613,7 @@ def main() -> None:
                     parser.error(f"capture {capture_id} has no usable artifact")
                 raw = storage.get_bytes(artifact.storage_path)
                 # Reuse render_interpretation's encoding logic so Japanese pages decode.
-                from webarchiver.render_interpretation import _decode_with_charset_detection
+                from webarchiver.replay.render_interpretation import _decode_with_charset_detection
 
                 content_type = "text/html"
                 if isinstance(capture.response_headers_json, dict):
@@ -665,9 +665,9 @@ def main() -> None:
     if args.command == "run-topic":
         from webarchiver.application.generated_workflow import GeneratedScriptWorkflow
         from webarchiver.db.models import GetArtifact, GetCapture
-        from webarchiver.render_interpretation import _decode_with_charset_detection
+        from webarchiver.replay.render_interpretation import _decode_with_charset_detection
         from webarchiver.storage.factory import build_artifact_storage
-        from webarchiver.topic_profile import load_topic_profile
+        from webarchiver.scoring.topic_profile import load_topic_profile
 
         topic = load_topic_profile(get_settings())
         run_started = time.monotonic()

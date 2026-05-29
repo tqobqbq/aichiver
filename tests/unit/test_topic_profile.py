@@ -5,7 +5,7 @@ import json
 import pytest
 
 from webarchiver.settings import Settings
-from webarchiver.topic_profile import load_topic_profile
+from webarchiver.scoring.topic_profile import load_topic_profile
 
 
 def test_load_topic_profile_uses_injected_settings_path(tmp_path) -> None:

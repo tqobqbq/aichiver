@@ -1,8 +1,10 @@
-from datetime import UTC, datetime
-
 from types import SimpleNamespace
 
-from webarchiver.domain_stats import compute_failure_cooldown_minutes, compute_success_cooldown_seconds, current_budget_score
+from webarchiver.scheduler.domain_budget import (
+    compute_failure_cooldown_minutes,
+    compute_success_cooldown_seconds,
+    current_budget_score,
+)
 
 
 def test_budget_score_responds_to_success_and_failure() -> None:

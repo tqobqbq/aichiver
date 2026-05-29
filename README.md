@@ -17,7 +17,7 @@ WebArchiver 的目标不是做一个通用抓取脚本集合，而是做一个�
 主文档描述的是目标框架和后续实现契约，不等同于“所有内容都已经完全落地”。当前仓库处于目标态与过渡实现并存阶段：
 
 - `application/`、`api/`、`route_packages/`、`worker/` 已经明确了推荐边界
-- 根级兼容模块、旧路由流和若干过渡 API 仍然存在
+- 根级 orchestration facade 已删除；旧路由流和若干过渡 API 仍然存在
 - Alembic 迁移、ORM 映射、挂载 API、运维入口之间仍有未收敛差异
 
 这些现实差异集中记录在 `docs/current-state-and-architecture-debt.md`，供后续实现和排期使用。
@@ -131,6 +131,6 @@ discovered URLs by topic relevance. Operators can review uncertain pages through
 ## 现阶段最重要的事实
 
 - 已挂载 API 以 `src/webarchiver/api/app.py` 为准，不以“文件存在”作为接口存在的判断。
-- 受治理的 route package 路径与 `scripts/router.py` 回退路径仍并存。
+- 受治理的 route package 是域名专用执行主路径；无治理选择时直接使用已注册的 `domain/requests_baseline.py`。顶层 `scripts/router.py` 已删除。
 - `db/models.py` 当前并未映射初始迁移中的身份与工作区表（这些表已决策移除）。
 - `script_routes` 相关表与 runtime 已退休，主文档不再把它视为未来默认路由真相。

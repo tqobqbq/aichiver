@@ -77,7 +77,7 @@ GENERATED_SPEC_PROMPT = PromptVersion(
         "so reviewers can see what the crawler should save and what template noise it should avoid. "
         "When declaring extraction_spec fields, include field_quality_expectations for fields whose correctness depends "
         "on page evidence, with quality_expectations and evidence_selectors that point to source DOM/content evidence. "
-        "Use python_fallback only as fallback metadata for trial compilation."
+        "Do not include fallback script metadata; Generated Spec v1 compiles deterministically from the typed spec."
     ),
     schema_name="webarchiver_generated_spec_v1",
     response_schema=GeneratedSpecV1.model_json_schema(mode="validation"),
@@ -85,18 +85,20 @@ GENERATED_SPEC_PROMPT = PromptVersion(
 
 SCRIPT_GENERATION_PROMPT = PromptVersion(
     key="webarchiver.script_generation_plan",
-    version="2026-05-12.3",
+    version="2026-05-29.1",
     stage="generate",
     instructions=(
         "Create a constrained WebArchiver generated-script plan. Return JSON only. "
         "Do not return raw Python source. The runtime will write the script through its template writer. "
         "Use sample site_structure evidence when choosing transport, template hints, traversal assumptions, "
         "and extraction fields. "
-        "Declare requested_capabilities using only these capabilities: http_get, html_parse, link_discovery, "
-        "schema_declaration, render_view, structured_extraction. "
+        "Declare requested_capabilities using only these runtime capabilities: requests_fetch, proxy_fetch, "
+        "browser_navigate, browser_click, browser_type, browser_wait, browser_scroll, browser_screenshot, "
+        "extract_structured, collect_links, emit_capture, emit_discovered_url; schema_declaration may be included "
+        "as non-runtime schema evidence. "
         "Use transport webarchiver.capture.requests_capture.fetch_url unless a later policy allows another transport. "
         "When samples show stable structured records, include an extraction_schema with record_type, fields, "
-        "and key_fields so trial evaluation can score required extracted fields, and include structured_extraction "
+        "and key_fields so trial evaluation can score required extracted fields, and include extract_structured "
         "in requested_capabilities."
     ),
     schema_name="webarchiver_script_generation_plan",

@@ -1,6 +1,6 @@
 import pytest
 
-from webarchiver.frontier_strategy import (
+from webarchiver.scheduler.frontier_strategy import (
     DEFAULT_FRONTIER_STRATEGY,
     frontier_strategy_descriptor_from_json,
     validate_frontier_strategy_descriptor_json,

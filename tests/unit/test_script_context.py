@@ -3,44 +3,44 @@ import gzip
 from types import SimpleNamespace
 from unittest.mock import MagicMock
 
-import webarchiver.script_context as script_context_module
-import webarchiver.shared_storage as shared_storage_module
+import webarchiver.script_runtime.context as script_context_module
+import webarchiver.storage.shared as shared_storage_module
 from webarchiver.db.models import GetArtifact, PendingNetworkResponse, PostArtifact, TopicLinkEdge, TopicLinkObservation
-from webarchiver.script_context import ScriptContext
+from webarchiver.script_runtime.context import ScriptContext
 
 
 def test_script_context_type_exists() -> None:
     assert ScriptContext is not None
 
 
-def test_script_context_accepts_legacy_workspace_id_argument() -> None:
+def test_script_context_tracks_script_id_only() -> None:
     db = object()
-    ctx = ScriptContext(db=db, workspace_id=0, script_id=7)
+    ctx = ScriptContext(db=db, script_id=7)
 
     assert ctx.db is db
-    assert ctx.workspace_id == 0
     assert ctx.script_id == 7
 
 
-def test_script_context_trial_methods_delegate_to_governance_service(monkeypatch) -> None:
+def test_script_context_trial_methods_delegate_to_script_helpers(monkeypatch) -> None:
     db = object()
     ctx = ScriptContext(db=db, script_id=7)
     calls: list[tuple[str, tuple[object, ...]]] = []
 
-    class FakeGovernanceService:
-        def record_trial(self, db_arg, script_id, **kwargs):
-            calls.append(("record_trial", (db_arg, script_id, kwargs)))
-            return "trial-row"
+    def fake_record_script_trial(db_arg, *, script_id, **kwargs):
+        calls.append(("record_script_trial", (db_arg, script_id, kwargs)))
+        return "trial-row"
 
-        def get_trial_summary(self, db_arg, script_id):
-            calls.append(("get_trial_summary", (db_arg, script_id)))
-            return {"script_id": script_id}
+    def fake_get_script_trial_summary(db_arg, script_id):
+        calls.append(("get_script_trial_summary", (db_arg, script_id)))
+        return {"script_id": script_id}
 
-        def can_enable_ddl(self, db_arg, script_id):
-            calls.append(("can_enable_ddl", (db_arg, script_id)))
-            return True
+    def fake_can_enable_real_ddl(db_arg, script_id):
+        calls.append(("can_enable_real_ddl", (db_arg, script_id)))
+        return True
 
-    monkeypatch.setattr(script_context_module, "GovernanceService", FakeGovernanceService)
+    monkeypatch.setattr(script_context_module, "record_script_trial", fake_record_script_trial)
+    monkeypatch.setattr(script_context_module, "get_script_trial_summary", fake_get_script_trial_summary)
+    monkeypatch.setattr(script_context_module, "can_enable_real_ddl", fake_can_enable_real_ddl)
 
     assert (
         ctx.record_trial(
@@ -56,7 +56,7 @@ def test_script_context_trial_methods_delegate_to_governance_service(monkeypatch
     assert ctx.can_enable_real_ddl() is True
     assert calls == [
         (
-            "record_trial",
+            "record_script_trial",
             (
                 db,
                 7,
@@ -69,34 +69,34 @@ def test_script_context_trial_methods_delegate_to_governance_service(monkeypatch
                 },
             ),
         ),
-        ("get_trial_summary", (db, 7)),
-        ("can_enable_ddl", (db, 7)),
+        ("get_script_trial_summary", (db, 7)),
+        ("can_enable_real_ddl", (db, 7)),
     ]
 
 
-def test_script_context_uses_storage_helpers_without_workspace_id(monkeypatch) -> None:
+def test_script_context_uses_storage_helpers(monkeypatch) -> None:
     db = object()
     ctx = ScriptContext(db=db, script_id=7)
     calls: list[tuple[str, tuple[object, ...]]] = []
 
     monkeypatch.setattr(
-        "webarchiver.script_context.get_or_create_apex_domain",
+        "webarchiver.script_runtime.context.get_or_create_apex_domain",
         lambda *args: calls.append(("apex", args)) or "apex-row",
     )
     monkeypatch.setattr(
-        "webarchiver.script_context.get_or_create_full_domain",
+        "webarchiver.script_runtime.context.get_or_create_full_domain",
         lambda *args: calls.append(("full", args)) or "full-row",
     )
     monkeypatch.setattr(
-        "webarchiver.script_context.get_or_create_url",
+        "webarchiver.script_runtime.context.get_or_create_url",
         lambda *args: calls.append(("url", args)) or "url-row",
     )
     monkeypatch.setattr(
-        "webarchiver.script_context.store_get_artifact",
+        "webarchiver.script_runtime.context.store_get_artifact",
         lambda *args: calls.append(("artifact", args)) or "artifact-row",
     )
     monkeypatch.setattr(
-        "webarchiver.script_context.store_post_artifact",
+        "webarchiver.script_runtime.context.store_post_artifact",
         lambda *args: calls.append(("post-artifact", args)) or "post-artifact-row",
     )
 
@@ -423,7 +423,7 @@ def test_script_context_exposes_discovered_url_ingest_helper(monkeypatch) -> Non
     calls: list[tuple[object, str, str]] = []
 
     monkeypatch.setattr(
-        "webarchiver.script_context.ingest_discovered_url",
+        "webarchiver.script_runtime.context.ingest_discovered_url",
         lambda *args: calls.append(args) or "url-row",
     )
 

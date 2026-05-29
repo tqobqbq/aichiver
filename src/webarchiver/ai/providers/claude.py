@@ -28,7 +28,7 @@ from webarchiver.ai.prompts import (
 )
 from webarchiver.extract.runtime import ScriptValidationRuntime
 from webarchiver.extract.schemas import ExtractionSchema, ScriptContract
-from webarchiver.generated_policy import build_generated_capability_policy
+from webarchiver.ai.generated_policy import build_generated_capability_policy
 
 
 class LLMProviderError(RuntimeError):

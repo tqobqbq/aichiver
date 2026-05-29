@@ -8,7 +8,6 @@ from pydantic_settings import BaseSettings, SettingsConfigDict
 from webarchiver.paths import (
     DEFAULT_GENERATED_SCRIPTS_DIR,
     DEFAULT_LOCAL_ARTIFACT_ROOT,
-    DEFAULT_ROUTER_FILE_PATH,
     DEFAULT_SCRIPTS_ROOT,
 )
 
@@ -48,7 +47,6 @@ class Settings(BaseSettings):
 
     scripts_root: str = str(DEFAULT_SCRIPTS_ROOT)
     generated_scripts_dir: str = str(DEFAULT_GENERATED_SCRIPTS_DIR)
-    router_file_path: str = str(DEFAULT_ROUTER_FILE_PATH)
     local_artifact_root: str = str(DEFAULT_LOCAL_ARTIFACT_ROOT)
     topic_profile_path: str = "config/topic-profile.json"
 

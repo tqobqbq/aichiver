@@ -4,9 +4,7 @@ from datetime import UTC, datetime
 import json
 import sys
 from types import SimpleNamespace
-from unittest.mock import ANY, AsyncMock, MagicMock, patch
-
-import pytest
+from unittest.mock import AsyncMock, MagicMock, patch
 
 from webarchiver.main import build_parser, main, run_background_maintenance_daemon, run_frontier_worker_daemon
 from webarchiver.settings import Settings
@@ -1501,7 +1499,6 @@ def test_main_frontier_worker_daemon_prints_summary(capsys) -> None:
         max_ticks=1,
     )
     assert json.loads(capsys.readouterr().out) == payload
-
 
 
 

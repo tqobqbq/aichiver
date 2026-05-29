@@ -28,22 +28,24 @@ WebArchiver 维持两类明显不同的代码边界：
 
 ## 主线二：主题 frontier 调度
 
-`FrontierRunner.run_next()` 使用 `topic_frontier_states`、`frontier_ready_queue`、`frontier_attempts`、`frontier_result_commits`、`frontier_worker_leases`、`host_budget_states`、`branch_yield_metrics` 支撑优先级、host budget、attempt 证据和学习反馈。主题命中判断由 `topic_learning` / scorer 持续从标注与运行证据中改进。
+`FrontierRunner.run_next()` 使用 `topic_frontier_states` 计算候选投影，先同步到 `frontier_ready_queue`，再只从 ready queue claim 后执行。`frontier_attempts`、`frontier_result_commits`、`frontier_worker_leases`、`host_budget_states`、`branch_yield_metrics` 支撑优先级、host budget、attempt 证据和学习反馈。主题命中判断由 `application.topic_learning` / scorer 持续从标注与运行证据中改进。
 
 调度审计与 claim 生命周期的当前语义：
 
 - **决策审计**：每次 run-next decision audit 以 bounded candidate snapshot 形式**内嵌**在 `frontier_attempts.result_json.frontier_decision_audit`。历史独立表 `frontier_decision_audits` 已移除，不再重建。
 - **claim 生命周期**：当前用 `frontier_ready_queue` 的 claim marker + `frontier_worker_leases`（worker lease generation）表达 claim。历史的 `frontier_leases` 表已移除；其旧语义（synchronous claim lifecycle、manual claim expiry、claim_expired 状态）现由 ready-queue claim marker 与 worker lease 的 `claim_expires_at`/`expires_at` 推导承担。
+- **观测边界**：frontier 保留调度所需的 attempts、ready-queue、worker lease 和 bounded profile 证据；Prometheus metrics / alert-rule / webhook / runbook 观测端点已删除，避免把外部告警平台作为本机主流程的一部分。
 
 ## 主线三：AI 站点爬虫生成
 
-generated workflow 分析站点、生成/注册/试跑脚本；`generated_crawler_automation_requests`、`generated_site_crawlers`、`generated_site_crawler_payloads` 支撑站点级 crawler、定期调度请求与有用信息 payload（`record_useful_payload` 直写路径）。
+generated workflow 分析站点、生成/注册/试跑脚本；`generated_site_crawlers`、`generated_site_crawler_payloads` 支撑站点级 crawler 与有用信息 payload（`record_useful_payload` 直写路径）。`generated_crawler_automation_requests` 只作为站点 crawler schedule request 的 lifecycle queue 存在，不再是通用 sensor/repair planner。
 
 生成与评估证据（只保存有用信息、运行中变准）：
 
 - `site_structure_summary` 与 `site_structure_expectations`：AI 对站点结构的分析与期望，驱动脚本生成与漂移判断。
 - `benchmark_score_summary`：生成脚本在 inline trial / benchmark case 上的评分摘要，作为晋升与准确度跟踪依据。
-- selector-repair 工作流支持站点选择器漂移时的修复与晋升，体现"运行中不断变准确"。
+- generated workflow 的 `max_evaluation_repair_cycles` / `build_evaluation_repair_feedback` 保留 AI 评估修复闭环；站点 crawler 不再有独立 selector patch ledger/control workflow。
+- schedule worker 只消费 `automation_kind=schedule` 的站点 crawler schedule request；generic generated crawler automation planner/recorder 已删除。
 - 历史的 AI 计费/配额/快照导出/离线重放分布式 work-queue、payload-extraction work-queue、LSH 相似度索引、prometheus/runbook 可观测性已删除（超配基础设施）。
 
 ## Trial 数据库与隔离
@@ -51,13 +53,13 @@ generated workflow 分析站点、生成/注册/试跑脚本；`generated_crawle
 trial 包在受限子进程中执行，并可启用数据库角色隔离：
 
 - 启用 `WEBARCHIVER_ENABLE_TRIAL_DB_ROLE_ISOLATION` 后，worker process receives the trial database URL as its project database URL（`WEBARCHIVER_TRIAL_DATABASE_URL`），并以 restricted trial role and trial schema search path 运行；trusted active packages keep the normal database role。
-- restricted PostgreSQL role 仅授予必要的 USAGE / CREATE 与 sequence privileges；更强隔离（container sandbox、network egress policy、OS-level resource boundary）作为后续阶段能力。
+- restricted PostgreSQL role 仅授予必要的 USAGE / CREATE 与 sequence privileges；当前支持边界是本机 worker process + 数据库角色/搜索路径隔离。后续如需更强隔离，优先明确本机进程权限、网络出站策略和 OS-level resource boundary，不把 Docker / compose 作为项目运行前提。
 
 ## 规范入口
 
 - HTTP：`src/webarchiver/api/app.py`、`api/runtime.py`、`api/deps.py`
 - 编排：`src/webarchiver/application/{archive_service,script_execution,frontier,generated_workflow,script_generation,storage_lifecycle}.py`
 - 治理与隔离：`src/webarchiver/route_packages/`、`src/webarchiver/worker/`
-- 动态脚本契约：`script_loader.py`、`script_context.py`、`script_helpers.py`、`scripts/system/`
+- 动态脚本契约：`src/webarchiver/script_runtime/`、`scripts/system/`
 
 详细的简化决策与执行历史见 `docs/2026-05-28-three-mainline-simplification-log.md`；当前与目标态的偏差见 `docs/current-state-and-architecture-debt.md`。

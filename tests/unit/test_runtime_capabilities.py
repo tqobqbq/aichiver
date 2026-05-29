@@ -1,11 +1,10 @@
 from __future__ import annotations
 
-from webarchiver.runtime_capabilities import (
+from webarchiver.script_runtime.capabilities import (
     RuntimeCapability,
     RuntimeMode,
     decide_browser_escalation,
     evaluate_runtime_capability_policy,
-    normalize_legacy_generated_capabilities,
 )
 
 
@@ -147,13 +146,3 @@ def test_browser_escalation_recommends_browser_first_for_interaction_capabilitie
     assert decision.decision == "escalate"
     assert decision.recommended_mode == "browser_first"
     assert "interaction-required signal present" in decision.reasons
-
-
-def test_legacy_generated_capabilities_map_to_runtime_capabilities() -> None:
-    assert normalize_legacy_generated_capabilities(
-        ["http_get", "html_parse", "link_discovery", "structured_extraction", "http_get"]
-    ) == [
-        "requests_fetch",
-        "extract_structured",
-        "collect_links",
-    ]

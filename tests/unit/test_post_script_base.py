@@ -1,4 +1,4 @@
-from webarchiver.scripts_bridge import PostBaselineCrawlerScript
+from scripts.system.post_script_base import PostBaselineCrawlerScript
 
 
 def test_post_baseline_base_exists() -> None:

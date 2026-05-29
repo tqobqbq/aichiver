@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from webarchiver.scripts_bridge import PostBaselineCrawlerScript
+from scripts.system.post_script_base import PostBaselineCrawlerScript
 
 
 class PostBaselineScript(PostBaselineCrawlerScript):

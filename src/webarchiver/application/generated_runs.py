@@ -2,26 +2,29 @@ from __future__ import annotations
 
 import hashlib
 import json
-import math
 from collections import Counter
-from datetime import datetime, timedelta, timezone
+from datetime import datetime, timezone
 from typing import Any
 
 from pydantic import ValidationError
 from sqlalchemy.orm import Session
 
 from webarchiver.application.work_queue_lifecycle import (
+    apply_claim as _apply_work_queue_claim,
+    apply_claim_completion as _apply_work_queue_claim_completion,
+    apply_claim_renewal as _apply_work_queue_claim_renewal,
+    apply_stale_claim_reclaim as _apply_work_queue_stale_claim_reclaim,
     claim_expires_at as _work_queue_claim_expires_at,
-    claim_has_expired as _work_queue_claim_has_expired,
-    claim_token_matches as _work_queue_claim_token_matches,
-    issue_claim_token as _issue_work_queue_claim_token,
+    claim_metadata_json as _work_queue_claim_metadata_json,
+    claim_metadata_snapshot as _work_queue_claim_metadata_snapshot,
+    row_claim_count as _work_queue_claim_count,
     retry_due_at as _work_queue_retry_due_at,
+    validate_active_claim as _validate_work_queue_active_claim,
     validate_retry_backoff_seconds as _validate_work_queue_retry_backoff_seconds,
     validate_retry_count as _validate_work_queue_retry_count,
     validate_visibility_timeout_seconds as _validate_work_queue_visibility_timeout_seconds,
 )
 from webarchiver.db.models import (
-    CrawlerScript,
     GeneratedCrawlerAutomationRequest,
     GeneratedScriptRun,
 )
@@ -53,7 +56,6 @@ SELECTOR_ROBUSTNESS_SCORECARD_PROFILE = "robula-scrapling-inspired-generated-sel
 REPAIR_READINESS_SCORECARD_PROFILE = "guardrails-instructor-inspired-generated-repair-readiness-profile-v1"
 REPAIR_ATTEMPT_SUMMARY_PROFILE = "guardrails-instructor-inspired-generated-repair-attempt-summary-v1"
 GENERATED_REPAIR_PLAN_PROFILE = "guardrails-instructor-inspired-generated-repair-plan-v1"
-PROMOTION_READINESS_PROFILE = "great-expectations-whylogs-inspired-generated-promotion-readiness-profile-v1"
 GENERATED_LEARNING_BACKLOG_PROFILE = "evidently-guardrails-inspired-generated-learning-backlog-profile-v1"
 GENERATED_LEARNING_EXPORT_CAPACITY_PLAN_PROFILE = (
     "label-studio-mlflow-delta-inspired-generated-learning-export-capacity-plan-v1"
@@ -209,50 +211,11 @@ PROMPT_MODEL_OFFLINE_REPLAY_ROLLOUT_DECISION_CONTROLLER_PROFILE = (
 PROMPT_MODEL_OFFLINE_REPLAY_EXECUTION_PLAN_PROFILE = (
     "mlflow-delta-inspired-generated-prompt-model-offline-replay-execution-plan-profile-v1"
 )
-AI_CALL_TOKEN_QUOTA_ENFORCEMENT_PROFILE = (
-    "openai-responses-generated-ai-call-token-quota-enforcement-v1"
-)
-AI_BUDGET_APPROVAL_ENFORCEMENT_PROFILE = (
-    "openai-responses-generated-ai-budget-approval-enforcement-v1"
-)
-AI_PROVIDER_PRICE_VERSION_RECORD_PROFILE = "openai-responses-generated-ai-provider-price-version-record-v1"
-AI_PROVIDER_PRICE_TABLE_PROFILE = "openai-responses-generated-ai-provider-price-table-profile-v1"
-AI_PROVIDER_BILLING_RECONCILIATION_RECORD_PROFILE = (
-    "openai-responses-generated-ai-provider-billing-reconciliation-record-v1"
-)
-AI_BUDGET_APPROVAL_RECORD_PROFILE = "openai-responses-generated-ai-budget-approval-record-v1"
-AI_BUDGET_APPROVAL_PROFILE = "openai-responses-generated-ai-budget-approval-profile-v1"
-GENERATED_CRAWLER_DEPLOYMENT_PROFILE = "dagster-inspired-generated-crawler-deployment-profile-v1"
-GENERATED_CRAWLER_AUTOMATION_PLAN_PROFILE = "dagster-inspired-generated-crawler-automation-plan-v1"
 GENERATED_RECURRING_SCHEDULE_READINESS_PROFILE = (
     "dagster-kubernetes-cronjob-inspired-generated-recurring-schedule-readiness-profile-v1"
 )
-GENERATED_CRAWLER_AUTOMATION_REQUEST_LEDGER_PROFILE = (
-    "temporal-inspired-generated-crawler-automation-request-ledger-v1"
-)
 GENERATED_CRAWLER_AUTOMATION_REQUEST_LIST_PROFILE = (
     "temporal-inspired-generated-crawler-automation-request-list-v1"
-)
-GENERATED_CRAWLER_AUTOMATION_REQUEST_QUEUE_PROFILE = (
-    "temporal-sqs-bullmq-inspired-generated-crawler-automation-request-queue-profile-v1"
-)
-GENERATED_CRAWLER_AUTOMATION_REQUEST_HEALTH_PROFILE = (
-    "temporal-sqs-bullmq-inspired-generated-crawler-automation-request-health-profile-v1"
-)
-GENERATED_CRAWLER_AUTOMATION_REQUEST_DEAD_LETTER_REVIEW_PROFILE = (
-    "temporal-sqs-bullmq-inspired-generated-crawler-automation-request-dead-letter-review-v1"
-)
-GENERATED_CRAWLER_AUTOMATION_REQUEST_COMPLETION_OUTCOME_PROFILE = (
-    "temporal-sqs-bullmq-inspired-generated-crawler-automation-request-completion-outcome-profile-v1"
-)
-GENERATED_CRAWLER_AUTOMATION_REQUEST_IMPROVEMENT_PRIORITY_PROFILE = (
-    "temporal-sqs-bullmq-inspired-generated-crawler-automation-request-improvement-priority-profile-v1"
-)
-GENERATED_CRAWLER_AUTOMATION_REQUEST_REPAIR_ADVISORY_PREVIEW_PROFILE = (
-    "temporal-sqs-bullmq-inspired-generated-crawler-automation-request-repair-advisory-preview-v1"
-)
-GENERATED_CRAWLER_AUTOMATION_REQUEST_RETRY_BACKOFF_PROFILE = (
-    "airflow-argo-inspired-generated-crawler-automation-request-retry-backoff-profile-v1"
 )
 GENERATED_CRAWLER_AUTOMATION_REQUEST_REQUEUE_PROFILE = (
     "temporal-sqs-bullmq-inspired-generated-crawler-automation-request-requeue-v1"
@@ -271,9 +234,6 @@ GENERATED_CRAWLER_AUTOMATION_REQUEST_CLAIM_PROFILE = (
 )
 GENERATED_CRAWLER_AUTOMATION_REQUEST_CLAIM_NEXT_PROFILE = (
     "temporal-sqs-bullmq-inspired-generated-crawler-automation-request-claim-next-v1"
-)
-GENERATED_CRAWLER_AUTOMATION_REQUEST_CLAIM_NEXT_PREVIEW_PROFILE = (
-    "temporal-sqs-bullmq-inspired-generated-crawler-automation-request-claim-next-preview-v1"
 )
 GENERATED_CRAWLER_AUTOMATION_REQUEST_HEARTBEAT_PROFILE = (
     "temporal-prefect-celery-inspired-generated-crawler-automation-request-heartbeat-v1"
@@ -373,15 +333,6 @@ def _ephemeral_generated_run_id(*, script_id: int, generation: dict, created_at:
         default=str,
     )
     return int(hashlib.sha256(raw.encode("utf-8")).hexdigest()[:12], 16)
-
-
-def record_generated_ai_call_quota_ledger_rows(
-    db: Session,
-    rows: list[GeneratedScriptRun],
-    *,
-    commit: bool = True,
-) -> dict[str, object]:
-    return _record_ai_call_quota_ledger(db, rows, commit=commit)
 
 
 def serialize_generated_script_run(
@@ -737,306 +688,6 @@ class GeneratedScriptRunService:
         }
 
 
-    def enforce_ai_call_token_quota(
-        self,
-        db: Session,
-        *,
-        max_tokens: int,
-        window_seconds: int,
-        requested_tokens: int,
-        now: datetime | None = None,
-    ) -> dict[str, object]:
-        return _enforce_ai_call_token_quota(
-            db,
-            max_tokens=max_tokens,
-            window_seconds=window_seconds,
-            requested_tokens=requested_tokens,
-            now=now,
-        )
-
-    def enforce_ai_budget_approval(
-        self,
-        db: Session,
-        *,
-        budget_scope: str,
-        requested_tokens: int = 0,
-        requested_cost: float = 0.0,
-        provider: str | None = None,
-        model: str | None = None,
-        provider_stage: str | None = None,
-        now: datetime | None = None,
-        lookback_seconds: int = 3600,
-        approval_limit: int = 1000,
-    ) -> dict[str, object]:
-        return _enforce_ai_budget_approval(
-            db,
-            budget_scope=budget_scope,
-            requested_tokens=requested_tokens,
-            requested_cost=requested_cost,
-            provider=provider,
-            model=model,
-            provider_stage=provider_stage,
-            now=now,
-            lookback_seconds=lookback_seconds,
-            approval_limit=approval_limit,
-        )
-
-
-    def generated_crawler_deployment_profile(self, db: Session, *, limit: int = 20) -> dict[str, object]:
-        script_limit = min(max(int(limit), 1), 100)
-        sampled_scripts = (
-            db.query(CrawlerScript)
-            .order_by(CrawlerScript.id.desc())
-            .limit(script_limit + 1)
-            .all()
-        )
-        scripts = sampled_scripts[:script_limit]
-        script_truncated = len(sampled_scripts) > script_limit
-        rows, run_truncated = self._recent_runs(db, limit=script_limit)
-        run_summaries = [serialize_generated_script_run_summary(row) for row in rows]
-        promotion_profile = _promotion_readiness_profile(run_summaries, candidate_profile_limit=script_limit)
-        promotion_by_script = {
-            int(profile["script_id"]): profile
-            for profile in promotion_profile["candidate_profiles"]
-            if _int_summary_value(profile.get("script_id")) is not None
-        }
-        registry_status_counts = Counter(_script_registry_status(script) for script in scripts)
-        deployment_status_counts: dict[str, int] = {}
-        script_profiles: list[dict[str, object]] = []
-        for script in scripts:
-            script_id = int(script.id)
-            registry_status = _script_registry_status(script)
-            promotion = promotion_by_script.get(script_id)
-            script_profile = _generated_crawler_deployment_script_profile(
-                script_id=script_id,
-                registry_status=registry_status,
-                is_active=bool(getattr(script, "is_active", False)),
-                promotion=promotion,
-            )
-            deployment_status = str(script_profile["deployment_status"])
-            deployment_status_counts[deployment_status] = deployment_status_counts.get(deployment_status, 0) + 1
-            script_profiles.append(script_profile)
-
-        script_profiles.sort(
-            key=lambda item: (
-                _generated_deployment_status_sort_key(str(item["deployment_status"])),
-                int(item["script_id"]),
-            )
-        )
-        return {
-            "profile": GENERATED_CRAWLER_DEPLOYMENT_PROFILE,
-            "source": "crawler_scripts_and_generated_script_runs",
-            "script_limit": script_limit,
-            "script_count": len(scripts),
-            "script_truncated": script_truncated,
-            "input_run_limit": script_limit,
-            "input_run_count": len(rows),
-            "input_run_truncated": run_truncated,
-            "active_script_count": int(registry_status_counts.get("active", 0)),
-            "registry_status_counts": dict(sorted(registry_status_counts.items())),
-            "promotion_status_counts": promotion_profile["promotion_status_counts"],
-            "deployment_status_counts": dict(sorted(deployment_status_counts.items())),
-            "script_profiles": script_profiles,
-            "limitations": [
-                "compact_deployment_profile_only",
-                "recent_runs_only",
-                "bounded_scripts_only",
-                "not_dagster_asset_graph",
-                "not_schedule_runtime",
-                "not_auto_script_promotion",
-                "not_raw_validation_store",
-                "raw_urls_not_returned",
-                "raw_field_values_not_returned",
-                "raw_script_source_not_returned",
-            ],
-        }
-
-    def generated_crawler_automation_plan(self, db: Session, *, limit: int = 20) -> dict[str, object]:
-        candidate_limit = min(max(int(limit), 1), 100)
-        deployment_profile = self.generated_crawler_deployment_profile(db, limit=candidate_limit)
-        script_profiles = [
-            profile for profile in deployment_profile.get("script_profiles", []) if isinstance(profile, dict)
-        ]
-        automation_status_counts: dict[str, int] = {}
-        skipped_script_count = 0
-        candidates: list[dict[str, object]] = []
-        for script_profile in script_profiles:
-            deployment_status = _optional_str(script_profile.get("deployment_status"))
-            if deployment_status == "active":
-                candidates.append(
-                    _generated_crawler_automation_candidate(
-                        script_profile,
-                        automation_kind="schedule",
-                        automation_status="schedule_candidate",
-                        trigger="active_script_periodic_run",
-                    )
-                )
-                automation_status_counts["schedule_candidate"] = (
-                    automation_status_counts.get("schedule_candidate", 0) + 1
-                )
-            elif deployment_status == "ready_for_review":
-                candidates.append(
-                    _generated_crawler_automation_candidate(
-                        script_profile,
-                        automation_kind="sensor",
-                        automation_status="sensor_candidate",
-                        trigger="deployment_ready_for_manual_review",
-                    )
-                )
-                automation_status_counts["sensor_candidate"] = (
-                    automation_status_counts.get("sensor_candidate", 0) + 1
-                )
-            elif deployment_status == "needs_repair":
-                candidates.append(
-                    _generated_crawler_automation_candidate(
-                        script_profile,
-                        automation_kind="repair",
-                        automation_status="repair_candidate",
-                        trigger="validation_blockers_present",
-                        include_blockers=True,
-                    )
-                )
-                automation_status_counts["repair_candidate"] = (
-                    automation_status_counts.get("repair_candidate", 0) + 1
-                )
-            else:
-                skipped_script_count += 1
-                automation_status_counts["skipped"] = automation_status_counts.get("skipped", 0) + 1
-
-        candidate_preview = candidates[:candidate_limit]
-        schedule_candidates = [
-            candidate for candidate in candidate_preview if candidate.get("automation_kind") == "schedule"
-        ]
-        sensor_candidates = [
-            candidate for candidate in candidate_preview if candidate.get("automation_kind") == "sensor"
-        ]
-        repair_candidates = [
-            candidate for candidate in candidate_preview if candidate.get("automation_kind") == "repair"
-        ]
-        return {
-            "profile": GENERATED_CRAWLER_AUTOMATION_PLAN_PROFILE,
-            "source": "generated_crawler_deployment_profile",
-            "deployment_profile": {
-                "profile": deployment_profile.get("profile"),
-                "script_limit": deployment_profile.get("script_limit"),
-                "script_count": deployment_profile.get("script_count"),
-                "script_truncated": deployment_profile.get("script_truncated"),
-                "input_run_limit": deployment_profile.get("input_run_limit"),
-                "input_run_count": deployment_profile.get("input_run_count"),
-                "input_run_truncated": deployment_profile.get("input_run_truncated"),
-                "deployment_status_counts": deployment_profile.get("deployment_status_counts", {}),
-            },
-            "candidate_limit": candidate_limit,
-            "candidate_count": len(candidate_preview),
-            "candidate_total_count": len(candidates),
-            "candidate_truncated": bool(deployment_profile.get("script_truncated")),
-            "schedule_candidate_count": len(schedule_candidates),
-            "sensor_candidate_count": len(sensor_candidates),
-            "repair_candidate_count": len(repair_candidates),
-            "skipped_script_count": skipped_script_count,
-            "automation_status_counts": dict(sorted(automation_status_counts.items())),
-            "run_key_policy": {
-                "profile": "dagster-inspired-generated-crawler-run-key-policy-v1",
-                "dedupe_scope": "automation_kind_script_id_latest_run_id_deployment_status",
-                "advisory_only": True,
-            },
-            "cursor_plan": {
-                "profile": "dagster-inspired-generated-crawler-cursor-plan-v1",
-                "cursor_source": "deployment_profile.script_profiles.latest_run_id",
-                "stored_cursor": None,
-                "advisory_only": True,
-            },
-            "schedule_candidates": schedule_candidates,
-            "sensor_candidates": sensor_candidates,
-            "repair_candidates": repair_candidates,
-            "limitations": [
-                "compact_automation_plan_only",
-                "derived_from_deployment_profile",
-                "not_schedule_runtime",
-                "not_sensor_daemon",
-                "not_persistent_cursor_store",
-                "not_run_launcher",
-                "not_auto_script_promotion",
-                "not_raw_validation_store",
-                "raw_urls_not_returned",
-                "raw_script_source_not_returned",
-            ],
-        }
-
-
-    def record_generated_crawler_automation_requests(self, db: Session, *, limit: int = 20) -> dict[str, object]:
-        request_limit = min(max(int(limit), 1), 100)
-        plan = self.generated_crawler_automation_plan(db, limit=request_limit)
-        candidates = _generated_crawler_automation_plan_candidates(plan)
-        request_status_counts: dict[str, int] = {}
-        request_summaries: list[dict[str, object]] = []
-        inserted_request_count = 0
-        already_recorded_request_count = 0
-        for candidate in candidates:
-            run_key = _optional_str(candidate.get("run_key"))
-            script_id = _int_summary_value(candidate.get("script_id"))
-            if run_key is None or script_id is None:
-                continue
-            existing = (
-                db.query(GeneratedCrawlerAutomationRequest)
-                .filter(GeneratedCrawlerAutomationRequest.run_key == run_key)
-                .one_or_none()
-            )
-            if existing is not None:
-                request_status = "already_recorded"
-                already_recorded_request_count += 1
-                row = existing
-            else:
-                request_status = "inserted"
-                inserted_request_count += 1
-                row = GeneratedCrawlerAutomationRequest(
-                    run_key=run_key,
-                    script_id=script_id,
-                    latest_run_id=_int_summary_value(candidate.get("latest_run_id")),
-                    automation_kind=_optional_str(candidate.get("automation_kind")) or "unknown",
-                    automation_status=_optional_str(candidate.get("automation_status")) or "unknown",
-                    deployment_status=_optional_str(candidate.get("deployment_status")) or "unknown",
-                    trigger=_optional_str(candidate.get("trigger")) or "unknown",
-                    request_status="pending",
-                    request_json=_generated_crawler_automation_request_json(plan=plan, candidate=candidate),
-                )
-                db.add(row)
-                flush = getattr(db, "flush", None)
-                if callable(flush):
-                    flush()
-            request_status_counts[request_status] = request_status_counts.get(request_status, 0) + 1
-            request_summaries.append(
-                _serialize_generated_crawler_automation_request(row, request_status=request_status)
-            )
-        commit = getattr(db, "commit", None)
-        if callable(commit):
-            commit()
-        return {
-            "profile": GENERATED_CRAWLER_AUTOMATION_REQUEST_LEDGER_PROFILE,
-            "source": "generated_crawler_automation_plan",
-            "request_limit": request_limit,
-            "input_candidate_count": _int_summary_value(plan.get("candidate_count")) or 0,
-            "input_candidate_total_count": _int_summary_value(plan.get("candidate_total_count")) or 0,
-            "input_candidate_truncated": bool(plan.get("candidate_truncated")),
-            "request_count": len(request_summaries),
-            "inserted_request_count": inserted_request_count,
-            "already_recorded_request_count": already_recorded_request_count,
-            "request_status_counts": dict(sorted(request_status_counts.items())),
-            "requests": request_summaries,
-            "limitations": [
-                "request_ledger_only",
-                "derived_from_automation_plan",
-                "not_workflow_runtime",
-                "not_schedule_daemon",
-                "not_crawler_execution",
-                "not_persistent_cursor_store",
-                "not_atomic_database_upsert",
-                "not_auto_script_promotion",
-                "not_raw_validation_store",
-                "raw_urls_not_returned",
-                "raw_script_source_not_returned",
-            ],
-        }
 
     def list_generated_crawler_automation_requests(
         self,
@@ -1627,26 +1278,23 @@ class GeneratedScriptRunService:
                 claim_expires_at=getattr(row, "claim_expires_at", None) or claim_expires_at,
             )
 
-        claim_token = _issue_work_queue_claim_token()
-        claim_token_hash_prefix = claim_token.token_hash_prefix
-        claim_count = (_int_summary_value(getattr(row, "claim_count", None)) or 0) + 1
-        row.request_status = "claimed"
-        row.claimed_by_worker = normalized_worker_id
-        row.claimed_at = claim_now
-        row.claim_expires_at = claim_expires_at
-        row.claim_token_hash = claim_token.token_hash
-        row.claim_token_hash_prefix = claim_token_hash_prefix
-        row.claim_count = claim_count
-        row.claim_json = {
-            "profile": "temporal-sqs-inspired-generated-crawler-automation-request-claim-metadata-v1",
-            "worker_id": normalized_worker_id,
-            "claimed_at": claim_now.isoformat(),
-            "claim_expires_at": claim_expires_at.isoformat(),
-            "visibility_timeout_seconds": timeout_seconds,
-            "claim_token_hash_prefix": claim_token_hash_prefix,
-            "claim_count": claim_count,
-            "execution_policy": {"launch_crawler": False},
-        }
+        claim = _apply_work_queue_claim(
+            row,
+            worker_id=normalized_worker_id,
+            claimed_at=claim_now,
+            claim_expires_at=claim_expires_at,
+        )
+        claim_token_hash_prefix = claim.token_hash_prefix
+        row.claim_json = _work_queue_claim_metadata_json(
+            profile="temporal-sqs-inspired-generated-crawler-automation-request-claim-metadata-v1",
+            worker_id=normalized_worker_id,
+            claimed_at=claim_now,
+            claim_expires_at=claim_expires_at,
+            visibility_timeout_seconds=timeout_seconds,
+            claim_token_hash_prefix=claim_token_hash_prefix,
+            claim_count=claim.claim_count,
+            execution_policy={"launch_crawler": False},
+        )
         commit = getattr(db, "commit", None)
         if callable(commit):
             commit()
@@ -1655,7 +1303,7 @@ class GeneratedScriptRunService:
             claim_status="claimed",
             worker_id=normalized_worker_id,
             visibility_timeout_seconds=timeout_seconds,
-            claim_token=claim_token.token,
+            claim_token=claim.token,
             claim_token_hash_prefix=claim_token_hash_prefix,
             claimed_at=claim_now,
             claim_expires_at=claim_expires_at,
@@ -1708,26 +1356,23 @@ class GeneratedScriptRunService:
                 claim_expires_at=claim_expires_at,
             )
 
-        claim_token = _issue_work_queue_claim_token()
-        claim_token_hash_prefix = claim_token.token_hash_prefix
-        claim_count = (_int_summary_value(getattr(row, "claim_count", None)) or 0) + 1
-        row.request_status = "claimed"
-        row.claimed_by_worker = normalized_worker_id
-        row.claimed_at = claim_now
-        row.claim_expires_at = claim_expires_at
-        row.claim_token_hash = claim_token.token_hash
-        row.claim_token_hash_prefix = claim_token_hash_prefix
-        row.claim_count = claim_count
-        row.claim_json = {
-            "profile": "temporal-sqs-bullmq-inspired-generated-crawler-automation-request-claim-next-metadata-v1",
-            "worker_id": normalized_worker_id,
-            "claimed_at": claim_now.isoformat(),
-            "claim_expires_at": claim_expires_at.isoformat(),
-            "visibility_timeout_seconds": timeout_seconds,
-            "claim_token_hash_prefix": claim_token_hash_prefix,
-            "claim_count": claim_count,
-            "execution_policy": {"launch_crawler": False},
-        }
+        claim = _apply_work_queue_claim(
+            row,
+            worker_id=normalized_worker_id,
+            claimed_at=claim_now,
+            claim_expires_at=claim_expires_at,
+        )
+        claim_token_hash_prefix = claim.token_hash_prefix
+        row.claim_json = _work_queue_claim_metadata_json(
+            profile="temporal-sqs-bullmq-inspired-generated-crawler-automation-request-claim-next-metadata-v1",
+            worker_id=normalized_worker_id,
+            claimed_at=claim_now,
+            claim_expires_at=claim_expires_at,
+            visibility_timeout_seconds=timeout_seconds,
+            claim_token_hash_prefix=claim_token_hash_prefix,
+            claim_count=claim.claim_count,
+            execution_policy={"launch_crawler": False},
+        )
         commit = getattr(db, "commit", None)
         if callable(commit):
             commit()
@@ -1738,7 +1383,7 @@ class GeneratedScriptRunService:
             automation_kind_filter=automation_kind_filter,
             automation_status_filter=automation_status_filter,
             visibility_timeout_seconds=timeout_seconds,
-            claim_token=claim_token.token,
+            claim_token=claim.token,
             claim_token_hash_prefix=claim_token_hash_prefix,
             claimed_at=claim_now,
             claim_expires_at=claim_expires_at,
@@ -1778,50 +1423,23 @@ class GeneratedScriptRunService:
                 progress_summary=compact_progress,
             )
 
-        claim_token_hash_prefix = _optional_str(getattr(row, "claim_token_hash_prefix", None))
-        if _optional_str(getattr(row, "request_status", None)) != "claimed":
-            return _generated_crawler_automation_heartbeat_response(
-                row=row,
-                heartbeat_result="not_heartbeatable",
-                worker_id=normalized_worker_id,
-                worker_stage=normalized_worker_stage,
-                heartbeat_at=heartbeat_at,
-                claim_token_hash_prefix=claim_token_hash_prefix,
-                progress_summary=compact_progress,
-            )
-        if _optional_str(getattr(row, "claimed_by_worker", None)) != normalized_worker_id:
-            return _generated_crawler_automation_heartbeat_response(
-                row=row,
-                heartbeat_result="worker_mismatch",
-                worker_id=normalized_worker_id,
-                worker_stage=normalized_worker_stage,
-                heartbeat_at=heartbeat_at,
-                claim_token_hash_prefix=claim_token_hash_prefix,
-                progress_summary=compact_progress,
-            )
-        if _work_queue_claim_has_expired(getattr(row, "claim_expires_at", None), heartbeat_at):
-            return _generated_crawler_automation_heartbeat_response(
-                row=row,
-                heartbeat_result="claim_expired",
-                worker_id=normalized_worker_id,
-                worker_stage=normalized_worker_stage,
-                heartbeat_at=heartbeat_at,
-                claim_token_hash_prefix=claim_token_hash_prefix,
-                progress_summary=compact_progress,
-            )
-        expected_claim_token_hash = _optional_str(getattr(row, "claim_token_hash", None))
-        if not _work_queue_claim_token_matches(
+        claim_validation = _validate_work_queue_active_claim(
+            row,
+            worker_id=normalized_worker_id,
             claim_token=normalized_claim_token,
-            expected_hash=expected_claim_token_hash,
-        ):
+            now=heartbeat_at,
+            inactive_result="not_heartbeatable",
+        )
+        claim_token_hash_prefix = claim_validation.claim_token_hash_prefix
+        if not claim_validation.ok:
             return _generated_crawler_automation_heartbeat_response(
                 row=row,
-                heartbeat_result="claim_token_mismatch",
+                heartbeat_result=claim_validation.result or "claim_token_mismatch",
                 worker_id=normalized_worker_id,
                 worker_stage=normalized_worker_stage,
                 heartbeat_at=heartbeat_at,
                 claim_token_hash_prefix=claim_token_hash_prefix,
-                progress_summary={},
+                progress_summary={} if claim_validation.result == "claim_token_mismatch" else compact_progress,
             )
 
         row.claim_json = {
@@ -1830,8 +1448,8 @@ class GeneratedScriptRunService:
             "worker_stage": normalized_worker_stage,
             "heartbeat_at": heartbeat_at.isoformat(),
             "claim_token_hash_prefix": claim_token_hash_prefix,
-            "claim_count": _int_summary_value(getattr(row, "claim_count", None)) or 0,
-            "previous_claim": _generated_crawler_previous_claim_metadata(row),
+            "claim_count": _work_queue_claim_count(row),
+            "previous_claim": _work_queue_claim_metadata_snapshot(row),
             "progress_summary": compact_progress,
             "execution_policy": {"launch_crawler": False},
         }
@@ -1879,61 +1497,40 @@ class GeneratedScriptRunService:
                 claim_token_hash_prefix=None,
             )
 
-        claim_token_hash_prefix = _optional_str(getattr(row, "claim_token_hash_prefix", None))
-        if _optional_str(getattr(row, "request_status", None)) != "claimed":
-            return _generated_crawler_automation_completion_response(
-                row=row,
-                completion_result="not_completable",
-                worker_id=normalized_worker_id,
-                completion_status=None,
-                completed_at=completed_at,
-                claim_token_hash_prefix=claim_token_hash_prefix,
-            )
-        if _optional_str(getattr(row, "claimed_by_worker", None)) != normalized_worker_id:
-            return _generated_crawler_automation_completion_response(
-                row=row,
-                completion_result="worker_mismatch",
-                worker_id=normalized_worker_id,
-                completion_status=None,
-                completed_at=completed_at,
-                claim_token_hash_prefix=claim_token_hash_prefix,
-            )
-        if _work_queue_claim_has_expired(getattr(row, "claim_expires_at", None), completed_at):
-            return _generated_crawler_automation_completion_response(
-                row=row,
-                completion_result="claim_expired",
-                worker_id=normalized_worker_id,
-                completion_status=None,
-                completed_at=completed_at,
-                claim_token_hash_prefix=claim_token_hash_prefix,
-            )
-        expected_claim_token_hash = _optional_str(getattr(row, "claim_token_hash", None))
-        if not _work_queue_claim_token_matches(
+        claim_validation = _validate_work_queue_active_claim(
+            row,
+            worker_id=normalized_worker_id,
             claim_token=normalized_claim_token,
-            expected_hash=expected_claim_token_hash,
-        ):
+            now=completed_at,
+            inactive_result="not_completable",
+        )
+        claim_token_hash_prefix = claim_validation.claim_token_hash_prefix
+        if not claim_validation.ok:
             return _generated_crawler_automation_completion_response(
                 row=row,
-                completion_result="claim_token_mismatch",
+                completion_result=claim_validation.result or "claim_token_mismatch",
                 worker_id=normalized_worker_id,
                 completion_status=None,
                 completed_at=completed_at,
                 claim_token_hash_prefix=claim_token_hash_prefix,
             )
 
-        row.request_status = normalized_completion_status
-        row.completed_at = completed_at
-        row.completion_status = normalized_completion_status
-        row.completion_json = {
+        completion_json = {
             "profile": "temporal-sqs-bullmq-inspired-generated-crawler-automation-request-completion-metadata-v1",
             "worker_id": normalized_worker_id,
             "completion_status": normalized_completion_status,
             "completed_at": completed_at.isoformat(),
             "claim_token_hash_prefix": claim_token_hash_prefix,
-            "claim_count": _int_summary_value(getattr(row, "claim_count", None)) or 0,
+            "claim_count": _work_queue_claim_count(row),
             "summary": _compact_generated_crawler_completion_summary(completion_summary),
             "execution_policy": {"launch_crawler": False},
         }
+        _apply_work_queue_claim_completion(
+            row,
+            completion_status=normalized_completion_status,
+            completed_at=completed_at,
+            completion_json=completion_json,
+        )
         commit = getattr(db, "commit", None)
         if callable(commit):
             commit()
@@ -1978,74 +1575,35 @@ class GeneratedScriptRunService:
                 claim_token_hash_prefix=None,
             )
 
-        claim_token_hash_prefix = _optional_str(getattr(row, "claim_token_hash_prefix", None))
-        current_claim_expires_at = getattr(row, "claim_expires_at", None)
-        if _optional_str(getattr(row, "request_status", None)) != "claimed":
-            return _generated_crawler_automation_renewal_response(
-                row=row,
-                renewal_result="not_renewable",
-                worker_id=normalized_worker_id,
-                visibility_timeout_seconds=timeout_seconds,
-                renewed_at=renewed_at,
-                claim_expires_at=current_claim_expires_at
-                if isinstance(current_claim_expires_at, datetime)
-                else renewed_claim_expires_at,
-                claim_token_hash_prefix=claim_token_hash_prefix,
-            )
-        if _optional_str(getattr(row, "claimed_by_worker", None)) != normalized_worker_id:
-            return _generated_crawler_automation_renewal_response(
-                row=row,
-                renewal_result="worker_mismatch",
-                worker_id=normalized_worker_id,
-                visibility_timeout_seconds=timeout_seconds,
-                renewed_at=renewed_at,
-                claim_expires_at=current_claim_expires_at
-                if isinstance(current_claim_expires_at, datetime)
-                else renewed_claim_expires_at,
-                claim_token_hash_prefix=claim_token_hash_prefix,
-            )
-        if _work_queue_claim_has_expired(current_claim_expires_at, renewed_at):
-            return _generated_crawler_automation_renewal_response(
-                row=row,
-                renewal_result="claim_expired",
-                worker_id=normalized_worker_id,
-                visibility_timeout_seconds=timeout_seconds,
-                renewed_at=renewed_at,
-                claim_expires_at=current_claim_expires_at
-                if isinstance(current_claim_expires_at, datetime)
-                else renewed_claim_expires_at,
-                claim_token_hash_prefix=claim_token_hash_prefix,
-            )
-        expected_claim_token_hash = _optional_str(getattr(row, "claim_token_hash", None))
-        if not _work_queue_claim_token_matches(
+        claim_validation = _validate_work_queue_active_claim(
+            row,
+            worker_id=normalized_worker_id,
             claim_token=normalized_claim_token,
-            expected_hash=expected_claim_token_hash,
-        ):
+            now=renewed_at,
+            inactive_result="not_renewable",
+        )
+        claim_token_hash_prefix = claim_validation.claim_token_hash_prefix
+        if not claim_validation.ok:
             return _generated_crawler_automation_renewal_response(
                 row=row,
-                renewal_result="claim_token_mismatch",
+                renewal_result=claim_validation.result or "claim_token_mismatch",
                 worker_id=normalized_worker_id,
                 visibility_timeout_seconds=timeout_seconds,
                 renewed_at=renewed_at,
-                claim_expires_at=current_claim_expires_at
-                if isinstance(current_claim_expires_at, datetime)
-                else renewed_claim_expires_at,
+                claim_expires_at=claim_validation.claim_expires_at_or(renewed_claim_expires_at),
                 claim_token_hash_prefix=claim_token_hash_prefix,
             )
 
-        previous_claim = _generated_crawler_previous_claim_metadata(row)
-        row.claim_expires_at = renewed_claim_expires_at
-        row.claim_json = {
-            "profile": "temporal-sqs-bullmq-inspired-generated-crawler-automation-request-renewal-metadata-v1",
-            "worker_id": normalized_worker_id,
-            "renewed_at": renewed_at.isoformat(),
-            "previous_claim": previous_claim,
-            "claim_expires_at": renewed_claim_expires_at.isoformat(),
-            "visibility_timeout_seconds": timeout_seconds,
-            "claim_token_hash_prefix": claim_token_hash_prefix,
-            "claim_count": _int_summary_value(getattr(row, "claim_count", None)) or 0,
-            "execution_policy": {"launch_crawler": False},
-        }
+        _apply_work_queue_claim_renewal(
+            row,
+            profile="temporal-sqs-bullmq-inspired-generated-crawler-automation-request-renewal-metadata-v1",
+            worker_id=normalized_worker_id,
+            renewed_at=renewed_at,
+            claim_expires_at=renewed_claim_expires_at,
+            visibility_timeout_seconds=timeout_seconds,
+            claim_token_hash_prefix=claim_token_hash_prefix,
+            execution_policy={"launch_crawler": False},
+        )
         commit = getattr(db, "commit", None)
         if callable(commit):
             commit()
@@ -2087,43 +1645,38 @@ class GeneratedScriptRunService:
         reclaimed_request_count = 0
         dead_lettered_request_count = 0
         for row in rows:
-            previous_claim = _generated_crawler_previous_claim_metadata(row)
-            claim_count = _int_summary_value(getattr(row, "claim_count", None)) or 0
-            dead_letter_claim = claim_count >= stalled_limit
-            row.request_status = "failed" if dead_letter_claim else "pending"
-            row.claimed_by_worker = None
-            row.claimed_at = None
-            row.claim_expires_at = None
-            row.claim_token_hash = None
-            row.claim_token_hash_prefix = None
+            reclaim = _apply_work_queue_stale_claim_reclaim(row, max_stalled_count=stalled_limit)
             row.claim_json = {
                 "profile": "temporal-sqs-bullmq-inspired-generated-crawler-automation-request-stale-reclaim-metadata-v1",
                 "reclaimed_at": reclaimed_at.isoformat(),
-                "previous_claim": previous_claim,
-                "reclaim_action": "dead_letter_failed" if dead_letter_claim else "requeue_pending",
+                "previous_claim": reclaim.previous_claim,
+                "reclaim_action": reclaim.reclaim_action,
                 "max_stalled_count": stalled_limit,
                 "execution_policy": {"launch_crawler": False},
             }
-            if dead_letter_claim:
-                row.completed_at = reclaimed_at
-                row.completion_status = "failed"
-                row.completion_json = {
-                    "profile": "temporal-sqs-bullmq-inspired-generated-crawler-automation-request-dead-letter-metadata-v1",
-                    "completion_status": "failed",
-                    "completed_at": reclaimed_at.isoformat(),
-                    "failure_reason": "max_stalled_count_exceeded",
-                    "max_stalled_count": stalled_limit,
-                    "claim_count": claim_count,
-                    "previous_claim": previous_claim,
-                    "execution_policy": {"launch_crawler": False},
-                }
+            if reclaim.dead_letter:
+                _apply_work_queue_claim_completion(
+                    row,
+                    completion_status="failed",
+                    completed_at=reclaimed_at,
+                    completion_json={
+                        "profile": "temporal-sqs-bullmq-inspired-generated-crawler-automation-request-dead-letter-metadata-v1",
+                        "completion_status": "failed",
+                        "completed_at": reclaimed_at.isoformat(),
+                        "failure_reason": "max_stalled_count_exceeded",
+                        "max_stalled_count": stalled_limit,
+                        "claim_count": reclaim.claim_count,
+                        "previous_claim": reclaim.previous_claim,
+                        "execution_policy": {"launch_crawler": False},
+                    },
+                )
                 dead_lettered_request_count += 1
             else:
                 reclaimed_request_count += 1
             request_summaries.append(
                 _serialize_generated_crawler_automation_request(
                     row,
-                    request_status="failed" if dead_letter_claim else "pending",
+                    request_status=reclaim.request_status,
                     include_requested_at=True,
                     include_claim_metadata=True,
                     include_completion_metadata=True,
@@ -3671,600 +3224,6 @@ def _serialize_validation_outcome_summary(evaluation: dict[str, object]) -> dict
     }
 
 
-def _record_ai_call_quota_ledger(
-    db: Session,
-    rows: list[GeneratedScriptRun],
-    *,
-    commit: bool = True,
-) -> dict[str, object]:
-    candidate_count = 0
-    for row in rows:
-        run_id = getattr(row, "id", None)
-        if not isinstance(run_id, int):
-            continue
-        candidate_count += sum(1 for _stage, _ai_call in _iter_run_ai_calls(row))
-    return {
-        "profile": "openai-responses-generated-ai-call-quota-ledger-record-v1",
-        "source": "ephemeral_generated_script_run.ai_call",
-        "input_run_count": len(rows),
-        "candidate_ai_call_count": candidate_count,
-        "inserted_ledger_count": 0,
-        "existing_ledger_count": 0,
-        "ledger_profiles": [],
-        "ledger_profile_limit": SCORECARD_PROFILE_ITEM_LIMIT,
-        "ledger_profile_count": 0,
-        "ledger_profile_total_count": 0,
-        "ledger_profile_truncated": False,
-        "record_status": "not_persisted_removed_ledger",
-        "removed_table": "generated_ai_call_quota_ledgers",
-        "removed_ledger_table_query": False,
-        "execution_policy": {
-            "ledger_write": False,
-            "idempotency_key": "run_id_stage_prompt_model_digest",
-            "compact_metadata_only": True,
-            "request_input_returned": False,
-            "prompt_text_returned": False,
-            "completion_text_returned": False,
-            "raw_url_returned": False,
-            "api_key_returned": False,
-        },
-        "limitations": [
-            "ephemeral_generation_only",
-            "removed_quota_ledger_not_persisted",
-            "not_provider_billing_source",
-            "not_budget_enforcement",
-            "not_authoritative_price_estimate",
-            "raw_prompts_not_returned",
-            "raw_completions_not_returned",
-            "raw_urls_not_returned",
-        ],
-    }
-
-
-def _enforce_ai_call_token_quota(
-    db: Session,
-    *,
-    max_tokens: int,
-    window_seconds: int,
-    requested_tokens: int,
-    now: datetime | None = None,
-) -> dict[str, object]:
-    if isinstance(max_tokens, bool) or max_tokens < 1:
-        raise ValueError("max_tokens must be a positive integer")
-    if isinstance(window_seconds, bool) or window_seconds < 1:
-        raise ValueError("window_seconds must be a positive integer")
-    if isinstance(requested_tokens, bool) or requested_tokens < 0:
-        raise ValueError("requested_tokens must be a non-negative integer")
-    effective_now = now or datetime.now(timezone.utc)
-    if effective_now.tzinfo is None:
-        effective_now = effective_now.replace(tzinfo=timezone.utc)
-    window_started_at = effective_now - timedelta(seconds=window_seconds)
-    projected_tokens = requested_tokens
-    over_budget_tokens = max(0, projected_tokens - max_tokens)
-    return {
-        "profile": AI_CALL_TOKEN_QUOTA_ENFORCEMENT_PROFILE,
-        "decision": "blocked",
-        "enforcement": "pre_workflow_api_gate",
-        "source": "generated_ai_call_quota_ledger",
-        "quota_scope": "generated_scripts_api_global_recent_time_window",
-        "window_seconds": window_seconds,
-        "window_started_at": window_started_at.isoformat(),
-        "observed_ledger_entry_count": 0,
-        "used_tokens": 0,
-        "requested_tokens": requested_tokens,
-        "projected_tokens": projected_tokens,
-        "max_tokens": max_tokens,
-        "remaining_tokens": max(0, max_tokens - projected_tokens),
-        "over_budget_tokens": over_budget_tokens,
-        "block_reasons": ["removed_quota_ledger_unavailable"],
-        "removed_table": "generated_ai_call_quota_ledgers",
-        "removed_ledger_table_query": False,
-        "request_input_returned": False,
-        "prompt_text_returned": False,
-        "completion_text_returned": False,
-        "raw_url_returned": False,
-        "api_key_returned": False,
-        "limitations": [
-            "generated_scripts_api_entrypoint_only",
-            "removed_quota_ledger_unavailable",
-            "global_quota_only",
-            "not_tenant_scoped",
-            "not_task_scoped",
-            "not_provider_billing_source",
-            "not_distributed_counter",
-        ],
-    }
-
-
-def _enforce_ai_budget_approval(
-    db: Session,
-    *,
-    budget_scope: str,
-    requested_tokens: int = 0,
-    requested_cost: float = 0.0,
-    provider: str | None = None,
-    model: str | None = None,
-    provider_stage: str | None = None,
-    now: datetime | None = None,
-    lookback_seconds: int = 3600,
-    approval_limit: int = 1000,
-) -> dict[str, object]:
-    budget_scope_value = _required_compact_text(budget_scope, field_name="budget_scope", max_length=80).lower()
-    provider_value = _optional_compact_text(provider, max_length=64)
-    provider_value = provider_value.lower() if provider_value is not None else None
-    model_value = _optional_compact_text(model, max_length=120)
-    provider_stage_value = _optional_compact_text(provider_stage, max_length=64)
-    if isinstance(requested_tokens, bool) or not isinstance(requested_tokens, int) or requested_tokens < 0:
-        raise ValueError("requested_tokens must be a non-negative integer")
-    requested_cost_value = _required_non_negative_float(requested_cost, field_name="requested_cost")
-    if isinstance(lookback_seconds, bool) or lookback_seconds < 1:
-        raise ValueError("lookback_seconds must be a positive integer")
-    if isinstance(approval_limit, bool) or approval_limit < 1:
-        raise ValueError("approval_limit must be a positive integer")
-    effective_now = now or datetime.now(timezone.utc)
-    if effective_now.tzinfo is None:
-        effective_now = effective_now.replace(tzinfo=timezone.utc)
-    return {
-        "profile": AI_BUDGET_APPROVAL_ENFORCEMENT_PROFILE,
-        "decision": "blocked",
-        "enforcement": "pre_workflow_api_gate",
-        "source": "generated_ai_budget_approvals",
-        "quota_ledger_source": "generated_ai_call_quota_ledger",
-        "budget_scope": budget_scope_value,
-        "provider": provider_value,
-        "model": model_value,
-        "provider_stage": provider_stage_value,
-        "approval_limit": approval_limit,
-        "approval_count": 0,
-        "approval_total_count_in_sample": 0,
-        "approval_truncated": False,
-        "approved_token_budget": 0,
-        "approved_cost_budget": 0.0,
-        "requested_tokens": requested_tokens,
-        "requested_cost": requested_cost_value,
-        "used_tokens": 0,
-        "projected_tokens": requested_tokens,
-        "remaining_tokens": 0,
-        "over_budget_tokens": requested_tokens if requested_tokens > 0 else 0,
-        "observed_ledger_entry_count": 0,
-        "ledger_window_started_at": (effective_now - timedelta(seconds=lookback_seconds)).isoformat(),
-        "checked_at": effective_now.isoformat(),
-        "block_reasons": ["removed_budget_approval_ledger_unavailable"],
-        "removed_tables": ["generated_ai_budget_approvals", "generated_ai_call_quota_ledgers"],
-        "removed_ledger_table_query": False,
-        "requester_identity_returned": False,
-        "approver_identity_returned": False,
-        "request_input_returned": False,
-        "prompt_text_returned": False,
-        "completion_text_returned": False,
-        "raw_url_returned": False,
-        "api_key_returned": False,
-        "limitations": [
-            "generated_scripts_api_entrypoint_only",
-            "removed_budget_approval_ledger_unavailable",
-            "global_scope_only",
-            "not_tenant_scoped",
-            "not_task_scoped",
-            "not_distributed_counter",
-            "cost_budget_request_estimate_only",
-        ],
-    }
-
-
-def _required_compact_text(value: object, *, field_name: str, max_length: int) -> str:
-    if not isinstance(value, str):
-        raise ValueError(f"{field_name} must be a string")
-    text = value.strip()
-    if not text:
-        raise ValueError(f"{field_name} is required")
-    if len(text) > max_length:
-        raise ValueError(f"{field_name} must be {max_length} characters or fewer")
-    if any(char.isspace() for char in text):
-        raise ValueError(f"{field_name} must not contain whitespace")
-    return text
-
-
-def _optional_compact_text(value: object, *, max_length: int) -> str | None:
-    if value in (None, ""):
-        return None
-    return _required_compact_text(value, field_name="value", max_length=max_length)
-
-
-def _required_non_negative_float(value: object, *, field_name: str) -> float:
-    if isinstance(value, bool) or not isinstance(value, (int, float)):
-        raise ValueError(f"{field_name} must be a non-negative number")
-    parsed = float(value)
-    if not math.isfinite(parsed) or parsed < 0:
-        raise ValueError(f"{field_name} must be a non-negative number")
-    return parsed
-
-
-def _iter_run_ai_calls(row: GeneratedScriptRun):
-    profile = getattr(row, "profile_json", None)
-    if isinstance(profile, dict):
-        ai_call = profile.get("ai_call")
-        if _is_ai_call_usage(ai_call):
-            yield "profile", ai_call
-    generation = getattr(row, "generation_json", None)
-    if isinstance(generation, dict):
-        ai_call = generation.get("ai_call")
-        if _is_ai_call_usage(ai_call):
-            yield "generation", ai_call
-    sample_summaries = getattr(row, "sample_summaries_json", None)
-    if isinstance(sample_summaries, list):
-        for summary in sample_summaries:
-            if not isinstance(summary, dict):
-                continue
-            ai_call = summary.get("ai_call")
-            if _is_ai_call_usage(ai_call):
-                yield "sample_summary", ai_call
-
-
-def _is_ai_call_usage(value: object) -> bool:
-    return isinstance(value, dict) and value.get("profile") == "openai-responses-ai-call-usage-v1"
-
-
-def _promotion_readiness_profile(
-    run_summaries: list[dict[str, object]],
-    *,
-    candidate_profile_limit: int = SCORECARD_PROFILE_ITEM_LIMIT,
-) -> dict[str, object]:
-    candidates: dict[int, dict[str, object]] = {}
-    profiled_run_count = 0
-    for run_summary in run_summaries:
-        script_id = _int_summary_value(run_summary.get("script_id"))
-        run_id = _int_summary_value(run_summary.get("id"))
-        if script_id is None or run_id is None:
-            continue
-        candidate = candidates.setdefault(
-            script_id,
-            {
-                "script_id": script_id,
-                "latest_run_id": run_id,
-                "run_count": 0,
-                "validation_profiled_run_count": 0,
-                "saved_information_profiled_run_count": 0,
-                "accepted_run_count": 0,
-                "needs_review_run_count": 0,
-                "needs_repair_run_count": 0,
-                "failed_expectation_count": 0,
-                "saved_trial_count": 0,
-                "saved_observation_count": 0,
-                "readability_signal_count": 0,
-                "low_noise_readable_count": 0,
-                "record_identity_profiled_run_count": 0,
-                "near_duplicate_storage_skip_candidate_count": 0,
-                "near_duplicate_storage_skip_cluster_count": 0,
-            },
-        )
-        candidate["latest_run_id"] = max(int(candidate["latest_run_id"]), run_id)
-        candidate["run_count"] = int(candidate["run_count"]) + 1
-        acceptance = run_summary.get("acceptance")
-        acceptance_status = acceptance.get("status") if isinstance(acceptance, dict) else None
-        if acceptance_status == "accepted":
-            candidate["accepted_run_count"] = int(candidate["accepted_run_count"]) + 1
-        elif acceptance_status == "needs_review":
-            candidate["needs_review_run_count"] = int(candidate["needs_review_run_count"]) + 1
-
-        validation_summary = run_summary.get("validation_outcome_summary")
-        if isinstance(validation_summary, dict):
-            profiled_run_count += 1
-            candidate["validation_profiled_run_count"] = int(candidate["validation_profiled_run_count"]) + 1
-            failed_expectation_count = _int_summary_value(validation_summary.get("failed_expectation_count")) or 0
-            candidate["failed_expectation_count"] = int(candidate["failed_expectation_count"]) + failed_expectation_count
-            if _optional_str(validation_summary.get("quality_gate_status")) == "needs_repair":
-                candidate["needs_repair_run_count"] = int(candidate["needs_repair_run_count"]) + 1
-
-        saved_summary = run_summary.get("saved_information_summary")
-        if isinstance(saved_summary, dict):
-            candidate["saved_information_profiled_run_count"] = int(
-                candidate["saved_information_profiled_run_count"]
-            ) + 1
-            trial_count = _int_summary_value(saved_summary.get("trial_count")) or 0
-            result_with_structured_fields_count = (
-                _int_summary_value(saved_summary.get("result_with_structured_fields_count")) or 0
-            )
-            saved_record_count = _int_summary_value(saved_summary.get("saved_record_count")) or 0
-            candidate["saved_trial_count"] = int(candidate["saved_trial_count"]) + trial_count
-            candidate["saved_observation_count"] = int(candidate["saved_observation_count"]) + min(
-                trial_count,
-                result_with_structured_fields_count + saved_record_count,
-            )
-            candidate["readability_signal_count"] = int(candidate["readability_signal_count"]) + (
-                _int_summary_value(saved_summary.get("readability_signal_count")) or 0
-            )
-            candidate["low_noise_readable_count"] = int(candidate["low_noise_readable_count"]) + (
-                _int_summary_value(saved_summary.get("low_noise_readable_count")) or 0
-            )
-            record_identity = saved_summary.get("record_identity_evidence")
-            identity_digest_count = (
-                _int_summary_value(record_identity.get("identity_digest_count"))
-                if isinstance(record_identity, dict)
-                else 0
-            ) or 0
-            if identity_digest_count > 0:
-                candidate["record_identity_profiled_run_count"] = int(
-                    candidate["record_identity_profiled_run_count"]
-                ) + 1
-            advisory = saved_summary.get("near_duplicate_storage_skip_advisory")
-            if isinstance(advisory, dict):
-                candidate["near_duplicate_storage_skip_candidate_count"] = int(
-                    candidate["near_duplicate_storage_skip_candidate_count"]
-                ) + (_int_summary_value(advisory.get("near_duplicate_candidate_count")) or 0)
-                candidate["near_duplicate_storage_skip_cluster_count"] = int(
-                    candidate["near_duplicate_storage_skip_cluster_count"]
-                ) + (_int_summary_value(advisory.get("near_duplicate_cluster_count")) or 0)
-
-    candidate_profiles: list[dict[str, object]] = []
-    promotion_status_counts: dict[str, int] = {}
-    for candidate in candidates.values():
-        saved_trial_count = int(candidate.pop("saved_trial_count"))
-        saved_observation_count = int(candidate.pop("saved_observation_count"))
-        readability_signal_count = int(candidate.pop("readability_signal_count"))
-        low_noise_readable_count = int(candidate.pop("low_noise_readable_count"))
-        saved_information_hit_rate = (
-            round(saved_observation_count / saved_trial_count, 2) if saved_trial_count else 0.0
-        )
-        low_noise_readable_rate = (
-            round(low_noise_readable_count / readability_signal_count, 2) if readability_signal_count else 0.0
-        )
-        blockers: list[str] = []
-        if int(candidate["validation_profiled_run_count"]) == 0:
-            blockers.append("validation_outcome_missing")
-        if int(candidate["saved_information_profiled_run_count"]) == 0:
-            blockers.append("saved_information_missing")
-        if blockers:
-            promotion_status = "insufficient_evidence"
-        elif int(candidate["needs_repair_run_count"]) > 0 or int(candidate["failed_expectation_count"]) > 0:
-            promotion_status = "needs_repair"
-            blockers = ["validation_failures_present"]
-        else:
-            if int(candidate["accepted_run_count"]) <= 0:
-                blockers.append("accepted_run_missing")
-            if saved_information_hit_rate < 0.8:
-                blockers.append("saved_information_hit_rate_below_threshold")
-            if low_noise_readable_rate < 0.5:
-                blockers.append("low_noise_readable_rate_below_threshold")
-            if int(candidate["record_identity_profiled_run_count"]) <= 0:
-                blockers.append("record_identity_evidence_missing")
-            if int(candidate["near_duplicate_storage_skip_candidate_count"]) > 0:
-                blockers.append("near_duplicate_storage_skip_pressure_present")
-            promotion_status = "review_candidate" if not blockers else "insufficient_evidence"
-            if blockers == ["near_duplicate_storage_skip_pressure_present"]:
-                promotion_status = "needs_repair"
-
-        promotion_status_counts[promotion_status] = promotion_status_counts.get(promotion_status, 0) + 1
-        candidate_profiles.append(
-            {
-                "script_id": candidate["script_id"],
-                "latest_run_id": candidate["latest_run_id"],
-                "run_count": candidate["run_count"],
-                "validation_profiled_run_count": candidate["validation_profiled_run_count"],
-                "saved_information_profiled_run_count": candidate["saved_information_profiled_run_count"],
-                "accepted_run_count": candidate["accepted_run_count"],
-                "needs_review_run_count": candidate["needs_review_run_count"],
-                "needs_repair_run_count": candidate["needs_repair_run_count"],
-                "failed_expectation_count": candidate["failed_expectation_count"],
-                "saved_information_hit_rate": saved_information_hit_rate,
-                "low_noise_readable_rate": low_noise_readable_rate,
-                "record_identity_profiled_run_count": candidate["record_identity_profiled_run_count"],
-                "near_duplicate_storage_skip_candidate_count": candidate[
-                    "near_duplicate_storage_skip_candidate_count"
-                ],
-                "near_duplicate_storage_skip_cluster_count": candidate[
-                    "near_duplicate_storage_skip_cluster_count"
-                ],
-                "promotion_status": promotion_status,
-                "blockers": blockers,
-            }
-        )
-
-    status_rank = {"review_candidate": 0, "needs_repair": 1, "insufficient_evidence": 2}
-    candidate_profiles.sort(
-        key=lambda item: (
-            status_rank.get(str(item["promotion_status"]), 99),
-            int(item["script_id"]),
-        )
-    )
-    candidate_profile_total_count = len(candidate_profiles)
-    candidate_profile_preview = candidate_profiles[:candidate_profile_limit]
-    return {
-        "profile": PROMOTION_READINESS_PROFILE,
-        "source": "generated_script_runs.validation_outcome_summary_and_saved_information_summary",
-        "input_run_count": len(run_summaries),
-        "profiled_run_count": profiled_run_count,
-        "script_count": len(candidates),
-        "promotion_status_counts": dict(sorted(promotion_status_counts.items())),
-        "candidate_profile_limit": candidate_profile_limit,
-        "candidate_profile_count": len(candidate_profile_preview),
-        "candidate_profile_total_count": candidate_profile_total_count,
-        "candidate_profile_truncated": candidate_profile_total_count > SCORECARD_PROFILE_ITEM_LIMIT,
-        "candidate_profiles": candidate_profile_preview,
-        "thresholds": {
-            "min_saved_information_hit_rate": 0.8,
-            "min_low_noise_readable_rate": 0.5,
-            "max_near_duplicate_storage_skip_candidate_count": 0,
-            "requires_record_identity_evidence": True,
-            "requires_accepted_run": True,
-        },
-        "limitations": [
-            "compact_profile_only",
-            "recent_runs_only",
-            "not_raw_validation_store",
-            "not_raw_text_store",
-            "not_prompt_retry",
-            "not_auto_script_promotion",
-            "raw_urls_not_returned",
-            "raw_field_values_not_returned",
-        ],
-    }
-
-
-def _script_registry_status(script: object) -> str:
-    value = getattr(script, "status", None)
-    status = getattr(value, "value", value)
-    text = _optional_str(status)
-    return text or "unknown"
-
-
-def _generated_crawler_deployment_script_profile(
-    *,
-    script_id: int,
-    registry_status: str,
-    is_active: bool,
-    promotion: dict[str, object] | None,
-) -> dict[str, object]:
-    latest_run_id = _int_summary_value(promotion.get("latest_run_id")) if isinstance(promotion, dict) else None
-    promotion_status = (
-        _optional_str(promotion.get("promotion_status"))
-        if isinstance(promotion, dict)
-        else None
-    )
-    blockers = _string_list(promotion.get("blockers")) if isinstance(promotion, dict) else ["no_recent_generated_run"]
-    deployment_status = _generated_crawler_deployment_status(
-        registry_status=registry_status,
-        is_active=is_active,
-        promotion_status=promotion_status,
-    )
-    return {
-        "script_id": script_id,
-        "registry_status": registry_status,
-        "is_active": is_active,
-        "latest_run_id": latest_run_id,
-        "promotion_status": promotion_status,
-        "deployment_status": deployment_status,
-        "accepted_run_count": _int_summary_value(promotion.get("accepted_run_count")) if isinstance(promotion, dict) else 0,
-        "failed_expectation_count": (
-            _int_summary_value(promotion.get("failed_expectation_count")) if isinstance(promotion, dict) else 0
-        ),
-        "saved_information_hit_rate": (
-            _float_payload_value(promotion.get("saved_information_hit_rate")) if isinstance(promotion, dict) else 0.0
-        ),
-        "low_noise_readable_rate": (
-            _float_payload_value(promotion.get("low_noise_readable_rate")) if isinstance(promotion, dict) else 0.0
-        ),
-        "blockers": blockers,
-    }
-
-
-def _generated_crawler_deployment_status(
-    *,
-    registry_status: str,
-    is_active: bool,
-    promotion_status: str | None,
-) -> str:
-    if registry_status == "disabled" or not is_active:
-        return "disabled"
-    if registry_status == "active":
-        return "active"
-    if promotion_status == "review_candidate":
-        return "ready_for_review"
-    if promotion_status == "needs_repair":
-        return "needs_repair"
-    return "insufficient_evidence"
-
-
-def _generated_deployment_status_sort_key(status: str) -> int:
-    return {
-        "active": 0,
-        "ready_for_review": 1,
-        "needs_repair": 2,
-        "insufficient_evidence": 3,
-        "disabled": 4,
-    }.get(status, 99)
-
-
-def _generated_crawler_automation_candidate(
-    script_profile: dict[str, object],
-    *,
-    automation_kind: str,
-    automation_status: str,
-    trigger: str,
-    include_blockers: bool = False,
-) -> dict[str, object]:
-    script_id = _int_summary_value(script_profile.get("script_id")) or 0
-    latest_run_id = _int_summary_value(script_profile.get("latest_run_id"))
-    deployment_status = _optional_str(script_profile.get("deployment_status")) or "unknown"
-    candidate: dict[str, object] = {
-        "script_id": script_id,
-        "automation_kind": automation_kind,
-        "automation_status": automation_status,
-        "deployment_status": deployment_status,
-        "latest_run_id": latest_run_id,
-        "run_key": _generated_crawler_automation_run_key(
-            automation_kind=automation_kind,
-            script_id=script_id,
-            latest_run_id=latest_run_id,
-            deployment_status=deployment_status,
-        ),
-        "trigger": trigger,
-        "cursor": {"latest_run_id": latest_run_id},
-    }
-    if include_blockers:
-        candidate["blockers"] = _string_list(script_profile.get("blockers"))
-    return candidate
-
-
-def _generated_crawler_automation_run_key(
-    *,
-    automation_kind: str,
-    script_id: int,
-    latest_run_id: int | None,
-    deployment_status: str,
-) -> str:
-    run_id_part = f"run-{latest_run_id}" if latest_run_id is not None else "run-none"
-    return f"generated-crawler:{automation_kind}:script-{script_id}:{run_id_part}:status-{deployment_status}"
-
-
-def _generated_crawler_automation_plan_candidates(plan: dict[str, object]) -> list[dict[str, object]]:
-    candidates: list[dict[str, object]] = []
-    for field in ("schedule_candidates", "sensor_candidates", "repair_candidates"):
-        value = plan.get(field)
-        if not isinstance(value, list):
-            continue
-        candidates.extend(candidate for candidate in value if isinstance(candidate, dict))
-    return candidates
-
-
-def _generated_crawler_automation_request_json(
-    *,
-    plan: dict[str, object],
-    candidate: dict[str, object],
-) -> dict[str, object]:
-    compact_candidate = {
-        "script_id": _int_summary_value(candidate.get("script_id")),
-        "latest_run_id": _int_summary_value(candidate.get("latest_run_id")),
-        "automation_kind": _optional_str(candidate.get("automation_kind")),
-        "automation_status": _optional_str(candidate.get("automation_status")),
-        "deployment_status": _optional_str(candidate.get("deployment_status")),
-        "trigger": _optional_str(candidate.get("trigger")),
-        "run_key": _optional_str(candidate.get("run_key")),
-        "cursor": candidate.get("cursor") if isinstance(candidate.get("cursor"), dict) else {},
-    }
-    blockers = _string_list(candidate.get("blockers"))
-    if blockers:
-        compact_candidate["blockers"] = blockers
-    return {
-        "profile": "temporal-inspired-generated-crawler-automation-request-v1",
-        "source": "generated_crawler_automation_plan",
-        "candidate": compact_candidate,
-        "run_key_policy": plan.get("run_key_policy") if isinstance(plan.get("run_key_policy"), dict) else {},
-        "cursor_plan": plan.get("cursor_plan") if isinstance(plan.get("cursor_plan"), dict) else {},
-        "execution_policy": {
-            "launch_crawler": False,
-            "requires_manual_or_future_worker": True,
-        },
-        "limitations": [
-            "request_metadata_only",
-            "not_workflow_history",
-            "not_crawler_execution",
-            "not_raw_validation_store",
-            "raw_urls_not_returned",
-            "raw_script_source_not_returned",
-        ],
-    }
-
-
 def _serialize_generated_crawler_automation_request(
     row: object,
     *,
@@ -4703,18 +3662,6 @@ def _generated_crawler_automation_retry_requeue_response(
     }
 
 
-def _generated_crawler_previous_claim_metadata(row: object) -> dict[str, object]:
-    claimed_at = getattr(row, "claimed_at", None)
-    claim_expires_at = getattr(row, "claim_expires_at", None)
-    return {
-        "claimed_by_worker": _optional_str(getattr(row, "claimed_by_worker", None)),
-        "claimed_at": claimed_at.isoformat() if claimed_at is not None else None,
-        "claim_expires_at": claim_expires_at.isoformat() if claim_expires_at is not None else None,
-        "claim_token_hash_prefix": _optional_str(getattr(row, "claim_token_hash_prefix", None)),
-        "claim_count": _int_summary_value(getattr(row, "claim_count", None)) or 0,
-    }
-
-
 def _generated_crawler_previous_completion_metadata(row: object) -> dict[str, object]:
     completed_at = getattr(row, "completed_at", None)
     payload: dict[str, object] = {
@@ -4768,8 +3715,8 @@ def _optional_generated_crawler_automation_kind(value: object) -> str | None:
     automation_kind = _optional_str(value)
     if automation_kind is None:
         return None
-    if automation_kind not in {"schedule", "sensor", "repair"}:
-        raise ValueError("automation_kind must be schedule, sensor, or repair")
+    if automation_kind != "schedule":
+        raise ValueError("automation_kind must be schedule")
     return automation_kind
 
 
@@ -5296,8 +4243,8 @@ def _serialize_platform_storage_summary(
             if capture_kind not in capture_kinds:
                 capture_kinds.append(capture_kind)
 
-    benchmark_dataset_id = _optional_int(evaluation.get("benchmark_dataset_id"))
-    request_source = "benchmark_dataset" if benchmark_dataset_id is not None else "inline_trial_urls"
+    benchmark_case_count = _optional_int(evaluation.get("benchmark_case_count")) or 0
+    request_source = "inline_benchmark_cases" if benchmark_case_count > 0 else "inline_trial_urls"
     return {
         "profile": "apify-inspired-generated-run-v1",
         "input_store": "generated_script_runs.samples_json",
@@ -5321,7 +4268,7 @@ def _serialize_platform_storage_summary(
         },
         "default_request_queue": {
             "source": request_source,
-            "benchmark_dataset_id": benchmark_dataset_id,
+            "benchmark_case_count": benchmark_case_count,
             "request_count": len(trial_results),
         },
     }
@@ -5358,13 +4305,13 @@ def _serialize_pipeline_lineage_summary(run: GeneratedScriptRun) -> dict[str, ob
             "raw_values_in_summary": False,
         }
     ]
-    benchmark_dataset_id = _optional_int(evaluation.get("benchmark_dataset_id"))
-    if benchmark_dataset_id is not None:
+    benchmark_case_count = _optional_int(evaluation.get("benchmark_case_count")) or 0
+    if benchmark_case_count > 0:
         input_datasets.append(
             {
                 "namespace": "webarchiver.generated_scripts",
-                "name": f"benchmark_dataset:{benchmark_dataset_id}",
-                "item_count": len(trial_results),
+                "name": "inline_benchmark_cases",
+                "item_count": benchmark_case_count,
                 "contains_raw_urls": True,
                 "raw_values_in_summary": False,
             }

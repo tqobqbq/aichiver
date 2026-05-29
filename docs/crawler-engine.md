@@ -1,6 +1,6 @@
 # Iterative Crawler Engine Framework
 
-> **路由模型已修正**：本文最初把"外部 Python router 文件"作为主路由真相。当前主文档（`docs/architecture.md`、`docs/requirements-and-framework.md`）已将受治理的 route package selection 确立为默认主路径，外部 router 文件退化为兼容回退。本文其余内容仍然有效，但路由相关描述应以主文档为准。
+> **路由模型已修正**：本文最初把"外部 Python router 文件"作为主路由真相。当前主文档（`docs/architecture.md`、`docs/requirements-and-framework.md`）已将受治理的 route package selection 确立为默认主路径；没有治理选择时直接使用已注册 requests baseline。顶层 `scripts/router.py`、`router_admin.py` 和 `/api/router` 已删除。本文其余内容仍然有效，但路由相关描述应以主文档为准。
 
 ## Purpose
 
@@ -14,7 +14,7 @@ The immediate priority is a clear execution boundary between:
 ## Core execution model
 
 1. The main program receives a URL.
-2. 平台先查看 governed route package registry；如果存在 active package selection，由包内 router 选择具体脚本；如果不存在 governed selection，回退到外部 `scripts/router.py`。
+2. 平台先查看 governed route package registry；如果存在 active package selection，由包内 router 选择具体脚本；如果不存在 governed selection，执行已注册的 `domain/requests_baseline.py`。
 3. The script crawls and persists its own capture and artifact data through controlled helpers.
 4. The script may insert discovered URLs into the `urls` table.
 5. The main program records trial state and gate information.
@@ -28,7 +28,7 @@ The script package is the primary capability boundary. Platform scheduler/fronti
 The main program should remain thin.
 
 It is responsible for:
-- loading the router file (兼容回退路径)
+- resolving governed route package selection or the registered requests baseline
 - loading scripts
 - providing codebook helpers
 - enforcing DDL gating
@@ -47,10 +47,10 @@ It is not responsible for:
 Each crawler script owns the domain-specific workflow.
 
 Minimum hooks:
-- `simulate_schema(workspace_id, script_id)`
-- `apply_schema(workspace_id, script_id)`
-- `capture_url(workspace_id, script_id, url, **kwargs)`
-- `analyze_html(workspace_id, script_id, capture_kind, capture_id)`
+- `simulate_schema(script_id)`
+- `apply_schema(script_id)`
+- `capture_url(script_id, url, **kwargs)`
+- `analyze_html(script_id, capture_kind, capture_id)`
 - `render_view(capture_id)`
 
 Scripts may:
@@ -134,6 +134,7 @@ Gate rules:
 - successful self-validated runs are recorded in `script_trials`
 - real DDL requires at least 10 successful validated trials
 - human review metadata must also exist on the script row
+- route package trial writes stay inside the isolated trial schema; promoted script DDL remains behind `apply_schema()` and governance review
 
 ## Queue model
 

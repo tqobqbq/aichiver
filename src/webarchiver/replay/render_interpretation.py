@@ -6,7 +6,7 @@ from typing import TypeAlias
 from sqlalchemy.orm import Session
 
 from webarchiver.db.models import ContentTypeCode, GetArtifact, GetCapture
-from webarchiver.render_context import RenderContext, RenderContextArtifactMissing, RenderContextNotFound
+from webarchiver.replay.render_context import RenderContext, RenderContextArtifactMissing, RenderContextNotFound
 from webarchiver.storage.factory import build_artifact_storage
 
 RenderContextBuildResult: TypeAlias = RenderContext | RenderContextNotFound | RenderContextArtifactMissing

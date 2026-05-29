@@ -8,16 +8,16 @@ from webarchiver.capture.base import CaptureResult
 from webarchiver.db.enums import CaptureStatus, TopicTermApprovalStatus, TriggerType
 from webarchiver.db.models import GetCapture, TopicFrontierState, TopicScorerVersion, TopicTermCandidate, Url
 from webarchiver.db.session import SessionLocal
-from webarchiver.domain_stats import record_domain_success
+from webarchiver.scheduler.domain_budget import record_domain_success
 from webarchiver.parsing.links import extract_links
-from webarchiver.render_context import RenderContext, render_context_message
-from webarchiver.render_interpretation import build_render_context
+from webarchiver.replay.render_context import RenderContext, render_context_message
+from webarchiver.replay.render_interpretation import build_render_context
 from webarchiver.scoring.link_features import compute_features
 from webarchiver.scoring.topic_link_scorer import TOPIC_LINK_SCORER_VERSION, TopicLinkScore, TopicScorerParameters, score_topic_link_with_parameters
 from webarchiver.scoring.topic_scorer_versions import DEFAULT_TOPIC_SCORER_PARAMETERS, scorer_parameters_from_json
-from webarchiver.script_context import ScriptContext
+from webarchiver.script_runtime.context import ScriptContext
 from webarchiver.settings import get_settings
-from webarchiver.topic_profile import TopicProfile, load_topic_profile
+from webarchiver.scoring.topic_profile import TopicProfile, load_topic_profile
 
 
 def ensure_topic_frontier_state(
@@ -82,15 +82,14 @@ def ensure_topic_frontier_state(
 class BaselineCrawlerScript:
     script_tables = ["baseline_records"]
 
-    def simulate_schema(self, workspace_id: int, script_id: int) -> dict:
-        _ = workspace_id
+    def simulate_schema(self, script_id: int) -> dict:
         _ = script_id
         return {"mode": "simulate", "tables": self.script_tables, "status": "ok"}
 
-    def apply_schema(self, workspace_id: int, script_id: int) -> dict:
+    def apply_schema(self, script_id: int) -> dict:
         db = SessionLocal()
         try:
-            ctx = ScriptContext(db=db, workspace_id=workspace_id, script_id=script_id)
+            ctx = ScriptContext(db=db, script_id=script_id)
             script = ctx.get_script()
             if script is None:
                 return {"mode": "apply", "status": "script-not-found"}
@@ -112,10 +111,10 @@ class BaselineCrawlerScript:
             return 25
         return 20
 
-    def capture_url(self, workspace_id: int, script_id: int, url: str, **kwargs) -> dict:
+    def capture_url(self, script_id: int, url: str, **kwargs) -> dict:
         db = SessionLocal()
         try:
-            ctx = ScriptContext(db=db, workspace_id=workspace_id, script_id=script_id)
+            ctx = ScriptContext(db=db, script_id=script_id)
             capture_result = self._consume_pending_response_as_capture(ctx, url) or self.capture_transport(url)
             url_row = ctx.get_or_create_url(url, method_name="get")
             response_bytes = capture_result.raw_bytes or (capture_result.html or capture_result.text_content or "").encode("utf-8")
@@ -196,8 +195,7 @@ class BaselineCrawlerScript:
         except UnicodeDecodeError:
             return body.decode("utf-8", errors="replace")
 
-    def analyze_html(self, workspace_id: int, script_id: int, capture_kind: str, capture_id: int) -> dict:
-        _ = workspace_id
+    def analyze_html(self, script_id: int, capture_kind: str, capture_id: int) -> dict:
         _ = script_id
         return {"capture_kind": capture_kind, "capture_id": capture_id, "status": "stored"}
 

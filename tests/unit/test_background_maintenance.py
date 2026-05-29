@@ -11,9 +11,7 @@ drives those tasks.
 from __future__ import annotations
 
 import asyncio
-import contextlib
 import os
-from datetime import UTC, datetime, timedelta
 from unittest.mock import ANY, MagicMock
 
 import pytest
@@ -45,8 +43,6 @@ def _make_service(
         "ready_queue_sync_interval_seconds": 0.01,
         "ready_queue_sync_batch_size": 75,
         "frontier_worker_tick_interval_seconds": 0.01,
-        "frontier_attempt_cold_export_manifest_interval_seconds": 0.01,
-        "frontier_attempt_cold_export_artifact_interval_seconds": 0.01,
         **overrides,
     })
     return BackgroundMaintenanceService(
@@ -580,140 +576,6 @@ def test_tick_generated_crawler_automation_stale_reclaim_skips_when_advisory_loc
     )
 
 
-def test_tick_frontier_attempt_cold_export_manifest_records_manifest_and_closes_session() -> None:
-    runner = MagicMock()
-    service = _make_service(
-        frontier_runner=runner,
-        frontier_attempt_cold_export_manifest_batch_size=31,
-        frontier_attempt_cold_export_manifest_cutoff_age_seconds=3600,
-    )
-
-    before = datetime.now(UTC)
-    service.tick_frontier_attempt_cold_export_manifest()
-    after = datetime.now(UTC)
-
-    session = service._session_factory.return_value
-    runner.record_frontier_attempt_cold_export_manifest.assert_called_once()
-    args, kwargs = runner.record_frontier_attempt_cold_export_manifest.call_args
-    assert args[0] is session
-    assert kwargs["limit"] == 31
-    assert kwargs["partition_key"] is None
-    expected_before = before - timedelta(seconds=3600)
-    expected_after = after - timedelta(seconds=3600)
-    assert expected_before <= kwargs["cutoff_before"] <= expected_after
-    session.close.assert_called_once()
-    snapshot = service.status_snapshot()["frontier_attempt_cold_export_manifest"]
-    assert snapshot["status"] == "active"
-    assert snapshot["tick_count"] == 1
-    assert snapshot["last_error"] is None
-
-
-def test_tick_frontier_attempt_cold_export_manifest_records_last_error_on_failure() -> None:
-    runner = MagicMock()
-    runner.record_frontier_attempt_cold_export_manifest.side_effect = RuntimeError("manifest failed")
-    service = _make_service(frontier_runner=runner)
-
-    service.tick_frontier_attempt_cold_export_manifest()
-
-    snapshot = service.status_snapshot()["frontier_attempt_cold_export_manifest"]
-    assert snapshot["last_error"] == "RuntimeError: manifest failed"
-    assert snapshot["tick_count"] == 1
-    session = service._session_factory.return_value
-    session.rollback.assert_called_once()
-    session.close.assert_called_once()
-
-
-def test_tick_frontier_attempt_cold_export_manifest_skips_when_advisory_lock_is_busy() -> None:
-    runner = MagicMock()
-    lock_result = MagicMock()
-    lock_result.scalar_one.return_value = False
-    session = MagicMock()
-    session.execute.return_value = lock_result
-    session_factory = MagicMock(return_value=session)
-    service = BackgroundMaintenanceService(
-        frontier_runner=runner,
-        session_factory=session_factory,
-        config=BackgroundMaintenanceConfig(enabled=True, advisory_locks_enabled=True),
-    )
-
-    service.tick_frontier_attempt_cold_export_manifest()
-
-    runner.record_frontier_attempt_cold_export_manifest.assert_not_called()
-    session.close.assert_called_once()
-    session.rollback.assert_called_once()
-    snapshot = service.status_snapshot()["frontier_attempt_cold_export_manifest"]
-    assert snapshot["tick_count"] == 1
-    assert snapshot["last_error"] is None
-    assert snapshot["advisory_lock"]["enabled"] is True
-    assert snapshot["advisory_lock"]["skipped_count"] == 1
-    assert snapshot["advisory_lock"]["last_acquired"] is False
-    assert snapshot["advisory_lock"]["last_key"] == (
-        "background-maintenance:frontier-attempt-cold-export-manifest"
-    )
-
-
-def test_tick_frontier_attempt_cold_export_artifact_exports_pending_manifests_and_closes_session() -> None:
-    runner = MagicMock()
-    service = _make_service(
-        frontier_runner=runner,
-        frontier_attempt_cold_export_artifact_batch_size=7,
-    )
-
-    service.tick_frontier_attempt_cold_export_artifact()
-
-    session = service._session_factory.return_value
-    runner.export_pending_frontier_attempt_cold_export_artifacts.assert_called_once_with(session, limit=7)
-    session.close.assert_called_once()
-    snapshot = service.status_snapshot()["frontier_attempt_cold_export_artifact"]
-    assert snapshot["status"] == "active"
-    assert snapshot["tick_count"] == 1
-    assert snapshot["last_error"] is None
-
-
-def test_tick_frontier_attempt_cold_export_artifact_records_last_error_on_failure() -> None:
-    runner = MagicMock()
-    runner.export_pending_frontier_attempt_cold_export_artifacts.side_effect = RuntimeError("artifact failed")
-    service = _make_service(frontier_runner=runner)
-
-    service.tick_frontier_attempt_cold_export_artifact()
-
-    snapshot = service.status_snapshot()["frontier_attempt_cold_export_artifact"]
-    assert snapshot["last_error"] == "RuntimeError: artifact failed"
-    assert snapshot["tick_count"] == 1
-    session = service._session_factory.return_value
-    session.rollback.assert_called_once()
-    session.close.assert_called_once()
-
-
-def test_tick_frontier_attempt_cold_export_artifact_skips_when_advisory_lock_is_busy() -> None:
-    runner = MagicMock()
-    lock_result = MagicMock()
-    lock_result.scalar_one.return_value = False
-    session = MagicMock()
-    session.execute.return_value = lock_result
-    session_factory = MagicMock(return_value=session)
-    service = BackgroundMaintenanceService(
-        frontier_runner=runner,
-        session_factory=session_factory,
-        config=BackgroundMaintenanceConfig(enabled=True, advisory_locks_enabled=True),
-    )
-
-    service.tick_frontier_attempt_cold_export_artifact()
-
-    runner.export_pending_frontier_attempt_cold_export_artifacts.assert_not_called()
-    session.close.assert_called_once()
-    session.rollback.assert_called_once()
-    snapshot = service.status_snapshot()["frontier_attempt_cold_export_artifact"]
-    assert snapshot["tick_count"] == 1
-    assert snapshot["last_error"] is None
-    assert snapshot["advisory_lock"]["enabled"] is True
-    assert snapshot["advisory_lock"]["skipped_count"] == 1
-    assert snapshot["advisory_lock"]["last_acquired"] is False
-    assert snapshot["advisory_lock"]["last_key"] == (
-        "background-maintenance:frontier-attempt-cold-export-artifact"
-    )
-
-
 def test_tick_frontier_worker_calls_worker_tick_for_configured_assignment_and_closes_session() -> None:
     runner = MagicMock()
     assignment = BackgroundWorkerTickAssignment(
@@ -895,8 +757,6 @@ def test_status_snapshot_reports_disabled_when_disabled() -> None:
     assert snapshot["generated_site_crawler_schedule_enqueue"]["status"] == "disabled"
     assert snapshot["generated_site_crawler_schedule_cursor_advance"]["status"] == "disabled"
     assert snapshot["generated_crawler_automation_stale_reclaim"]["status"] == "disabled"
-    assert snapshot["frontier_attempt_cold_export_manifest"]["status"] == "disabled"
-    assert snapshot["frontier_attempt_cold_export_artifact"]["status"] == "disabled"
     assert snapshot["frontier_worker_tick"]["status"] == "disabled"
 
 
@@ -981,34 +841,6 @@ def test_enabled_service_loop_invokes_generated_crawler_automation_stale_reclaim
     assert generated_runs.reclaim_stale_generated_crawler_automation_requests.call_count >= 1
 
 
-def test_enabled_service_loop_invokes_frontier_attempt_cold_export_manifest() -> None:
-    runner = MagicMock()
-    service = _make_service(frontier_runner=runner)
-
-    async def run() -> None:
-        await service.start()
-        await asyncio.sleep(0.05)
-        await service.stop()
-
-    asyncio.run(run())
-
-    assert runner.record_frontier_attempt_cold_export_manifest.call_count >= 1
-
-
-def test_enabled_service_loop_invokes_frontier_attempt_cold_export_artifact() -> None:
-    runner = MagicMock()
-    service = _make_service(frontier_runner=runner)
-
-    async def run() -> None:
-        await service.start()
-        await asyncio.sleep(0.05)
-        await service.stop()
-
-    asyncio.run(run())
-
-    assert runner.export_pending_frontier_attempt_cold_export_artifacts.call_count >= 1
-
-
 def test_enabled_service_loop_invokes_frontier_worker_tick_when_assignment_configured() -> None:
     runner = MagicMock()
     assignment = BackgroundWorkerTickAssignment(worker_id="worker-a", shard_id=7, worker_lease_generation=4)
@@ -1070,11 +902,6 @@ def test_background_maintenance_config_defaults_to_disabled() -> None:
     assert config.generated_crawler_automation_stale_reclaim_interval_seconds > 0
     assert config.generated_crawler_automation_stale_reclaim_batch_size >= 1
     assert config.generated_crawler_automation_stale_reclaim_max_stalled_count >= 1
-    assert config.frontier_attempt_cold_export_manifest_interval_seconds > 0
-    assert config.frontier_attempt_cold_export_manifest_batch_size >= 1
-    assert config.frontier_attempt_cold_export_manifest_cutoff_age_seconds >= 1
-    assert config.frontier_attempt_cold_export_artifact_interval_seconds > 0
-    assert config.frontier_attempt_cold_export_artifact_batch_size >= 1
     assert config.advisory_locks_enabled is False
 
 
@@ -1102,11 +929,6 @@ def test_build_default_background_maintenance_service_parses_worker_tick_assignm
     monkeypatch.setenv("WEBARCHIVER_GENERATED_CRAWLER_AUTOMATION_STALE_RECLAIM_INTERVAL_SECONDS", "29.5")
     monkeypatch.setenv("WEBARCHIVER_GENERATED_CRAWLER_AUTOMATION_STALE_RECLAIM_BATCH_SIZE", "43")
     monkeypatch.setenv("WEBARCHIVER_GENERATED_CRAWLER_AUTOMATION_STALE_RECLAIM_MAX_STALLED_COUNT", "9")
-    monkeypatch.setenv("WEBARCHIVER_FRONTIER_ATTEMPT_COLD_EXPORT_MANIFEST_INTERVAL_SECONDS", "41.5")
-    monkeypatch.setenv("WEBARCHIVER_FRONTIER_ATTEMPT_COLD_EXPORT_MANIFEST_BATCH_SIZE", "59")
-    monkeypatch.setenv("WEBARCHIVER_FRONTIER_ATTEMPT_COLD_EXPORT_MANIFEST_CUTOFF_AGE_SECONDS", "7200")
-    monkeypatch.setenv("WEBARCHIVER_FRONTIER_ATTEMPT_COLD_EXPORT_ARTIFACT_INTERVAL_SECONDS", "43.5")
-    monkeypatch.setenv("WEBARCHIVER_FRONTIER_ATTEMPT_COLD_EXPORT_ARTIFACT_BATCH_SIZE", "11")
     monkeypatch.setenv("WEBARCHIVER_BACKGROUND_MAINTENANCE_ADVISORY_LOCKS_ENABLED", "true")
 
     service = build_default_background_maintenance_service()
@@ -1122,11 +944,6 @@ def test_build_default_background_maintenance_service_parses_worker_tick_assignm
     assert service.config.generated_crawler_automation_stale_reclaim_interval_seconds == 29.5
     assert service.config.generated_crawler_automation_stale_reclaim_batch_size == 43
     assert service.config.generated_crawler_automation_stale_reclaim_max_stalled_count == 9
-    assert service.config.frontier_attempt_cold_export_manifest_interval_seconds == 41.5
-    assert service.config.frontier_attempt_cold_export_manifest_batch_size == 59
-    assert service.config.frontier_attempt_cold_export_manifest_cutoff_age_seconds == 7200
-    assert service.config.frontier_attempt_cold_export_artifact_interval_seconds == 43.5
-    assert service.config.frontier_attempt_cold_export_artifact_batch_size == 11
     assert service.config.frontier_worker_tick_assignments == (
         BackgroundWorkerTickAssignment(worker_id="worker-a", shard_id=7, worker_lease_generation=4),
         BackgroundWorkerTickAssignment(worker_id="worker-b", shard_id=8, worker_lease_generation=5, crawl_job_id=30),

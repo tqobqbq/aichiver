@@ -1,13 +1,10 @@
 from unittest.mock import MagicMock, patch
 
-from fastapi.testclient import TestClient
-
-from webarchiver.api.app import create_app
 from webarchiver.api.routes_search import search
 from webarchiver.search.query import SearchFilters
 
 
-def test_search_calls_service_without_workspace_id() -> None:
+def test_search_calls_service() -> None:
     db = MagicMock()
     expected = [{"capture_id": 1}]
 
@@ -127,5 +124,3 @@ def test_search_route_can_include_archive_search_facets() -> None:
         },
     }
     mock_search.assert_called_once()
-
-
