@@ -1,10 +1,55 @@
 from __future__ import annotations
 
 from collections.abc import Callable
+from dataclasses import dataclass
 from datetime import datetime, timedelta
 from typing import Any
 
 from webarchiver.scheduler.path_heuristics import LatestUrlState, PathHeuristicHints
+
+
+@dataclass(frozen=True, slots=True)
+class DomainAttemptInfo:
+    count_in_quota_window: int = 0
+    oldest_in_quota_window: datetime | None = None
+    latest_in_quota_window: datetime | None = None
+    attempted_at: tuple[datetime, ...] = ()
+
+
+def recent_domain_attempt_info(
+    rows: list[Any],
+    *,
+    now: datetime,
+    domain_quota_window: timedelta,
+) -> dict[int, DomainAttemptInfo]:
+    count_by_domain: dict[int, int] = {}
+    oldest_by_domain: dict[int, datetime] = {}
+    latest_by_domain: dict[int, datetime] = {}
+    attempts_by_domain: dict[int, list[datetime]] = {}
+    for row in rows:
+        url_row = row.url
+        apex_domain = row.apex_domain
+        if url_row.last_attempted_at is None:
+            continue
+        attempts_by_domain.setdefault(apex_domain.id, []).append(url_row.last_attempted_at)
+        if now - url_row.last_attempted_at > domain_quota_window:
+            continue
+        count_by_domain[apex_domain.id] = count_by_domain.get(apex_domain.id, 0) + 1
+        oldest = oldest_by_domain.get(apex_domain.id)
+        if oldest is None or url_row.last_attempted_at < oldest:
+            oldest_by_domain[apex_domain.id] = url_row.last_attempted_at
+        latest = latest_by_domain.get(apex_domain.id)
+        if latest is None or url_row.last_attempted_at > latest:
+            latest_by_domain[apex_domain.id] = url_row.last_attempted_at
+    return {
+        apex_domain_id: DomainAttemptInfo(
+            count_in_quota_window=count_by_domain.get(apex_domain_id, 0),
+            oldest_in_quota_window=oldest_by_domain.get(apex_domain_id),
+            latest_in_quota_window=latest_by_domain.get(apex_domain_id),
+            attempted_at=tuple(sorted(attempts, reverse=True)),
+        )
+        for apex_domain_id, attempts in attempts_by_domain.items()
+    }
 
 
 def domain_is_over_quota(
