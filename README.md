@@ -74,18 +74,17 @@ discovered URLs by topic relevance. Operators can review uncertain pages through
 2. `docs/architecture.md`
 3. `docs/repository-structure.md`
 4. `docs/implementation-plan.md`
-5. `docs/2026-05-16-external-research-synthesis-and-decisions.md`
+5. `docs/2026-05-28-three-mainline-simplification-log.md`
 6. `docs/current-state-and-architecture-debt.md`
 7. `docs/productization-readiness.md`
-8. `docs/maturity-gap-analysis.md`
-9. `docs/security.md`、`docs/rollout.md`、`docs/script-authoring.md`、`docs/operator-quickstart.md`
+8. `docs/security.md`、`docs/rollout.md`、`docs/script-authoring.md`、`docs/setup-local.md`
 
 ## 文档判定规则
 
 - 顶层 `docs/` 主文档是当前产品方向和架构边界的工作契约。
 - 如果代码与主文档冲突，默认把它视为实现债务，除非主文档被明确修订。
 - `docs/current-state-and-architecture-debt.md` 负责解释当前仓库与目标框架之间的现实偏差。
-- `docs/superpowers/` 里的材料保留为设计历史和执行记录，不直接覆盖主文档。
+- `docs/2026-05-28-three-mainline-simplification-log.md` 记录三主线简化的关键决策与执行历史。
 
 当主文档之间需要解释优先级时，使用以下顺序：
 

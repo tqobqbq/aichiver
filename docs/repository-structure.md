@@ -17,13 +17,10 @@
 4. 本文
 5. `docs/implementation-plan.md`
 6. `docs/current-state-and-architecture-debt.md`
-7. 领域文档，例如 `docs/security.md`、`docs/rollout.md`、`docs/script-authoring.md`、`docs/operator-quickstart.md`、`docs/schema.md`
-8. 研究文档，例如 `docs/external-project-comparison.md`、`docs/crawl-prioritization-research.md`、`docs/competitive-benchmark-and-improvement-roadmap.md`、`docs/plugin.md`
-9. `docs/superpowers/` 里的历史设计与执行记录
+7. 领域文档，例如 `docs/security.md`、`docs/rollout.md`、`docs/script-authoring.md`、`docs/setup-local.md`、`docs/schema.md`
+8. `docs/2026-05-28-three-mainline-simplification-log.md`（三主线简化决策与执行历史）
 
-> 注意：`docs/superpowers/` 中的文档是历史设计和执行记录，不直接覆盖主文档。其中的文件路径引用可能已过时（部分使用旧绝对路径 `/root/projects/webarchiver/`），代码引用可能指向已移动到 `application/` 的旧根级模块。阅读时请以主文档和当前代码为准。
-
-如果代码与前六项主文档冲突，优先视为实现债务。
+如果代码与前几项主文档冲突，优先视为实现债务。
 
 ## 项目意图与代码分层
 
