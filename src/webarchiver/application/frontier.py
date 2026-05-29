@@ -58,6 +58,7 @@ from webarchiver.application import frontier_ready_queue_claim_evidence
 from webarchiver.application import frontier_ready_queue_lag
 from webarchiver.application import frontier_ready_queue_ordering
 from webarchiver.application import frontier_result_commit_evidence
+from webarchiver.application import frontier_revisit_policy
 from webarchiver.application import frontier_run_policy_evidence
 from webarchiver.application import frontier_scorecard_metrics
 from webarchiver.application import frontier_scorecard_profile
@@ -5639,26 +5640,18 @@ class FrontierRunner:
         *,
         content_signature: str | None,
     ) -> str:
-        if content_signature is None:
-            return base_hint
-        previous_signature = getattr(state, "last_content_signature", None)
-        if previous_signature is None:
-            return base_hint
-        if content_signature == previous_signature:
-            hint_escalation = {"rapid": "normal", "normal": "slow", "slow": "rare"}
-            return hint_escalation.get(base_hint, base_hint)
-        hint_deescalation = {"rare": "slow", "slow": "normal", "normal": "rapid"}
-        return hint_deescalation.get(base_hint, base_hint)
+        return frontier_revisit_policy.adaptive_revisit_hint(
+            state,
+            base_hint,
+            content_signature=content_signature,
+        )
 
     def _revisit_delay(self, revisit_hint: str) -> timedelta:
-        key = f"{revisit_hint}_revisit_seconds"
-        value = self._runtime_frontier_strategy.refetch_policy.get(key)
-        if isinstance(value, int) and value > 0:
-            return timedelta(seconds=value)
-        normal_value = self._runtime_frontier_strategy.refetch_policy.get("normal_revisit_seconds")
-        if isinstance(normal_value, int) and normal_value > 0:
-            return timedelta(seconds=normal_value)
-        return _FRONTIER_REVISIT_DELAY
+        return frontier_revisit_policy.revisit_delay(
+            revisit_hint,
+            refetch_policy=self._runtime_frontier_strategy.refetch_policy,
+            default_delay=_FRONTIER_REVISIT_DELAY,
+        )
 
     def _mark_frontier_failure(self, state: TopicFrontierState, *, now: datetime) -> None:
         state.failure_count = (state.failure_count or 0) + 1
