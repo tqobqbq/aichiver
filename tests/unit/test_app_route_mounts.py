@@ -296,18 +296,18 @@ def test_app_routes_include_router_domains_frontier_generated_executions_overvie
     assert '/api/generated-scripts/site-crawlers/schedule-requests/{request_id}/advance-cursor' in paths
     assert '/api/generated-scripts/site-crawlers/payload-storage-pressure-profile' in paths
     assert '/api/generated-scripts/site-crawlers/payload-schema-compatibility-profile' in paths
-    assert '/api/generated-scripts/site-crawlers/payload-lsh-candidate-profile' in paths
-    assert '/api/generated-scripts/site-crawlers/payload-lsh-similarity-verification-profile' in paths
-    assert '/api/generated-scripts/site-crawlers/payload-lsh-similarity-verifications' in paths
-    assert '/api/generated-scripts/site-crawlers/payload-similarity-storage-gate-preview' in paths
-    assert '/api/generated-scripts/site-crawlers/payload-field-similarity-candidate-profile' in paths
-    assert '/api/generated-scripts/site-crawlers/payload-field-similarity-storage-gate-preview' in paths
-    assert '/api/generated-scripts/site-crawlers/payload-quality-trend-profile' in paths
-    assert '/api/generated-scripts/site-crawlers/payload-quality-alert-profile' in paths
-    assert '/api/generated-scripts/site-crawlers/payload-quality-runbook-profile' in paths
-    assert '/api/generated-scripts/site-crawlers/payload-quality-prometheus-metrics' in paths
-    assert '/api/generated-scripts/site-crawlers/payload-quality-prometheus-alert-rules' in paths
-    assert '/api/generated-scripts/site-crawlers/payload-quality-webhook-payload-profile' in paths
+    assert '/api/generated-scripts/site-crawlers/payload-lsh-candidate-profile' not in paths
+    assert '/api/generated-scripts/site-crawlers/payload-lsh-similarity-verification-profile' not in paths
+    assert '/api/generated-scripts/site-crawlers/payload-lsh-similarity-verifications' not in paths
+    assert '/api/generated-scripts/site-crawlers/payload-similarity-storage-gate-preview' not in paths
+    assert '/api/generated-scripts/site-crawlers/payload-field-similarity-candidate-profile' not in paths
+    assert '/api/generated-scripts/site-crawlers/payload-field-similarity-storage-gate-preview' not in paths
+    assert '/api/generated-scripts/site-crawlers/payload-quality-trend-profile' not in paths
+    assert '/api/generated-scripts/site-crawlers/payload-quality-alert-profile' not in paths
+    assert '/api/generated-scripts/site-crawlers/payload-quality-runbook-profile' not in paths
+    assert '/api/generated-scripts/site-crawlers/payload-quality-prometheus-metrics' not in paths
+    assert '/api/generated-scripts/site-crawlers/payload-quality-prometheus-alert-rules' not in paths
+    assert '/api/generated-scripts/site-crawlers/payload-quality-webhook-payload-profile' not in paths
     assert '/api/generated-scripts/site-crawlers/payload-quality-alert-notifications-enqueue' not in paths
     assert '/api/generated-scripts/site-crawlers/payload-quality-alert-notification-queue-profile' not in paths
     assert '/api/generated-scripts/site-crawlers/payload-quality-alert-notification-queue-alert-profile' not in paths
@@ -334,7 +334,7 @@ def test_app_routes_include_router_domains_frontier_generated_executions_overvie
     assert '/api/generated-scripts/site-crawlers/selector-patch-artifacts/{patch_artifact_id}/promotion-review' in paths
     assert '/api/generated-scripts/site-crawlers/selector-patch-artifacts/{patch_artifact_id}/rollback' in paths
     assert '/api/generated-scripts/site-crawlers/{crawler_id}/selector-patch-health-rollback-controller' in paths
-    assert '/api/generated-scripts/site-crawlers/{crawler_id}/selector-patch-holdout-profile' in paths
+    assert '/api/generated-scripts/site-crawlers/{crawler_id}/selector-patch-holdout-profile' not in paths
     assert '/api/generated-scripts/site-crawlers/{crawler_id}/selector-patch-auto-promotion-controller' in paths
     assert '/api/generated-scripts/site-crawlers/{crawler_id}/selector-patch-registry-promotion-controller' in paths
     assert '/api/generated-scripts/site-crawlers/{crawler_id}/selector-patch-script-registry-activation-controller' in paths

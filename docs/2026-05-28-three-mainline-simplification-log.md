@@ -193,6 +193,16 @@
 - 注意：两个巨型服务类文件 `application/generated_runs.py`（17415 行）与 `generated_site_crawlers.py`（11541 行）本轮未改动；其中的 daemon/billing/quota/benchmark/snapshot/fleet/runbook 方法属于里程碑 4 之二（方法级裁剪，风险更高，单独进行）。
 - tests 2736 passed / 3 skipped，pyflakes clean，`import webarchiver.main` 正常。
 
+## 2026-05-29 裁剪 generated 服务模块的基础设施（里程碑 4 之二）
+
+131. **删除 generated 脚本生成的基础设施端点与孤立函数**（pillar 3 核心保留）：分两阶段。
+- 阶段一：从 `api/routes_generated_scripts.py` 删除 49 个明确属于基础设施的端点（prompt-model offline-replay 工作队列、learning snapshot-export 工作队列、ai-call-quota / ai-provider-price / ai-provider-billing / ai-budget 计费账本、benchmark-datasets、payload-lsh / similarity / field-similarity 相似度索引、payload-quality 的 prometheus/runbook/webhook/alert/trend 可观测性、label-studio / sample-label / holdout 标注集成）。该文件 3691→2645 行，端点 165→116。
+- 阶段二：用方法级 + 模块函数可达性分析裁剪 `application/generated_runs.py`：从阶段一后存活的外部调用点（路由、workflow、runtime、main、background_maintenance）出发做 BFS，删除不可达的 35 个类方法 + 85 个模块函数。`generated_runs.py` 17416→13485 行（−3931）。
+- 可达性是静态保守的（外部 `.attr` 调用全部视为 root，过近似=偏保留）；`create_app()` 构建成功且 `import` 无 NameError，从而保证存活代码不引用被删名字。被删的 120 个名字全部属于上述基础设施子系统。
+- 配套删除引用被删端点/方法的测试（test_generated_scripts_api、test_generated_script_runs），并把 test_app_route_mounts 中对应断言改为 `not in paths`。
+- 注意：`generated_site_crawlers.py`（11541 行，含 `GeneratedSiteCrawlerService` + 辅助类 `_SimpleHtmlElementIndex`）本轮未裁剪，留待里程碑 4 之三（可达性分析需特殊处理辅助类的内部方法调用）。
+- src 86272→81295，挂载路由 385→336，tests 2604 passed / 3 skipped，pyflakes clean。
+
 ## 后续优先级
 
 1. 扩大 `work_queue_lifecycle` 覆盖面，把 heartbeat、complete、reclaim 的重复实现逐步收敛，不急于合表。
