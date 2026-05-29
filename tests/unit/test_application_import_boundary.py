@@ -135,22 +135,3 @@ def test_application_modules_do_not_import_root_compatibility_orchestration() ->
             )
 
 
-def test_root_compatibility_modules_do_not_compose_through_other_root_facades() -> None:
-    forbidden_by_file = {
-        "src/webarchiver/service.py": (
-            "from webarchiver.frontier_runner import",
-            "from webarchiver.script_service import",
-        ),
-        "src/webarchiver/frontier_runner.py": (
-            "from webarchiver.script_service import",
-        ),
-        "src/webarchiver/generated_workflow.py": (
-            "from webarchiver.service import",
-        ),
-    }
-    for relative_path, forbidden_imports in forbidden_by_file.items():
-        source = _read(relative_path)
-        for forbidden_import in forbidden_imports:
-            assert forbidden_import not in source, (
-                f"{relative_path} should not import {forbidden_import}"
-            )

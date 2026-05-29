@@ -7,7 +7,7 @@ import pytest
 from webarchiver.application.generated_workflow import GeneratedScriptWorkflow
 from webarchiver.application.generated_workflow import build_evaluation_repair_feedback
 from webarchiver.db.models import GeneratedScriptRun
-from webarchiver.generated_workflow import generate_extractor, generate_script
+from webarchiver.ai.script_generator import generate_extractor, generate_script
 
 
 def test_generated_workflow_exists() -> None:

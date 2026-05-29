@@ -182,6 +182,10 @@
 - 测试：2769 passed / 3 skipped（删除前 3006，差额为被删合规子系统的 cruft 测试）。所有触及文件 pyflakes clean，`create_app()` 正常。
 - 归档主线（pillar 1）capture/replay/render 路径未改变；存储后端 put/get（`storage/` backend）未触及。
 
+## 2026-05-29 删除根级兼容 facade（里程碑 3）
+
+129. **删除根级兼容 facade 层**：用户明确"不需要兼容"，删除 5 个只做转发的根级模块 `service.py` / `frontier_runner.py` / `generated_workflow.py` / `script_service.py` / `script_generation.py`（共 217 行）。这些模块没有任何 src 生产代码导入，只被测试引用。配套：删除纯兼容子类测试 `test_application_imports.py`；`test_generated_workflow.py` 的 `generate_extractor` / `generate_script` 导入改指向 `webarchiver.ai.script_generator`；删除 `test_application_import_boundary.py` 中已过时的 `test_root_compatibility_modules_do_not_compose_through_other_root_facades`（其余边界测试保留，继续强制新代码走 `application/`）。tests 2763 passed / 3 skipped，`create_app()` 正常。
+
 ## 后续优先级
 
 1. 扩大 `work_queue_lifecycle` 覆盖面，把 heartbeat、complete、reclaim 的重复实现逐步收敛，不急于合表。
