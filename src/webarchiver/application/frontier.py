@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-import re
 import secrets
 from collections import Counter
 from dataclasses import dataclass
@@ -23,7 +22,6 @@ from webarchiver.application.script_execution import (
 )
 from webarchiver.db.models import (
     ApexDomain,
-    BranchYieldMetric,
     CaptureSearchDocument,
     CrawlJob,
     FrontierAttempt,
@@ -41,6 +39,7 @@ from webarchiver.db.models import (
 )
 from webarchiver.application.frontier_evidence import FrontierDecisionEvidence, FrontierClaimMarker
 from webarchiver.application import frontier_cardinality_observation
+from webarchiver.application import frontier_branch_yield
 from webarchiver.application import frontier_checkpoint_recovery
 from webarchiver.application import frontier_claim_marker_health
 from webarchiver.application import frontier_claim_pressure
@@ -245,10 +244,7 @@ class _DomainAttemptInfo:
     attempted_at: tuple[datetime, ...] = ()
 
 
-@dataclass(frozen=True, slots=True)
-class _BranchYieldMaps:
-    by_host: dict[str, int]
-    by_path_signature: dict[str, int]
+_BranchYieldMaps = frontier_branch_yield.BranchYieldMaps
 
 
 def _domain_policy_suppression(apex_domain: ApexDomain) -> str | None:
@@ -4121,29 +4117,7 @@ class FrontierRunner:
         db: Session,
         scorer_version: str = TOPIC_LINK_SCORER_VERSION,
     ) -> _BranchYieldMaps:
-        try:
-            rows = (
-                db.query(BranchYieldMetric)
-                .filter(
-                    BranchYieldMetric.scorer_version == scorer_version,
-                )
-                .order_by(BranchYieldMetric.scope_type.asc(), BranchYieldMetric.scope_key.asc())
-                .limit(2000)
-                .all()
-            )
-            by_host = {
-                str(row.scope_key): int(row.yield_score)
-                for row in rows
-                if getattr(row, "scope_type", None) == "host" and getattr(row, "scope_key", None)
-            }
-            by_path_signature = {
-                str(row.scope_key): int(row.yield_score)
-                for row in rows
-                if getattr(row, "scope_type", None) == "path_signature" and getattr(row, "scope_key", None)
-            }
-            return _BranchYieldMaps(by_host=by_host, by_path_signature=by_path_signature)
-        except (AttributeError, TypeError):
-            return _BranchYieldMaps(by_host={}, by_path_signature={})
+        return frontier_branch_yield.load_maps(db, scorer_version=scorer_version)
 
     def _active_topic_scorer_version(self, db: Session) -> str:
         query_side_effect = getattr(getattr(db, "query", None), "side_effect", None)
@@ -4166,8 +4140,7 @@ class FrontierRunner:
         return TOPIC_LINK_SCORER_VERSION
 
     def _path_signature(self, url: str) -> str:
-        path = urlsplit(url).path or "/"
-        return re.sub(r"/\d+(?=/|$)", "/:id", path)
+        return frontier_branch_yield.path_signature(url)
 
     def _branch_yield_adjustment(
         self,
@@ -4176,12 +4149,11 @@ class FrontierRunner:
         host_key: str | None,
         path_signature: str | None,
     ) -> int:
-        raw = 0
-        if host_key is not None:
-            raw += branch_yield_maps.by_host.get(host_key, 0)
-        if path_signature is not None:
-            raw += branch_yield_maps.by_path_signature.get(path_signature, 0)
-        return max(-10, min(10, round(raw / 8)))
+        return frontier_branch_yield.adjustment(
+            branch_yield_maps,
+            host_key=host_key,
+            path_signature=path_signature,
+        )
 
     def _branch_yield_score(
         self,
@@ -4190,10 +4162,11 @@ class FrontierRunner:
         host_key: str | None,
         path_signature: str | None,
     ) -> int | None:
-        _ = path_signature
-        if host_key is None:
-            return None
-        return branch_yield_maps.by_host.get(host_key)
+        return frontier_branch_yield.score(
+            branch_yield_maps,
+            host_key=host_key,
+            path_signature=path_signature,
+        )
 
     def _is_executable_projection(self, item: RuntimeFrontierItem) -> bool:
         return frontier_decision_audit.is_executable_projection(item)
