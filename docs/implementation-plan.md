@@ -114,7 +114,7 @@
 
 交付物：
 
-- schema 合同与 ORM 映射对齐方案（参见 `docs/schema.md` 中的 ORM 映射现状表格）
+- schema 合同与 ORM 映射对齐方案（ORM 模型即 schema 真相，见 `src/webarchiver/db/models.py`）
 - 挂载 API 与数据库边界的真实对应关系
 - 明确保留、兼容或移除的历史模型列表
 - 新迁移移除 `users`、`workspaces`、`workspace_members`、`plan_limits`、`access_tokens`、`audit_logs` 表及相关 `workspace_id` 列
@@ -153,7 +153,7 @@
 - mounted API surface 能从 `api/app.py` 和文档快速识别
 - route package control plane 被读作默认主路径，而不是旁路系统
 - 兼容模块不再主导新实现
-- schema 合同、ORM、迁移和 operator 文档能对上（`docs/schema.md` 中的 ORM 映射现状表格应不再有"已决策移除"以外的未覆盖核心表）
+- schema 合同、ORM、迁移和 operator 文档能对上（ORM 模型 `src/webarchiver/db/models.py` 即 schema 真相，迁移与之对齐）
 - 脚本契约变更会同步更新到文档、模板、helper 和测试
 - `api/runtime.py` 成为所有 route handler 的统一 service 组装点
 - `crawl_frontier` 去留已决策（`urls` 承载调度状态）并落地

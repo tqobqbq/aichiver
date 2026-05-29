@@ -17,7 +17,7 @@
 4. 本文
 5. `docs/implementation-plan.md`
 6. `docs/current-state-and-architecture-debt.md`
-7. 领域文档，例如 `docs/security.md`、`docs/rollout.md`、`docs/script-authoring.md`、`docs/setup-local.md`、`docs/schema.md`
+7. 领域文档，例如 `docs/security.md`、`docs/rollout.md`、`docs/script-authoring.md`、`docs/setup-local.md`
 8. `docs/2026-05-28-three-mainline-simplification-log.md`（三主线简化决策与执行历史）
 
 如果代码与前几项主文档冲突，优先视为实现债务。
