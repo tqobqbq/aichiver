@@ -2,24 +2,9 @@ from __future__ import annotations
 
 import hashlib
 
-from webarchiver.scheduler.url_identity import (
-    canonical_frontier_key,
-    compact_frontier_duplicate_key,
-    frontier_host_partition,
-    frontier_url_seen_filter_key,
-    frontier_worker_assignment,
-    mercator_host_locality_key,
-    surt_canonical_key,
-)
+from webarchiver.scheduler.url_identity import canonical_frontier_key, frontier_host_partition, frontier_url_seen_filter_key, frontier_worker_assignment, mercator_host_locality_key, surt_canonical_key
 
 
-def test_url_identity_matches_frontier_canonical_duplicate_rules() -> None:
-    canonical_key = canonical_frontier_key("https://Example.com/thread/1/?utm_source=newsletter#comments")
-
-    assert canonical_key == "https://example.com/thread/1"
-    assert compact_frontier_duplicate_key("https://Example.com/thread/1/?utm_source=newsletter#comments") == (
-        hashlib.sha256(b"https://example.com/thread/1").hexdigest()
-    )
 
 
 def test_surt_canonical_key_uses_archive_lookup_rules_without_overwriting_frontier_identity() -> None:

@@ -349,6 +349,8 @@
 
 189. **删除过度设计的 frontier strategy scorecard / shadow-replay 子系统（含 test 瘦身）**：pillar-2 的"持续改进主题判断"机制在 `topic_learning`/scorer，而非 strategy-version 的 A/B 影子重放激活门。删除 5 个 scorecard 模块（`frontier_scorecard_replay` 521、`_metrics` 277、`_profile` 74、`_evidence` 73、`frontier_strategy_comparison` 71，共 ~1016 行）、`FrontierRunner.evaluate_frontier_strategy_scorecard` / `compare_frontier_strategy_scorecards` 及其 2 个搜索索引 helper、`POST /strategy-scorecard` 和 `POST /strategy-comparison` 端点、`activation_blocker_error`。`activate_frontier_strategy_version` 简化为只校验 name/descriptor 后激活（不再要求影子重放门）；strategy-version 的 create/list/activate 与表保留。**test 瘦身**：删除 `test_frontier_runner.py` 中 53 个 scorecard/comparison 测试（11050→6506 行，−4544）+ 2 个路由委派测试。frontier.py 3945→3798。tests 1629 passed / 3 skipped；`create_app()` 正常，pyflakes 无未用 import。
 
+190. **删除 topic_learning / url_identity 中孤立的过度设计容量/诊断函数（含 test 瘦身）**：上一轮删除 `*-plan`/`*-profile` 端点后，37 个 plan/profile/capacity 公共函数已无任何真实调用方（仅在 `complement_with` 字符串键中被提及）。删除 19 个 topic_learning 诊断函数（LTR feature store、reward join、logged bandit feedback、active-learning retention/aging、scorer deployment/promotion 等）与 18 个 url_identity 容量计划（exploration bandit、Citus distribution、host politeness token bucket、tiered seen filter、hot queue storage 等），并对 url_identity（纯模块函数）做可达性清理去掉孤立私有 helper。`topic_learning.py` 3958→1999，`url_identity.py` 2973→530。**test 瘦身**：删除 test_topic_learning 17 个 + test_url_identity / test_frontier_diagnostics 引用被删名字的测试。pillar-2 核心（scorer 训练/推理、URL 身份提取 surt_canonical_key 等）保留；tests 1609 passed / 3 skipped，pyflakes clean。
+
 ## 后续优先级
 
 1. 继续把 frontier / generated site crawler queue 的 claim、renew、complete、reclaim 迁到 `work_queue_lifecycle`，不急于合表。
