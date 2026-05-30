@@ -738,7 +738,6 @@ def test_topic_frontier_tables_registered() -> None:
     assert "topic_link_edges" in table_names
     assert "topic_term_candidates" in table_names
     assert "topic_term_approvals" in table_names
-    assert "topic_training_examples" in table_names
 
 
 def test_topic_link_edge_table_exposes_compact_graph_columns() -> None:

@@ -355,6 +355,8 @@
 
 192. **删除孤立的 frontier lag/liveness profile 方法与其 helper 模块**：`*-profile` 端点删除后，`FrontierRunner.frontier_ready_queue_lag_profile` / `frontier_worker_lease_liveness_profile`（0 调用方）及其各自唯一使用的 helper 模块 `frontier_ready_queue_lag.py`（140 行）、`frontier_worker_lease_liveness.py`（123 行）已孤立，整体删除（共 ~330 行）。frontier 调度核心（run_next/project/claim/sync、attempts、worker lease 写入）保留；tests 1608 passed / 3 skipped。
 
+193. **删除孤立表 `topic_training_examples`**：该表的 ORM 模型 `TopicTrainingExample` 在 src 中已无任何引用（topic scorer 的训练样本由 `_training_examples` 从 topic page labels 等派生，不再用专用表），仅 test_db_models 断言其存在。删除模型 + 对应断言。DB 表 41→40。pillar-2 训练/导出路径（export_training_examples / _training_examples）保留。tests 1607 passed / 3 skipped。
+
 ## 后续优先级
 
 1. 继续把 frontier / generated site crawler queue 的 claim、renew、complete、reclaim 迁到 `work_queue_lifecycle`，不急于合表。

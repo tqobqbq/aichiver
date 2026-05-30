@@ -902,17 +902,6 @@ class TopicTermApproval(CreatedOnlyMixin, Base):
     reviewer: Mapped[str | None] = mapped_column(String(120), nullable=True)
 
 
-class TopicTrainingExample(CreatedOnlyMixin, Base):
-    __tablename__ = "topic_training_examples"
-
-    id: Mapped[int] = mapped_column(primary_key=True)
-    url_id: Mapped[int | None] = mapped_column(ForeignKey("urls.id"), index=True, nullable=True)
-    source_url: Mapped[str | None] = mapped_column(Text, nullable=True)
-    target_url: Mapped[str | None] = mapped_column(Text, nullable=True)
-    label: Mapped[str] = mapped_column(String(32), nullable=False)
-    features_json: Mapped[dict | None] = mapped_column(JSONB, nullable=True)
-
-
 class TopicScorerVersion(TimestampMixin, Base):
     __tablename__ = "topic_scorer_versions"
     __table_args__ = (
