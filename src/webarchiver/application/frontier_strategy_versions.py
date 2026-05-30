@@ -72,11 +72,6 @@ def activated_event_kwargs(
     }
 
 
-def activation_blocker_error(scorecard: dict[str, object]) -> str | None:
-    if scorecard["eligible_for_activation"]:
-        return None
-    blockers = ", ".join(str(item) for item in scorecard["activation_blockers"])
-    return f"frontier strategy activation blocked: {blockers}"
 
 
 def serialize_strategy_version(row: Any) -> dict[str, object]:

@@ -524,40 +524,6 @@ def create_frontier_strategy_version(
         raise HTTPException(status_code=400, detail=str(exc)) from exc
 
 
-@router.post("/strategy-scorecard")
-def frontier_strategy_scorecard(
-    payload: dict[str, object] = Body(default_factory=dict),
-    db: Session = Depends(db_session),
-) -> dict[str, object]:
-    body = payload if isinstance(payload, dict) else {}
-    descriptor = body.get("descriptor", body.get("descriptor_json", {}))
-    try:
-        return service.frontier_runner.evaluate_frontier_strategy_scorecard(
-            db,
-            descriptor_json=descriptor if isinstance(descriptor, dict) else descriptor,
-            name=str(body.get("name") or "single-topic-best-first"),
-            version=str(body.get("version") or "single-topic-best-first-v1"),
-        )
-    except ValueError as exc:
-        raise HTTPException(status_code=400, detail=str(exc)) from exc
-
-
-@router.post("/strategy-comparison")
-def frontier_strategy_comparison(
-    payload: dict[str, object] = Body(default_factory=dict),
-    db: Session = Depends(db_session),
-) -> dict[str, object]:
-    body = payload if isinstance(payload, dict) else {}
-    candidates = body.get("candidates")
-    try:
-        return service.frontier_runner.compare_frontier_strategy_scorecards(
-            db,
-            candidates=candidates if isinstance(candidates, list) else [],
-        )
-    except ValueError as exc:
-        raise HTTPException(status_code=400, detail=str(exc)) from exc
-
-
 @router.post("/strategy-versions/{strategy_version_id}/activate")
 def activate_frontier_strategy_version(
     strategy_version_id: int,

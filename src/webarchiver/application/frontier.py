@@ -18,7 +18,7 @@ from webarchiver.application.script_execution import (
     TrialCapturedResult,
     TrialExecutionError,
 )
-from webarchiver.db.models import ApexDomain, CaptureSearchDocument, CrawlJob, FrontierAttempt, FrontierLearningEvent, FrontierReadyQueue, FrontierResultCommit, FrontierStrategyVersion, FrontierWorkerLease, FullDomain, HostBudgetState, TopicScorerVersion, TopicFrontierState, Url
+from webarchiver.db.models import ApexDomain, CrawlJob, FrontierAttempt, FrontierLearningEvent, FrontierReadyQueue, FrontierResultCommit, FrontierStrategyVersion, FrontierWorkerLease, FullDomain, HostBudgetState, TopicScorerVersion, TopicFrontierState, Url
 from webarchiver.application.frontier_evidence import FrontierDecisionEvidence, FrontierClaimMarker
 from webarchiver.application import frontier_branch_yield
 from webarchiver.application import frontier_capture_result_evidence
@@ -34,10 +34,6 @@ from webarchiver.application import frontier_result_commit_evidence
 from webarchiver.application import frontier_revisit_policy
 from webarchiver.application import frontier_robots_policy
 from webarchiver.application import frontier_run_policy_evidence
-from webarchiver.application import frontier_scorecard_metrics
-from webarchiver.application import frontier_scorecard_profile
-from webarchiver.application import frontier_scorecard_replay
-from webarchiver.application import frontier_strategy_comparison
 from webarchiver.application import frontier_strategy_versions
 from webarchiver.application import frontier_worker_lease_liveness
 from webarchiver.application.work_queue_lifecycle import claim_expires_at as _work_queue_claim_expires_at, claim_token_matches as _work_queue_claim_token_matches, issue_claim_token as _issue_work_queue_claim_token
@@ -281,14 +277,6 @@ class FrontierRunner:
             return None
         frontier_strategy_versions.validate_supported_strategy_name(strategy.name)
         validate_frontier_strategy_descriptor_json(strategy.descriptor_json)
-        scorecard = self.evaluate_frontier_strategy_scorecard(
-            db,
-            descriptor_json=strategy.descriptor_json,
-            name=strategy.name,
-            version=strategy.version,
-        )
-        if blocker_error := frontier_strategy_versions.activation_blocker_error(scorecard):
-            raise ValueError(blocker_error)
         now = datetime.now(UTC)
         active_rows = (
             db.query(FrontierStrategyVersion)
@@ -316,140 +304,6 @@ class FrontierRunner:
         db.commit()
         return frontier_strategy_versions.serialize_strategy_version(strategy)
 
-    def evaluate_frontier_strategy_scorecard(
-        self,
-        db: Session,
-        *,
-        descriptor_json: dict | None = None,
-        name: str = DEFAULT_FRONTIER_STRATEGY.name,
-        version: str = DEFAULT_FRONTIER_STRATEGY.version,
-    ) -> dict[str, object]:
-        validate_frontier_strategy_descriptor_json(descriptor_json)
-        descriptor = frontier_strategy_descriptor_from_json(
-            name=name,
-            version=version,
-            descriptor_json=descriptor_json,
-        )
-        policy = descriptor.evaluation_policy
-        attempts = (
-            db.query(FrontierAttempt)
-            .order_by(FrontierAttempt.id.desc())
-            .limit(int(policy["lookback_attempts"]))
-            .all()
-        )
-        search_index_capture_keys = self._frontier_attempt_search_index_capture_keys(attempts)
-        search_index_document_rows = self._frontier_attempt_search_index_document_rows(
-            db,
-            search_index_capture_keys,
-        )
-        search_index_document_counts = frontier_scorecard_metrics.search_index_document_counts(
-            search_index_document_rows,
-            search_index_capture_keys,
-        )
-        readable_search_index_document_counts = frontier_scorecard_metrics.search_index_document_counts(
-            search_index_document_rows,
-            search_index_capture_keys,
-            predicate=frontier_scorecard_metrics.search_document_probably_readable,
-        )
-        low_noise_search_index_document_counts = frontier_scorecard_metrics.search_index_document_counts(
-            search_index_document_rows,
-            search_index_capture_keys,
-            predicate=lambda row: frontier_scorecard_metrics.search_document_low_noise(
-                row,
-                template_noise_ratio_max=_LOW_NOISE_TEMPLATE_NOISE_RATIO_MAX,
-            ),
-        )
-        quality_evidence_search_index_document_counts = frontier_scorecard_metrics.search_index_document_counts(
-            search_index_document_rows,
-            search_index_capture_keys,
-            predicate=frontier_scorecard_metrics.search_document_has_readability_signal,
-        )
-        counts = frontier_scorecard_metrics.scorecard_counts(
-            attempts,
-            search_index_document_counts=search_index_document_counts,
-            readable_search_index_document_counts=readable_search_index_document_counts,
-            low_noise_search_index_document_counts=low_noise_search_index_document_counts,
-            quality_evidence_search_index_document_counts=quality_evidence_search_index_document_counts,
-        )
-        metrics = frontier_scorecard_metrics.scorecard_metrics(
-            attempts,
-            counts,
-            policy,
-            search_index_document_counts=search_index_document_counts,
-            readable_search_index_document_counts=readable_search_index_document_counts,
-            low_noise_search_index_document_counts=low_noise_search_index_document_counts,
-        )
-        shadow_replay = frontier_scorecard_replay.attempt_shadow_replay(
-            attempts,
-            candidate_descriptor=descriptor,
-            policy=policy,
-        )
-        decision_audits = self._frontier_attempt_decision_audits(
-            attempts,
-            decision_kind="run_next",
-            limit=int(policy["lookback_attempts"]),
-        )
-        candidate_snapshot_replay = frontier_scorecard_replay.candidate_snapshot_replay(
-            decision_audits,
-            candidate_descriptor=descriptor,
-            policy=policy,
-        )
-        return frontier_scorecard_profile.scorecard_profile(
-            descriptor=descriptor,
-            policy=policy,
-            counts=counts,
-            metrics=metrics,
-            shadow_replay=shadow_replay,
-            candidate_snapshot_replay=candidate_snapshot_replay,
-            low_noise_template_noise_ratio_max=_LOW_NOISE_TEMPLATE_NOISE_RATIO_MAX,
-        )
-
-    def compare_frontier_strategy_scorecards(
-        self,
-        db: Session,
-        *,
-        candidates: list[dict[str, object]],
-    ) -> dict[str, object]:
-        scorecards: list[dict[str, object]] = []
-        for candidate in frontier_strategy_comparison.normalized_candidates(candidates):
-            scorecard = self.evaluate_frontier_strategy_scorecard(
-                db,
-                descriptor_json=candidate["descriptor_json"],
-                name=str(candidate["name"]),
-                version=str(candidate["version"]),
-            )
-            scorecards.append(scorecard)
-        return frontier_strategy_comparison.comparison_profile(scorecards)
-
-
-    def _frontier_attempt_search_index_document_rows(
-        self,
-        db: Session,
-        capture_keys: set[tuple[str, int]],
-    ) -> list[CaptureSearchDocument]:
-        if not capture_keys:
-            return []
-
-        capture_kinds = sorted({kind for kind, _capture_id in capture_keys})
-        capture_ids = sorted({capture_id for _kind, capture_id in capture_keys})
-        return (
-            db.query(CaptureSearchDocument)
-            .filter(
-                CaptureSearchDocument.capture_kind.in_(capture_kinds),
-                CaptureSearchDocument.capture_id.in_(capture_ids),
-            )
-            .all()
-        )
-
-    def _frontier_attempt_search_index_capture_keys(
-        self,
-        attempts: list[FrontierAttempt],
-    ) -> set[tuple[str, int]]:
-        return {
-            capture_key
-            for attempt in attempts
-            if (capture_key := frontier_scorecard_metrics.capture_key_for_attempt(attempt)) is not None
-        }
 
     def pause_crawl_job(self, db: Session, crawl_job_id: int) -> CrawlJob | None:
         job = self._get_crawl_job(db, crawl_job_id)

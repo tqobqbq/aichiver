@@ -238,8 +238,8 @@ def test_app_routes_include_domains_frontier_generated_executions_overview_and_r
     assert '/api/frontier/worker-tick' in paths
     assert '/api/frontier/host-budgets/{budget_id}/policy' in paths
     assert '/api/frontier/strategy-versions' in paths
-    assert '/api/frontier/strategy-scorecard' in paths
-    assert '/api/frontier/strategy-comparison' in paths
+    assert '/api/frontier/strategy-scorecard' not in paths
+    assert '/api/frontier/strategy-comparison' not in paths
     assert '/api/frontier/strategy-versions/{strategy_version_id}/activate' in paths
     assert '/api/frontier/learning-events' in paths
     assert '/api/frontier/attempt-decision-evidence' in paths
@@ -525,110 +525,6 @@ def test_frontier_strategy_version_create_route_delegates_to_frontier_runner(mon
 
     assert response.status_code == 200
     assert response.json() == {"id": 9, "version": "single-topic-best-first-v3", "status": "candidate"}
-
-
-def test_frontier_strategy_scorecard_route_delegates_to_frontier_runner(monkeypatch) -> None:
-    client = TestClient(app)
-
-    def fake_scorecard(db, *, descriptor_json, name, version):
-        assert name == "single-topic-best-first"
-        assert version == "single-topic-best-first-v4"
-        assert descriptor_json == {"evaluation_policy": {"lookback_attempts": 25}}
-        return {
-            "strategy": {"name": name, "version": version},
-            "metrics": {"capture_success_rate": 0.75},
-            "shadow_replay": {"status": "available", "evaluated_attempts": 12},
-            "candidate_snapshot_replay": {
-                "status": "available",
-                "evaluated_decisions": 6,
-                "skipped_reasons": {"missing_candidate_snapshot": 2},
-                "truncated_snapshots": 1,
-            },
-            "eligible_for_activation": True,
-        }
-
-    monkeypatch.setattr(
-        "webarchiver.api.routes_frontier.service.frontier_runner.evaluate_frontier_strategy_scorecard",
-        fake_scorecard,
-    )
-
-    response = client.post(
-        "/api/frontier/strategy-scorecard",
-        json={
-            "name": "single-topic-best-first",
-            "version": "single-topic-best-first-v4",
-            "descriptor": {"evaluation_policy": {"lookback_attempts": 25}},
-        },
-    )
-
-    assert response.status_code == 200
-    assert response.json() == {
-        "strategy": {"name": "single-topic-best-first", "version": "single-topic-best-first-v4"},
-        "metrics": {"capture_success_rate": 0.75},
-        "shadow_replay": {"status": "available", "evaluated_attempts": 12},
-        "candidate_snapshot_replay": {
-            "status": "available",
-            "evaluated_decisions": 6,
-            "skipped_reasons": {"missing_candidate_snapshot": 2},
-            "truncated_snapshots": 1,
-        },
-        "eligible_for_activation": True,
-    }
-
-
-def test_frontier_strategy_comparison_route_delegates_to_frontier_runner(monkeypatch) -> None:
-    client = TestClient(app)
-
-    def fake_comparison(db, *, candidates):
-        assert candidates == [
-            {
-                "name": "single-topic-best-first",
-                "version": "candidate-a",
-                "descriptor": {"ranking_factors": ["topic_score"]},
-            },
-            {
-                "name": "single-topic-best-first",
-                "version": "candidate-b",
-                "descriptor_json": {"ranking_factors": ["path_priority"]},
-            },
-        ]
-        return {
-            "profile": "frontier-strategy-comparison-v1",
-            "compared_count": 2,
-            "recommended_strategy": {"name": "single-topic-best-first", "version": "candidate-a"},
-            "items": [],
-        }
-
-    monkeypatch.setattr(
-        "webarchiver.api.routes_frontier.service.frontier_runner.compare_frontier_strategy_scorecards",
-        fake_comparison,
-    )
-
-    response = client.post(
-        "/api/frontier/strategy-comparison",
-        json={
-            "candidates": [
-                {
-                    "name": "single-topic-best-first",
-                    "version": "candidate-a",
-                    "descriptor": {"ranking_factors": ["topic_score"]},
-                },
-                {
-                    "name": "single-topic-best-first",
-                    "version": "candidate-b",
-                    "descriptor_json": {"ranking_factors": ["path_priority"]},
-                },
-            ]
-        },
-    )
-
-    assert response.status_code == 200
-    assert response.json() == {
-        "profile": "frontier-strategy-comparison-v1",
-        "compared_count": 2,
-        "recommended_strategy": {"name": "single-topic-best-first", "version": "candidate-a"},
-        "items": [],
-    }
 
 
 def test_frontier_strategy_version_create_route_returns_400_for_invalid_descriptor(monkeypatch) -> None:
