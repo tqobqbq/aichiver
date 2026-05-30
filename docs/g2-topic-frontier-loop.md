@@ -26,8 +26,8 @@ python3 -m webarchiver.main topic-summary
 
 `frontier-loop` 每轮调用一次 `archive_service.run_next_frontier(db)`：
 
-- 从 `urls`、domain rows 和 `topic_frontier_states` 计算 runtime projection
-- 选择当前可执行且排序最高的候选 URL
+- 需要时从 `urls`、domain rows 和 `topic_frontier_states` 批量计算 runtime projection，补充进程内 URL id 队列
+- 从进程内队列取 URL id，在当前 DB session 重新解析并重算可执行性
 - 走 `ScriptExecutionService.execute_url` 抓页
 - baseline script 抽链，用 topic profile 打分，并 upsert 到 `topic_frontier_states`
 - 写 `frontier_attempts` 事实和内嵌 decision audit
@@ -36,7 +36,7 @@ python3 -m webarchiver.main topic-summary
 
 ## 当前持久化边界
 
-G2 不再维护持久执行控制表。短期执行选择只存在于当前进程的 projection 结果里；下一轮可从 durable facts 重新计算。
+G2 不再维护持久执行控制表。短期执行选择只存在于当前进程的 URL id 队列和 projection 结果里；队列可从 durable facts 重新填充。
 
 保留落盘的是：
 
@@ -52,11 +52,11 @@ G2 不再维护持久执行控制表。短期执行选择只存在于当前进�
 
 ```text
 FrontierRunner.run_next(db)
- ├─ project_frontier(db)
- │   ├─ query urls + domains + topic_frontier_states
+ ├─ refill_runtime_frontier_queue(db) when the process-local queue is low
+ │   ├─ keyset query urls + domains + topic_frontier_states
  │   ├─ apply path heuristics, robots policy and strategy ordering
- │   └─ produce RuntimeFrontierItem list
- ├─ select first executable projection item
+ │   └─ enqueue executable URL ids in memory
+ ├─ pop one URL id and re-resolve RuntimeFrontierItem in the current session
  ├─ ScriptExecutionService.execute_url(...)
  │   └─ scripts/domain/requests_baseline.py or governed package
  ├─ record/update topic frontier state and URL summary

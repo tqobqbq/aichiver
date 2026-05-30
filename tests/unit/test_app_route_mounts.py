@@ -32,7 +32,7 @@ def test_health_status_ok_when_background_probes_have_no_current_errors() -> Non
     service = _FakeBackgroundMaintenanceService(
         {
             "enabled": True,
-            "frontier_projection": _background_task_snapshot(name="frontier_projection"),
+            "runtime_frontier_queue": _background_task_snapshot(name="runtime_frontier_queue"),
             "generated_site_crawler_due_scan": _background_task_snapshot(name="generated_site_crawler_due_scan"),
         }
     )
@@ -48,7 +48,7 @@ def test_health_status_degraded_when_background_probe_has_current_error() -> Non
     service = _FakeBackgroundMaintenanceService(
         {
             "enabled": True,
-            "frontier_projection": _background_task_snapshot(name="frontier_projection", last_error="RuntimeError: failed"),
+            "runtime_frontier_queue": _background_task_snapshot(name="runtime_frontier_queue", last_error="RuntimeError: failed"),
             "generated_site_crawler_due_scan": _background_task_snapshot(name="generated_site_crawler_due_scan"),
         }
     )
@@ -65,6 +65,7 @@ def test_app_routes_expose_current_frontier_and_generated_site_crawler_surface()
 
     assert "/api/frontier" in paths
     assert "/api/frontier/page" in paths
+    assert "/api/frontier/runtime-queue" in paths
     assert "/api/frontier/run-next" in paths
     assert "/api/frontier/seen-filter-key" in paths
     assert "/api/frontier/attempt-decision-evidence" in paths

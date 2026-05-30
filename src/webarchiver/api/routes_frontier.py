@@ -102,6 +102,11 @@ def next_frontier_decision(db: Session = Depends(db_session)) -> dict[str, objec
     return service.frontier_runner.next_decision(db)
 
 
+@router.get("/runtime-queue")
+def runtime_frontier_queue() -> dict[str, object]:
+    return service.frontier_runner.runtime_frontier_queue_status()
+
+
 @router.get("/attempt-decision-evidence")
 def frontier_attempt_decision_evidence(db: Session = Depends(db_session)) -> dict[str, list[dict[str, object]]]:
     rows = db.query(FrontierAttempt).order_by(FrontierAttempt.id.desc()).limit(50).all()

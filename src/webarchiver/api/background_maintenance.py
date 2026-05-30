@@ -1,7 +1,7 @@
-"""Small optional background probes for runtime-only scheduling.
+"""Small optional background tasks for runtime-only scheduling.
 
-This loop exercises direct runtime frontier projections and generated-site-
-crawler due scans so operators can keep a lightweight health signal without
+This loop fills the process-local frontier queue and scans generated-site-
+crawler due rows so operators can keep a lightweight health signal without
 materializing scheduler state.
 """
 
@@ -20,19 +20,19 @@ from sqlalchemy import text
 
 logger = logging.getLogger(__name__)
 
-_DEFAULT_FRONTIER_PROJECTION_INTERVAL_SECONDS = 5.0
-_DEFAULT_FRONTIER_PROJECTION_BATCH_SIZE = 500
+_DEFAULT_RUNTIME_FRONTIER_QUEUE_REFILL_INTERVAL_SECONDS = 5.0
+_DEFAULT_RUNTIME_FRONTIER_QUEUE_REFILL_SIZE = 500
 _DEFAULT_GENERATED_SITE_CRAWLER_DUE_SCAN_INTERVAL_SECONDS = 30.0
 _DEFAULT_GENERATED_SITE_CRAWLER_DUE_SCAN_BATCH_SIZE = 100
 
 
 @dataclass
 class BackgroundMaintenanceConfig:
-    """Configuration for the in-process background probe loop."""
+    """Configuration for the in-process background task loop."""
 
     enabled: bool = False
-    frontier_projection_interval_seconds: float = _DEFAULT_FRONTIER_PROJECTION_INTERVAL_SECONDS
-    frontier_projection_batch_size: int = _DEFAULT_FRONTIER_PROJECTION_BATCH_SIZE
+    runtime_frontier_queue_refill_interval_seconds: float = _DEFAULT_RUNTIME_FRONTIER_QUEUE_REFILL_INTERVAL_SECONDS
+    runtime_frontier_queue_refill_size: int = _DEFAULT_RUNTIME_FRONTIER_QUEUE_REFILL_SIZE
     generated_site_crawler_due_scan_interval_seconds: float = (
         _DEFAULT_GENERATED_SITE_CRAWLER_DUE_SCAN_INTERVAL_SECONDS
     )
@@ -40,10 +40,13 @@ class BackgroundMaintenanceConfig:
     advisory_locks_enabled: bool = False
 
     def __post_init__(self) -> None:
-        if self.frontier_projection_interval_seconds <= 0:
-            raise ValueError("frontier_projection_interval_seconds must be > 0")
-        if isinstance(self.frontier_projection_batch_size, bool) or self.frontier_projection_batch_size < 1:
-            raise ValueError("frontier_projection_batch_size must be >= 1")
+        if self.runtime_frontier_queue_refill_interval_seconds <= 0:
+            raise ValueError("runtime_frontier_queue_refill_interval_seconds must be > 0")
+        if (
+            isinstance(self.runtime_frontier_queue_refill_size, bool)
+            or self.runtime_frontier_queue_refill_size < 1
+        ):
+            raise ValueError("runtime_frontier_queue_refill_size must be >= 1")
         if self.generated_site_crawler_due_scan_interval_seconds <= 0:
             raise ValueError("generated_site_crawler_due_scan_interval_seconds must be > 0")
         if (
@@ -80,7 +83,7 @@ class _TaskStatus:
 
 
 class BackgroundMaintenanceService:
-    """Run periodic runtime projection probes from inside the FastAPI process."""
+    """Run periodic in-memory scheduler tasks from inside the FastAPI process."""
 
     def __init__(
         self,
@@ -96,7 +99,7 @@ class BackgroundMaintenanceService:
         self._config = config or BackgroundMaintenanceConfig()
         self._stop_event: asyncio.Event | None = None
         self._tasks: list[asyncio.Task[Any]] = []
-        self._frontier_projection_status = _TaskStatus(name="frontier_projection")
+        self._runtime_frontier_queue_status = _TaskStatus(name="runtime_frontier_queue")
         self._generated_site_crawler_due_scan_status = _TaskStatus(name="generated_site_crawler_due_scan")
 
     @property
@@ -107,7 +110,7 @@ class BackgroundMaintenanceService:
         generated_due_scan_enabled = self._config.enabled and self._generated_site_crawler_service is not None
         return {
             "enabled": self._config.enabled,
-            "frontier_projection": self._frontier_projection_status.snapshot(
+            "runtime_frontier_queue": self._runtime_frontier_queue_status.snapshot(
                 enabled=self._config.enabled,
                 advisory_locks_enabled=self._config.advisory_locks_enabled,
             ),
@@ -117,21 +120,20 @@ class BackgroundMaintenanceService:
             ),
         }
 
-    def tick_frontier_projection(self) -> None:
-        """Run one synchronous runtime frontier projection probe."""
+    def tick_runtime_frontier_queue(self) -> None:
+        """Run one synchronous runtime frontier queue refill."""
 
-        def project(session: Any) -> None:
-            self._frontier_runner.project_frontier(
+        def refill(session: Any) -> None:
+            self._frontier_runner.refill_runtime_frontier_queue(
                 session,
-                limit=self._config.frontier_projection_batch_size,
-                include_suppressed=True,
+                min_size=self._config.runtime_frontier_queue_refill_size,
             )
 
         self._tick(
-            status=self._frontier_projection_status,
-            lock_key="background-maintenance:frontier-projection",
-            work=project,
-            log_label="frontier projection",
+            status=self._runtime_frontier_queue_status,
+            lock_key="background-maintenance:runtime-frontier-queue",
+            work=refill,
+            log_label="runtime frontier queue",
         )
 
     def tick_generated_site_crawler_due_scan(self) -> None:
@@ -255,7 +257,7 @@ class BackgroundMaintenanceService:
         if self._tasks:
             return
         self._stop_event = asyncio.Event()
-        self._tasks.append(asyncio.create_task(self._frontier_projection_loop()))
+        self._tasks.append(asyncio.create_task(self._runtime_frontier_queue_loop()))
         if self._generated_site_crawler_service is not None:
             self._tasks.append(asyncio.create_task(self._generated_site_crawler_due_scan_loop()))
 
@@ -271,11 +273,11 @@ class BackgroundMaintenanceService:
                 await task
         self._stop_event = None
 
-    async def _frontier_projection_loop(self) -> None:
+    async def _runtime_frontier_queue_loop(self) -> None:
         assert self._stop_event is not None
-        interval = self._config.frontier_projection_interval_seconds
+        interval = self._config.runtime_frontier_queue_refill_interval_seconds
         while not self._stop_event.is_set():
-            await asyncio.to_thread(self.tick_frontier_projection)
+            await asyncio.to_thread(self.tick_runtime_frontier_queue)
             try:
                 await asyncio.wait_for(self._stop_event.wait(), timeout=interval)
             except asyncio.TimeoutError:
@@ -310,23 +312,22 @@ async def maintenance_lifespan(service: BackgroundMaintenanceService):
 def build_default_background_maintenance_service() -> BackgroundMaintenanceService:
     """Build a service wired to the project's default runner and DB."""
 
-    from webarchiver.api.runtime import generated_site_crawler_service
-    from webarchiver.application.frontier import FrontierRunner
+    from webarchiver.api.runtime import archive_service, generated_site_crawler_service
     from webarchiver.db.session import SessionLocal
 
     return BackgroundMaintenanceService(
-        frontier_runner=FrontierRunner(),
+        frontier_runner=archive_service.frontier_runner,
         generated_site_crawler_service=generated_site_crawler_service,
         session_factory=SessionLocal,
         config=BackgroundMaintenanceConfig(
             enabled=_env_bool("WEBARCHIVER_BACKGROUND_MAINTENANCE_ENABLED"),
-            frontier_projection_interval_seconds=_env_float(
-                "WEBARCHIVER_FRONTIER_PROJECTION_INTERVAL_SECONDS",
-                default=_DEFAULT_FRONTIER_PROJECTION_INTERVAL_SECONDS,
+            runtime_frontier_queue_refill_interval_seconds=_env_float(
+                "WEBARCHIVER_RUNTIME_FRONTIER_QUEUE_REFILL_INTERVAL_SECONDS",
+                default=_DEFAULT_RUNTIME_FRONTIER_QUEUE_REFILL_INTERVAL_SECONDS,
             ),
-            frontier_projection_batch_size=_env_int(
-                "WEBARCHIVER_FRONTIER_PROJECTION_BATCH_SIZE",
-                default=_DEFAULT_FRONTIER_PROJECTION_BATCH_SIZE,
+            runtime_frontier_queue_refill_size=_env_int(
+                "WEBARCHIVER_RUNTIME_FRONTIER_QUEUE_REFILL_SIZE",
+                default=_DEFAULT_RUNTIME_FRONTIER_QUEUE_REFILL_SIZE,
             ),
             generated_site_crawler_due_scan_interval_seconds=_env_float(
                 "WEBARCHIVER_GENERATED_SITE_CRAWLER_DUE_SCAN_INTERVAL_SECONDS",

@@ -10,6 +10,7 @@ from webarchiver.api.routes_frontier import (
     frontier_summary,
     frontier_url_seen_filter_key,
     list_frontier,
+    runtime_frontier_queue,
     run_next_frontier,
 )
 
@@ -57,13 +58,23 @@ def test_frontier_page_delegates_to_projection_page() -> None:
 
 def test_run_next_frontier_delegates_to_direct_runtime_runner() -> None:
     db = object()
-    expected = {"profile": "direct-frontier-run-next-v1", "source": "runtime_frontier_projection"}
+    expected = {"profile": "runtime-frontier-queue-run-next-v1", "source": "runtime_frontier_queue"}
 
     with patch("webarchiver.api.routes_frontier.service.run_next_frontier", return_value=expected) as method:
         result = run_next_frontier({"crawl_job_id": 12}, db=db)
 
     assert result is expected
     method.assert_called_once_with(db, proxy_id=None, crawl_job_id=12)
+
+
+def test_runtime_frontier_queue_reports_process_local_status() -> None:
+    expected = {"profile": "runtime-frontier-queue-status-v1", "durable": False}
+
+    with patch("webarchiver.api.routes_frontier.service.frontier_runner.runtime_frontier_queue_status", return_value=expected) as method:
+        result = runtime_frontier_queue()
+
+    assert result is expected
+    method.assert_called_once_with()
 
 
 def test_diagnose_frontier_returns_runtime_item_details() -> None:

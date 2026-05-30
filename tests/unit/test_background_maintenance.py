@@ -6,28 +6,28 @@ from webarchiver.api.background_maintenance import BackgroundMaintenanceConfig, 
 
 
 def test_background_maintenance_config_validates_probe_limits() -> None:
-    with pytest.raises(ValueError, match="frontier_projection_batch_size"):
-        BackgroundMaintenanceConfig(frontier_projection_batch_size=0)
+    with pytest.raises(ValueError, match="runtime_frontier_queue_refill_size"):
+        BackgroundMaintenanceConfig(runtime_frontier_queue_refill_size=0)
     with pytest.raises(ValueError, match="generated_site_crawler_due_scan_batch_size"):
         BackgroundMaintenanceConfig(generated_site_crawler_due_scan_batch_size=0)
 
 
-def test_tick_frontier_projection_calls_runtime_projection_and_closes_session() -> None:
+def test_tick_runtime_frontier_queue_refills_process_local_queue_and_closes_session() -> None:
     runner = _Runner()
     session = _Session()
     service = BackgroundMaintenanceService(
         frontier_runner=runner,
         session_factory=lambda: session,
-        config=BackgroundMaintenanceConfig(frontier_projection_batch_size=25),
+        config=BackgroundMaintenanceConfig(runtime_frontier_queue_refill_size=25),
     )
 
-    service.tick_frontier_projection()
+    service.tick_runtime_frontier_queue()
 
-    assert runner.project_calls == [(session, 25, True)]
+    assert runner.refill_calls == [(session, 25)]
     assert session.closed is True
     snapshot = service.status_snapshot()
-    assert snapshot["frontier_projection"]["tick_count"] == 1
-    assert snapshot["frontier_projection"]["last_error"] is None
+    assert snapshot["runtime_frontier_queue"]["tick_count"] == 1
+    assert snapshot["runtime_frontier_queue"]["last_error"] is None
 
 
 def test_tick_generated_site_crawler_due_scan_calls_direct_due_scan() -> None:
@@ -51,11 +51,11 @@ def test_tick_generated_site_crawler_due_scan_calls_direct_due_scan() -> None:
 
 class _Runner:
     def __init__(self) -> None:
-        self.project_calls = []
+        self.refill_calls = []
 
-    def project_frontier(self, session, *, limit, include_suppressed):
-        self.project_calls.append((session, limit, include_suppressed))
-        return []
+    def refill_runtime_frontier_queue(self, session, *, min_size):
+        self.refill_calls.append((session, min_size))
+        return {"queue_size_after": min_size}
 
 
 class _SiteCrawlerService:

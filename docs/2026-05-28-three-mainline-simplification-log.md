@@ -5,7 +5,7 @@
 ## Current Mainlines
 
 1. **Wayback-like 保存主线**：capture 保存 URL、artifact、capture facts 和 replay lookup。正文搜索索引、短生命周期网络响应复用和额外 payload digest lookup 不保留。
-2. **Topic frontier 主线**：`FrontierRunner` 从 URL/domain/topic state 直接投影 runtime candidates，执行一个候选，并把事实写入 `frontier_attempts`。短期执行控制不落盘。
+2. **Topic frontier 主线**：`FrontierRunner` 从 URL/domain/topic state 投影 runtime candidates，批量补充进程内 URL id 队列，执行时重新解析一个候选，并把事实写入 `frontier_attempts`。短期执行控制不落盘。
 3. **AI 站点 crawler 主线**：generated workflow 生成、注册和试跑脚本；站点 crawler registry 和 payload facts 落盘；schedule worker 直接扫描 due crawler rows。
 
 ## Durable Schema Decisions
@@ -20,8 +20,8 @@
 
 - 网络资源不跨请求、跨 worker 暂存；需要时重新请求。
 - 内容正文搜索不建 durable document table。
-- Frontier 下一步选择通过 runtime projection 计算；短期 wait/fairness/pacing 只存在内存中。
-- Background maintenance 只运行 projection probe 和 due scan，不恢复内部持久队列或 notification lifecycle。
+- Frontier 下一步选择通过进程内 URL id 队列和 runtime projection 计算；短期 wait/fairness/pacing 只存在内存中。
+- Background maintenance 只运行进程内 runtime queue refill 和 due scan，不恢复内部持久队列或 notification lifecycle。
 
 ## Cleanup Result
 

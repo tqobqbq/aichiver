@@ -159,21 +159,21 @@
 - 根级 orchestration facade 已删除；旧 Python import alias 不再作为兼容目标。
 - 当前 API 现实以 `src/webarchiver/api/app.py` 为准。
 
-## 6. Frontier 执行证据已收敛到 runtime projection + attempts
+## 6. Frontier 执行证据已收敛到进程内队列 + attempts
 
 ### 目标结构
 
-Frontier 调度运行时从 `urls`、domain rows 和 `topic_frontier_states` 直接投影候选 URL。短期选择、等待、公平性和 worker 协调不落盘；执行事实落在 `frontier_attempts`，decision audit 内嵌在 attempt result JSON。
+Frontier 调度运行时从 `urls`、domain rows 和 `topic_frontier_states` 投影候选 URL，并把可执行 URL id 放进进程内队列。短期选择、等待、公平性和 worker 协调不落盘；执行事实落在 `frontier_attempts`，decision audit 内嵌在 attempt result JSON。
 
 ### 当前实现
 
-- `FrontierRunner.project_frontier()` 生成 runtime projection；`run_next()` 直接执行选中 projection item
+- `FrontierRunner.refill_runtime_frontier_queue()` 用 keyset projection 补进程内 URL id 队列；`run_next()` 弹出 URL id 后重新解析当前 session 的 item
 - `FrontierAttempt.result_json.frontier_decision_audit` 保存 bounded candidate snapshot、selected decision、logged feedback metadata 和 counts
 - `TopicLearningService` 的 ranking / reward / candidate action profiles 从上述嵌入审计读取真实运行证据
 - `routes_frontier.attempt-decision-evidence` 直接读取 `frontier_attempts.result_json.frontier_decision_audit`
 - `application/frontier_records.py` 已删除；旧 fake-row 形状都不再保留
 - frontier attempt cold-export / hot-row-delete / full-fidelity restore 的 public API、`FrontierRunner` 方法和 background maintenance ticks 已删除
-- frontier 观测只保留当前投影、分页投影、run-next、attempt evidence 和 learning events；内部执行控制面不保留
+- frontier 观测只保留当前投影、分页投影、进程内 runtime queue 状态、run-next、attempt evidence 和 learning events；内部持久执行控制面不保留
 - capture preservation-event-log public API 和 helper 已删除；旧 `preservation_event_log` 只作为已删除表名出现在 schema/test 词汇和历史文档中。Wayback-like 主线保留 capture list/execute/get/manifest/dependency-index/render 和 payload reuse candidate。用户已明确不要 WARC/WACZ 导出，因此不提供 export.warc、export.wacz 或 WACZ integrity route。
 - search index alert notification、search worker fleet recommendation / target 和 generated site crawler payload-quality notification 的旧控制面已删除；当前运行面不维护内部 notification lifecycle。
 - generated site crawler LSH / similarity verification 控制面已删除；旧 `generated_site_crawler_payload_lsh_bands`、`generated_site_crawler_payload_similarity_verifications` 只作为已删除 schema/test 词汇和历史记录保留。payload writer 仍保存 compact content-signature evidence，但 storage contract 不再保留 `minhash_lsh_index_enabled`、`similarity_storage_skip_enabled` 或 `cross_crawler_similarity_storage_skip_enabled` 旧策略字段。保留 exact signature skip、可选跨 crawler exact signature skip 和字段 digest gate。
@@ -199,6 +199,6 @@ Frontier 调度运行时从 `urls`、domain rows 和 `topic_frontier_states` 直
 
 ### 建议收敛顺序
 
-1. 新代码只使用 runtime projection 和 attempts 嵌入审计
+1. 新代码只使用进程内 runtime queue、runtime projection 和 attempts 嵌入审计
 2. 把旧执行控制面测试迁到当前投影、attempt 和 route surface
 3. 继续保持 frontier 公共面小而直接

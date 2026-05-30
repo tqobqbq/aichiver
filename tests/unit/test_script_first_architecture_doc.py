@@ -29,7 +29,8 @@ def test_architecture_describes_platform_kernel_and_script_packages() -> None:
     assert "template generation injects default capability_policy" in architecture
     assert "capability_policy must be allowed" in architecture
     assert "allowed generated-script transport" in architecture
-    assert "运行时候选投影" in architecture
+    assert "进程内 URL id 队列" in architecture
+    assert "runtime projection/keyset batches" in architecture
     assert "frontier_attempts.result_json.frontier_decision_audit" in architecture
     assert "执行控制表" in architecture
 

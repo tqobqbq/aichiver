@@ -1234,8 +1234,8 @@ def test_run_background_maintenance_daemon_force_enables_service_and_stops() -> 
     service = MagicMock()
     service.config = SimpleNamespace(enabled=False)
     service.status_snapshot.side_effect = [
-        {"enabled": True, "frontier_projection": {"status": "active"}},
-        {"enabled": True, "frontier_projection": {"status": "active", "tick_count": 1}},
+        {"enabled": True, "runtime_frontier_queue": {"status": "active"}},
+        {"enabled": True, "runtime_frontier_queue": {"status": "active", "tick_count": 1}},
     ]
     service.start = AsyncMock()
     service.stop = AsyncMock()
@@ -1257,8 +1257,8 @@ def test_run_background_maintenance_daemon_force_enables_service_and_stops() -> 
     assert result["status"] == "stopped_after_max_run_seconds"
     assert result["force_enabled"] is True
     assert result["max_run_seconds"] == 0
-    assert result["initial_background_maintenance"]["frontier_projection"]["status"] == "active"
-    assert result["final_background_maintenance"]["frontier_projection"]["tick_count"] == 1
+    assert result["initial_background_maintenance"]["runtime_frontier_queue"]["status"] == "active"
+    assert result["final_background_maintenance"]["runtime_frontier_queue"]["tick_count"] == 1
     assert "single_process_background_maintenance_daemon" in result["limitations"]
     assert "not_distributed_worker_cluster" in result["limitations"]
 
@@ -1302,7 +1302,6 @@ def test_main_background_maintenance_daemon_prints_summary(capsys) -> None:
 
     daemon.assert_called_once_with(max_run_seconds=0.0, force_enabled=True)
     assert json.loads(capsys.readouterr().out) == payload
-
 
 
 

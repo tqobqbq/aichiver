@@ -156,7 +156,7 @@ route package trial 写入通过隔离 trial schema 承载；晋升后的脚本�
 - `topic_frontier_states` 保存单 topic frontier 的持久评分状态：发现深度、来源、当前 crawl status、优先级、topic score、不确定性、抑制原因、selection/success/failure 计数和 compact metadata。
 - `frontier_attempts` 保存一次 URL 被选择、执行、反馈和学习的事实记录；bounded decision audit 内嵌在 `result_json`。
 
-`topic_frontier_states` 不是执行队列表。运行时由 `FrontierRunner.project_frontier()` 从 URL、域名和 frontier state 计算当前投影；`run_next()` 直接执行选中的 runtime projection item。等待、公平性、分组、短期 pacing 和 worker 协调都不落盘，必要时从当前行和 recent attempts 重新计算。
+`topic_frontier_states` 不是执行队列表。运行时由 `FrontierRunner` 从 URL、域名和 frontier state 计算当前投影，并把可执行 URL id 批量补进进程内队列；`run_next()` 从该队列取 URL id 后，在当前 DB session 重新解析 item 并执行。等待、公平性、分组、短期 pacing 和 worker 协调都不落盘，必要时从当前行和 recent attempts 重新计算。
 
 下一阶段需要补齐：
 

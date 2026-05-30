@@ -30,14 +30,15 @@ WebArchiver 维持两类明显不同的代码边界：
 
 ## 主线二：主题 frontier 调度
 
-`FrontierRunner.run_next()` 从 `urls`、域名行和 `topic_frontier_states` 直接计算运行时候选投影，选择一个可执行 URL，调用脚本执行，再把事实写回 `frontier_attempts` 和相关 URL/topic counters。调度选择、等待、分组和公平性是进程内计算，不再物化为执行控制表。
+`FrontierRunner.run_next()` 消费进程内 URL id 队列；队列从 `urls`、域名行和 `topic_frontier_states` 的 runtime projection/keyset batches 补充。执行前会在当前 DB session 重新解析 URL id 并重算可执行性，随后调用脚本执行，再把事实写回 `frontier_attempts` 和相关 URL/topic counters。调度选择、等待、分组和公平性是进程内计算，不再物化为执行控制表。
 
 调度审计与学习的当前语义：
 
 - **决策审计**：每次 run-next 的 bounded candidate snapshot 内嵌在 `frontier_attempts.result_json.frontier_decision_audit`，用于复盘为什么选择某个 URL。
+- **运行队列**：`runtime_frontier_queue` 是进程本地内存结构，只保存 URL id、keyset 游标和 inflight id；多进程之间不复用，不承诺跨 worker 去重。
 - **状态边界**：`topic_frontier_states` 只保存 topic score、uncertainty、crawl status、发现来源、计数和 compact metadata；下一次可执行性由运行时投影重新计算。
 - **执行事实**：`frontier_attempts` 是一次选择和执行的事实记录；成功 capture 会同步更新 URL 摘要，并为非 trial capture 写入 `replay_urlkey_capture_index`。
-- **观测边界**：后台维护只做轻量 projection probe 和 generated crawler due scan，不维护内部持久队列或内部告警状态机。
+- **观测边界**：后台维护只做进程内 runtime queue refill 和 generated crawler due scan，不维护内部持久队列或内部告警状态机。
 
 ## 主线三：AI 站点爬虫生成
 

@@ -43,8 +43,8 @@ Phase 1  seed                 (可选 --reset 重置 frontier_* 表)
 
 Phase 2  frontier_loop
   └─ archive_service.run_next_frontier(db)  循环：
-     ├─ 从 URL/domain/topic frontier state 计算 runtime projection
-     ├─ 选择 topic score / priority 排序最高的可执行项
+     ├─ 用 URL/domain/topic frontier state 批量计算 runtime projection 并补充进程内 URL id 队列
+     ├─ 从进程内队列取 URL id，并在当前 session 重新解析可执行项
      ├─ 调 ScriptExecutionService.execute_url 抓页 + 抽链
      └─ UPSERT topic_frontier_states
   └─ 任一终止条件触发后退出：
