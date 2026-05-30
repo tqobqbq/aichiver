@@ -27,7 +27,7 @@ def test_search_calls_service() -> None:
     )
 
 
-def test_search_route_forwards_v2_filters_topic_and_deduplicate() -> None:
+def test_search_route_forwards_metadata_filters_topic_and_deduplicate() -> None:
     db = MagicMock()
     expected = [{"capture_id": 2}]
 
@@ -37,11 +37,6 @@ def test_search_route_forwards_v2_filters_topic_and_deduplicate() -> None:
             capture_kind="get",
             url_contains="example.com",
             url_id=42,
-            script_version="example@v2",
-            language="en-US",
-            readability_status="probably_readable",
-            max_template_noise_ratio=0.25,
-            min_readability_score=100,
             topic="portable-solar",
             deduplicate=True,
             db=db,
@@ -53,11 +48,6 @@ def test_search_route_forwards_v2_filters_topic_and_deduplicate() -> None:
             "capture_kind": "get",
             "url_contains": "example.com",
             "url_id": 42,
-            "script_version": "example@v2",
-            "language": "en-US",
-            "readability_status": "probably_readable",
-            "max_template_noise_ratio": 0.25,
-            "min_readability_score": 100,
         },
         "topic": "portable-solar",
         "deduplicate": True,
@@ -70,11 +60,6 @@ def test_search_route_forwards_v2_filters_topic_and_deduplicate() -> None:
             capture_kind="get",
             url_contains="example.com",
             url_id=42,
-            script_version="example@v2",
-            language="en-US",
-            readability_status="probably_readable",
-            max_template_noise_ratio=0.25,
-            min_readability_score=100,
         ),
         topic="portable-solar",
         deduplicate=True,
@@ -84,8 +69,8 @@ def test_search_route_forwards_v2_filters_topic_and_deduplicate() -> None:
 def test_search_route_can_include_archive_search_facets() -> None:
     db = MagicMock()
     items = [
-        {"capture_id": 1, "capture_kind": "get", "http_status": 200, "matched_fields": ["final_url"], "language": "en-US"},
-        {"capture_id": 2, "capture_kind": "post", "http_status": 404, "matched_fields": ["readable_text"], "language": "zh-Hans"},
+        {"capture_id": 1, "capture_kind": "get", "http_status": 200, "matched_fields": ["final_url"]},
+        {"capture_id": 2, "capture_kind": "post", "http_status": 404, "matched_fields": ["original_url"]},
     ]
 
     with patch("webarchiver.api.routes_search.service.search_captures", return_value=items) as mock_search:
@@ -108,14 +93,9 @@ def test_search_route_can_include_archive_search_facets() -> None:
             ],
             "matched_fields": [
                 {"value": "final_url", "count": 1},
-                {"value": "readable_text", "count": 1},
+                {"value": "original_url", "count": 1},
             ],
-            "search_source": [{"value": "fallback", "count": 2}],
-            "language": [
-                {"value": "en-US", "count": 1},
-                {"value": "zh-Hans", "count": 1},
-            ],
-            "readability_status": [{"value": "unknown", "count": 2}],
+            "search_source": [{"value": "metadata", "count": 2}],
         },
         "facets_metadata": {
             "source": "result_side_bounded_items",

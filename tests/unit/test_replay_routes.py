@@ -21,12 +21,11 @@ from webarchiver.api.routes_replay import (
     replay_temporal_coverage_profile,
     replay_urlkey_index_coverage,
 )
-from webarchiver.db.models import ReplayUrlkeyCaptureIndex, GetCapture, PendingNetworkResponse, PostCapture
+from webarchiver.db.models import ReplayUrlkeyCaptureIndex, GetCapture, PostCapture
 from webarchiver.replay.memento import (
     cdxj_lookup_key_evidence,
     memento_timemap_entry_for_capture,
 )
-from webarchiver.storage.shared import encode_pending_response_body
 
 
 class _FakeReplayQuery:
@@ -1710,9 +1709,6 @@ def test_replay_resource_returns_404_when_resource_not_archived() -> None:
     with patch("webarchiver.api.routes_replay._capture_row", return_value=object()), patch(
         "webarchiver.api.routes_replay._response_capture_for_url",
         return_value=None,
-    ), patch(
-        "webarchiver.api.routes_replay._pending_response_for_parent_capture",
-        return_value=None,
     ):
         response = client.get("/api/replay/get/4/resource?url=https%3A%2F%2Fexample.com%2Fmissing.png")
 
@@ -1778,82 +1774,7 @@ def test_replay_resource_rewrites_html_like_artifact_without_content_type() -> N
     assert b"data-webarchiver-replay-runtime" in response.body
 
 
-def test_replay_resource_serves_parent_scoped_pending_network_response_when_no_committed_capture() -> None:
-    parent_capture = type(
-        "ParentCapture",
-        (),
-        {
-            "id": 4,
-            "final_url": "https://example.com/page",
-            "finished_at": datetime(2026, 5, 11, 9, 30, tzinfo=UTC),
-        },
-    )()
-    pending_response = type(
-        "PendingResponse",
-        (),
-        {
-            "id": 12,
-            "url": "https://cdn.example.com/app.js",
-            "source_capture_kind": "get",
-            "source_capture_id": 4,
-            "content_type": "application/javascript",
-            "headers_json": {"content-type": "application/javascript"},
-            "body_bytes": b"console.log('from-parent-capture')",
-            "used_at": None,
-        },
-    )()
-    db = _FakeReplayDb({PendingNetworkResponse: pending_response})
-
-    with patch("webarchiver.api.routes_replay._capture_row", return_value=parent_capture), patch(
-        "webarchiver.api.routes_replay._response_capture_for_url",
-        return_value=None,
-    ):
-        response = replay_resource("get", 4, "https://cdn.example.com/app.js", db=db)
-
-    assert response.body == b"console.log('from-parent-capture')"
-    assert response.headers["content-type"].startswith("application/javascript")
-    assert pending_response.used_at is None
-
-
-def test_replay_resource_decodes_compressed_parent_scoped_pending_network_response() -> None:
-    parent_capture = type(
-        "ParentCapture",
-        (),
-        {
-            "id": 4,
-            "final_url": "https://example.com/page",
-            "finished_at": datetime(2026, 5, 11, 9, 30, tzinfo=UTC),
-        },
-    )()
-    payload = b"console.log('compressed-pending');" * 200
-    pending_response = type(
-        "PendingResponse",
-        (),
-        {
-            "id": 12,
-            "url": "https://cdn.example.com/app.js",
-            "source_capture_kind": "get",
-            "source_capture_id": 4,
-            "content_type": "application/javascript",
-            "headers_json": {"content-type": "application/javascript"},
-            "body_bytes": encode_pending_response_body(payload, content_type="application/javascript"),
-            "used_at": None,
-        },
-    )()
-    db = _FakeReplayDb({PendingNetworkResponse: pending_response})
-
-    with patch("webarchiver.api.routes_replay._capture_row", return_value=parent_capture), patch(
-        "webarchiver.api.routes_replay._response_capture_for_url",
-        return_value=None,
-    ):
-        response = replay_resource("get", 4, "https://cdn.example.com/app.js", db=db)
-
-    assert response.body == payload
-    assert response.headers["content-type"].startswith("application/javascript")
-    assert pending_response.used_at is None
-
-
-def test_replay_resource_prefers_committed_capture_over_pending_network_response() -> None:
+def test_replay_resource_serves_committed_resource_capture() -> None:
     parent_capture = type(
         "ParentCapture",
         (),
@@ -1874,20 +1795,7 @@ def test_replay_resource_prefers_committed_capture_over_pending_network_response
         },
     )()
     artifact = type("Artifact", (), {"id": 8, "storage_path": "get-artifacts/app.js", "content_type_code": None})()
-    pending_response = type(
-        "PendingResponse",
-        (),
-        {
-            "id": 12,
-            "url": "https://cdn.example.com/app.js",
-            "source_capture_kind": "get",
-            "source_capture_id": 4,
-            "content_type": "application/javascript",
-            "body_bytes": b"console.log('pending')",
-            "used_at": None,
-        },
-    )()
-    db = _FakeReplayDb({PendingNetworkResponse: pending_response})
+    db = MagicMock()
 
     with patch("webarchiver.api.routes_replay._capture_row", return_value=parent_capture), patch(
         "webarchiver.api.routes_replay._response_capture_for_url",
@@ -1899,54 +1807,11 @@ def test_replay_resource_prefers_committed_capture_over_pending_network_response
         response = replay_resource("get", 4, "https://cdn.example.com/app.js", db=db)
 
     assert response.body == b"console.log('committed')"
-    assert pending_response.used_at is None
 
 
-def test_replay_resource_rewrites_parent_scoped_pending_html_response() -> None:
+def test_replay_resource_returns_404_without_committed_resource_capture() -> None:
     parent_capture = type("ParentCapture", (), {"id": 4, "finished_at": datetime(2026, 5, 11, 9, 30, tzinfo=UTC)})()
-    pending_response = type(
-        "PendingResponse",
-        (),
-        {
-            "id": 12,
-            "url": "https://example.com/fragment",
-            "source_capture_kind": "get",
-            "source_capture_id": 4,
-            "content_type": "text/html; charset=utf-8",
-            "headers_json": {"content-type": "text/html; charset=utf-8"},
-            "body_bytes": b'<html><head></head><body><img src="/logo.png"></body></html>',
-            "used_at": None,
-        },
-    )()
-    db = _FakeReplayDb({PendingNetworkResponse: pending_response})
-
-    with patch("webarchiver.api.routes_replay._capture_row", return_value=parent_capture), patch(
-        "webarchiver.api.routes_replay._response_capture_for_url",
-        return_value=None,
-    ):
-        response = replay_resource("get", 4, "https://example.com/fragment", db=db)
-
-    assert b"/api/replay/get/4/resource?url=https%3A%2F%2Fexample.com%2Flogo.png" in response.body
-    assert b"data-webarchiver-replay-runtime" in response.body
-    assert pending_response.used_at is None
-
-
-def test_replay_resource_ignores_pending_response_from_different_parent_capture() -> None:
-    parent_capture = type("ParentCapture", (), {"id": 4, "finished_at": datetime(2026, 5, 11, 9, 30, tzinfo=UTC)})()
-    pending_response = type(
-        "PendingResponse",
-        (),
-        {
-            "id": 12,
-            "url": "https://cdn.example.com/app.js",
-            "source_capture_kind": "get",
-            "source_capture_id": 99,
-            "content_type": "application/javascript",
-            "body_bytes": b"console.log('wrong-parent')",
-            "used_at": None,
-        },
-    )()
-    db = _FakeReplayDb({PendingNetworkResponse: pending_response})
+    db = MagicMock()
 
     with patch("webarchiver.api.routes_replay._capture_row", return_value=parent_capture), patch(
         "webarchiver.api.routes_replay._response_capture_for_url",
@@ -1959,7 +1824,6 @@ def test_replay_resource_ignores_pending_response_from_different_parent_capture(
 
     assert response.status_code == 404
     assert response.detail == "replay resource not archived"
-    assert pending_response.used_at is None
 
 
 def test_replay_resource_lookup_is_scoped_to_parent_capture_datetime() -> None:

@@ -10,7 +10,7 @@ def test_index_serves_operator_console_shell() -> None:
 
     assert response.status_code == 200
     assert "WebArchiver Operations" in response.text
-    assert "Search Index" in response.text
+    assert "Search Metadata" in response.text
     assert "Route Packages" in response.text
     assert "Crawl Control" in response.text
     assert "Proxy Manager" in response.text
@@ -25,7 +25,7 @@ def test_index_serves_operator_console_shell() -> None:
     assert 'id="archive-search-form"' in response.text
     assert 'id="table-browser-form"' in response.text
     assert 'id="render-frame"' in response.text
-    assert 'id="search-index-status"' in response.text
+    assert 'id="search-metadata-status"' in response.text
     assert 'id="route-package-status"' in response.text
     assert "Script-driven crawler scaffold" not in response.text
     assert "Initial scaffold" not in response.text
@@ -56,13 +56,13 @@ def test_static_app_script_is_served_and_targets_operational_apis() -> None:
     assert "render-frame" in response.text
     assert "render-first-capture" in response.text
     assert "recent-capture-list" in response.text
-    assert "index_document_count" in response.text
-    assert "unindexed_capture_count" in response.text
+    assert "metadata_search_visible" in response.text
+    assert "content_search_enabled" in response.text
     assert "active_route_package_count" in response.text
     assert "route_package_trial_runs" in response.text
     assert "Package ${row.package_id}" in response.text
     assert "summary.reasons" in response.text
     assert "blockers" not in response.text
-    assert "search-index-status" in response.text
+    assert "search-metadata-status" in response.text
     assert "route-package-status" in response.text
     assert "UI scaffold ready" not in response.text

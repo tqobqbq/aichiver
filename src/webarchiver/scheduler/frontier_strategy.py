@@ -113,12 +113,6 @@ DEFAULT_FRONTIER_STRATEGY = FrontierStrategyDescriptor(
             "mean_structured_field_count",
             "saved_identity_evidence_hit_rate",
             "mean_saved_identity_digest_count",
-            "search_index_hit_rate",
-            "mean_search_index_document_count",
-            "readable_search_index_hit_rate",
-            "mean_readable_search_index_document_count",
-            "low_noise_search_index_hit_rate",
-            "mean_low_noise_search_index_document_count",
         ],
         "auto_activation": False,
     },
@@ -153,12 +147,6 @@ _ALLOWED_EVALUATION_METRICS = {
     "mean_structured_field_count",
     "saved_identity_evidence_hit_rate",
     "mean_saved_identity_digest_count",
-    "search_index_hit_rate",
-    "mean_search_index_document_count",
-    "readable_search_index_hit_rate",
-    "mean_readable_search_index_document_count",
-    "low_noise_search_index_hit_rate",
-    "mean_low_noise_search_index_document_count",
 }
 
 _ALLOWED_RANKING_FACTORS = set(DEFAULT_FRONTIER_STRATEGY.ranking_factors)

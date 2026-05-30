@@ -18,7 +18,9 @@ def test_architecture_describes_platform_kernel_and_script_packages() -> None:
     assert "benchmark_score_summary" in architecture
     assert "duplicate-canonical-url" in architecture
     assert "storage_lifecycle.py" in architecture
-    assert "capture_search_documents" in architecture
+    assert "搜索只覆盖 URL、状态和 capture 元数据" in architecture
+    assert "不跨请求、跨 worker 暂存响应体" in architecture
+    assert "ReplayUrlkeyCaptureIndex" in architecture
     assert "replay_qa" in architecture
     assert "用户已明确决定不提供" in architecture
     assert "只保留内部 capture manifest、dependency index、render/replay 与 payload reuse 证据" in architecture

@@ -81,12 +81,6 @@ def test_frontier_strategy_descriptor_includes_evaluation_policy_for_audit() -> 
             "mean_structured_field_count",
             "saved_identity_evidence_hit_rate",
             "mean_saved_identity_digest_count",
-            "search_index_hit_rate",
-            "mean_search_index_document_count",
-            "readable_search_index_hit_rate",
-            "mean_readable_search_index_document_count",
-            "low_noise_search_index_hit_rate",
-            "mean_low_noise_search_index_document_count",
         ],
         "auto_activation": False,
     }

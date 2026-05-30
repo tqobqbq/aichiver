@@ -15,7 +15,6 @@ from webarchiver.application.script_execution import (
 from webarchiver.capture.proxy_context import use_capture_proxy
 from webarchiver.db.bootstrap import create_tables, ensure_codebooks, ensure_seed_script_registration
 from webarchiver.db.models import CrawlProxy, Artifact, GetCapture, PostCapture
-from webarchiver.application.payload_digest_index import upsert_capture_payload_digest_index
 from webarchiver.extract.readable_text import READABLE_TEXT_EXTRACTION_DESCRIPTOR, readability_signal
 from webarchiver.replay.urlkey_index import upsert_replay_urlkey_capture_index
 from webarchiver.settings import get_settings
@@ -115,7 +114,6 @@ class ArchiveService:
                 "trial_run_id": result.trial_run_id,
             }
         upsert_replay_urlkey_capture_index(db, capture_kind=str(result.capture_kind), capture_id=int(result.capture_id))
-        upsert_capture_payload_digest_index(db, capture_kind=str(result.capture_kind), capture_id=int(result.capture_id))
         return _capture_result_payload(url, result)
 
     def capture_url_with_script(
@@ -129,7 +127,6 @@ class ArchiveService:
     ) -> dict[str, object]:
         result = self.script_execution.execute_with_script(db, url=url, script_id=script_id, use_worker=use_worker)
         upsert_replay_urlkey_capture_index(db, capture_kind=str(result.capture_kind), capture_id=int(result.capture_id))
-        upsert_capture_payload_digest_index(db, capture_kind=str(result.capture_kind), capture_id=int(result.capture_id))
         payload = _capture_result_payload(url, result)
         if include_readability_signal:
             readable_text_extraction = _capture_readable_text_extraction(

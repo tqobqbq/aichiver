@@ -4,11 +4,9 @@ from datetime import UTC, datetime
 from typing import cast
 from urllib.parse import urlsplit
 
-from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.orm import Session
 
 from webarchiver.db.models import Artifact, ContentTypeCode, GetCapture, PostCapture, TopicFrontierState, Url
-from webarchiver.application.payload_digest_index import payload_digest_index_reference_matches
 from webarchiver.replay.export import build_dependency_index
 from webarchiver.replay.memento import memento_descriptor_for_capture
 from webarchiver.storage.factory import build_artifact_storage
@@ -17,49 +15,6 @@ MANIFEST_VERSION = "2026-05-11.1"
 EXPORT_PACKAGE_VERSION = "2026-05-12.2"
 REPLAY_QA_VERSION = "2026-05-12.1"
 PAYLOAD_REUSE_TOP_DUPLICATE_LIMIT = 10
-PAYLOAD_DIGEST_INDEX_TOP_SHARD_LIMIT = 10
-
-
-def capture_payload_digest_index_key(
-    *,
-    payload_digest: str,
-    content_length: int,
-    content_type: str | None = None,
-    shard_count: int = 1024,
-) -> dict[str, object]:
-    digest = _normalize_xxh3_128_payload_digest(payload_digest)
-    if isinstance(content_length, bool) or content_length < 0:
-        raise ValueError("content_length must be >= 0")
-    if isinstance(shard_count, bool) or shard_count < 1:
-        raise ValueError("shard_count must be >= 1")
-
-    digest_prefix = _payload_digest_hex(digest)[:16]
-    shard_id = int(digest_prefix, 16) % shard_count
-    bucket_bytes = _power_of_two_bucket_bytes(content_length)
-    bucket_label = _byte_bucket_label(bucket_bytes)
-    content_type_bucket = _content_type_bucket(content_type)
-
-    return {
-        "profile": "capture-payload-digest-index-key-v1",
-        "digest_algorithm": digest.split(":", 1)[0],
-        "payload_digest": digest,
-        "digest_prefix": digest_prefix,
-        "shard_count": shard_count,
-        "shard_id": shard_id,
-        "content_length": content_length,
-        "content_length_bucket_bytes": bucket_bytes,
-        "content_length_bucket": bucket_label,
-        "content_type_bucket": content_type_bucket,
-        "index_key": f"shard={shard_id:04d}|digest={digest_prefix}|len={bucket_label}|type={content_type_bucket}",
-        "raw_url_persisted": False,
-        "payload_persisted": False,
-        "limitations": [
-            "diagnostic_index_key_only",
-            "not_runtime_lookup",
-            "not_payload_integrity_verification",
-            "not_access_control_decision",
-        ],
-    }
 
 
 def capture_revisit_candidate_profile(
@@ -94,39 +49,14 @@ def capture_revisit_candidate_profile(
     limitations = _capture_revisit_limitations()
     references: list[dict[str, object]] = []
     if current_capture_time is not None:
-        indexed_references = None
-        payload_digest = _artifact_payload_digest(artifact)
-        content_length = int(getattr(artifact, "size_bytes", 0) or 0)
-        if payload_digest is not None and content_length >= 0:
-            try:
-                indexed_references = [
-                    match.as_reference()
-                    for match in payload_digest_index_reference_matches(
-                        db,
-                        payload_digest=payload_digest,
-                        content_length=content_length,
-                        capture_kind=capture_kind,
-                        capture_id=capture_id,
-                        require_earlier_than=current_capture_time,
-                        limit=bounded_limit,
-                    )
-                ]
-            except SQLAlchemyError:
-                db.rollback()
-                limitations.extend(["payload_digest_index_unavailable", "artifact_table_scan_fallback"])
-        if indexed_references:
-            references = indexed_references
-            source = "capture_payload_digest_index"
-            limitations = ["persisted_payload_digest_index_metadata_only", *_capture_revisit_limitations()]
-        else:
-            references = _capture_revisit_reference_matches(
-                db,
-                capture_kind=capture_kind,
-                capture_id=capture_id,
-                artifact=artifact,
-                limit=bounded_limit,
-                require_earlier_than=current_capture_time,
-            )
+        references = _capture_revisit_reference_matches(
+            db,
+            capture_kind=capture_kind,
+            capture_id=capture_id,
+            artifact=artifact,
+            limit=bounded_limit,
+            require_earlier_than=current_capture_time,
+        )
     status = "revisit_candidate" if references else "unique_payload"
     return _capture_revisit_profile_payload(
         status=status,
@@ -135,55 +65,6 @@ def capture_revisit_candidate_profile(
         references=references,
         limitations=limitations,
     )
-
-
-def _normalize_xxh3_128_payload_digest(payload_digest: str) -> str:
-    if not isinstance(payload_digest, str):
-        raise ValueError("payload_digest must be an xxh3-128 digest")
-    digest = payload_digest.strip().lower()
-    if digest.startswith("xxh3-128:"):
-        digest_hex = digest.removeprefix("xxh3-128:")
-        prefix = "xxh3-128"
-    elif digest.startswith("sha256:"):
-        digest_hex = digest.removeprefix("sha256:")
-        prefix = "sha256"
-    else:
-        digest_hex = digest
-        prefix = "xxh3-128" if len(digest_hex) == 32 else "sha256" if len(digest_hex) == 64 else ""
-    if len(digest_hex) not in {32, 64} or any(char not in "0123456789abcdef" for char in digest_hex):
-        raise ValueError("payload_digest must be an xxh3-128 or sha256 digest")
-    if prefix == "sha256" and len(digest_hex) != 64:
-        raise ValueError("payload_digest must be an xxh3-128 or sha256 digest")
-    if prefix == "xxh3-128" and len(digest_hex) != 32:
-        raise ValueError("payload_digest must be an xxh3-128 or sha256 digest")
-    return f"{prefix}:{digest_hex}"
-
-
-def _payload_digest_hex(payload_digest: str) -> str:
-    return payload_digest.split(":", 1)[1] if ":" in payload_digest else payload_digest
-
-
-def _power_of_two_bucket_bytes(byte_count: int) -> int:
-    if byte_count == 0:
-        return 0
-    return 1 << (byte_count - 1).bit_length()
-
-
-def _byte_bucket_label(byte_count: int) -> str:
-    if byte_count == 0:
-        return "0B"
-    if byte_count % (1024**2) == 0:
-        return f"{byte_count // (1024**2)}MiB"
-    if byte_count % 1024 == 0:
-        return f"{byte_count // 1024}KiB"
-    return f"{byte_count}B"
-
-
-def _content_type_bucket(content_type: str | None) -> str:
-    if not content_type:
-        return "unknown"
-    media_type = content_type.split(";", 1)[0].strip().lower()
-    return media_type or "unknown"
 
 
 def _capture_response_artifact(

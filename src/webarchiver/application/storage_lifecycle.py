@@ -9,10 +9,7 @@ from typing import Protocol
 
 from sqlalchemy.orm import Session
 
-from webarchiver.db.models import (
-    Artifact,
-    PendingNetworkResponse,
-)
+from webarchiver.db.models import Artifact
 from webarchiver.storage.factory import build_artifact_storage
 
 
@@ -343,7 +340,6 @@ def repair_missing_artifact_storage_references(
             "bounded_missing_reference_repair_executor",
             "repairs_only_from_existing_duplicate_payload_object",
             "source_payload_digest_verified_before_write",
-            "pending_response_references_not_repaired",
             "not_general_restore_from_backup",
             "not_replica_quorum_repair",
             "not_storage_inventory_reader",
@@ -372,10 +368,6 @@ def _referenced_artifact_storage_keys(db: Session) -> set[str]:
             storage_path = getattr(row, "storage_path", None)
             if isinstance(storage_path, str) and storage_path.strip():
                 keys.add(storage_path.strip())
-    for row in _pending_response_body_rows(db):
-        storage_path = getattr(row, "body_storage_path", None)
-        if isinstance(storage_path, str) and storage_path.strip():
-            keys.add(storage_path.strip())
     return keys
 
 
@@ -461,10 +453,6 @@ def _active_artifact_rows(db: Session, model: type) -> list[object]:
 
 def _artifact_rows(db: Session, model: type) -> list[object]:
     return db.query(model).all()
-
-
-def _pending_response_body_rows(db: Session) -> list[object]:
-    return db.query(PendingNetworkResponse).all()
 
 
 def _artifact_created_at_by_storage_key(db: Session) -> dict[str, datetime]:

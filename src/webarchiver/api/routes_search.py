@@ -14,11 +14,6 @@ _ROUTE_FILTER_FIELDS = (
     "capture_kind",
     "url_contains",
     "url_id",
-    "script_version",
-    "language",
-    "readability_status",
-    "max_template_noise_ratio",
-    "min_readability_score",
 )
 
 
@@ -28,11 +23,6 @@ def search(
     capture_kind: str | None = None,
     url_contains: str | None = None,
     url_id: int | None = None,
-    script_version: str | None = None,
-    language: str | None = None,
-    readability_status: str | None = None,
-    max_template_noise_ratio: float | None = None,
-    min_readability_score: float | None = None,
     topic: str | None = None,
     deduplicate: bool = False,
     include_facets: bool = False,
@@ -43,11 +33,6 @@ def search(
         capture_kind=capture_kind,
         url_contains=url_contains,
         url_id=url_id,
-        script_version=script_version,
-        language=language,
-        readability_status=readability_status,
-        max_template_noise_ratio=max_template_noise_ratio,
-        min_readability_score=min_readability_score,
     )
     items = service.search_captures(
         db,

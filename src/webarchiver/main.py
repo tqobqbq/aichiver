@@ -27,7 +27,6 @@ from webarchiver.application.storage_lifecycle import (
 from webarchiver.application.work_queue_lifecycle import issue_claim_token
 from webarchiver.db.session import SessionLocal
 from webarchiver.application.readiness import build_ai_provider_status, build_readiness_snapshot
-from webarchiver.search.indexing import rebuild_search_documents
 from webarchiver.settings import get_settings
 
 _SENSITIVE_KEY_MARKERS = ("api_key", "secret", "token", "password")
@@ -253,12 +252,6 @@ def build_parser() -> argparse.ArgumentParser:
     storage_audit_parser.add_argument("--limit", type=int, default=100)
     storage_audit_parser.add_argument("--delete", action="store_true")
     storage_audit_parser.add_argument("--min-age-seconds", type=int, default=0)
-    search_index_parser = subparsers.add_parser(
-        "search-reindex",
-        help="Rebuild search documents from stored captures and generated useful payloads",
-    )
-    search_index_parser.add_argument("--limit", type=int, default=500, help="Maximum rows per document kind to index")
-
     artifact_missing_reference_repair_parser = subparsers.add_parser(
         "artifact-storage-missing-reference-repair",
         help="Repair missing artifact objects from an existing duplicate content-addressed source object",
@@ -908,19 +901,6 @@ def main() -> None:
             db.close()
         print(json.dumps(result, indent=2, sort_keys=True))
         return
-    if args.command == "search-reindex":
-        db = SessionLocal()
-        try:
-            result = rebuild_search_documents(db, limit=args.limit)
-            _commit_session(db)
-        except Exception:
-            _rollback_session(db)
-            raise
-        finally:
-            db.close()
-        print(json.dumps(result, indent=2, sort_keys=True))
-        return
-
     if args.command == "artifact-storage-missing-reference-repair":
         db = SessionLocal()
         try:

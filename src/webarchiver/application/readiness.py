@@ -10,7 +10,6 @@ from sqlalchemy.orm import Session
 from webarchiver.ai.codex_config import CodexAIConfig, CodexAIConfigError, resolve_codex_ai_config
 from webarchiver.application.frontier import FrontierRunner
 from webarchiver.db.models import (
-    CaptureSearchDocument,
     CrawlerScript,
     DomainRoutePackage,
     FrontierReadyQueue,
@@ -35,7 +34,6 @@ _PLACEHOLDER_SECRET_KEYS = {
     DEFAULT_SECRET_KEY,
     "replace-with-at-least-32-random-characters",
 }
-_EXPECTED_SCHEMA_HEAD = "0099_add_capture_search_document_search_vector"
 
 
 def _is_production_secret_configured(settings: Settings) -> bool:
@@ -55,7 +53,7 @@ def _compute_readiness_summary(
         "governance_trial_surface_available",
         "governance_active_selection_visible",
         "route_package_selection_visible",
-        "search_index_visible",
+        "metadata_search_visible",
         "ai_provider_configured",
         "production_secret_configured",
         "phase2_attachment_points_documented",
@@ -69,7 +67,7 @@ def _compute_readiness_summary(
         "governance_trial_surface_available": "trial evidence is not visible",
         "governance_active_selection_visible": "active script selection is not visible",
         "route_package_selection_visible": "route package selection is not visible",
-        "search_index_visible": "search index visibility is unavailable",
+        "metadata_search_visible": "metadata search visibility is unavailable",
         "ai_provider_configured": "AI provider configuration is unavailable",
         "production_secret_configured": "production secret key is not configured",
     }
@@ -108,7 +106,7 @@ def _compute_readiness_summary(
         "trial evidence is visible",
         "active scripts are visible through stable governance state",
         "route package selection is visible",
-        "search index visibility is available",
+        "metadata search is available",
     ]
     if checks["ai_provider_configured"]:
         ready_reasons.append("AI provider configuration is available")
@@ -156,42 +154,21 @@ def build_ai_provider_status(
 
 
 def _build_search_readiness(db: Session) -> dict[str, object]:
-    try:
-        capture_count = (
-            db.query(GetCapture).filter(GetCapture.is_deleted.is_(False)).count()
-            + db.query(PostCapture).filter(PostCapture.is_deleted.is_(False)).count()
-        )
-        index_document_count = db.query(CaptureSearchDocument).count()
-    except Exception as exc:
-        rollback = getattr(db, "rollback", None)
-        if callable(rollback):
-            rollback()
-        return {
-            "capture_count": None,
-            "index_document_count": None,
-            "unindexed_capture_count": None,
-            "index_visible": False,
-            "ranking_visible": False,
-            "schema": {
-                "status": "drift",
-                "expected_head": _EXPECTED_SCHEMA_HEAD,
-                "action": "make local-migrate",
-                "error_kind": type(exc).__name__,
-                "error": _compact_error_message(exc),
-            },
-        }
+    capture_count = (
+        db.query(GetCapture).filter(GetCapture.is_deleted.is_(False)).count()
+        + db.query(PostCapture).filter(PostCapture.is_deleted.is_(False)).count()
+    )
     return {
         "capture_count": capture_count,
-        "index_document_count": index_document_count,
-        "unindexed_capture_count": max(capture_count - index_document_count, 0),
-        "index_visible": True,
+        "metadata_search_visible": True,
+        "content_search_enabled": False,
         "ranking_visible": True,
+        "limitations": [
+            "metadata_only_search",
+            "content_body_search_disabled",
+            "no_persisted_search_document_index",
+        ],
     }
-
-
-def _compact_error_message(exc: Exception) -> str:
-    text = str(exc).strip().splitlines()[0] if str(exc).strip() else type(exc).__name__
-    return text[:240]
 
 
 def _stale_claimed_ready_queue_count(db: Session, *, now: datetime) -> int:
@@ -333,7 +310,7 @@ def build_readiness_snapshot(db: Session, *, settings: Settings | None = None) -
         "governance_trial_surface_available": governance["trial_surface_available"],
         "governance_active_selection_visible": governance["active_selection_visible"],
         "route_package_selection_visible": governance["route_package_selection_visible"],
-        "search_index_visible": search["index_visible"],
+        "metadata_search_visible": search["metadata_search_visible"],
         "ai_provider_configured": ai_provider["status"] == "configured"
         and bool(ai_provider["api_key_configured"]),
         "production_secret_configured": _is_production_secret_configured(settings),

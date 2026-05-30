@@ -3,36 +3,7 @@ from unittest.mock import ANY, MagicMock, patch
 from fastapi.testclient import TestClient
 
 from webarchiver.api.app import create_app
-from webarchiver.api.routes_captures import capture_dependency_index, capture_manifest, execute_capture, export_capture_package, export_capture_revisit_candidate_profile, get_capture, list_captures, payload_digest_index_key, render_capture
-
-
-def test_payload_digest_index_key_route_returns_compact_key_descriptor() -> None:
-    expected = {"profile": "capture-payload-digest-index-key-v1"}
-
-    with patch("webarchiver.api.routes_captures.capture_payload_digest_index_key", return_value=expected) as mock_key:
-        result = payload_digest_index_key(
-            payload_digest="sha256:" + "a" * 64,
-            content_length=65_537,
-            content_type="text/html",
-            shard_count=1024,
-        )
-
-    assert result == expected
-    mock_key.assert_called_once_with(
-        payload_digest="sha256:" + "a" * 64,
-        content_length=65_537,
-        content_type="text/html",
-        shard_count=1024,
-    )
-
-
-
-
-
-
-
-
-
+from webarchiver.api.routes_captures import capture_dependency_index, capture_manifest, execute_capture, export_capture_package, export_capture_revisit_candidate_profile, get_capture, list_captures, render_capture
 
 def test_revisit_candidate_profile_route_returns_compact_capture_profile() -> None:
     db = MagicMock()

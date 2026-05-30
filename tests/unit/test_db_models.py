@@ -173,36 +173,6 @@ def test_artifact_packfile_tables() -> None:
     assert any(constraint.name == "uq_artifacts_size_hash" for constraint in artifact_table.constraints)
 
 
-def test_pending_network_response_external_body_metadata_columns_and_indexes() -> None:
-    table = Base.metadata.tables["pending_network_responses"]
-
-    assert {
-        "body_storage_backend",
-        "body_storage_path",
-        "body_digest",
-        "body_compression_codec",
-        "body_uncompressed_size",
-        "body_compressed_size",
-        "body_storage_json",
-    }.issubset({column.name for column in table.c})
-    assert table.c.body_bytes.nullable is False
-    assert table.c.body_storage_backend.nullable is True
-    assert table.c.body_storage_path.nullable is True
-    assert table.c.body_digest.nullable is True
-    assert table.c.body_uncompressed_size.nullable is True
-    assert table.c.body_compressed_size.nullable is True
-    assert any(
-        index.name == "ix_pending_network_responses_body_digest"
-        and [column.name for column in index.columns] == ["body_digest"]
-        for index in table.indexes
-    )
-    assert any(
-        index.name == "ix_pending_network_responses_body_storage_path"
-        and [column.name for column in index.columns] == ["body_storage_backend", "body_storage_path"]
-        for index in table.indexes
-    )
-
-
 def test_frontier_worker_lease_table_columns_and_indexes() -> None:
     table = Base.metadata.tables["frontier_worker_leases"]
 
@@ -578,50 +548,6 @@ def test_replay_urlkey_capture_index_table_columns_and_indexes() -> None:
     )
 
 
-def test_capture_payload_digest_index_table_columns_and_indexes() -> None:
-    table = Base.metadata.tables["capture_payload_digest_index"]
-
-    assert {
-        "payload_digest",
-        "digest_prefix",
-        "shard_id",
-        "content_length",
-        "content_length_bucket_bytes",
-        "content_type_code",
-        "capture_kind",
-        "capture_id",
-        "artifact_id",
-        "captured_at",
-        "created_at",
-        "updated_at",
-    }.issubset({column.name for column in table.c})
-    assert table.c.payload_digest.nullable is False
-    assert table.c.digest_prefix.nullable is False
-    assert table.c.shard_id.nullable is False
-    assert table.c.content_length.nullable is False
-    assert table.c.content_length_bucket_bytes.nullable is False
-    assert table.c.capture_kind.nullable is False
-    assert table.c.capture_id.nullable is False
-    assert table.c.artifact_id.nullable is False
-    assert table.c.captured_at.nullable is False
-    assert any(
-        constraint.name == "uq_capture_payload_digest_index_capture"
-        and {column.name for column in constraint.columns} == {"capture_kind", "capture_id"}
-        for constraint in table.constraints
-    )
-    assert any(
-        index.name == "ix_capture_payload_digest_index_lookup"
-        and [column.name for column in index.columns]
-        == ["digest_prefix", "payload_digest", "content_length", "captured_at", "capture_kind", "capture_id"]
-        for index in table.indexes
-    )
-    assert any(
-        index.name == "ix_capture_payload_digest_index_shard"
-        and [column.name for column in index.columns] == ["shard_id", "digest_prefix", "captured_at"]
-        for index in table.indexes
-    )
-
-
 def test_topic_learning_loop_table_columns() -> None:
     scorer = Base.metadata.tables["topic_scorer_versions"]
     assert {
@@ -829,10 +755,10 @@ def test_alembic_revision_graph_is_squashed_to_final_schema_head() -> None:
     config.set_main_option("path_separator", "os")
     script = ScriptDirectory.from_config(config)
     heads = script.get_heads()
-    final_revision = script.get_revision("0099_add_capture_search_document_search_vector")
+    final_revision = script.get_revision("0099_final_schema")
 
-    assert migration_files == ["0099_add_capture_search_document_search_vector.py"]
-    assert heads == ["0099_add_capture_search_document_search_vector"]
+    assert migration_files == ["0099_final_schema.py"]
+    assert heads == ["0099_final_schema"]
     assert final_revision is not None
     assert final_revision.down_revision is None
 
@@ -880,28 +806,6 @@ def test_frontier_ready_queue_indexes_support_shard_ready_claims_and_url_sync() 
         "ix_frontier_ready_queue_state",
         "ix_frontier_ready_queue_apex",
     }.issubset({item.name for item in (*table.indexes, *table.constraints)})
-
-
-def test_capture_search_documents_table_exposes_index_columns() -> None:
-    table = Base.metadata.tables["capture_search_documents"]
-    columns = set(table.columns.keys())
-
-    assert {
-        "id",
-        "capture_kind",
-        "capture_id",
-        "url_id",
-        "final_url",
-        "original_url",
-        "http_status",
-        "captured_at",
-        "document",
-        "indexed_fields_json",
-        "content_hash",
-        "search_vector",
-        "created_at",
-        "updated_at",
-    }.issubset(columns)
 
 
 def test_crawl_jobs_table_exposes_frontier_run_control_columns() -> None:

@@ -116,7 +116,7 @@ class BaselineCrawlerScript:
         db = SessionLocal()
         try:
             ctx = ScriptContext(db=db, script_id=script_id)
-            capture_result = self._consume_pending_response_as_capture(ctx, url) or self.capture_transport(url)
+            capture_result = self.capture_transport(url)
             url_row = ctx.get_or_create_url(url, method_name="get")
             response_bytes = capture_result.raw_bytes or (capture_result.html or capture_result.text_content or "").encode("utf-8")
             artifact = ctx.store_artifact(response_bytes, capture_result.content_type)
@@ -161,39 +161,6 @@ class BaselineCrawlerScript:
             }
         finally:
             db.close()
-
-    def _consume_pending_response_as_capture(self, ctx: ScriptContext, url: str) -> CaptureResult | None:
-        pending = ctx.consume_pending_network_response(url, method_name="get")
-        if pending is None:
-            return None
-        body = pending.body_bytes
-        content_type = pending.content_type or "application/octet-stream"
-        text_content = self._decode_pending_body(body, content_type)
-        html = text_content if "html" in content_type.lower() else None
-        return CaptureResult(
-            request_url=url,
-            final_url=getattr(pending, "url", None) or url,
-            status_code=pending.status_code,
-            content_type=content_type,
-            html=html,
-            raw_bytes=body,
-            text_content=text_content,
-            metadata={
-                "headers": pending.headers_json or {},
-                "transport": "playwright_pending_network_response",
-                "source_capture_kind": getattr(pending, "source_capture_kind", None),
-                "source_capture_id": getattr(pending, "source_capture_id", None),
-            },
-        )
-
-    def _decode_pending_body(self, body: bytes, content_type: str) -> str | None:
-        lowered = content_type.lower()
-        if not any(marker in lowered for marker in ("text/", "json", "javascript", "xml", "html")):
-            return None
-        try:
-            return body.decode("utf-8")
-        except UnicodeDecodeError:
-            return body.decode("utf-8", errors="replace")
 
     def analyze_html(self, script_id: int, capture_kind: str, capture_id: int) -> dict:
         _ = script_id
@@ -478,8 +445,6 @@ class BaselineCrawlerScript:
     def _record_network_discovered_urls(self, ctx: ScriptContext, capture_result, *, source_capture_id: int | None = None) -> list[dict[str, object]]:
         metadata = getattr(capture_result, "metadata", None)
         raw_urls = metadata.get("route_discovered_urls", []) if isinstance(metadata, dict) else []
-        raw_bodies = metadata.get("route_response_bodies", []) if isinstance(metadata, dict) else []
-        body_by_url = {item.get("url"): item for item in raw_bodies if isinstance(item, dict)}
         discovered: list[dict[str, object]] = []
         seen: set[str] = set()
         for raw_url in raw_urls:
@@ -512,20 +477,6 @@ class BaselineCrawlerScript:
                     discovery_depth=1,
                     discovery_source_capture_kind="get",
                     discovery_source_capture_id=source_capture_id,
-                )
-            body_item = body_by_url.get(url)
-            body = body_item.get("body") if isinstance(body_item, dict) else None
-            if isinstance(body, bytes) and source_capture_id is not None and hasattr(ctx, "store_pending_network_response"):
-                ctx.store_pending_network_response(
-                    url_id=url_row.id,
-                    url=url,
-                    method_name="get",
-                    body=body,
-                    content_type=body_item.get("content_type") if isinstance(body_item.get("content_type"), str) else None,
-                    status_code=body_item.get("status_code") if isinstance(body_item.get("status_code"), int) else None,
-                    headers=body_item.get("headers") if isinstance(body_item.get("headers"), dict) else None,
-                    source_capture_kind="get",
-                    source_capture_id=source_capture_id,
                 )
         return discovered
 

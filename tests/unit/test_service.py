@@ -58,15 +58,11 @@ def test_capture_url_uses_script_execution() -> None:
     service.script_execution = MagicMock()
     service.script_execution.execute_url.return_value = execution_result
 
-    with (
-        patch("webarchiver.application.archive_service.upsert_replay_urlkey_capture_index") as mock_replay_index,
-        patch("webarchiver.application.archive_service.upsert_capture_payload_digest_index") as mock_payload_index,
-    ):
+    with patch("webarchiver.application.archive_service.upsert_replay_urlkey_capture_index") as mock_replay_index:
         result = service.capture_url(db, url="https://example.com")
 
     service.script_execution.execute_url.assert_called_once_with(db, url="https://example.com")
     mock_replay_index.assert_called_once_with(db, capture_kind="get", capture_id=12)
-    mock_payload_index.assert_called_once_with(db, capture_kind="get", capture_id=12)
     assert result == {
         "url": "https://example.com",
         "script_path": "/tmp/script.py",
@@ -122,10 +118,7 @@ def test_capture_url_with_script_uses_script_execution() -> None:
     service.script_execution = MagicMock()
     service.script_execution.execute_with_script.return_value = execution_result
 
-    with (
-        patch("webarchiver.application.archive_service.upsert_replay_urlkey_capture_index") as mock_replay_index,
-        patch("webarchiver.application.archive_service.upsert_capture_payload_digest_index") as mock_payload_index,
-    ):
+    with patch("webarchiver.application.archive_service.upsert_replay_urlkey_capture_index") as mock_replay_index:
         result = service.capture_url_with_script(db, url="https://example.com", script_id=9)
 
     service.script_execution.execute_with_script.assert_called_once_with(
@@ -135,7 +128,6 @@ def test_capture_url_with_script_uses_script_execution() -> None:
         use_worker=False,
     )
     mock_replay_index.assert_called_once_with(db, capture_kind="post", capture_id=15)
-    mock_payload_index.assert_called_once_with(db, capture_kind="post", capture_id=15)
     assert result == {
         "url": "https://example.com",
         "script_path": "/tmp/script.py",

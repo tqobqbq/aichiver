@@ -148,13 +148,6 @@ def test_parser_includes_storage_audit_command() -> None:
 
 
 
-def test_parser_includes_search_reindex_command() -> None:
-    parser = build_parser()
-
-    args = parser.parse_args(["search-reindex", "--limit", "25"])
-
-    assert args.command == "search-reindex"
-    assert args.limit == 25
 
 
 
@@ -957,24 +950,6 @@ def test_main_storage_audit_prints_report_and_closes_session(capsys) -> None:
 
 
 
-def test_main_search_reindex_runs_rebuild_and_closes_session(capsys) -> None:
-    db = MagicMock()
-    session_factory = MagicMock(return_value=db)
-    report = {"indexed_count": 3, "limit": 25}
-
-    with patch.object(sys, "argv", ["webarchiver", "search-reindex", "--limit", "25"]), patch(
-        "webarchiver.main.SessionLocal",
-        session_factory,
-    ), patch("webarchiver.main.rebuild_search_documents", return_value=report) as rebuild_index:
-        main()
-
-    session_factory.assert_called_once_with()
-    rebuild_index.assert_called_once_with(db, limit=25)
-    db.commit.assert_called_once_with()
-    db.rollback.assert_not_called()
-    db.close.assert_called_once_with()
-    output = capsys.readouterr().out
-    assert '"indexed_count": 3' in output
 
 
 
@@ -1493,8 +1468,6 @@ def test_main_frontier_worker_daemon_prints_summary(capsys) -> None:
         max_ticks=1,
     )
     assert json.loads(capsys.readouterr().out) == payload
-
-
 
 
 

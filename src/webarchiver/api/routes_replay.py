@@ -15,8 +15,7 @@ from sqlalchemy.orm import Session
 from webarchiver.api.deps import db_session
 from webarchiver.api.runtime import archive_service
 from webarchiver.application.capture_manifest import build_capture_export_package
-from webarchiver.db.models import ContentTypeCode, Artifact, GetCapture, PendingNetworkResponse, PostCapture
-from webarchiver.storage.shared import pending_network_response_body
+from webarchiver.db.models import ContentTypeCode, Artifact, GetCapture, PostCapture
 from webarchiver.replay.export import decide_replay_rewrite
 from webarchiver.replay.memento import cdxj_lookup_key_evidence, cdxj_timestamp, cdxj_urlkey, memento_headers_for_capture, memento_timemap_entry_for_capture, timemap_link_relations
 from webarchiver.replay.urlkey_index import (
@@ -1063,20 +1062,7 @@ def replay_resource(
         raise HTTPException(status_code=404, detail="capture not found")
     capture = _response_capture_for_url(db, url, not_after=getattr(parent_capture, "finished_at", None))
     if capture is None:
-        pending_response = _pending_response_for_parent_capture(
-            db,
-            url,
-            source_capture_kind=capture_kind,
-            source_capture_id=capture_id,
-        )
-        if pending_response is None:
-            raise HTTPException(status_code=404, detail="replay resource not archived")
-        return _pending_response_replay_response(
-            pending_response,
-            url=url,
-            parent_capture_kind=capture_kind,
-            parent_capture_id=capture_id,
-        )
+        raise HTTPException(status_code=404, detail="replay resource not archived")
     artifact_id = _response_artifact_id(capture)
     artifact = _artifact_row(db, artifact_id)
     if artifact is None:
@@ -1102,77 +1088,6 @@ def replay_resource(
         )
         return HTMLResponse(content=rewritten)
     return Response(content=content, media_type=content_type or "application/octet-stream")
-
-
-def _pending_response_for_parent_capture(
-    db: Session,
-    url: str,
-    *,
-    source_capture_kind: str,
-    source_capture_id: int,
-) -> PendingNetworkResponse | None:
-    row = (
-        db.query(PendingNetworkResponse)
-        .filter(
-            PendingNetworkResponse.url == url,
-            PendingNetworkResponse.source_capture_kind == source_capture_kind,
-            PendingNetworkResponse.source_capture_id == source_capture_id,
-        )
-        .order_by(PendingNetworkResponse.id.desc())
-        .limit(1)
-        .one_or_none()
-    )
-    if row is None:
-        return None
-    if getattr(row, "url", None) != url:
-        return None
-    if getattr(row, "source_capture_kind", None) != source_capture_kind:
-        return None
-    if getattr(row, "source_capture_id", None) != source_capture_id:
-        return None
-    return row
-
-
-def _pending_response_replay_response(
-    pending_response: PendingNetworkResponse,
-    *,
-    url: str,
-    parent_capture_kind: str,
-    parent_capture_id: int,
-) -> Response:
-    content = pending_network_response_body(pending_response)
-    content_type = _pending_response_content_type(pending_response)
-    decoded_text = content.decode("utf-8", errors="ignore")
-    rewrite_decision = decide_replay_rewrite(content_type, decoded_text=decoded_text)
-    if rewrite_decision.mode == "css":
-        rewritten = rewrite_replay_css(
-            decoded_text,
-            base_url=url,
-            capture_kind=parent_capture_kind,
-            capture_id=parent_capture_id,
-        )
-        return Response(content=rewritten, media_type=content_type)
-    if rewrite_decision.mode == "html":
-        rewritten = rewrite_replay_html(
-            decoded_text,
-            base_url=url,
-            capture_kind=parent_capture_kind,
-            capture_id=parent_capture_id,
-        )
-        return HTMLResponse(content=rewritten)
-    return Response(content=content, media_type=content_type or "application/octet-stream")
-
-
-def _pending_response_content_type(pending_response: PendingNetworkResponse) -> str | None:
-    content_type = getattr(pending_response, "content_type", None)
-    if isinstance(content_type, str) and content_type.strip():
-        return content_type.split(";", 1)[0].strip().lower()
-    headers = getattr(pending_response, "headers_json", None)
-    if isinstance(headers, dict):
-        for key, value in headers.items():
-            if isinstance(key, str) and key.lower() == "content-type" and isinstance(value, str):
-                return value.split(";", 1)[0].strip().lower()
-    return None
 
 
 def _capture_row(db: Session, *, capture_kind: str, capture_id: int) -> object | None:

@@ -53,16 +53,16 @@ WEBARCHIVER_LOCAL_ARTIFACT_PACKFILE_MAX_BYTES=10737418240
 ## 4. Alembic migrations
 
 当前仓库已将历史 Alembic 链压缩成一个最终 schema migration：
-`0099_add_capture_search_document_search_vector`。新库直接执行这个迁移即可创建当前完整表结构。
+`0099_final_schema`。新库直接执行这个迁移即可创建当前完整表结构。
 
 ```bash
 export WEBARCHIVER_DATABASE_URL=postgresql+psycopg://webarchiver:webarchiver@localhost:5432/webarchiver
 alembic upgrade head
-alembic current   # 应该是 0099_add_capture_search_document_search_vector
+alembic current   # 应该是 0099_final_schema
 ```
 
 > 2026-05-26 压缩：`migrations/versions/` 只保留
-> `0099_add_capture_search_document_search_vector.py` 和 `__init__.py`；历史 `0001`-`0098`
+> `0099_final_schema.py` 和 `__init__.py`；历史 `0001`-`0098`
 > 增量文件已删除。已经停在旧历史 revision 的数据库不能直接用当前仓库继续增量升级；
 > 本机开发环境应先备份数据，再重建库，或在人工确认 schema 已等价后 stamp 到 0099。
 > 历史中为 PG 63 字符标识符上限做过的索引名缩短已经体现在当前 ORM / 最终 schema 中。
@@ -77,23 +77,21 @@ make test    # env -u WEBARCHIVER_CODEX_PROVIDER_ID python3 -m pytest -q
 
 ## 5.1 Schema drift 快速排障
 
-如果 `make local-readiness` 报 `capture_search_documents.search_vector does not exist`，
-说明本机库的实际表结构和最终 schema baseline 不一致。
+如果 `make local-readiness` 报缺表或缺列，说明本机库的实际表结构和最终 schema baseline 不一致。
 
 处理顺序：
 
 ```bash
 alembic current
 make local-migrate
-alembic current   # 应该显示 0099_add_capture_search_document_search_vector (head)
+alembic current   # 应该显示 0099_final_schema (head)
 make local-readiness
 ```
 
 如果 `alembic current` 显示的是压缩前的旧 revision（例如 `0098_add_host_budget_state_adaptive_columns`），
-当前仓库已经不再包含从该 revision 继续升级的历史链；本机环境优先重建库，保留数据时才考虑手工修正 schema 后再 `alembic stamp 0099_add_capture_search_document_search_vector`。
+当前仓库已经不再包含从该 revision 继续升级的历史链；本机环境优先重建库，保留数据时才考虑手工修正 schema 后再 `alembic stamp 0099_final_schema`。
 
-`readiness-snapshot` 现在会把这类搜索 schema drift 降级成 `search.schema.status=drift`
-诊断，并给出 `action=make local-migrate`，不会让整条 readiness 命令直接崩掉。
+搜索现在是 metadata-only，不依赖内容正文搜索表或 search-vector 列；不需要运行搜索索引重建任务。
 
 ## 6. 启动 API
 
@@ -143,11 +141,10 @@ make ai-smoke    # 真实调一次，确认 token & quota 都可用
 2026-05-26 本机验证：
 
 - migration history 已压缩为单个最终 schema migration
-  `0099_add_capture_search_document_search_vector`；新库可一次性创建当前完整表结构。
+  `0099_final_schema`；新库可一次性创建当前完整表结构。
 - `make local-readiness` 可正常退出；当前状态因 4 个 active 但未 review 的脚本仍是
   `needs_review`，不是 schema 或 AI provider 故障。
-- `make local-search-indexer ARGS="--max-ticks 1 --batch-size 50"` 可正常运行，
-  单 tick 索引 50 条 capture search document。
+- 搜索为 metadata-only，不维护内容正文索引表，也没有本地内容搜索重建 target。
 - `make local-run-topic ARGS="--no-seed --no-extractor --max-iterations 1 --max-seconds 30"`
   可正常运行，frontier loop 单次 capture 成功。
 - 完整链路命令

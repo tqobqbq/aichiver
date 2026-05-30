@@ -144,12 +144,8 @@ done
 ## 2026-05-26 本机运行补充
 
 - Alembic history 已压缩为单个最终 schema migration
-  `0099_add_capture_search_document_search_vector`；最终 schema 内已包含 PostgreSQL FTS
-  所需的 `capture_search_documents.search_vector`。
-- `readiness-snapshot` 对搜索 schema drift 会返回
-  `search.schema.status=drift` 和 `action=make local-migrate`，不再因为缺列直接终止。
-- `make local-search-indexer ARGS="--max-ticks 1 --batch-size 50"` 已验证可单 tick
-  重建 50 条 capture 搜索文档。
+  `0099_final_schema`；新库可一次性创建当前完整表结构。
+- 搜索为 metadata-only，不维护内容正文索引表，也没有本地内容搜索重建任务。
 - `make local-run-topic ARGS="--no-seed --no-extractor --max-iterations 1 --max-seconds 30"`
   已验证 frontier loop 可完成 1 次 capture，耗时约 4 秒；本机 totals 到
   `urls=2838`、`topic_frontier_states=2718`、`frontier_attempts=47`、`get_captures=58`。

@@ -18,7 +18,6 @@ def capture_with_playwright(url: str) -> CaptureResult:
     resource_urls: list[str] = []
     network_requests: list[dict[str, str]] = []
     route_discovered_urls: list[str] = []
-    route_response_bodies: list[dict[str, object]] = []
     with sync_playwright() as playwright:
         launch_kwargs: dict[str, object] = {"headless": True}
         proxy_url = current_capture_proxy()
@@ -53,25 +52,6 @@ def capture_with_playwright(url: str) -> CaptureResult:
 
         def record_network_response(response) -> None:
             resource_urls.append(response.url)
-            if response.url not in route_discovered_urls:
-                return
-            try:
-                headers = dict(response.headers)
-            except Exception:
-                headers = {}
-            try:
-                body = response.body()
-            except Exception:
-                return
-            route_response_bodies.append(
-                {
-                    "url": response.url,
-                    "status_code": getattr(response, "status", None),
-                    "content_type": headers.get("content-type"),
-                    "headers": headers,
-                    "body": body,
-                }
-            )
 
         page.on("response", record_network_response)
         response = page.goto(url, wait_until="networkidle", timeout=int(settings.default_playwright_timeout_seconds * 1000))
@@ -106,6 +86,5 @@ def capture_with_playwright(url: str) -> CaptureResult:
             "resource_urls": resource_urls,
             "network_requests": network_requests,
             "route_discovered_urls": route_discovered_urls,
-            "route_response_bodies": route_response_bodies,
         },
     )

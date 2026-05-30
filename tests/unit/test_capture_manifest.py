@@ -6,68 +6,14 @@ from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
 from sqlalchemy import create_engine, text
-from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.orm import sessionmaker
 import pytest
 
-from webarchiver.application.capture_manifest import build_capture_dependency_index, build_capture_export_package, build_capture_manifest, capture_payload_digest_index_key, capture_revisit_candidate_profile
+from webarchiver.application.capture_manifest import build_capture_dependency_index, build_capture_export_package, build_capture_manifest, capture_revisit_candidate_profile
 from webarchiver.db.models import Artifact, GetCapture, PostCapture
 
 
-def test_capture_revisit_candidate_profile_prefers_persisted_digest_index() -> None:
-    finished_at = datetime(2026, 5, 11, 9, 30, tzinfo=UTC)
-    capture = SimpleNamespace(
-        id=7,
-        artifact_id=99,
-        http_status=200,
-        content_type_code=12,
-        finished_at=finished_at,
-        final_url="https://example.com/current",
-        is_deleted=False,
-    )
-    artifact = SimpleNamespace(
-        id=99,
-        storage_path="get-artifacts/current.html",
-        content_hash="a" * 64,
-        size_bytes=1234,
-        content_type_code=12,
-        is_deleted=False,
-    )
-    db = _ModelDb(
-        {
-            GetCapture: _ModelQuery(one=capture),
-            Artifact: _ModelQuery(one=artifact),
-            (GetCapture, Artifact): _ModelQuery(rows=[]),
-            (PostCapture, Artifact): _ModelQuery(rows=[]),
-        }
-    )
-    indexed_reference = SimpleNamespace(
-        as_reference=lambda: {
-            "kind": "get",
-            "id": 3,
-            "artifact_id": 55,
-            "payload_digest": "sha256:" + "a" * 64,
-            "content_length": 1234,
-            "content_type_code": 12,
-            "finished_at": "2026-05-10T08:00:00+00:00",
-        }
-    )
-
-    with patch(
-        "webarchiver.application.capture_manifest.payload_digest_index_reference_matches",
-        return_value=[indexed_reference],
-    ) as mock_index:
-        result = capture_revisit_candidate_profile(db, capture_kind="get", capture_id=7, limit=5)
-
-    mock_index.assert_called_once()
-    assert result is not None
-    assert result["status"] == "revisit_candidate"
-    assert result["source"] == "capture_payload_digest_index"
-    assert result["reference_captures"] == [indexed_reference.as_reference()]
-    assert "persisted_payload_digest_index_metadata_only" in result["limitations"]
-
-
-def test_capture_revisit_candidate_profile_rolls_back_and_falls_back_when_digest_index_unavailable() -> None:
+def test_capture_revisit_candidate_profile_uses_artifact_digest_matches() -> None:
     finished_at = datetime(2026, 5, 11, 9, 30, tzinfo=UTC)
     reference_finished_at = datetime(2026, 5, 10, 8, 0, tzinfo=UTC)
     capture = SimpleNamespace(
@@ -112,20 +58,12 @@ def test_capture_revisit_candidate_profile_rolls_back_and_falls_back_when_digest
             (PostCapture, Artifact): _ModelQuery(rows=[]),
         }
     )
-    db.rollback = MagicMock()
+    result = capture_revisit_candidate_profile(db, capture_kind="get", capture_id=7, limit=5)
 
-    with patch(
-        "webarchiver.application.capture_manifest.payload_digest_index_reference_matches",
-        side_effect=SQLAlchemyError("index relation missing"),
-    ):
-        result = capture_revisit_candidate_profile(db, capture_kind="get", capture_id=7, limit=5)
-
-    db.rollback.assert_called_once_with()
     assert result is not None
     assert result["status"] == "revisit_candidate"
     assert result["source"] == "capture_response_artifact_digest"
-    assert "payload_digest_index_unavailable" in result["limitations"]
-    assert "artifact_table_scan_fallback" in result["limitations"]
+    assert result["reference_captures"][0]["id"] == 3
 
 
 def _query_returning(row):
@@ -133,36 +71,6 @@ def _query_returning(row):
     query.filter.return_value.one_or_none.return_value = row
     return query
 
-
-def test_capture_payload_digest_index_key_compacts_digest_without_raw_url_or_payload() -> None:
-    result = capture_payload_digest_index_key(
-        payload_digest="SHA256:" + "a" * 64,
-        content_length=65_537,
-        content_type="Text/HTML; charset=utf-8",
-        shard_count=1024,
-    )
-
-    assert result == {
-        "profile": "capture-payload-digest-index-key-v1",
-        "digest_algorithm": "sha256",
-        "payload_digest": "sha256:" + "a" * 64,
-        "digest_prefix": "aaaaaaaaaaaaaaaa",
-        "shard_count": 1024,
-        "shard_id": 682,
-        "content_length": 65_537,
-        "content_length_bucket_bytes": 131_072,
-        "content_length_bucket": "128KiB",
-        "content_type_bucket": "text/html",
-        "index_key": "shard=0682|digest=aaaaaaaaaaaaaaaa|len=128KiB|type=text/html",
-        "raw_url_persisted": False,
-        "payload_persisted": False,
-        "limitations": [
-            "diagnostic_index_key_only",
-            "not_runtime_lookup",
-            "not_payload_integrity_verification",
-            "not_access_control_decision",
-        ],
-    }
 
 class _ModelQuery:
     def __init__(self, *, one=None, rows=None) -> None:

@@ -136,7 +136,7 @@ Topic frontier 的 link graph 构件：
 - transport 和 normalize
 - HTML / links / metadata / comments 等解析
 - local packfile artifact backend
-- `storage/shared.py` — script-facing URL/domain upsert, content-addressed artifact storage, pending network response body encoding/decoding
+- `storage/shared.py` — script-facing URL/domain upsert and content-addressed artifact storage
 
 这些目录应保持为可复用构件层，而不是新编排层。
 
@@ -155,7 +155,7 @@ AI 分析与脚本生成支持代码。新命名方向以脚本生成为主：
 
 更高层的产品能力目录：
 
-- search / indexing（`capture_search_documents` 持久搜索文档由 `search-reindex` 重建，覆盖 GET/POST capture 与 `site_payload` useful payload）
+- search（metadata-only：只查 URL、状态和 capture 元数据，不维护内容正文索引表或重建 worker）
 - extract / validate / rollback
 - `extract/readable_text.py` — archive/search fallback readable text extraction, readability signal, useful-text signature and template-noise metadata
 

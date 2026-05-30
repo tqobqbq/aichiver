@@ -176,7 +176,7 @@ def test_baseline_discovered_url_preview_includes_link_context_and_topic_evidenc
     ]
 
 
-def test_baseline_stores_playwright_network_response_body_as_pending_candidate() -> None:
+def test_baseline_records_playwright_network_urls_without_persisting_response_bodies() -> None:
     from scripts.system.baseline_script_base import BaselineCrawlerScript
     from webarchiver.capture.base import CaptureResult
 
@@ -185,52 +185,29 @@ def test_baseline_stores_playwright_network_response_body_as_pending_candidate()
 
     class FakeContext:
         def __init__(self) -> None:
-            self.pending: list[dict[str, object]] = []
+            self.ingested: list[str] = []
 
         def ingest_discovered_url(self, url: str, method_name: str = "get"):
             assert method_name == "get"
             assert url == "https://cdn.example.com/app.js"
+            self.ingested.append(url)
             return FakeUrlRow()
-
-        def store_pending_network_response(self, **kwargs) -> None:
-            self.pending.append(kwargs)
 
     capture_result = CaptureResult(
         request_url="https://example.com/",
         final_url="https://example.com/",
         metadata={
             "route_discovered_urls": ["https://cdn.example.com/app.js"],
-            "route_response_bodies": [
-                {
-                    "url": "https://cdn.example.com/app.js",
-                    "status_code": 200,
-                    "content_type": "application/javascript",
-                    "headers": {"content-type": "application/javascript"},
-                    "body": b"console.log('ok')",
-                }
-            ],
         },
     )
     ctx = FakeContext()
 
     BaselineCrawlerScript()._record_network_discovered_urls(ctx, capture_result, source_capture_id=7)
 
-    assert ctx.pending == [
-        {
-            "url_id": 42,
-            "url": "https://cdn.example.com/app.js",
-            "method_name": "get",
-            "body": b"console.log('ok')",
-            "content_type": "application/javascript",
-            "status_code": 200,
-            "headers": {"content-type": "application/javascript"},
-            "source_capture_kind": "get",
-            "source_capture_id": 7,
-        }
-    ]
+    assert ctx.ingested == ["https://cdn.example.com/app.js"]
 
 
-def test_baseline_capture_consumes_pending_network_response_before_transport(monkeypatch) -> None:
+def test_baseline_capture_fetches_network_resource_again_without_pending_cache(monkeypatch) -> None:
     from types import SimpleNamespace
 
     from scripts.system.baseline_script_base import BaselineCrawlerScript
@@ -270,16 +247,6 @@ def test_baseline_capture_consumes_pending_network_response_before_transport(mon
             self.db = db
             self.script_id = script_id
 
-        def consume_pending_network_response(self, url: str, method_name: str = "get"):
-            assert url == "https://cdn.example.com/app.js"
-            assert method_name == "get"
-            return SimpleNamespace(
-                body_bytes=b"console.log('cached')",
-                content_type="application/javascript",
-                status_code=200,
-                headers_json={"content-type": "application/javascript"},
-            )
-
         def get_or_create_url(self, url: str, method_name: str = "get"):
             return SimpleNamespace(id=12)
 
@@ -298,7 +265,15 @@ def test_baseline_capture_consumes_pending_network_response_before_transport(mon
 
     class Script(BaselineCrawlerScript):
         def capture_transport(self, url: str):
-            raise AssertionError("pending network response should avoid a second transport fetch")
+            return SimpleNamespace(
+                raw_bytes=b"console.log('refetched')",
+                html=None,
+                text_content=None,
+                content_type="application/javascript",
+                status_code=200,
+                final_url=url,
+                metadata={},
+            )
 
     session_factory = FakeSessionFactory()
     monkeypatch.setattr("scripts.system.baseline_script_base.SessionLocal", session_factory)
@@ -309,5 +284,5 @@ def test_baseline_capture_consumes_pending_network_response_before_transport(mon
 
     assert result["capture_kind"] == "get"
     assert result["artifact_id"] == 34
-    assert FakeContext.artifact_bytes == b"console.log('cached')"
+    assert FakeContext.artifact_bytes == b"console.log('refetched')"
     assert session_factory.db.committed is True

@@ -6,21 +6,19 @@ from datetime import datetime
 from sqlalchemy import (
     BigInteger,
     Boolean,
-    Column,
     DateTime,
     Enum,
     ForeignKey,
     Float,
     Index,
     Integer,
-    LargeBinary,
     String,
     Text,
     UniqueConstraint,
     desc,
     func,
 )
-from sqlalchemy.dialects.postgresql import JSONB, TSVECTOR
+from sqlalchemy.dialects.postgresql import JSONB
 from sqlalchemy.orm import Mapped, mapped_column
 
 from webarchiver.db.enums import (
@@ -404,35 +402,6 @@ class GetCapture(TimestampMixin, SoftDeleteMixin, Base):
     finished_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
 
 
-class PendingNetworkResponse(CreatedOnlyMixin, Base):
-    __tablename__ = "pending_network_responses"
-    __table_args__ = (
-        Index("ix_pending_network_responses_url_used", "url_id", "used_at"),
-        Index("ix_pending_network_responses_created", "created_at"),
-        Index("ix_pending_network_responses_body_digest", "body_digest"),
-        Index("ix_pending_network_responses_body_storage_path", "body_storage_backend", "body_storage_path"),
-    )
-
-    id: Mapped[int] = mapped_column(primary_key=True)
-    url_id: Mapped[int] = mapped_column(ForeignKey("urls.id"), index=True, nullable=False)
-    url: Mapped[str] = mapped_column(Text, nullable=False)
-    method_code: Mapped[int] = mapped_column(ForeignKey("request_method_codes.id"), index=True, nullable=False)
-    source_capture_kind: Mapped[str] = mapped_column(String(16), nullable=False)
-    source_capture_id: Mapped[int] = mapped_column(Integer, nullable=False)
-    status_code: Mapped[int | None] = mapped_column(Integer, nullable=True)
-    content_type: Mapped[str | None] = mapped_column(String(255), nullable=True)
-    headers_json: Mapped[dict | None] = mapped_column(JSONB, nullable=True)
-    body_bytes: Mapped[bytes] = mapped_column(LargeBinary, nullable=False)
-    body_storage_backend: Mapped[str | None] = mapped_column(String(64), nullable=True)
-    body_storage_path: Mapped[str | None] = mapped_column(Text, nullable=True)
-    body_digest: Mapped[str | None] = mapped_column(String(71), nullable=True)
-    body_compression_codec: Mapped[str | None] = mapped_column(String(32), nullable=True)
-    body_uncompressed_size: Mapped[int | None] = mapped_column(BigInteger, nullable=True)
-    body_compressed_size: Mapped[int | None] = mapped_column(BigInteger, nullable=True)
-    body_storage_json: Mapped[dict | None] = mapped_column(JSONB, nullable=True)
-    used_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
-
-
 class PostCapture(TimestampMixin, SoftDeleteMixin, Base):
     __tablename__ = "post_captures"
 
@@ -455,29 +424,6 @@ class PostCapture(TimestampMixin, SoftDeleteMixin, Base):
     final_url: Mapped[str | None] = mapped_column(Text, nullable=True)
     started_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     finished_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
-
-
-class CaptureSearchDocument(TimestampMixin, Base):
-    __tablename__ = "capture_search_documents"
-    __table_args__ = (
-        UniqueConstraint("capture_kind", "capture_id", name="uq_capture_search_documents_capture"),
-        Index("ix_capture_search_documents_url", "url_id"),
-        Index("ix_capture_search_documents_captured_at", "captured_at"),
-        Index("ix_capture_search_documents_search_vector", "search_vector", postgresql_using="gin"),
-    )
-
-    id: Mapped[int] = mapped_column(primary_key=True)
-    capture_kind: Mapped[str] = mapped_column(String(16), nullable=False)
-    capture_id: Mapped[int] = mapped_column(Integer, nullable=False)
-    url_id: Mapped[int | None] = mapped_column(ForeignKey("urls.id"), nullable=True)
-    final_url: Mapped[str | None] = mapped_column(Text, nullable=True)
-    original_url: Mapped[str | None] = mapped_column(Text, nullable=True)
-    http_status: Mapped[int | None] = mapped_column(Integer, nullable=True)
-    captured_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
-    document: Mapped[str] = mapped_column(Text, nullable=False)
-    indexed_fields_json: Mapped[dict | None] = mapped_column(JSONB, nullable=True)
-    content_hash: Mapped[str | None] = mapped_column(String(64), nullable=True)
-    search_vector = Column(TSVECTOR, nullable=True)
 
 
 class ReplayUrlkeyCaptureIndex(TimestampMixin, Base):
@@ -506,35 +452,6 @@ class ReplayUrlkeyCaptureIndex(TimestampMixin, Base):
     http_status: Mapped[int | None] = mapped_column(Integer, nullable=True)
     mime: Mapped[str | None] = mapped_column(String(255), nullable=True)
     digest: Mapped[str | None] = mapped_column(String(64), nullable=True)
-
-
-class CapturePayloadDigestIndex(TimestampMixin, Base):
-    __tablename__ = "capture_payload_digest_index"
-    __table_args__ = (
-        UniqueConstraint("capture_kind", "capture_id", name="uq_capture_payload_digest_index_capture"),
-        Index(
-            "ix_capture_payload_digest_index_lookup",
-            "digest_prefix",
-            "payload_digest",
-            "content_length",
-            "captured_at",
-            "capture_kind",
-            "capture_id",
-        ),
-        Index("ix_capture_payload_digest_index_shard", "shard_id", "digest_prefix", "captured_at"),
-    )
-
-    id: Mapped[int] = mapped_column(primary_key=True)
-    payload_digest: Mapped[str] = mapped_column(String(71), nullable=False)
-    digest_prefix: Mapped[str] = mapped_column(String(16), nullable=False)
-    shard_id: Mapped[int] = mapped_column(Integer, nullable=False)
-    content_length: Mapped[int] = mapped_column(Integer, nullable=False)
-    content_length_bucket_bytes: Mapped[int] = mapped_column(Integer, nullable=False)
-    content_type_code: Mapped[int | None] = mapped_column(ForeignKey("content_type_codes.id"), nullable=True)
-    capture_kind: Mapped[str] = mapped_column(String(16), nullable=False)
-    capture_id: Mapped[int] = mapped_column(Integer, nullable=False)
-    artifact_id: Mapped[int] = mapped_column(ForeignKey("artifacts.id"), nullable=False)
-    captured_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
 
 
 class CrawlJob(TimestampMixin, Base):

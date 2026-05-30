@@ -394,7 +394,7 @@ def test_app_routes_include_domains_frontier_generated_executions_overview_and_r
     assert '/api/captures/preservation-event-log-capacity-plan' not in paths
     assert '/api/captures/preservation-event-log' not in paths
     assert '/api/captures/zstd-dictionary-training-plan' not in paths
-    assert '/api/captures/payload-digest-index-key' in paths
+    assert '/api/captures/payload-digest-index-key' not in paths
     assert '/api/captures/payload-digest-index-observation-profile' not in paths
     assert '/api/captures/http-validator-coverage-profile' not in paths
     assert '/api/captures/payload-reuse-observation-profile' not in paths

@@ -4,7 +4,7 @@ from fastapi import APIRouter, Depends, HTTPException, Query
 from sqlalchemy.orm import Session
 
 from webarchiver.api.deps import db_session
-from webarchiver.db.models import CaptureSearchDocument, CrawlProxy, GetCapture, PostCapture, Url
+from webarchiver.db.models import CrawlProxy, GetCapture, PostCapture, Url
 
 router = APIRouter(prefix="/api/tables", tags=["tables"])
 
@@ -41,21 +41,6 @@ def _capture_rows(db: Session, limit: int) -> list[dict[str, object]]:
     return rows[:limit]
 
 
-def _search_document_rows(db: Session, limit: int) -> list[dict[str, object]]:
-    rows = db.query(CaptureSearchDocument).order_by(CaptureSearchDocument.id.desc()).limit(limit).all()
-    return [
-        {
-            "id": row.id,
-            "capture_kind": row.capture_kind,
-            "capture_id": row.capture_id,
-            "final_url": row.final_url,
-            "http_status": row.http_status,
-            "captured_at": _iso(row.captured_at),
-        }
-        for row in rows
-    ]
-
-
 def _frontier_url_rows(db: Session, limit: int) -> list[dict[str, object]]:
     rows = db.query(Url).filter(Url.is_deleted.is_(False)).order_by(Url.id.desc()).limit(limit).all()
     return [
@@ -87,7 +72,6 @@ def _proxy_rows(db: Session, limit: int) -> list[dict[str, object]]:
 
 _TABLES = {
     "captures": {"label": "Captures", "loader": _capture_rows},
-    "search_documents": {"label": "Search Documents", "loader": _search_document_rows},
     "frontier_urls": {"label": "Frontier URLs", "loader": _frontier_url_rows},
     "proxies": {"label": "Proxies", "loader": _proxy_rows},
 }

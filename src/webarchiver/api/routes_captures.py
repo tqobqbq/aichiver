@@ -6,7 +6,7 @@ from sqlalchemy.orm import Session
 
 from webarchiver.api.deps import db_session
 from webarchiver.api.runtime import archive_service
-from webarchiver.application.capture_manifest import build_capture_dependency_index, build_capture_export_package, build_capture_manifest, capture_payload_digest_index_key, capture_revisit_candidate_profile
+from webarchiver.application.capture_manifest import build_capture_dependency_index, build_capture_export_package, build_capture_manifest, capture_revisit_candidate_profile
 from webarchiver.db.models import CrawlerScript, GetCapture, PostCapture
 
 router = APIRouter(prefix="/api/captures", tags=["captures"])
@@ -56,24 +56,6 @@ def list_captures(db: Session = Depends(db_session)) -> dict[str, list]:
         for item in post_items
     ]
     return {"items": items}
-
-
-@router.get("/payload-digest-index-key")
-def payload_digest_index_key(
-    payload_digest: str,
-    content_length: int,
-    content_type: str | None = None,
-    shard_count: int = 1024,
-) -> dict[str, object]:
-    try:
-        return capture_payload_digest_index_key(
-            payload_digest=payload_digest,
-            content_length=content_length,
-            content_type=content_type,
-            shard_count=shard_count,
-        )
-    except ValueError as exc:
-        raise HTTPException(status_code=400, detail=str(exc)) from exc
 
 
 @router.post("/execute")

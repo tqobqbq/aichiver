@@ -4,7 +4,7 @@ from alembic import op
 
 from webarchiver.db.models import Base
 
-revision = "0099_add_capture_search_document_search_vector"
+revision = "0099_final_schema"
 down_revision = None
 branch_labels = None
 depends_on = None

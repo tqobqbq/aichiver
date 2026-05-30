@@ -1,4 +1,4 @@
-.PHONY: test productize migrate bootstrap readiness ai-status ai-smoke gate secret local-db-status local-install local-migrate local-bootstrap local-setup local-readiness local-print-config local-ai-status local-gate local-topic-summary local-run-topic local-frontier-worker local-search-indexer local-serve archive-url replay-capture
+.PHONY: test productize migrate bootstrap readiness ai-status ai-smoke gate secret local-db-status local-install local-migrate local-bootstrap local-setup local-readiness local-print-config local-ai-status local-gate local-topic-summary local-run-topic local-frontier-worker local-serve archive-url replay-capture
 
 # Helper: source local .env.local before running a webarchiver subcommand.
 # Usage:  make archive-url URL='http://example.com'
@@ -65,9 +65,6 @@ local-run-topic:
 
 local-frontier-worker:
 	@$(LOCAL_ENV_SOURCE) python3 -m webarchiver.main frontier-worker-daemon --worker-id "$${WEBARCHIVER_FRONTIER_WORKER_ID:-worker-local-0}" --shard-id "$${WEBARCHIVER_FRONTIER_WORKER_SHARD_ID:-0}" $(ARGS)
-
-local-search-indexer:
-	@$(LOCAL_ENV_SOURCE) python3 -m webarchiver.main search-indexer-daemon --worker-id "$${WEBARCHIVER_SEARCH_INDEXER_WORKER_ID:-search-indexer-local-0}" $(ARGS)
 
 local-serve:
 	@$(LOCAL_ENV_SOURCE) WEBARCHIVER_LOCAL_READINESS_MODE=true python3 -m webarchiver.main serve

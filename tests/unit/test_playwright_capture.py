@@ -150,13 +150,11 @@ def test_playwright_capture_records_route_discovered_urls_with_temporary_respons
         },
     ]
     assert result.metadata["route_discovered_urls"] == ["https://cdn.example.com/app.js"]
-    assert result.metadata["route_response_bodies"] == [
-        {
-            "url": "https://cdn.example.com/app.js",
-            "status_code": 200,
-            "content_type": "application/javascript",
-            "headers": {"content-type": "application/javascript"},
-            "body": b"console.log('ok')",
-        }
-    ]
+    assert set(result.metadata) == {
+        "headers",
+        "transport",
+        "resource_urls",
+        "network_requests",
+        "route_discovered_urls",
+    }
     assert result.artifacts == []

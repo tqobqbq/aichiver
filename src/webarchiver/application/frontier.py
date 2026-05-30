@@ -58,7 +58,6 @@ from webarchiver.scheduler.url_identity import (
     frontier_worker_assignment,
     mercator_host_locality_key,
 )
-from webarchiver.application.payload_digest_index import upsert_capture_payload_digest_index
 from webarchiver.replay.urlkey_index import upsert_replay_urlkey_capture_index
 from webarchiver.scoring.topic_link_scorer import TOPIC_LINK_SCORER_VERSION
 
@@ -2664,7 +2663,6 @@ class FrontierRunner:
             "capture_kind": capture_kind,
             "capture_id": capture_id,
             "replay_urlkey_index_status": "not_attempted",
-            "payload_digest_index_status": "not_attempted",
             "limitations": [
                 "best_effort_indexing",
                 "does_not_block_frontier_terminal_commit",
@@ -2677,13 +2675,6 @@ class FrontierRunner:
             evidence["replay_urlkey_index_error_kind"] = type(exc).__name__
         else:
             evidence["replay_urlkey_index_status"] = "attempted"
-        try:
-            upsert_capture_payload_digest_index(db, capture_kind=capture_kind, capture_id=capture_id)
-        except Exception as exc:  # pragma: no cover - exercised through mock frontier sessions
-            evidence["payload_digest_index_status"] = "failed"
-            evidence["payload_digest_index_error_kind"] = type(exc).__name__
-        else:
-            evidence["payload_digest_index_status"] = "attempted"
         result["frontier_capture_indexing"] = evidence
 
     def _attach_frontier_claim_update(self, result: dict[str, object], *, attempt_status: str) -> dict[str, object]:

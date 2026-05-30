@@ -10,4 +10,5 @@ def test_list_tables_exposes_allowlisted_operational_tables() -> None:
     result = list_tables()
 
     table_names = {row["name"] for row in result["items"]}
-    assert {"captures", "search_documents", "frontier_urls", "proxies"}.issubset(table_names)
+    assert {"captures", "frontier_urls", "proxies"}.issubset(table_names)
+    assert "search_documents" not in table_names

@@ -184,15 +184,16 @@ const renderReadiness = (payload) => {
   text('ai-provider-detail', [provider.provider_name, provider.model].filter(Boolean).join(' / ') || 'Provider metadata unavailable');
 
   const search = payload.search || {};
-  const indexDocuments = search.index_document_count ?? 0;
-  const unindexedCaptures = search.unindexed_capture_count ?? 0;
-  text('search-index-status', `${indexDocuments} docs`);
-  setStatusClass('search-index-status', search.index_visible === false ? 'error' : indexDocuments > 0 ? 'ready' : 'info');
+  const searchableCaptures = search.capture_count ?? 0;
+  const metadataVisible = search.metadata_search_visible !== false;
+  const contentSearch = search.content_search_enabled === true ? 'content enabled' : 'metadata only';
+  text('search-metadata-status', `${searchableCaptures} captures`);
+  setStatusClass('search-metadata-status', metadataVisible ? (searchableCaptures > 0 ? 'ready' : 'info') : 'error');
   text(
-    'search-index-detail',
+    'search-metadata-detail',
     search.ranking_visible === false
       ? 'Ranking unavailable'
-      : `${unindexedCaptures} unindexed / ranked search visible`,
+      : `${contentSearch} / ranked search visible`,
   );
 
   const governance = payload.governance || {};
@@ -399,7 +400,7 @@ const boot = async () => {
   } else {
     renderError('readiness', readiness.reason);
     renderError('ai-provider', readiness.reason);
-    renderError('search-index', readiness.reason);
+    renderError('search-metadata', readiness.reason);
     renderError('route-package', readiness.reason);
   }
 

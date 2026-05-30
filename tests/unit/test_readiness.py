@@ -12,7 +12,6 @@ from webarchiver.api.routes_readiness import get_readiness
 from webarchiver.ai.codex_config import CodexAIConfig, CodexAIConfigError
 from webarchiver.db.enums import ScriptStatus
 from webarchiver.db.models import (
-    CaptureSearchDocument,
     CrawlerScript,
     DomainRoutePackage,
     FrontierReadyQueue,
@@ -49,15 +48,6 @@ class QueryStub:
         return list(self._rows)
 
 
-class RaisingCountQuery(QueryStub):
-    def __init__(self, exc: Exception) -> None:
-        super().__init__([])
-        self._exc = exc
-
-    def count(self) -> int:
-        raise self._exc
-
-
 def stub_governance_queries(
     db: MagicMock,
     *,
@@ -66,7 +56,6 @@ def stub_governance_queries(
     trial_rows: list[object] | None = None,
     successful_validated_trial_count_rows: list[object] | None = None,
     stale_ready_queue_rows: list[object] | None = None,
-    search_document_count: int = 0,
     get_capture_count: int = 0,
     post_capture_count: int = 0,
 ) -> None:
@@ -79,8 +68,6 @@ def stub_governance_queries(
             return QueryStub(trial_rows or [])
         if len(models) == 1 and models[0] is FrontierReadyQueue:
             return QueryStub(stale_ready_queue_rows or [])
-        if len(models) == 1 and models[0] is CaptureSearchDocument:
-            return QueryStub([object()] * search_document_count)
         if len(models) == 1 and models[0] is GetCapture:
             return QueryStub([object()] * get_capture_count)
         if len(models) == 1 and models[0] is PostCapture:
@@ -199,10 +186,14 @@ def test_build_readiness_snapshot_returns_full_ready_payload_contract() -> None:
         },
         "search": {
             "capture_count": 0,
-            "index_document_count": 0,
-            "unindexed_capture_count": 0,
-            "index_visible": True,
+            "metadata_search_visible": True,
+            "content_search_enabled": False,
             "ranking_visible": True,
+            "limitations": [
+                "metadata_only_search",
+                "content_body_search_disabled",
+                "no_persisted_search_document_index",
+            ],
         },
         "readiness_summary": {
             "status": "ready",
@@ -212,7 +203,7 @@ def test_build_readiness_snapshot_returns_full_ready_payload_contract() -> None:
                 "trial evidence is visible",
                 "active scripts are visible through stable governance state",
                 "route package selection is visible",
-                "search index visibility is available",
+                "metadata search is available",
                 "AI provider configuration is available",
                 "production secret key is configured",
                 "phase 2 attachment points are documented",
@@ -223,7 +214,7 @@ def test_build_readiness_snapshot_returns_full_ready_payload_contract() -> None:
                 "governance_trial_surface_available": True,
                 "governance_active_selection_visible": True,
                 "route_package_selection_visible": True,
-                "search_index_visible": True,
+                "metadata_search_visible": True,
                 "ai_provider_configured": True,
                 "production_secret_configured": True,
                 "phase2_attachment_points_documented": True,
@@ -358,7 +349,7 @@ def test_build_readiness_snapshot_aggregates_scheduler_projection() -> None:
             "trial evidence is visible",
             "active scripts are visible through stable governance state",
             "route package selection is visible",
-            "search index visibility is available",
+            "metadata search is available",
             "AI provider configuration is available",
             "production secret key is configured",
             "phase 2 attachment points are documented",
@@ -369,7 +360,7 @@ def test_build_readiness_snapshot_aggregates_scheduler_projection() -> None:
             "governance_trial_surface_available": True,
             "governance_active_selection_visible": True,
             "route_package_selection_visible": True,
-            "search_index_visible": True,
+            "metadata_search_visible": True,
             "ai_provider_configured": True,
             "production_secret_configured": True,
             "phase2_attachment_points_documented": True,
@@ -541,9 +532,9 @@ def test_build_readiness_snapshot_local_mode_does_not_block_on_secret_or_ai_prov
     assert "local readiness mode is enabled" in summary["reasons"]
 
 
-def test_build_readiness_snapshot_exposes_search_index_document_count() -> None:
+def test_build_readiness_snapshot_reports_metadata_search_contract() -> None:
     db = MagicMock()
-    stub_governance_queries(db, search_document_count=4)
+    stub_governance_queries(db)
 
     with patch(
         "webarchiver.application.readiness.FrontierRunner.project_frontier",
@@ -553,17 +544,21 @@ def test_build_readiness_snapshot_exposes_search_index_document_count() -> None:
 
     assert snapshot["search"] == {
         "capture_count": 0,
-        "index_document_count": 4,
-        "unindexed_capture_count": 0,
-        "index_visible": True,
+        "metadata_search_visible": True,
+        "content_search_enabled": False,
         "ranking_visible": True,
+        "limitations": [
+            "metadata_only_search",
+            "content_body_search_disabled",
+            "no_persisted_search_document_index",
+        ],
     }
-    assert snapshot["readiness_summary"]["checks"]["search_index_visible"] is True
+    assert snapshot["readiness_summary"]["checks"]["metadata_search_visible"] is True
 
 
-def test_build_readiness_snapshot_exposes_search_index_backlog_count() -> None:
+def test_build_readiness_snapshot_counts_searchable_capture_metadata() -> None:
     db = MagicMock()
-    stub_governance_queries(db, search_document_count=4, get_capture_count=3, post_capture_count=3)
+    stub_governance_queries(db, get_capture_count=3, post_capture_count=3)
 
     with patch(
         "webarchiver.application.readiness.FrontierRunner.project_frontier",
@@ -572,52 +567,8 @@ def test_build_readiness_snapshot_exposes_search_index_backlog_count() -> None:
         snapshot = build_readiness_snapshot(db)
 
     assert snapshot["search"]["capture_count"] == 6
-    assert snapshot["search"]["index_document_count"] == 4
-    assert snapshot["search"]["unindexed_capture_count"] == 2
-
-
-def test_build_readiness_snapshot_reports_search_schema_drift_without_raising() -> None:
-    db = MagicMock()
-
-    def query_side_effect(*models: object) -> QueryStub:
-        if len(models) == 1 and models[0] is CrawlerScript:
-            return QueryStub([])
-        if len(models) == 1 and models[0] is DomainRoutePackage:
-            return QueryStub([])
-        if len(models) == 1 and models[0] is ScriptTrial:
-            return QueryStub([])
-        if len(models) == 1 and models[0] is FrontierReadyQueue:
-            return QueryStub([])
-        if len(models) == 1 and models[0] is GetCapture:
-            return QueryStub([object()])
-        if len(models) == 1 and models[0] is PostCapture:
-            return QueryStub([])
-        if len(models) == 1 and models[0] is CaptureSearchDocument:
-            return RaisingCountQuery(RuntimeError("column capture_search_documents.search_vector does not exist"))
-        if len(models) == 2 and models[0] is ScriptTrial.script_id:
-            return QueryStub([])
-        raise AssertionError(f"Unexpected models queried: {models}")
-
-    db.query.side_effect = query_side_effect
-
-    with patch(
-        "webarchiver.application.readiness.FrontierRunner.project_frontier",
-        return_value=[],
-    ):
-        snapshot = build_readiness_snapshot(db)
-
-    assert snapshot["search"]["index_visible"] is False
-    assert snapshot["search"]["ranking_visible"] is False
-    assert snapshot["search"]["schema"] == {
-        "status": "drift",
-        "expected_head": "0099_add_capture_search_document_search_vector",
-        "action": "make local-migrate",
-        "error_kind": "RuntimeError",
-        "error": "column capture_search_documents.search_vector does not exist",
-    }
-    assert snapshot["readiness_summary"]["checks"]["search_index_visible"] is False
-    assert "search index visibility is unavailable" in snapshot["readiness_summary"]["reasons"]
-    db.rollback.assert_called_once()
+    assert snapshot["search"]["metadata_search_visible"] is True
+    assert snapshot["search"]["content_search_enabled"] is False
 
 
 def test_build_readiness_snapshot_aggregates_governance_state() -> None:
@@ -716,7 +667,7 @@ def test_build_readiness_snapshot_aggregates_governance_state() -> None:
         "governance_trial_surface_available": True,
         "governance_active_selection_visible": True,
         "route_package_selection_visible": True,
-        "search_index_visible": True,
+        "metadata_search_visible": True,
         "ai_provider_configured": True,
         "production_secret_configured": True,
         "phase2_attachment_points_documented": True,
@@ -826,7 +777,7 @@ def test_compute_readiness_summary_returns_not_ready_when_ai_provider_is_not_con
         "governance_trial_surface_available": True,
         "governance_active_selection_visible": True,
         "route_package_selection_visible": True,
-        "search_index_visible": True,
+        "metadata_search_visible": True,
         "ai_provider_configured": False,
         "production_secret_configured": True,
         "phase2_attachment_points_documented": True,
@@ -846,7 +797,7 @@ def test_compute_readiness_summary_returns_not_ready_when_production_secret_is_n
         "governance_trial_surface_available": True,
         "governance_active_selection_visible": True,
         "route_package_selection_visible": True,
-        "search_index_visible": True,
+        "metadata_search_visible": True,
         "ai_provider_configured": True,
         "production_secret_configured": False,
         "phase2_attachment_points_documented": True,
@@ -867,7 +818,7 @@ def test_compute_readiness_summary_returns_not_ready_for_missing_critical_checks
         "governance_trial_surface_available": False,
         "governance_active_selection_visible": True,
         "route_package_selection_visible": True,
-        "search_index_visible": True,
+        "metadata_search_visible": True,
         "ai_provider_configured": True,
         "production_secret_configured": True,
         "phase2_attachment_points_documented": True,
@@ -890,7 +841,7 @@ def test_compute_readiness_summary_prioritizes_not_ready_over_gray_zone_for_miss
         "governance_trial_surface_available": True,
         "governance_active_selection_visible": True,
         "route_package_selection_visible": True,
-        "search_index_visible": True,
+        "metadata_search_visible": True,
         "ai_provider_configured": True,
         "production_secret_configured": True,
         "phase2_attachment_points_documented": True,
@@ -903,14 +854,14 @@ def test_compute_readiness_summary_prioritizes_not_ready_over_gray_zone_for_miss
     }
 
 
-def test_compute_readiness_summary_returns_not_ready_when_search_index_is_not_visible() -> None:
+def test_compute_readiness_summary_returns_not_ready_when_metadata_search_is_not_visible() -> None:
     checks = {
         "scheduler_projection_available": True,
         "scheduler_domain_budget_visible": True,
         "governance_trial_surface_available": True,
         "governance_active_selection_visible": True,
         "route_package_selection_visible": True,
-        "search_index_visible": False,
+        "metadata_search_visible": False,
         "ai_provider_configured": True,
         "production_secret_configured": True,
         "phase2_attachment_points_documented": True,
@@ -918,7 +869,7 @@ def test_compute_readiness_summary_returns_not_ready_when_search_index_is_not_vi
 
     assert readiness._compute_readiness_summary(checks=checks, gray_zone_count=0) == {
         "status": "not_ready",
-        "reasons": ["search index visibility is unavailable"],
+        "reasons": ["metadata search visibility is unavailable"],
         "checks": checks,
     }
 
@@ -930,7 +881,7 @@ def test_compute_readiness_summary_returns_not_ready_when_route_package_selectio
         "governance_trial_surface_available": True,
         "governance_active_selection_visible": True,
         "route_package_selection_visible": False,
-        "search_index_visible": True,
+        "metadata_search_visible": True,
         "ai_provider_configured": True,
         "production_secret_configured": True,
         "phase2_attachment_points_documented": True,
@@ -950,7 +901,7 @@ def test_compute_readiness_summary_returns_not_ready_when_attachment_points_are_
         "governance_trial_surface_available": True,
         "governance_active_selection_visible": True,
         "route_package_selection_visible": True,
-        "search_index_visible": True,
+        "metadata_search_visible": True,
         "ai_provider_configured": True,
         "production_secret_configured": True,
         "phase2_attachment_points_documented": False,
@@ -970,7 +921,7 @@ def test_compute_readiness_summary_prioritizes_not_ready_over_gray_zone_for_atta
         "governance_trial_surface_available": True,
         "governance_active_selection_visible": True,
         "route_package_selection_visible": True,
-        "search_index_visible": True,
+        "metadata_search_visible": True,
         "ai_provider_configured": True,
         "production_secret_configured": True,
         "phase2_attachment_points_documented": False,
@@ -990,7 +941,7 @@ def test_compute_readiness_summary_raises_for_missing_required_check_key() -> No
         "governance_trial_surface_available": True,
         "governance_active_selection_visible": True,
         "route_package_selection_visible": True,
-        "search_index_visible": True,
+        "metadata_search_visible": True,
         "ai_provider_configured": True,
         "production_secret_configured": True,
     }
@@ -1006,7 +957,7 @@ def test_compute_readiness_summary_returns_needs_review_for_gray_zone() -> None:
         "governance_trial_surface_available": True,
         "governance_active_selection_visible": True,
         "route_package_selection_visible": True,
-        "search_index_visible": True,
+        "metadata_search_visible": True,
         "ai_provider_configured": True,
         "production_secret_configured": True,
         "phase2_attachment_points_documented": True,
@@ -1026,7 +977,7 @@ def test_compute_readiness_summary_returns_ready_when_all_checks_pass() -> None:
         "governance_trial_surface_available": True,
         "governance_active_selection_visible": True,
         "route_package_selection_visible": True,
-        "search_index_visible": True,
+        "metadata_search_visible": True,
         "ai_provider_configured": True,
         "production_secret_configured": True,
         "phase2_attachment_points_documented": True,
@@ -1040,7 +991,7 @@ def test_compute_readiness_summary_returns_ready_when_all_checks_pass() -> None:
             "trial evidence is visible",
             "active scripts are visible through stable governance state",
             "route package selection is visible",
-            "search index visibility is available",
+            "metadata search is available",
             "AI provider configuration is available",
             "production secret key is configured",
             "phase 2 attachment points are documented",

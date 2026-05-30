@@ -23,7 +23,9 @@ WebArchiver 维持两类明显不同的代码边界：
 
 - **能力策略**：生成脚本受 `capability_policy` 约束——template generation injects default capability_policy；运行时 capability_policy must be allowed，即仅 allowed generated-script transport（requests / playwright / post 基线）可用，越权传输被拒。
 - **保存证据**：capture 写入后产生 `capture_completed` 事件证据；用户已明确决定不提供 WARC/WACZ 导出，平台不暴露 `.warc`、`.wacz` 或 WACZ 完整性视图，只保留内部 capture manifest、dependency index、render/replay 与 payload reuse 证据。
-- **去重与搜索**：`duplicate-canonical-url` 通过 payload digest index 识别重复；`capture_search_documents` 由 `search-reindex` 重建，覆盖 GET/POST capture 与 `site_payload` 有用 payload；`replay_qa` 通过只依赖存储数据的回放路径校验归档可回看。
+- **去重与搜索**：`duplicate-canonical-url` 只用已保存 artifact 的 digest/size 直接匹配，不再维护 payload digest 索引表；搜索只覆盖 URL、状态和 capture 元数据，不做内容正文索引或重建任务；`replay_qa` 通过只依赖存储数据的回放路径校验归档可回看。
+- **网络资源原则**：Playwright 路由发现到的资源只进入 frontier/发现队列，不跨请求、跨 worker 暂存响应体；资源 capture 或 replay 需要时重新请求，避免维护短生命周期网络响应缓存。
+- **回放查找原则**：`ReplayUrlkeyCaptureIndex` 保留，用于 Memento/Wayback 风格的 URL key + 时间戳查找；它是回放入口索引，不承载内容搜索、payload 去重或短生命周期响应复用。
 - **存储生命周期**：`storage_lifecycle.py` 仅保留可执行运维（审计孤儿对象、删除、修复缺失引用）；历史的 fixity/billing/invoice/cost/object-lock/inventory 合规机制已删除（对单机本地部署超配）。
 
 ## 主线二：主题 frontier 调度
