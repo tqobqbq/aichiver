@@ -452,7 +452,7 @@ def test_replay_urlkey_index_coverage_profile_samples_recent_captures_without_ra
             "not_full_index_scan",
             "not_index_repair_job",
             "not_global_cdx_server",
-            "not_warc_record_locator",
+            "not_archive_record_locator",
             "not_payload_validation",
             "raw_url_not_returned",
             "artifact_paths_not_returned",

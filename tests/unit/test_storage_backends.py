@@ -1,376 +1,101 @@
 from __future__ import annotations
 
-from unittest.mock import MagicMock
+from sqlalchemy import create_engine
+from sqlalchemy.orm import sessionmaker
 
-from botocore.exceptions import ClientError
-
-from webarchiver.storage.local_backend import LocalArtifactStorage
-from webarchiver.storage.s3_backend import S3ArtifactStorage
-
-
-def test_local_artifact_storage_reads_relative_and_absolute_keys(tmp_path) -> None:
-    storage = LocalArtifactStorage(str(tmp_path))
-
-    stored = storage.put_bytes("captures/page.html", b"<html>stored</html>", "text/html")
-
-    assert storage.get_bytes("captures/page.html") == b"<html>stored</html>"
-    assert storage.get_bytes(stored.storage_key) == b"<html>stored</html>"
+from webarchiver.db.models import ArtifactFile
+from webarchiver.storage.local_backend import LocalArtifactStorage, packfile_storage_key, parse_packfile_storage_key
 
 
-def test_local_artifact_storage_lists_relative_keys_and_deletes(tmp_path) -> None:
-    storage = LocalArtifactStorage(str(tmp_path))
-    storage.put_bytes("captures/page.html", b"<html>stored</html>", "text/html")
-    storage.put_bytes("captures/nested/other.html", b"<html>other</html>", "text/html")
-    storage.put_bytes("logs/run.txt", b"run", "text/plain")
-
-    assert storage.list_keys() == [
-        str(tmp_path / "captures/nested/other.html"),
-        str(tmp_path / "captures/page.html"),
-        str(tmp_path / "logs/run.txt"),
-    ]
-    assert storage.list_keys(prefix="captures/") == [
-        str(tmp_path / "captures/nested/other.html"),
-        str(tmp_path / "captures/page.html"),
-    ]
-
-    storage.delete_key("captures/page.html")
-
-    assert storage.list_keys(prefix="captures/") == [str(tmp_path / "captures/nested/other.html")]
+def _session_factory():
+    engine = create_engine("sqlite+pysqlite:///:memory:", future=True)
+    ArtifactFile.__table__.create(engine)
+    return sessionmaker(bind=engine, future=True)
 
 
-def test_local_artifact_storage_lists_key_pages_with_cursor(tmp_path) -> None:
-    storage = LocalArtifactStorage(str(tmp_path))
-    storage.put_bytes("captures/a.html", b"a", "text/html")
-    storage.put_bytes("captures/b.html", b"b", "text/html")
-    storage.put_bytes("captures/c.html", b"c", "text/html")
+def test_local_artifact_storage_appends_and_reads_packfile_bytes(tmp_path) -> None:
+    storage = LocalArtifactStorage(str(tmp_path), packfile_max_bytes=1024)
+    factory = _session_factory()
 
-    first = storage.list_keys_page(prefix="captures/", limit=2)
-    second = storage.list_keys_page(prefix="captures/", limit=2, cursor=first["next_cursor"])
+    with factory() as db:
+        first = storage.put_bytes(b"alpha", db=db, content_hash="a" * 32)
+        second = storage.put_bytes(b"beta", db=db, content_hash="b" * 32)
+        db.commit()
 
-    assert first == {
-        "keys": [
-            str(tmp_path / "captures/a.html"),
-            str(tmp_path / "captures/b.html"),
-        ],
-        "next_cursor": "2",
-        "has_more": True,
-    }
-    assert second == {
-        "keys": [str(tmp_path / "captures/c.html")],
-        "next_cursor": None,
-        "has_more": False,
-    }
+    assert first.storage_key == "artifact-pack://1/0/5"
+    assert second.storage_key == "artifact-pack://1/5/4"
+    assert storage.get_bytes(first.storage_key) == b"alpha"
+    assert storage.get_bytes(second.storage_key) == b"beta"
 
 
-def test_local_artifact_storage_treats_existing_content_addressed_key_as_immutable(tmp_path) -> None:
-    storage = LocalArtifactStorage(str(tmp_path))
-    key = "get-artifacts/aa/" + "a" * 64 + ".html"
-    first = storage.put_bytes(key, b"original", "text/html")
+def test_local_artifact_storage_creates_new_packfile_when_append_would_exceed_limit(tmp_path) -> None:
+    storage = LocalArtifactStorage(str(tmp_path), packfile_max_bytes=8)
+    factory = _session_factory()
 
-    second = storage.put_bytes(key, b"replacement", "text/html")
+    with factory() as db:
+        first = storage.put_bytes(b"12345", db=db)
+        second = storage.put_bytes(b"6789", db=db)
+        third = storage.put_bytes(b"x", db=db)
+        db.commit()
 
-    assert first.storage_key == second.storage_key
-    assert storage.get_bytes(key) == b"original"
-    assert second.size_bytes == len(b"original")
-
-
-def test_local_artifact_storage_backend_capability_profile_marks_live_listing_as_non_scale_path(tmp_path) -> None:
-    storage = LocalArtifactStorage(str(tmp_path))
-
-    profile = storage.backend_capability_profile()
-
-    assert profile == {
-        "profile": "artifact-storage-backend-capability-profile-v1",
-        "backend": "local-filesystem",
-        "object_store_profile": "posix-paths",
-        "s3_compatible": False,
-        "content_addressed_put": {
-            "conditional_create": True,
-            "idempotent_existing_key": True,
-            "payload_digest_returned": True,
-        },
-        "listing": {
-            "live_listing_supported": True,
-            "paged_listing_supported": True,
-            "live_listing_scale": "development-only",
-            "recommended_billion_object_audit": "external_inventory_required",
-        },
-        "retention": {
-            "versioning_supported": False,
-            "object_lock_supported": False,
-            "lifecycle_policy_supported": False,
-        },
-        "inventory": {
-            "scheduled_inventory_supported": False,
-            "inventory_manifest_formats": [],
-        },
-        "key_shape": {
-            "returned_storage_key": "absolute_path",
-            "stable_relative_key_lookup_supported": True,
-        },
-        "limitations": [
-            "not_distributed_storage",
-            "live_listing_not_suitable_for_billion_object_audit",
-            "no_native_object_lock",
-            "no_native_version_id",
-        ],
-    }
+    assert first.storage_key == "artifact-pack://1/0/5"
+    assert second.storage_key == "artifact-pack://1/5/4"
+    assert third.storage_key == "artifact-pack://2/0/1"
+    assert storage.get_bytes(second.storage_key) == b"6789"
 
 
-def test_s3_artifact_storage_uses_conditional_put_for_immutable_keys(monkeypatch) -> None:
-    client = MagicMock()
-    client.put_object.return_value = {}
-    monkeypatch.setattr("webarchiver.storage.s3_backend.boto3.client", lambda *args, **kwargs: client)
-    monkeypatch.setattr(
-        "webarchiver.storage.s3_backend.get_settings",
-        lambda: type(
-            "Settings",
-            (),
-            {
-                "s3_bucket": "archive-bucket",
-                "s3_region": "us-east-1",
-                "s3_endpoint_url": None,
-                "s3_access_key_id": "key",
-                "s3_secret_access_key": "secret",
-                "s3_use_ssl": True,
-            },
-        )(),
-    )
-    storage = S3ArtifactStorage()
+def test_local_artifact_storage_allows_single_payload_to_exceed_packfile_limit(tmp_path) -> None:
+    storage = LocalArtifactStorage(str(tmp_path), packfile_max_bytes=4)
+    factory = _session_factory()
 
-    storage.put_bytes("get-artifacts/aa/page.html", b"stored", "text/html")
+    with factory() as db:
+        stored = storage.put_bytes(b"larger", db=db)
+        followup = storage.put_bytes(b"ok", db=db)
+        db.commit()
 
-    client.put_object.assert_called_once_with(
-        Bucket="archive-bucket",
-        Key="get-artifacts/aa/page.html",
-        Body=b"stored",
-        IfNoneMatch="*",
-        ContentType="text/html",
-    )
+    assert stored.storage_key == "artifact-pack://1/0/6"
+    assert followup.storage_key == "artifact-pack://2/0/2"
+    assert storage.get_bytes(stored.storage_key) == b"larger"
 
 
-def test_s3_artifact_storage_reuses_existing_key_when_conditional_put_loses_race(monkeypatch) -> None:
-    client = MagicMock()
-    client.put_object.side_effect = ClientError(
-        {"Error": {"Code": "PreconditionFailed", "Message": "already exists"}},
-        "PutObject",
-    )
-    monkeypatch.setattr("webarchiver.storage.s3_backend.boto3.client", lambda *args, **kwargs: client)
-    monkeypatch.setattr(
-        "webarchiver.storage.s3_backend.get_settings",
-        lambda: type(
-            "Settings",
-            (),
-            {
-                "s3_bucket": "archive-bucket",
-                "s3_region": "us-east-1",
-                "s3_endpoint_url": None,
-                "s3_access_key_id": "key",
-                "s3_secret_access_key": "secret",
-                "s3_use_ssl": True,
-            },
-        )(),
-    )
-    storage = S3ArtifactStorage()
+def test_local_artifact_storage_lists_packfiles_with_cursor(tmp_path) -> None:
+    storage = LocalArtifactStorage(str(tmp_path), packfile_max_bytes=1)
+    factory = _session_factory()
 
-    stored = storage.put_bytes("get-artifacts/aa/page.html", b"stored", "text/html")
+    with factory() as db:
+        storage.put_bytes(b"a", db=db)
+        storage.put_bytes(b"b", db=db)
+        storage.put_bytes(b"c", db=db)
+        db.commit()
 
-    assert stored.storage_key == "get-artifacts/aa/page.html"
-    assert stored.version_id is None
-    assert stored.size_bytes == len(b"stored")
+    first = storage.list_keys_page(limit=2)
+    second = storage.list_keys_page(limit=2, cursor=first["next_cursor"])
+
+    assert first["has_more"] is True
+    assert len(first["keys"]) == 2
+    assert second["has_more"] is False
+    assert len(second["keys"]) == 1
 
 
-def test_s3_artifact_storage_backend_capability_profile_marks_s3_compatible_inventory_path(monkeypatch) -> None:
-    client = MagicMock()
-    monkeypatch.setattr("webarchiver.storage.s3_backend.boto3.client", lambda *args, **kwargs: client)
-    monkeypatch.setattr(
-        "webarchiver.storage.s3_backend.get_settings",
-        lambda: type(
-            "Settings",
-            (),
-            {
-                "s3_bucket": "archive-bucket",
-                "s3_region": "us-east-1",
-                "s3_endpoint_url": "https://ozone.example.invalid",
-                "s3_access_key_id": "key",
-                "s3_secret_access_key": "secret",
-                "s3_use_ssl": True,
-            },
-        )(),
-    )
-    storage = S3ArtifactStorage()
+def test_packfile_storage_key_parser_round_trips() -> None:
+    key = packfile_storage_key(file_id=12, offset=34, size_bytes=56)
+    parsed = parse_packfile_storage_key(key)
+
+    assert key == "artifact-pack://12/34/56"
+    assert parsed.file_id == 12
+    assert parsed.offset == 34
+    assert parsed.size_bytes == 56
+
+
+def test_local_artifact_storage_backend_capability_profile_describes_packfiles(tmp_path) -> None:
+    storage = LocalArtifactStorage(str(tmp_path), packfile_max_bytes=99)
 
     profile = storage.backend_capability_profile()
 
-    assert profile == {
-        "profile": "artifact-storage-backend-capability-profile-v1",
-        "backend": "s3-compatible",
-        "object_store_profile": "s3-api",
-        "bucket": "archive-bucket",
-        "endpoint_url_configured": True,
-        "s3_compatible": True,
-        "content_addressed_put": {
-            "conditional_create": True,
-            "idempotent_existing_key": True,
-            "payload_digest_returned": True,
-        },
-        "listing": {
-            "live_listing_supported": True,
-            "paged_listing_supported": True,
-            "live_listing_scale": "bounded-prefix-only",
-            "recommended_billion_object_audit": "scheduled_inventory_manifest",
-        },
-        "retention": {
-            "versioning_supported": "provider-dependent",
-            "object_lock_supported": "provider-dependent",
-            "lifecycle_policy_supported": "provider-dependent",
-        },
-        "inventory": {
-            "scheduled_inventory_supported": "provider-dependent",
-            "inventory_manifest_formats": ["parquet", "orc", "csv"],
-        },
-        "key_shape": {
-            "returned_storage_key": "object_key",
-            "stable_relative_key_lookup_supported": True,
-        },
-        "limitations": [
-            "capabilities_not_live_probed",
-            "provider_may_not_support_s3_inventory",
-            "live_list_objects_not_suitable_for_full_billion_object_audit",
-        ],
+    assert profile["backend"] == "local-packfile"
+    assert profile["content_addressed_put"]["hash_algorithm"] == "xxh3-128"
+    assert profile["packfile"] == {
+        "max_bytes": 99,
+        "single_writer_per_file": True,
+        "storage_key_format": "artifact-pack://{file_id}/{offset}/{size_bytes}",
     }
-
-
-def test_s3_artifact_storage_reads_bytes(monkeypatch) -> None:
-    client = MagicMock()
-    client.get_object.return_value = {"Body": MagicMock(read=MagicMock(return_value=b"stored"))}
-    monkeypatch.setattr("webarchiver.storage.s3_backend.boto3.client", lambda *args, **kwargs: client)
-    monkeypatch.setattr(
-        "webarchiver.storage.s3_backend.get_settings",
-        lambda: type(
-            "Settings",
-            (),
-            {
-                "s3_bucket": "archive-bucket",
-                "s3_region": "us-east-1",
-                "s3_endpoint_url": None,
-                "s3_access_key_id": "key",
-                "s3_secret_access_key": "secret",
-                "s3_use_ssl": True,
-            },
-        )(),
-    )
-
-    storage = S3ArtifactStorage()
-
-    assert storage.get_bytes("captures/page.html") == b"stored"
-    client.get_object.assert_called_once_with(Bucket="archive-bucket", Key="captures/page.html")
-
-
-def test_s3_artifact_storage_maps_missing_key_to_file_not_found(monkeypatch) -> None:
-    client = MagicMock()
-    client.get_object.side_effect = ClientError(
-        {"Error": {"Code": "NoSuchKey", "Message": "missing"}},
-        "GetObject",
-    )
-    monkeypatch.setattr("webarchiver.storage.s3_backend.boto3.client", lambda *args, **kwargs: client)
-    monkeypatch.setattr(
-        "webarchiver.storage.s3_backend.get_settings",
-        lambda: type(
-            "Settings",
-            (),
-            {
-                "s3_bucket": "archive-bucket",
-                "s3_region": "us-east-1",
-                "s3_endpoint_url": None,
-                "s3_access_key_id": "key",
-                "s3_secret_access_key": "secret",
-                "s3_use_ssl": True,
-            },
-        )(),
-    )
-    storage = S3ArtifactStorage()
-
-    try:
-        storage.get_bytes("captures/missing.html")
-    except FileNotFoundError as exc:
-        assert str(exc) == "captures/missing.html"
-    else:
-        raise AssertionError("expected FileNotFoundError")
-
-
-def test_s3_artifact_storage_lists_keys_and_deletes(monkeypatch) -> None:
-    client = MagicMock()
-    paginator = MagicMock()
-    paginator.paginate.return_value = [
-        {"Contents": [{"Key": "captures/page.html"}]},
-        {"Contents": [{"Key": "captures/nested/other.html"}]},
-    ]
-    client.get_paginator.return_value = paginator
-    monkeypatch.setattr("webarchiver.storage.s3_backend.boto3.client", lambda *args, **kwargs: client)
-    monkeypatch.setattr(
-        "webarchiver.storage.s3_backend.get_settings",
-        lambda: type(
-            "Settings",
-            (),
-            {
-                "s3_bucket": "archive-bucket",
-                "s3_region": "us-east-1",
-                "s3_endpoint_url": None,
-                "s3_access_key_id": "key",
-                "s3_secret_access_key": "secret",
-                "s3_use_ssl": True,
-            },
-        )(),
-    )
-    storage = S3ArtifactStorage()
-
-    assert storage.list_keys(prefix="captures/") == [
-        "captures/page.html",
-        "captures/nested/other.html",
-    ]
-    storage.delete_key("captures/page.html")
-
-    client.get_paginator.assert_called_once_with("list_objects_v2")
-    paginator.paginate.assert_called_once_with(Bucket="archive-bucket", Prefix="captures/")
-    client.delete_object.assert_called_once_with(Bucket="archive-bucket", Key="captures/page.html")
-
-
-def test_s3_artifact_storage_lists_key_page_with_continuation_token(monkeypatch) -> None:
-    client = MagicMock()
-    client.list_objects_v2.return_value = {
-        "Contents": [{"Key": "captures/page.html"}],
-        "NextContinuationToken": "next-token",
-        "IsTruncated": True,
-    }
-    monkeypatch.setattr("webarchiver.storage.s3_backend.boto3.client", lambda *args, **kwargs: client)
-    monkeypatch.setattr(
-        "webarchiver.storage.s3_backend.get_settings",
-        lambda: type(
-            "Settings",
-            (),
-            {
-                "s3_bucket": "archive-bucket",
-                "s3_region": "us-east-1",
-                "s3_endpoint_url": None,
-                "s3_access_key_id": "key",
-                "s3_secret_access_key": "secret",
-                "s3_use_ssl": True,
-            },
-        )(),
-    )
-    storage = S3ArtifactStorage()
-
-    page = storage.list_keys_page(prefix="captures/", limit=25, cursor="cursor-token")
-
-    assert page == {
-        "keys": ["captures/page.html"],
-        "next_cursor": "next-token",
-        "has_more": True,
-    }
-    client.list_objects_v2.assert_called_once_with(
-        Bucket="archive-bucket",
-        Prefix="captures/",
-        MaxKeys=25,
-        ContinuationToken="cursor-token",
-    )

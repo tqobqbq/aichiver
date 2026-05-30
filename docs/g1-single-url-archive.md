@@ -72,7 +72,7 @@ ArchiveService.capture_url(db, url)        (application/archive_service.py:87)
         ↓
    BaselineCrawlerScript.capture_url
       ├─ 写 urls / apex_domains / full_domains
-      ├─ 写 get_artifacts (payload 落到 artifact storage)
+      ├─ 写 artifacts (payload 落到本地 packfile artifact storage)
       ├─ 写 get_captures (含 final_url, http_status, content_type_code)
       ├─ 抽链入 topic_frontier_states / discovered_observations
       └─ upsert_replay_urlkey_capture_index + upsert_capture_payload_digest_index

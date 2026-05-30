@@ -19,10 +19,10 @@ WebArchiver 维持两类明显不同的代码边界：
 
 ## 主线一：网页保存
 
-`ArchiveService.capture_url()` 通过脚本或 route package 抓取，保存 `urls`、`get_artifacts`/`post_artifacts`、`get_captures`/`post_captures`，唯一渲染面是 `render_view(capture_id)`。
+`ArchiveService.capture_url()` 通过脚本或 route package 抓取，保存 `urls`、`artifact_files`/`artifacts`、`get_captures`/`post_captures`，唯一渲染面是 `render_view(capture_id)`。
 
 - **能力策略**：生成脚本受 `capability_policy` 约束——template generation injects default capability_policy；运行时 capability_policy must be allowed，即仅 allowed generated-script transport（requests / playwright / post 基线）可用，越权传输被拒。
-- **保存证据**：capture 写入后产生 `capture_completed` 事件证据；WARC/WACZ readiness 由 capture manifest 评估，导出遵循 warc-1.1-record-descriptor 记录格式，并提供 `.warc` / `.wacz` 导出与 wacz 完整性视图。
+- **保存证据**：capture 写入后产生 `capture_completed` 事件证据；用户已明确决定不提供 WARC/WACZ 导出，平台不暴露 `.warc`、`.wacz` 或 WACZ 完整性视图，只保留内部 capture manifest、dependency index、render/replay 与 payload reuse 证据。
 - **去重与搜索**：`duplicate-canonical-url` 通过 payload digest index 识别重复；`capture_search_documents` 由 `search-reindex` 重建，覆盖 GET/POST capture 与 `site_payload` 有用 payload；`replay_qa` 通过只依赖存储数据的回放路径校验归档可回看。
 - **存储生命周期**：`storage_lifecycle.py` 仅保留可执行运维（审计孤儿对象、删除、修复缺失引用）；历史的 fixity/billing/invoice/cost/object-lock/inventory 合规机制已删除（对单机本地部署超配）。
 

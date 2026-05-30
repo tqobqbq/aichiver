@@ -3,16 +3,18 @@ from __future__ import annotations
 from datetime import UTC, datetime
 import gzip
 import hashlib
+import inspect
 import json
 import struct
 from types import SimpleNamespace
 from urllib.parse import urlsplit
 
-from webarchiver.db.codebooks import content_type_codes, request_method_codes, scheme_codes
-from webarchiver.db.models import ApexDomain, FullDomain, GetArtifact, PendingNetworkResponse, PostArtifact, Url
+import xxhash
+
+from webarchiver.db.codebooks import request_method_codes, scheme_codes
+from webarchiver.db.models import Artifact, ApexDomain, FullDomain, PendingNetworkResponse, Url
 from webarchiver.scheduler.domain_identity import extract_domain_parts
 from webarchiver.storage.factory import build_artifact_storage
-from webarchiver.storage.payload_contract import artifact_payload_columns, artifact_payload_contract
 
 PENDING_RESPONSE_BODY_ENVELOPE_MAGIC = b"WEBARCHIVER-PENDING-BODY\x00"
 _PENDING_RESPONSE_BODY_MIN_COMPRESS_BYTES = 1024
@@ -135,88 +137,47 @@ def ingest_discovered_url(db, url: str, method_name: str = "get") -> Url:
     return row
 
 
-def store_get_artifact(db, data: bytes, content_type: str | None) -> GetArtifact:
-    return _store_content_addressed_artifact(
-        db,
-        model=GetArtifact,
-        namespace="get-artifacts",
-        data=data,
-        content_type=content_type,
-    )
-
-
-def store_post_artifact(db, data: bytes, content_type: str | None) -> PostArtifact:
-    return _store_content_addressed_artifact(
-        db,
-        model=PostArtifact,
-        namespace="post-artifacts",
-        data=data,
-        content_type=content_type,
-    )
+def store_artifact(db, data: bytes, content_type: str | None) -> Artifact:
+    return _store_content_addressed_artifact(db, data=data, content_type=content_type)
 
 
 def content_addressed_artifact_key(*, namespace: str, content_hash: str, content_type: str | None) -> str:
     normalized_hash = str(content_hash).strip().lower()
-    if len(normalized_hash) != 64 or any(char not in "0123456789abcdef" for char in normalized_hash):
-        raise ValueError("content_hash must be a sha256 hex digest")
+    if len(normalized_hash) != 32 or any(char not in "0123456789abcdef" for char in normalized_hash):
+        raise ValueError("content_hash must be an xxh3-128 hex digest")
     normalized_namespace = namespace.strip().strip("/")
-    if normalized_namespace not in {"get-artifacts", "post-artifacts"}:
+    if normalized_namespace != "artifacts":
         raise ValueError("unsupported artifact namespace")
-    suffix = ".html" if normalized_namespace == "get-artifacts" and _is_html_content_type(content_type) else ".bin"
-    return f"{normalized_namespace}/{normalized_hash[:2]}/{normalized_hash}{suffix}"
+    _ = content_type
+    return f"{normalized_namespace}/{normalized_hash[:2]}/{normalized_hash}.bin"
 
 
-def _store_content_addressed_artifact(db, *, model, namespace: str, data: bytes, content_type: str | None):
-    content_hash = hashlib.sha256(data).hexdigest()
+def _store_content_addressed_artifact(db, *, data: bytes, content_type: str | None):
+    _ = content_type
+    content_hash = xxhash.xxh3_128_hexdigest(data)
     size_bytes = len(data)
     existing = (
-        db.query(model)
+        db.query(Artifact)
         .filter(
-            model.content_hash == content_hash,
-            model.size_bytes == size_bytes,
-            model.is_deleted.is_(False),
+            Artifact.content_hash == content_hash,
+            Artifact.size_bytes == size_bytes,
+            Artifact.is_deleted.is_(False),
         )
         .one_or_none()
     )
     if existing:
-        _apply_artifact_payload_contract(existing, namespace=namespace, content_type=content_type)
         return existing
     storage = build_artifact_storage()
-    key = content_addressed_artifact_key(namespace=namespace, content_hash=content_hash, content_type=content_type)
-    stored = storage.put_bytes(key, data, content_type=content_type)
-    stored_key = str(getattr(stored, "storage_key", key) or key)
-    stored_hash = str(getattr(stored, "content_hash", content_hash) or content_hash)
-    stored_size = int(getattr(stored, "size_bytes", size_bytes) or size_bytes)
-    contract = artifact_payload_contract(
-        namespace=namespace,
-        storage_key=stored_key,
-        content_hash=stored_hash,
-        size_bytes=stored_size,
-        content_type=content_type,
-    )
-    row = model(
-        storage_path=stored_key,
-        content_hash=stored_hash,
-        size_bytes=stored_size,
-        content_type_code=content_type_codes.get_or_create(db, content_type or "application/octet-stream"),
-        **artifact_payload_columns(contract),
+    stored = storage.put_bytes(data, db=db, content_hash=content_hash, content_type=content_type)
+    row = Artifact(
+        file_id=int(getattr(stored, "file_id")),
+        offset=int(getattr(stored, "offset")),
+        content_hash=content_hash,
+        size_bytes=size_bytes,
     )
     db.add(row)
     db.flush()
     return row
-
-
-def _apply_artifact_payload_contract(row: object, *, namespace: str, content_type: str | None) -> None:
-    contract = artifact_payload_contract(
-        namespace=namespace,
-        storage_key=str(getattr(row, "storage_path", "")),
-        content_hash=str(getattr(row, "content_hash", "")),
-        size_bytes=int(getattr(row, "size_bytes", 0)),
-        content_type=content_type,
-    )
-    for name, value in artifact_payload_columns(contract).items():
-        if getattr(row, name, None) in (None, ""):
-            setattr(row, name, value)
 
 
 def _is_html_content_type(content_type: str | None) -> bool:
@@ -236,7 +197,7 @@ def store_pending_network_response(
     source_capture_kind: str,
     source_capture_id: int,
 ) -> PendingNetworkResponse:
-    body_storage = pending_response_external_body_storage(body, content_type=content_type)
+    body_storage = pending_response_external_body_storage(db, body, content_type=content_type)
     stored_body = b"" if body_storage is not None else encode_pending_response_body(body, content_type=content_type)
     row = PendingNetworkResponse(
         url_id=url_id,
@@ -273,7 +234,7 @@ def compress_pending_response_body_for_external_object(body: bytes, *, codec: st
     raise ValueError("unsupported pending response external body codec")
 
 
-def pending_response_external_body_storage(body: bytes, *, content_type: str | None = None) -> dict[str, object] | None:
+def pending_response_external_body_storage(db, body: bytes, *, content_type: str | None = None) -> dict[str, object] | None:
     raw_body = bytes(body or b"")
     if len(raw_body) < _PENDING_RESPONSE_BODY_MIN_COMPRESS_BYTES:
         return None
@@ -287,9 +248,12 @@ def pending_response_external_body_storage(body: bytes, *, content_type: str | N
     shard_id = int(digest_prefix, 16) % _PENDING_RESPONSE_BODY_EXTERNAL_SHARD_COUNT
     extension = _pending_response_body_codec_extension(codec)
     key = f"pending-network-responses/{shard_id:04d}/{digest[:2]}/{digest}.{extension}"
-    stored = build_artifact_storage().put_bytes(
+    storage = build_artifact_storage()
+    stored = _put_storage_bytes(
+        storage,
         key,
         compressed,
+        db=db,
         content_type=_pending_response_body_object_content_type(codec),
     )
     storage_key = str(getattr(stored, "storage_key", key) or key)
@@ -310,6 +274,24 @@ def pending_response_external_body_storage(body: bytes, *, content_type: str | N
             "sha256_prefix": digest[:2],
         },
     }
+
+
+def _put_storage_bytes(storage: object, *args, db=None, content_type: str | None = None):
+    put_bytes = getattr(storage, "put_bytes")
+    target = getattr(put_bytes, "side_effect", None) if callable(getattr(put_bytes, "side_effect", None)) else put_bytes
+    if _callable_accepts_keyword(target, "db"):
+        return put_bytes(*args, db=db, content_type=content_type)
+    return put_bytes(*args, content_type=content_type)
+
+
+def _callable_accepts_keyword(func: object, name: str) -> bool:
+    try:
+        signature = inspect.signature(func)
+    except (TypeError, ValueError):
+        return True
+    return name in signature.parameters or any(
+        parameter.kind == inspect.Parameter.VAR_KEYWORD for parameter in signature.parameters.values()
+    )
 
 
 def _best_pending_response_external_body_codec(

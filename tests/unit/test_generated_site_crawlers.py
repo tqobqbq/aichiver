@@ -8,7 +8,7 @@ import pytest
 
 import webarchiver.application.generated_site_crawlers as generated_site_crawlers_module
 from webarchiver.application.generated_site_crawlers import GeneratedSiteCrawlerService
-from webarchiver.db.models import CrawlerScript, GeneratedCrawlerAutomationRequest, GeneratedScriptRun, GeneratedSiteCrawler, GeneratedSiteCrawlerPayload, GetArtifact, PostArtifact
+from webarchiver.db.models import Artifact, CrawlerScript, GeneratedCrawlerAutomationRequest, GeneratedScriptRun, GeneratedSiteCrawler, GeneratedSiteCrawlerPayload
 
 
 class _CreateDb:
@@ -168,8 +168,8 @@ class _PayloadDb:
         run: GeneratedScriptRun,
         existing_payloads: list[GeneratedSiteCrawlerPayload] | None = None,
         existing_requests: list[GeneratedCrawlerAutomationRequest] | None = None,
-        get_artifacts: list[GetArtifact] | None = None,
-        post_artifacts: list[PostArtifact] | None = None,
+        get_artifacts: list[Artifact] | None = None,
+        post_artifacts: list[Artifact] | None = None,
         script: CrawlerScript | None = None,
     ) -> None:
         self.crawler = crawler
@@ -193,9 +193,9 @@ class _PayloadDb:
             return _PayloadQuery(self.requests)
         if model is CrawlerScript:
             return _PayloadQuery([self.script])
-        if model is GetArtifact:
+        if model is Artifact:
             return _PayloadQuery(self.get_artifacts)
-        if model is PostArtifact:
+        if model is Artifact:
             return _PayloadQuery(self.post_artifacts)
         raise AssertionError(f"unexpected model {model!r}")
 

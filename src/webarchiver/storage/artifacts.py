@@ -9,3 +9,5 @@ class StoredArtifact:
     version_id: str | None
     size_bytes: int | None = None
     content_hash: str | None = None
+    file_id: int | None = None
+    offset: int | None = None

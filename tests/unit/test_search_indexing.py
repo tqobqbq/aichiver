@@ -3,7 +3,7 @@ from types import SimpleNamespace
 
 from sqlalchemy import text
 
-from webarchiver.db.models import CaptureSearchDocument, GeneratedSiteCrawlerPayload, GetArtifact, GetCapture, PostCapture, TopicFrontierState, Url
+from webarchiver.db.models import CaptureSearchDocument, GeneratedSiteCrawlerPayload, Artifact, GetCapture, PostCapture, TopicFrontierState, Url
 from webarchiver.extract.readable_text import READABLE_TEXT_EXTRACTION_DESCRIPTOR
 from webarchiver.search.indexing import build_search_document
 
@@ -373,7 +373,7 @@ def test_rebuild_capture_search_documents_persists_get_capture_document() -> Non
         storage_path="get-artifacts/99.html",
         content_hash="a" * 64,
     )
-    db = _FakeDb({GetCapture: [get_capture], PostCapture: [], Url: [url], GetArtifact: [artifact]})
+    db = _FakeDb({GetCapture: [get_capture], PostCapture: [], Url: [url], Artifact: [artifact]})
     storage = _FakeStorage({"get-artifacts/99.html": b"<html>needle phrase</html>"})
 
     result = rebuild_capture_search_documents(db, storage=storage, limit=10)
@@ -508,7 +508,7 @@ def test_rebuild_search_documents_refreshes_captures_and_generated_site_payloads
             PostCapture: [],
             Url: [url],
             TopicFrontierState: [],
-            GetArtifact: [artifact],
+            Artifact: [artifact],
             GeneratedSiteCrawlerPayload: [payload],
             CaptureSearchDocument: [],
         }
@@ -594,7 +594,7 @@ def test_rebuild_capture_search_documents_indexes_readable_text_without_obvious_
         storage_path="get-artifacts/99.html",
         content_hash="a" * 64,
     )
-    db = _FakeDb({GetCapture: [get_capture], PostCapture: [], Url: [url], GetArtifact: [artifact]})
+    db = _FakeDb({GetCapture: [get_capture], PostCapture: [], Url: [url], Artifact: [artifact]})
     storage = _FakeStorage(
         {
             "get-artifacts/99.html": (
@@ -706,7 +706,7 @@ def test_rebuild_capture_search_documents_skips_attribute_marked_template_noise(
         content_hash="h" * 64,
         is_deleted=False,
     )
-    db = _FakeDb({GetCapture: [get_capture], PostCapture: [], Url: [url], GetArtifact: [artifact]})
+    db = _FakeDb({GetCapture: [get_capture], PostCapture: [], Url: [url], Artifact: [artifact]})
     storage = _FakeStorage(
         {
             "get-artifacts/99.html": (
@@ -765,7 +765,7 @@ def test_rebuild_capture_search_documents_indexes_topic_relevance_metadata() -> 
             GetCapture: [get_capture],
             PostCapture: [],
             Url: [url],
-            GetArtifact: [artifact],
+            Artifact: [artifact],
             TopicFrontierState: [frontier_state],
         }
     )

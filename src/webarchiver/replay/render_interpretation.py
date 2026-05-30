@@ -5,7 +5,7 @@ from typing import TypeAlias
 
 from sqlalchemy.orm import Session
 
-from webarchiver.db.models import ContentTypeCode, GetArtifact, GetCapture
+from webarchiver.db.models import ContentTypeCode, Artifact, GetCapture
 from webarchiver.replay.render_context import RenderContext, RenderContextArtifactMissing, RenderContextNotFound
 from webarchiver.storage.factory import build_artifact_storage
 
@@ -41,7 +41,7 @@ def build_render_context(db: Session, capture_id: int) -> RenderContextBuildResu
     artifact_id = getattr(capture, "artifact_id", None)
     artifact = None
     if artifact_id is not None:
-        artifact = db.query(GetArtifact).filter(GetArtifact.id == artifact_id, GetArtifact.is_deleted.is_(False)).one_or_none()
+        artifact = db.query(Artifact).filter(Artifact.id == artifact_id, Artifact.is_deleted.is_(False)).one_or_none()
     if artifact is None:
         return RenderContextArtifactMissing(message="Artifact not found.", provenance_label=_PROVENANCE_LABEL)
 
@@ -141,13 +141,17 @@ def _read_artifact_bytes(storage_key: str) -> bytes:
     raise RuntimeError(f"Artifact storage backend must implement get_bytes(): {type(storage).__name__}")
 
 
-def _resolve_content_type(db: Session, *, capture: GetCapture, artifact: GetArtifact) -> str | None:
-    for code_id in (getattr(artifact, "content_type_code", None), getattr(capture, "content_type_code", None)):
-        content_type = _lookup_content_type_name(db, code_id)
-        if content_type is not None:
-            return content_type
-
-    return _normalize_content_type_from_headers(getattr(capture, "response_headers_json", None))
+def _resolve_content_type(db: Session, *, capture: GetCapture, artifact: Artifact) -> str | None:
+    _ = artifact
+    content_type = _lookup_content_type_name(db, getattr(capture, "content_type_code", None))
+    if content_type is not None:
+        return content_type
+    headers = getattr(capture, "response_headers_json", None)
+    if isinstance(headers, dict):
+        for key, value in headers.items():
+            if isinstance(key, str) and key.lower() == "content-type":
+                return _normalize_content_type_name(value)
+    return None
 
 
 def _lookup_content_type_name(db: Session, code_id: int | None) -> str | None:
@@ -161,22 +165,11 @@ def _lookup_content_type_name(db: Session, code_id: int | None) -> str | None:
     return _normalize_content_type_name(getattr(row, "name", None))
 
 
-def _normalize_content_type_from_headers(response_headers_json: object) -> str | None:
-    if not isinstance(response_headers_json, dict):
-        return None
-
-    for key, value in response_headers_json.items():
-        if isinstance(key, str) and key.lower() == "content-type":
-            return _normalize_content_type_name(value)
-
-    return None
-
-
 def _normalize_content_type_name(value: object) -> str | None:
     if not isinstance(value, str):
         return None
 
-    normalized = value.split(";", 1)[0].strip().lower()
+    normalized = value.strip().lower()
     return normalized or None
 
 

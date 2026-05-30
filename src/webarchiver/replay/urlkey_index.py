@@ -10,7 +10,7 @@ from sqlalchemy import or_
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.orm import Session
 
-from webarchiver.db.models import GetArtifact, GetCapture, PostCapture, ReplayUrlkeyCaptureIndex
+from webarchiver.db.models import ContentTypeCode, Artifact, GetCapture, PostCapture, ReplayUrlkeyCaptureIndex
 from webarchiver.replay.memento import cdxj_timestamp, cdxj_urlkey
 
 
@@ -42,6 +42,7 @@ def build_replay_urlkey_index_values(
     *,
     capture_kind: str,
     artifact: object | None = None,
+    content_type: str | None = None,
 ) -> dict[str, object] | None:
     capture_id = _positive_int(getattr(capture, "id", None))
     final_url = getattr(capture, "final_url", None)
@@ -58,7 +59,7 @@ def build_replay_urlkey_index_values(
         "capture_id": capture_id,
         "url_id": _positive_int(getattr(capture, "url_id", None)),
         "http_status": _http_status(capture),
-        "mime": _capture_mime(capture),
+        "mime": _capture_mime(capture, content_type=content_type),
         "digest": _artifact_digest(artifact),
     }
 
@@ -89,7 +90,12 @@ def _upsert_replay_urlkey_capture_index(
     if capture is None:
         return None
     artifact = _response_artifact_row(db, capture=capture, capture_kind=capture_kind)
-    values = build_replay_urlkey_index_values(capture, capture_kind=capture_kind, artifact=artifact)
+    values = build_replay_urlkey_index_values(
+        capture,
+        capture_kind=capture_kind,
+        artifact=artifact,
+        content_type=_lookup_content_type_name(db, getattr(capture, "content_type_code", None)),
+    )
     if values is None:
         return None
     row = (
@@ -345,7 +351,7 @@ def replay_urlkey_index_coverage_profile(db: Session, *, limit: int = 100) -> di
             "not_full_index_scan",
             "not_index_repair_job",
             "not_global_cdx_server",
-            "not_warc_record_locator",
+            "not_archive_record_locator",
             "not_payload_validation",
             "raw_url_not_returned",
             "artifact_paths_not_returned",
@@ -432,7 +438,7 @@ def _response_artifact_row(db: Session, *, capture: object, capture_kind: str) -
     artifact_id = _positive_int(artifact_id)
     if artifact_id is None:
         return None
-    return db.query(GetArtifact).filter(GetArtifact.id == artifact_id, GetArtifact.is_deleted.is_(False)).one_or_none()
+    return db.query(Artifact).filter(Artifact.id == artifact_id, Artifact.is_deleted.is_(False)).one_or_none()
 
 
 def _capture_datetime(capture: object) -> datetime | None:
@@ -489,16 +495,27 @@ def _datetime_or_none(value: object) -> datetime | None:
     return value.astimezone(timezone.utc)
 
 
-def _capture_mime(capture: object) -> str | None:
+def _capture_mime(capture: object, *, content_type: str | None = None) -> str | None:
     direct = _optional_str(getattr(capture, "mime", None))
     if direct is not None:
         return direct.split(";", 1)[0].strip().lower() or None
+    if isinstance(content_type, str):
+        return content_type.split(";", 1)[0].strip().lower() or None
     headers = getattr(capture, "response_headers_json", None)
     if isinstance(headers, dict):
         for key, value in headers.items():
             if isinstance(key, str) and key.lower() == "content-type" and isinstance(value, str):
                 return value.split(";", 1)[0].strip().lower() or None
     return None
+
+
+def _lookup_content_type_name(db: Session, code_id: int | None) -> str | None:
+    code_id = _positive_int(code_id)
+    if code_id is None:
+        return None
+    row = db.query(ContentTypeCode).filter(ContentTypeCode.id == code_id).one_or_none()
+    name = getattr(row, "name", None) if row is not None else None
+    return name if isinstance(name, str) and name.strip() else None
 
 
 def _http_status(capture: object) -> int | None:
@@ -516,7 +533,7 @@ def _artifact_digest(artifact: object | None) -> str | None:
     digest = _optional_str(getattr(artifact, "content_hash", None))
     if digest is None:
         return None
-    return digest if len(digest) == 64 else None
+    return digest if len(digest) in {32, 64} else None
 
 
 def _positive_int(value: Any) -> int | None:

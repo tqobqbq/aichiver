@@ -10,9 +10,8 @@ from typing import Protocol
 from sqlalchemy.orm import Session
 
 from webarchiver.db.models import (
-    GetArtifact,
+    Artifact,
     PendingNetworkResponse,
-    PostArtifact,
 )
 from webarchiver.storage.factory import build_artifact_storage
 
@@ -154,6 +153,8 @@ def cleanup_orphan_artifacts(
         eligible_orphan_keys = orphan_keys
     keys_to_delete = _apply_limit(eligible_orphan_keys, limit)
     blocked_referenced_keys = [key for key in stored_keys if key in referenced_keys]
+    profile = _storage_capability_profile(storage)
+    packfile_cleanup_blocked = bool(keys_to_delete) and profile.get("backend") == "local-packfile"
     current_plan_identity = None
     if approval is not None:
         current_plan_identity = _deletion_plan_identity(
@@ -174,8 +175,9 @@ def cleanup_orphan_artifacts(
             "approved_by": approval.approved_by,
             "candidate_set_match": True,
         }
-    for key in keys_to_delete:
-        storage.delete_key(key)
+    if not packfile_cleanup_blocked:
+        for key in keys_to_delete:
+            storage.delete_key(key)
     audit = _build_audit_report(
         storage=storage,
         prefix=prefix,
@@ -192,6 +194,12 @@ def cleanup_orphan_artifacts(
     result["deleted_key_count"] = len(keys_to_delete)
     result["deleted_key_truncated"] = len(keys_to_delete) < len(eligible_orphan_keys)
     result["deleted_keys"] = keys_to_delete
+    if packfile_cleanup_blocked:
+        result["deleted_count"] = 0
+        result["deleted_key_count"] = 0
+        result["deleted_keys"] = []
+        result["cleanup_status"] = "unsupported_for_packfile_backend"
+        result["cleanup_blocked_keys"] = keys_to_delete
     if required_approved_plan_id is not None:
         result["required_approved_plan_id"] = required_approved_plan_id
         result["approval_gate"] = approval_gate
@@ -221,6 +229,24 @@ def repair_missing_artifact_storage_references(
     if isinstance(limit, bool) or limit < 1 or limit > 10_000:
         raise ValueError("limit must be between 1 and 10000")
     storage = storage or _build_storage()
+    profile = _storage_capability_profile(storage)
+    if profile.get("backend") == "local-packfile":
+        return {
+            "profile": "content-addressed-artifact-missing-reference-repair-executor-v1",
+            "storage_backend": "local-packfile",
+            "prefix": prefix,
+            "apply_repairs": bool(apply_repairs),
+            "status": "unsupported_for_packfile_backend",
+            "reason": "packfile artifact locations are allocated through artifact_files rows",
+            "missing_repairable_artifact_count": 0,
+            "repair_candidate_count": 0,
+            "repaired_count": 0,
+            "failed_count": 0,
+            "skipped_missing_without_source_count": 0,
+            "repair_candidates": [],
+            "repaired": [],
+            "failed": [],
+        }
     stored_keys = set(_stored_artifact_keys(storage, prefix=prefix))
     active_artifacts = _active_repairable_artifact_entries(db, prefix=prefix)
     source_by_identity: dict[tuple[str, int], list[dict[str, object]]] = {}
@@ -339,7 +365,7 @@ def _build_storage() -> ArtifactStorage:
 
 def _referenced_artifact_storage_keys(db: Session) -> set[str]:
     keys: set[str] = set()
-    for model in (GetArtifact, PostArtifact):
+    for model in _artifact_query_models(db):
         for row in _active_artifact_rows(db, model):
             if getattr(row, "is_deleted", False) is True:
                 continue
@@ -355,12 +381,12 @@ def _referenced_artifact_storage_keys(db: Session) -> set[str]:
 
 def _active_repairable_artifact_entries(db: Session, *, prefix: str | None = None) -> list[dict[str, object]]:
     entries: list[dict[str, object]] = []
-    for artifact_kind, model in (("get", GetArtifact), ("post", PostArtifact)):
+    for artifact_kind, model in _artifact_query_models_with_kind(db):
         for row in _active_artifact_rows(db, model):
             if getattr(row, "is_deleted", False) is True:
                 continue
             storage_path = getattr(row, "storage_path", None)
-            content_hash = _normalized_sha256_hex(getattr(row, "content_hash", None))
+            content_hash = _normalized_content_hash(getattr(row, "content_hash", None))
             size_bytes = _positive_int_or_none(getattr(row, "size_bytes", None))
             artifact_id = getattr(row, "id", None)
             if (
@@ -414,11 +440,11 @@ def _repair_error_kind(exc: Exception) -> str:
     return type(exc).__name__[:80]
 
 
-def _normalized_sha256_hex(value: object) -> str | None:
+def _normalized_content_hash(value: object) -> str | None:
     if not isinstance(value, str):
         return None
     normalized = value.strip().lower()
-    if len(normalized) != 64 or any(char not in "0123456789abcdef" for char in normalized):
+    if len(normalized) not in {32, 64} or any(char not in "0123456789abcdef" for char in normalized):
         return None
     return normalized
 
@@ -443,7 +469,7 @@ def _pending_response_body_rows(db: Session) -> list[object]:
 
 def _artifact_created_at_by_storage_key(db: Session) -> dict[str, datetime]:
     created_at_by_key: dict[str, datetime] = {}
-    for model in (GetArtifact, PostArtifact):
+    for model in _artifact_query_models(db):
         for row in _artifact_rows(db, model):
             storage_path = getattr(row, "storage_path", None)
             created_at = getattr(row, "created_at", None)
@@ -455,6 +481,16 @@ def _artifact_created_at_by_storage_key(db: Session) -> dict[str, datetime]:
             if existing is None or normalized_created_at > existing:
                 created_at_by_key[key] = normalized_created_at
     return created_at_by_key
+
+
+def _artifact_query_models(db: Session) -> tuple[type, ...]:
+    _ = db
+    return (Artifact,)
+
+
+def _artifact_query_models_with_kind(db: Session) -> tuple[tuple[str, type], ...]:
+    _ = db
+    return (("artifact", Artifact),)
 
 
 def _find_latest_artifact_storage_deletion_plan_decision(db: Session, plan_id: str) -> object | None:
@@ -581,6 +617,14 @@ def _build_audit_report(
         orphan_keys=limited_orphans,
         truncated=len(limited_orphans) < len(orphan_keys),
     )
+
+
+def _storage_capability_profile(storage: object) -> dict[str, object]:
+    profile = getattr(storage, "backend_capability_profile", None)
+    if callable(profile):
+        value = profile()
+        return value if isinstance(value, dict) else {}
+    return {}
 
 
 def _apply_limit(keys: list[str], limit: int | None) -> list[str]:

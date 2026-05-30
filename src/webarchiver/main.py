@@ -35,8 +35,6 @@ _SENSITIVE_CONFIG_FIELDS = {
     "database_url",
     "trial_database_url",
     "secret_key",
-    "s3_access_key_id",
-    "s3_secret_access_key",
 }
 _SECRET_VALUE_PATTERN = re.compile(
     r"(sk-[A-Za-z0-9_-]{20,}|xox[baprs]-[A-Za-z0-9-]{10,}|AKIA[0-9A-Z]{16}|AIza[0-9A-Za-z_-]{35})"
@@ -587,7 +585,7 @@ def main() -> None:
 
     if args.command == "generate-extractor":
         from webarchiver.application.generated_workflow import GeneratedScriptWorkflow
-        from webarchiver.db.models import GetArtifact, GetCapture
+        from webarchiver.db.models import ContentTypeCode, Artifact, GetCapture
         from webarchiver.storage.factory import build_artifact_storage
 
         workflow = GeneratedScriptWorkflow(archive_service=archive_service)
@@ -605,8 +603,8 @@ def main() -> None:
                 artifact = None
                 if capture.artifact_id is not None:
                     artifact = (
-                        db.query(GetArtifact)
-                        .filter(GetArtifact.id == capture.artifact_id, GetArtifact.is_deleted.is_(False))
+                        db.query(Artifact)
+                        .filter(Artifact.id == capture.artifact_id, Artifact.is_deleted.is_(False))
                         .one_or_none()
                     )
                 if artifact is None:
@@ -616,11 +614,10 @@ def main() -> None:
                 from webarchiver.replay.render_interpretation import _decode_with_charset_detection
 
                 content_type = "text/html"
-                if isinstance(capture.response_headers_json, dict):
-                    for key, value in capture.response_headers_json.items():
-                        if isinstance(key, str) and key.lower() == "content-type" and isinstance(value, str):
-                            content_type = value
-                            break
+                if capture.content_type_code is not None:
+                    row = db.query(ContentTypeCode).filter(ContentTypeCode.id == capture.content_type_code).one_or_none()
+                    if row is not None and getattr(row, "name", None):
+                        content_type = str(row.name)
                 decoded, decoded_ok, _ = _decode_with_charset_detection(raw, content_type=content_type)
                 if not decoded_ok or decoded is None:
                     parser.error(f"capture {capture_id} payload could not be decoded as text")
@@ -664,7 +661,7 @@ def main() -> None:
 
     if args.command == "run-topic":
         from webarchiver.application.generated_workflow import GeneratedScriptWorkflow
-        from webarchiver.db.models import GetArtifact, GetCapture
+        from webarchiver.db.models import Artifact, GetCapture
         from webarchiver.replay.render_interpretation import _decode_with_charset_detection
         from webarchiver.storage.factory import build_artifact_storage
         from webarchiver.scoring.topic_profile import load_topic_profile
@@ -771,7 +768,7 @@ def main() -> None:
                 with SessionLocal() as db:
                     sample_capture_rows = db.execute(
                         sa_text(
-                            "SELECT gc.id, gc.final_url, gc.artifact_id, gc.response_headers_json "
+                            "SELECT gc.id, gc.final_url, gc.artifact_id, gc.content_type_code "
                             "FROM get_captures gc "
                             "JOIN urls u ON u.id = gc.url_id "
                             "JOIN full_domains fd ON fd.id = u.full_domain_id "
@@ -791,19 +788,19 @@ def main() -> None:
                 sample_capture_id = int(sample_row[0])
                 final_url = str(sample_row[1] or "")
                 artifact_id = int(sample_row[2])
-                headers = sample_row[3] if isinstance(sample_row[3], dict) else {}
                 content_type = "text/html"
-                for key, value in (headers or {}).items():
-                    if isinstance(key, str) and key.lower() == "content-type" and isinstance(value, str):
-                        content_type = value
-                        break
+                content_type_code = int(sample_row[3]) if sample_row[3] is not None else None
                 storage = build_artifact_storage()
                 with SessionLocal() as db:
                     artifact = (
-                        db.query(GetArtifact)
-                        .filter(GetArtifact.id == artifact_id, GetArtifact.is_deleted.is_(False))
+                        db.query(Artifact)
+                        .filter(Artifact.id == artifact_id, Artifact.is_deleted.is_(False))
                         .one_or_none()
                     )
+                    if content_type_code is not None:
+                        row = db.query(ContentTypeCode).filter(ContentTypeCode.id == content_type_code).one_or_none()
+                        if row is not None and getattr(row, "name", None):
+                            content_type = str(row.name)
                 if artifact is None:
                     extractor_results.append({"apex": apex_hostname, "status": "skipped_missing_artifact"})
                     continue

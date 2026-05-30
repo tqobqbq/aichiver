@@ -93,7 +93,6 @@ DEFAULT_FRONTIER_STRATEGY = FrontierStrategyDescriptor(
         "source": "path_heuristics.should_render",
         "browser_capture_mode": "conditional",
         "browser_engine": "playwright",
-        "archive_proxy": "not_configured",
     },
     evaluation_policy={
         "source": "historical_frontier_attempts",
@@ -266,9 +265,6 @@ def frontier_strategy_descriptor_from_json(
         browser_engine = raw_rendering_policy.get("browser_engine")
         if browser_engine in {"playwright"}:
             rendering_policy["browser_engine"] = browser_engine
-        archive_proxy = raw_rendering_policy.get("archive_proxy")
-        if archive_proxy in {"not_configured", "warcprox"}:
-            rendering_policy["archive_proxy"] = archive_proxy
     evaluation_policy = _copy_policy_value(DEFAULT_FRONTIER_STRATEGY.evaluation_policy)
     raw_evaluation_policy = descriptor_json.get("evaluation_policy")
     if isinstance(raw_evaluation_policy, dict):
@@ -471,11 +467,6 @@ def validate_frontier_strategy_descriptor_json(descriptor_json: dict | None) -> 
                         "invalid frontier strategy descriptor: rendering_policy.browser_engine must be playwright"
                     )
                 continue
-            if key == "archive_proxy" and value not in {"not_configured", "warcprox"}:
-                raise ValueError(
-                    "invalid frontier strategy descriptor: rendering_policy.archive_proxy must be not_configured or warcprox"
-                )
-
     if "evaluation_policy" in descriptor_json:
         evaluation_policy = descriptor_json["evaluation_policy"]
         if not isinstance(evaluation_policy, dict):

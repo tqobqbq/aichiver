@@ -15,8 +15,8 @@ CORE_TRIAL_TABLES = (
     "full_domains",
     "script_trials",
     "urls",
-    "get_artifacts",
-    "post_artifacts",
+    "artifact_files",
+    "artifacts",
     "get_captures",
     "post_captures",
 )

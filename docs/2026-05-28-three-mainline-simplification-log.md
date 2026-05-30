@@ -18,7 +18,7 @@
 
 ## 当前代码覆盖
 
-- 网页保存主线：`ArchiveService.capture_url()` 通过脚本/route package 抓取，保存 `urls`、`get_artifacts` / `post_artifacts`、`get_captures` / `post_captures`，并提供 replay/render 入口。
+- 网页保存主线：`ArchiveService.capture_url()` 通过脚本/route package 抓取，保存 `urls`、`artifact_files` / `artifacts`、`get_captures` / `post_captures`，并提供 replay/render 入口。
 - 主题 frontier 主线：`FrontierRunner.run_next()` 使用 `topic_frontier_states`、`frontier_ready_queue`、`frontier_attempts`、`frontier_result_commits`、`frontier_worker_leases` 和 `branch_yield_metrics` 支撑优先级、host budget、attempt 证据和学习反馈。
 - AI 站点爬虫主线：generated workflow 生成/注册/试跑脚本，`generated_site_crawlers`、`generated_site_crawler_payloads` 和 schedule-only 的 `generated_crawler_automation_requests` lifecycle queue 支撑站点级 crawler、调度请求和有用信息 payload。
 
@@ -251,7 +251,7 @@
 
 140. **删除 frontier_* 孤立辅助模块**：frontier.py 裁剪后，14 个 `frontier_*` 辅助模块（worker_commit_profile/checkpoint_recovery/adaptive_refetch/topic_calibration/host_pacing/claim_pressure/generate_readiness/url_seen_observation/scope_profile/claim_marker_health/crawl_trap_pressure/ready_queue_claim_plan/cardinality_observation/worker_rebalance，共 1865 行）已无任何导入方（直接名与模块名两种形式都核查），整文件删除。无级联孤立。tests 1998 passed / 3 skipped。
 
-141. **删除 captures 顶层观测/汇总诊断端点**：删除 routes_captures 的 5 个只读诊断端点（content-seen-observation-profile、http-validator-coverage-profile、payload-reuse-observation-profile、payload-digest-index-observation-profile、system-storage-envelope-summary），保留核心 capture 端点（list/execute/get/manifest/exports/render/preservation-event-log，及 per-capture wacz-integrity / revisit-candidate）。可达性裁剪 capture_manifest.py 3223→2394。tests 1982 passed / 3 skipped；这完成了跨所有路由文件的元数据端点清理。
+141. **删除 captures 顶层观测/汇总诊断端点**：删除 routes_captures 的 5 个只读诊断端点（content-seen-observation-profile、http-validator-coverage-profile、payload-reuse-observation-profile、payload-digest-index-observation-profile、system-storage-envelope-summary），当时保留核心 capture 端点（list/execute/get/manifest/exports/render/preservation-event-log，及 per-capture integrity / revisit-candidate）；随后第 194 条已按用户明确要求删除 WARC/WACZ 导出。可达性裁剪 capture_manifest.py 3223→2394。tests 1982 passed / 3 skipped；这完成了跨所有路由文件的元数据端点清理。
 
 142. **文档瘦身之二（M8 deep）**：删除只断言陈旧文档内容（描述已删子系统）的 doc-content 测试 `test_documentation_baseline.py`（156KB）与 `test_operator_quickstart_doc.py`（59KB）——它们锁死过时文档、阻碍简化。随后删除已无任何测试引用的陈旧/归档文档：`operator-quickstart.md`（486KB，被 setup-local + README 运行段取代）、`maturity-gap-analysis.md`（210KB）、`docs/external-project-research/`（1.6MB 外部研究归档）。清理 README / repository-structure / script-authoring 的失效链接。保留 schema.md / architecture.md（仍被行为测试引用，待后续精简重写）与 synthesis（历史 canonical）。docs 5.3M→1.9M（会话累计），test 行数 127446→67604。tests 1925 passed / 3 skipped。
 
@@ -265,7 +265,7 @@
 
 147. **删除 generated benchmark dataset removed-ledger 控制面**：pillar-3 不再接受 `benchmark_dataset_id`，也不再实例化 `GeneratedScriptBenchmarkDatasetService` 或保留 `record_generated_script_benchmark_dataset()` removed-ledger stub。`GeneratedScriptWorkflow` 改为只接收 inline `benchmark_cases`，缺省 trial URL 时直接从这些 case 取 URL，并继续用 `score_evaluation_against_benchmark_cases()` 做字段、site-structure 和 useful-content quality 评分；run summary / lineage vocabulary 从 `benchmark_dataset` 改为 `inline_benchmark_cases`。旧 `generated_script_benchmark_datasets` / `generated_script_benchmark_urls` 只作为已删除表名留在 schema/test 断言和历史记录里。
 
-148. **删除 capture preservation-event-log removed-ledger 控制面**：pillar-1 保留真正的 capture list/execute/get/manifest/dependency-index/export.warc/export.wacz/render、WACZ integrity 和 revisit candidate；删除 `POST /api/captures/preservation-event-log`、`record_capture_preservation_event()` 及其 private PREMIS/hash/bucket helper。旧 `preservation_event_log` 只作为已删除表名保留在 schema/test 断言和历史记录里，不再有 removed-ledger response 或 route test。
+148. **删除 capture preservation-event-log removed-ledger 控制面**：当时 pillar-1 保留 capture list/execute/get/manifest/dependency-index/render 与 export 相关端点；随后第 194 条已按用户明确要求删除 WARC/WACZ 导出和 integrity route。删除 `POST /api/captures/preservation-event-log`、`record_capture_preservation_event()` 及其 private PREMIS/hash/bucket helper。旧 `preservation_event_log` 只作为已删除表名保留在 schema/test 断言和历史记录里，不再有 removed-ledger response 或 route test。
 
 149. **删除 generated AI quota / budget removed-ledger 控制路径**：pillar-3 的脚本生成入口不再读取 `WEBARCHIVER_AI_TOKEN_QUOTA_*` 或 `WEBARCHIVER_AI_BUDGET_APPROVAL_*` 环境 gate，也不再在 workflow 结束后记录 non-persisted quota ledger。删除 `GeneratedScriptRunService.enforce_ai_call_token_quota()` / `enforce_ai_budget_approval()`、quota ledger recorder、provider-call gate 注入点和 provider price / billing residual marker constants；旧 `generated_ai_call_quota_ledgers`、`generated_ai_budget_approvals`、`generated_ai_provider_price_versions`、`generated_ai_provider_billing_reconciliations` 只作为已删除 schema/test 词汇和历史记录保留。
 
@@ -356,6 +356,7 @@
 192. **删除孤立的 frontier lag/liveness profile 方法与其 helper 模块**：`*-profile` 端点删除后，`FrontierRunner.frontier_ready_queue_lag_profile` / `frontier_worker_lease_liveness_profile`（0 调用方）及其各自唯一使用的 helper 模块 `frontier_ready_queue_lag.py`（140 行）、`frontier_worker_lease_liveness.py`（123 行）已孤立，整体删除（共 ~330 行）。frontier 调度核心（run_next/project/claim/sync、attempts、worker lease 写入）保留；tests 1608 passed / 3 skipped。
 
 193. **删除孤立表 `topic_training_examples`**：该表的 ORM 模型 `TopicTrainingExample` 在 src 中已无任何引用（topic scorer 的训练样本由 `_training_examples` 从 topic page labels 等派生，不再用专用表），仅 test_db_models 断言其存在。删除模型 + 对应断言。DB 表 41→40。pillar-2 训练/导出路径（export_training_examples / _training_examples）保留。tests 1607 passed / 3 skipped。
+194. **明确移除 WARC/WACZ 导出**：用户已明确不要 WARC/WACZ 导出；删除 `.warc` / `.wacz` route、WACZ integrity profile、WARC writer/record descriptor、WACZ package/datapackage/CDXJ/pages descriptor 和 warcprox 边界配置。当前主线只保留内部 capture manifest、dependency index、render/replay 与 payload reuse candidate。
 
 ## 后续优先级
 

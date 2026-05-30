@@ -283,9 +283,9 @@ def test_baseline_capture_consumes_pending_network_response_before_transport(mon
         def get_or_create_url(self, url: str, method_name: str = "get"):
             return SimpleNamespace(id=12)
 
-        def store_get_artifact(self, data: bytes, content_type: str | None):
+        def store_artifact(self, data: bytes, content_type: str | None):
             FakeContext.artifact_bytes = data
-            return SimpleNamespace(id=34, content_type_code=56)
+            return SimpleNamespace(id=34)
 
         def record_trial(self, **kwargs) -> None:
             self.trial = kwargs

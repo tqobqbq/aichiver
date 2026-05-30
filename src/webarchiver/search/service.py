@@ -6,7 +6,7 @@ import re
 from sqlalchemy import and_, func
 from sqlalchemy.orm import Session
 
-from webarchiver.db.models import CaptureSearchDocument, GetArtifact, GetCapture, PostCapture, Url
+from webarchiver.db.models import CaptureSearchDocument, Artifact, GetCapture, PostCapture, Url
 from webarchiver.search.query import SearchFilters
 from webarchiver.storage.factory import build_artifact_storage
 
@@ -55,10 +55,10 @@ def _response_artifact_id(row: object, kind: str) -> int | None:
     return artifact_id if isinstance(artifact_id, int) else None
 
 
-def _artifact_rows_by_id(db: Session, artifact_ids: set[int]) -> dict[int, GetArtifact]:
+def _artifact_rows_by_id(db: Session, artifact_ids: set[int]) -> dict[int, Artifact]:
     if not artifact_ids:
         return {}
-    return {row.id: row for row in db.query(GetArtifact).filter(GetArtifact.id.in_(artifact_ids)).all()}
+    return {row.id: row for row in db.query(Artifact).filter(Artifact.id.in_(artifact_ids)).all()}
 
 
 def _artifact_texts_by_id(db: Session, rows_with_kind: list[tuple[object, str]]) -> dict[int, str]:

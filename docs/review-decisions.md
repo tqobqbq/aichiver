@@ -22,9 +22,9 @@ This document tracks major architecture corrections and the reasons behind the c
 - Captures are split into:
   - `get_captures`
   - `post_captures`
-- Artifacts are split into:
-  - `get_artifacts`
-  - `post_artifacts`
+- Artifacts are stored in one table:
+  - `artifact_files`
+  - `artifacts`
 - A GET capture has one response artifact.
 - A POST capture has one request artifact plus one response artifact.
 - Duplicate artifacts are reused using `(size, hash)`.

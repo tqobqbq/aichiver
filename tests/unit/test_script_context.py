@@ -3,9 +3,10 @@ import gzip
 from types import SimpleNamespace
 from unittest.mock import MagicMock
 
+import xxhash
 import webarchiver.script_runtime.context as script_context_module
 import webarchiver.storage.shared as shared_storage_module
-from webarchiver.db.models import GetArtifact, PendingNetworkResponse, PostArtifact, TopicLinkEdge, TopicLinkObservation
+from webarchiver.db.models import Artifact, PendingNetworkResponse, Artifact, TopicLinkEdge, TopicLinkObservation
 from webarchiver.script_runtime.context import ScriptContext
 
 
@@ -92,88 +93,68 @@ def test_script_context_uses_storage_helpers(monkeypatch) -> None:
         lambda *args: calls.append(("url", args)) or "url-row",
     )
     monkeypatch.setattr(
-        "webarchiver.script_runtime.context.store_get_artifact",
+        "webarchiver.script_runtime.context.store_artifact",
         lambda *args: calls.append(("artifact", args)) or "artifact-row",
-    )
-    monkeypatch.setattr(
-        "webarchiver.script_runtime.context.store_post_artifact",
-        lambda *args: calls.append(("post-artifact", args)) or "post-artifact-row",
     )
 
     assert ctx.get_or_create_apex_domain("https://example.com") == "apex-row"
     assert ctx.get_or_create_full_domain("https://example.com") == "full-row"
     assert ctx.get_or_create_url("https://example.com", "post") == "url-row"
-    assert ctx.store_get_artifact(b"data", "text/html") == "artifact-row"
-    assert ctx.store_post_artifact(b"post-data", "application/json") == "post-artifact-row"
+    assert ctx.store_artifact(b"data", "text/html") == "artifact-row"
 
     assert calls == [
         ("apex", (db, "https://example.com")),
         ("full", (db, "https://example.com")),
         ("url", (db, "https://example.com", "post")),
         ("artifact", (db, b"data", "text/html")),
-        ("post-artifact", (db, b"post-data", "application/json")),
     ]
 
 
 def test_shared_storage_builds_content_addressed_artifact_key_by_namespace_and_digest() -> None:
-    digest = hashlib.sha256(b"<html>body</html>").hexdigest()
+    digest = xxhash.xxh3_128_hexdigest(b"<html>body</html>")
 
     assert shared_storage_module.content_addressed_artifact_key(
-        namespace="get-artifacts",
+        namespace="artifacts",
         content_hash=digest,
         content_type="text/html; charset=utf-8",
-    ) == f"get-artifacts/{digest[:2]}/{digest}.html"
-    assert shared_storage_module.content_addressed_artifact_key(
-        namespace="post-artifacts",
-        content_hash=digest,
-        content_type="application/json",
-    ) == f"post-artifacts/{digest[:2]}/{digest}.bin"
+    ) == f"artifacts/{digest[:2]}/{digest}.bin"
 
 
-def test_store_post_artifact_reuses_existing_content_addressed_payload_without_storage_write(monkeypatch) -> None:
-    existing = PostArtifact(
+def test_store_artifact_reuses_existing_content_addressed_payload_without_storage_write(monkeypatch) -> None:
+    existing = Artifact(
         id=9,
-        storage_path="post-artifacts/ex/existing.bin",
-        content_hash=hashlib.sha256(b"payload").hexdigest(),
+        file_id=1,
+        offset=0,
+        content_hash=xxhash.xxh3_128_hexdigest(b"payload"),
         size_bytes=len(b"payload"),
-        content_type_code=3,
         is_deleted=False,
     )
-    db = _FakeDb({PostArtifact: [existing]})
+    db = _FakeDb({Artifact: [existing]})
     storage = MagicMock()
     monkeypatch.setattr(shared_storage_module, "build_artifact_storage", lambda: storage)
 
-    row = shared_storage_module.store_post_artifact(db, b"payload", "application/json")
+    row = shared_storage_module.store_artifact(db, b"payload", "application/json")
 
     assert row is existing
     storage.put_bytes.assert_not_called()
     assert db.added == []
-    assert row.payload_kind == "raw_request_body"
-    assert row.payload_role == "request_evidence"
-    assert row.payload_storage_backend == "artifact_storage"
-    assert row.payload_hash_algorithm == "sha256"
 
 
-def test_store_get_artifact_writes_content_addressed_payload_once(monkeypatch) -> None:
+def test_store_artifact_writes_content_addressed_payload_once(monkeypatch) -> None:
     payload = b"<html>body</html>"
-    digest = hashlib.sha256(payload).hexdigest()
-    stored = SimpleNamespace(storage_key=f"get-artifacts/{digest[:2]}/{digest}.html", content_hash=digest, size_bytes=len(payload))
+    digest = xxhash.xxh3_128_hexdigest(payload)
+    stored = SimpleNamespace(storage_key="artifact-pack://1/0/17", content_hash=digest, size_bytes=len(payload), file_id=1, offset=0)
     storage = MagicMock()
     storage.put_bytes.return_value = stored
     monkeypatch.setattr(shared_storage_module, "build_artifact_storage", lambda: storage)
-    monkeypatch.setattr(shared_storage_module.content_type_codes, "get_or_create", lambda *args: 4)
-    db = _FakeDb({GetArtifact: []})
+    db = _FakeDb({Artifact: []})
 
-    row = shared_storage_module.store_get_artifact(db, payload, "text/html")
+    row = shared_storage_module.store_artifact(db, payload, "text/html")
 
-    storage.put_bytes.assert_called_once_with(f"get-artifacts/{digest[:2]}/{digest}.html", payload, content_type="text/html")
-    assert row.storage_path == f"get-artifacts/{digest[:2]}/{digest}.html"
+    storage.put_bytes.assert_called_once_with(payload, db=db, content_hash=digest, content_type="text/html")
+    assert row.storage_path == "artifact-pack://1/0/17"
     assert row.content_hash == digest
     assert row.size_bytes == len(payload)
-    assert row.payload_kind == "raw_response_body"
-    assert row.payload_role == "primary"
-    assert row.payload_storage_backend == "artifact_storage"
-    assert row.payload_hash_algorithm == "sha256"
 
 
 def test_pending_network_response_body_envelope_round_trips_large_compressible_payload() -> None:
@@ -467,9 +448,12 @@ class _FakeDb:
 
     def add(self, row) -> None:
         if getattr(row, "id", None) is None:
-            row.id = len(self._rows_by_model[type(row)]) + 1
-        self._rows_by_model[type(row)].append(row)
+            row.id = len(self._rows_for_type(type(row))) + 1
+        self._rows_for_type(type(row)).append(row)
         self.added.append(row)
+
+    def _rows_for_type(self, model):
+        return self._rows_by_model[model]
 
     def flush(self) -> None:
         self.flush_calls += 1

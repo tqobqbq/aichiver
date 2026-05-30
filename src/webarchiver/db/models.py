@@ -335,34 +335,29 @@ class GeneratedSiteCrawlerPayload(CreatedOnlyMixin, Base):
     provenance_json: Mapped[dict | None] = mapped_column(JSONB, nullable=True)
 
 
-class GetArtifact(CreatedOnlyMixin, SoftDeleteMixin, Base):
-    __tablename__ = "get_artifacts"
-    __table_args__ = (Index("ix_get_artifacts_size_hash", "size_bytes", "content_hash"),)
+class ArtifactFile(Base):
+    __tablename__ = "artifact_files"
 
     id: Mapped[int] = mapped_column(primary_key=True)
-    storage_path: Mapped[str] = mapped_column(Text)
-    content_hash: Mapped[str] = mapped_column(String(64), index=True)
-    size_bytes: Mapped[int] = mapped_column(Integer, nullable=False)
-    content_type_code: Mapped[int | None] = mapped_column(ForeignKey("content_type_codes.id"), nullable=True)
-    payload_kind: Mapped[str | None] = mapped_column(String(64), nullable=True)
-    payload_role: Mapped[str | None] = mapped_column(String(32), nullable=True)
-    payload_storage_backend: Mapped[str | None] = mapped_column(String(64), nullable=True)
-    payload_hash_algorithm: Mapped[str | None] = mapped_column(String(32), nullable=True)
+    written_bytes: Mapped[int] = mapped_column(BigInteger, default=0, nullable=False)
 
 
-class PostArtifact(CreatedOnlyMixin, SoftDeleteMixin, Base):
-    __tablename__ = "post_artifacts"
-    __table_args__ = (Index("ix_post_artifacts_size_hash", "size_bytes", "content_hash"),)
+class Artifact(CreatedOnlyMixin, SoftDeleteMixin, Base):
+    __tablename__ = "artifacts"
+    __table_args__ = (
+        UniqueConstraint("size_bytes", "content_hash", name="uq_artifacts_size_hash"),
+        Index("ix_artifacts_file_offset", "file_id", "offset"),
+    )
 
     id: Mapped[int] = mapped_column(primary_key=True)
-    storage_path: Mapped[str] = mapped_column(Text)
-    content_hash: Mapped[str] = mapped_column(String(64), index=True)
-    size_bytes: Mapped[int] = mapped_column(Integer, nullable=False)
-    content_type_code: Mapped[int | None] = mapped_column(ForeignKey("content_type_codes.id"), nullable=True)
-    payload_kind: Mapped[str | None] = mapped_column(String(64), nullable=True)
-    payload_role: Mapped[str | None] = mapped_column(String(32), nullable=True)
-    payload_storage_backend: Mapped[str | None] = mapped_column(String(64), nullable=True)
-    payload_hash_algorithm: Mapped[str | None] = mapped_column(String(32), nullable=True)
+    file_id: Mapped[int] = mapped_column(ForeignKey("artifact_files.id"), index=True, nullable=False)
+    offset: Mapped[int] = mapped_column(BigInteger, nullable=False)
+    size_bytes: Mapped[int] = mapped_column(BigInteger, nullable=False)
+    content_hash: Mapped[str] = mapped_column(String(32), index=True, nullable=False)
+
+    @property
+    def storage_path(self) -> str:
+        return f"artifact-pack://{self.file_id}/{self.offset}/{self.size_bytes}"
 
 
 class Url(TimestampMixin, SoftDeleteMixin, Base):
@@ -393,7 +388,7 @@ class GetCapture(TimestampMixin, SoftDeleteMixin, Base):
     id: Mapped[int] = mapped_column(primary_key=True)
     url_id: Mapped[int] = mapped_column(ForeignKey("urls.id"), index=True)
     script_id: Mapped[int] = mapped_column(ForeignKey("crawler_scripts.id"), index=True)
-    artifact_id: Mapped[int | None] = mapped_column(ForeignKey("get_artifacts.id"), nullable=True)
+    artifact_id: Mapped[int | None] = mapped_column(ForeignKey("artifacts.id"), nullable=True)
     trigger_type: Mapped[TriggerType] = mapped_column(
         Enum(TriggerType, name="trigger_type", values_callable=_enum_values),
         default=TriggerType.SEED,
@@ -404,7 +399,6 @@ class GetCapture(TimestampMixin, SoftDeleteMixin, Base):
     )
     http_status: Mapped[int | None] = mapped_column(Integer, nullable=True)
     content_type_code: Mapped[int | None] = mapped_column(ForeignKey("content_type_codes.id"), nullable=True)
-    response_headers_json: Mapped[dict | None] = mapped_column(JSONB, nullable=True)
     final_url: Mapped[str | None] = mapped_column(Text, nullable=True)
     started_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     finished_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
@@ -445,8 +439,8 @@ class PostCapture(TimestampMixin, SoftDeleteMixin, Base):
     id: Mapped[int] = mapped_column(primary_key=True)
     url_id: Mapped[int] = mapped_column(ForeignKey("urls.id"), index=True)
     script_id: Mapped[int] = mapped_column(ForeignKey("crawler_scripts.id"), index=True)
-    request_artifact_id: Mapped[int | None] = mapped_column(ForeignKey("post_artifacts.id"), nullable=True)
-    response_artifact_id: Mapped[int | None] = mapped_column(ForeignKey("get_artifacts.id"), nullable=True)
+    request_artifact_id: Mapped[int | None] = mapped_column(ForeignKey("artifacts.id"), nullable=True)
+    response_artifact_id: Mapped[int | None] = mapped_column(ForeignKey("artifacts.id"), nullable=True)
     trigger_type: Mapped[TriggerType] = mapped_column(
         Enum(TriggerType, name="trigger_type", values_callable=_enum_values),
         default=TriggerType.SEED,
@@ -456,8 +450,8 @@ class PostCapture(TimestampMixin, SoftDeleteMixin, Base):
         default=CaptureStatus.PENDING,
     )
     http_status: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    request_content_type_code: Mapped[int | None] = mapped_column(ForeignKey("content_type_codes.id"), nullable=True)
     content_type_code: Mapped[int | None] = mapped_column(ForeignKey("content_type_codes.id"), nullable=True)
-    response_headers_json: Mapped[dict | None] = mapped_column(JSONB, nullable=True)
     final_url: Mapped[str | None] = mapped_column(Text, nullable=True)
     started_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     finished_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
@@ -539,7 +533,7 @@ class CapturePayloadDigestIndex(TimestampMixin, Base):
     content_type_code: Mapped[int | None] = mapped_column(ForeignKey("content_type_codes.id"), nullable=True)
     capture_kind: Mapped[str] = mapped_column(String(16), nullable=False)
     capture_id: Mapped[int] = mapped_column(Integer, nullable=False)
-    artifact_id: Mapped[int] = mapped_column(ForeignKey("get_artifacts.id"), nullable=False)
+    artifact_id: Mapped[int] = mapped_column(ForeignKey("artifacts.id"), nullable=False)
     captured_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
 
 

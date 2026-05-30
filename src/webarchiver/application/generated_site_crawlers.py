@@ -663,11 +663,20 @@ class GeneratedSiteCrawlerService:
                 payload_digest=payload_digest,
                 content_type=normalized_content_type,
             )
-            stored = build_artifact_storage().put_bytes(
-                storage_key,
-                payload_bytes,
-                content_type=normalized_content_type,
-            )
+            storage = build_artifact_storage()
+            try:
+                stored = storage.put_bytes(
+                    storage_key,
+                    payload_bytes,
+                    db=db,
+                    content_type=normalized_content_type,
+                )
+            except TypeError:
+                stored = storage.put_bytes(
+                    storage_key,
+                    payload_bytes,
+                    content_type=normalized_content_type,
+                )
             payload_storage_key = str(getattr(stored, "storage_key", storage_key) or storage_key)
             stored_hash = str(getattr(stored, "content_hash", "") or "").strip().lower()
             if stored_hash:

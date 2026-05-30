@@ -42,7 +42,7 @@ Trial packages 在未确认前可以执行真实 capture 逻辑，但数据库�
 
 - normal helper / ORM writes 落入 isolated trial schema
 - trial database context fail-closed，不回退到 `public`
-- script-writable platform tables 在需要时克隆到 trial schema（当前克隆的表列表定义在 `src/webarchiver/route_packages/trial_staging.py` 的 `CORE_TRIAL_TABLES` 中，包括 `scheme_codes`、`request_method_codes`、`content_type_codes`、`apex_domains`、`full_domains`、`script_trials`、`urls`、`get_artifacts`、`post_artifacts`、`get_captures`、`post_captures`）
+- script-writable platform tables 在需要时克隆到 trial schema（当前克隆的表列表定义在 `src/webarchiver/route_packages/trial_staging.py` 的 `CORE_TRIAL_TABLES` 中，包括 `scheme_codes`、`request_method_codes`、`content_type_codes`、`apex_domains`、`full_domains`、`script_trials`、`urls`、`artifact_files`、`artifacts`、`get_captures`、`post_captures`）
 - 平台 SQLAlchemy 路径阻止显式 `public.*` 写入（通过 `db/session.py` 中的 `_block_public_schema_writes_during_trial` 实现，在 trial schema 绑定期间拦截所有对 `public` schema 的写操作）
 - trial runs 记录 artifact namespace metadata
 - trial runs 记录 successful / failed URL counts、`acceptance_status` 和 `acceptance_reason`

@@ -7,7 +7,7 @@ from typing import Any
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.orm import Session
 
-from webarchiver.db.models import CapturePayloadDigestIndex, GetArtifact, GetCapture, PostCapture
+from webarchiver.db.models import CapturePayloadDigestIndex, Artifact, GetCapture, PostCapture
 
 
 DEFAULT_PAYLOAD_DIGEST_SHARD_COUNT = 1024
@@ -52,7 +52,7 @@ def build_capture_payload_digest_index_values(
         or shard_count < 1
     ):
         return None
-    digest_hex = digest.removeprefix("sha256:")
+    digest_hex = _payload_digest_hex(digest)
     digest_prefix = digest_hex[:16]
     return {
         "payload_digest": digest,
@@ -143,8 +143,8 @@ def payload_digest_index_reference_matches(
         raise ValueError("content_length must be >= 0") from exc
     if bounded_content_length < 0:
         raise ValueError("content_length must be >= 0")
-    normalized_digest = _normalize_sha256_payload_digest(payload_digest)
-    digest_prefix = normalized_digest.removeprefix("sha256:")[:16]
+    normalized_digest = _normalize_xxh3_128_payload_digest(payload_digest)
+    digest_prefix = _payload_digest_hex(normalized_digest)[:16]
     captured_before = _datetime_or_none(require_earlier_than)
     if captured_before is None:
         return []
@@ -187,7 +187,7 @@ def _response_artifact_row(db: Session, *, capture: object, capture_kind: str) -
     artifact_id = _positive_int(artifact_id)
     if artifact_id is None:
         return None
-    return db.query(GetArtifact).filter(GetArtifact.id == artifact_id, GetArtifact.is_deleted.is_(False)).one_or_none()
+    return db.query(Artifact).filter(Artifact.id == artifact_id, Artifact.is_deleted.is_(False)).one_or_none()
 
 
 def _capture_datetime(capture: object) -> datetime | None:
@@ -206,18 +206,47 @@ def _artifact_payload_digest(artifact: object | None) -> str | None:
     digest = _optional_str(getattr(artifact, "content_hash", None))
     if digest is None:
         return None
-    normalized = digest.lower().removeprefix("sha256:")
-    if len(normalized) != 64 or any(char not in "0123456789abcdef" for char in normalized):
+    normalized = digest.lower()
+    if normalized.startswith("xxh3-128:"):
+        digest_hex = normalized.removeprefix("xxh3-128:")
+        algorithm = "xxh3-128"
+    elif normalized.startswith("sha256:"):
+        digest_hex = normalized.removeprefix("sha256:")
+        algorithm = "sha256"
+    else:
+        digest_hex = normalized
+        algorithm = "xxh3-128" if len(digest_hex) == 32 else "sha256" if len(digest_hex) == 64 else ""
+    if len(digest_hex) not in {32, 64} or any(char not in "0123456789abcdef" for char in digest_hex):
         return None
-    return f"sha256:{normalized}"
+    if algorithm == "xxh3-128" and len(digest_hex) == 32:
+        return f"xxh3-128:{digest_hex}"
+    if algorithm == "sha256" and len(digest_hex) == 64:
+        return f"sha256:{digest_hex}"
+    return None
 
 
-def _normalize_sha256_payload_digest(payload_digest: str) -> str:
+def _normalize_xxh3_128_payload_digest(payload_digest: str) -> str:
     digest = str(payload_digest).strip().lower()
-    digest_hex = digest.removeprefix("sha256:")
-    if len(digest_hex) != 64 or any(char not in "0123456789abcdef" for char in digest_hex):
-        raise ValueError("payload_digest must be a sha256 digest")
-    return f"sha256:{digest_hex}"
+    if digest.startswith("xxh3-128:"):
+        digest_hex = digest.removeprefix("xxh3-128:")
+        algorithm = "xxh3-128"
+    elif digest.startswith("sha256:"):
+        digest_hex = digest.removeprefix("sha256:")
+        algorithm = "sha256"
+    else:
+        digest_hex = digest
+        algorithm = "xxh3-128" if len(digest_hex) == 32 else "sha256" if len(digest_hex) == 64 else ""
+    if len(digest_hex) not in {32, 64} or any(char not in "0123456789abcdef" for char in digest_hex):
+        raise ValueError("payload_digest must be an xxh3-128 or sha256 digest")
+    if algorithm == "xxh3-128" and len(digest_hex) == 32:
+        return f"xxh3-128:{digest_hex}"
+    if algorithm == "sha256" and len(digest_hex) == 64:
+        return f"sha256:{digest_hex}"
+    raise ValueError("payload_digest must be an xxh3-128 or sha256 digest")
+
+
+def _payload_digest_hex(payload_digest: str) -> str:
+    return payload_digest.split(":", 1)[1] if ":" in payload_digest else payload_digest
 
 
 def _power_of_two_bucket_bytes(size_bytes: int) -> int:

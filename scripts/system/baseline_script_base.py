@@ -6,6 +6,7 @@ from selectolax.parser import HTMLParser
 
 from webarchiver.capture.base import CaptureResult
 from webarchiver.db.enums import CaptureStatus, TopicTermApprovalStatus, TriggerType
+from webarchiver.db.codebooks import content_type_codes
 from webarchiver.db.models import GetCapture, TopicFrontierState, TopicScorerVersion, TopicTermCandidate, Url
 from webarchiver.db.session import SessionLocal
 from webarchiver.scheduler.domain_budget import record_domain_success
@@ -118,7 +119,7 @@ class BaselineCrawlerScript:
             capture_result = self._consume_pending_response_as_capture(ctx, url) or self.capture_transport(url)
             url_row = ctx.get_or_create_url(url, method_name="get")
             response_bytes = capture_result.raw_bytes or (capture_result.html or capture_result.text_content or "").encode("utf-8")
-            artifact = ctx.store_get_artifact(response_bytes, capture_result.content_type)
+            artifact = ctx.store_artifact(response_bytes, capture_result.content_type)
             capture = GetCapture(
                 url_id=url_row.id,
                 script_id=script_id,
@@ -126,8 +127,7 @@ class BaselineCrawlerScript:
                 trigger_type=TriggerType.SEED,
                 status=CaptureStatus.COMPLETED,
                 http_status=capture_result.status_code,
-                content_type_code=artifact.content_type_code,
-                response_headers_json=capture_result.metadata.get("headers") if isinstance(capture_result.metadata, dict) else None,
+                content_type_code=_capture_content_type_code(db, capture_result.content_type),
                 final_url=capture_result.final_url,
             )
             db.add(capture)
@@ -528,3 +528,9 @@ class BaselineCrawlerScript:
                     source_capture_id=source_capture_id,
                 )
         return discovered
+
+
+def _capture_content_type_code(db, content_type: str | None) -> int | None:
+    if hasattr(db, "query"):
+        return content_type_codes.get_or_create(db, content_type or "application/octet-stream")
+    return None

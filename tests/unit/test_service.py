@@ -244,9 +244,8 @@ def test_build_artifact_storage_uses_configured_local_root(tmp_path) -> None:
         "Settings",
         (),
         {
-            "s3_access_key_id": None,
-            "s3_endpoint_url": None,
             "local_artifact_root": str(configured_root),
+            "local_artifact_packfile_max_bytes": 4096,
         },
     )()
 
@@ -254,6 +253,7 @@ def test_build_artifact_storage_uses_configured_local_root(tmp_path) -> None:
         storage = build_artifact_storage()
 
     assert storage.root == configured_root
+    assert storage.packfile_max_bytes == 4096
 
 
 def test_bootstrap_uses_configured_scripts_root(tmp_path) -> None:

@@ -25,7 +25,7 @@ class ExampleComScript(BaselineCrawlerScript):
         return score
 
     def analyze_html(self, script_id: int, capture_kind: str, capture_id: int) -> dict:
-        from webarchiver.db.models import GetCapture, GetArtifact
+        from webarchiver.db.models import GetCapture, Artifact
         from webarchiver.db.session import SessionLocal
 
         db = SessionLocal()
@@ -33,7 +33,7 @@ class ExampleComScript(BaselineCrawlerScript):
             capture = db.query(GetCapture).filter(GetCapture.id == capture_id).one_or_none()
             if capture is None or capture.artifact_id is None:
                 return {"capture_kind": capture_kind, "capture_id": capture_id, "status": "missing-capture"}
-            artifact = db.query(GetArtifact).filter(GetArtifact.id == capture.artifact_id).one_or_none()
+            artifact = db.query(Artifact).filter(Artifact.id == capture.artifact_id).one_or_none()
             if artifact is None:
                 return {"capture_kind": capture_kind, "capture_id": capture_id, "status": "missing-artifact"}
             raw = open(artifact.storage_path, 'rb').read() if artifact.storage_path else b''

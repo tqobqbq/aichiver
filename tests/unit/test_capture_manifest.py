@@ -1,20 +1,17 @@
 from __future__ import annotations
 
 from datetime import UTC, datetime
-import hashlib
 import json
-from io import BytesIO
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
-from zipfile import ZipFile
 
 from sqlalchemy import create_engine, text
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.orm import sessionmaker
 import pytest
 
-from webarchiver.application.capture_manifest import build_capture_dependency_index, build_capture_export_package, build_capture_manifest, build_capture_wacz, build_capture_warc, capture_payload_digest_index_key, capture_revisit_candidate_profile, capture_wacz_integrity_profile
-from webarchiver.db.models import GetArtifact, GetCapture, PostCapture
+from webarchiver.application.capture_manifest import build_capture_dependency_index, build_capture_export_package, build_capture_manifest, capture_payload_digest_index_key, capture_revisit_candidate_profile
+from webarchiver.db.models import Artifact, GetCapture, PostCapture
 
 
 def test_capture_revisit_candidate_profile_prefers_persisted_digest_index() -> None:
@@ -39,9 +36,9 @@ def test_capture_revisit_candidate_profile_prefers_persisted_digest_index() -> N
     db = _ModelDb(
         {
             GetCapture: _ModelQuery(one=capture),
-            GetArtifact: _ModelQuery(one=artifact),
-            (GetCapture, GetArtifact): _ModelQuery(rows=[]),
-            (PostCapture, GetArtifact): _ModelQuery(rows=[]),
+            Artifact: _ModelQuery(one=artifact),
+            (GetCapture, Artifact): _ModelQuery(rows=[]),
+            (PostCapture, Artifact): _ModelQuery(rows=[]),
         }
     )
     indexed_reference = SimpleNamespace(
@@ -110,9 +107,9 @@ def test_capture_revisit_candidate_profile_rolls_back_and_falls_back_when_digest
     db = _ModelDb(
         {
             GetCapture: _ModelQuery(one=capture),
-            GetArtifact: _ModelQuery(one=artifact),
-            (GetCapture, GetArtifact): _ModelQuery(rows=[(capture, artifact), (reference_capture, reference_artifact)]),
-            (PostCapture, GetArtifact): _ModelQuery(rows=[]),
+            Artifact: _ModelQuery(one=artifact),
+            (GetCapture, Artifact): _ModelQuery(rows=[(capture, artifact), (reference_capture, reference_artifact)]),
+            (PostCapture, Artifact): _ModelQuery(rows=[]),
         }
     )
     db.rollback = MagicMock()
@@ -146,7 +143,7 @@ def test_capture_payload_digest_index_key_compacts_digest_without_raw_url_or_pay
     )
 
     assert result == {
-        "profile": "warc-revisit-payload-digest-index-key-v1",
+        "profile": "capture-payload-digest-index-key-v1",
         "digest_algorithm": "sha256",
         "payload_digest": "sha256:" + "a" * 64,
         "digest_prefix": "aaaaaaaaaaaaaaaa",
@@ -166,109 +163,6 @@ def test_capture_payload_digest_index_key_compacts_digest_without_raw_url_or_pay
             "not_access_control_decision",
         ],
     }
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-def test_capture_wacz_integrity_profile_validates_components_and_hashes_without_payloads() -> None:
-    warc_payload = (
-        b"WARC/1.1\r\n"
-        b"WARC-Type: response\r\n"
-        b"WARC-Payload-Digest: sha256:" + (b"a" * 64) + b"\r\n"
-        b"Content-Length: 4\r\n\r\n"
-        b"body\r\n\r\n"
-    )
-    cdxj_payload = b'com,example)/ 20260511093000 {"url":"https://example.com","offset":0,"length":104}\n'
-    pages_payload = b'{"url":"https://example.com","ts":"2026-05-11T09:30:00Z"}\n'
-    datapackage_payload = json.dumps(
-        {
-            "resources": [
-                {
-                    "name": "warc",
-                    "path": "archive/capture-get-7.warc",
-                    "hash": "sha256:" + hashlib.sha256(warc_payload).hexdigest(),
-                    "bytes": len(warc_payload),
-                },
-                {
-                    "name": "cdxj",
-                    "path": "indexes/index.cdxj",
-                    "hash": "sha256:" + hashlib.sha256(cdxj_payload).hexdigest(),
-                    "bytes": len(cdxj_payload),
-                },
-                {
-                    "name": "pages",
-                    "path": "pages/pages.jsonl",
-                    "hash": "sha256:" + hashlib.sha256(pages_payload).hexdigest(),
-                    "bytes": len(pages_payload),
-                },
-            ]
-        },
-        sort_keys=True,
-    ).encode("utf-8")
-    datapackage_digest_payload = json.dumps(
-        {
-            "path": "datapackage.json",
-            "hash": "sha256:" + hashlib.sha256(datapackage_payload).hexdigest(),
-            "bytes": len(datapackage_payload),
-        },
-        sort_keys=True,
-    ).encode("utf-8")
-    output = BytesIO()
-    with ZipFile(output, "w") as archive:
-        archive.writestr("archive/capture-get-7.warc", warc_payload)
-        archive.writestr("indexes/index.cdxj", cdxj_payload)
-        archive.writestr("pages/pages.jsonl", pages_payload)
-        archive.writestr("datapackage.json", datapackage_payload)
-        archive.writestr("datapackage-digest.json", datapackage_digest_payload)
-
-    result = capture_wacz_integrity_profile(output.getvalue())
-
-    assert result == {
-        "profile": "py-wacz-inspired-wacz-integrity-profile-v1",
-        "source": "wacz_zip_payload",
-        "status": "passed",
-        "component_count": 5,
-        "required_components": {
-            "archive_warc": True,
-            "cdxj_index": True,
-            "pages_manifest": True,
-            "datapackage_manifest": True,
-            "datapackage_digest": True,
-        },
-        "datapackage_resource_count": 3,
-        "datapackage_resource_hash_checked_count": 3,
-        "datapackage_resource_hash_failed_count": 0,
-        "datapackage_digest_checked": True,
-        "datapackage_digest_passed": True,
-        "cdxj_record_count": 1,
-        "pages_record_count": 1,
-        "warc_record_locator_count": 1,
-        "warc_payload_digest_count": 1,
-        "failures": [],
-        "limitations": [
-            "compact_profile_only",
-            "not_full_wacz_schema_validation",
-            "not_replay_runtime_validation",
-            "not_access_control_decision",
-            "payload_bytes_not_returned",
-        ],
-    }
-    assert "body" not in json.dumps(result)
-
 
 class _ModelQuery:
     def __init__(self, *, one=None, rows=None) -> None:
@@ -310,16 +204,22 @@ def _create_revisit_profile_sqlite_tables(connection) -> None:
     connection.execute(
         text(
             """
-            CREATE TABLE get_artifacts (
+            CREATE TABLE artifact_files (
                 id INTEGER PRIMARY KEY,
-                storage_path TEXT,
-                content_hash VARCHAR(64),
+                written_bytes INTEGER NOT NULL DEFAULT 0
+            )
+            """
+        )
+    )
+    connection.execute(
+        text(
+            """
+            CREATE TABLE artifacts (
+                id INTEGER PRIMARY KEY,
+                file_id INTEGER NOT NULL DEFAULT 1,
+                offset INTEGER NOT NULL DEFAULT 0,
                 size_bytes INTEGER NOT NULL,
-                content_type_code INTEGER,
-                payload_kind VARCHAR(64),
-                payload_role VARCHAR(32),
-                payload_storage_backend VARCHAR(64),
-                payload_hash_algorithm VARCHAR(32),
+                content_hash VARCHAR(64),
                 created_at DATETIME,
                 deleted_at DATETIME,
                 is_deleted BOOLEAN NOT NULL DEFAULT 0
@@ -339,7 +239,6 @@ def _create_revisit_profile_sqlite_tables(connection) -> None:
                 status VARCHAR(32),
                 http_status INTEGER,
                 content_type_code INTEGER,
-                response_headers_json TEXT,
                 final_url TEXT,
                 started_at DATETIME,
                 finished_at DATETIME,
@@ -363,8 +262,8 @@ def _create_revisit_profile_sqlite_tables(connection) -> None:
                 trigger_type VARCHAR(32),
                 status VARCHAR(32),
                 http_status INTEGER,
+                request_content_type_code INTEGER,
                 content_type_code INTEGER,
-                response_headers_json TEXT,
                 final_url TEXT,
                 started_at DATETIME,
                 finished_at DATETIME,
@@ -418,16 +317,16 @@ def test_capture_revisit_candidate_profile_summarizes_digest_match_without_paylo
     db = _ModelDb(
         {
             GetCapture: _ModelQuery(one=capture),
-            GetArtifact: _ModelQuery(one=artifact),
-            (GetCapture, GetArtifact): _ModelQuery(rows=[(capture, artifact), (reference_capture, reference_artifact)]),
-            (PostCapture, GetArtifact): _ModelQuery(rows=[]),
+            Artifact: _ModelQuery(one=artifact),
+            (GetCapture, Artifact): _ModelQuery(rows=[(capture, artifact), (reference_capture, reference_artifact)]),
+            (PostCapture, Artifact): _ModelQuery(rows=[]),
         }
     )
 
     result = capture_revisit_candidate_profile(db, capture_kind="get", capture_id=7, limit=5)
 
     assert result == {
-        "profile": "warc-revisit-candidate-profile-v1",
+        "profile": "capture-payload-reuse-candidate-profile-v1",
         "source": "capture_response_artifact_digest",
         "status": "revisit_candidate",
         "capture": {
@@ -452,13 +351,11 @@ def test_capture_revisit_candidate_profile_summarizes_digest_match_without_paylo
                 "finished_at": "2026-05-10T08:00:00+00:00",
             }
         ],
-        "warc_revisit_record": {
+        "payload_reuse_candidate": {
             "eligible": True,
-            "warc_type": "revisit",
             "payload_persisted": False,
             "refers_to_capture": {"kind": "get", "id": 3},
-            "reference_fields": ["WARC-Refers-To", "WARC-Refers-To-Target-URI", "WARC-Refers-To-Date"],
-            "payload_digest_field": "WARC-Payload-Digest",
+            "match_fields": ["payload_digest", "content_length"],
         },
         "limitations": [
             "digest_match_only",
@@ -514,9 +411,9 @@ def test_capture_revisit_candidate_profile_ignores_later_digest_match() -> None:
     db = _ModelDb(
         {
             GetCapture: _ModelQuery(one=capture),
-            GetArtifact: _ModelQuery(one=artifact),
-            (GetCapture, GetArtifact): _ModelQuery(rows=[(capture, artifact), (later_capture, later_artifact)]),
-            (PostCapture, GetArtifact): _ModelQuery(rows=[]),
+            Artifact: _ModelQuery(one=artifact),
+            (GetCapture, Artifact): _ModelQuery(rows=[(capture, artifact), (later_capture, later_artifact)]),
+            (PostCapture, Artifact): _ModelQuery(rows=[]),
         }
     )
 
@@ -526,7 +423,7 @@ def test_capture_revisit_candidate_profile_ignores_later_digest_match() -> None:
     assert result["status"] == "unique_payload"
     assert result["matching_payload_count"] == 0
     assert result["reference_captures"] == []
-    assert result["warc_revisit_record"]["eligible"] is False
+    assert result["payload_reuse_candidate"]["eligible"] is False
 
 
 def test_capture_revisit_candidate_profile_requires_current_capture_time_for_reference() -> None:
@@ -569,9 +466,9 @@ def test_capture_revisit_candidate_profile_requires_current_capture_time_for_ref
     db = _ModelDb(
         {
             GetCapture: _ModelQuery(one=capture),
-            GetArtifact: _ModelQuery(one=artifact),
-            (GetCapture, GetArtifact): _ModelQuery(rows=[(capture, artifact), (reference_capture, reference_artifact)]),
-            (PostCapture, GetArtifact): _ModelQuery(rows=[]),
+            Artifact: _ModelQuery(one=artifact),
+            (GetCapture, Artifact): _ModelQuery(rows=[(capture, artifact), (reference_capture, reference_artifact)]),
+            (PostCapture, Artifact): _ModelQuery(rows=[]),
         }
     )
 
@@ -580,7 +477,7 @@ def test_capture_revisit_candidate_profile_requires_current_capture_time_for_ref
     assert result is not None
     assert result["status"] == "unique_payload"
     assert result["matching_payload_count"] == 0
-    assert result["warc_revisit_record"]["eligible"] is False
+    assert result["payload_reuse_candidate"]["eligible"] is False
 
 
 def test_capture_revisit_candidate_profile_rejects_boolean_limit() -> None:
@@ -598,11 +495,18 @@ def test_capture_revisit_candidate_profile_uses_real_sqlalchemy_join_and_earlier
         connection.execute(
             text(
                 """
-                INSERT INTO get_artifacts (id, storage_path, content_hash, size_bytes, content_type_code, is_deleted)
+                INSERT INTO artifact_files (id, written_bytes) VALUES (1, 0)
+                """
+            )
+        )
+        connection.execute(
+            text(
+                """
+                INSERT INTO artifacts (id, file_id, offset, content_hash, size_bytes, is_deleted)
                 VALUES
-                    (55, 'get-artifacts/earlier.html', :digest, 1234, 12, 0),
-                    (99, 'get-artifacts/current.html', :digest, 1234, 12, 0),
-                    (101, 'get-artifacts/later.html', :digest, 1234, 12, 0)
+                    (55, 1, 0, :digest, 1234, 0),
+                    (99, 1, 1234, :digest, 1234, 0),
+                    (101, 1, 2468, :digest, 1234, 0)
                 """
             ),
             {"digest": digest},
@@ -637,8 +541,8 @@ def test_capture_revisit_candidate_profile_uses_real_sqlalchemy_join_and_earlier
     assert result is not None
     assert result["status"] == "revisit_candidate"
     assert result["matching_payload_count"] == 1
-    assert result["warc_revisit_record"]["eligible"] is True
-    assert result["warc_revisit_record"]["refers_to_capture"] == {"kind": "get", "id": 3}
+    assert result["payload_reuse_candidate"]["eligible"] is True
+    assert result["payload_reuse_candidate"]["refers_to_capture"] == {"kind": "get", "id": 3}
     assert [reference["id"] for reference in result["reference_captures"]] == [3]
 
 
@@ -694,7 +598,7 @@ def test_build_capture_manifest_returns_get_capture_evidence() -> None:
             "status": "completed",
             "http_status": 200,
             "content_type_code": 12,
-            "response_headers_json": {"Content-Type": "text/html; charset=utf-8", "X-Test": "ok"},
+            "content_type": "text/html; charset=utf-8",
             "started_at": None,
             "finished_at": "2026-05-11T09:30:00+00:00",
             "used_session_reuse": False,
@@ -702,12 +606,11 @@ def test_build_capture_manifest_returns_get_capture_evidence() -> None:
         "artifacts": [
             {
                 "role": "response",
-                "table": "get_artifacts",
+                "table": "artifacts",
                 "id": 99,
                 "storage_path": "get-artifacts/aa/page.html",
                 "content_hash": "a" * 64,
                 "size_bytes": 1234,
-                "content_type_code": 12,
             }
         ],
         "replay": {
@@ -760,7 +663,7 @@ def test_build_capture_manifest_returns_get_capture_evidence() -> None:
 
 
 def test_build_capture_manifest_includes_topic_relevance_metadata() -> None:
-    from webarchiver.db.models import ContentTypeCode, GetArtifact, GetCapture, TopicFrontierState, Url
+    from webarchiver.db.models import ContentTypeCode, Artifact, GetCapture, TopicFrontierState, Url
 
     finished_at = datetime(2026, 5, 11, 9, 30, tzinfo=UTC)
     capture = SimpleNamespace(
@@ -803,7 +706,7 @@ def test_build_capture_manifest_includes_topic_relevance_metadata() -> None:
         {
             GetCapture: _ModelQuery(one=capture),
             Url: _ModelQuery(one=url),
-            GetArtifact: _ModelQuery(one=artifact),
+            Artifact: _ModelQuery(one=artifact),
             ContentTypeCode: _ModelQuery(one=content_type),
             TopicFrontierState: _ModelQuery(one=frontier_state),
         }
@@ -878,525 +781,18 @@ def test_build_capture_export_package_wraps_manifest_with_file_inventory() -> No
     assert result["files"] == [
         {
             "role": "response",
-            "table": "get_artifacts",
+            "table": "artifacts",
             "artifact_id": 99,
             "storage_path": "get-artifacts/aa/page.html",
             "content_hash": "a" * 64,
             "size_bytes": 1234,
-            "content_type_code": 12,
         }
     ]
-    assert result["portable_formats"] == {
-        "warc": {
-            "status": "descriptor_ready",
-            "profile": "warc-1.1-record-descriptor",
-            "writer": {
-                "profile": "webarchiver-built-in-stream-warc-writer",
-                "record_stream": True,
-                "digest_algorithm": "sha256",
-                "payload_source": "artifact_storage",
-                "endpoint": "/api/captures/get/7/export.warc",
-                "warcinfo_record": {
-                    "included": True,
-                    "content_type": "application/warc-fields",
-                    "fields": ["software", "format", "source-capture-kind", "source-capture-id", "record-count"],
-                },
-                "http_message_blocks": {
-                    "request": "application/http; msgtype=request",
-                    "response": "application/http; msgtype=response",
-                },
-                "archive_proxy_capture": {
-                    "status": "not_configured",
-                    "archive_proxy": "not_configured",
-                    "captures_browser_network": False,
-                    "source": "persisted_capture_artifacts",
-                    "reason": "warcprox_not_configured",
-                },
-                "extension_headers": [
-                    "WebArchiver-Replay-QA-Version",
-                    "WebArchiver-Replay-QA-Status",
-                    "WebArchiver-Replay-QA-Failures",
-                    "WebArchiver-Dependency-QA-Status",
-                    "WebArchiver-Dependency-QA-Checked",
-                    "WebArchiver-Dependency-QA-Archived",
-                    "WebArchiver-Dependency-QA-Missing",
-                    "WebArchiver-Topic-Score",
-                    "WebArchiver-Topic-Uncertainty",
-                    "WebArchiver-Topic-Priority",
-                    "WebArchiver-Topic-Scorer-Version",
-                    "WebArchiver-Topic-Relevance-Source",
-                ],
-            },
-            "records": [
-                {
-                    "warc_type": "response",
-                    "target_uri": "https://example.com/page",
-                    "artifact_role": "response",
-                    "artifact_table": "get_artifacts",
-                    "artifact_id": 99,
-                    "storage_path": "get-artifacts/aa/page.html",
-                    "content_hash": "a" * 64,
-                    "size_bytes": 1234,
-                    "content_type_code": 12,
-                    "http_status": 200,
-                    "response_headers_json": {"Content-Type": "text/html; charset=utf-8", "X-Test": "ok"},
-                    "replay_qa_version": "2026-05-12.1",
-                    "replay_qa_status": "passed",
-                    "replay_qa_failures": [],
-                }
-            ],
-            "missing": [],
-        },
-        "wacz": {
-            "status": "package_endpoint_ready",
-            "profile": "wacz-1.1.1-single-capture-package-descriptor",
-            "endpoint": "/api/captures/get/7/export.wacz",
-            "inputs": [
-                "manifest",
-                "files",
-                "warc.records",
-                "replay_interpretation.dependency_indexes",
-                "replay_interpretation.dependency_qa",
-            ],
-            "component_descriptors": {
-                "warc_records": {
-                    "source": "portable_formats.warc.records",
-                    "generated": True,
-                    "record_count": 1,
-                },
-                "cdxj_index": {
-                    "source": "portable_formats.warc.records",
-                    "generated": True,
-                    "profile": "minimal-cdxj-descriptor",
-                    "path": "indexes/index.cdxj",
-                    "record_count": 1,
-                    "records": [
-                        {
-                            "line": (
-                                'com,example)/page 20260511093000 '
-                                '{"url":"https://example.com/page","mime":"text/html",'
-                                '"status":"200","digest":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",'
-                                '"length":1234,"filename":"archive/capture-get-7.warc",'
-                                '"source_artifact_storage_path":"get-artifacts/aa/page.html",'
-                                '"source":"warc.records","artifact_id":99}'
-                            ),
-                            "urlkey": "com,example)/page",
-                            "timestamp": "20260511093000",
-                            "url": "https://example.com/page",
-                            "mime": "text/html",
-                            "status": "200",
-                            "digest": "a" * 64,
-                            "length": 1234,
-                            "filename": "archive/capture-get-7.warc",
-                            "source_artifact_storage_path": "get-artifacts/aa/page.html",
-                            "source": "warc.records",
-                            "artifact_id": 99,
-                        }
-                    ],
-                },
-                "pages_manifest": {
-                    "source": "manifest.capture + replay_interpretation.dependency_indexes",
-                    "generated": True,
-                    "profile": "minimal-wacz-pages-jsonl-descriptor",
-                    "path": "pages/pages.jsonl",
-                    "page_count": 1,
-                    "pages": [
-                        {
-                            "line": (
-                                '{"url":"https://example.com/page","ts":"2026-05-11T09:30:00Z",'
-                                '"title":"","source":"manifest.capture","capture_kind":"get","capture_id":7,'
-                                '"replay_url":"/api/captures/get/7/render"}'
-                            ),
-                            "url": "https://example.com/page",
-                            "ts": "2026-05-11T09:30:00Z",
-                            "title": "",
-                            "source": "manifest.capture",
-                            "capture_kind": "get",
-                            "capture_id": 7,
-                            "replay_url": "/api/captures/get/7/render",
-                        }
-                    ],
-                },
-                "datapackage_manifest": {
-                    "source": "portable_formats + files + entrypoints",
-                    "generated": True,
-                    "profile": "minimal-wacz-datapackage-descriptor",
-                    "wacz_version": "1.1.1",
-                    "path": "datapackage.json",
-                    "name": "webarchiver-capture-get-7",
-                    "created": "2026-05-11T09:30:00Z",
-                    "modified": "2026-05-11T09:30:00Z",
-                    "software": "WebArchiver built-in WACZ exporter",
-                    "mainPageUrl": "https://example.com/page",
-                    "mainPageDate": "2026-05-11T09:30:00Z",
-                    "resources": [
-                        {
-                            "name": "warc",
-                            "path": "archive/capture-get-7.warc",
-                            "mediatype": "application/warc",
-                        },
-                        {
-                            "name": "cdxj",
-                            "path": "indexes/index.cdxj",
-                            "mediatype": "application/cdxj+plain",
-                        },
-                        {
-                            "name": "pages",
-                            "path": "pages/pages.jsonl",
-                            "mediatype": "application/jsonl",
-                        },
-                    ],
-                },
-                "datapackage_digest": {
-                    "source": "datapackage_manifest",
-                    "generated": True,
-                    "profile": "minimal-wacz-datapackage-digest-descriptor",
-                    "path": "datapackage-digest.json",
-                    "digest_algorithm": "sha256",
-                },
-            },
-            "embedded_replay_adapter": {
-                "status": "descriptor_ready",
-                "profile": "replayweb-page-service-worker-adapter",
-                "target_runtime": "browser_service_worker",
-                "resource_loading": "on_demand",
-                "internal_render_url": "/api/captures/get/7/render",
-                "source_capture": {"kind": "get", "id": 7},
-                "adapter_boundary": "external_wacz_package",
-            },
-            "generated_components": [
-                "warc_records",
-                "cdxj_index",
-                "pages_manifest",
-                "datapackage_manifest",
-                "datapackage_digest",
-            ],
-            "missing_components": [],
-        },
-        "wat": {
-            "status": "descriptor_ready",
-            "profile": "wat-derived-metadata-descriptor",
-            "inputs": ["manifest", "files", "replay_interpretation.dependency_indexes", "capture.topic_relevance"],
-            "generated": False,
-            "reason": "wat_file_not_generated",
-        },
-        "wet": {
-            "status": "descriptor_ready",
-            "profile": "wet-derived-text-descriptor",
-            "inputs": ["manifest", "response_artifacts", "search.indexed_fields_json.response_body"],
-                "readable_text_extraction": {
-                    "extractor": "webarchiver-readable-html-text-fallback",
-                    "version": "2026-05-20.1",
-                    "input": "artifact_preview",
-                    "template_noise_policy": "skip_script_style_title_nav_header_footer_and_common_boilerplate_attributes_record_basic_meta_language_hash_and_simhash_readable_text",
-                },
-            "generated": False,
-            "reason": "wet_file_not_generated",
-        },
-    }
-
-
-def test_build_capture_export_package_uses_search_document_title_for_wacz_pages_manifest() -> None:
-    from webarchiver.db.models import CaptureSearchDocument, ContentTypeCode, GetArtifact, GetCapture, TopicFrontierState, Url
-
-    finished_at = datetime(2026, 5, 11, 9, 30, tzinfo=UTC)
-    capture = SimpleNamespace(
-        id=7,
-        url_id=4,
-        script_id=3,
-        artifact_id=99,
-        trigger_type=SimpleNamespace(value="seed"),
-        status=SimpleNamespace(value="completed"),
-        http_status=200,
-        content_type_code=12,
-        response_headers_json={"Content-Type": "text/html; charset=utf-8"},
-        final_url="https://example.com/page",
-        started_at=None,
-        finished_at=finished_at,
-        is_deleted=False,
-    )
-    url = SimpleNamespace(id=4, original_url="https://example.com/source")
-    artifact = SimpleNamespace(
-        id=99,
-        storage_path="get-artifacts/aa/page.html",
-        content_hash="a" * 64,
-        size_bytes=1234,
-        content_type_code=12,
-        is_deleted=False,
-    )
-    content_type = SimpleNamespace(id=12, name="text/html")
-    search_document = SimpleNamespace(
-        capture_kind="get",
-        capture_id=7,
-        indexed_fields_json={
-            "readable_text_extraction": {
-                "readability_signal": {
-                    "derived_metadata": {
-                        "document_title": "Readable archive title",
-                        "leading_heading": "Fallback heading",
-                    }
-                }
-            }
-        },
-    )
-    db = _ModelDb(
-        {
-            GetCapture: _ModelQuery(one=capture),
-            Url: _ModelQuery(one=url),
-            GetArtifact: _ModelQuery(one=artifact),
-            ContentTypeCode: _ModelQuery(one=content_type),
-            TopicFrontierState: _ModelQuery(),
-            CaptureSearchDocument: _ModelQuery(one=search_document),
-        }
-    )
-
-    result = build_capture_export_package(db, capture_kind="get", capture_id=7)
-
-    assert result is not None
-    pages = result["portable_formats"]["wacz"]["component_descriptors"]["pages_manifest"]["pages"]
-    assert pages == [
-        {
-            "line": (
-                '{"url":"https://example.com/page","ts":"2026-05-11T09:30:00Z",'
-                '"title":"Readable archive title","source":"manifest.capture + search.readable_text_extraction",'
-                '"capture_kind":"get","capture_id":7,"replay_url":"/api/captures/get/7/render"}'
-            ),
-            "url": "https://example.com/page",
-            "ts": "2026-05-11T09:30:00Z",
-            "title": "Readable archive title",
-            "source": "manifest.capture + search.readable_text_extraction",
-            "capture_kind": "get",
-            "capture_id": 7,
-            "replay_url": "/api/captures/get/7/render",
-        }
-    ]
-
-
-def test_build_capture_export_package_describes_embedded_wacz_replay_adapter() -> None:
-    finished_at = datetime(2026, 5, 11, 9, 30, tzinfo=UTC)
-    capture = SimpleNamespace(
-        id=7,
-        url_id=4,
-        script_id=3,
-        artifact_id=99,
-        trigger_type=SimpleNamespace(value="seed"),
-        status=SimpleNamespace(value="completed"),
-        http_status=200,
-        content_type_code=12,
-        final_url="https://example.com/page",
-        started_at=None,
-        finished_at=finished_at,
-        is_deleted=False,
-    )
-    url = SimpleNamespace(id=4, original_url="https://example.com/source")
-    artifact = SimpleNamespace(
-        id=99,
-        storage_path="get-artifacts/aa/page.html",
-        content_hash="a" * 64,
-        size_bytes=1234,
-        content_type_code=12,
-        is_deleted=False,
-    )
-    content_type = SimpleNamespace(id=12, name="text/html")
-    db = MagicMock()
-    db.query.side_effect = [
-        _query_returning(capture),
-        _query_returning(url),
-        _query_returning(artifact),
-        _query_returning(None),
-        _query_returning(content_type),
-        _query_returning(None),
-    ]
-
-    result = build_capture_export_package(db, capture_kind="get", capture_id=7)
-
-    assert result is not None
-    assert "replay_interpretation.dependency_indexes" in result["portable_formats"]["wacz"]["inputs"]
-    assert result["portable_formats"]["wacz"]["embedded_replay_adapter"] == {
-        "status": "descriptor_ready",
-        "profile": "replayweb-page-service-worker-adapter",
-        "target_runtime": "browser_service_worker",
-        "resource_loading": "on_demand",
-        "internal_render_url": "/api/captures/get/7/render",
-        "source_capture": {"kind": "get", "id": 7},
-        "adapter_boundary": "external_wacz_package",
-    }
-
-
-def test_build_capture_export_package_describes_warc_archive_proxy_boundary() -> None:
-    finished_at = datetime(2026, 5, 11, 9, 30, tzinfo=UTC)
-    capture = SimpleNamespace(
-        id=7,
-        url_id=4,
-        script_id=3,
-        artifact_id=99,
-        trigger_type=SimpleNamespace(value="seed"),
-        status=SimpleNamespace(value="completed"),
-        http_status=200,
-        content_type_code=12,
-        final_url="https://example.com/page",
-        started_at=None,
-        finished_at=finished_at,
-        is_deleted=False,
-    )
-    url = SimpleNamespace(id=4, original_url="https://example.com/source")
-    artifact = SimpleNamespace(
-        id=99,
-        storage_path="get-artifacts/aa/page.html",
-        content_hash="a" * 64,
-        size_bytes=1234,
-        content_type_code=12,
-        is_deleted=False,
-    )
-    content_type = SimpleNamespace(id=12, name="text/html")
-    db = MagicMock()
-    db.query.side_effect = [
-        _query_returning(capture),
-        _query_returning(url),
-        _query_returning(artifact),
-        _query_returning(None),
-        _query_returning(content_type),
-        _query_returning(None),
-    ]
-
-    result = build_capture_export_package(db, capture_kind="get", capture_id=7)
-
-    assert result is not None
-    assert result["portable_formats"]["warc"]["writer"]["archive_proxy_capture"] == {
-        "status": "not_configured",
-        "archive_proxy": "not_configured",
-        "captures_browser_network": False,
-        "source": "persisted_capture_artifacts",
-        "reason": "warcprox_not_configured",
-    }
-
-
-def test_build_capture_export_package_generates_cdxj_index_descriptor_for_wacz() -> None:
-    from webarchiver.db.models import ContentTypeCode, GetArtifact, GetCapture, TopicFrontierState, Url
-
-    finished_at = datetime(2026, 5, 11, 9, 30, tzinfo=UTC)
-    capture = SimpleNamespace(
-        id=7,
-        url_id=4,
-        script_id=3,
-        artifact_id=99,
-        trigger_type=SimpleNamespace(value="seed"),
-        status=SimpleNamespace(value="completed"),
-        http_status=200,
-        content_type_code=12,
-        response_headers_json={"Content-Type": "text/html; charset=utf-8"},
-        final_url="https://www.example.com/path/page?b=2&a=1",
-        started_at=None,
-        finished_at=finished_at,
-        is_deleted=False,
-    )
-    url = SimpleNamespace(id=4, original_url="https://www.example.com/source")
-    artifact = SimpleNamespace(
-        id=99,
-        storage_path="get-artifacts/aa/page.html",
-        content_hash="a" * 64,
-        size_bytes=1234,
-        content_type_code=12,
-        is_deleted=False,
-    )
-    content_type = SimpleNamespace(id=12, name="text/html")
-    db = _ModelDb(
-        {
-            GetCapture: _ModelQuery(one=capture),
-            Url: _ModelQuery(one=url),
-            GetArtifact: _ModelQuery(one=artifact),
-            TopicFrontierState: _ModelQuery(),
-            ContentTypeCode: _ModelQuery(one=content_type),
-        }
-    )
-
-    result = build_capture_export_package(db, capture_kind="get", capture_id=7)
-
-    assert result is not None
-    cdxj = result["portable_formats"]["wacz"]["component_descriptors"]["cdxj_index"]
-    assert cdxj == {
-        "source": "portable_formats.warc.records",
-        "generated": True,
-        "profile": "minimal-cdxj-descriptor",
-        "path": "indexes/index.cdxj",
-        "record_count": 1,
-        "records": [
-            {
-                "line": (
-                    'com,example,www)/path/page?a=1&b=2 20260511093000 '
-                    '{"url":"https://www.example.com/path/page?b=2&a=1","mime":"text/html",'
-                    '"status":"200","digest":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",'
-                    '"length":1234,"filename":"archive/capture-get-7.warc",'
-                    '"source_artifact_storage_path":"get-artifacts/aa/page.html",'
-                    '"source":"warc.records","artifact_id":99}'
-                ),
-                "urlkey": "com,example,www)/path/page?a=1&b=2",
-                "timestamp": "20260511093000",
-                "url": "https://www.example.com/path/page?b=2&a=1",
-                "mime": "text/html",
-                "status": "200",
-                "digest": "a" * 64,
-                "length": 1234,
-                "filename": "archive/capture-get-7.warc",
-                "source_artifact_storage_path": "get-artifacts/aa/page.html",
-                "source": "warc.records",
-                "artifact_id": 99,
-            }
-        ],
-    }
-
-
-def test_build_capture_export_package_cdxj_filename_points_to_wacz_warc_path() -> None:
-    from webarchiver.db.models import ContentTypeCode, GetArtifact, GetCapture, TopicFrontierState, Url
-
-    finished_at = datetime(2026, 5, 11, 9, 30, tzinfo=UTC)
-    capture = SimpleNamespace(
-        id=7,
-        url_id=4,
-        script_id=3,
-        artifact_id=99,
-        trigger_type=SimpleNamespace(value="seed"),
-        status=SimpleNamespace(value="completed"),
-        http_status=200,
-        content_type_code=12,
-        response_headers_json={"Content-Type": "text/html; charset=utf-8"},
-        final_url="https://example.com/page",
-        started_at=None,
-        finished_at=finished_at,
-        is_deleted=False,
-    )
-    url = SimpleNamespace(id=4, original_url="https://example.com/source")
-    artifact = SimpleNamespace(
-        id=99,
-        storage_path="get-artifacts/aa/page.html",
-        content_hash="a" * 64,
-        size_bytes=1234,
-        content_type_code=12,
-        is_deleted=False,
-    )
-    content_type = SimpleNamespace(id=12, name="text/html")
-    db = _ModelDb(
-        {
-            GetCapture: _ModelQuery(one=capture),
-            Url: _ModelQuery(one=url),
-            GetArtifact: _ModelQuery(one=artifact),
-            TopicFrontierState: _ModelQuery(),
-            ContentTypeCode: _ModelQuery(one=content_type),
-        }
-    )
-
-    result = build_capture_export_package(db, capture_kind="get", capture_id=7)
-
-    assert result is not None
-    [record] = result["portable_formats"]["wacz"]["component_descriptors"]["cdxj_index"]["records"]
-    assert record["filename"] == "archive/capture-get-7.warc"
-    assert record["source_artifact_storage_path"] == "get-artifacts/aa/page.html"
-    assert '"filename":"archive/capture-get-7.warc"' in record["line"]
-    assert '"source_artifact_storage_path":"get-artifacts/aa/page.html"' in record["line"]
+    assert "portable_formats" not in result
 
 
 def test_build_capture_export_package_includes_response_dependency_index_for_html_artifact() -> None:
-    from webarchiver.db.models import ContentTypeCode, GetArtifact, GetCapture, PostCapture, Url
+    from webarchiver.db.models import ContentTypeCode, Artifact, GetCapture, PostCapture, Url
 
     capture = SimpleNamespace(
         id=7,
@@ -1426,7 +822,7 @@ def test_build_capture_export_package_includes_response_dependency_index_for_htm
         {
             GetCapture: _ModelQuery(one=capture, rows=[capture]),
             Url: _ModelQuery(one=url),
-            GetArtifact: _ModelQuery(one=artifact),
+            Artifact: _ModelQuery(one=artifact),
             PostCapture: _ModelQuery(rows=[]),
             ContentTypeCode: _ModelQuery(one=content_type),
         }
@@ -1441,7 +837,7 @@ def test_build_capture_export_package_includes_response_dependency_index_for_htm
     assert result["replay_interpretation"]["dependency_indexes"] == [
         {
             "artifact_role": "response",
-            "artifact_table": "get_artifacts",
+            "artifact_table": "artifacts",
             "artifact_id": 99,
             "storage_path": "get-artifacts/aa/page.html",
             "index": {
@@ -1472,7 +868,7 @@ def test_build_capture_export_package_includes_response_dependency_index_for_htm
 
 
 def test_build_capture_export_package_uses_content_type_code_before_storage_path_suffix() -> None:
-    from webarchiver.db.models import ContentTypeCode, GetArtifact, GetCapture, PostCapture, Url
+    from webarchiver.db.models import ContentTypeCode, Artifact, GetCapture, PostCapture, Url
 
     capture = SimpleNamespace(
         id=7,
@@ -1482,7 +878,7 @@ def test_build_capture_export_package_uses_content_type_code_before_storage_path
         trigger_type=SimpleNamespace(value="seed"),
         status=SimpleNamespace(value="completed"),
         http_status=200,
-        content_type_code=None,
+        content_type_code=12,
         final_url="https://example.com/path/page",
         started_at=None,
         finished_at=None,
@@ -1503,7 +899,7 @@ def test_build_capture_export_package_uses_content_type_code_before_storage_path
         {
             GetCapture: _ModelQuery(one=capture, rows=[capture]),
             Url: _ModelQuery(one=url),
-            GetArtifact: _ModelQuery(one=artifact),
+            Artifact: _ModelQuery(one=artifact),
             PostCapture: _ModelQuery(rows=[]),
             ContentTypeCode: _ModelQuery(one=content_type),
         }
@@ -1528,7 +924,7 @@ def test_build_capture_export_package_uses_content_type_code_before_storage_path
 
 
 def test_build_capture_export_package_reports_missing_dependency_qa() -> None:
-    from webarchiver.db.models import ContentTypeCode, GetArtifact, GetCapture, PostCapture, Url
+    from webarchiver.db.models import ContentTypeCode, Artifact, GetCapture, PostCapture, Url
 
     capture = SimpleNamespace(
         id=7,
@@ -1565,7 +961,7 @@ def test_build_capture_export_package_reports_missing_dependency_qa() -> None:
                 ],
             ),
             Url: _ModelQuery(one=url),
-            GetArtifact: _ModelQuery(one=artifact),
+            Artifact: _ModelQuery(one=artifact),
             PostCapture: _ModelQuery(rows=[]),
             ContentTypeCode: _ModelQuery(one=content_type),
         }
@@ -1596,7 +992,7 @@ def test_build_capture_export_package_reports_missing_dependency_qa() -> None:
 
 
 def test_build_capture_dependency_index_returns_replay_interpretation_only() -> None:
-    from webarchiver.db.models import ContentTypeCode, GetArtifact, GetCapture, PostCapture, Url
+    from webarchiver.db.models import ContentTypeCode, Artifact, GetCapture, PostCapture, Url
 
     capture = SimpleNamespace(
         id=7,
@@ -1626,7 +1022,7 @@ def test_build_capture_dependency_index_returns_replay_interpretation_only() -> 
         {
             GetCapture: _ModelQuery(one=capture, rows=[capture]),
             Url: _ModelQuery(one=url),
-            GetArtifact: _ModelQuery(one=artifact),
+            Artifact: _ModelQuery(one=artifact),
             PostCapture: _ModelQuery(rows=[]),
             ContentTypeCode: _ModelQuery(one=content_type),
         }
@@ -1707,21 +1103,19 @@ def test_build_capture_manifest_returns_post_request_and_response_artifacts() ->
     assert result["artifacts"] == [
         {
             "role": "request",
-            "table": "post_artifacts",
+            "table": "artifacts",
             "id": 11,
             "storage_path": "post-artifacts/request.json",
             "content_hash": "b" * 64,
             "size_bytes": 200,
-            "content_type_code": None,
         },
         {
             "role": "response",
-            "table": "get_artifacts",
+            "table": "artifacts",
             "id": 12,
             "storage_path": "get-artifacts/response.html",
             "content_hash": "c" * 64,
             "size_bytes": 300,
-            "content_type_code": 13,
         },
     ]
     assert result["replay"] == {
@@ -1756,1412 +1150,6 @@ def test_build_capture_manifest_returns_post_request_and_response_artifacts() ->
         },
         "failures": [],
     }
-
-
-def test_build_capture_export_package_describes_post_request_and_response_warc_records() -> None:
-    capture = SimpleNamespace(
-        id=8,
-        url_id=5,
-        script_id=4,
-        request_artifact_id=11,
-        response_artifact_id=12,
-        trigger_type=SimpleNamespace(value="manual"),
-        status=SimpleNamespace(value="completed"),
-        http_status=201,
-        content_type_code=13,
-        final_url="https://example.com/post",
-        started_at=None,
-        finished_at=None,
-        is_deleted=False,
-    )
-    url = SimpleNamespace(id=5, original_url="https://example.com/form")
-    request_artifact = SimpleNamespace(
-        id=11,
-        storage_path="post-artifacts/request.json",
-        content_hash="b" * 64,
-        size_bytes=200,
-        content_type_code=None,
-        is_deleted=False,
-    )
-    response_artifact = SimpleNamespace(
-        id=12,
-        storage_path="get-artifacts/response.html",
-        content_hash="c" * 64,
-        size_bytes=300,
-        content_type_code=13,
-        is_deleted=False,
-    )
-    content_type = SimpleNamespace(id=13, name="text/html")
-    db = MagicMock()
-    db.query.side_effect = [
-        _query_returning(capture),
-        _query_returning(url),
-        _query_returning(request_artifact),
-        _query_returning(response_artifact),
-        _query_returning(None),
-        _query_returning(content_type),
-        _query_returning(None),
-    ]
-
-    result = build_capture_export_package(db, capture_kind="post", capture_id=8)
-
-    assert result is not None
-    assert result["portable_formats"]["warc"]["records"] == [
-        {
-            "warc_type": "request",
-            "target_uri": "https://example.com/form",
-            "artifact_role": "request",
-            "artifact_table": "post_artifacts",
-            "artifact_id": 11,
-            "storage_path": "post-artifacts/request.json",
-            "content_hash": "b" * 64,
-            "size_bytes": 200,
-            "content_type_code": None,
-            "http_method": "POST",
-        },
-        {
-            "warc_type": "response",
-            "target_uri": "https://example.com/post",
-            "artifact_role": "response",
-            "artifact_table": "get_artifacts",
-            "artifact_id": 12,
-            "storage_path": "get-artifacts/response.html",
-            "content_hash": "c" * 64,
-            "size_bytes": 300,
-            "content_type_code": 13,
-            "http_status": 201,
-            "replay_qa_version": "2026-05-12.1",
-            "replay_qa_status": "passed",
-            "replay_qa_failures": [],
-        },
-    ]
-
-
-def test_build_capture_export_package_warc_writer_describes_stream_record_shapes() -> None:
-    from webarchiver.db.models import GetArtifact, PostArtifact, PostCapture, TopicFrontierState, Url
-
-    capture = SimpleNamespace(
-        id=8,
-        url_id=5,
-        script_id=4,
-        request_artifact_id=11,
-        response_artifact_id=12,
-        trigger_type=SimpleNamespace(value="manual"),
-        status=SimpleNamespace(value="completed"),
-        http_status=201,
-        content_type_code=13,
-        final_url="https://example.com/post",
-        started_at=None,
-        finished_at=None,
-        is_deleted=False,
-    )
-    url = SimpleNamespace(id=5, original_url="https://example.com/form")
-    request_artifact = SimpleNamespace(
-        id=11,
-        storage_path="post-artifacts/request.json",
-        content_hash="b" * 64,
-        size_bytes=200,
-        content_type_code=None,
-        is_deleted=False,
-    )
-    response_artifact = SimpleNamespace(
-        id=12,
-        storage_path="get-artifacts/response.bin",
-        content_hash="c" * 64,
-        size_bytes=300,
-        content_type_code=None,
-        is_deleted=False,
-    )
-    db = _ModelDb(
-        {
-            PostCapture: _ModelQuery(one=capture),
-            Url: _ModelQuery(one=url),
-            PostArtifact: _ModelQuery(one=request_artifact),
-            GetArtifact: _ModelQuery(one=response_artifact),
-            TopicFrontierState: _ModelQuery(),
-        }
-    )
-
-    result = build_capture_export_package(db, capture_kind="post", capture_id=8)
-
-    assert result is not None
-    writer = result["portable_formats"]["warc"]["writer"]
-    assert writer["warcinfo_record"] == {
-        "included": True,
-        "content_type": "application/warc-fields",
-        "fields": ["software", "format", "source-capture-kind", "source-capture-id", "record-count"],
-    }
-    assert writer["http_message_blocks"] == {
-        "request": "application/http; msgtype=request",
-        "response": "application/http; msgtype=response",
-    }
-
-
-def test_build_capture_warc_serializes_stored_get_response_artifact() -> None:
-    finished_at = datetime(2026, 5, 11, 9, 30, tzinfo=UTC)
-    payload = b"<html><body>archived</body></html>"
-    capture = SimpleNamespace(
-        id=7,
-        url_id=4,
-        script_id=3,
-        artifact_id=99,
-        trigger_type=SimpleNamespace(value="seed"),
-        status=SimpleNamespace(value="completed"),
-        http_status=200,
-        content_type_code=12,
-        response_headers_json={"Content-Type": "text/html; charset=utf-8", "X-Test": "ok"},
-        final_url="https://example.com/page",
-        started_at=None,
-        finished_at=finished_at,
-        is_deleted=False,
-    )
-    url = SimpleNamespace(id=4, original_url="https://example.com/source")
-    artifact = SimpleNamespace(
-        id=99,
-        storage_path="get-artifacts/aa/page.html",
-        content_hash="a" * 64,
-        size_bytes=37,
-        content_type_code=12,
-        is_deleted=False,
-    )
-    db = MagicMock()
-    db.query.side_effect = [_query_returning(capture), _query_returning(url), _query_returning(artifact), _query_returning(None)]
-    storage = MagicMock()
-    storage.get_bytes.return_value = payload
-
-    with patch("webarchiver.application.capture_manifest.build_artifact_storage", return_value=storage):
-        result = build_capture_warc(db, capture_kind="get", capture_id=7)
-
-    assert result is not None
-    assert result.startswith(b"WARC/1.1\r\n")
-    assert b"WARC-Type: response\r\n" in result
-    assert b"WARC-Target-URI: https://example.com/page\r\n" in result
-    assert b"WARC-Payload-Digest: sha256:" + hashlib.sha256(payload).hexdigest().encode("ascii") + b"\r\n" in result
-    assert b"\r\n\r\nHTTP/1.1 200 OK\r\n" in result
-    assert b"Content-Type: text/html; charset=utf-8\r\n" in result
-    assert b"X-Test: ok\r\n" in result
-    assert b"\r\n\r\n<html><body>archived</body></html>\r\n\r\n" in result
-    storage.get_bytes.assert_called_once_with("get-artifacts/aa/page.html")
-
-
-def test_build_capture_warc_payload_digest_is_derived_from_exported_payload() -> None:
-    finished_at = datetime(2026, 5, 11, 9, 30, tzinfo=UTC)
-    payload = b"<html><body>actual bytes</body></html>"
-    capture = SimpleNamespace(
-        id=7,
-        url_id=4,
-        script_id=3,
-        artifact_id=99,
-        trigger_type=SimpleNamespace(value="seed"),
-        status=SimpleNamespace(value="completed"),
-        http_status=200,
-        content_type_code=12,
-        response_headers_json={"Content-Type": "text/html; charset=utf-8"},
-        final_url="https://example.com/page",
-        started_at=None,
-        finished_at=finished_at,
-        is_deleted=False,
-    )
-    url = SimpleNamespace(id=4, original_url="https://example.com/source")
-    artifact = SimpleNamespace(
-        id=99,
-        storage_path="get-artifacts/aa/page.html",
-        content_hash="0" * 64,
-        size_bytes=len(payload),
-        content_type_code=12,
-        is_deleted=False,
-    )
-    db = MagicMock()
-    db.query.side_effect = [_query_returning(capture), _query_returning(url), _query_returning(artifact), _query_returning(None)]
-    storage = MagicMock()
-    storage.get_bytes.return_value = payload
-
-    with patch("webarchiver.application.capture_manifest.build_artifact_storage", return_value=storage):
-        result = build_capture_warc(db, capture_kind="get", capture_id=7)
-
-    assert result is not None
-    assert b"WARC-Payload-Digest: sha256:" + hashlib.sha256(payload).hexdigest().encode("ascii") + b"\r\n" in result
-    assert b"WARC-Payload-Digest: sha256:" + b"0" * 64 + b"\r\n" not in result
-
-
-def test_build_capture_warc_emits_revisit_record_for_duplicate_response_payload() -> None:
-    from webarchiver.db.models import GetArtifact, GetCapture, PostCapture, TopicFrontierState, Url
-
-    finished_at = datetime(2026, 5, 11, 9, 30, tzinfo=UTC)
-    reference_finished_at = datetime(2026, 5, 10, 8, 0, tzinfo=UTC)
-    payload = b"<html><body>duplicate body</body></html>"
-    payload_digest = hashlib.sha256(payload).hexdigest()
-    capture = SimpleNamespace(
-        id=7,
-        url_id=4,
-        script_id=3,
-        artifact_id=99,
-        trigger_type=SimpleNamespace(value="seed"),
-        status=SimpleNamespace(value="completed"),
-        http_status=200,
-        content_type_code=12,
-        response_headers_json={"Content-Type": "text/html; charset=utf-8"},
-        final_url="https://example.com/current",
-        started_at=None,
-        finished_at=finished_at,
-        is_deleted=False,
-    )
-    url = SimpleNamespace(id=4, original_url="https://example.com/source")
-    artifact = SimpleNamespace(
-        id=99,
-        storage_path="get-artifacts/current.html",
-        content_hash=payload_digest,
-        size_bytes=len(payload),
-        content_type_code=12,
-        is_deleted=False,
-    )
-    reference_capture = SimpleNamespace(
-        id=3,
-        artifact_id=55,
-        http_status=200,
-        content_type_code=12,
-        response_headers_json={"Content-Type": "text/html; charset=utf-8"},
-        final_url="https://example.com/reference",
-        started_at=None,
-        finished_at=reference_finished_at,
-        is_deleted=False,
-    )
-    reference_artifact = SimpleNamespace(
-        id=55,
-        storage_path="get-artifacts/reference.html",
-        content_hash=payload_digest,
-        size_bytes=len(payload),
-        content_type_code=12,
-        is_deleted=False,
-    )
-    db = _ModelDb(
-        {
-            GetCapture: _ModelQuery(one=capture),
-            Url: _ModelQuery(one=url),
-            GetArtifact: _ModelQuery(one=artifact),
-            TopicFrontierState: _ModelQuery(one=None),
-            (GetCapture, GetArtifact): _ModelQuery(rows=[(capture, artifact), (reference_capture, reference_artifact)]),
-            (PostCapture, GetArtifact): _ModelQuery(rows=[]),
-        }
-    )
-    storage = MagicMock()
-    storage.get_bytes.return_value = payload
-
-    with patch("webarchiver.application.capture_manifest.build_artifact_storage", return_value=storage):
-        result = build_capture_warc(db, capture_kind="get", capture_id=7)
-
-    assert result is not None
-    assert b"WARC-Type: revisit\r\n" in result
-    assert b"WARC-Type: response\r\n" not in result
-    assert b"WARC-Profile: http://netpreserve.org/warc/1.1/revisit/identical-payload-digest\r\n" in result
-    assert b"WARC-Refers-To: <urn:uuid:" in result
-    assert b"WARC-Refers-To-Target-URI: https://example.com/reference\r\n" in result
-    assert b"WARC-Refers-To-Date: 2026-05-10T08:00:00Z\r\n" in result
-    assert b"WARC-Truncated: length\r\n" in result
-    assert b"WARC-Payload-Digest: sha256:" + payload_digest.encode("ascii") + b"\r\n" in result
-    assert b"Content-Type: application/http; msgtype=response\r\n" in result
-    assert b"\r\n\r\nHTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\n\r\n" in result
-    assert payload not in result
-
-
-def test_build_capture_warc_prefers_payload_digest_index_for_revisit_reference() -> None:
-    from webarchiver.db.models import GetArtifact, GetCapture, TopicFrontierState, Url
-
-    finished_at = datetime(2026, 5, 11, 9, 30, tzinfo=UTC)
-    reference_finished_at = datetime(2026, 5, 10, 8, 0, tzinfo=UTC)
-    payload = b"<html><body>indexed duplicate body</body></html>"
-    payload_digest = hashlib.sha256(payload).hexdigest()
-    capture = SimpleNamespace(
-        id=7,
-        url_id=4,
-        script_id=3,
-        artifact_id=99,
-        trigger_type=SimpleNamespace(value="seed"),
-        status=SimpleNamespace(value="completed"),
-        http_status=200,
-        content_type_code=12,
-        response_headers_json={"Content-Type": "text/html; charset=utf-8"},
-        final_url="https://example.com/current",
-        started_at=None,
-        finished_at=finished_at,
-        is_deleted=False,
-    )
-    artifact = SimpleNamespace(
-        id=99,
-        storage_path="get-artifacts/current-indexed.html",
-        content_hash=payload_digest,
-        size_bytes=len(payload),
-        content_type_code=12,
-        is_deleted=False,
-    )
-    reference_capture = SimpleNamespace(
-        id=3,
-        artifact_id=55,
-        http_status=200,
-        content_type_code=12,
-        response_headers_json={"Content-Type": "text/html; charset=utf-8"},
-        final_url="https://example.com/reference-from-index",
-        started_at=None,
-        finished_at=reference_finished_at,
-        is_deleted=False,
-    )
-    reference_artifact = SimpleNamespace(
-        id=55,
-        storage_path="get-artifacts/reference-indexed.html",
-        content_hash=payload_digest,
-        size_bytes=len(payload),
-        content_type_code=12,
-        is_deleted=False,
-    )
-    indexed_reference = SimpleNamespace(
-        as_reference=lambda: {
-            "kind": "get",
-            "id": 3,
-            "artifact_id": 55,
-            "payload_digest": "sha256:" + payload_digest,
-            "content_length": len(payload),
-            "content_type_code": 12,
-            "finished_at": reference_finished_at.isoformat(),
-        }
-    )
-    db = _ModelDb(
-        {
-            Url: _ModelQuery(one=SimpleNamespace(id=4, original_url="https://example.com/source")),
-            TopicFrontierState: _ModelQuery(one=None),
-        }
-    )
-    storage = MagicMock()
-    storage.get_bytes.return_value = payload
-
-    def capture_row_side_effect(_db, model, capture_id):
-        if model is GetCapture and capture_id == 7:
-            return capture
-        if model is GetCapture and capture_id == 3:
-            return reference_capture
-        return None
-
-    def artifact_row_side_effect(_db, model, artifact_id):
-        if model is GetArtifact and artifact_id == 99:
-            return artifact
-        if model is GetArtifact and artifact_id == 55:
-            return reference_artifact
-        return None
-
-    with (
-        patch("webarchiver.application.capture_manifest.build_artifact_storage", return_value=storage),
-        patch("webarchiver.application.capture_manifest._capture_row", side_effect=capture_row_side_effect),
-        patch("webarchiver.application.capture_manifest._artifact_row", side_effect=artifact_row_side_effect),
-        patch(
-            "webarchiver.application.capture_manifest.payload_digest_index_reference_matches",
-            return_value=[indexed_reference],
-        ) as mock_index,
-        patch(
-            "webarchiver.application.capture_manifest._capture_revisit_reference_match_rows",
-            side_effect=AssertionError("artifact scan fallback should not run when digest index has a usable reference"),
-        ),
-    ):
-        result = build_capture_warc(db, capture_kind="get", capture_id=7)
-
-    mock_index.assert_called_once()
-    assert result is not None
-    assert b"WARC-Type: revisit\r\n" in result
-    assert b"WARC-Type: response\r\n" not in result
-    assert b"WARC-Refers-To-Target-URI: https://example.com/reference-from-index\r\n" in result
-    assert b"WARC-Refers-To-Date: 2026-05-10T08:00:00Z\r\n" in result
-    assert b"WARC-Payload-Digest: sha256:" + payload_digest.encode("ascii") + b"\r\n" in result
-    assert payload not in result
-
-
-def test_build_capture_warc_keeps_response_when_duplicate_payload_reference_is_later() -> None:
-    from webarchiver.db.models import GetArtifact, GetCapture, PostCapture, TopicFrontierState, Url
-
-    finished_at = datetime(2026, 5, 11, 9, 30, tzinfo=UTC)
-    later_finished_at = datetime(2026, 5, 12, 8, 0, tzinfo=UTC)
-    payload = b"<html><body>current first body</body></html>"
-    payload_digest = hashlib.sha256(payload).hexdigest()
-    capture = SimpleNamespace(
-        id=7,
-        url_id=4,
-        script_id=3,
-        artifact_id=99,
-        trigger_type=SimpleNamespace(value="seed"),
-        status=SimpleNamespace(value="completed"),
-        http_status=200,
-        content_type_code=12,
-        response_headers_json={"Content-Type": "text/html; charset=utf-8"},
-        final_url="https://example.com/current",
-        started_at=None,
-        finished_at=finished_at,
-        is_deleted=False,
-    )
-    url = SimpleNamespace(id=4, original_url="https://example.com/source")
-    artifact = SimpleNamespace(
-        id=99,
-        storage_path="get-artifacts/current.html",
-        content_hash=payload_digest,
-        size_bytes=len(payload),
-        content_type_code=12,
-        is_deleted=False,
-    )
-    later_capture = SimpleNamespace(
-        id=9,
-        artifact_id=101,
-        http_status=200,
-        content_type_code=12,
-        final_url="https://example.com/later",
-        started_at=None,
-        finished_at=later_finished_at,
-        is_deleted=False,
-    )
-    later_artifact = SimpleNamespace(
-        id=101,
-        storage_path="get-artifacts/later.html",
-        content_hash=payload_digest,
-        size_bytes=len(payload),
-        content_type_code=12,
-        is_deleted=False,
-    )
-    db = _ModelDb(
-        {
-            GetCapture: _ModelQuery(one=capture),
-            Url: _ModelQuery(one=url),
-            GetArtifact: _ModelQuery(one=artifact),
-            TopicFrontierState: _ModelQuery(one=None),
-            (GetCapture, GetArtifact): _ModelQuery(rows=[(capture, artifact), (later_capture, later_artifact)]),
-            (PostCapture, GetArtifact): _ModelQuery(rows=[]),
-        }
-    )
-    storage = MagicMock()
-    storage.get_bytes.return_value = payload
-
-    with patch("webarchiver.application.capture_manifest.build_artifact_storage", return_value=storage):
-        result = build_capture_warc(db, capture_kind="get", capture_id=7)
-
-    assert result is not None
-    assert b"WARC-Type: response\r\n" in result
-    assert b"WARC-Type: revisit\r\n" not in result
-    assert payload in result
-
-
-def test_build_capture_warc_prefixes_stream_with_warcinfo_record() -> None:
-    finished_at = datetime(2026, 5, 11, 9, 30, tzinfo=UTC)
-    capture = SimpleNamespace(
-        id=7,
-        url_id=4,
-        script_id=3,
-        artifact_id=99,
-        trigger_type=SimpleNamespace(value="seed"),
-        status=SimpleNamespace(value="completed"),
-        http_status=200,
-        content_type_code=12,
-        final_url="https://example.com/page",
-        started_at=None,
-        finished_at=finished_at,
-        is_deleted=False,
-    )
-    url = SimpleNamespace(id=4, original_url="https://example.com/source")
-    artifact = SimpleNamespace(
-        id=99,
-        storage_path="get-artifacts/aa/page.html",
-        content_hash="a" * 64,
-        size_bytes=37,
-        content_type_code=12,
-        is_deleted=False,
-    )
-    db = MagicMock()
-    db.query.side_effect = [_query_returning(capture), _query_returning(url), _query_returning(artifact), _query_returning(None)]
-    payload_bytes = b"<html><body>archived</body></html>"
-    storage = MagicMock()
-    storage.get_bytes.return_value = payload_bytes
-
-    with patch("webarchiver.application.capture_manifest.build_artifact_storage", return_value=storage):
-        result = build_capture_warc(db, capture_kind="get", capture_id=7)
-
-    assert result is not None
-    first_record, rest = result.split(b"\r\n\r\n", 1)
-    assert b"WARC-Type: warcinfo\r\n" in first_record
-    assert b"Content-Type: application/warc-fields\r\n" in first_record
-    assert b"software: webarchiver-built-in-stream-warc-writer\r\n" in rest
-    assert b"source-capture-kind: get\r\n" in rest
-    assert b"source-capture-id: 7\r\n" in rest
-    assert b"record-count: 1\r\n" in rest
-    assert b"WARC-Type: response\r\n" in rest
-
-
-def test_build_capture_warc_links_records_to_warcinfo_record() -> None:
-    finished_at = datetime(2026, 5, 11, 9, 30, tzinfo=UTC)
-    capture = SimpleNamespace(
-        id=7,
-        url_id=4,
-        script_id=3,
-        artifact_id=99,
-        trigger_type=SimpleNamespace(value="seed"),
-        status=SimpleNamespace(value="completed"),
-        http_status=200,
-        content_type_code=12,
-        final_url="https://example.com/page",
-        started_at=None,
-        finished_at=finished_at,
-        is_deleted=False,
-    )
-    url = SimpleNamespace(id=4, original_url="https://example.com/source")
-    artifact = SimpleNamespace(
-        id=99,
-        storage_path="get-artifacts/aa/page.html",
-        content_hash="a" * 64,
-        size_bytes=37,
-        content_type_code=12,
-        is_deleted=False,
-    )
-    db = MagicMock()
-    db.query.side_effect = [_query_returning(capture), _query_returning(url), _query_returning(artifact), _query_returning(None)]
-    payload_bytes = b"<html><body>archived</body></html>"
-    storage = MagicMock()
-    storage.get_bytes.return_value = payload_bytes
-
-    with patch("webarchiver.application.capture_manifest.build_artifact_storage", return_value=storage):
-        result = build_capture_warc(db, capture_kind="get", capture_id=7)
-
-    assert result is not None
-    first_header_block = result.split(b"\r\n\r\n", 1)[0]
-    warcinfo_id_line = next(line for line in first_header_block.split(b"\r\n") if line.startswith(b"WARC-Record-ID: "))
-    warcinfo_id = warcinfo_id_line.removeprefix(b"WARC-Record-ID: ")
-    assert b"WARC-Warcinfo-ID: " + warcinfo_id + b"\r\n" in result.split(b"WARC-Type: response\r\n", 1)[1]
-
-
-def test_build_capture_warc_serializes_stored_post_request_artifact_as_http_message() -> None:
-    capture = SimpleNamespace(
-        id=8,
-        url_id=5,
-        script_id=4,
-        request_artifact_id=11,
-        response_artifact_id=12,
-        trigger_type=SimpleNamespace(value="manual"),
-        status=SimpleNamespace(value="completed"),
-        http_status=201,
-        content_type_code=13,
-        response_headers_json={"Content-Type": "text/html"},
-        final_url="https://example.com/post-result",
-        started_at=None,
-        finished_at=datetime(2026, 5, 11, 9, 30, tzinfo=UTC),
-        is_deleted=False,
-    )
-    url = SimpleNamespace(id=5, original_url="https://example.com/form?step=1")
-    request_artifact = SimpleNamespace(
-        id=11,
-        storage_path="post-artifacts/request.bin",
-        content_hash="b" * 64,
-        size_bytes=15,
-        content_type_code=None,
-        is_deleted=False,
-    )
-    response_artifact = SimpleNamespace(
-        id=12,
-        storage_path="get-artifacts/response.html",
-        content_hash="c" * 64,
-        size_bytes=18,
-        content_type_code=13,
-        is_deleted=False,
-    )
-    db = MagicMock()
-    db.query.side_effect = [
-        _query_returning(capture),
-        _query_returning(url),
-        _query_returning(request_artifact),
-        _query_returning(response_artifact),
-        _query_returning(None),
-    ]
-    storage = MagicMock()
-    storage.get_bytes.side_effect = [b"field=value&x=1", b"<html>saved</html>"]
-
-    with patch("webarchiver.application.capture_manifest.build_artifact_storage", return_value=storage):
-        result = build_capture_warc(db, capture_kind="post", capture_id=8)
-
-    assert result is not None
-    assert b"WARC-Type: request\r\n" in result
-    assert b"Content-Type: application/http; msgtype=request\r\n" in result
-    assert b"\r\n\r\nPOST /form?step=1 HTTP/1.1\r\n" in result
-    assert b"Host: example.com\r\n" in result
-    assert b"Content-Length: 15\r\n" in result
-    assert b"\r\n\r\nfield=value&x=1\r\n\r\n" in result
-    storage.get_bytes.assert_any_call("post-artifacts/request.bin")
-
-
-def test_build_capture_warc_serializes_topic_relevance_headers() -> None:
-    from webarchiver.db.models import GetArtifact, GetCapture, TopicFrontierState, Url
-
-    finished_at = datetime(2026, 5, 11, 9, 30, tzinfo=UTC)
-    capture = SimpleNamespace(
-        id=7,
-        url_id=4,
-        script_id=3,
-        artifact_id=99,
-        trigger_type=SimpleNamespace(value="frontier"),
-        status=SimpleNamespace(value="completed"),
-        http_status=200,
-        content_type_code=12,
-        final_url="https://example.com/page",
-        started_at=None,
-        finished_at=finished_at,
-        is_deleted=False,
-    )
-    url = SimpleNamespace(id=4, original_url="https://example.com/source")
-    artifact = SimpleNamespace(
-        id=99,
-        storage_path="get-artifacts/aa/page.html",
-        content_hash="a" * 64,
-        size_bytes=37,
-        content_type_code=12,
-        is_deleted=False,
-    )
-    frontier_state = SimpleNamespace(
-        url_id=4,
-        topic_score=82,
-        uncertainty_score=18,
-        priority_score=70,
-        score_breakdown_json={
-            "scorer_version": "topic-link-scorer-v2",
-            "source": "topic_frontier_projection",
-        },
-    )
-    db = _ModelDb(
-        {
-            GetCapture: _ModelQuery(one=capture),
-            Url: _ModelQuery(one=url),
-            GetArtifact: _ModelQuery(one=artifact),
-            TopicFrontierState: _ModelQuery(one=frontier_state),
-        }
-    )
-    storage = MagicMock()
-    storage.get_bytes.return_value = b"<html><body>archived</body></html>"
-
-    with patch("webarchiver.application.capture_manifest.build_artifact_storage", return_value=storage):
-        result = build_capture_warc(db, capture_kind="get", capture_id=7)
-
-    assert result is not None
-    assert b"WebArchiver-Topic-Score: 82\r\n" in result
-    assert b"WebArchiver-Topic-Uncertainty: 18\r\n" in result
-    assert b"WebArchiver-Topic-Priority: 70\r\n" in result
-    assert b"WebArchiver-Topic-Scorer-Version: topic-link-scorer-v2\r\n" in result
-    assert b"WebArchiver-Topic-Relevance-Source: topic_frontier_projection\r\n" in result
-
-
-def test_build_capture_warc_serializes_replay_qa_status_header_on_response_records() -> None:
-    finished_at = datetime(2026, 5, 11, 9, 30, tzinfo=UTC)
-    capture = SimpleNamespace(
-        id=7,
-        url_id=4,
-        script_id=3,
-        artifact_id=99,
-        trigger_type=SimpleNamespace(value="seed"),
-        status=SimpleNamespace(value="completed"),
-        http_status=200,
-        content_type_code=12,
-        final_url="https://example.com/page",
-        started_at=None,
-        finished_at=finished_at,
-        is_deleted=False,
-    )
-    url = SimpleNamespace(id=4, original_url="https://example.com/source")
-    artifact = SimpleNamespace(
-        id=99,
-        storage_path="get-artifacts/aa/page.html",
-        content_hash="a" * 64,
-        size_bytes=37,
-        content_type_code=12,
-        is_deleted=False,
-    )
-    db = MagicMock()
-    db.query.side_effect = [_query_returning(capture), _query_returning(url), _query_returning(artifact), _query_returning(None)]
-    storage = MagicMock()
-    storage.get_bytes.return_value = b"<html><body>archived</body></html>"
-
-    with patch("webarchiver.application.capture_manifest.build_artifact_storage", return_value=storage):
-        result = build_capture_warc(db, capture_kind="get", capture_id=7)
-
-    assert result is not None
-    response_headers = result.split(b"WARC-Type: response\r\n", 1)[1].split(b"\r\n\r\n", 1)[0]
-    assert b"WebArchiver-Replay-QA-Version: 2026-05-12.1\r\n" in response_headers
-    assert b"WebArchiver-Replay-QA-Status: passed\r\n" in response_headers
-
-
-def test_build_capture_warc_serializes_replay_qa_failure_header_on_response_records() -> None:
-    finished_at = datetime(2026, 5, 11, 9, 30, tzinfo=UTC)
-    capture = SimpleNamespace(
-        id=7,
-        url_id=4,
-        script_id=3,
-        artifact_id=99,
-        trigger_type=SimpleNamespace(value="seed"),
-        status=SimpleNamespace(value="failed"),
-        http_status=200,
-        content_type_code=12,
-        final_url="https://example.com/page",
-        started_at=None,
-        finished_at=finished_at,
-        is_deleted=False,
-    )
-    url = SimpleNamespace(id=4, original_url="https://example.com/source")
-    artifact = SimpleNamespace(
-        id=99,
-        storage_path="get-artifacts/aa/page.html",
-        content_hash="a" * 64,
-        size_bytes=37,
-        content_type_code=12,
-        is_deleted=False,
-    )
-    db = MagicMock()
-    db.query.side_effect = [_query_returning(capture), _query_returning(url), _query_returning(artifact), _query_returning(None)]
-    storage = MagicMock()
-    storage.get_bytes.return_value = b"<html><body>archived</body></html>"
-
-    with patch("webarchiver.application.capture_manifest.build_artifact_storage", return_value=storage):
-        result = build_capture_warc(db, capture_kind="get", capture_id=7)
-
-    assert result is not None
-    response_headers = result.split(b"WARC-Type: response\r\n", 1)[1].split(b"\r\n\r\n", 1)[0]
-    assert b"WebArchiver-Replay-QA-Status: failed\r\n" in response_headers
-    assert b"WebArchiver-Replay-QA-Failures: capture_not_completed\r\n" in response_headers
-
-
-def test_build_capture_warc_serializes_dependency_qa_summary_headers_on_response_records() -> None:
-    from webarchiver.db.models import ContentTypeCode, GetArtifact, GetCapture, TopicFrontierState, Url
-
-    finished_at = datetime(2026, 5, 11, 9, 30, tzinfo=UTC)
-    capture = SimpleNamespace(
-        id=7,
-        url_id=4,
-        script_id=3,
-        artifact_id=99,
-        trigger_type=SimpleNamespace(value="seed"),
-        status=SimpleNamespace(value="completed"),
-        http_status=200,
-        content_type_code=12,
-        response_headers_json={"Content-Type": "text/html; charset=utf-8"},
-        final_url="https://example.com/page",
-        started_at=None,
-        finished_at=finished_at,
-        is_deleted=False,
-    )
-    url = SimpleNamespace(id=4, original_url="https://example.com/source")
-    artifact = SimpleNamespace(
-        id=99,
-        storage_path="get-artifacts/aa/page.html",
-        content_hash="a" * 64,
-        size_bytes=37,
-        content_type_code=12,
-        is_deleted=False,
-    )
-    archived_capture = SimpleNamespace(final_url="https://example.com/app.css", is_deleted=False)
-    content_type = SimpleNamespace(id=12, name="text/html; charset=utf-8")
-    db = _ModelDb(
-        {
-            GetCapture: _ModelQuery(one=capture, rows=[capture, archived_capture]),
-            Url: _ModelQuery(one=url),
-            GetArtifact: _ModelQuery(one=artifact),
-            TopicFrontierState: _ModelQuery(one=None),
-            ContentTypeCode: _ModelQuery(one=content_type),
-        }
-    )
-    storage = MagicMock()
-    storage.get_bytes.side_effect = [
-        b'<html><head><link href="/app.css"><script src="/missing.js"></script></head></html>',
-        b'<html><body>archived</body></html>',
-    ]
-
-    with patch("webarchiver.application.capture_manifest.build_artifact_storage", return_value=storage):
-        result = build_capture_warc(db, capture_kind="get", capture_id=7)
-
-    assert result is not None
-    response_headers = result.split(b"WARC-Type: response\r\n", 1)[1].split(b"\r\n\r\n", 1)[0]
-    assert b"WebArchiver-Dependency-QA-Status: failed\r\n" in response_headers
-    assert b"WebArchiver-Dependency-QA-Checked: 2\r\n" in response_headers
-    assert b"WebArchiver-Dependency-QA-Archived: 1\r\n" in response_headers
-    assert b"WebArchiver-Dependency-QA-Missing: 1\r\n" in response_headers
-
-
-def test_build_capture_warc_dependency_qa_uses_html_like_payload_when_content_type_is_missing() -> None:
-    from webarchiver.db.models import GetArtifact, GetCapture, TopicFrontierState, Url
-
-    finished_at = datetime(2026, 5, 11, 9, 30, tzinfo=UTC)
-    capture = SimpleNamespace(
-        id=7,
-        url_id=4,
-        script_id=3,
-        artifact_id=99,
-        trigger_type=SimpleNamespace(value="seed"),
-        status=SimpleNamespace(value="completed"),
-        http_status=200,
-        content_type_code=None,
-        final_url="https://example.com/page",
-        started_at=None,
-        finished_at=finished_at,
-        is_deleted=False,
-    )
-    url = SimpleNamespace(id=4, original_url="https://example.com/source")
-    artifact = SimpleNamespace(
-        id=99,
-        storage_path="get-artifacts/aa/page.bin",
-        content_hash="a" * 64,
-        size_bytes=37,
-        content_type_code=None,
-        is_deleted=False,
-    )
-    archived_capture = SimpleNamespace(final_url="https://example.com/app.css", is_deleted=False)
-    db = _ModelDb(
-        {
-            GetCapture: _ModelQuery(one=capture, rows=[capture, archived_capture]),
-            Url: _ModelQuery(one=url),
-            GetArtifact: _ModelQuery(one=artifact),
-            TopicFrontierState: _ModelQuery(one=None),
-        }
-    )
-    storage = MagicMock()
-    storage.get_bytes.return_value = b'<html><head><link href="/app.css"></head></html>'
-
-    with patch("webarchiver.application.capture_manifest.build_artifact_storage", return_value=storage):
-        result = build_capture_warc(db, capture_kind="get", capture_id=7)
-
-    assert result is not None
-    response_headers = result.split(b"WARC-Type: response\r\n", 1)[1].split(b"\r\n\r\n", 1)[0]
-    assert b"WebArchiver-Dependency-QA-Status: passed\r\n" in response_headers
-    assert b"WebArchiver-Dependency-QA-Checked: 1\r\n" in response_headers
-
-
-def test_build_capture_wacz_packages_single_get_capture_components() -> None:
-    from webarchiver.db.models import GetArtifact, GetCapture, TopicFrontierState, Url
-
-    finished_at = datetime(2026, 5, 11, 9, 30, tzinfo=UTC)
-    capture = SimpleNamespace(
-        id=7,
-        url_id=4,
-        script_id=3,
-        artifact_id=99,
-        trigger_type=SimpleNamespace(value="seed"),
-        status=SimpleNamespace(value="completed"),
-        http_status=200,
-        content_type_code=12,
-        response_headers_json={"Content-Type": "text/html; charset=utf-8"},
-        final_url="https://example.com/page",
-        started_at=None,
-        finished_at=finished_at,
-        is_deleted=False,
-    )
-    url = SimpleNamespace(id=4, original_url="https://example.com/source")
-    artifact = SimpleNamespace(
-        id=99,
-        storage_path="get-artifacts/aa/page.html",
-        content_hash="a" * 64,
-        size_bytes=37,
-        content_type_code=12,
-        is_deleted=False,
-    )
-    db = _ModelDb(
-        {
-            GetCapture: _ModelQuery(one=capture),
-            Url: _ModelQuery(one=url),
-            GetArtifact: _ModelQuery(one=artifact),
-            TopicFrontierState: _ModelQuery(),
-        }
-    )
-    payload_bytes = b"<html><body>archived</body></html>"
-    storage = MagicMock()
-    storage.get_bytes.return_value = payload_bytes
-
-    with patch("webarchiver.application.capture_manifest.build_artifact_storage", return_value=storage):
-        payload = build_capture_wacz(db, capture_kind="get", capture_id=7)
-
-    assert payload is not None
-    with ZipFile(BytesIO(payload)) as archive:
-        assert set(archive.namelist()) == {
-            "archive/capture-get-7.warc",
-            "indexes/index.cdxj",
-            "pages/pages.jsonl",
-            "datapackage.json",
-            "datapackage-digest.json",
-        }
-        warc_bytes = archive.read("archive/capture-get-7.warc")
-        cdxj_bytes = archive.read("indexes/index.cdxj")
-        pages_bytes = archive.read("pages/pages.jsonl")
-        datapackage = json.loads(archive.read("datapackage.json"))
-        datapackage_digest = json.loads(archive.read("datapackage-digest.json"))
-
-    assert warc_bytes.startswith(b"WARC/1.1\r\n")
-    assert b"WARC-Type: response\r\n" in warc_bytes
-    response_record = warc_bytes[warc_bytes.index(b"WARC-Type: response\r\n") - len(b"WARC/1.1\r\n") :]
-    response_offset = warc_bytes.index(response_record)
-    response_length = len(response_record)
-    response_digest = hashlib.sha256(payload_bytes).hexdigest()
-    expected_cdxj = (
-        'com,example)/page 20260511093000 {"url":"https://example.com/page","mime":"text/html",'
-        f'"status":"200","digest":"{response_digest}",'
-        f'"length":{response_length},"offset":{response_offset},"filename":"archive/capture-get-7.warc",'
-        '"source_artifact_storage_path":"get-artifacts/aa/page.html",'
-        '"source":"warc.records","artifact_id":99}\n'
-    ).encode("ascii")
-    assert cdxj_bytes == expected_cdxj
-    assert pages_bytes == (
-        b'{"url":"https://example.com/page","ts":"2026-05-11T09:30:00Z","title":"",'
-        b'"source":"manifest.capture","capture_kind":"get","capture_id":7,'
-        b'"replay_url":"/api/captures/get/7/render"}\n'
-    )
-    assert datapackage["profile"] == "data-package"
-    assert datapackage["wacz_version"] == "1.1.1"
-    assert datapackage["name"] == "webarchiver-capture-get-7"
-    assert datapackage["created"] == "2026-05-11T09:30:00Z"
-    assert datapackage["modified"] == "2026-05-11T09:30:00Z"
-    assert datapackage["software"] == "WebArchiver built-in WACZ exporter"
-    assert datapackage["mainPageUrl"] == "https://example.com/page"
-    assert datapackage["mainPageDate"] == "2026-05-11T09:30:00Z"
-    assert datapackage["resources"] == [
-        {
-            "name": "warc",
-            "path": "archive/capture-get-7.warc",
-            "mediatype": "application/warc",
-            "bytes": len(warc_bytes),
-            "hash": f"sha256:{hashlib.sha256(warc_bytes).hexdigest()}",
-        },
-        {
-            "name": "cdxj",
-            "path": "indexes/index.cdxj",
-            "mediatype": "application/cdxj+plain",
-            "bytes": len(cdxj_bytes),
-            "hash": f"sha256:{hashlib.sha256(cdxj_bytes).hexdigest()}",
-        },
-        {
-            "name": "pages",
-            "path": "pages/pages.jsonl",
-            "mediatype": "application/jsonl",
-            "bytes": len(pages_bytes),
-            "hash": f"sha256:{hashlib.sha256(pages_bytes).hexdigest()}",
-        },
-    ]
-    datapackage_bytes = json.dumps(datapackage, sort_keys=True, separators=(",", ":")).encode("utf-8")
-    assert datapackage_digest == {
-        "path": "datapackage.json",
-        "hash": f"sha256:{hashlib.sha256(datapackage_bytes).hexdigest()}",
-        "bytes": len(datapackage_bytes),
-    }
-
-
-def test_build_capture_wacz_cdxj_digest_is_derived_from_exported_payload() -> None:
-    from webarchiver.db.models import GetArtifact, GetCapture, TopicFrontierState, Url
-
-    finished_at = datetime(2026, 5, 11, 9, 30, tzinfo=UTC)
-    payload = b"<html><body>actual package bytes</body></html>"
-    capture = SimpleNamespace(
-        id=7,
-        url_id=4,
-        script_id=3,
-        artifact_id=99,
-        trigger_type=SimpleNamespace(value="seed"),
-        status=SimpleNamespace(value="completed"),
-        http_status=200,
-        content_type_code=12,
-        response_headers_json={"Content-Type": "text/html; charset=utf-8"},
-        final_url="https://example.com/page",
-        started_at=None,
-        finished_at=finished_at,
-        is_deleted=False,
-    )
-    url = SimpleNamespace(id=4, original_url="https://example.com/source")
-    artifact = SimpleNamespace(
-        id=99,
-        storage_path="get-artifacts/aa/page.html",
-        content_hash="0" * 64,
-        size_bytes=len(payload),
-        content_type_code=12,
-        is_deleted=False,
-    )
-    db = _ModelDb(
-        {
-            GetCapture: _ModelQuery(one=capture),
-            Url: _ModelQuery(one=url),
-            GetArtifact: _ModelQuery(one=artifact),
-            TopicFrontierState: _ModelQuery(),
-        }
-    )
-    storage = MagicMock()
-    storage.get_bytes.return_value = payload
-
-    with patch("webarchiver.application.capture_manifest.build_artifact_storage", return_value=storage):
-        package = build_capture_wacz(db, capture_kind="get", capture_id=7)
-
-    assert package is not None
-    with ZipFile(BytesIO(package)) as archive:
-        cdxj_line = archive.read("indexes/index.cdxj").decode("utf-8").strip()
-
-    cdxj_metadata = json.loads(cdxj_line.split(" ", 2)[2])
-    assert cdxj_metadata["digest"] == hashlib.sha256(payload).hexdigest()
-    assert cdxj_metadata["digest"] != "0" * 64
-
-
-def test_build_capture_wacz_indexes_duplicate_response_revisit_record() -> None:
-    from webarchiver.db.models import (
-        CaptureSearchDocument,
-        GetArtifact,
-        GetCapture,
-        PostCapture,
-        TopicFrontierState,
-        Url,
-    )
-
-    finished_at = datetime(2026, 5, 11, 9, 30, tzinfo=UTC)
-    reference_finished_at = datetime(2026, 5, 10, 8, 0, tzinfo=UTC)
-    payload = b"<html><body>duplicate package body</body></html>"
-    payload_digest = hashlib.sha256(payload).hexdigest()
-    capture = SimpleNamespace(
-        id=7,
-        url_id=4,
-        script_id=3,
-        artifact_id=99,
-        trigger_type=SimpleNamespace(value="seed"),
-        status=SimpleNamespace(value="completed"),
-        http_status=200,
-        content_type_code=12,
-        response_headers_json={"Content-Type": "text/html; charset=utf-8"},
-        final_url="https://example.com/current",
-        started_at=None,
-        finished_at=finished_at,
-        is_deleted=False,
-    )
-    url = SimpleNamespace(id=4, original_url="https://example.com/source")
-    artifact = SimpleNamespace(
-        id=99,
-        storage_path="get-artifacts/current.html",
-        content_hash=payload_digest,
-        size_bytes=len(payload),
-        content_type_code=12,
-        is_deleted=False,
-    )
-    reference_capture = SimpleNamespace(
-        id=3,
-        artifact_id=55,
-        http_status=200,
-        content_type_code=12,
-        final_url="https://example.com/reference",
-        started_at=None,
-        finished_at=reference_finished_at,
-        is_deleted=False,
-    )
-    reference_artifact = SimpleNamespace(
-        id=55,
-        storage_path="get-artifacts/reference.html",
-        content_hash=payload_digest,
-        size_bytes=len(payload),
-        content_type_code=12,
-        is_deleted=False,
-    )
-    db = _ModelDb(
-        {
-            GetCapture: _ModelQuery(one=capture),
-            Url: _ModelQuery(one=url),
-            GetArtifact: _ModelQuery(one=artifact),
-            TopicFrontierState: _ModelQuery(one=None),
-            CaptureSearchDocument: _ModelQuery(one=None),
-            (GetCapture, GetArtifact): _ModelQuery(rows=[(capture, artifact), (reference_capture, reference_artifact)]),
-            (PostCapture, GetArtifact): _ModelQuery(rows=[]),
-        }
-    )
-    storage = MagicMock()
-    storage.get_bytes.return_value = payload
-
-    with patch("webarchiver.application.capture_manifest.build_artifact_storage", return_value=storage):
-        package = build_capture_wacz(db, capture_kind="get", capture_id=7)
-
-    assert package is not None
-    with ZipFile(BytesIO(package)) as archive:
-        warc_bytes = archive.read("archive/capture-get-7.warc")
-        cdxj_line = archive.read("indexes/index.cdxj").decode("utf-8").strip()
-
-    revisit_type_offset = warc_bytes.index(b"WARC-Type: revisit\r\n")
-    revisit_offset = warc_bytes.rfind(b"WARC/1.1\r\n", 0, revisit_type_offset)
-    revisit_record = warc_bytes[revisit_offset:]
-    cdxj_metadata = json.loads(cdxj_line.split(" ", 2)[2])
-    assert cdxj_metadata["url"] == "https://example.com/current"
-    assert cdxj_metadata["digest"] == payload_digest
-    assert cdxj_metadata["offset"] == revisit_offset
-    assert cdxj_metadata["length"] == len(revisit_record)
-    assert b"<html><body>duplicate package body</body></html>" not in revisit_record
-
-
-def test_build_capture_wacz_indexes_post_response_revisit_after_request_record() -> None:
-    from webarchiver.db.models import (
-        CaptureSearchDocument,
-        GetArtifact,
-        GetCapture,
-        PostArtifact,
-        PostCapture,
-        TopicFrontierState,
-        Url,
-    )
-
-    finished_at = datetime(2026, 5, 11, 9, 30, tzinfo=UTC)
-    reference_finished_at = datetime(2026, 5, 10, 8, 0, tzinfo=UTC)
-    request_payload = b"field=value"
-    response_payload = b"<html><body>duplicate post response</body></html>"
-    response_digest = hashlib.sha256(response_payload).hexdigest()
-    capture = SimpleNamespace(
-        id=8,
-        url_id=5,
-        script_id=4,
-        request_artifact_id=11,
-        response_artifact_id=12,
-        trigger_type=SimpleNamespace(value="manual"),
-        status=SimpleNamespace(value="completed"),
-        http_status=200,
-        content_type_code=12,
-        response_headers_json={"Content-Type": "text/html; charset=utf-8"},
-        final_url="https://example.com/post-result",
-        started_at=None,
-        finished_at=finished_at,
-        is_deleted=False,
-    )
-    url = SimpleNamespace(id=5, original_url="https://example.com/form")
-    request_artifact = SimpleNamespace(
-        id=11,
-        storage_path="post-artifacts/request.bin",
-        content_hash=hashlib.sha256(request_payload).hexdigest(),
-        size_bytes=len(request_payload),
-        content_type_code=None,
-        is_deleted=False,
-    )
-    response_artifact = SimpleNamespace(
-        id=12,
-        storage_path="get-artifacts/post-response.html",
-        content_hash=response_digest,
-        size_bytes=len(response_payload),
-        content_type_code=12,
-        is_deleted=False,
-    )
-    reference_capture = SimpleNamespace(
-        id=3,
-        artifact_id=55,
-        http_status=200,
-        content_type_code=12,
-        final_url="https://example.com/reference-response",
-        started_at=None,
-        finished_at=reference_finished_at,
-        is_deleted=False,
-    )
-    reference_artifact = SimpleNamespace(
-        id=55,
-        storage_path="get-artifacts/reference-response.html",
-        content_hash=response_digest,
-        size_bytes=len(response_payload),
-        content_type_code=12,
-        is_deleted=False,
-    )
-    db = _ModelDb(
-        {
-            PostCapture: _ModelQuery(one=capture),
-            Url: _ModelQuery(one=url),
-            PostArtifact: _ModelQuery(one=request_artifact),
-            GetArtifact: _ModelQuery(one=response_artifact),
-            TopicFrontierState: _ModelQuery(one=None),
-            CaptureSearchDocument: _ModelQuery(one=None),
-            (GetCapture, GetArtifact): _ModelQuery(rows=[(reference_capture, reference_artifact)]),
-            (PostCapture, GetArtifact): _ModelQuery(rows=[(capture, response_artifact)]),
-        }
-    )
-    storage = MagicMock()
-    storage.get_bytes.side_effect = [request_payload, response_payload]
-
-    with patch("webarchiver.application.capture_manifest.build_artifact_storage", return_value=storage):
-        package = build_capture_wacz(db, capture_kind="post", capture_id=8)
-
-    assert package is not None
-    with ZipFile(BytesIO(package)) as archive:
-        warc_bytes = archive.read("archive/capture-post-8.warc")
-        cdxj_line = archive.read("indexes/index.cdxj").decode("utf-8").strip()
-
-    request_type_offset = warc_bytes.index(b"WARC-Type: request\r\n")
-    request_offset = warc_bytes.rfind(b"WARC/1.1\r\n", 0, request_type_offset)
-    revisit_type_offset = warc_bytes.index(b"WARC-Type: revisit\r\n")
-    revisit_offset = warc_bytes.rfind(b"WARC/1.1\r\n", 0, revisit_type_offset)
-    revisit_record = warc_bytes[revisit_offset:]
-    cdxj_metadata = json.loads(cdxj_line.split(" ", 2)[2])
-    assert cdxj_metadata["url"] == "https://example.com/post-result"
-    assert cdxj_metadata["digest"] == response_digest
-    assert cdxj_metadata["offset"] == revisit_offset
-    assert cdxj_metadata["offset"] != request_offset
-    assert cdxj_metadata["length"] == len(revisit_record)
-    assert response_payload not in revisit_record
-
-
-def test_build_capture_wacz_uses_started_at_for_package_timestamps_when_finished_at_missing() -> None:
-    from webarchiver.db.models import GetArtifact, GetCapture, TopicFrontierState, Url
-
-    started_at = datetime(2026, 5, 11, 9, 30, tzinfo=UTC)
-    capture = SimpleNamespace(
-        id=7,
-        url_id=4,
-        script_id=3,
-        artifact_id=99,
-        trigger_type=SimpleNamespace(value="seed"),
-        status=SimpleNamespace(value="completed"),
-        http_status=200,
-        content_type_code=12,
-        response_headers_json={"Content-Type": "text/html; charset=utf-8"},
-        final_url="https://example.com/page",
-        started_at=started_at,
-        finished_at=None,
-        is_deleted=False,
-    )
-    url = SimpleNamespace(id=4, original_url="https://example.com/source")
-    artifact = SimpleNamespace(
-        id=99,
-        storage_path="get-artifacts/aa/page.html",
-        content_hash="a" * 64,
-        size_bytes=37,
-        content_type_code=12,
-        is_deleted=False,
-    )
-    db = _ModelDb(
-        {
-            GetCapture: _ModelQuery(one=capture),
-            Url: _ModelQuery(one=url),
-            GetArtifact: _ModelQuery(one=artifact),
-            TopicFrontierState: _ModelQuery(),
-        }
-    )
-    storage = MagicMock()
-    storage.get_bytes.return_value = b"<html><body>archived</body></html>"
-
-    with patch("webarchiver.application.capture_manifest.build_artifact_storage", return_value=storage):
-        package = build_capture_wacz(db, capture_kind="get", capture_id=7)
-
-    assert package is not None
-    with ZipFile(BytesIO(package)) as archive:
-        warc_bytes = archive.read("archive/capture-get-7.warc")
-        cdxj_line = archive.read("indexes/index.cdxj").decode("utf-8").strip()
-        pages_line = json.loads(archive.read("pages/pages.jsonl").decode("utf-8").strip())
-        datapackage = json.loads(archive.read("datapackage.json"))
-
-    assert b"WARC-Date: 2026-05-11T09:30:00Z\r\n" in warc_bytes
-    assert cdxj_line.startswith("com,example)/page 20260511093000 ")
-    assert pages_line["ts"] == "2026-05-11T09:30:00Z"
-    assert datapackage["created"] == "2026-05-11T09:30:00Z"
-    assert datapackage["modified"] == "2026-05-11T09:30:00Z"
-    assert datapackage["mainPageDate"] == "2026-05-11T09:30:00Z"
-
-
-def test_build_capture_wacz_uses_search_document_title_for_pages_jsonl() -> None:
-    from webarchiver.db.models import CaptureSearchDocument, GetArtifact, GetCapture, TopicFrontierState, Url
-
-    finished_at = datetime(2026, 5, 11, 9, 30, tzinfo=UTC)
-    capture = SimpleNamespace(
-        id=7,
-        url_id=4,
-        script_id=3,
-        artifact_id=99,
-        trigger_type=SimpleNamespace(value="seed"),
-        status=SimpleNamespace(value="completed"),
-        http_status=200,
-        content_type_code=12,
-        response_headers_json={"Content-Type": "text/html; charset=utf-8"},
-        final_url="https://example.com/page",
-        started_at=None,
-        finished_at=finished_at,
-        is_deleted=False,
-    )
-    url = SimpleNamespace(id=4, original_url="https://example.com/source")
-    artifact = SimpleNamespace(
-        id=99,
-        storage_path="get-artifacts/aa/page.html",
-        content_hash="a" * 64,
-        size_bytes=37,
-        content_type_code=12,
-        is_deleted=False,
-    )
-    search_document = SimpleNamespace(
-        indexed_fields_json={
-            "readable_text_extraction": {
-                "readability_signal": {
-                    "derived_metadata": {
-                        "leading_heading": "Zip title from heading",
-                    }
-                }
-            }
-        }
-    )
-    db = _ModelDb(
-        {
-            GetCapture: _ModelQuery(one=capture),
-            Url: _ModelQuery(one=url),
-            GetArtifact: _ModelQuery(one=artifact),
-            TopicFrontierState: _ModelQuery(),
-            CaptureSearchDocument: _ModelQuery(one=search_document),
-        }
-    )
-    storage = MagicMock()
-    storage.get_bytes.return_value = b"<html><body>archived</body></html>"
-
-    with patch("webarchiver.application.capture_manifest.build_artifact_storage", return_value=storage):
-        payload = build_capture_wacz(db, capture_kind="get", capture_id=7)
-
-    assert payload is not None
-    with ZipFile(BytesIO(payload)) as archive:
-        pages_bytes = archive.read("pages/pages.jsonl")
-
-    assert pages_bytes == (
-        b'{"url":"https://example.com/page","ts":"2026-05-11T09:30:00Z","title":"Zip title from heading",'
-        b'"source":"manifest.capture + search.readable_text_extraction","capture_kind":"get","capture_id":7,'
-        b'"replay_url":"/api/captures/get/7/render"}\n'
-    )
-
-
-def test_build_capture_export_package_describes_topic_relevance_warc_record_metadata() -> None:
-    from webarchiver.db.models import GetArtifact, GetCapture, TopicFrontierState, Url
-
-    finished_at = datetime(2026, 5, 11, 9, 30, tzinfo=UTC)
-    capture = SimpleNamespace(
-        id=7,
-        url_id=4,
-        script_id=3,
-        artifact_id=99,
-        trigger_type=SimpleNamespace(value="frontier"),
-        status=SimpleNamespace(value="completed"),
-        http_status=200,
-        content_type_code=12,
-        final_url="https://example.com/page",
-        started_at=None,
-        finished_at=finished_at,
-        is_deleted=False,
-    )
-    url = SimpleNamespace(id=4, original_url="https://example.com/source")
-    artifact = SimpleNamespace(
-        id=99,
-        storage_path="get-artifacts/aa/page.html",
-        content_hash="a" * 64,
-        size_bytes=37,
-        content_type_code=12,
-        is_deleted=False,
-    )
-    frontier_state = SimpleNamespace(
-        url_id=4,
-        topic_score=82,
-        uncertainty_score=18,
-        priority_score=70,
-        score_breakdown_json={
-            "scorer_version": "topic-link-scorer-v2",
-            "source": "topic_frontier_projection",
-        },
-    )
-    db = _ModelDb(
-        {
-            GetCapture: _ModelQuery(one=capture),
-            Url: _ModelQuery(one=url),
-            GetArtifact: _ModelQuery(one=artifact),
-            TopicFrontierState: _ModelQuery(one=frontier_state),
-        }
-    )
-
-    result = build_capture_export_package(db, capture_kind="get", capture_id=7)
-
-    assert result is not None
-    [record] = result["portable_formats"]["warc"]["records"]
-    assert record["topic_relevance"] == result["manifest"]["capture"]["topic_relevance"]
 
 
 def test_build_capture_manifest_marks_replay_qa_failed_for_incomplete_evidence() -> None:

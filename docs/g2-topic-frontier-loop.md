@@ -107,7 +107,7 @@ FrontierRunner.run_next(db)                                (application/frontier
  │           └─ scripts/domain/requests_baseline.py
  │               ├─ httpx GET
  │               ├─ store payload to artifact storage
- │               ├─ write get_captures / get_artifacts
+ │               ├─ write get_captures / artifacts
  │               └─ extract_links → topic_link_scorer.score
  │                   └─ ensure_topic_frontier_state(...) UPSERT
  └─ if no row was claimable: sync_frontier_ready_queue(db, limit=100)

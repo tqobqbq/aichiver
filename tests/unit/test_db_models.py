@@ -161,19 +161,16 @@ def test_frontier_strategy_version_table_columns() -> None:
     assert table.c.descriptor_json.nullable is False
 
 
-def test_artifact_payload_contract_metadata_columns() -> None:
-    for table_name in ("get_artifacts", "post_artifacts"):
-        table = Base.metadata.tables[table_name]
-        assert {
-            "payload_kind",
-            "payload_role",
-            "payload_storage_backend",
-            "payload_hash_algorithm",
-        }.issubset({column.name for column in table.c})
-        assert table.c.payload_kind.nullable is True
-        assert table.c.payload_role.nullable is True
-        assert table.c.payload_storage_backend.nullable is True
-        assert table.c.payload_hash_algorithm.nullable is True
+def test_artifact_packfile_tables() -> None:
+    file_table = Base.metadata.tables["artifact_files"]
+    artifact_table = Base.metadata.tables["artifacts"]
+
+    assert {"id", "written_bytes"}.issubset({column.name for column in file_table.c})
+    assert {"id", "file_id", "offset", "size_bytes", "content_hash"}.issubset(
+        {column.name for column in artifact_table.c}
+    )
+    assert artifact_table.c.content_hash.type.length == 32
+    assert any(constraint.name == "uq_artifacts_size_hash" for constraint in artifact_table.constraints)
 
 
 def test_pending_network_response_external_body_metadata_columns_and_indexes() -> None:

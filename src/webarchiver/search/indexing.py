@@ -9,7 +9,7 @@ from sqlalchemy.orm import Session
 from webarchiver.db.models import (
     CaptureSearchDocument,
     GeneratedSiteCrawlerPayload,
-    GetArtifact,
+    Artifact,
     GetCapture,
     PostCapture,
     TopicFrontierState,
@@ -242,7 +242,7 @@ def rebuild_generated_site_crawler_payload_search_documents(
             "stored_payloads_only",
             "external_payload_preview_read",
             "not_raw_provenance_index",
-            "not_warc_wacz_export",
+            "not_portable_archive_export",
             "not_distributed_search_backend",
         ],
     }
@@ -536,7 +536,7 @@ def _response_artifact_id(row: object, kind: str) -> int | None:
     return artifact_id if isinstance(artifact_id, int) else None
 
 
-def _response_artifact_rows_by_id(db: Session, rows_with_kind: list[tuple[object, str]]) -> dict[int, GetArtifact]:
+def _response_artifact_rows_by_id(db: Session, rows_with_kind: list[tuple[object, str]]) -> dict[int, Artifact]:
     artifact_ids = {
         artifact_id
         for row, kind in rows_with_kind
@@ -544,7 +544,7 @@ def _response_artifact_rows_by_id(db: Session, rows_with_kind: list[tuple[object
     }
     if not artifact_ids:
         return {}
-    return {row.id: row for row in db.query(GetArtifact).filter(GetArtifact.id.in_(artifact_ids)).all()}
+    return {row.id: row for row in db.query(Artifact).filter(Artifact.id.in_(artifact_ids)).all()}
 
 
 def _artifact_preview(storage: object, artifact: object) -> dict[str, object] | None:
@@ -625,6 +625,8 @@ def _payload_digest_hash(value: object) -> str | None:
     text = _text_value(value)
     if text is None:
         return None
+    if text.startswith("xxh3-128:") and len(text) == 41:
+        return text.removeprefix("xxh3-128:")
     if text.startswith("sha256:") and len(text) == 71:
         return text.removeprefix("sha256:")
     return text

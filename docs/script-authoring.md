@@ -98,8 +98,7 @@ Selector choices should be treated as reviewable artifacts, not disposable strin
 - codebook 访问（`scheme_code`、`method_code`、`content_type_code`）
 - domain / URL upsert（`get_or_create_apex_domain`、`get_or_create_full_domain`、`get_or_create_url`）
 - URL 发现写入（`ingest_discovered_url`）
-- GET artifact 持久化（`store_get_artifact`）
-- POST artifact 持久化（`store_post_artifact`）
+- artifact 持久化（`store_artifact`）
 
 注意：`ScriptContext` 的 domain/URL/artifact 方法底层调用 `src/webarchiver/storage/shared.py`。
 
@@ -137,8 +136,8 @@ Reviewed and promoted packages 会走正常 trusted execution path，而不再�
 适用于：
 
 - 请求体本身有保存价值
-- 请求体进入 `post_artifacts`
-- 响应体进入 `get_artifacts`
+- 请求体进入 `artifacts`
+- 响应体进入 `artifacts`
 
 ### 示例脚本
 

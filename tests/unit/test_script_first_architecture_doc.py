@@ -20,8 +20,8 @@ def test_architecture_describes_platform_kernel_and_script_packages() -> None:
     assert "storage_lifecycle.py" in architecture
     assert "capture_search_documents" in architecture
     assert "replay_qa" in architecture
-    assert "WARC/WACZ readiness" in architecture
-    assert "warc-1.1-record-descriptor" in architecture
+    assert "用户已明确决定不提供" in architecture
+    assert "只保留内部 capture manifest、dependency index、render/replay 与 payload reuse 证据" in architecture
     assert "capture_completed" in architecture
     assert "capability_policy" in architecture
     assert "template generation injects default capability_policy" in architecture

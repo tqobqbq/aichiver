@@ -3,7 +3,7 @@ from __future__ import annotations
 from datetime import UTC, datetime
 from types import SimpleNamespace
 
-from webarchiver.db.models import CaptureSearchDocument, GetArtifact, GetCapture, PostCapture, Url
+from webarchiver.db.models import CaptureSearchDocument, Artifact, GetCapture, PostCapture, Url
 from webarchiver.search.query import SearchFilters
 from webarchiver.search.service import search_captures, summarize_search_facets
 
@@ -554,7 +554,7 @@ def test_search_captures_matches_text_from_stored_response_artifact(monkeypatch)
         storage_path="get-artifacts/31.html",
     )
     storage = _FakeArtifactStorage({"get-artifacts/31.html": b"<html><body>needle phrase</body></html>"})
-    db = _FakeDb({GetCapture: [get_capture], PostCapture: [], Url: [], GetArtifact: [artifact]})
+    db = _FakeDb({GetCapture: [get_capture], PostCapture: [], Url: [], Artifact: [artifact]})
     monkeypatch.setattr(
         "webarchiver.search.service.build_artifact_storage",
         lambda: storage,
@@ -610,7 +610,7 @@ def test_search_captures_ranks_fallback_url_matches_above_newer_body_matches(mon
         storage_path="get-artifacts/43.html",
     )
     storage = _FakeArtifactStorage({"get-artifacts/43.html": b"<html><body>needle body</body></html>"})
-    db = _FakeDb({GetCapture: [body_match, url_match], PostCapture: [], Url: [], GetArtifact: [artifact]})
+    db = _FakeDb({GetCapture: [body_match, url_match], PostCapture: [], Url: [], Artifact: [artifact]})
     monkeypatch.setattr(
         "webarchiver.search.service.build_artifact_storage",
         lambda: storage,
@@ -685,7 +685,7 @@ def test_search_captures_returns_bounded_snippet_around_response_body_match(monk
     )
     body = ("x" * 120) + "needle phrase" + ("y" * 120)
     storage = _FakeArtifactStorage({"get-artifacts/32.html": body.encode("utf-8")})
-    db = _FakeDb({GetCapture: [get_capture], PostCapture: [], Url: [], GetArtifact: [artifact]})
+    db = _FakeDb({GetCapture: [get_capture], PostCapture: [], Url: [], Artifact: [artifact]})
     monkeypatch.setattr(
         "webarchiver.search.service.build_artifact_storage",
         lambda: storage,

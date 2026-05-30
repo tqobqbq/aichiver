@@ -135,8 +135,8 @@ Topic frontier 的 link graph 构件：
 
 - transport 和 normalize
 - HTML / links / metadata / comments 等解析
-- local / s3 artifact backend
-- `storage/shared.py` — script-facing URL/domain upsert, content-addressed GET/POST artifact storage, pending network response body encoding/decoding
+- local packfile artifact backend
+- `storage/shared.py` — script-facing URL/domain upsert, content-addressed artifact storage, pending network response body encoding/decoding
 
 这些目录应保持为可复用构件层，而不是新编排层。
 

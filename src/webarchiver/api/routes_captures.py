@@ -1,12 +1,12 @@
 from __future__ import annotations
 
 from fastapi import APIRouter, Depends, HTTPException
-from fastapi.responses import HTMLResponse, Response
+from fastapi.responses import HTMLResponse
 from sqlalchemy.orm import Session
 
 from webarchiver.api.deps import db_session
 from webarchiver.api.runtime import archive_service
-from webarchiver.application.capture_manifest import build_capture_dependency_index, build_capture_export_package, build_capture_manifest, build_capture_warc, build_capture_wacz, capture_wacz_integrity_profile, capture_payload_digest_index_key, capture_revisit_candidate_profile
+from webarchiver.application.capture_manifest import build_capture_dependency_index, build_capture_export_package, build_capture_manifest, capture_payload_digest_index_key, capture_revisit_candidate_profile
 from webarchiver.db.models import CrawlerScript, GetCapture, PostCapture
 
 router = APIRouter(prefix="/api/captures", tags=["captures"])
@@ -144,42 +144,6 @@ def export_capture_package(capture_kind: str, capture_id: int, db: Session = Dep
     if package is None:
         raise HTTPException(status_code=404, detail="capture not found")
     return package
-
-
-@router.get("/{capture_kind}/{capture_id}/export.warc")
-def export_capture_warc(capture_kind: str, capture_id: int, db: Session = Depends(db_session)) -> Response:
-    payload = build_capture_warc(db, capture_kind=capture_kind, capture_id=capture_id)
-    if payload is None:
-        raise HTTPException(status_code=404, detail="capture not found")
-    return Response(
-        content=payload,
-        media_type="application/warc",
-        headers={"Content-Disposition": f'attachment; filename="capture-{capture_kind}-{capture_id}.warc"'},
-    )
-
-
-@router.get("/{capture_kind}/{capture_id}/export.wacz")
-def export_capture_wacz(capture_kind: str, capture_id: int, db: Session = Depends(db_session)) -> Response:
-    payload = build_capture_wacz(db, capture_kind=capture_kind, capture_id=capture_id)
-    if payload is None:
-        raise HTTPException(status_code=404, detail="capture not found")
-    return Response(
-        content=payload,
-        media_type="application/wacz",
-        headers={"Content-Disposition": f'attachment; filename="capture-{capture_kind}-{capture_id}.wacz"'},
-    )
-
-
-@router.get("/{capture_kind}/{capture_id}/wacz-integrity-profile")
-def export_capture_wacz_integrity_profile(
-    capture_kind: str,
-    capture_id: int,
-    db: Session = Depends(db_session),
-) -> dict[str, object]:
-    payload = build_capture_wacz(db, capture_kind=capture_kind, capture_id=capture_id)
-    if payload is None:
-        raise HTTPException(status_code=404, detail="capture not found")
-    return capture_wacz_integrity_profile(payload)
 
 
 @router.get("/{capture_kind}/{capture_id}/revisit-candidate-profile")

@@ -7,7 +7,7 @@
 - ~~`sites`、`sessions`、`search` 这些轻量挂载面在近阶段要补成真实产品面，还是继续保持占位？~~ 已决策：`search` 保留并连接真实查询服务；`sites`、`sessions` 空占位 API 先删除，待真实产品面再引入
 - ~~route package 的 package manifest 是否要尽快显式化，而不是继续主要依赖 hook 约定？~~ 已决策：先采用轻量 `scripts/<folder_id>/manifest.json` 元数据契约，只声明 package kind、folder id、`router.py` entrypoint 和 `route_url` capability；暂不引入完整 reviewed route-rule 对象
 - ~~operator bootstrap 是否需要正式 CLI 或挂载 API，而不是只存在内部 service 能力？~~ 已决策：先提供 `python3 -m webarchiver.main bootstrap` CLI
-- ~~object storage 生命周期、版本化和清理策略要在什么阶段纳入正式运维面？~~ 已决策：项目内先提供 `python3 -m webarchiver.main storage-audit` 做手动 orphan artifact 审计和显式 `--delete` 清理；S3 bucket versioning、object lifecycle policy 和长期归档分层保留为对象存储侧运维策略。
+- ~~artifact storage 生命周期、版本化和清理策略要在什么阶段纳入正式运维面？~~ 已决策：项目内先提供 `python3 -m webarchiver.main storage-audit` 做手动 orphan artifact 审计和显式 `--delete` 清理；当前只支持本地 packfile 存储，不再兼容 S3。
 
 ## 本轮文档审查产生的新问题
 

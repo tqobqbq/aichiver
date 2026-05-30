@@ -386,8 +386,8 @@ def test_app_routes_include_domains_frontier_generated_executions_overview_and_r
     assert '/api/search/work-item-reclaim' not in paths
     assert '/api/search/coverage-repair-enqueue-sweep' not in paths
     assert '/api/captures/payload-dedupe-plan' not in paths
-    assert '/api/captures/warc-revisit-savings-plan' not in paths
-    assert '/api/captures/warc-segment-index-plan' not in paths
+    assert '/api/captures/payload-reuse-savings-plan' not in paths
+    assert '/api/captures/archive-segment-index-plan' not in paths
     assert '/api/captures/payload-fixity-sample-plan' not in paths
     assert '/api/captures/payload-fixity-verifier-profile' not in paths
     assert '/api/captures/preservation-replica-quorum-plan' not in paths
@@ -398,7 +398,7 @@ def test_app_routes_include_domains_frontier_generated_executions_overview_and_r
     assert '/api/captures/payload-digest-index-observation-profile' not in paths
     assert '/api/captures/http-validator-coverage-profile' not in paths
     assert '/api/captures/payload-reuse-observation-profile' not in paths
-    assert '/api/captures/wacz-cdxj-shard-index-plan' not in paths
+    assert '/api/captures/archive-urlkey-shard-index-plan' not in paths
     assert '/api/captures/artifact-storage-reference-profile' not in paths
     assert '/api/captures/artifact-payload-contract-profile' not in paths
     assert '/api/captures/artifact-storage-cost-observation-profile' not in paths
@@ -415,7 +415,6 @@ def test_app_routes_include_domains_frontier_generated_executions_overview_and_r
     assert '/api/captures/artifact-storage-ocfl-lifecycle-plan' not in paths
     assert '/api/captures/artifact-storage-deletion-plan' not in paths
     assert '/api/captures/{capture_kind}/{capture_id}/dependency-index' in paths
-    assert '/api/captures/{capture_kind}/{capture_id}/export.wacz' in paths
     assert '/api/extractors' not in paths
     assert '/api/script-generation' not in paths
     assert '/api/sites' not in paths

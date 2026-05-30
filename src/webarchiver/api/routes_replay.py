@@ -15,7 +15,7 @@ from sqlalchemy.orm import Session
 from webarchiver.api.deps import db_session
 from webarchiver.api.runtime import archive_service
 from webarchiver.application.capture_manifest import build_capture_export_package
-from webarchiver.db.models import ContentTypeCode, GetArtifact, GetCapture, PendingNetworkResponse, PostCapture
+from webarchiver.db.models import ContentTypeCode, Artifact, GetCapture, PendingNetworkResponse, PostCapture
 from webarchiver.storage.shared import pending_network_response_body
 from webarchiver.replay.export import decide_replay_rewrite
 from webarchiver.replay.memento import cdxj_lookup_key_evidence, cdxj_timestamp, cdxj_urlkey, memento_headers_for_capture, memento_timemap_entry_for_capture, timemap_link_relations
@@ -311,7 +311,7 @@ def _replay_lookup_profile(
                 "compact_profile_only",
                 "persisted_urlkey_index_metadata_only",
                 "not_global_cdx_server",
-                "not_warc_record_locator",
+                "not_archive_record_locator",
                 "not_access_control_decision",
                 "raw_url_not_returned",
                 "payload_bytes_not_returned",
@@ -337,7 +337,7 @@ def _replay_lookup_profile(
             "bounded_current_lookup_only",
             "capture_table_scan_fallback",
             "not_global_cdx_server",
-            "not_warc_record_locator",
+            "not_archive_record_locator",
             "not_access_control_decision",
             "raw_url_not_returned",
             "payload_bytes_not_returned",
@@ -368,7 +368,7 @@ def _replay_timegate_preview(
                 "persisted_urlkey_index_metadata_only",
                 "not_redirect_response",
                 "not_global_cdx_server",
-                "not_warc_record_locator",
+                "not_archive_record_locator",
                 "not_access_control_decision",
                 "raw_url_not_returned",
                 "payload_bytes_not_returned",
@@ -391,7 +391,7 @@ def _replay_timegate_preview(
             "capture_table_scan_fallback",
             "not_redirect_response",
             "not_global_cdx_server",
-            "not_warc_record_locator",
+            "not_archive_record_locator",
             "not_access_control_decision",
             "raw_url_not_returned",
             "payload_bytes_not_returned",
@@ -598,7 +598,7 @@ def _replay_temporal_coverage_profile(
                 "persisted_urlkey_index_metadata_only",
                 "not_global_cdx_server",
                 "not_revisit_schedule",
-                "not_warc_record_locator",
+                "not_archive_record_locator",
                 "raw_url_not_returned",
                 "payload_bytes_not_returned",
             ],
@@ -624,7 +624,7 @@ def _replay_temporal_coverage_profile(
             "capture_table_scan_fallback",
             "not_global_cdx_server",
             "not_revisit_schedule",
-            "not_warc_record_locator",
+            "not_archive_record_locator",
             "raw_url_not_returned",
             "payload_bytes_not_returned",
         ],
@@ -743,7 +743,6 @@ def _replay_readiness_profile(
     replay_interpretation = (
         package.get("replay_interpretation") if isinstance(package.get("replay_interpretation"), dict) else {}
     )
-    portable_formats = package.get("portable_formats") if isinstance(package.get("portable_formats"), dict) else {}
     return {
         "profile": "replayweb-pywb-inspired-uri-m-replay-readiness-profile-v1",
         "source": "capture_export_package_and_memento_headers",
@@ -758,12 +757,10 @@ def _replay_readiness_profile(
         },
         "rewrite_profile": _rewrite_readiness_summary(replay_interpretation),
         "dependency_profile": _dependency_readiness_summary(replay_interpretation),
-        "portable_format_profile": _portable_format_readiness_summary(portable_formats),
         "limitations": [
             "compact_profile_only",
             "single_capture_only",
             "not_full_browser_replay",
-            "not_full_wacz_schema_validation",
             "not_access_control_decision",
             "raw_url_not_returned",
             "artifact_paths_not_returned",
@@ -821,26 +818,6 @@ def _dependency_readiness_summary(replay_interpretation: dict[str, object]) -> d
         "archived_dependency_count": _int_value(qa.get("archived_dependency_count")),
         "missing_dependency_count": _int_value(qa.get("missing_dependency_count")),
         "missing_by_source": missing_by_source if isinstance(missing_by_source, list) else [],
-    }
-
-
-def _portable_format_readiness_summary(portable_formats: dict[str, object]) -> dict[str, object]:
-    warc = portable_formats.get("warc")
-    wacz = portable_formats.get("wacz")
-    warc_dict = warc if isinstance(warc, dict) else {}
-    wacz_dict = wacz if isinstance(wacz, dict) else {}
-    component_status_counts: dict[str, int] = {}
-    components = wacz_dict.get("component_descriptors")
-    if isinstance(components, dict):
-        for component in components.values():
-            if not isinstance(component, dict):
-                continue
-            status = _optional_str_value(component.get("status")) or "unknown"
-            component_status_counts[status] = component_status_counts.get(status, 0) + 1
-    return {
-        "warc_status": _optional_str_value(warc_dict.get("status")),
-        "wacz_status": _optional_str_value(wacz_dict.get("status")),
-        "wacz_component_status_counts": dict(sorted(component_status_counts.items())),
     }
 
 
@@ -1031,11 +1008,6 @@ def _capture_mime(capture: object) -> str:
     direct_mime = getattr(capture, "mime", None)
     if isinstance(direct_mime, str) and direct_mime.strip():
         return direct_mime.split(";", 1)[0].strip().lower() or "application/octet-stream"
-    headers = getattr(capture, "response_headers_json", None)
-    if isinstance(headers, dict):
-        for key, value in headers.items():
-            if isinstance(key, str) and key.lower() == "content-type" and isinstance(value, str):
-                return value.split(";", 1)[0].strip().lower() or "application/octet-stream"
     return "application/octet-stream"
 
 
@@ -1262,10 +1234,10 @@ def _response_artifact_id(capture: object) -> int | None:
     return value if isinstance(value, int) else None
 
 
-def _artifact_row(db: Session, artifact_id: int | None) -> GetArtifact | None:
+def _artifact_row(db: Session, artifact_id: int | None) -> Artifact | None:
     if artifact_id is None:
         return None
-    return db.query(GetArtifact).filter(GetArtifact.id == artifact_id, GetArtifact.is_deleted.is_(False)).one_or_none()
+    return db.query(Artifact).filter(Artifact.id == artifact_id, Artifact.is_deleted.is_(False)).one_or_none()
 
 
 def _read_artifact_bytes(storage_key: str) -> bytes:
@@ -1273,15 +1245,10 @@ def _read_artifact_bytes(storage_key: str) -> bytes:
 
 
 def _resolve_content_type(db: Session, *, capture: object, artifact: object) -> str | None:
-    for code_id in (getattr(artifact, "content_type_code", None), getattr(capture, "content_type_code", None)):
-        if code_id is None:
-            continue
+    _ = artifact
+    code_id = getattr(capture, "content_type_code", None)
+    if code_id is not None:
         row = db.query(ContentTypeCode).filter(ContentTypeCode.id == code_id).one_or_none()
         if row is not None and getattr(row, "name", None):
-            return str(row.name).split(";", 1)[0].strip().lower()
-    headers = getattr(capture, "response_headers_json", None)
-    if isinstance(headers, dict):
-        for key, value in headers.items():
-            if isinstance(key, str) and key.lower() == "content-type" and isinstance(value, str):
-                return value.split(";", 1)[0].strip().lower()
+            return str(row.name).strip().lower()
     return None

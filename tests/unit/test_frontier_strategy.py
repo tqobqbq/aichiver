@@ -54,7 +54,6 @@ def test_frontier_strategy_descriptor_includes_rendering_policy_for_audit() -> N
         "source": "path_heuristics.should_render",
         "browser_capture_mode": "conditional",
         "browser_engine": "playwright",
-        "archive_proxy": "not_configured",
     }
 
     assert DEFAULT_FRONTIER_STRATEGY.rendering_policy == expected
@@ -194,7 +193,6 @@ def test_frontier_strategy_descriptor_accepts_rendering_policy_from_json() -> No
             "rendering_policy": {
                 "source": "operator.browser_capture",
                 "browser_capture_mode": "always",
-                "archive_proxy": "warcprox",
             }
         },
     )
@@ -203,7 +201,6 @@ def test_frontier_strategy_descriptor_accepts_rendering_policy_from_json() -> No
         "source": "operator.browser_capture",
         "browser_capture_mode": "always",
         "browser_engine": "playwright",
-        "archive_proxy": "warcprox",
     }
 
 
@@ -354,7 +351,6 @@ def test_frontier_strategy_descriptor_rejects_invalid_robots_policy(robots_polic
         {"unexpected": "value"},
         {"browser_capture_mode": "sometimes"},
         {"browser_engine": "selenium"},
-        {"archive_proxy": "mitmproxy"},
     ],
 )
 def test_frontier_strategy_descriptor_rejects_invalid_rendering_policy(rendering_policy) -> None:

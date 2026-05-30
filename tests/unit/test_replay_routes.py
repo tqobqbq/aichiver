@@ -76,7 +76,6 @@ def _create_replay_capture_sqlite_tables(connection: object) -> None:
                 status VARCHAR(32),
                 http_status INTEGER,
                 content_type_code INTEGER,
-                response_headers_json TEXT,
                 final_url TEXT,
                 started_at DATETIME,
                 finished_at DATETIME,
@@ -100,8 +99,8 @@ def _create_replay_capture_sqlite_tables(connection: object) -> None:
                 trigger_type VARCHAR(32),
                 status VARCHAR(32),
                 http_status INTEGER,
+                request_content_type_code INTEGER,
                 content_type_code INTEGER,
-                response_headers_json TEXT,
                 final_url TEXT,
                 started_at DATETIME,
                 finished_at DATETIME,
@@ -620,7 +619,7 @@ def test_replay_temporal_coverage_profile_summarizes_memento_gaps_without_raw_ur
             "capture_table_scan_fallback",
             "not_global_cdx_server",
             "not_revisit_schedule",
-            "not_warc_record_locator",
+            "not_archive_record_locator",
             "raw_url_not_returned",
             "payload_bytes_not_returned",
         ],
@@ -690,7 +689,7 @@ def test_replay_timemap_can_return_cdxj_format() -> None:
             "finished_at": datetime(2026, 5, 11, 9, 0, tzinfo=UTC),
             "started_at": None,
             "http_status": 201,
-            "response_headers_json": {"Content-Type": "text/html; charset=utf-8"},
+            "mime": "text/html",
         },
     )()
     newer_get = type(
@@ -702,7 +701,7 @@ def test_replay_timemap_can_return_cdxj_format() -> None:
             "finished_at": datetime(2026, 5, 11, 10, 0, tzinfo=UTC),
             "started_at": None,
             "http_status": 200,
-            "response_headers_json": {"Content-Type": "application/json"},
+            "mime": "application/json",
         },
     )()
 
@@ -762,7 +761,7 @@ def test_cdxj_lookup_key_evidence_builds_compact_url_time_key_without_raw_url() 
             "diagnostic_lookup_key_only",
             "not_runtime_lookup",
             "not_global_cdx_server",
-            "not_warc_record_locator",
+            "not_archive_record_locator",
             "not_access_control_decision",
         ],
     }
@@ -874,7 +873,7 @@ def test_replay_lookup_profile_summarizes_url_time_lookup_without_payload_or_art
             "bounded_current_lookup_only",
             "capture_table_scan_fallback",
             "not_global_cdx_server",
-            "not_warc_record_locator",
+            "not_archive_record_locator",
             "not_access_control_decision",
             "raw_url_not_returned",
             "payload_bytes_not_returned",
@@ -953,7 +952,7 @@ def test_replay_lookup_profile_prefers_persisted_urlkey_index_when_available() -
     assert payload["nearest_memento"]["lookup_key"] == "com,example,www)/path/page?a=1&b=2 20260511090000"
     assert payload["latest_memento"]["lookup_key"] == "com,example,www)/path/page?a=1&b=2 20260511110000"
     assert "not_persisted_cdx_index" not in payload["limitations"]
-    assert "not_warc_record_locator" in payload["limitations"]
+    assert "not_archive_record_locator" in payload["limitations"]
     mock_capture_scan.assert_not_called()
 
 
@@ -1026,7 +1025,7 @@ def test_replay_timegate_preview_selects_nearest_memento_without_redirect_or_pay
             "capture_table_scan_fallback",
             "not_redirect_response",
             "not_global_cdx_server",
-            "not_warc_record_locator",
+            "not_archive_record_locator",
             "not_access_control_decision",
             "raw_url_not_returned",
             "payload_bytes_not_returned",
@@ -1285,21 +1284,7 @@ def test_replay_readiness_profile_summarizes_uri_m_replay_without_payload_urls_o
                 "missing_dependencies": [{"resolved_url": "https://cdn.example.com/logo.png"}],
                 "missing_by_source": [{"source": "html_attr:src", "count": 1}],
             },
-        },
-        "portable_formats": {
-            "warc": {"status": "ready"},
-            "wacz": {
-                "status": "package_endpoint_ready",
-                "component_descriptors": {
-                    "warc_records": {"status": "generated"},
-                    "cdxj_index": {"status": "generated", "source_artifact_storage_path": "/must/not/copy"},
-                    "pages_manifest": {"status": "generated"},
-                    "datapackage_manifest": {"status": "generated"},
-                    "datapackage_digest": {"status": "generated"},
-                },
-            },
-        },
-    }
+        },    }
     capture = type(
         "Capture",
         (),
@@ -1347,17 +1332,10 @@ def test_replay_readiness_profile_summarizes_uri_m_replay_without_payload_urls_o
             "archived_dependency_count": 1,
             "missing_dependency_count": 1,
             "missing_by_source": [{"source": "html_attr:src", "count": 1}],
-        },
-        "portable_format_profile": {
-            "warc_status": "ready",
-            "wacz_status": "package_endpoint_ready",
-            "wacz_component_status_counts": {"generated": 5},
-        },
-        "limitations": [
+        },        "limitations": [
             "compact_profile_only",
             "single_capture_only",
             "not_full_browser_replay",
-            "not_full_wacz_schema_validation",
             "not_access_control_decision",
             "raw_url_not_returned",
             "artifact_paths_not_returned",

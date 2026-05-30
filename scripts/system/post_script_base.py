@@ -1,16 +1,17 @@
 from __future__ import annotations
 
-from pathlib import Path
 from urllib.parse import urljoin, urlsplit
 
 import httpx
 from selectolax.parser import HTMLParser
 
+from webarchiver.db.codebooks import content_type_codes
 from webarchiver.db.enums import CaptureStatus, TriggerType
-from webarchiver.db.models import GetArtifact, PostCapture
+from webarchiver.db.models import Artifact, PostCapture
 from webarchiver.db.session import SessionLocal
 from webarchiver.scheduler.domain_budget import record_domain_success
 from webarchiver.script_runtime.context import ScriptContext
+from webarchiver.storage.factory import build_artifact_storage
 
 
 class PostBaselineCrawlerScript:
@@ -46,8 +47,8 @@ class PostBaselineCrawlerScript:
             with httpx.Client(follow_redirects=True) as client:
                 response = client.post(url, content=request_body, headers={"Content-Type": request_content_type})
             response_bytes = response.content
-            request_artifact = ctx.store_post_artifact(request_body, request_content_type)
-            response_artifact = ctx.store_get_artifact(response_bytes, response.headers.get("content-type"))
+            request_artifact = ctx.store_artifact(request_body, request_content_type)
+            response_artifact = ctx.store_artifact(response_bytes, response.headers.get("content-type"))
             capture = PostCapture(
                 url_id=request_url_row.id,
                 script_id=script_id,
@@ -56,8 +57,8 @@ class PostBaselineCrawlerScript:
                 trigger_type=TriggerType.SEED,
                 status=CaptureStatus.COMPLETED,
                 http_status=response.status_code,
-                content_type_code=response_artifact.content_type_code,
-                response_headers_json=dict(response.headers),
+                request_content_type_code=content_type_codes.get_or_create(db, request_content_type),
+                content_type_code=content_type_codes.get_or_create(db, response.headers.get("content-type") or "application/octet-stream"),
                 final_url=str(response.url),
             )
             db.add(capture)
@@ -98,7 +99,7 @@ class PostBaselineCrawlerScript:
             capture = db.query(PostCapture).filter(PostCapture.id == capture_id).one_or_none()
             if capture is None:
                 return "<html><body><pre>Capture not found.</pre></body></html>"
-            artifact = db.query(GetArtifact).filter(GetArtifact.id == capture.response_artifact_id).one_or_none()
+            artifact = db.query(Artifact).filter(Artifact.id == capture.response_artifact_id).one_or_none()
             if artifact is None:
                 return "<html><body><pre>Response artifact not found.</pre></body></html>"
             banner = (
@@ -107,10 +108,10 @@ class PostBaselineCrawlerScript:
                 + (" — Source: session reuse" if capture.session_credential_id is not None else "")
                 + "</div>"
             )
-            path = Path(artifact.storage_path)
-            if not path.exists():
+            try:
+                raw = build_artifact_storage().get_bytes(artifact.storage_path)
+            except FileNotFoundError:
                 return f"<html><body>{banner}<pre>Artifact path not found: {artifact.storage_path}</pre></body></html>"
-            raw = path.read_bytes()
             try:
                 html = raw.decode("utf-8")
                 return f"<html><body>{banner}{html}</body></html>"

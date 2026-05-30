@@ -20,8 +20,7 @@ from webarchiver.storage.shared import (
     get_or_create_url,
     consume_pending_network_response,
     ingest_discovered_url,
-    store_get_artifact,
-    store_post_artifact,
+    store_artifact,
     store_pending_network_response,
 )
 
@@ -124,8 +123,6 @@ class ScriptContext:
 
     def consume_pending_network_response(self, url: str, method_name: str = "get"):
         return consume_pending_network_response(self.db, url, method_name)
-    def store_get_artifact(self, data: bytes, content_type: str | None):
-        return store_get_artifact(self.db, data, content_type)
 
-    def store_post_artifact(self, data: bytes, content_type: str | None):
-        return store_post_artifact(self.db, data, content_type)
+    def store_artifact(self, data: bytes, content_type: str | None):
+        return store_artifact(self.db, data, content_type)

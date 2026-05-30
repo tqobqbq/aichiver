@@ -6083,7 +6083,6 @@ def test_next_decision_summarizes_selected_candidate_and_blockers() -> None:
                 "source": "path_heuristics.should_render",
                 "browser_capture_mode": "conditional",
                 "browser_engine": "playwright",
-                "archive_proxy": "not_configured",
             },
             "queue_policy": {
                 "source": "runtime_projection",

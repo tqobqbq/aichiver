@@ -3,7 +3,7 @@ from unittest.mock import MagicMock
 
 from webarchiver.application.archive_service import ArchiveService
 from webarchiver.application.generated_workflow import GeneratedScriptWorkflow
-from webarchiver.db.models import GetArtifact, GetCapture
+from webarchiver.db.models import Artifact, GetCapture
 
 
 def test_application_archive_service_supports_explicit_dependency_injection() -> None:
@@ -95,7 +95,7 @@ def test_archive_service_capture_url_with_script_can_include_readability_signal(
 
     db = SimpleNamespace(
         query=lambda model: _FakeQuery(
-            capture if model is GetCapture else artifact if model is GetArtifact else None
+            capture if model is GetCapture else artifact if model is Artifact else None
         ),
         begin_nested=lambda: _NestedTx(),
         add=lambda row: None,

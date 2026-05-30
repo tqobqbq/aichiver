@@ -5,7 +5,7 @@ from datetime import UTC, datetime
 from types import SimpleNamespace
 
 from scripts.system.baseline_script_base import BaselineCrawlerScript
-from webarchiver.db.models import ContentTypeCode, GetArtifact, GetCapture
+from webarchiver.db.models import ContentTypeCode, Artifact, GetCapture
 from webarchiver.replay.render_context import RenderContext, RenderContextArtifactMissing, RenderContextNotFound
 from webarchiver.replay.render_interpretation import build_render_context
 
@@ -39,7 +39,7 @@ class _FakeSession:
     def __init__(self, *, captures=(), artifacts=(), content_type_codes=()) -> None:
         self._rows_by_model = {
             GetCapture: _as_rows(captures),
-            GetArtifact: _as_rows(artifacts),
+            Artifact: _as_rows(artifacts),
             ContentTypeCode: _as_rows(content_type_codes),
         }
 

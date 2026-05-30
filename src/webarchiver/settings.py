@@ -38,16 +38,10 @@ class Settings(BaseSettings):
     secret_key: str = Field(default=DEFAULT_SECRET_KEY, min_length=8)
     access_token_ttl_seconds: int = 60 * 60 * 12
 
-    s3_bucket: str = "webarchiver-artifacts"
-    s3_region: str = "us-east-1"
-    s3_endpoint_url: str | None = None
-    s3_access_key_id: str | None = None
-    s3_secret_access_key: str | None = None
-    s3_use_ssl: bool = True
-
     scripts_root: str = str(DEFAULT_SCRIPTS_ROOT)
     generated_scripts_dir: str = str(DEFAULT_GENERATED_SCRIPTS_DIR)
     local_artifact_root: str = str(DEFAULT_LOCAL_ARTIFACT_ROOT)
+    local_artifact_packfile_max_bytes: int = Field(default=10 * 1024 * 1024 * 1024, gt=0)
     topic_profile_path: str = "config/topic-profile.json"
 
     default_workspace_name: str = "default"

@@ -39,7 +39,7 @@ python3 -m webarchiver.main run-topic \
 ```
 Phase 1  seed                 (可选 --reset 重置 frontier_* 表)
   └─ 对每个 topic.seed_urls 调 ArchiveService.capture_url
-     └─ 写 urls / get_captures / get_artifacts / topic_frontier_states
+     └─ 写 urls / get_captures / artifacts / topic_frontier_states
 
 Phase 2  frontier_loop
   └─ archive_service.run_next_frontier(db)  循环：

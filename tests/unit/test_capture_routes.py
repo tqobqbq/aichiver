@@ -3,11 +3,11 @@ from unittest.mock import ANY, MagicMock, patch
 from fastapi.testclient import TestClient
 
 from webarchiver.api.app import create_app
-from webarchiver.api.routes_captures import capture_dependency_index, capture_manifest, execute_capture, export_capture_package, export_capture_revisit_candidate_profile, export_capture_wacz, export_capture_wacz_integrity_profile, export_capture_warc, get_capture, list_captures, payload_digest_index_key, render_capture
+from webarchiver.api.routes_captures import capture_dependency_index, capture_manifest, execute_capture, export_capture_package, export_capture_revisit_candidate_profile, get_capture, list_captures, payload_digest_index_key, render_capture
 
 
 def test_payload_digest_index_key_route_returns_compact_key_descriptor() -> None:
-    expected = {"profile": "warc-revisit-payload-digest-index-key-v1"}
+    expected = {"profile": "capture-payload-digest-index-key-v1"}
 
     with patch("webarchiver.api.routes_captures.capture_payload_digest_index_key", return_value=expected) as mock_key:
         result = payload_digest_index_key(
@@ -34,24 +34,9 @@ def test_payload_digest_index_key_route_returns_compact_key_descriptor() -> None
 
 
 
-def test_wacz_integrity_profile_route_validates_exported_wacz_payload() -> None:
-    db = MagicMock()
-    expected = {"profile": "py-wacz-inspired-wacz-integrity-profile-v1"}
-
-    with (
-        patch("webarchiver.api.routes_captures.build_capture_wacz", return_value=b"wacz-bytes") as mock_build,
-        patch("webarchiver.api.routes_captures.capture_wacz_integrity_profile", return_value=expected) as mock_profile,
-    ):
-        result = export_capture_wacz_integrity_profile("get", 7, db=db)
-
-    assert result == expected
-    mock_build.assert_called_once_with(db, capture_kind="get", capture_id=7)
-    mock_profile.assert_called_once_with(b"wacz-bytes")
-
-
 def test_revisit_candidate_profile_route_returns_compact_capture_profile() -> None:
     db = MagicMock()
-    expected = {"profile": "warc-revisit-candidate-profile-v1"}
+    expected = {"profile": "capture-payload-reuse-candidate-profile-v1"}
 
     with patch("webarchiver.api.routes_captures.capture_revisit_candidate_profile", return_value=expected) as mock_profile:
         result = export_capture_revisit_candidate_profile("get", 7, db=db)
@@ -62,7 +47,7 @@ def test_revisit_candidate_profile_route_returns_compact_capture_profile() -> No
 
 def test_revisit_candidate_profile_route_forwards_limit() -> None:
     db = MagicMock()
-    expected = {"profile": "warc-revisit-candidate-profile-v1"}
+    expected = {"profile": "capture-payload-reuse-candidate-profile-v1"}
 
     with patch("webarchiver.api.routes_captures.capture_revisit_candidate_profile", return_value=expected) as mock_profile:
         result = export_capture_revisit_candidate_profile("get", 7, limit=11, db=db)
@@ -273,30 +258,6 @@ def test_export_capture_package_returns_manifest_package() -> None:
         result = export_capture_package("get", 7, db=db)
 
     assert result == expected
-    mock_export.assert_called_once_with(db, capture_kind="get", capture_id=7)
-
-
-def test_export_capture_warc_returns_warc_response() -> None:
-    db = MagicMock()
-
-    with patch("webarchiver.api.routes_captures.build_capture_warc", return_value=b"WARC/1.1\r\n") as mock_export:
-        result = export_capture_warc("get", 7, db=db)
-
-    assert result.body == b"WARC/1.1\r\n"
-    assert result.media_type == "application/warc"
-    assert result.headers["content-disposition"] == 'attachment; filename="capture-get-7.warc"'
-    mock_export.assert_called_once_with(db, capture_kind="get", capture_id=7)
-
-
-def test_export_capture_wacz_returns_wacz_response() -> None:
-    db = MagicMock()
-
-    with patch("webarchiver.api.routes_captures.build_capture_wacz", return_value=b"PK\x03\x04") as mock_export:
-        result = export_capture_wacz("get", 7, db=db)
-
-    assert result.body == b"PK\x03\x04"
-    assert result.media_type == "application/wacz"
-    assert result.headers["content-disposition"] == 'attachment; filename="capture-get-7.wacz"'
     mock_export.assert_called_once_with(db, capture_kind="get", capture_id=7)
 
 

@@ -10,9 +10,9 @@ from sqlalchemy import text
 from webarchiver.application.storage_lifecycle import audit_artifact_storage, cleanup_orphan_artifacts, repair_missing_artifact_storage_references
 from webarchiver.db.models import (
     GeneratedSiteCrawlerPayload,
-    GetArtifact,
+    Artifact,
     PendingNetworkResponse,
-    PostArtifact,
+    Artifact,
 )
 
 
@@ -137,9 +137,10 @@ def _db_with_artifact_rows(
     fixity_work_rows: list[object] | None = None,
 ):
     db = MagicMock()
+    artifact_rows = list(get_rows) + list(post_rows)
     rows_by_model = {
-        GetArtifact: get_rows,
-        PostArtifact: post_rows,
+        Artifact: artifact_rows,
+        Artifact: artifact_rows,
         PendingNetworkResponse: pending_response_rows or [],
     }
     db.query.side_effect = lambda model: _query_with_rows(rows_by_model[model])
@@ -152,9 +153,10 @@ def _db_with_filterable_storage_rows(
     post_rows: list[object],
     pending_response_rows: list[object] | None = None,
 ):
+    artifact_rows = list(get_rows) + list(post_rows)
     rows_by_model = {
-        GetArtifact: get_rows,
-        PostArtifact: post_rows,
+        Artifact: artifact_rows,
+        Artifact: artifact_rows,
         PendingNetworkResponse: pending_response_rows or [],
     }
     db = MagicMock()
@@ -199,9 +201,10 @@ def _db_with_rows_by_model(
     pending_response_rows: list[object] | None = None,
     approved_deletion_plans: list[object] | None = None,
 ):
+    artifact_rows = list(get_rows) + list(post_rows)
     rows_by_model = {
-        GetArtifact: get_rows,
-        PostArtifact: post_rows,
+        Artifact: artifact_rows,
+        Artifact: artifact_rows,
         PendingNetworkResponse: pending_response_rows or [],
     }
 
@@ -223,9 +226,10 @@ def _db_with_storage_cost_rows(
     fixity_result_rows: list[object] | None = None,
     inventory_run_rows: list[object] | None = None,
 ):
+    artifact_rows = list(get_rows) + list(post_rows)
     rows_by_model = {
-        GetArtifact: get_rows,
-        PostArtifact: post_rows,
+        Artifact: artifact_rows,
+        Artifact: artifact_rows,
         PendingNetworkResponse: pending_response_rows or [],
         GeneratedSiteCrawlerPayload: generated_payload_rows or [],
     }
@@ -249,9 +253,10 @@ def _db_with_storage_billing_rows(
     allocation_rule_rows: list[object] | None = None,
     invoice_line_rows: list[object] | None = None,
 ):
+    artifact_rows = list(get_rows or []) + list(post_rows or [])
     rows_by_model = {
-        GetArtifact: get_rows or [],
-        PostArtifact: post_rows or [],
+        Artifact: artifact_rows,
+        Artifact: artifact_rows,
         PendingNetworkResponse: pending_response_rows or [],
         GeneratedSiteCrawlerPayload: generated_payload_rows or [],
     }
@@ -361,7 +366,7 @@ def test_repair_missing_artifact_storage_references_copies_verified_duplicate_pa
     assert result["failed_repair_count"] == 0
     assert result["repair_candidates"] == [
         {
-            "artifact_kind": "get",
+            "artifact_kind": "artifact",
             "artifact_id": 2,
             "target_storage_key": target_key,
             "source_storage_key": source_key,
@@ -683,4 +688,3 @@ def _create_storage_cost_observation_sqlite_tables(connection: object) -> None:
             """
         )
     )
-
