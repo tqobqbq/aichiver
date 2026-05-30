@@ -353,6 +353,8 @@
 
 191. **删除剩余孤立诊断模块与死 stub**：删除 `frontier_saved_information_scorecard.py`（0 导入，scorecard 删除后孤立）、`graph/topic_link_edges.py` 的 `topic_link_graph_compression_capacity_plan` / `build_topic_graph_host_domain_feature_profile`、`scheduler/sitemaps.py` 的 `sitemap_refresh_capacity_plan`（均为 0 真实调用方的诊断函数）；并删除 7 个 0-导入死 stub 模块（`scoring/page_value`、`ingest/extension_ingest`、`scheduler/recrawl`、`capture/normalize`、`scheduler/frontier`、`api/sse`、`extract/rollback`，均被各自的真实实现取代）。topic-link-graph 核心评分与各 pillar 核心保留；tests 1608 passed / 3 skipped。
 
+192. **删除孤立的 frontier lag/liveness profile 方法与其 helper 模块**：`*-profile` 端点删除后，`FrontierRunner.frontier_ready_queue_lag_profile` / `frontier_worker_lease_liveness_profile`（0 调用方）及其各自唯一使用的 helper 模块 `frontier_ready_queue_lag.py`（140 行）、`frontier_worker_lease_liveness.py`（123 行）已孤立，整体删除（共 ~330 行）。frontier 调度核心（run_next/project/claim/sync、attempts、worker lease 写入）保留；tests 1608 passed / 3 skipped。
+
 ## 后续优先级
 
 1. 继续把 frontier / generated site crawler queue 的 claim、renew、complete、reclaim 迁到 `work_queue_lifecycle`，不急于合表。

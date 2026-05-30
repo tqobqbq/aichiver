@@ -28,14 +28,12 @@ from webarchiver.application import frontier_host_budget_policy
 from webarchiver.application import frontier_projection_summary
 from webarchiver.application import frontier_projection_policy
 from webarchiver.application import frontier_ready_queue_claim_evidence
-from webarchiver.application import frontier_ready_queue_lag
 from webarchiver.application import frontier_ready_queue_ordering
 from webarchiver.application import frontier_result_commit_evidence
 from webarchiver.application import frontier_revisit_policy
 from webarchiver.application import frontier_robots_policy
 from webarchiver.application import frontier_run_policy_evidence
 from webarchiver.application import frontier_strategy_versions
-from webarchiver.application import frontier_worker_lease_liveness
 from webarchiver.application.work_queue_lifecycle import claim_expires_at as _work_queue_claim_expires_at, claim_token_matches as _work_queue_claim_token_matches, issue_claim_token as _issue_work_queue_claim_token
 from webarchiver.scheduler.frontier_strategy import (
     DEFAULT_FRONTIER_STRATEGY,
@@ -746,46 +744,6 @@ class FrontierRunner:
             ],
         }
 
-
-    def frontier_ready_queue_lag_profile(
-        self,
-        db: Session,
-        *,
-        limit: int = 1000,
-        shard_id: int | None = None,
-        now: datetime | None = None,
-    ) -> dict[str, object]:
-        frontier_ready_queue_lag.validate_lag_profile_inputs(limit=limit, shard_id=shard_id)
-        ready_at_lte = now or datetime.now(UTC)
-        if ready_at_lte.tzinfo is None:
-            ready_at_lte = ready_at_lte.replace(tzinfo=UTC)
-        query = db.query(FrontierReadyQueue).filter(
-            FrontierReadyQueue.ready_at <= ready_at_lte,
-            FrontierReadyQueue.eligible_by_domain.is_(True),
-            FrontierReadyQueue.suppression_hint.is_(None),
-            FrontierReadyQueue.crawl_status.in_(("queued", "retry", "revisit")),
-        )
-        if shard_id is not None:
-            query = query.filter(FrontierReadyQueue.shard_id == shard_id)
-        rows = (
-            query.order_by(
-                FrontierReadyQueue.ready_at.asc(),
-                FrontierReadyQueue.shard_id.asc(),
-                FrontierReadyQueue.ready_bucket.asc(),
-                FrontierReadyQueue.priority_desc.asc(),
-                FrontierReadyQueue.url_id.asc(),
-            )
-            .limit(limit + 1)
-            .all()
-        )
-        sampled_rows = rows[:limit]
-        return frontier_ready_queue_lag.profile(
-            sampled_rows,
-            limit=limit,
-            shard_id=shard_id,
-            ready_at_lte=ready_at_lte,
-            sample_truncated=len(rows) > limit,
-        )
 
     def reconcile_frontier_ready_queue(
         self,
@@ -3335,30 +3293,6 @@ class FrontierRunner:
         db.commit()
         return lease
 
-    def frontier_worker_lease_liveness_profile(
-        self,
-        db: Session,
-        *,
-        limit: int = 100,
-        shard_id: int | None = None,
-        now: datetime | None = None,
-    ) -> dict[str, object]:
-        frontier_worker_lease_liveness.validate_liveness_profile_inputs(limit=limit, shard_id=shard_id)
-        profile_now = now or datetime.now(UTC)
-        if profile_now.tzinfo is None:
-            profile_now = profile_now.replace(tzinfo=UTC)
-        query = db.query(FrontierWorkerLease)
-        if shard_id is not None:
-            query = query.filter(FrontierWorkerLease.shard_id == shard_id)
-        rows = query.order_by(FrontierWorkerLease.expires_at.asc(), FrontierWorkerLease.id.asc()).limit(limit + 1).all()
-        sampled_rows = rows[:limit]
-        return frontier_worker_lease_liveness.profile(
-            sampled_rows,
-            limit=limit,
-            shard_id=shard_id,
-            observed_at=profile_now,
-            sample_truncated=len(rows) > limit,
-        )
 
     def frontier_worker_tick(
         self,
