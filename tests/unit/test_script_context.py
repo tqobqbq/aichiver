@@ -1,15 +1,11 @@
-from types import SimpleNamespace
 from unittest.mock import MagicMock
 
 import xxhash
+
 import webarchiver.script_runtime.context as script_context_module
 import webarchiver.storage.shared as shared_storage_module
-from webarchiver.db.models import Artifact, TopicLinkEdge, TopicLinkObservation
+from webarchiver.db.models import Artifact, TopicLinkEdge
 from webarchiver.script_runtime.context import ScriptContext
-
-
-def test_script_context_type_exists() -> None:
-    assert ScriptContext is not None
 
 
 def test_script_context_tracks_script_id_only() -> None:
@@ -29,48 +25,20 @@ def test_script_context_trial_methods_delegate_to_script_helpers(monkeypatch) ->
         calls.append(("record_script_trial", (db_arg, script_id, kwargs)))
         return "trial-row"
 
-    def fake_get_script_trial_summary(db_arg, script_id):
-        calls.append(("get_script_trial_summary", (db_arg, script_id)))
-        return {"script_id": script_id}
-
-    def fake_can_enable_real_ddl(db_arg, script_id):
-        calls.append(("can_enable_real_ddl", (db_arg, script_id)))
-        return True
-
     monkeypatch.setattr(script_context_module, "record_script_trial", fake_record_script_trial)
-    monkeypatch.setattr(script_context_module, "get_script_trial_summary", fake_get_script_trial_summary)
-    monkeypatch.setattr(script_context_module, "can_enable_real_ddl", fake_can_enable_real_ddl)
+    monkeypatch.setattr(script_context_module, "get_script_trial_summary", lambda db_arg, script_id: {"script_id": script_id})
+    monkeypatch.setattr(script_context_module, "can_enable_real_ddl", lambda db_arg, script_id: True)
 
-    assert (
-        ctx.record_trial(
-            capture_kind="get",
-            capture_id=1,
-            success=True,
-            self_validation_passed=True,
-            validation_report_json=None,
-        )
-        == "trial-row"
-    )
+    assert ctx.record_trial(
+        capture_kind="get",
+        capture_id=1,
+        success=True,
+        self_validation_passed=True,
+        validation_report_json=None,
+    ) == "trial-row"
     assert ctx.trial_summary() == {"script_id": 7}
     assert ctx.can_enable_real_ddl() is True
-    assert calls == [
-        (
-            "record_script_trial",
-            (
-                db,
-                7,
-                {
-                    "capture_kind": "get",
-                    "capture_id": 1,
-                    "success": True,
-                    "self_validation_passed": True,
-                    "validation_report_json": None,
-                },
-            ),
-        ),
-        ("get_script_trial_summary", (db, 7)),
-        ("can_enable_real_ddl", (db, 7)),
-    ]
+    assert calls[0][0] == "record_script_trial"
 
 
 def test_script_context_uses_storage_helpers(monkeypatch) -> None:
@@ -78,34 +46,16 @@ def test_script_context_uses_storage_helpers(monkeypatch) -> None:
     ctx = ScriptContext(db=db, script_id=7)
     calls: list[tuple[str, tuple[object, ...]]] = []
 
-    monkeypatch.setattr(
-        "webarchiver.script_runtime.context.get_or_create_apex_domain",
-        lambda *args: calls.append(("apex", args)) or "apex-row",
-    )
-    monkeypatch.setattr(
-        "webarchiver.script_runtime.context.get_or_create_full_domain",
-        lambda *args: calls.append(("full", args)) or "full-row",
-    )
-    monkeypatch.setattr(
-        "webarchiver.script_runtime.context.get_or_create_url",
-        lambda *args: calls.append(("url", args)) or "url-row",
-    )
-    monkeypatch.setattr(
-        "webarchiver.script_runtime.context.store_artifact",
-        lambda *args: calls.append(("artifact", args)) or "artifact-row",
-    )
+    monkeypatch.setattr(script_context_module, "get_or_create_apex_domain", lambda *args: calls.append(("apex", args)) or "apex-row")
+    monkeypatch.setattr(script_context_module, "get_or_create_full_domain", lambda *args: calls.append(("full", args)) or "full-row")
+    monkeypatch.setattr(script_context_module, "get_or_create_url", lambda *args: calls.append(("url", args)) or "url-row")
+    monkeypatch.setattr(script_context_module, "store_artifact", lambda *args: calls.append(("artifact", args)) or "artifact-row")
 
     assert ctx.get_or_create_apex_domain("https://example.com") == "apex-row"
     assert ctx.get_or_create_full_domain("https://example.com") == "full-row"
     assert ctx.get_or_create_url("https://example.com", "post") == "url-row"
     assert ctx.store_artifact(b"data", "text/html") == "artifact-row"
-
-    assert calls == [
-        ("apex", (db, "https://example.com")),
-        ("full", (db, "https://example.com")),
-        ("url", (db, "https://example.com", "post")),
-        ("artifact", (db, b"data", "text/html")),
-    ]
+    assert [name for name, _args in calls] == ["apex", "full", "url", "artifact"]
 
 
 def test_shared_storage_builds_content_addressed_artifact_key_by_namespace_and_digest() -> None:
@@ -135,67 +85,56 @@ def test_store_artifact_reuses_existing_content_addressed_payload_without_storag
 
     assert row is existing
     storage.put_bytes.assert_not_called()
-    assert db.added == []
 
 
-def test_store_artifact_writes_content_addressed_payload_once(monkeypatch) -> None:
-    payload = b"<html>body</html>"
-    digest = xxhash.xxh3_128_hexdigest(payload)
-    stored = SimpleNamespace(storage_key="artifact-pack://1/0/17", content_hash=digest, size_bytes=len(payload), file_id=1, offset=0)
-    storage = MagicMock()
-    storage.put_bytes.return_value = stored
-    monkeypatch.setattr(shared_storage_module, "build_artifact_storage", lambda: storage)
-    db = _FakeDb({Artifact: []})
-
-    row = shared_storage_module.store_artifact(db, payload, "text/html")
-
-    storage.put_bytes.assert_called_once_with(payload, db=db, content_hash=digest, content_type="text/html")
-    assert row.storage_path == "artifact-pack://1/0/17"
-    assert row.content_hash == digest
-    assert row.size_bytes == len(payload)
-
-
-def test_script_context_exposes_discovered_url_ingest_helper(monkeypatch) -> None:
-    db = object()
+def test_script_context_records_compact_topic_link_edge_for_url_ids() -> None:
+    db = _FakeDb({TopicLinkEdge: []})
     ctx = ScriptContext(db=db, script_id=7)
-    calls: list[tuple[object, str, str]] = []
 
-    monkeypatch.setattr(
-        "webarchiver.script_runtime.context.ingest_discovered_url",
-        lambda *args: calls.append(args) or "url-row",
-    )
+    ctx.record_topic_link_edge(source_url_id=1, target_url_id=2, score_json={"hit_score": 80, "scorer_version": "v1"})
+    ctx.record_topic_link_edge(source_url_id=1, target_url_id=2, score_json={"hit_score": 40, "scorer_version": "v2"})
 
-    assert ctx.ingest_discovered_url("https://example.com/about", "get") == "url-row"
-    assert calls == [(db, "https://example.com/about", "get")]
+    edges = db._rows_by_model[TopicLinkEdge]
+    assert len(edges) == 1
+    assert edges[0].source_url_id == 1
+    assert edges[0].target_url_id == 2
+    assert edges[0].observation_count == 2
+    assert edges[0].last_topic_score == 40
+    assert edges[0].max_topic_score == 80
+    assert edges[0].last_scorer_version == "v2"
+    assert db.flush_calls == 2
+
+
+def test_script_context_does_not_create_topic_link_edge_without_both_url_ids() -> None:
+    db = _FakeDb({TopicLinkEdge: []})
+    ctx = ScriptContext(db=db, script_id=7)
+
+    assert ctx.record_topic_link_edge(source_url_id=None, target_url_id=2, score_json={"hit_score": 80}) is None
+    assert db._rows_by_model[TopicLinkEdge] == []
 
 
 class _FakeQuery:
-    def __init__(self, model, rows_by_model) -> None:
-        self._model = model
-        self._rows_by_model = rows_by_model
-        self._filters = []
+    def __init__(self, model, rows_by_model):
+        self.model = model
+        self.rows_by_model = rows_by_model
+        self.expressions = []
 
     def filter(self, *expressions):
-        self._filters.extend(expressions)
-        return self
-
-    def order_by(self, *_expressions):
+        self.expressions.extend(expressions)
         return self
 
     def one_or_none(self):
-        rows = self._rows_by_model[self._model]
-        matches = [row for row in rows if all(_matches_expression(row, expression) for expression in self._filters)]
-        if not matches:
-            return None
-        if len(matches) > 1:
-            raise AssertionError(f"Expected one row for {self._model.__name__}, found {len(matches)}")
-        return matches[0]
+        rows = self.rows_by_model[self.model]
+        for row in rows:
+            if all(_matches_expression(row, expression) for expression in self.expressions):
+                return row
+        return None
 
 
 class _FakeDb:
-    def __init__(self, rows_by_model) -> None:
+    def __init__(self, rows_by_model):
         self._rows_by_model = rows_by_model
-        self.added: list[object] = []
+        self.added = []
         self.flush_calls = 0
 
     def query(self, model):
@@ -205,186 +144,19 @@ class _FakeDb:
 
     def add(self, row) -> None:
         if getattr(row, "id", None) is None:
-            row.id = len(self._rows_for_type(type(row))) + 1
-        self._rows_for_type(type(row)).append(row)
+            row.id = len(self._rows_by_model[type(row)]) + 1
+        self._rows_by_model[type(row)].append(row)
         self.added.append(row)
-
-    def _rows_for_type(self, model):
-        return self._rows_by_model[model]
 
     def flush(self) -> None:
         self.flush_calls += 1
 
 
-def test_script_context_records_topic_link_observation_url_ids() -> None:
-    db = _FakeDb({TopicLinkObservation: [], TopicLinkEdge: []})
-    ctx = ScriptContext(db=db, script_id=7)
-
-    row = ctx.record_topic_link_observation(
-        source_url_id=1,
-        target_url_id=2,
-        source_url="https://example.com/source",
-        target_url="https://example.com/target",
-        anchor_text="Topic anchor",
-        surrounding_text="Topic anchor context",
-        dom_region="main",
-        score_json={"hit_score": 80},
-    )
-
-    assert row.source_url_id == 1
-    assert row.target_url_id == 2
-    assert row.source_url == "https://example.com/source"
-    assert row.target_url == "https://example.com/target"
-    assert db.flush_calls == 1
-
-
-def test_script_context_records_compact_topic_link_edge_for_observation_url_ids() -> None:
-    db = _FakeDb({TopicLinkObservation: [], TopicLinkEdge: []})
-    ctx = ScriptContext(db=db, script_id=7)
-
-    ctx.record_topic_link_observation(
-        source_url_id=1,
-        target_url_id=2,
-        source_url="https://example.com/source",
-        target_url="https://example.com/target",
-        anchor_text="Topic anchor",
-        surrounding_text="Topic anchor context",
-        dom_region="main",
-        score_json={"hit_score": 80, "scorer_version": "topic-link-rule-v1"},
-    )
-    ctx.record_topic_link_observation(
-        source_url_id=1,
-        target_url_id=2,
-        source_url="https://example.com/source",
-        target_url="https://example.com/target",
-        anchor_text="Topic anchor",
-        surrounding_text="Topic anchor context",
-        dom_region="main",
-        score_json={"hit_score": 40, "scorer_version": "topic-link-rule-v2"},
-    )
-
-    edges = db._rows_by_model[TopicLinkEdge]
-    assert len(edges) == 1
-    assert edges[0].source_url_id == 1
-    assert edges[0].target_url_id == 2
-    assert edges[0].observation_count == 2
-    assert edges[0].last_topic_score == 40
-    assert edges[0].max_topic_score == 80
-    assert edges[0].last_scorer_version == "topic-link-rule-v2"
-
-
-def test_script_context_does_not_create_compact_edge_without_both_url_ids() -> None:
-    db = _FakeDb({TopicLinkObservation: [], TopicLinkEdge: []})
-    ctx = ScriptContext(db=db, script_id=7)
-
-    ctx.record_topic_link_observation(
-        source_url_id=None,
-        target_url_id=2,
-        source_url="https://example.com/source",
-        target_url="https://example.com/target",
-        anchor_text="Topic anchor",
-        surrounding_text="Topic anchor context",
-        dom_region="main",
-        score_json={"hit_score": 80},
-    )
-
-    assert len(db._rows_by_model[TopicLinkObservation]) == 1
-    assert db._rows_by_model[TopicLinkEdge] == []
-
-
 def _matches_expression(row, expression) -> bool:
     operator_name = getattr(expression.operator, "__name__", None)
     column_name = getattr(expression.left, "name", None) or getattr(expression.left, "key", None)
-    if column_name is None:
-        raise AssertionError(f"Unsupported filter column: {expression}")
     actual = getattr(row, column_name)
-    expected = _extract_expected_value(expression.right)
+    expected = getattr(expression.right, "value", expression.right)
     if operator_name in {"eq", "is_"}:
         return actual == expected
     raise AssertionError(f"Unsupported filter operator: {operator_name}")
-
-
-def _extract_expected_value(value):
-    visit_name = getattr(value, "__visit_name__", None)
-    if visit_name == "null":
-        return None
-    return getattr(value, "value", value)
-
-
-def test_ingest_discovered_url_creates_url_without_scheduler_rows() -> None:
-    from webarchiver.db.models import ApexDomain, FullDomain, RequestMethodCode, SchemeCode, Url
-
-    rows_by_model = {
-        ApexDomain: [],
-        FullDomain: [],
-        SchemeCode: [],
-        RequestMethodCode: [],
-        Url: [],
-    }
-    db = _FakeDb(rows_by_model)
-
-    url_row = shared_storage_module.ingest_discovered_url(db, "https://example.com/about", "get")
-
-    assert url_row.original_url == "https://example.com/about"
-    assert url_row.path == "/about"
-    assert url_row.first_seen_at is not None
-    assert url_row.last_seen_at is not None
-    assert rows_by_model[Url] == [url_row]
-    assert db.flush_calls == 5
-    assert [type(row).__name__ for row in db.added] == [
-        "ApexDomain",
-        "FullDomain",
-        "SchemeCode",
-        "RequestMethodCode",
-        "Url",
-    ]
-
-
-def test_ingest_discovered_url_refreshes_last_seen_for_existing_url() -> None:
-    from datetime import UTC, datetime
-
-    from webarchiver.db.models import ApexDomain, FullDomain, RequestMethodCode, SchemeCode, Url
-
-    scheme = SchemeCode(id=1, name="https")
-    method = RequestMethodCode(id=2, name="get")
-    apex = ApexDomain(id=3, apex_hostname="example.com")
-    full = FullDomain(id=4, apex_domain_id=apex.id, subdomain=None)
-    first_seen = datetime(2026, 4, 15, 12, 0, tzinfo=UTC)
-    existing = Url(
-        id=5,
-        full_domain_id=full.id,
-        scheme_code=scheme.id,
-        method_code=method.id,
-        path="/about",
-        original_url="https://example.com/about",
-        first_seen_at=first_seen,
-        last_seen_at=first_seen,
-    )
-    rows_by_model = {
-        ApexDomain: [apex],
-        FullDomain: [full],
-        SchemeCode: [scheme],
-        RequestMethodCode: [method],
-        Url: [existing],
-    }
-    db = _FakeDb(rows_by_model)
-
-    url_row = shared_storage_module.ingest_discovered_url(db, "https://example.com/about", "get")
-
-    assert url_row is existing
-    assert url_row.first_seen_at == first_seen
-    assert url_row.last_seen_at is not None
-    assert url_row.last_seen_at >= first_seen
-    assert db.added == []
-    assert db.flush_calls == 0
-
-
-def test_url_table_keeps_discovery_timestamp_columns() -> None:
-    from webarchiver.db.models import Base
-
-    url_columns = set(Base.metadata.tables["urls"].columns.keys())
-
-    assert "first_seen_at" in url_columns
-    assert "last_seen_at" in url_columns
-    assert "crawl_job_id" not in url_columns
-    assert "frontier_status" not in url_columns

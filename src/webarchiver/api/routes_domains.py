@@ -5,11 +5,6 @@ from sqlalchemy.orm import Session
 
 from webarchiver.api.deps import db_session
 from webarchiver.db.models import ApexDomain, CrawlerScript, FullDomain, GetCapture, PostCapture, Url
-from webarchiver.scheduler.domain_budget import (
-    compute_failure_cooldown_minutes,
-    compute_success_cooldown_seconds,
-    current_budget_score,
-)
 from webarchiver.scheduler.url_identity import public_suffix_identity_profile
 
 router = APIRouter(prefix="/api/domains", tags=["domains"])
@@ -29,7 +24,6 @@ def list_apex_domains(db: Session = Depends(db_session)) -> dict[str, list]:
                 "crawl_count": item.crawl_count,
                 "success_count": item.success_count,
                 "failure_count": item.failure_count,
-                "cooldown_until": item.cooldown_until.isoformat() if item.cooldown_until else None,
             }
             for item in items
         ]
@@ -39,24 +33,6 @@ def list_apex_domains(db: Session = Depends(db_session)) -> dict[str, list]:
 @router.get("/public-suffix/identity-profile")
 def domain_public_suffix_identity_profile() -> dict[str, object]:
     return public_suffix_identity_profile()
-
-
-@router.get("/{apex_domain_id}/budget")
-def domain_budget(apex_domain_id: int, db: Session = Depends(db_session)) -> dict[str, object]:
-    apex = db.query(ApexDomain).filter(ApexDomain.id == apex_domain_id).one_or_none()
-    if apex is None:
-        raise HTTPException(status_code=404, detail="apex domain not found")
-    return {
-        "id": apex.id,
-        "apex_hostname": apex.apex_hostname,
-        "crawl_count": apex.crawl_count,
-        "success_count": apex.success_count,
-        "failure_count": apex.failure_count,
-        "cooldown_until": apex.cooldown_until.isoformat() if apex.cooldown_until else None,
-        "budget_score": current_budget_score(apex),
-        "success_cooldown_seconds": compute_success_cooldown_seconds(apex),
-        "failure_cooldown_minutes_example": compute_failure_cooldown_minutes(apex, attempt_count=1),
-    }
 
 
 @router.post("/{apex_domain_id}/status")
@@ -94,7 +70,6 @@ def list_domain_captures(apex_domain_id: int, db: Session = Depends(db_session))
             "crawl_count": apex.crawl_count,
             "success_count": apex.success_count,
             "failure_count": apex.failure_count,
-            "cooldown_until": apex.cooldown_until.isoformat() if apex.cooldown_until else None,
         },
         "captures": {
             "get": [

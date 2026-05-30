@@ -88,6 +88,6 @@ The following older direction is no longer the target architecture:
 ## Recommended next steps
 
 1. deepen generated script specialization
-2. strengthen domain/apex-domain budget logic
+2. strengthen runtime domain/apex-domain grouping and fairness logic
 3. enrich script review details and generated workflow history
 4. keep cleaning old architecture remnants where they still confuse the current design

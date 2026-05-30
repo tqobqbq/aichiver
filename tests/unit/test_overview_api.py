@@ -22,7 +22,6 @@ def test_system_overview_uses_runtime_frontier_projection_counts_and_recent_item
         apex_hostname="example.com",
         success_count=2,
         failure_count=1,
-        cooldown_until=None,
     )
     trial_row = SimpleNamespace(
         id=9,
@@ -107,7 +106,6 @@ def test_system_overview_uses_runtime_frontier_projection_counts_and_recent_item
                     "apex_hostname": "example.com",
                     "success_count": 2,
                     "failure_count": 1,
-                    "cooldown_until": None,
                 }
             ],
             "frontier": [

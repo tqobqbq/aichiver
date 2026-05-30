@@ -7,20 +7,14 @@ from typing import Any
 
 from sqlalchemy.orm import Session
 
-from webarchiver.application.work_queue_lifecycle import claim_expires_at as _work_queue_claim_expires_at, issue_claim_token as _issue_work_queue_claim_token, validate_visibility_timeout_seconds as _validate_work_queue_visibility_timeout_seconds
-from webarchiver.db.models import GeneratedCrawlerAutomationRequest, GeneratedScriptRun, GeneratedSiteCrawler, GeneratedSiteCrawlerPayload
+from webarchiver.db.models import GeneratedSiteCrawler, GeneratedSiteCrawlerPayload
 from webarchiver.storage.factory import build_artifact_storage
 
 
 GENERATED_SITE_CRAWLER_REGISTRY_PROFILE = "generated-site-crawler-registry-v1"
-GENERATED_SITE_CRAWLER_SCHEDULE_REQUEST_LEDGER_PROFILE = (
-    "generated-site-crawler-schedule-request-ledger-v1"
-)
+GENERATED_SITE_CRAWLER_DUE_CRAWLER_PROFILE = "generated-site-crawler-due-crawler-preview-v1"
 GENERATED_SITE_CRAWLER_SCHEDULE_CURSOR_ADVANCEMENT_PROFILE = (
     "generated-site-crawler-schedule-cursor-advancement-v1"
-)
-GENERATED_SITE_CRAWLER_SCHEDULE_CURSOR_MAINTENANCE_PROFILE = (
-    "generated-site-crawler-schedule-cursor-maintenance-tick-v1"
 )
 GENERATED_SITE_CRAWLER_SCHEDULE_WORKER_TICK_PROFILE = "generated-site-crawler-schedule-worker-tick-v1"
 GENERATED_SITE_CRAWLER_PAYLOAD_WRITER_PROFILE = "generated-site-crawler-useful-payload-writer-v1"
@@ -246,14 +240,14 @@ class GeneratedSiteCrawlerService:
         return serialize_generated_site_crawler(row)
 
 
-    def record_due_schedule_requests(
+    def list_due_schedule_crawlers(
         self,
         db: Session,
         *,
         limit: int = 20,
         now: datetime | None = None,
     ) -> dict[str, object]:
-        request_limit = _bounded_limit(limit)
+        due_limit = _bounded_limit(limit)
         current_time = now or datetime.now(UTC)
         due_rows = (
             db.query(GeneratedSiteCrawler)
@@ -263,107 +257,58 @@ class GeneratedSiteCrawlerService:
             .filter(GeneratedSiteCrawler.next_due_at.isnot(None))
             .filter(GeneratedSiteCrawler.next_due_at <= current_time)
             .order_by(GeneratedSiteCrawler.next_due_at.asc(), GeneratedSiteCrawler.id.asc())
-            .limit(request_limit + 1)
+            .limit(due_limit + 1)
             .all()
         )
-        due_crawlers = due_rows[:request_limit]
-        request_status_counts: dict[str, int] = {}
-        request_summaries: list[dict[str, object]] = []
-        inserted_request_count = 0
-        already_recorded_request_count = 0
+        due_crawlers = due_rows[:due_limit]
+        candidate_status_counts: dict[str, int] = {}
+        candidate_summaries: list[dict[str, object]] = []
         blocked_crawler_count = 0
+        ready_crawler_count = 0
 
         for crawler in due_crawlers:
             _required_positive_int(getattr(crawler, "id", None), field_name="crawler_id")
-            script_id = _required_positive_int(getattr(crawler, "script_id", None), field_name="script_id")
-            latest_run_id = getattr(crawler, "latest_run_id", None)
-            run_key = _site_crawler_schedule_run_key(crawler)
             blockers = _site_crawler_schedule_blockers(crawler)
             if blockers:
-                request_status = "blocked"
+                candidate_status = "blocked"
                 blocked_crawler_count += 1
-                row = None
             else:
-                existing = (
-                    db.query(GeneratedCrawlerAutomationRequest)
-                    .filter(GeneratedCrawlerAutomationRequest.run_key == run_key)
-                    .one_or_none()
-                )
-                if existing is not None:
-                    request_status = "already_recorded"
-                    already_recorded_request_count += 1
-                    row = existing
-                else:
-                    request_status = "inserted"
-                    inserted_request_count += 1
-                    row = GeneratedCrawlerAutomationRequest(
-                        run_key=run_key,
-                        script_id=script_id,
-                        latest_run_id=_optional_positive_int(latest_run_id, field_name="latest_run_id"),
-                        automation_kind="schedule",
-                        automation_status="site_crawler_schedule_due",
-                        deployment_status=_optional_text(
-                            getattr(crawler, "deployment_status", None),
-                            field_name="deployment_status",
-                            max_length=64,
-                        )
-                        or "unknown",
-                        trigger="generated_site_crawler_next_due_at",
-                        request_status="pending",
-                        request_json=_site_crawler_schedule_request_json(
-                            crawler=crawler,
-                            run_key=run_key,
-                            requested_at=current_time,
-                        ),
-                    )
-                    db.add(row)
-                    flush = getattr(db, "flush", None)
-                    if callable(flush):
-                        flush()
-            request_status_counts[request_status] = request_status_counts.get(request_status, 0) + 1
-            request_summaries.append(
-                _serialize_site_crawler_schedule_request(
+                candidate_status = "ready"
+                ready_crawler_count += 1
+            candidate_status_counts[candidate_status] = candidate_status_counts.get(candidate_status, 0) + 1
+            candidate_summaries.append(
+                _serialize_site_crawler_schedule_candidate(
                     crawler=crawler,
-                    request=row,
-                    request_status=request_status,
+                    candidate_status=candidate_status,
                     blockers=blockers,
                 )
             )
 
-        commit = getattr(db, "commit", None)
-        if callable(commit):
-            commit()
         return {
-            "profile": GENERATED_SITE_CRAWLER_SCHEDULE_REQUEST_LEDGER_PROFILE,
-            "source": "generated_site_crawlers_and_generated_crawler_automation_requests",
-            "request_limit": request_limit,
+            "profile": GENERATED_SITE_CRAWLER_DUE_CRAWLER_PROFILE,
+            "source": "generated_site_crawlers",
+            "due_limit": due_limit,
             "due_crawler_count": len(due_crawlers),
-            "due_crawler_truncated": len(due_rows) > request_limit,
-            "inserted_request_count": inserted_request_count,
-            "already_recorded_request_count": already_recorded_request_count,
+            "due_crawler_truncated": len(due_rows) > due_limit,
+            "ready_crawler_count": ready_crawler_count,
             "blocked_crawler_count": blocked_crawler_count,
-            "request_status_counts": dict(sorted(request_status_counts.items())),
-            "schedule_request_policy": {
-                "profile": "generated-site-crawler-manual-schedule-request-policy-v1",
+            "candidate_status_counts": dict(sorted(candidate_status_counts.items())),
+            "schedule_selection_policy": {
+                "profile": "generated-site-crawler-direct-schedule-selection-policy-v1",
                 "due_selection": "active_approved_active_schedule_next_due_at_lte_now",
-                "run_key_scope": "site_crawler_id_script_id_latest_run_id_next_due_at",
                 "requires_latest_generated_run": True,
-                "creates_automation_requests": True,
+                "creates_automation_requests": False,
                 "launches_crawlers": False,
                 "advances_next_due_at": False,
             },
-            "requests": request_summaries,
+            "crawlers": candidate_summaries,
             "limitations": [
-                "manual_due_window_enqueue_only",
+                "direct_due_window_preview_only",
                 "bounded_due_scan",
-                "request_ledger_only",
-                "not_schedule_daemon",
+                "not_durable_queue",
                 "not_crawler_execution",
-                "not_worker_claim",
                 "not_cursor_advancement",
                 "not_next_due_calculation",
-                "not_atomic_database_upsert",
-                "request_json_not_returned",
                 "raw_urls_not_returned",
                 "raw_page_text_not_returned",
                 "raw_script_source_not_returned",
@@ -374,23 +319,20 @@ class GeneratedSiteCrawlerService:
         self,
         db: Session,
         *,
-        worker_id: str,
-        visibility_timeout_seconds: int = 300,
         now: datetime | None = None,
     ) -> dict[str, object]:
-        normalized_worker_id = _required_worker_id(worker_id)
-        timeout_seconds = _validate_work_queue_visibility_timeout_seconds(visibility_timeout_seconds)
         tick_at = _normalize_datetime(now or datetime.now(UTC))
-        claim_expires_at = _work_queue_claim_expires_at(tick_at, timeout_seconds)
 
         query = (
-            db.query(GeneratedCrawlerAutomationRequest)
-            .filter(GeneratedCrawlerAutomationRequest.request_status == "pending")
-            .filter(GeneratedCrawlerAutomationRequest.automation_kind == "schedule")
-            .filter(GeneratedCrawlerAutomationRequest.automation_status == "site_crawler_schedule_due")
+            db.query(GeneratedSiteCrawler)
+            .filter(GeneratedSiteCrawler.status == "active")
+            .filter(GeneratedSiteCrawler.schedule_status == "active")
+            .filter(GeneratedSiteCrawler.review_status == "approved")
+            .filter(GeneratedSiteCrawler.next_due_at.isnot(None))
+            .filter(GeneratedSiteCrawler.next_due_at <= tick_at)
             .order_by(
-                GeneratedCrawlerAutomationRequest.requested_at.asc(),
-                GeneratedCrawlerAutomationRequest.id.asc(),
+                GeneratedSiteCrawler.next_due_at.asc(),
+                GeneratedSiteCrawler.id.asc(),
             )
         )
         with_for_update = getattr(query, "with_for_update", None)
@@ -399,91 +341,23 @@ class GeneratedSiteCrawlerService:
                 query = with_for_update(skip_locked=True)
             except TypeError:
                 query = with_for_update()
-        sampled_rows = query.limit(1).all()
-        skipped_request_profiles: list[dict[str, object]] = []
-        request = sampled_rows[0] if sampled_rows else None
-
-        if request is None:
+        rows = query.limit(1).all()
+        crawler = rows[0] if rows else None
+        if crawler is None:
             return _schedule_worker_tick_response(
-                request=None,
                 crawler=None,
-                run=None,
-                tick_result="no_pending_site_crawler_schedule_request",
-                worker_id=normalized_worker_id,
-                visibility_timeout_seconds=timeout_seconds,
+                tick_result="no_due_site_crawler",
                 claimed_at=tick_at,
-                claim_expires_at=claim_expires_at,
-                claim_token=None,
-                claim_token_hash_prefix=None,
                 blockers=[],
-                skipped_request_profiles=skipped_request_profiles,
             )
 
-        crawler = None
-        run = None
-        crawler_id = _schedule_request_crawler_id(request)
-        if crawler_id is not None:
-            crawler_query = db.query(GeneratedSiteCrawler).filter(GeneratedSiteCrawler.id == crawler_id)
-            with_for_update = getattr(crawler_query, "with_for_update", None)
-            if callable(with_for_update):
-                crawler_query = with_for_update()
-            crawler = crawler_query.one_or_none()
-
-        latest_run_id = (
-            _optional_int_or_none(getattr(crawler, "latest_run_id", None))
-            if crawler is not None
-            else _optional_int_or_none(getattr(request, "latest_run_id", None))
-        )
-        if latest_run_id is not None:
-            try:
-                run = db.query(GeneratedScriptRun).filter(GeneratedScriptRun.id == latest_run_id).one_or_none()
-            except Exception:
-                run = None
-        blockers = _site_crawler_schedule_worker_blockers(request=request, crawler=crawler, run=run)
-        claim_token = _issue_work_queue_claim_token()
-        claim_count = _non_negative_int(getattr(request, "claim_count", None)) + 1
-        request.request_status = "claimed"
-        request.claimed_by_worker = normalized_worker_id
-        request.claimed_at = tick_at
-        request.claim_expires_at = claim_expires_at
-        request.claim_token_hash = claim_token.token_hash
-        request.claim_token_hash_prefix = claim_token.token_hash_prefix
-        request.claim_count = claim_count
-        request.claim_json = {
-            "profile": "generated-site-crawler-schedule-worker-tick-claim-metadata-v1",
-            "worker_id": normalized_worker_id,
-            "claimed_at": tick_at.isoformat(),
-            "claim_expires_at": claim_expires_at.isoformat(),
-            "visibility_timeout_seconds": timeout_seconds,
-            "claim_token_hash_prefix": claim_token.token_hash_prefix,
-            "claim_count": claim_count,
-            "site_crawler_id": crawler_id,
-            "plan_status": "blocked" if blockers else "ready",
-            "blockers": blockers,
-            "execution_policy": {
-                "launch_crawler": False,
-                "completes_request": False,
-                "advances_cursor": False,
-                "writes_payload": False,
-            },
-        }
-        commit = getattr(db, "commit", None)
-        if callable(commit):
-            commit()
+        blockers = _site_crawler_schedule_worker_blockers(crawler=crawler, now=tick_at)
 
         return _schedule_worker_tick_response(
-            request=request,
             crawler=crawler,
-            run=run,
-            tick_result="claimed",
-            worker_id=normalized_worker_id,
-            visibility_timeout_seconds=timeout_seconds,
+            tick_result="selected",
             claimed_at=tick_at,
-            claim_expires_at=claim_expires_at,
-            claim_token=claim_token.token,
-            claim_token_hash_prefix=claim_token.token_hash_prefix,
             blockers=blockers,
-            skipped_request_profiles=skipped_request_profiles,
         )
 
     def record_useful_payload(
@@ -733,40 +607,20 @@ class GeneratedSiteCrawlerService:
             storage_policy=storage_policy,
         )
 
-    def advance_schedule_cursor_from_request(
+    def advance_schedule_cursor(
         self,
         db: Session,
         *,
-        request_id: int,
+        crawler_id: int,
+        completion_status: str,
+        completed_at: datetime | None = None,
         now: datetime | None = None,
     ) -> dict[str, object]:
-        normalized_request_id = _required_positive_int(request_id, field_name="request_id")
+        normalized_crawler_id = _required_positive_int(crawler_id, field_name="crawler_id")
         advanced_at = _normalize_datetime(now or datetime.now(UTC))
-        request_query = db.query(GeneratedCrawlerAutomationRequest).filter(
-            GeneratedCrawlerAutomationRequest.id == normalized_request_id
-        )
-        with_for_update = getattr(request_query, "with_for_update", None)
-        if callable(with_for_update):
-            request_query = with_for_update()
-        request = request_query.one_or_none()
-        if request is None:
-            raise LookupError("generated site crawler schedule request not found")
-
-        crawler_id = _schedule_request_crawler_id(request)
-        if crawler_id is None:
-            return _schedule_cursor_advancement_response(
-                crawler=None,
-                request=request,
-                advancement_status="blocked",
-                advanced_at=advanced_at,
-                completion_status=_schedule_request_completion_status(request),
-                previous_next_due_at=None,
-                next_due_at=None,
-                blockers=["missing_site_crawler_id"],
-                cursor_policy=_schedule_cursor_policy(None, None),
-            )
-
-        crawler_query = db.query(GeneratedSiteCrawler).filter(GeneratedSiteCrawler.id == crawler_id)
+        terminal_status = _schedule_completion_status(completion_status)
+        terminal_at = _normalize_datetime(completed_at or advanced_at)
+        crawler_query = db.query(GeneratedSiteCrawler).filter(GeneratedSiteCrawler.id == normalized_crawler_id)
         with_for_update = getattr(crawler_query, "with_for_update", None)
         if callable(with_for_update):
             crawler_query = with_for_update()
@@ -774,72 +628,40 @@ class GeneratedSiteCrawlerService:
         if crawler is None:
             raise LookupError("generated site crawler not found")
 
-        existing_advancement = _schedule_cursor_advancement_metadata(request)
-        if existing_advancement is not None:
-            return _schedule_cursor_advancement_response(
-                crawler=crawler,
-                request=request,
-                advancement_status="already_advanced",
-                advanced_at=advanced_at,
-                completion_status=_schedule_request_completion_status(request),
-                previous_next_due_at=_parse_iso_datetime(existing_advancement.get("previous_next_due_at")),
-                next_due_at=_parse_iso_datetime(existing_advancement.get("next_due_at")),
-                blockers=[],
-                cursor_policy=_schedule_cursor_policy(
-                    getattr(crawler, "schedule_json", None),
-                    existing_advancement.get("completion_status"),
-                ),
-            )
-
-        completion_status = _schedule_request_completion_status(request)
-        previous_next_due_at = _schedule_request_due_at(request) or getattr(crawler, "next_due_at", None)
+        previous_next_due_at = getattr(crawler, "next_due_at", None)
         previous_next_due_at = _normalize_datetime(previous_next_due_at) if previous_next_due_at is not None else None
         blockers = _schedule_cursor_advancement_blockers(
             crawler=crawler,
-            request=request,
-            completion_status=completion_status,
+            completion_status=terminal_status,
             previous_next_due_at=previous_next_due_at,
         )
         if blockers:
             return _schedule_cursor_advancement_response(
                 crawler=crawler,
-                request=request,
                 advancement_status="blocked",
                 advanced_at=advanced_at,
-                completion_status=completion_status,
+                completion_status=terminal_status,
                 previous_next_due_at=previous_next_due_at,
                 next_due_at=getattr(crawler, "next_due_at", None),
                 blockers=blockers,
-                cursor_policy=_schedule_cursor_policy(getattr(crawler, "schedule_json", None), completion_status),
+                cursor_policy=_schedule_cursor_policy(getattr(crawler, "schedule_json", None), terminal_status),
             )
 
-        assert completion_status is not None
         assert previous_next_due_at is not None
-        completed_at = _normalize_datetime(getattr(request, "completed_at", None) or advanced_at)
-        cursor_watermark_at = max(completed_at, advanced_at)
+        cursor_watermark_at = max(terminal_at, advanced_at)
         next_due_at = _next_due_at_for_schedule(
             schedule=getattr(crawler, "schedule_json", None),
             previous_due_at=previous_next_due_at,
-            completed_at=completed_at,
+            completed_at=terminal_at,
             cursor_watermark_at=cursor_watermark_at,
-            completion_status=completion_status,
+            completion_status=terminal_status,
         )
         crawler.last_scheduled_at = previous_next_due_at
-        if completion_status == "completed":
-            crawler.last_success_at = completed_at
+        if terminal_status == "completed":
+            crawler.last_success_at = terminal_at
         else:
-            crawler.last_failure_at = completed_at
+            crawler.last_failure_at = terminal_at
         crawler.next_due_at = next_due_at
-        request.completion_json = _completion_json_with_schedule_cursor_advancement(
-            request=request,
-            crawler=crawler,
-            previous_next_due_at=previous_next_due_at,
-            next_due_at=next_due_at,
-            advanced_at=advanced_at,
-            completed_at=completed_at,
-            completion_status=completion_status,
-        )
-        request.schedule_cursor_processed_at = advanced_at
         commit = getattr(db, "commit", None)
         if callable(commit):
             commit()
@@ -848,149 +670,14 @@ class GeneratedSiteCrawlerService:
             refresh(crawler)
         return _schedule_cursor_advancement_response(
             crawler=crawler,
-            request=request,
             advancement_status="advanced",
             advanced_at=advanced_at,
-            completion_status=completion_status,
+            completion_status=terminal_status,
             previous_next_due_at=previous_next_due_at,
             next_due_at=next_due_at,
             blockers=[],
-            cursor_policy=_schedule_cursor_policy(getattr(crawler, "schedule_json", None), completion_status),
+            cursor_policy=_schedule_cursor_policy(getattr(crawler, "schedule_json", None), terminal_status),
         )
-
-    def advance_terminal_schedule_cursors(
-        self,
-        db: Session,
-        *,
-        limit: int = 20,
-        now: datetime | None = None,
-    ) -> dict[str, object]:
-        cursor_limit = _bounded_limit(limit)
-        advanced_at = _normalize_datetime(now or datetime.now(UTC))
-        query = (
-            db.query(GeneratedCrawlerAutomationRequest)
-            .filter(GeneratedCrawlerAutomationRequest.automation_kind == "schedule")
-            .filter(GeneratedCrawlerAutomationRequest.automation_status == "site_crawler_schedule_due")
-            .filter(GeneratedCrawlerAutomationRequest.request_status.in_(("completed", "failed")))
-            .filter(GeneratedCrawlerAutomationRequest.completed_at.isnot(None))
-            .filter(GeneratedCrawlerAutomationRequest.schedule_cursor_processed_at.is_(None))
-            .order_by(
-                GeneratedCrawlerAutomationRequest.completed_at.asc(),
-                GeneratedCrawlerAutomationRequest.id.asc(),
-            )
-        )
-        with_for_update = getattr(query, "with_for_update", None)
-        if callable(with_for_update):
-            try:
-                query = with_for_update(skip_locked=True)
-            except TypeError:
-                query = with_for_update()
-        rows = query.limit(cursor_limit + 1).all()
-        requests = rows[:cursor_limit]
-        advancement_status_counts: dict[str, int] = {}
-        request_profiles: list[dict[str, object]] = []
-        processed_request_count = 0
-        transient_error_count = 0
-
-        for request in requests:
-            request_id = _required_positive_int(getattr(request, "id", None), field_name="request_id")
-            processed = False
-            error_type = None
-            try:
-                result = self.advance_schedule_cursor_from_request(
-                    db,
-                    request_id=request_id,
-                    now=advanced_at,
-                )
-                advancement_status = _low_cardinality_value(
-                    result.get("advancement_status"),
-                    fallback="unknown",
-                )
-                blockers = _low_cardinality_list(result.get("blockers"))
-                if advancement_status in {"advanced", "already_advanced", "blocked"}:
-                    request.schedule_cursor_processed_at = advanced_at
-                    commit = getattr(db, "commit", None)
-                    if callable(commit):
-                        commit()
-                    processed = True
-                    processed_request_count += 1
-            except (LookupError, ValueError) as exc:
-                advancement_status = "error"
-                blockers = [_low_cardinality_value(str(exc), fallback="cursor_gate_error")]
-                error_type = type(exc).__name__
-                request.schedule_cursor_processed_at = advanced_at
-                commit = getattr(db, "commit", None)
-                if callable(commit):
-                    commit()
-                processed = True
-                processed_request_count += 1
-            except Exception as exc:  # pragma: no cover - defensive runtime guard
-                advancement_status = "transient_error"
-                blockers = ["cursor_gate_exception"]
-                error_type = type(exc).__name__
-                transient_error_count += 1
-                rollback = getattr(db, "rollback", None)
-                if callable(rollback):
-                    rollback()
-
-            advancement_status_counts[advancement_status] = (
-                advancement_status_counts.get(advancement_status, 0) + 1
-            )
-            request_profiles.append(
-                {
-                    "request_id": request_id,
-                    "run_key": getattr(request, "run_key", None),
-                    "request_status": getattr(request, "request_status", None),
-                    "completion_status": _schedule_request_completion_status(request),
-                    "completed_at": _datetime_iso(getattr(request, "completed_at", None)),
-                    "advancement_status": advancement_status,
-                    "schedule_cursor_processed": processed,
-                    "schedule_cursor_processed_at": _datetime_iso(
-                        getattr(request, "schedule_cursor_processed_at", None)
-                    ),
-                    "blockers": blockers,
-                    "error_type": error_type,
-                }
-            )
-
-        return {
-            "profile": GENERATED_SITE_CRAWLER_SCHEDULE_CURSOR_MAINTENANCE_PROFILE,
-            "source": "generated_crawler_automation_requests",
-            "cursor_limit": cursor_limit,
-            "terminal_request_count": len(requests),
-            "terminal_request_truncated": len(rows) > cursor_limit,
-            "processed_request_count": processed_request_count,
-            "advanced_request_count": advancement_status_counts.get("advanced", 0),
-            "already_advanced_request_count": advancement_status_counts.get("already_advanced", 0),
-            "blocked_request_count": advancement_status_counts.get("blocked", 0),
-            "error_request_count": advancement_status_counts.get("error", 0),
-            "transient_error_count": transient_error_count,
-            "advancement_status_counts": dict(sorted(advancement_status_counts.items())),
-            "cursor_maintenance_policy": {
-                "profile": "generated-site-crawler-terminal-schedule-cursor-maintenance-policy-v1",
-                "scan": "terminal_site_schedule_requests_without_processed_marker",
-                "uses_existing_cursor_gate": True,
-                "marks_processed_after_gate_result": ["advanced", "already_advanced", "blocked", "error"],
-                "marks_processed_after_transient_exception": False,
-                "launches_crawler": False,
-                "claims_worker": False,
-                "completes_request": False,
-            },
-            "requests": request_profiles,
-            "limitations": [
-                "cursor_maintenance_tick_only",
-                "bounded_terminal_scan",
-                "uses_existing_cursor_gate",
-                "not_crawler_execution",
-                "not_worker_claim",
-                "not_completion_protocol",
-                "not_auto_script_promotion",
-                "request_json_not_returned",
-                "raw_urls_not_returned",
-                "raw_page_text_not_returned",
-                "raw_script_source_not_returned",
-            ],
-        }
 
 
 def serialize_generated_site_crawler(row: GeneratedSiteCrawler) -> dict[str, object]:
@@ -1243,11 +930,10 @@ def _storage_contract_summary(policy: dict[str, Any]) -> dict[str, object]:
     }
 
 
-def _serialize_site_crawler_schedule_request(
+def _serialize_site_crawler_schedule_candidate(
     *,
     crawler: GeneratedSiteCrawler,
-    request: GeneratedCrawlerAutomationRequest | None,
-    request_status: str,
+    candidate_status: str,
     blockers: list[str],
 ) -> dict[str, object]:
     return {
@@ -1255,25 +941,22 @@ def _serialize_site_crawler_schedule_request(
         "crawler_key": getattr(crawler, "crawler_key", None),
         "script_id": _required_positive_int(getattr(crawler, "script_id", None), field_name="script_id"),
         "latest_run_id": _optional_positive_int(getattr(crawler, "latest_run_id", None), field_name="latest_run_id"),
-        "request_id": getattr(request, "id", None) if request is not None else None,
         "run_key": _site_crawler_schedule_run_key(crawler),
-        "request_status": request_status,
-        "automation_kind": "schedule",
-        "automation_status": "site_crawler_schedule_due",
+        "candidate_status": candidate_status,
         "deployment_status": getattr(crawler, "deployment_status", None),
         "next_due_at": _datetime_iso(getattr(crawler, "next_due_at", None)),
         "blockers": blockers,
     }
 
 
-def _site_crawler_schedule_request_json(
+def _site_crawler_schedule_plan_json(
     *,
     crawler: GeneratedSiteCrawler,
     run_key: str,
-    requested_at: datetime,
+    selected_at: datetime,
 ) -> dict[str, object]:
     return {
-        "profile": "generated-site-crawler-schedule-request-v1",
+        "profile": "generated-site-crawler-direct-schedule-plan-v1",
         "source": "generated_site_crawlers",
         "crawler": {
             "id": getattr(crawler, "id", None),
@@ -1289,7 +972,7 @@ def _site_crawler_schedule_request_json(
             "next_due_at": _datetime_iso(getattr(crawler, "next_due_at", None)),
         },
         "run_key": run_key,
-        "requested_at": requested_at.isoformat(),
+        "selected_at": selected_at.isoformat(),
         "schedule": _compact_schedule(getattr(crawler, "schedule_json", None)),
         "scope": _compact_scope(getattr(crawler, "scope_json", None)),
         "topic_objective": _compact_topic_objective(getattr(crawler, "topic_objective_json", None)),
@@ -1301,8 +984,7 @@ def _site_crawler_schedule_request_json(
             "advances_next_due_at": False,
         },
         "limitations": [
-            "request_metadata_only",
-            "not_schedule_daemon",
+            "direct_plan_only",
             "not_crawler_execution",
             "not_cursor_advancement",
             "raw_urls_not_returned",
@@ -1335,7 +1017,6 @@ def _site_crawler_schedule_blockers(crawler: GeneratedSiteCrawler) -> list[str]:
 def _schedule_cursor_advancement_response(
     *,
     crawler: GeneratedSiteCrawler | None,
-    request: GeneratedCrawlerAutomationRequest,
     advancement_status: str,
     advanced_at: datetime,
     completion_status: str | None,
@@ -1346,18 +1027,14 @@ def _schedule_cursor_advancement_response(
 ) -> dict[str, object]:
     return {
         "profile": GENERATED_SITE_CRAWLER_SCHEDULE_CURSOR_ADVANCEMENT_PROFILE,
-        "source": "generated_site_crawlers_and_generated_crawler_automation_requests",
-        "request_id": getattr(request, "id", None),
-        "run_key": getattr(request, "run_key", None),
-        "automation_kind": getattr(request, "automation_kind", None),
-        "request_status": getattr(request, "request_status", None),
+        "source": "generated_site_crawlers",
         "completion_status": completion_status,
         "advancement_status": advancement_status,
         "advanced_at": advanced_at.isoformat(),
-        "site_crawler_id": getattr(crawler, "id", None) if crawler is not None else _schedule_request_crawler_id(request),
+        "site_crawler_id": getattr(crawler, "id", None) if crawler is not None else None,
         "crawler_key": getattr(crawler, "crawler_key", None) if crawler is not None else None,
-        "script_id": getattr(crawler, "script_id", None) if crawler is not None else getattr(request, "script_id", None),
-        "latest_run_id": getattr(crawler, "latest_run_id", None) if crawler is not None else getattr(request, "latest_run_id", None),
+        "script_id": getattr(crawler, "script_id", None) if crawler is not None else None,
+        "latest_run_id": getattr(crawler, "latest_run_id", None) if crawler is not None else None,
         "previous_next_due_at": _datetime_iso(previous_next_due_at),
         "next_due_at": _datetime_iso(next_due_at),
         "last_scheduled_at": _datetime_iso(getattr(crawler, "last_scheduled_at", None)) if crawler is not None else None,
@@ -1366,14 +1043,9 @@ def _schedule_cursor_advancement_response(
         "cursor_policy": cursor_policy,
         "blockers": blockers,
         "limitations": [
-            "cursor_advancement_gate_only",
-            "terminal_schedule_request_required",
-            "due_window_match_required",
-            "not_schedule_daemon",
+            "direct_cursor_advancement",
             "not_crawler_execution",
-            "not_worker_claim",
             "not_auto_script_promotion",
-            "request_json_not_returned",
             "raw_urls_not_returned",
             "raw_page_text_not_returned",
             "raw_script_source_not_returned",
@@ -1383,73 +1055,59 @@ def _schedule_cursor_advancement_response(
 
 def _schedule_worker_tick_response(
     *,
-    request: GeneratedCrawlerAutomationRequest | None,
     crawler: GeneratedSiteCrawler | None,
-    run: GeneratedScriptRun | None,
     tick_result: str,
-    worker_id: str,
-    visibility_timeout_seconds: int,
     claimed_at: datetime,
-    claim_expires_at: datetime,
-    claim_token: str | None,
-    claim_token_hash_prefix: str | None,
     blockers: list[str],
-    skipped_request_profiles: list[dict[str, object]],
 ) -> dict[str, object]:
+    run_key = _site_crawler_schedule_run_key(crawler) if crawler is not None else None
     return {
         "profile": GENERATED_SITE_CRAWLER_SCHEDULE_WORKER_TICK_PROFILE,
-        "source": "generated_crawler_automation_requests_and_generated_site_crawlers",
+        "source": "generated_site_crawlers",
         "tick_result": tick_result,
-        "plan_status": "blocked" if blockers else ("ready" if request is not None else "idle"),
-        "worker_id": worker_id,
-        "visibility_timeout_seconds": visibility_timeout_seconds,
-        "claimed_at": claimed_at.isoformat(),
-        "claim_expires_at": claim_expires_at.isoformat(),
-        "claim_token": claim_token,
-        "claim_token_hash_prefix": claim_token_hash_prefix,
-        "request": _schedule_worker_request_summary(request) if request is not None else None,
-        "execution_plan": (
-            _schedule_worker_execution_plan(
-                request=request,
+        "plan_status": "blocked" if blockers else ("ready" if crawler is not None else "idle"),
+        "selected_at": claimed_at.isoformat(),
+        "crawler": (
+            _serialize_site_crawler_schedule_candidate(
                 crawler=crawler,
-                run=run,
+                candidate_status="blocked" if blockers else "ready",
                 blockers=blockers,
             )
-            if request is not None
+            if crawler is not None
+            else None
+        ),
+        "execution_plan": (
+            _schedule_worker_execution_plan(
+                crawler=crawler,
+                run_key=run_key,
+                selected_at=claimed_at,
+                blockers=blockers,
+            )
+            if crawler is not None
             else None
         ),
         "blockers": blockers,
-        "skipped_request_count": len(skipped_request_profiles),
-        "skipped_request_profiles": skipped_request_profiles,
         "execution_policy": {
-            "claim_request": request is not None,
+            "durable_queue": False,
             "launch_crawler": False,
-            "completes_request": False,
             "advances_cursor": False,
             "writes_payload": False,
-            "claim_token_returned_once": request is not None,
         },
         "operator_next_steps": (
             [
-                "use_claim_token_with_existing_automation_completion_endpoint_after_external_worker_finishes",
                 "write_useful_payloads_with_site_crawler_payload_writer_endpoint",
-                "advance_schedule_cursor_only_after_terminal_completion",
+                "advance_schedule_cursor_for_crawler_after_terminal_completion",
             ]
-            if request is not None and not blockers
+            if crawler is not None and not blockers
             else []
         ),
         "limitations": [
-            "worker_tick_claim_and_plan_only",
-            "bounded_pending_schedule_scan",
-            "not_schedule_daemon_loop",
+            "direct_due_crawler_selection_only",
             "not_crawler_execution",
             "not_payload_writer",
-            "not_completion_protocol",
             "not_cursor_advancement",
             "not_auto_script_promotion",
-            "claim_token_returned_once",
-            "claim_token_hash_only_persisted",
-            "request_json_not_returned",
+            "no_durable_schedule_queue",
             "raw_urls_not_returned",
             "raw_page_text_not_returned",
             "raw_script_source_not_returned",
@@ -1457,77 +1115,35 @@ def _schedule_worker_tick_response(
     }
 
 
-def _schedule_worker_request_summary(request: GeneratedCrawlerAutomationRequest) -> dict[str, object]:
-    return {
-        "id": getattr(request, "id", None),
-        "run_key": getattr(request, "run_key", None),
-        "script_id": getattr(request, "script_id", None),
-        "latest_run_id": getattr(request, "latest_run_id", None),
-        "automation_kind": getattr(request, "automation_kind", None),
-        "automation_status": getattr(request, "automation_status", None),
-        "request_status": getattr(request, "request_status", None),
-        "requested_at": _datetime_iso(getattr(request, "requested_at", None)),
-        "claimed_by_worker": getattr(request, "claimed_by_worker", None),
-        "claimed_at": _datetime_iso(getattr(request, "claimed_at", None)),
-        "claim_expires_at": _datetime_iso(getattr(request, "claim_expires_at", None)),
-        "claim_count": _non_negative_int(getattr(request, "claim_count", None)),
-    }
-
-
 def _schedule_worker_execution_plan(
     *,
-    request: GeneratedCrawlerAutomationRequest,
-    crawler: GeneratedSiteCrawler | None,
-    run: GeneratedScriptRun | None,
+    crawler: GeneratedSiteCrawler,
+    run_key: str | None,
+    selected_at: datetime,
     blockers: list[str],
 ) -> dict[str, object]:
-    request_json = getattr(request, "request_json", None)
-    schedule = request_json.get("schedule") if isinstance(request_json, dict) else None
-    scope = request_json.get("scope") if isinstance(request_json, dict) else None
-    topic_objective = request_json.get("topic_objective") if isinstance(request_json, dict) else None
-    seed_url_count = _optional_non_negative_row_int(request_json.get("seed_url_count")) if isinstance(request_json, dict) else None
-    storage_contract = (
-        _safe_storage_contract_summary(getattr(crawler, "storage_policy_json", None))
-        if crawler is not None
-        else _safe_storage_contract_summary(request_json.get("storage_contract") if isinstance(request_json, dict) else None)
-    )
-    due_at = _schedule_request_due_at(request)
-    script_id = getattr(crawler, "script_id", None) if crawler is not None else getattr(request, "script_id", None)
-    latest_run_id = (
-        getattr(crawler, "latest_run_id", None)
-        if crawler is not None
-        else getattr(request, "latest_run_id", None)
-    )
+    storage_contract = _safe_storage_contract_summary(getattr(crawler, "storage_policy_json", None))
     return {
         "profile": "generated-site-crawler-schedule-execution-plan-v1",
         "plan_status": "blocked" if blockers else "ready",
-        "request_id": getattr(request, "id", None),
-        "run_key": getattr(request, "run_key", None),
-        "site_crawler_id": getattr(crawler, "id", None) if crawler is not None else _schedule_request_crawler_id(request),
-        "crawler_key": getattr(crawler, "crawler_key", None) if crawler is not None else None,
-        "script_id": script_id,
-        "latest_run_id": latest_run_id,
-        "generated_run_status": getattr(run, "status", None) if run is not None else None,
-        "route_package_id": getattr(crawler, "route_package_id", None) if crawler is not None else None,
+        "run_key": run_key,
+        "site_crawler_id": getattr(crawler, "id", None),
+        "crawler_key": getattr(crawler, "crawler_key", None),
+        "script_id": getattr(crawler, "script_id", None),
+        "latest_run_id": getattr(crawler, "latest_run_id", None),
+        "route_package_id": getattr(crawler, "route_package_id", None),
+        "selected_at": selected_at.isoformat(),
         "due_window": {
-            "request_due_at": _datetime_iso(due_at),
-            "crawler_next_due_at": _datetime_iso(getattr(crawler, "next_due_at", None)) if crawler is not None else None,
+            "crawler_next_due_at": _datetime_iso(getattr(crawler, "next_due_at", None)),
         },
-        "schedule": schedule if isinstance(schedule, dict) else _compact_schedule(getattr(crawler, "schedule_json", None)),
-        "scope": scope if isinstance(scope, dict) else _compact_scope(getattr(crawler, "scope_json", None)),
-        "topic_objective": (
-            topic_objective
-            if isinstance(topic_objective, dict)
-            else _compact_topic_objective(getattr(crawler, "topic_objective_json", None))
-        ),
-        "seed_url_count": seed_url_count if seed_url_count is not None else _list_count(getattr(crawler, "seed_urls_json", None)),
+        "schedule": _compact_schedule(getattr(crawler, "schedule_json", None)),
+        "scope": _compact_scope(getattr(crawler, "scope_json", None)),
+        "topic_objective": _compact_topic_objective(getattr(crawler, "topic_objective_json", None)),
+        "seed_url_count": _list_count(getattr(crawler, "seed_urls_json", None)),
         "storage_contract": storage_contract,
         "expected_outputs": {
             "useful_payload_writer_endpoint": "/api/generated-scripts/site-crawlers/{crawler_id}/payloads",
-            "completion_endpoint": "/api/generated-scripts/automation-requests/{request_id}/complete",
-            "cursor_advancement_endpoint": (
-                "/api/generated-scripts/site-crawlers/schedule-requests/{request_id}/advance-cursor"
-            ),
+            "cursor_advancement_endpoint": "/api/generated-scripts/site-crawlers/{crawler_id}/advance-schedule-cursor",
             "payload_kind": storage_contract.get("payload_kind"),
             "single_primary_payload": storage_contract.get("single_primary_payload") is True,
         },
@@ -1545,23 +1161,10 @@ def _schedule_worker_execution_plan(
 
 def _site_crawler_schedule_worker_blockers(
     *,
-    request: GeneratedCrawlerAutomationRequest,
-    crawler: GeneratedSiteCrawler | None,
-    run: GeneratedScriptRun | None,
+    crawler: GeneratedSiteCrawler,
+    now: datetime,
 ) -> list[str]:
     blockers: list[str] = []
-    if getattr(request, "automation_kind", None) != "schedule":
-        blockers.append("request_not_schedule_kind")
-    if getattr(request, "automation_status", None) != "site_crawler_schedule_due":
-        blockers.append("request_not_site_crawler_schedule_due")
-    if getattr(request, "request_status", None) != "pending":
-        blockers.append("request_not_pending")
-    request_crawler_id = _schedule_request_crawler_id(request)
-    if request_crawler_id is None:
-        blockers.append("missing_site_crawler_id")
-    if crawler is None:
-        blockers.append("site_crawler_not_found")
-        return blockers
     if getattr(crawler, "status", None) != "active":
         blockers.append("site_crawler_not_active")
     if getattr(crawler, "schedule_status", None) != "active":
@@ -1570,23 +1173,14 @@ def _site_crawler_schedule_worker_blockers(
         blockers.append("site_crawler_not_approved")
     if not _has_complete_single_payload_storage_contract(getattr(crawler, "storage_policy_json", None)):
         blockers.append("missing_single_payload_storage_contract")
-    request_script_id = _optional_int_or_none(getattr(request, "script_id", None))
-    crawler_script_id = _optional_int_or_none(getattr(crawler, "script_id", None))
-    if request_script_id != crawler_script_id:
-        blockers.append("request_script_mismatch")
-    request_latest_run_id = _optional_int_or_none(getattr(request, "latest_run_id", None))
     crawler_latest_run_id = _optional_int_or_none(getattr(crawler, "latest_run_id", None))
     if crawler_latest_run_id is None:
         blockers.append("missing_latest_generated_run")
-    elif request_latest_run_id is not None and request_latest_run_id != crawler_latest_run_id:
-        blockers.append("request_latest_run_mismatch")
-    if run is not None and _optional_int_or_none(getattr(run, "script_id", None)) != crawler_script_id:
-        blockers.append("latest_generated_run_script_mismatch")
-    request_due_at = _schedule_request_due_at(request)
-    if request_due_at is None:
-        blockers.append("missing_request_due_window")
-    elif not _datetime_equal(getattr(crawler, "next_due_at", None), request_due_at):
-        blockers.append("crawler_due_window_changed")
+    next_due_at = getattr(crawler, "next_due_at", None)
+    if next_due_at is None:
+        blockers.append("missing_next_due_at")
+    elif _normalize_datetime(next_due_at) > now:
+        blockers.append("site_crawler_not_due")
     if _schedule_interval_hours(getattr(crawler, "schedule_json", None)) is None:
         blockers.append("unsupported_schedule_interval")
     return blockers
@@ -1608,86 +1202,23 @@ def _safe_storage_contract_summary(value: object) -> dict[str, object]:
     }
 
 
-def _schedule_request_crawler_id(request: GeneratedCrawlerAutomationRequest) -> int | None:
-    request_json = getattr(request, "request_json", None)
-    if not isinstance(request_json, dict):
-        return None
-    crawler = request_json.get("crawler")
-    if not isinstance(crawler, dict):
-        return None
-    try:
-        return _optional_positive_int(crawler.get("id"), field_name="request_json.crawler.id")
-    except ValueError:
-        return None
-
-
-def _schedule_request_due_at(request: GeneratedCrawlerAutomationRequest) -> datetime | None:
-    request_json = getattr(request, "request_json", None)
-    if not isinstance(request_json, dict):
-        return None
-    crawler = request_json.get("crawler")
-    if isinstance(crawler, dict):
-        parsed = _parse_iso_datetime(crawler.get("next_due_at"))
-        if parsed is not None:
-            return parsed
-    return _parse_iso_datetime(request_json.get("next_due_at"))
-
-
-def _schedule_request_completion_status(request: GeneratedCrawlerAutomationRequest) -> str | None:
-    completion_status = getattr(request, "completion_status", None)
-    if completion_status in {"completed", "failed"}:
-        return completion_status
-    return None
-
-
-def _schedule_cursor_advancement_metadata(request: GeneratedCrawlerAutomationRequest) -> dict[str, object] | None:
-    completion_json = getattr(request, "completion_json", None)
-    if not isinstance(completion_json, dict):
-        return None
-    advancement = completion_json.get("schedule_cursor_advancement")
-    if not isinstance(advancement, dict):
-        return None
-    if advancement.get("profile") != GENERATED_SITE_CRAWLER_SCHEDULE_CURSOR_ADVANCEMENT_PROFILE:
-        return None
-    return advancement
-
-
 def _schedule_cursor_advancement_blockers(
     *,
     crawler: GeneratedSiteCrawler,
-    request: GeneratedCrawlerAutomationRequest,
     completion_status: str | None,
     previous_next_due_at: datetime | None,
 ) -> list[str]:
     blockers: list[str] = []
-    if getattr(request, "automation_kind", None) != "schedule":
-        blockers.append("request_not_schedule_kind")
-    request_status = getattr(request, "request_status", None)
-    if request_status not in {"completed", "failed"}:
-        blockers.append("request_not_terminal")
     if completion_status not in {"completed", "failed"}:
         blockers.append("missing_completion_status")
-    elif request_status in {"completed", "failed"} and completion_status != request_status:
-        blockers.append("request_completion_status_mismatch")
     if previous_next_due_at is None:
-        blockers.append("missing_request_due_window")
+        blockers.append("missing_next_due_at")
     if getattr(crawler, "status", None) != "active":
         blockers.append("site_crawler_not_active")
     if getattr(crawler, "schedule_status", None) != "active":
         blockers.append("site_crawler_schedule_not_active")
     if getattr(crawler, "review_status", None) != "approved":
         blockers.append("site_crawler_not_approved")
-    if _optional_int_or_none(getattr(request, "script_id", None)) != _optional_int_or_none(
-        getattr(crawler, "script_id", None)
-    ):
-        blockers.append("request_script_mismatch")
-    request_latest_run_id = _optional_int_or_none(getattr(request, "latest_run_id", None))
-    crawler_latest_run_id = _optional_int_or_none(getattr(crawler, "latest_run_id", None))
-    if request_latest_run_id is not None and request_latest_run_id != crawler_latest_run_id:
-        blockers.append("request_latest_run_mismatch")
-    current_next_due_at = getattr(crawler, "next_due_at", None)
-    if previous_next_due_at is not None and not _datetime_equal(current_next_due_at, previous_next_due_at):
-        blockers.append("crawler_due_window_changed")
     if _schedule_interval_hours(getattr(crawler, "schedule_json", None)) is None:
         blockers.append("unsupported_schedule_interval")
     return blockers
@@ -1729,41 +1260,9 @@ def _schedule_cursor_policy(schedule: object, completion_status: object) -> dict
         "completion_status": completion_status,
         "missed_run_policy": _schedule_missed_run_policy(schedule),
         "advances_next_due_at": True,
-        "requires_terminal_request": True,
-        "requires_due_window_match": True,
+        "requires_terminal_status": True,
         "launches_crawler": False,
     }
-
-
-def _completion_json_with_schedule_cursor_advancement(
-    *,
-    request: GeneratedCrawlerAutomationRequest,
-    crawler: GeneratedSiteCrawler,
-    previous_next_due_at: datetime,
-    next_due_at: datetime,
-    advanced_at: datetime,
-    completed_at: datetime,
-    completion_status: str,
-) -> dict[str, object]:
-    completion_json = getattr(request, "completion_json", None)
-    result = dict(completion_json) if isinstance(completion_json, dict) else {}
-    result["schedule_cursor_advancement"] = {
-        "profile": GENERATED_SITE_CRAWLER_SCHEDULE_CURSOR_ADVANCEMENT_PROFILE,
-        "advanced_at": advanced_at.isoformat(),
-        "completed_at": completed_at.isoformat(),
-        "completion_status": completion_status,
-        "site_crawler_id": getattr(crawler, "id", None),
-        "request_id": getattr(request, "id", None),
-        "run_key": getattr(request, "run_key", None),
-        "previous_next_due_at": previous_next_due_at.isoformat(),
-        "next_due_at": next_due_at.isoformat(),
-        "cursor_policy": _schedule_cursor_policy(getattr(crawler, "schedule_json", None), completion_status),
-        "execution_policy": {
-            "launch_crawler": False,
-            "advances_next_due_at": True,
-        },
-    }
-    return result
 
 
 def _schedule_interval_hours(schedule: object) -> int | None:
@@ -1779,13 +1278,18 @@ def _schedule_failure_retry_minutes(schedule: object) -> int | None:
     if not isinstance(schedule, dict):
         return None
     value = schedule.get("failure_retry_minutes")
-    if value is None:
-        value = schedule.get("failure_retry_after_minutes")
     if value in (None, ""):
         return None
     if isinstance(value, bool) or not isinstance(value, int) or value < 1:
         return None
     return value
+
+
+def _schedule_completion_status(value: object) -> str:
+    text = _required_text(value, field_name="completion_status", max_length=32)
+    if text not in {"completed", "failed"}:
+        raise ValueError("completion_status must be completed or failed")
+    return text
 
 
 def _schedule_missed_run_policy(schedule: object) -> str:
@@ -2712,10 +2216,6 @@ def _required_text(value: object, *, field_name: str, max_length: int = 120) -> 
     return text
 
 
-def _required_worker_id(value: object) -> str:
-    return _required_text(value, field_name="worker_id", max_length=120)
-
-
 def _optional_text(value: object, *, field_name: str, max_length: int) -> str | None:
     if value in (None, ""):
         return None
@@ -2734,12 +2234,6 @@ def _optional_positive_int(value: object, *, field_name: str) -> int | None:
     if value in (None, ""):
         return None
     return _required_positive_int(value, field_name=field_name)
-
-
-def _non_negative_int(value: object) -> int:
-    if isinstance(value, int) and not isinstance(value, bool) and value >= 0:
-        return value
-    return 0
 
 
 def _ratio(value: object, *, field_name: str) -> float:

@@ -1,7 +1,6 @@
 from __future__ import annotations
 
 from collections import Counter
-from datetime import UTC, datetime
 from typing import Callable
 
 from sqlalchemy import func
@@ -12,7 +11,6 @@ from webarchiver.application.frontier import FrontierRunner
 from webarchiver.db.models import (
     CrawlerScript,
     DomainRoutePackage,
-    FrontierReadyQueue,
     GetCapture,
     PostCapture,
     ScriptTrial,
@@ -49,7 +47,6 @@ def _compute_readiness_summary(
 ) -> dict[str, object]:
     required_check_names = (
         "scheduler_projection_available",
-        "scheduler_domain_budget_visible",
         "governance_trial_surface_available",
         "governance_active_selection_visible",
         "route_package_selection_visible",
@@ -63,7 +60,6 @@ def _compute_readiness_summary(
 
     critical_missing_messages = {
         "scheduler_projection_available": "frontier projection is unavailable",
-        "scheduler_domain_budget_visible": "domain cooldown state is not visible",
         "governance_trial_surface_available": "trial evidence is not visible",
         "governance_active_selection_visible": "active script selection is not visible",
         "route_package_selection_visible": "route package selection is not visible",
@@ -102,7 +98,6 @@ def _compute_readiness_summary(
 
     ready_reasons = [
         "frontier projection is available",
-        "domain cooldown state is visible",
         "trial evidence is visible",
         "active scripts are visible through stable governance state",
         "route package selection is visible",
@@ -171,43 +166,13 @@ def _build_search_readiness(db: Session) -> dict[str, object]:
     }
 
 
-def _stale_claimed_ready_queue_count(db: Session, *, now: datetime) -> int:
-    try:
-        rows = (
-            db.query(FrontierReadyQueue)
-            .filter(FrontierReadyQueue.crawl_status == "claimed")
-            .limit(1000)
-            .all()
-        )
-    except Exception:
-        return 0
-    stale_count = 0
-    for row in rows:
-        claim = getattr(row, "row_key_json", None)
-        claim = claim.get("claim") if isinstance(claim, dict) else None
-        claim_expires_at = claim.get("claim_expires_at") if isinstance(claim, dict) else None
-        if isinstance(claim_expires_at, str):
-            try:
-                claim_expires_at = datetime.fromisoformat(claim_expires_at)
-            except ValueError:
-                claim_expires_at = None
-        if isinstance(claim_expires_at, datetime):
-            if claim_expires_at.tzinfo is None:
-                claim_expires_at = claim_expires_at.replace(tzinfo=UTC)
-            if claim_expires_at <= now:
-                stale_count += 1
-    return stale_count
-
-
 def build_readiness_snapshot(db: Session, *, settings: Settings | None = None) -> dict[str, object]:
     settings = settings or get_settings()
     projected_items = FrontierRunner().project_frontier(db, limit=500, include_suppressed=True)
     ai_provider = build_ai_provider_status()
-    now = datetime.now(UTC)
 
     scheduler_status_counts = {status: 0 for status in _SCHEDULER_STATUSES}
     suppression_counts: Counter[str] = Counter({hint: 0 for hint in _SUPPRESSION_HINTS})
-    active_cooldown_domains: set[int] = set()
 
     for item in projected_items:
         if item.status in scheduler_status_counts:
@@ -217,20 +182,12 @@ def build_readiness_snapshot(db: Session, *, settings: Settings | None = None) -
         if suppression_hint is not None:
             suppression_counts[suppression_hint] += 1
 
-        if not item.eligible_by_domain and item.next_eligible_at is not None:
-            domain_id = getattr(item.apex_domain, "id", None)
-            active_cooldown_domains.add(id(item.apex_domain) if domain_id is None else domain_id)
-
-    stale_claimed_claim_count = _stale_claimed_ready_queue_count(db, now=now)
-
     scheduler = {
         "frontier_item_count": len(projected_items),
         "status_counts": scheduler_status_counts,
         "suppression_counts": dict(suppression_counts),
-        "cooldown_domain_count": len(active_cooldown_domains),
-        "stale_claimed_claim_count": stale_claimed_claim_count,
         "projection_available": True,
-        "domain_budget_visible": True,
+        "durable_queue_enabled": False,
     }
 
     script_rows = db.query(CrawlerScript).order_by(CrawlerScript.id.asc()).all()
@@ -306,7 +263,6 @@ def build_readiness_snapshot(db: Session, *, settings: Settings | None = None) -
     search = _build_search_readiness(db)
     checks = {
         "scheduler_projection_available": scheduler["projection_available"],
-        "scheduler_domain_budget_visible": scheduler["domain_budget_visible"],
         "governance_trial_surface_available": governance["trial_surface_available"],
         "governance_active_selection_visible": governance["active_selection_visible"],
         "route_package_selection_visible": governance["route_package_selection_visible"],

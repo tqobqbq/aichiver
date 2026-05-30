@@ -29,12 +29,9 @@ def test_architecture_describes_platform_kernel_and_script_packages() -> None:
     assert "template generation injects default capability_policy" in architecture
     assert "capability_policy must be allowed" in architecture
     assert "allowed generated-script transport" in architecture
-    assert "frontier_decision_audits" in architecture
-    assert "run-next decision audit" in architecture
-    assert "frontier_leases" in architecture
-    assert "synchronous claim lifecycle" in architecture
-    assert "manual claim expiry" in architecture
-    assert "claim_expired" in architecture
+    assert "运行时候选投影" in architecture
+    assert "frontier_attempts.result_json.frontier_decision_audit" in architecture
+    assert "执行控制表" in architecture
 
 
 def test_security_describes_trial_to_trusted_generated_packages() -> None:

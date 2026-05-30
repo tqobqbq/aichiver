@@ -130,18 +130,18 @@ def _bounded_surrounding_text(before_text: str, anchor_text: str | None, after_t
     if remaining <= 0:
         return anchor[:MAX_SURROUNDING_TEXT_LENGTH]
 
-    before_budget = remaining // 2
-    after_budget = remaining - before_budget
+    before_chars = remaining // 2
+    after_chars = remaining - before_chars
 
-    before_slice = before[-before_budget:]
-    after_slice = after[:after_budget]
+    before_slice = before[-before_chars:]
+    after_slice = after[:after_chars]
 
-    if len(before_slice) < before_budget:
-        extra = before_budget - len(before_slice)
-        after_slice = after[: min(len(after), after_budget + extra)]
-    elif len(after_slice) < after_budget:
-        extra = after_budget - len(after_slice)
-        before_slice = before[-min(len(before), before_budget + extra) :]
+    if len(before_slice) < before_chars:
+        extra = before_chars - len(before_slice)
+        after_slice = after[: min(len(after), after_chars + extra)]
+    elif len(after_slice) < after_chars:
+        extra = after_chars - len(after_slice)
+        before_slice = before[-min(len(before), before_chars + extra) :]
 
     return _normalize_whitespace(" ".join(part for part in [before_slice, anchor, after_slice] if part))[:MAX_SURROUNDING_TEXT_LENGTH].rstrip()
 

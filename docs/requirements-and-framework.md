@@ -151,25 +151,24 @@ route package trial 写入通过隔离 trial schema 承载；晋升后的脚本�
 
 当前边界：
 
-- urls 表保留 URL 身份与最新抓取摘要；apex_domains 表保留域名健康、冷却和预算状态；topic frontier 的调度状态进入 `topic_frontier_states`。
 - `urls` 表保留 URL 身份与最新抓取摘要：规范化 URL、首次/最近发现时间、最近尝试、最近成功、最近 capture、最近 HTTP/error 和连续失败数。
-- `apex_domains` 表保留域名健康、冷却和预算的兼容摘要：域名状态、成功/失败计数、crawl count、cooldown。
-- `host_budget_states` 表保存调度层的 host/domain 预算状态：host key、状态、冷却、近期成功/失败、crawl count、in-flight、allowed concurrency、latency/yield 扩展字段和最近策略更新来源。
-- `topic_frontier_states` 保存单 topic frontier 的持久调度状态：发现深度、来源、当前 crawl status、优先级、topic score、不确定性、抑制原因、retry/revisit 时间和 selection/success/failure 计数。
+- `apex_domains` 表保留域名身份和健康摘要：域名状态、成功/失败计数、crawl count 和人工备注。
+- `topic_frontier_states` 保存单 topic frontier 的持久评分状态：发现深度、来源、当前 crawl status、优先级、topic score、不确定性、抑制原因、selection/success/failure 计数和 compact metadata。
+- `frontier_attempts` 保存一次 URL 被选择、执行、反馈和学习的事实记录；bounded decision audit 内嵌在 `result_json`。
 
-`topic_frontier_states` 不是执行队列表。运行时由 `FrontierRunner.project_frontier()` 从 URL、域名和 frontier state 计算当前投影，再由 `sync_frontier_ready_queue()` 物化到 `frontier_ready_queue`；`run_next()` 只从 ready queue claim 后执行，不再保留 runtime projection fallback 执行分支。执行证据收敛到 `frontier_attempts`、`frontier_result_commits` 和 ready queue claim metadata；旧 `frontier_leases` / `frontier_decision_audits` 是已删除表名，不是队列真相，也不是新 schema 目标。对外证据读取从 `frontier_attempts.result_json.frontier_decision_audit` 和 `frontier_ready_queue.row_key_json.claim` 派生，不恢复旧 fake-row 形状。
+`topic_frontier_states` 不是执行队列表。运行时由 `FrontierRunner.project_frontier()` 从 URL、域名和 frontier state 计算当前投影；`run_next()` 直接执行选中的 runtime projection item。等待、公平性、分组、短期 pacing 和 worker 协调都不落盘，必要时从当前行和 recent attempts 重新计算。
 
 下一阶段需要补齐：
 
 - `crawl_job`：一次 crawl 运行、主题任务、策略批次或持续会话
 - `frontier_attempt`：一次 URL 被选择、执行、反馈和学习的事实记录
-- `host_budget_states` 后续增强：从当前最小预算状态继续升级到自适应 host pacing、并发控制、latency/yield 学习和恢复策略
+- runtime pacing：以进程内状态和 recent attempts 派生，不创建持久控制表
 - `frontier_learning_event`：自动学习、人工审查、再次审查、参数生效和评分版本变化的追加式事件
 
 基本原则：
 
 - 让脚本发现新 URL 并写入 `urls` 表
-- 平台调度层负责通用冷却、重试、重访、抑制和公平性
+- 平台调度层负责通用重试、重访、抑制和公平性，但短期执行控制保留在内存中
 - 领域特定抓取策略仍然留在 trusted package 中
 - 平台调度层提供共享宿主级策略，而不是接管全部领域策略
 - 低风险的调度学习、scorer 参数和优先级调整可以自动生效，但必须记录未审查状态，后续允许追加审查

@@ -46,7 +46,6 @@ def test_frontier_trace_returns_runtime_projection_items() -> None:
                 "status": "retry",
                 "attempt_count": 2,
                 "reason": "content,retry-candidate",
-                "next_eligible_at": None,
             }
         ]
     }

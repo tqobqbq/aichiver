@@ -71,56 +71,6 @@ def domain_policy_suppression(apex_domain: Any) -> str | None:
     return None
 
 
-def eligible_by_domain(
-    *,
-    domain_policy_suppression: str | None,
-    over_quota: bool,
-    cooldown_until: datetime | None,
-    now: datetime,
-) -> bool:
-    return domain_policy_suppression is None and not over_quota and (cooldown_until is None or cooldown_until <= now)
-
-
-def domain_next_eligible_at(
-    *,
-    cooldown_until: datetime | None,
-    over_quota: bool,
-    oldest_attempt_in_window: datetime | None,
-    now: datetime,
-    domain_quota_window: timedelta,
-) -> datetime | None:
-    if not over_quota and (cooldown_until is None or cooldown_until <= now):
-        return None
-    candidates: list[datetime] = []
-    if cooldown_until is not None and cooldown_until > now:
-        candidates.append(cooldown_until)
-    if over_quota and oldest_attempt_in_window is not None:
-        candidates.append(oldest_attempt_in_window + domain_quota_window)
-    return max(candidates) if candidates else None
-
-
-def frontier_next_eligible_at(
-    state: Any | None,
-    *,
-    now: datetime,
-) -> datetime | None:
-    if state is None:
-        return None
-    compact_next_eligible = getattr(state, "next_eligible_at", None)
-    if compact_next_eligible is not None and compact_next_eligible > now:
-        return compact_next_eligible
-    if state.crawl_status == "retry" and state.retry_after is not None and state.retry_after > now:
-        return state.retry_after
-    if state.crawl_status == "revisit" and state.revisit_after is not None and state.revisit_after > now:
-        return state.revisit_after
-    return None
-
-
-def later_next_eligible_at(*candidates: datetime | None) -> datetime | None:
-    concrete_candidates = tuple(candidate for candidate in candidates if candidate is not None)
-    return max(concrete_candidates) if concrete_candidates else None
-
-
 def hard_suppression(
     *,
     domain_policy_suppression: str | None,
@@ -158,14 +108,14 @@ def final_projected_status(
     frontier_state: Any | None,
     hard_suppression: str | None,
     hints: PathHeuristicHints,
-    frontier_next_eligible_at: datetime | None,
+    frontier_wait_until: datetime | None,
     robots_next_eligible: object | None,
 ) -> str:
     status = base_status
     if frontier_state is not None and hard_suppression is None and hints.suppression_hint is None:
         status = frontier_state.crawl_status
     if (
-        (frontier_next_eligible_at is not None or robots_next_eligible is not None)
+        (frontier_wait_until is not None or robots_next_eligible is not None)
         and hard_suppression is None
         and hints.suppression_hint is None
     ):

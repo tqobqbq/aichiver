@@ -11,7 +11,6 @@ from webarchiver.parsing.page_classifier import classify_page
 _TRANSIENT_HTTP_STATUSES = {408, 425, 429, 500, 502, 503, 504}
 _TERMINAL_HTTP_STATUSES = {400, 401, 403, 404, 405, 410, 451}
 TRIAL_QUOTA_BLOCKED_ERROR_KIND = "blocked_trial_quota"
-_TRIAL_QUOTA_BLOCKED_ERROR_PREFIX = f"{TRIAL_QUOTA_BLOCKED_ERROR_KIND}:"
 _SEARCH_QUERY_KEYS = {"q", "query", "search", "s", "term"}
 _PAGINATION_QUERY_KEYS = {"page", "p", "offset"}
 _QUERY_TRAP_TOTAL_VALUE_THRESHOLD = 8
@@ -68,19 +67,12 @@ __all__ = [
     "is_retry_candidate",
     "is_revisit_candidate",
     "is_trial_quota_blocked_candidate",
-    "trial_quota_blocked_error_kind",
 ]
-
-
-def trial_quota_blocked_error_kind(blocked_url_id: int) -> str:
-    return f"{_TRIAL_QUOTA_BLOCKED_ERROR_PREFIX}{blocked_url_id}"
 
 
 def is_trial_quota_blocked_candidate(latest_state: LatestUrlState | None) -> bool:
     state = latest_state or LatestUrlState()
-    return state.last_error_kind == TRIAL_QUOTA_BLOCKED_ERROR_KIND or (
-        state.last_error_kind is not None and state.last_error_kind.startswith(_TRIAL_QUOTA_BLOCKED_ERROR_PREFIX)
-    )
+    return state.last_error_kind == TRIAL_QUOTA_BLOCKED_ERROR_KIND
 
 
 def is_new_candidate(latest_state: LatestUrlState | None) -> bool:

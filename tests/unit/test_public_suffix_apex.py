@@ -1,12 +1,12 @@
 """Tests for public-suffix-aware URL identity helpers.
 
-The frontier's host-budget aggregation depends on grouping URLs by their
-*registered* (eTLD+1 or eTLD+private suffix) domain. Splitting hostnames on
-``.split('.')[-2:]`` collapses every ``*.co.uk`` site into one bucket and
-every ``*.github.io`` project into another, which destroys per-tenant
-fairness once the crawler grows beyond a single TLD. These tests pin the
-public-suffix-aware semantics that ``webarchiver.scheduler.domain_identity.extract_apex_domain``
-and ``webarchiver.scheduler.url_identity.registered_domain`` must hold.
+The frontier groups URLs by their registered domain when projecting candidates.
+Splitting hostnames on ``.split('.')[-2:]`` collapses every ``*.co.uk`` site
+into one bucket and every ``*.github.io`` project into another, which destroys
+per-tenant grouping once the crawler grows beyond a single TLD. These tests pin
+the public-suffix-aware semantics that
+``webarchiver.scheduler.domain_identity.extract_apex_domain`` and
+``webarchiver.scheduler.url_identity.registered_domain`` must hold.
 """
 
 from __future__ import annotations
@@ -116,14 +116,14 @@ def test_public_suffix_identity_profile_exposes_private_suffix_contract_without_
     assert result["extractor"] in {"tldextract", "bare-hostname-fallback"}
     assert result["apex_storage_contract"] == "apex_domains.apex_hostname=eTLD_plus_one_or_private_suffix_owner"
     assert result["full_domain_storage_contract"] == "full_domains.subdomain=labels_above_apex_or_null"
-    assert result["host_budget_contract"] == "host_budget_and_frontier_grouping_use_apex_domain"
+    assert result["frontier_grouping_contract"] == "frontier_grouping_uses_apex_domain"
     assert result["sample_limit"] == 3
     assert result["limitations"] == [
         "read_only_identity_profile",
         "not_psl_snapshot_pin",
         "not_psl_update_checker",
         "not_domain_backfill_migration",
-        "not_runtime_budget_mutation",
+        "not_runtime_scheduling_mutation",
         "raw_urls_not_returned",
     ]
     assert result["sample_profiles"] == [

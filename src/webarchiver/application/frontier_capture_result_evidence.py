@@ -76,7 +76,7 @@ def discovery_fanout_summary(
         "limitations": [
             "count_only",
             "not_spam_classifier",
-            "not_durable_request_queue",
+            "not_execution_control_state",
         ],
     }
 

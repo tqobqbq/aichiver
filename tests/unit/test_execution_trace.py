@@ -46,7 +46,6 @@ def test_frontier_trace_leaves_source_capture_unknown_in_runtime_projection() ->
                 "status": "queued",
                 "attempt_count": 0,
                 "reason": "content,new-candidate",
-                "next_eligible_at": None,
             }
         ]
     }

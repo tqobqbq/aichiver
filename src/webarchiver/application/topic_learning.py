@@ -1,22 +1,18 @@
 from __future__ import annotations
 
 import hashlib
-import re
 from collections import Counter
 from datetime import UTC, datetime
 from typing import Any
-from urllib.parse import urlsplit
 
 from sqlalchemy.orm import Session
 
 from webarchiver.db.enums import TopicPageLabel
 from webarchiver.db.models import (
-    BranchYieldMetric,
     FrontierAttempt,
     FrontierLearningEvent,
     TopicFrontierState,
     TopicLearningRun,
-    TopicLinkObservation,
     TopicPageLabelRecord,
     TopicScorerVersion,
     Url,
@@ -355,121 +351,6 @@ class TopicLearningService:
         )
         db.commit()
         return self._serialize_scorer_version(scorer)
-
-    def list_branch_yield_metrics(self, db: Session, *, limit: int = 50) -> list[dict[str, object]]:
-        rows = db.query(BranchYieldMetric).order_by(BranchYieldMetric.yield_score.desc()).limit(limit).all()
-        return [self._serialize_branch_yield_metric(row) for row in rows]
-
-    def recompute_branch_yield_metrics(
-        self,
-        db: Session,
-        *,
-        observations: list[TopicLinkObservation] | None = None,
-        labels_by_url_id: dict[int, str | TopicPageLabel] | None = None,
-        scorer_version: str | None = None,
-    ) -> dict[str, object]:
-        scorer_version = scorer_version or self._active_topic_scorer_version(db)
-        if observations is None:
-            observations = self._topic_link_observations_for_scorer(db, scorer_version=scorer_version)
-        else:
-            observations = [
-                observation
-                for observation in observations
-                if self._observation_scorer_version(observation) == scorer_version
-            ]
-        if labels_by_url_id is None:
-            labels_by_url_id = self._labels_by_url_id(db, observations)
-
-        groups: dict[tuple[str, str], dict[str, object]] = {}
-        for observation in observations:
-            target_parts = urlsplit(observation.target_url)
-            host_key = target_parts.netloc.lower()
-            path_signature = self._path_signature(target_parts.path)
-            score = self._observation_hit_score(observation)
-            label = self._label_value(labels_by_url_id.get(observation.target_url_id or -1))
-
-            scope_specs = [
-                (
-                    "source_url",
-                    str(observation.source_url_id) if observation.source_url_id is not None else observation.source_url,
-                    {
-                        "source_url_id": observation.source_url_id,
-                    },
-                )
-            ]
-            if host_key:
-                scope_specs.append(
-                    (
-                        "host",
-                        host_key,
-                        {
-                            "host_key": host_key,
-                        },
-                    )
-                )
-                scope_specs.append(
-                    (
-                        "path_signature",
-                        path_signature,
-                        {
-                            "path_signature": path_signature,
-                        },
-                    )
-                )
-            for scope_type, scope_key, attrs in scope_specs:
-                group = groups.setdefault(
-                    (scope_type, scope_key),
-                    {
-                        "scope_type": scope_type,
-                        "scope_key": scope_key,
-                        "source_url_id": attrs.get("source_url_id"),
-                        "host_key": attrs.get("host_key"),
-                        "path_signature": attrs.get("path_signature"),
-                        "scores": [],
-                        "labels": Counter(),
-                        "last_observed_at": None,
-                    },
-                )
-                group["scores"].append(score)
-                group["labels"][label] += 1
-                observed_at = getattr(observation, "created_at", None)
-                if observed_at and (
-                    group["last_observed_at"] is None or observed_at > group["last_observed_at"]
-                ):
-                    group["last_observed_at"] = observed_at
-
-        existing_metrics = self._existing_branch_metrics(db, scorer_version)
-        for key, group in groups.items():
-            metric = existing_metrics.get(key)
-            if metric is None:
-                metric = BranchYieldMetric()
-                db.add(metric)
-            self._apply_branch_metric_values(metric, group, scorer_version=scorer_version)
-
-        db.add(
-            self._event(
-                "branch_yield_metrics_updated",
-                scorer_version=scorer_version,
-                effective_at=datetime.now(UTC),
-                evidence_json={"metric_count": len(groups)},
-            )
-        )
-        db.commit()
-        return {"metric_count": len(groups), "scorer_version": scorer_version}
-
-    def _topic_link_observations_for_scorer(
-        self,
-        db: Session,
-        *,
-        scorer_version: str,
-    ) -> list[TopicLinkObservation]:
-        return (
-            db.query(TopicLinkObservation)
-            .filter(TopicLinkObservation.score_json["scorer_version"].as_string() == scorer_version)
-            .order_by(TopicLinkObservation.created_at.desc(), TopicLinkObservation.id.desc())
-            .limit(1000)
-            .all()
-        )
 
     def _active_topic_scorer_version(self, db: Session) -> str:
         row = self._active_topic_scorer(db)
@@ -813,7 +694,7 @@ class TopicLearningService:
             }
         if example_count >= self.minimum_examples and labels_since_active >= self.minimum_examples:
             return {
-                "action": "recompute_branch_yield",
+                "action": "review_recent_labels",
                 "reason": "new_labels_without_calibration_drift",
                 "auto_activate": False,
             }
@@ -1264,87 +1145,6 @@ class TopicLearningService:
             "metadata": scorer.metadata_json or {},
         }
 
-    def _scorer_promotion_candidate_profile(
-        self,
-        scorer: TopicScorerVersion,
-        *,
-        branch_metrics: list[BranchYieldMetric],
-    ) -> dict[str, object]:
-        evaluation_report = scorer.evaluation_report_json if isinstance(scorer.evaluation_report_json, dict) else {}
-        activation_decision = evaluation_report.get("activation_decision")
-        if not isinstance(activation_decision, dict):
-            activation_decision = {}
-        parameter_drift = evaluation_report.get("parameter_drift")
-        parameter_drift_too_large = (
-            bool(parameter_drift.get("too_large"))
-            if isinstance(parameter_drift, dict) and "too_large" in parameter_drift
-            else isinstance(parameter_drift, dict) and self._parameter_drift_too_large(parameter_drift)
-        )
-        false_positive_regression = bool(evaluation_report.get("false_positive_regression"))
-        false_positive_count = int(
-            evaluation_report.get("candidate_false_positive_count")
-            or evaluation_report.get("false_positive_count")
-            or 0
-        )
-        branch_selected_count = sum(max(int(getattr(metric, "selected_count", 0) or 0), 0) for metric in branch_metrics)
-        positive_branch_metric_count = 0
-        low_yield_branch_metric_count = 0
-        yield_scores: list[int] = []
-        for metric in branch_metrics:
-            yield_score = int(getattr(metric, "yield_score", 0) or 0)
-            yield_scores.append(yield_score)
-            positive_count = int(getattr(metric, "strong_label_count", 0) or 0) + int(
-                getattr(metric, "weak_label_count", 0) or 0
-            )
-            irrelevant_count = int(getattr(metric, "irrelevant_label_count", 0) or 0)
-            if positive_count > irrelevant_count:
-                positive_branch_metric_count += 1
-            if int(getattr(metric, "selected_count", 0) or 0) > 0 and yield_score < 20:
-                low_yield_branch_metric_count += 1
-        risk_flags: list[str] = []
-        if false_positive_regression:
-            risk_flags.append("false_positive_regression")
-        if parameter_drift_too_large:
-            risk_flags.append("parameter_drift_too_large")
-        if low_yield_branch_metric_count:
-            risk_flags.append("low_branch_yield")
-        if not branch_metrics:
-            risk_flags.append("missing_branch_yield")
-        if false_positive_regression or parameter_drift_too_large or low_yield_branch_metric_count:
-            promotion_status = "blocked"
-        elif not branch_metrics:
-            promotion_status = "needs_branch_yield_review"
-        else:
-            promotion_status = "review_candidate"
-        return {
-            "scorer_version": scorer.version,
-            "status": scorer.status,
-            "base_version": scorer.base_version,
-            "activation_decision": {
-                "activated": bool(activation_decision.get("activated")),
-                "reason": activation_decision.get("reason"),
-                "example_count": activation_decision.get("example_count"),
-            },
-            "promotion_status": promotion_status,
-            "risk_flags": risk_flags,
-            "example_count": int(evaluation_report.get("example_count") or 0),
-            "false_positive_count": false_positive_count,
-            "false_positive_regression": false_positive_regression,
-            "parameter_drift_too_large": parameter_drift_too_large,
-            "branch_metric_count": len(branch_metrics),
-            "branch_selected_count": branch_selected_count,
-            "positive_branch_metric_count": positive_branch_metric_count,
-            "low_yield_branch_metric_count": low_yield_branch_metric_count,
-            "average_yield_score": round(sum(yield_scores) / len(yield_scores), 2) if yield_scores else 0.0,
-        }
-
-    def _promotion_status_sort_key(self, promotion_status: str) -> int:
-        return {
-            "review_candidate": 0,
-            "needs_branch_yield_review": 1,
-            "blocked": 2,
-        }.get(promotion_status, 99)
-
     def _frontier_selection_mode(self, *, topic_score: int, uncertainty_score: int) -> str:
         if uncertainty_score >= 70:
             return "uncertainty_exploration"
@@ -1424,19 +1224,6 @@ class TopicLearningService:
         if isinstance(result, dict) and bool(result):
             return True
         return self._frontier_attempt_has_terminal_status(attempt)
-
-    def _branch_yield_metric_has_reward_signal(self, metric: BranchYieldMetric) -> bool:
-        return any(
-            int(getattr(metric, field_name, 0) or 0) > 0
-            for field_name in (
-                "selected_count",
-                "success_count",
-                "failure_count",
-                "strong_label_count",
-                "weak_label_count",
-                "irrelevant_label_count",
-            )
-        )
 
     def _latest_frontier_attempts_by_url_id(self, attempts: list[FrontierAttempt]) -> dict[int, FrontierAttempt]:
         attempts_by_url_id: dict[int, FrontierAttempt] = {}
@@ -1632,16 +1419,6 @@ class TopicLearningService:
             return "negative_capture_reward"
         return "reward_missing"
 
-    def _frontier_branch_reward_summary(self, metrics: list[BranchYieldMetric]) -> dict[str, object]:
-        yield_scores = [int(getattr(metric, "yield_score", 0) or 0) for metric in metrics]
-        return {
-            "metric_count": len(metrics),
-            "selected_count": sum(max(0, int(getattr(metric, "selected_count", 0) or 0)) for metric in metrics),
-            "positive_metric_count": sum(1 for score in yield_scores if score >= 50),
-            "low_yield_metric_count": sum(1 for score in yield_scores if score < 30),
-            "average_yield_score": round(sum(yield_scores) / len(yield_scores), 2) if yield_scores else 0.0,
-        }
-
     def _audit_behavior_policy_id(self, audit: object) -> str | None:
         for payload in (getattr(audit, "decision_json", None), getattr(audit, "result_json", None)):
             if not isinstance(payload, dict):
@@ -1686,58 +1463,6 @@ class TopicLearningService:
                     if key in nested:
                         return nested[key]
         return None
-
-    def _branch_yield_exploration_summary(self, metrics: list[BranchYieldMetric]) -> dict[str, object]:
-        selected_count = 0
-        low_yield_metric_count = 0
-        positive_metric_count = 0
-        yield_scores: list[int] = []
-        for metric in metrics:
-            metric_selected_count = max(int(getattr(metric, "selected_count", 0) or 0), 0)
-            selected_count += metric_selected_count
-            yield_score = int(getattr(metric, "yield_score", 0) or 0)
-            yield_scores.append(yield_score)
-            positive_count = int(getattr(metric, "strong_label_count", 0) or 0) + int(
-                getattr(metric, "weak_label_count", 0) or 0
-            )
-            irrelevant_count = int(getattr(metric, "irrelevant_label_count", 0) or 0)
-            if positive_count > irrelevant_count:
-                positive_metric_count += 1
-            if metric_selected_count > 0 and yield_score < 20:
-                low_yield_metric_count += 1
-        return {
-            "metric_count": len(metrics),
-            "selected_count": selected_count,
-            "positive_metric_count": positive_metric_count,
-            "low_yield_metric_count": low_yield_metric_count,
-            "average_yield_score": round(sum(yield_scores) / len(yield_scores), 2) if yield_scores else 0.0,
-        }
-
-    def _exploration_policy_adjustment(
-        self,
-        *,
-        exploration_rate: float,
-        target_exploration_rate: float,
-        branch_summary: dict[str, object],
-    ) -> dict[str, object]:
-        low_yield_metric_count = int(branch_summary.get("low_yield_metric_count") or 0)
-        if exploration_rate < target_exploration_rate:
-            status = "increase_exploration"
-            recommended_rate = target_exploration_rate
-        elif exploration_rate > min(target_exploration_rate * 2, 1.0):
-            status = "reduce_exploration"
-            recommended_rate = target_exploration_rate
-        elif low_yield_metric_count:
-            status = "hold_and_review_low_yield_branches"
-            recommended_rate = exploration_rate
-        else:
-            status = "within_target"
-            recommended_rate = exploration_rate
-        return {
-            "status": status,
-            "recommended_exploration_rate": round(recommended_rate, 4),
-            "reason": status,
-        }
 
     def _model_ops_summary(
         self,
@@ -1845,27 +1570,6 @@ class TopicLearningService:
             return "partial"
         return "missing"
 
-    def _serialize_branch_yield_metric(self, metric: BranchYieldMetric) -> dict[str, object]:
-        return {
-            "id": metric.id,
-            "scope_type": metric.scope_type,
-            "scope_key": metric.scope_key,
-            "source_url_id": metric.source_url_id,
-            "host_key": metric.host_key,
-            "path_signature": metric.path_signature,
-            "selected_count": metric.selected_count,
-            "success_count": metric.success_count,
-            "failure_count": metric.failure_count,
-            "strong_label_count": metric.strong_label_count,
-            "weak_label_count": metric.weak_label_count,
-            "irrelevant_label_count": metric.irrelevant_label_count,
-            "average_topic_score": metric.average_topic_score,
-            "yield_score": metric.yield_score,
-            "last_observed_at": metric.last_observed_at.isoformat() if metric.last_observed_at else None,
-            "scorer_version": metric.scorer_version,
-            "metadata": metric.metadata_json or {},
-        }
-
     def _topic_score(self, example: dict[str, object]) -> int:
         features = example.get("features")
         if not isinstance(features, dict):
@@ -1896,89 +1600,10 @@ class TopicLearningService:
             return value.replace(tzinfo=UTC)
         return value.astimezone(UTC)
 
-    def _labels_by_url_id(
-        self,
-        db: Session,
-        observations: list[TopicLinkObservation],
-    ) -> dict[int, str]:
-        target_ids = [observation.target_url_id for observation in observations if observation.target_url_id is not None]
-        if not target_ids:
-            return {}
-        rows = (
-            db.query(TopicPageLabelRecord)
-            .filter(TopicPageLabelRecord.url_id.in_(target_ids))
-            .order_by(TopicPageLabelRecord.created_at.desc(), TopicPageLabelRecord.id.desc())
-            .all()
-        )
-        labels = {}
-        for row in rows:
-            if row.url_id not in labels:
-                labels[row.url_id] = self._label_value(row.label)
-        return labels
-
-    def _existing_branch_metrics(
-        self,
-        db: Session,
-        scorer_version: str,
-    ) -> dict[tuple[str, str], BranchYieldMetric]:
-        rows = db.query(BranchYieldMetric).filter(BranchYieldMetric.scorer_version == scorer_version).all()
-        return {(row.scope_type, row.scope_key): row for row in rows}
-
-    def _apply_branch_metric_values(
-        self,
-        metric: BranchYieldMetric,
-        group: dict[str, object],
-        *,
-        scorer_version: str,
-    ) -> None:
-        labels = group["labels"]
-        strong_count = int(labels[TopicPageLabel.STRONG.value])
-        weak_count = int(labels[TopicPageLabel.WEAK.value])
-        irrelevant_count = int(labels[TopicPageLabel.IRRELEVANT.value])
-        selected_count = len(group["scores"])
-        success_count = strong_count + weak_count
-        failure_count = irrelevant_count
-        scores = group["scores"]
-        average_topic_score = self._average(scores)
-        if selected_count:
-            raw_yield = ((strong_count * 100) + (weak_count * 50) - (irrelevant_count * 100)) / selected_count
-        else:
-            raw_yield = 0
-        yield_score = max(-100, min(100, int(round(raw_yield))))
-        metric.scope_type = str(group["scope_type"])
-        metric.scope_key = str(group["scope_key"])
-        metric.source_url_id = group["source_url_id"]
-        metric.host_key = group["host_key"]
-        metric.path_signature = group["path_signature"]
-        metric.selected_count = selected_count
-        metric.success_count = success_count
-        metric.failure_count = failure_count
-        metric.strong_label_count = strong_count
-        metric.weak_label_count = weak_count
-        metric.irrelevant_label_count = irrelevant_count
-        metric.average_topic_score = average_topic_score
-        metric.yield_score = yield_score
-        metric.last_observed_at = group["last_observed_at"]
-        metric.scorer_version = scorer_version
-        metric.metadata_json = {"source": "topic_learning"}
-
     def _label_value(self, label: str | TopicPageLabel | None) -> str:
         if isinstance(label, TopicPageLabel):
             return label.value
         return str(label or "")
-
-    def _observation_hit_score(self, observation: TopicLinkObservation) -> int:
-        score = observation.score_json if isinstance(observation.score_json, dict) else {}
-        return int(score.get("hit_score") or 0)
-
-    def _observation_scorer_version(self, observation: TopicLinkObservation) -> str | None:
-        score = observation.score_json if isinstance(observation.score_json, dict) else {}
-        raw_version = score.get("scorer_version")
-        return str(raw_version).strip() if raw_version is not None else None
-
-    def _path_signature(self, path: str) -> str:
-        normalized_path = path or "/"
-        return re.sub(r"/\d+(?=/|$)", "/:id", normalized_path)
 
 
 def _bounded_int(value: object, *, minimum: int, maximum: int) -> int:

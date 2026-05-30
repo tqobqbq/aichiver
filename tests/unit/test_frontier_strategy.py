@@ -72,7 +72,6 @@ def test_frontier_strategy_descriptor_includes_evaluation_policy_for_audit() -> 
             "topic_hit_rate",
             "capture_success_rate",
             "mean_selected_priority",
-            "host_budget_block_rate",
             "duplicate_suppression_rate",
             "discovery_hit_rate",
             "mean_discovered_url_count",
@@ -232,8 +231,8 @@ def test_frontier_strategy_descriptor_accepts_queue_policy_from_json() -> None:
         version="single-topic-best-first-v2",
         descriptor_json={
             "queue_policy": {
-                "source": "crawlee.request_queue",
-                "queue_model": "durable_request_queue",
+                "source": "runtime.projection",
+                "queue_model": "projection",
                 "ordering": "fifo",
                 "dedupe_scope": "canonical_url",
                 "max_retries": 5,
@@ -243,8 +242,8 @@ def test_frontier_strategy_descriptor_accepts_queue_policy_from_json() -> None:
     )
 
     assert descriptor.queue_policy == {
-        "source": "crawlee.request_queue",
-        "queue_model": "durable_request_queue",
+        "source": "runtime.projection",
+        "queue_model": "projection",
         "ordering": "fifo",
         "dedupe_scope": "canonical_url",
         "max_retries": 5,

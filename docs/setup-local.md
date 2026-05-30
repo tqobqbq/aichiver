@@ -88,7 +88,7 @@ alembic current   # 应该显示 0099_final_schema (head)
 make local-readiness
 ```
 
-如果 `alembic current` 显示的是压缩前的旧 revision（例如 `0098_add_host_budget_state_adaptive_columns`），
+如果 `alembic current` 显示的是压缩前的旧 revision，
 当前仓库已经不再包含从该 revision 继续升级的历史链；本机环境优先重建库，保留数据时才考虑手工修正 schema 后再 `alembic stamp 0099_final_schema`。
 
 搜索现在是 metadata-only，不依赖内容正文搜索表或 search-vector 列；不需要运行搜索索引重建任务。

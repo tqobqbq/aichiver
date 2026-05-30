@@ -60,7 +60,6 @@ class TestRouteMounts:
         assert "/api/route-packages/{package_id}/trial-runs" in paths
         assert "/api/route-packages/{package_id}/trial-runs/{trial_run_id}/promote" in paths
         assert "/api/route-packages/{package_id}/trial-runs/{trial_run_id}/reject" in paths
-        assert "/api/route-packages/{package_id}/blocked-urls" in paths
         assert "/api/route-packages/reload" in paths
 
         trial_run_methods = set()
@@ -401,37 +400,6 @@ class TestTrialRunEndpoints:
             review_note="bad output",
         )
         mock_get_registry.return_value.reload.assert_called_once_with(mock_db)
-
-    def test_list_blocked_urls_returns_currently_blocked_rows(self):
-        from webarchiver.api.routes_route_packages import list_blocked_urls
-
-        blocked = SimpleNamespace(
-            id=11,
-            package_id=5,
-            trial_run_id=9,
-            url="https://example.com/a",
-            status=SimpleNamespace(value="blocked_trial_quota"),
-            blocked_reason="trial_quota_exhausted",
-            created_at=datetime(2026, 4, 25, 12, 30, 0, tzinfo=UTC),
-        )
-        mock_db = MagicMock()
-        mock_db.query.return_value.filter.return_value.order_by.return_value.all.return_value = [blocked]
-
-        result = list_blocked_urls(package_id=5, db=mock_db)
-
-        assert result == {
-            "items": [
-                {
-                    "id": 11,
-                    "package_id": 5,
-                    "trial_run_id": 9,
-                    "url": "https://example.com/a",
-                    "status": "blocked_trial_quota",
-                    "blocked_reason": "trial_quota_exhausted",
-                    "created_at": "2026-04-25T12:30:00+00:00",
-                }
-            ]
-        }
 
     def test_http_start_trial_run_accepts_missing_body_and_uses_default_limit(self):
         trial = _make_trial_run(max_trial_urls=10)

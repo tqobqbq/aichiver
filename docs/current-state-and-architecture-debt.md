@@ -36,7 +36,7 @@
 
 ### 偏差说明
 
-根级支持模块已收敛到配置和 CLI 入口。域名预算 / cooldown helper 已迁入 `scheduler/domain_budget.py`，script-facing storage helper 已迁入 `storage/shared.py`，readiness snapshot 已迁入 `application/readiness.py`。
+根级支持模块已收敛到配置和 CLI 入口。script-facing storage helper 已迁入 `storage/shared.py`，readiness snapshot 已迁入 `application/readiness.py`。调度短期控制不再作为根级 helper 或持久表存在。
 
 ### 对后续实现的影响
 
@@ -159,46 +159,46 @@
 - 根级 orchestration facade 已删除；旧 Python import alias 不再作为兼容目标。
 - 当前 API 现实以 `src/webarchiver/api/app.py` 为准。
 
-## 6. Frontier 执行证据已收敛到 attempts，旧表名只作为已删除表名
+## 6. Frontier 执行证据已收敛到 runtime projection + attempts
 
 ### 目标结构
 
-Frontier 调度运行证据优先落在 `frontier_attempts`、`frontier_result_commits`、`frontier_worker_leases` 和 `frontier_ready_queue`。不恢复旧的 `frontier_decision_audits`、`frontier_leases`、frontier 冷导出 manifest 表和通知表。
+Frontier 调度运行时从 `urls`、domain rows 和 `topic_frontier_states` 直接投影候选 URL。短期选择、等待、公平性和 worker 协调不落盘；执行事实落在 `frontier_attempts`，decision audit 内嵌在 attempt result JSON。
 
 ### 当前实现
 
+- `FrontierRunner.project_frontier()` 生成 runtime projection；`run_next()` 直接执行选中 projection item
 - `FrontierAttempt.result_json.frontier_decision_audit` 保存 bounded candidate snapshot、selected decision、logged feedback metadata 和 counts
-- `TopicLearningService` 的 ranking / reward / candidate action profiles 从上述嵌入审计读取真实运行证据；不再查询旧 `FrontierDecisionAudit` 行或 fake-session 兼容行
-- `routes_frontier.attempt-decision-evidence` 直接读取 `frontier_attempts.result_json.frontier_decision_audit`；`routes_frontier.ready-queue/claim-markers` 直接从 claimed `frontier_ready_queue.row_key_json.claim` 派生 claim marker 视图
-- readiness 的 stale claimed lease count 已改为从 `frontier_ready_queue.row_key_json.claim.claim_expires_at` 的 bounded claimed-row sample 推导，不再查询旧 `FrontierLease` 行或 fake-session 兼容行
-- `application/frontier_records.py` 已删除；`FrontierDecisionAudit`、`FrontierLease`、`FrontierAttemptColdExportManifest` 和 frontier notification 旧 fake-row 形状都不再保留
-- frontier attempt cold-export / hot-row-delete / full-fidelity restore 的 public API、`FrontierRunner` 方法和 background maintenance ticks 已删除；旧 `frontier_attempt_cold_export_manifests` 名字只作为已删除表名出现在 schema/test 词汇和历史文档里，不再有运行时 helper 或 stub 控制面
-- frontier ready-queue lag / worker-lease liveness notification helpers 对所有 session 都不再查询或写入旧通知队列表；当前 public surface 只保留调度需要的 ready-queue / worker-lease lifecycle 与 bounded profile 计算，不再暴露 lag/liveness Prometheus metrics、alert rules、runbook、webhook 或 notification queue lifecycle
+- `TopicLearningService` 的 ranking / reward / candidate action profiles 从上述嵌入审计读取真实运行证据
+- `routes_frontier.attempt-decision-evidence` 直接读取 `frontier_attempts.result_json.frontier_decision_audit`
+- `application/frontier_records.py` 已删除；旧 fake-row 形状都不再保留
+- frontier attempt cold-export / hot-row-delete / full-fidelity restore 的 public API、`FrontierRunner` 方法和 background maintenance ticks 已删除
+- frontier 观测只保留当前投影、分页投影、run-next、attempt evidence 和 learning events；内部执行控制面不保留
 - capture preservation-event-log public API 和 helper 已删除；旧 `preservation_event_log` 只作为已删除表名出现在 schema/test 词汇和历史文档中。Wayback-like 主线保留 capture list/execute/get/manifest/dependency-index/render 和 payload reuse candidate。用户已明确不要 WARC/WACZ 导出，因此不提供 export.warc、export.wacz 或 WACZ integrity route。
-- search index alert notification、search worker fleet recommendation / target 和 generated site crawler payload-quality notification 的旧 durable queue / ledger 控制面已删除；旧 `search_index_alert_notifications`、`search_index_worker_fleet_recommendations`、`search_index_worker_fleet_targets`、`generated_site_crawler_payload_quality_alert_notifications` 只作为已删除 schema/test 词汇和历史记录保留。
+- search index alert notification、search worker fleet recommendation / target 和 generated site crawler payload-quality notification 的旧控制面已删除；当前运行面不维护内部 notification lifecycle。
 - generated site crawler LSH / similarity verification 控制面已删除；旧 `generated_site_crawler_payload_lsh_bands`、`generated_site_crawler_payload_similarity_verifications` 只作为已删除 schema/test 词汇和历史记录保留。payload writer 仍保存 compact content-signature evidence，但 storage contract 不再保留 `minhash_lsh_index_enabled`、`similarity_storage_skip_enabled` 或 `cross_crawler_similarity_storage_skip_enabled` 旧策略字段。保留 exact signature skip、可选跨 crawler exact signature skip 和字段 digest gate。
-- generated site crawler 的旧 selector repair / patch durable control surface 已删除：不再有 repair-request、candidate-trial、approval、proposal、materialization、patch artifact、promotion 或 rollback endpoints/service methods。site crawler 只保留 registry、schedule request/worker/cursor 与 `record_useful_payload` 直写路径。
-- selector drift 的真实 AI 修复闭环保留在 generated workflow：`max_evaluation_repair_cycles` 调用 `build_evaluation_repair_feedback`，用 compact trial/evaluation evidence 驱动重新生成；不会维护站点 crawler 侧 standalone selector patch ledger。
-- generated crawler automation request 已收敛为 schedule-only lifecycle queue：`POST /site-crawlers/schedule-requests` 写入，`GET /automation-requests` 与 claim/heartbeat/renew/complete/reclaim/retry/requeue 继续服务 schedule worker；通用 schedule/sensor/repair planner、recorder、deployment profile 和 `POST /automation-requests` 已删除。
-- generated AI quota / budget / provider price / billing reconciliation 控制面已删除：`POST /api/generated-scripts` 不再读取 `WEBARCHIVER_AI_TOKEN_QUOTA_*` / `WEBARCHIVER_AI_BUDGET_APPROVAL_*` 环境 gate，workflow 不再记录 removed quota ledger，`GeneratedScriptRunService` 也不再暴露 quota / budget enforcement helper。旧 `generated_ai_call_quota_ledgers`、`generated_ai_budget_approvals`、`generated_ai_provider_price_versions`、`generated_ai_provider_billing_reconciliations` 只作为已删除 schema/test 词汇和历史记录保留。
+- generated site crawler 的旧 selector repair / patch control surface 已删除：不再有 repair-request、candidate-trial、approval、proposal、materialization、patch artifact、promotion 或 rollback endpoints/service methods。site crawler 只保留 registry、due scan/cursor 与 `record_useful_payload` 直写路径。
+- selector drift 的真实 AI 修复闭环保留在 generated workflow：`max_evaluation_repair_cycles` 调用 `build_evaluation_repair_feedback`，用 compact trial/evaluation evidence 驱动重新生成；不会维护站点 crawler 侧 standalone selector patch 控制面。
+- generated crawler schedule worker 直接扫描 due crawler rows 并推进 cursor；通用 schedule/sensor/repair planner、recorder 和独立 request lifecycle 已删除。
+- generated AI provider price / billing reconciliation 控制面已删除：脚本生成入口不维护内部成本审批或计费 reconciliation；成本控制放在 provider/API key 层。
 - generated script benchmark dataset helpers / service / `benchmark_dataset_id` 控制面已删除；旧 `generated_script_benchmark_datasets`、`generated_script_benchmark_urls` 只作为已删除 schema/test 词汇保留。AI crawler 评估保留 inline `benchmark_cases`，用于字段级 expected values、useful-content quality 和 evaluation repair feedback。
 - generated script run benchmark / prompt 子表 fake-row 路径已删除；`record_generated_script_run()` 只构造 `GeneratedScriptRun` 内存摘要，benchmark evidence 从 `evaluation_json.trial_results` 派生，prompt evidence 从 profile / generation / evaluation / registration / sample summary JSON 派生，旧 `GeneratedScriptRunBenchmark` / `GeneratedScriptRunPrompt` 类名和 removed-record 模块都不再保留。
-- generated learning sample label、learning snapshot export 和 artifact storage 的旧 ledger / queue 控制面已删除；旧 `generated_learning_sample_labels`、`generated_learning_snapshot_manifests`、`generated_learning_snapshot_export_work_items`、`generated_learning_snapshot_export_results`、`artifact_storage_deletion_approvals`、`artifact_storage_price_versions`、`artifact_storage_billing_reconciliations`、`artifact_storage_invoice_line_summaries`、`artifact_storage_cost_allocations`、`artifact_storage_cost_allocation_rules`、`artifact_storage_fixity_results`、`artifact_storage_fixity_work_items`、`artifact_storage_inventory_manifest_runs` 只作为已删除 schema/test 词汇和历史记录保留。当前 artifact storage 运行面保留 `audit_artifact_storage()`、`cleanup_orphan_artifacts()` 和 `repair_missing_artifact_storage_references()`。
+- generated learning sample label、learning snapshot export 和 artifact storage 的旧控制面已删除。当前 artifact storage 运行面保留 `audit_artifact_storage()`、`cleanup_orphan_artifacts()` 和 `repair_missing_artifact_storage_references()`。
 - 用户已明确要求不追求旧数据兼容，过往数据可以删除；`webarchiver.db.models` 已不再 re-export 已删除表旧类名，`webarchiver.db.compat`、`application.removed_table_records`、`application.removed_records_base`、`application.generated_run_records`、`application.generated_site_crawler_records` 和 `application.storage_lifecycle_records` 都已删除。
 
 ### 偏差说明
 
-旧表名仍出现在 schema/test 断言和历史日志中，用来防止已删除表被重新引入；runtime source 不应继续返回 removed-ledger / removed-queue 契约。
+旧表名不应继续出现在当前 code、tests 或 active docs 中；runtime source 不应返回已删除 schema 的兼容契约。
 
 ### 对后续实现的影响
 
-- 新运行证据不要写回旧表；需要审计时读取 `frontier_attempts.result_json.frontier_decision_audit`
-- 新迁移不要重新创建 `frontier_decision_audits` 或 `frontier_leases`
-- capacity plan / distribution plan 文档不要再把 `frontier_leases` 列为 hot table；`claim_marker_id` 是 attempts / ready queue / result commit 的当前 claim marker identity
-- 后续清理必须避免新增旧表名 runtime response；需要历史说明时写入日志文档，不写回 API 或 service payload
+- 新运行证据不要写回临时协调表；需要审计时读取 `frontier_attempts.result_json.frontier_decision_audit`
+- 新迁移不要重新创建 frontier 执行控制表
+- capacity plan / distribution plan 文档不要把 transient coordination 当成 durable hot table
+- 后续清理必须避免新增已删除 schema 的 runtime response
 
 ### 建议收敛顺序
 
-1. 新代码只使用 attempts 嵌入审计和 result commit ledger
-2. 把旧类名测试迁到 `FrontierAttempt.result_json.frontier_decision_audit`
-3. 继续清理 frontier 内部残留的旧 lease 命名方法，把公共面保持在 ready-queue claim marker 语义上
+1. 新代码只使用 runtime projection 和 attempts 嵌入审计
+2. 把旧执行控制面测试迁到当前投影、attempt 和 route surface
+3. 继续保持 frontier 公共面小而直接

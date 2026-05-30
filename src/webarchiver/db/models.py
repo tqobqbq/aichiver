@@ -15,7 +15,6 @@ from sqlalchemy import (
     String,
     Text,
     UniqueConstraint,
-    desc,
     func,
 )
 from sqlalchemy.dialects.postgresql import JSONB
@@ -24,7 +23,6 @@ from sqlalchemy.orm import Mapped, mapped_column
 from webarchiver.db.enums import (
     CaptureStatus,
     DdlMode,
-    RoutePackageBlockedUrlStatus,
     RoutePackageTrialStatus,
     ScriptStatus,
     TopicPageLabel,
@@ -87,7 +85,6 @@ class ApexDomain(TimestampMixin, SoftDeleteMixin, Base):
     crawl_count: Mapped[int] = mapped_column(Integer, default=0)
     success_count: Mapped[int] = mapped_column(Integer, default=0)
     failure_count: Mapped[int] = mapped_column(Integer, default=0)
-    cooldown_until: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     notes_json: Mapped[dict | None] = mapped_column(JSONB, nullable=True)
 
 
@@ -159,78 +156,6 @@ class GeneratedScriptRun:
     registration_json: dict | None = None
     lineage_json: dict | None = None
     created_at: datetime | None = None
-
-
-class GeneratedCrawlerAutomationRequest(Base):
-    __tablename__ = "generated_crawler_automation_requests"
-    __table_args__ = (
-        UniqueConstraint("run_key", name="uq_generated_crawler_automation_requests_run_key"),
-        Index(
-            "ix_generated_crawler_automation_requests_kind_status",
-            "automation_kind",
-            "request_status",
-            "requested_at",
-        ),
-        Index(
-            "ix_generated_crawler_automation_requests_kind_auto_req",
-            "automation_kind",
-            "automation_status",
-            "request_status",
-            "requested_at",
-        ),
-        Index(
-            "ix_generated_crawler_automation_requests_status_requested",
-            "request_status",
-            "requested_at",
-        ),
-        Index(
-            "ix_generated_crawler_automation_requests_status_claim_expires",
-            "request_status",
-            "claim_expires_at",
-        ),
-        Index(
-            "ix_generated_crawler_automation_requests_worker_status_expires",
-            "claimed_by_worker",
-            "request_status",
-            "claim_expires_at",
-        ),
-        Index(
-            "ix_generated_crawler_automation_requests_status_completed",
-            "request_status",
-            "completed_at",
-        ),
-        Index(
-            "ix_generated_crawler_automation_requests_site_schedule_cursor",
-            "automation_kind",
-            "automation_status",
-            "request_status",
-            "schedule_cursor_processed_at",
-            "completed_at",
-        ),
-    )
-
-    id: Mapped[int] = mapped_column(primary_key=True)
-    run_key: Mapped[str] = mapped_column(String(255), nullable=False)
-    script_id: Mapped[int] = mapped_column(ForeignKey("crawler_scripts.id"), index=True, nullable=False)
-    latest_run_id: Mapped[int | None] = mapped_column(Integer, nullable=True)
-    automation_kind: Mapped[str] = mapped_column(String(32), nullable=False)
-    automation_status: Mapped[str] = mapped_column(String(64), nullable=False)
-    deployment_status: Mapped[str] = mapped_column(String(64), nullable=False)
-    trigger: Mapped[str] = mapped_column(String(120), nullable=False)
-    request_status: Mapped[str] = mapped_column(String(32), default="pending", nullable=False)
-    requested_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now(), nullable=False)
-    request_json: Mapped[dict] = mapped_column(JSONB, nullable=False)
-    claimed_by_worker: Mapped[str | None] = mapped_column(String(120), nullable=True)
-    claimed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
-    claim_expires_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
-    claim_token_hash: Mapped[str | None] = mapped_column(String(64), nullable=True)
-    claim_token_hash_prefix: Mapped[str | None] = mapped_column(String(16), nullable=True)
-    claim_count: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
-    claim_json: Mapped[dict | None] = mapped_column(JSONB, nullable=True)
-    completed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
-    completion_status: Mapped[str | None] = mapped_column(String(32), nullable=True)
-    completion_json: Mapped[dict | None] = mapped_column(JSONB, nullable=True)
-    schedule_cursor_processed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
 
 
 class GeneratedSiteCrawler(TimestampMixin, Base):
@@ -491,73 +416,17 @@ class FrontierAttempt(TimestampMixin, Base):
         ForeignKey("topic_frontier_states.id"),
         nullable=True,
     )
-    claim_marker_id: Mapped[int | None] = mapped_column(Integer, nullable=True)
     status: Mapped[str] = mapped_column(String(64), default="selected", nullable=False)
     selected_priority: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
     selected_topic_score: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
     selected_uncertainty_score: Mapped[int] = mapped_column(Integer, default=100, nullable=False)
     selected_frontier_status: Mapped[str | None] = mapped_column(String(32), nullable=True)
     decision_reason: Mapped[str | None] = mapped_column(Text, nullable=True)
-    host_budget_snapshot_json: Mapped[dict | None] = mapped_column(JSONB, nullable=True)
     result_json: Mapped[dict | None] = mapped_column(JSONB, nullable=True)
     error_kind: Mapped[str | None] = mapped_column(String(120), nullable=True)
     error_message: Mapped[str | None] = mapped_column(Text, nullable=True)
     started_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     finished_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
-
-
-class FrontierResultCommit(TimestampMixin, Base):
-    __tablename__ = "frontier_result_commits"
-    __table_args__ = (
-        UniqueConstraint("commit_key", name="uq_frontier_result_commits_commit_key"),
-        Index(
-            "ix_frontier_result_commits_claim_marker_attempt_url_status",
-            "claim_marker_id",
-            "frontier_attempt_id",
-            "url_id",
-            "commit_status",
-        ),
-        Index("ix_frontier_result_commits_status_created", "commit_status", "created_at"),
-    )
-
-    id: Mapped[int] = mapped_column(primary_key=True)
-    commit_key: Mapped[str] = mapped_column(String(255), nullable=False)
-    claim_marker_id: Mapped[int] = mapped_column(Integer, nullable=False)
-    frontier_attempt_id: Mapped[int] = mapped_column(ForeignKey("frontier_attempts.id"), nullable=False)
-    url_id: Mapped[int] = mapped_column(ForeignKey("urls.id"), nullable=False)
-    attempt_status: Mapped[str] = mapped_column(String(64), nullable=False)
-    commit_status: Mapped[str] = mapped_column(String(32), default="committed", nullable=False)
-    claim_token_hash_prefix: Mapped[str | None] = mapped_column(String(16), nullable=True)
-    committed_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
-    commit_json: Mapped[dict] = mapped_column(JSONB, nullable=False)
-
-
-class HostBudgetState(TimestampMixin, Base):
-    __tablename__ = "host_budget_states"
-    __table_args__ = (
-        UniqueConstraint("apex_domain_id", name="uq_host_budget_states_apex_domain"),
-        Index("ix_host_budget_states_status_cooldown", "status", "cooldown_until"),
-        Index("ix_host_budget_states_host_key", "host_key"),
-    )
-
-    id: Mapped[int] = mapped_column(primary_key=True)
-    apex_domain_id: Mapped[int] = mapped_column(ForeignKey("apex_domains.id"), nullable=False)
-    host_key: Mapped[str] = mapped_column(String(255), nullable=False)
-    status: Mapped[str] = mapped_column(String(32), default="active", nullable=False)
-    cooldown_until: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
-    recent_success_count: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
-    recent_failure_count: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
-    crawl_count: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
-    in_flight_count: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
-    allowed_concurrency: Mapped[int] = mapped_column(Integer, default=1, nullable=False)
-    rolling_latency_ms: Mapped[int | None] = mapped_column(Integer, nullable=True)
-    rolling_yield_score: Mapped[int | None] = mapped_column(Integer, nullable=True)
-    adaptive_delay_ms: Mapped[int | None] = mapped_column(Integer, nullable=True)
-    target_latency_ms: Mapped[int | None] = mapped_column(Integer, nullable=True)
-    last_success_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
-    last_failure_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
-    last_policy_update_source: Mapped[str | None] = mapped_column(String(120), nullable=True)
-    metadata_json: Mapped[dict | None] = mapped_column(JSONB, nullable=True)
 
 
 class FrontierLearningEvent(CreatedOnlyMixin, Base):
@@ -580,7 +449,6 @@ class FrontierLearningEvent(CreatedOnlyMixin, Base):
     topic_frontier_state_id: Mapped[int | None] = mapped_column(ForeignKey("topic_frontier_states.id"), nullable=True)
     frontier_attempt_id: Mapped[int | None] = mapped_column(ForeignKey("frontier_attempts.id"), nullable=True)
     crawl_job_id: Mapped[int | None] = mapped_column(ForeignKey("crawl_jobs.id"), nullable=True)
-    host_budget_state_id: Mapped[int | None] = mapped_column(ForeignKey("host_budget_states.id"), nullable=True)
     scorer_version: Mapped[str | None] = mapped_column(String(120), nullable=True)
     policy_version: Mapped[str | None] = mapped_column(String(120), nullable=True)
     effective_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
@@ -613,14 +481,6 @@ class TopicFrontierState(TimestampMixin, Base):
     __table_args__ = (
         UniqueConstraint("url_id", name="uq_topic_frontier_states_url"),
         Index("ix_topic_frontier_states_status_priority", "crawl_status", "priority_score"),
-        Index("ix_topic_frontier_states_retry_after", "retry_after"),
-        Index("ix_topic_frontier_states_revisit_after", "revisit_after"),
-        Index(
-            "ix_topic_frontier_states_status_next_eligible_priority",
-            "crawl_status",
-            "next_eligible_at",
-            "priority_score",
-        ),
         Index("ix_topic_frontier_states_topic_score", "topic_score"),
         Index("ix_topic_frontier_states_duplicate_cluster", "duplicate_cluster_key"),
     )
@@ -638,9 +498,6 @@ class TopicFrontierState(TimestampMixin, Base):
     uncertainty_score: Mapped[int] = mapped_column(Integer, default=100, nullable=False)
     score_breakdown_json: Mapped[dict | None] = mapped_column(JSONB, nullable=True)
     suppression_reason: Mapped[str | None] = mapped_column(String(120), nullable=True)
-    retry_after: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
-    revisit_after: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
-    next_eligible_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     last_selected_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     selected_count: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
     success_count: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
@@ -649,98 +506,6 @@ class TopicFrontierState(TimestampMixin, Base):
     last_content_signature: Mapped[str | None] = mapped_column(String(64), nullable=True)
     duplicate_cluster_key: Mapped[str | None] = mapped_column(String(255), nullable=True)
     metadata_json: Mapped[dict | None] = mapped_column(JSONB, nullable=True)
-
-
-class FrontierReadyQueue(TimestampMixin, Base):
-    __tablename__ = "frontier_ready_queue"
-    __table_args__ = (
-        UniqueConstraint("url_id", name="uq_frontier_ready_queue_url"),
-        Index(
-            "ix_frontier_ready_queue_ready_claim",
-            "shard_id",
-            "ready_bucket",
-            "ready_at",
-            "priority_desc",
-            "url_id",
-        ),
-        Index(
-            "ix_frontier_ready_queue_topic_claim_ordering",
-            "shard_id",
-            "ready_bucket",
-            desc("topic_score_bucket"),
-            desc("branch_yield_score"),
-            "ready_at",
-            "priority_desc",
-            "url_id",
-        ),
-        Index(
-            "ix_frontier_ready_queue_global_topic_claim_ordering",
-            "ready_bucket",
-            desc("topic_score_bucket"),
-            desc("branch_yield_score"),
-            "ready_at",
-            "priority_desc",
-            "shard_id",
-            "url_id",
-        ),
-        Index("ix_frontier_ready_queue_state", "crawl_status", "ready_at"),
-        Index("ix_frontier_ready_queue_apex", "apex_domain_id", "ready_at"),
-    )
-
-    id: Mapped[int] = mapped_column(primary_key=True)
-    url_id: Mapped[int] = mapped_column(ForeignKey("urls.id"), nullable=False)
-    topic_frontier_state_id: Mapped[int | None] = mapped_column(ForeignKey("topic_frontier_states.id"), nullable=True)
-    apex_domain_id: Mapped[int] = mapped_column(ForeignKey("apex_domains.id"), nullable=False)
-    full_domain_id: Mapped[int] = mapped_column(ForeignKey("full_domains.id"), nullable=False)
-    shard_id: Mapped[int] = mapped_column(Integer, nullable=False)
-    ready_bucket: Mapped[int] = mapped_column(Integer, nullable=False)
-    ready_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
-    priority_desc: Mapped[int] = mapped_column(Integer, nullable=False)
-    priority_score: Mapped[int] = mapped_column(Integer, nullable=False)
-    topic_score_bucket: Mapped[int] = mapped_column(
-        Integer, nullable=False, server_default="0"
-    )
-    branch_yield_score: Mapped[int] = mapped_column(
-        Integer, nullable=False, server_default="0"
-    )
-    crawl_status: Mapped[str] = mapped_column(String(32), nullable=False)
-    eligible_by_domain: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False)
-    suppression_hint: Mapped[str | None] = mapped_column(String(120), nullable=True)
-    should_render: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False)
-    canonical_hash_prefix: Mapped[str] = mapped_column(String(16), nullable=False)
-    host_hash_prefix: Mapped[str] = mapped_column(String(16), nullable=False)
-    row_key_json: Mapped[dict] = mapped_column(JSONB, nullable=False)
-
-
-class FrontierWorkerLease(TimestampMixin, Base):
-    __tablename__ = "frontier_worker_leases"
-    __table_args__ = (
-        UniqueConstraint("shard_id", name="uq_frontier_worker_leases_shard"),
-        Index("ix_frontier_worker_leases_status_expires", "status", "expires_at"),
-        Index("ix_frontier_worker_leases_worker", "worker_id", "status"),
-        Index(
-            "ix_frontier_worker_leases_worker_generation_status_expires",
-            "worker_id",
-            "lease_generation",
-            "status",
-            "expires_at",
-        ),
-    )
-
-    id: Mapped[int] = mapped_column(primary_key=True)
-    worker_id: Mapped[str] = mapped_column(String(160), nullable=False)
-    shard_id: Mapped[int] = mapped_column(Integer, nullable=False)
-    host_partition_id: Mapped[int | None] = mapped_column(Integer, nullable=True)
-    lease_generation: Mapped[int] = mapped_column(Integer, default=1, nullable=False)
-    status: Mapped[str] = mapped_column(String(32), default="active", nullable=False)
-    acquired_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
-    renewed_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
-    expires_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
-    lease_duration_seconds: Mapped[int] = mapped_column(Integer, nullable=False)
-    heartbeat_interval_seconds: Mapped[int] = mapped_column(Integer, nullable=False)
-    transition_count: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
-    worker_set_hash: Mapped[str | None] = mapped_column(String(64), nullable=True)
-    lease_json: Mapped[dict] = mapped_column(JSONB, nullable=False)
 
 
 class TopicPageLabelRecord(CreatedOnlyMixin, Base):
@@ -753,20 +518,6 @@ class TopicPageLabelRecord(CreatedOnlyMixin, Base):
     )
     reviewer: Mapped[str | None] = mapped_column(String(120), nullable=True)
     evidence_json: Mapped[dict | None] = mapped_column(JSONB, nullable=True)
-
-
-class TopicLinkObservation(CreatedOnlyMixin, Base):
-    __tablename__ = "topic_link_observations"
-
-    id: Mapped[int] = mapped_column(primary_key=True)
-    source_url_id: Mapped[int | None] = mapped_column(ForeignKey("urls.id"), index=True, nullable=True)
-    target_url_id: Mapped[int | None] = mapped_column(ForeignKey("urls.id"), index=True, nullable=True)
-    source_url: Mapped[str] = mapped_column(Text, nullable=False)
-    target_url: Mapped[str] = mapped_column(Text, nullable=False)
-    anchor_text: Mapped[str | None] = mapped_column(Text, nullable=True)
-    surrounding_text: Mapped[str | None] = mapped_column(Text, nullable=True)
-    dom_region: Mapped[str | None] = mapped_column(String(32), nullable=True)
-    score_json: Mapped[dict | None] = mapped_column(JSONB, nullable=True)
 
 
 class TopicLinkEdge(TimestampMixin, Base):
@@ -852,33 +603,6 @@ class TopicLearningRun(TimestampMixin, Base):
     error_json: Mapped[dict | None] = mapped_column(JSONB, nullable=True)
 
 
-class BranchYieldMetric(TimestampMixin, Base):
-    __tablename__ = "branch_yield_metrics"
-    __table_args__ = (
-        UniqueConstraint("scope_type", "scope_key", "scorer_version", name="uq_branch_yield_metrics_scope_version"),
-        Index("ix_branch_yield_metrics_scope", "scope_type", "scope_key"),
-        Index("ix_branch_yield_metrics_yield", "yield_score"),
-    )
-
-    id: Mapped[int] = mapped_column(primary_key=True)
-    scope_type: Mapped[str] = mapped_column(String(32), nullable=False)
-    scope_key: Mapped[str] = mapped_column(String(512), nullable=False)
-    source_url_id: Mapped[int | None] = mapped_column(ForeignKey("urls.id"), nullable=True)
-    host_key: Mapped[str | None] = mapped_column(String(255), nullable=True)
-    path_signature: Mapped[str | None] = mapped_column(String(255), nullable=True)
-    selected_count: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
-    success_count: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
-    failure_count: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
-    strong_label_count: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
-    weak_label_count: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
-    irrelevant_label_count: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
-    average_topic_score: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
-    yield_score: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
-    last_observed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
-    scorer_version: Mapped[str] = mapped_column(String(120), default="topic-link-rule-v1", nullable=False)
-    metadata_json: Mapped[dict | None] = mapped_column(JSONB, nullable=True)
-
-
 class CrawlProxy(TimestampMixin, SoftDeleteMixin, Base):
     __tablename__ = "crawl_proxies"
 
@@ -932,25 +656,3 @@ class RoutePackageTrialRun(TimestampMixin, Base):
     review_note: Mapped[str | None] = mapped_column(Text, nullable=True)
     promoted_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     rejected_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
-
-
-class RoutePackageBlockedUrl(CreatedOnlyMixin, Base):
-    __tablename__ = "route_package_blocked_urls"
-    __table_args__ = (Index("ix_rp_blocked_urls_package_status", "package_id", "status"),)
-
-    id: Mapped[int] = mapped_column(primary_key=True)
-    package_id: Mapped[int] = mapped_column(ForeignKey("domain_route_packages.id"), nullable=False, index=True)
-    trial_run_id: Mapped[int | None] = mapped_column(ForeignKey("route_package_trial_runs.id"), nullable=True, index=True)
-    url: Mapped[str] = mapped_column(Text, nullable=False)
-    status: Mapped[RoutePackageBlockedUrlStatus] = mapped_column(
-        Enum(
-            RoutePackageBlockedUrlStatus,
-            name="route_package_blocked_url_status",
-            values_callable=_enum_values,
-            validate_strings=True,
-        ),
-        default=RoutePackageBlockedUrlStatus.BLOCKED_TRIAL_QUOTA,
-        nullable=False,
-    )
-    blocked_reason: Mapped[str] = mapped_column(String(120), default="trial_quota_exhausted", nullable=False)
-    released_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)

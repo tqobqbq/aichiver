@@ -9,7 +9,6 @@ from webarchiver.db.enums import CaptureStatus, TopicTermApprovalStatus, Trigger
 from webarchiver.db.codebooks import content_type_codes
 from webarchiver.db.models import GetCapture, TopicFrontierState, TopicScorerVersion, TopicTermCandidate, Url
 from webarchiver.db.session import SessionLocal
-from webarchiver.scheduler.domain_budget import record_domain_success
 from webarchiver.parsing.links import extract_links
 from webarchiver.replay.render_context import RenderContext, render_context_message
 from webarchiver.replay.render_interpretation import build_render_context
@@ -151,7 +150,8 @@ class BaselineCrawlerScript:
             if full_domain is not None:
                 apex_domain = ctx.get_or_create_apex_domain(capture_result.final_url or url)
                 if apex_domain is not None:
-                    record_domain_success(apex_domain)
+                    apex_domain.crawl_count = (apex_domain.crawl_count or 0) + 1
+                    apex_domain.success_count = (apex_domain.success_count or 0) + 1
             db.commit()
             return {
                 "capture_kind": "get",
@@ -222,7 +222,7 @@ class BaselineCrawlerScript:
         source_url_id = self._url_id_for_original_url(getattr(ctx, "db", None), source_url)
         topic_scores_by_url: dict[str, TopicLinkScore] = {}
         link_context_by_url: dict[str, dict[str, str | None]] = {}
-        topic_link_observations: list[tuple[object, TopicLinkScore | None]] = []
+        topic_link_edges: list[tuple[object, TopicLinkScore | None]] = []
         for link in extract_links(source_url, html):
             parsed = urlsplit(link.target_url)
             if parsed.scheme not in {"http", "https"} or parsed.fragment:
@@ -246,7 +246,7 @@ class BaselineCrawlerScript:
                 current = topic_scores_by_url.get(link.target_url)
                 if current is None or topic_score.hit_score > current.hit_score:
                     topic_scores_by_url[link.target_url] = topic_score
-            topic_link_observations.append((link, topic_score))
+                topic_link_edges.append((link, topic_score))
         tree = HTMLParser(html)
         discovered: list[dict[str, object]] = []
         seen: set[str] = set()
@@ -297,16 +297,11 @@ class BaselineCrawlerScript:
                     score_breakdown_json=topic_score.breakdown if topic_score is not None else None,
                     feature_log_json=topic_score.feature_log if topic_score is not None else None,
                 )
-        if hasattr(ctx, "record_topic_link_observation"):
-            for link, topic_score in topic_link_observations:
-                ctx.record_topic_link_observation(
+        if hasattr(ctx, "record_topic_link_edge"):
+            for link, topic_score in topic_link_edges:
+                ctx.record_topic_link_edge(
                     source_url_id=source_url_id,
                     target_url_id=url_ids_by_url.get(link.target_url),
-                    source_url=link.source_url,
-                    target_url=link.target_url,
-                    anchor_text=link.anchor_text,
-                    surrounding_text=link.surrounding_text,
-                    dom_region=link.dom_region,
                     score_json=self._topic_score_json(topic_score, scorer_version=scorer_parameters.version),
                 )
         return discovered

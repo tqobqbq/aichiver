@@ -6,7 +6,7 @@ from datetime import UTC, datetime
 from sqlalchemy.orm import Session
 
 from webarchiver.db.enums import TopicPageLabel, TopicTermApprovalStatus
-from webarchiver.db.models import FrontierLearningEvent, TopicFrontierState, TopicLinkObservation, TopicPageLabelRecord, TopicScorerVersion, TopicTermApproval, TopicTermCandidate, Url
+from webarchiver.db.models import FrontierLearningEvent, TopicFrontierState, TopicPageLabelRecord, TopicScorerVersion, TopicTermApproval, TopicTermCandidate, Url
 from webarchiver.scoring.topic_link_scorer import TOPIC_LINK_SCORER_VERSION
 
 
@@ -148,8 +148,9 @@ class TopicReviewService:
 
     def mine_term_candidates(self, db: Session, *, limit: int = 50) -> list[dict[str, object]]:
         rows = (
-            db.query(TopicLinkObservation, TopicPageLabelRecord)
-            .join(TopicPageLabelRecord, TopicPageLabelRecord.url_id == TopicLinkObservation.target_url_id)
+            db.query(TopicFrontierState, Url, TopicPageLabelRecord)
+            .join(Url, Url.id == TopicFrontierState.url_id)
+            .join(TopicPageLabelRecord, TopicPageLabelRecord.url_id == Url.id)
             .filter(TopicPageLabelRecord.label.in_((TopicPageLabel.STRONG, TopicPageLabel.IRRELEVANT)))
             .limit(max(limit * 20, limit))
             .all()
@@ -157,8 +158,8 @@ class TopicReviewService:
         existing_by_term = {self._normalize_term_key(row.term): row for row in db.query(TopicTermCandidate).all()}
         mined: dict[str, dict[str, object]] = {}
         terms_by_key: dict[str, str] = {}
-        for observation, label in rows:
-            for term in self._candidate_terms_from_observation(observation):
+        for state, url, label in rows:
+            for term in self._candidate_terms_from_frontier(state, url):
                 key = self._normalize_term_key(term)
                 if not key:
                     continue
@@ -168,7 +169,7 @@ class TopicReviewService:
                     evidence["strong_count"] = int(evidence["strong_count"]) + 1
                     examples = evidence["examples"]
                     if isinstance(examples, list) and len(examples) < 5:
-                        examples.append(self._term_example(observation))
+                        examples.append(self._term_example(state, url))
                 elif label.label == TopicPageLabel.IRRELEVANT:
                     evidence["irrelevant_count"] = int(evidence["irrelevant_count"]) + 1
 
@@ -530,11 +531,19 @@ class TopicReviewService:
             "evidence": candidate.evidence_json or {},
         }
 
-    def _candidate_terms_from_observation(self, observation: TopicLinkObservation) -> list[str]:
-        anchor_text = self._normalize_candidate_term(observation.anchor_text)
-        if anchor_text is None:
-            return []
-        return [anchor_text]
+    def _candidate_terms_from_frontier(self, state: TopicFrontierState, url: Url) -> list[str]:
+        metadata = state.metadata_json if isinstance(state.metadata_json, dict) else {}
+        terms: list[str] = []
+        for value in (
+            metadata.get("title"),
+            metadata.get("page_title"),
+            metadata.get("anchor_text"),
+            getattr(url, "path", None),
+        ):
+            term = self._normalize_candidate_term(str(value) if value is not None else None)
+            if term is not None:
+                terms.append(term)
+        return list(dict.fromkeys(terms))
 
     def _normalize_candidate_term(self, text: str | None) -> str | None:
         if text is None:
@@ -553,14 +562,11 @@ class TopicReviewService:
     def _normalize_term_key(self, term: str | None) -> str:
         return re.sub(r"\s+", " ", term or "").strip().casefold()
 
-    def _term_example(self, observation: TopicLinkObservation) -> dict[str, object]:
-        score_json = observation.score_json or {}
+    def _term_example(self, state: TopicFrontierState, url: Url) -> dict[str, object]:
         return {
-            "source_url": observation.source_url,
-            "target_url": observation.target_url,
-            "anchor_text": observation.anchor_text,
-            "dom_region": observation.dom_region,
-            "hit_score": score_json.get("hit_score") if isinstance(score_json, dict) else None,
+            "url_id": state.url_id,
+            "url": url.original_url,
+            "topic_score": int(state.topic_score or 0),
         }
 
     def _apply_page_label_to_frontier_state(
@@ -589,9 +595,6 @@ class TopicReviewService:
         if label == TopicPageLabel.IRRELEVANT:
             state.crawl_status = "suppressed"
             state.suppression_reason = "review-irrelevant"
-            state.retry_after = None
-            state.revisit_after = None
-            state.next_eligible_at = None
             self._record_page_label_learning_event(
                 db,
                 state=state,
@@ -609,9 +612,6 @@ class TopicReviewService:
             state.priority_score = 100
             state.topic_score = 100
             state.uncertainty_score = 0
-            state.retry_after = None
-            state.revisit_after = None
-            state.next_eligible_at = None
             self._record_page_label_learning_event(
                 db,
                 state=state,
@@ -629,9 +629,6 @@ class TopicReviewService:
             state.priority_score = min(int(state.priority_score or 0), 40)
             state.topic_score = min(int(state.topic_score or 0), 40)
             state.uncertainty_score = max(int(state.uncertainty_score or 0), 60)
-            state.retry_after = None
-            state.revisit_after = None
-            state.next_eligible_at = None
             self._record_page_label_learning_event(
                 db,
                 state=state,
@@ -649,9 +646,6 @@ class TopicReviewService:
             "priority_score": int(state.priority_score or 0),
             "topic_score": int(state.topic_score or 0),
             "uncertainty_score": int(state.uncertainty_score or 0),
-            "retry_after": state.retry_after.isoformat() if state.retry_after else None,
-            "revisit_after": state.revisit_after.isoformat() if state.revisit_after else None,
-            "next_eligible_at": state.next_eligible_at.isoformat() if state.next_eligible_at else None,
             "metadata": state.metadata_json or {},
         }
 

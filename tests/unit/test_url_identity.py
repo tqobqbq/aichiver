@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import hashlib
 
-from webarchiver.scheduler.url_identity import canonical_frontier_key, frontier_host_partition, frontier_url_seen_filter_key, frontier_worker_assignment, mercator_host_locality_key, surt_canonical_key
+from webarchiver.scheduler.url_identity import canonical_frontier_key, frontier_url_seen_filter_key, mercator_host_locality_key, surt_canonical_key
 
 
 
@@ -17,79 +17,6 @@ def test_surt_canonical_key_uses_archive_lookup_rules_without_overwriting_fronti
     assert canonical_frontier_key("https://例え.テスト:8443/Path/Index.html?id=keep") == (
         "https://例え.テスト:8443/Path/Index.html?id=keep"
     )
-
-
-def test_frontier_host_partition_is_stable_by_normalized_host() -> None:
-    first = frontier_host_partition("https://Example.com/thread/1?utm_source=newsletter", partition_count=128)
-    second = frontier_host_partition("https://example.com/thread/2#comments", partition_count=128)
-    expected_hash_prefix = hashlib.sha256(b"example.com").hexdigest()[:16]
-
-    assert first == {
-        "profile": "ubicrawler-inspired-frontier-host-partition-v1",
-        "source": "scheduler.url_identity.frontier_host_partition",
-        "partition_key_kind": "host",
-        "partition_count": 128,
-        "partition_id": int(expected_hash_prefix, 16) % 128,
-        "partition_key_hash_prefix": expected_hash_prefix,
-        "hash_algorithm": "sha256",
-        "limitations": [
-            "modulo_partition_not_consistent_hash_ring",
-            "diagnostic_assignment_only",
-            "not_worker_lease",
-        ],
-    }
-    assert second == first
-
-
-def test_frontier_worker_assignment_uses_membership_aware_host_assignment() -> None:
-    first = frontier_worker_assignment(
-        "https://Example.com/thread/1?utm_source=newsletter",
-        worker_ids=["worker-b", "worker-a", "worker-b"],
-        ring_version="workers-2026-05-19",
-        replica_count=3,
-    )
-    second = frontier_worker_assignment(
-        "https://example.com/thread/2#comments",
-        worker_ids=["worker-a", "worker-b"],
-        ring_version="workers-2026-05-19",
-        replica_count=3,
-    )
-    other_version = frontier_worker_assignment(
-        "https://example.com/thread/2#comments",
-        worker_ids=["worker-a", "worker-b"],
-        ring_version="workers-2026-05-20",
-        replica_count=3,
-    )
-
-    assert first["profile"] == "ubicrawler-inspired-frontier-worker-assignment-v1"
-    assert first["source"] == "scheduler.url_identity.frontier_worker_assignment"
-    assert first["partition_key_kind"] == "host"
-    assert first["partition_key_hash_prefix"] == hashlib.sha256(b"example.com").hexdigest()[:16]
-    assert first["assignment_algorithm"] == "highest-random-weight"
-    assert first["hash_algorithm"] == "sha256"
-    assert first["ring_version"] == "workers-2026-05-19"
-    assert first["replica_count"] == 3
-    assert first["worker_count"] == 2
-    assert first["assigned_worker_id"] in {"worker-a", "worker-b"}
-    assert len(str(first["assignment_score_hash_prefix"])) == 16
-    assert first["worker_set_hash"] == second["worker_set_hash"]
-    assert second["assigned_worker_id"] == first["assigned_worker_id"]
-    assert other_version["worker_set_hash"] != first["worker_set_hash"]
-    assert first["limitations"] == [
-        "diagnostic_assignment_only",
-        "not_frontier_claim",
-        "not_worker_lease",
-        "no_failure_detector",
-    ]
-
-
-def test_frontier_worker_assignment_rejects_empty_worker_set() -> None:
-    try:
-        frontier_worker_assignment("https://example.com/thread/1", worker_ids=[])
-    except ValueError as exc:
-        assert str(exc) == "worker_ids must include at least one non-empty worker id"
-    else:
-        raise AssertionError("expected ValueError")
 
 
 def test_mercator_host_locality_key_groups_by_normalized_host_with_full_url_suffix() -> None:

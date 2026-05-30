@@ -101,7 +101,7 @@ trial 包的 restricted subprocess runtime，负责：
 - frontier heuristics
 - frontier strategy descriptors
 - domain identity helpers
-- cooldown / retry / revisit
+- retry / revisit policy helpers
 - robots
 - sitemap parsing and URL identity helpers
 - recrawl helpers
@@ -125,7 +125,6 @@ trial 包的 restricted subprocess runtime，负责：
 Topic frontier 的 link graph 构件：
 
 - `topic_link_edges.py` — compact edge stream, graph feature snapshot, host/domain graph profiles
-- `topic_link_observations.py` — topic link observation writes and edge upsert/update
 
 它属于 pillar-2 的 topic frontier learning 边界，不应作为根级 helper 扩散。
 

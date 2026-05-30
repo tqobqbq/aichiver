@@ -82,217 +82,6 @@ def list_generated_script_runs(limit: int = 20, db: Session = Depends(db_session
     return run_service.list_generated_script_runs(db, limit=_bounded_limit(limit))
 
 
-@router.get("/automation-requests")
-def list_generated_crawler_automation_requests(
-    limit: int = 20,
-    status: str | None = None,
-    automation_kind: str | None = None,
-    db: Session = Depends(db_session),
-) -> dict[str, object]:
-    return run_service.list_generated_crawler_automation_requests(
-        db,
-        limit=_bounded_limit(limit),
-        status=status,
-        automation_kind=_optional_automation_kind(automation_kind),
-    )
-
-
-@router.post("/automation-requests/reclaim-stale")
-def reclaim_stale_generated_crawler_automation_requests(
-    limit: int = 20,
-    max_stalled_count: int = 3,
-    db: Session = Depends(db_session),
-) -> dict[str, object]:
-    return run_service.reclaim_stale_generated_crawler_automation_requests(
-        db,
-        limit=_bounded_limit(limit),
-        max_stalled_count=_max_stalled_count(max_stalled_count),
-    )
-
-
-@router.post("/automation-requests/retry-requeue-ready")
-def retry_requeue_ready_generated_crawler_automation_requests(
-    payload: dict[str, object],
-    db: Session = Depends(db_session),
-) -> dict[str, object]:
-    reviewer = _required_text(payload.get("reviewer"), field_name="reviewer")
-    automation_kind = _optional_automation_kind(payload.get("automation_kind"))
-    try:
-        return run_service.retry_requeue_ready_generated_crawler_automation_requests(
-            db,
-            reviewer=reviewer,
-            limit=_bounded_limit(_optional_int_value(payload.get("limit"), default=20, field_name="limit")),
-            automation_kind=automation_kind,
-            max_retry_count=payload.get("max_retry_count", 3),
-            initial_backoff_seconds=payload.get("initial_backoff_seconds", 300),
-            max_backoff_seconds=payload.get("max_backoff_seconds", 3600),
-        )
-    except ValueError as exc:
-        raise HTTPException(status_code=400, detail=str(exc)) from exc
-
-
-@router.post("/automation-requests/dead-letter-requeue")
-def requeue_dead_letter_generated_crawler_automation_requests(
-    payload: dict[str, object],
-    db: Session = Depends(db_session),
-) -> dict[str, object]:
-    reviewer = _required_text(payload.get("reviewer"), field_name="reviewer")
-    automation_kind = _optional_automation_kind(payload.get("automation_kind"))
-    try:
-        return run_service.requeue_dead_letter_generated_crawler_automation_requests(
-            db,
-            reviewer=reviewer,
-            limit=_bounded_limit(_optional_int_value(payload.get("limit"), default=20, field_name="limit")),
-            automation_kind=automation_kind,
-        )
-    except ValueError as exc:
-        raise HTTPException(status_code=400, detail=str(exc)) from exc
-
-
-@router.post("/automation-requests/claim-next")
-def claim_next_generated_crawler_automation_request(
-    payload: dict[str, object],
-    db: Session = Depends(db_session),
-) -> dict[str, object]:
-    worker_id = _required_text(payload.get("worker_id"), field_name="worker_id")
-    automation_kind = _optional_automation_kind(payload.get("automation_kind"))
-    automation_status = _optional_text_token(payload.get("automation_status"), field_name="automation_status", max_length=120)
-    visibility_timeout_seconds = _visibility_timeout_seconds(payload.get("visibility_timeout_seconds"))
-    try:
-        return run_service.claim_next_generated_crawler_automation_request(
-            db,
-            worker_id=worker_id,
-            automation_kind=automation_kind,
-            automation_status=automation_status,
-            visibility_timeout_seconds=visibility_timeout_seconds,
-        )
-    except ValueError as exc:
-        raise HTTPException(status_code=400, detail=str(exc)) from exc
-
-
-@router.post("/automation-requests/{request_id}/requeue")
-def requeue_failed_generated_crawler_automation_request(
-    request_id: int,
-    payload: dict[str, object],
-    db: Session = Depends(db_session),
-) -> dict[str, object]:
-    reviewer = _required_text(payload.get("reviewer"), field_name="reviewer")
-    try:
-        return run_service.requeue_failed_generated_crawler_automation_request(
-            db,
-            request_id=request_id,
-            reviewer=reviewer,
-        )
-    except ValueError as exc:
-        raise HTTPException(status_code=400, detail=str(exc)) from exc
-
-
-@router.post("/automation-requests/{request_id}/retry-requeue")
-def retry_requeue_failed_generated_crawler_automation_request(
-    request_id: int,
-    payload: dict[str, object],
-    db: Session = Depends(db_session),
-) -> dict[str, object]:
-    reviewer = _required_text(payload.get("reviewer"), field_name="reviewer")
-    try:
-        return run_service.retry_requeue_failed_generated_crawler_automation_request(
-            db,
-            request_id=request_id,
-            reviewer=reviewer,
-            max_retry_count=payload.get("max_retry_count", 3),
-            initial_backoff_seconds=payload.get("initial_backoff_seconds", 300),
-            max_backoff_seconds=payload.get("max_backoff_seconds", 3600),
-        )
-    except ValueError as exc:
-        raise HTTPException(status_code=400, detail=str(exc)) from exc
-
-
-@router.post("/automation-requests/{request_id}/claim")
-def claim_generated_crawler_automation_request(
-    request_id: int,
-    payload: dict[str, object],
-    db: Session = Depends(db_session),
-) -> dict[str, object]:
-    worker_id = _required_text(payload.get("worker_id"), field_name="worker_id")
-    visibility_timeout_seconds = _visibility_timeout_seconds(payload.get("visibility_timeout_seconds"))
-    try:
-        return run_service.claim_generated_crawler_automation_request(
-            db,
-            request_id=request_id,
-            worker_id=worker_id,
-            visibility_timeout_seconds=visibility_timeout_seconds,
-        )
-    except ValueError as exc:
-        raise HTTPException(status_code=400, detail=str(exc)) from exc
-
-
-@router.post("/automation-requests/{request_id}/heartbeat")
-def heartbeat_generated_crawler_automation_request(
-    request_id: int,
-    payload: dict[str, object],
-    db: Session = Depends(db_session),
-) -> dict[str, object]:
-    worker_id = _required_text(payload.get("worker_id"), field_name="worker_id")
-    claim_token = _required_text(payload.get("claim_token"), field_name="claim_token")
-    worker_stage = _required_text(payload.get("worker_stage"), field_name="worker_stage")
-    progress_summary = _optional_limited_object(payload.get("progress_summary"), field_name="progress_summary")
-    try:
-        return run_service.heartbeat_generated_crawler_automation_request(
-            db,
-            request_id=request_id,
-            worker_id=worker_id,
-            claim_token=claim_token,
-            worker_stage=worker_stage,
-            progress_summary=progress_summary,
-        )
-    except ValueError as exc:
-        raise HTTPException(status_code=400, detail=str(exc)) from exc
-
-
-@router.post("/automation-requests/{request_id}/renew")
-def renew_generated_crawler_automation_request(
-    request_id: int,
-    payload: dict[str, object],
-    db: Session = Depends(db_session),
-) -> dict[str, object]:
-    worker_id = _required_text(payload.get("worker_id"), field_name="worker_id")
-    claim_token = _required_text(payload.get("claim_token"), field_name="claim_token")
-    visibility_timeout_seconds = _visibility_timeout_seconds(payload.get("visibility_timeout_seconds"))
-    try:
-        return run_service.renew_generated_crawler_automation_request(
-            db,
-            request_id=request_id,
-            worker_id=worker_id,
-            claim_token=claim_token,
-            visibility_timeout_seconds=visibility_timeout_seconds,
-        )
-    except ValueError as exc:
-        raise HTTPException(status_code=400, detail=str(exc)) from exc
-
-
-@router.post("/automation-requests/{request_id}/complete")
-def complete_generated_crawler_automation_request(
-    request_id: int,
-    payload: dict[str, object],
-    db: Session = Depends(db_session),
-) -> dict[str, object]:
-    worker_id = _required_text(payload.get("worker_id"), field_name="worker_id")
-    claim_token = _required_text(payload.get("claim_token"), field_name="claim_token")
-    completion_status = _completion_status(payload.get("completion_status"))
-    completion_summary = _optional_summary(payload.get("completion_summary"))
-    try:
-        return run_service.complete_generated_crawler_automation_request(
-            db,
-            request_id=request_id,
-            worker_id=worker_id,
-            claim_token=claim_token,
-            completion_status=completion_status,
-            completion_summary=completion_summary,
-        )
-    except ValueError as exc:
-        raise HTTPException(status_code=400, detail=str(exc)) from exc
-
-
 @router.post("/site-crawlers")
 def create_generated_site_crawler(
     payload: dict[str, object],
@@ -346,45 +135,42 @@ def list_generated_site_crawlers(
         raise HTTPException(status_code=400, detail=str(exc)) from exc
 
 
-@router.post("/site-crawlers/schedule-requests")
-def record_due_generated_site_crawler_schedule_requests(
+@router.get("/site-crawlers/due")
+def list_due_generated_site_crawlers(
     limit: int = 20,
     db: Session = Depends(db_session),
 ) -> dict[str, object]:
     try:
-        return site_crawler_service.record_due_schedule_requests(db, limit=_bounded_limit(limit))
+        return site_crawler_service.list_due_schedule_crawlers(db, limit=_bounded_limit(limit))
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
 
 
 @router.post("/site-crawlers/schedule-worker-tick")
 def tick_generated_site_crawler_schedule_worker(
-    payload: dict[str, object],
+    payload: dict[str, object] | None = None,
     db: Session = Depends(db_session),
 ) -> dict[str, object]:
-    worker_id = _required_text(payload.get("worker_id"), field_name="worker_id")
-    visibility_timeout_seconds = _visibility_timeout_seconds(payload.get("visibility_timeout_seconds"))
     try:
-        return site_crawler_service.schedule_worker_tick(
-            db,
-            worker_id=worker_id,
-            visibility_timeout_seconds=visibility_timeout_seconds,
-        )
+        body = payload if isinstance(payload, dict) else {}
+        return site_crawler_service.schedule_worker_tick(db, now=_optional_datetime_field(body.get("now"), field_name="now"))
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
 
 
-@router.post("/site-crawlers/schedule-requests/{request_id}/advance-cursor")
+@router.post("/site-crawlers/{crawler_id}/advance-schedule-cursor")
 def advance_generated_site_crawler_schedule_cursor(
-    request_id: int,
+    crawler_id: int,
     payload: dict[str, object] | None = None,
     db: Session = Depends(db_session),
 ) -> dict[str, object]:
     payload = payload or {}
     try:
-        return site_crawler_service.advance_schedule_cursor_from_request(
+        return site_crawler_service.advance_schedule_cursor(
             db,
-            request_id=request_id,
+            crawler_id=crawler_id,
+            completion_status=_completion_status(payload.get("completion_status")),
+            completed_at=_optional_datetime_field(payload.get("completed_at"), field_name="completed_at"),
             now=_optional_datetime_field(payload.get("advanced_at"), field_name="advanced_at"),
         )
     except LookupError as exc:
@@ -522,22 +308,6 @@ def _optional_positive_int(value: object, *, field_name: str) -> int | None:
     return _required_positive_int(value, field_name=field_name)
 
 
-def _optional_text_value(value: object, *, default: str | None) -> str | None:
-    if value in (None, ""):
-        return default
-    if not isinstance(value, str):
-        raise HTTPException(status_code=400, detail="value must be a string")
-    text = value.strip()
-    return text or default
-
-
-def _optional_query_text(value: str | None) -> str | None:
-    if value is None:
-        return None
-    text = value.strip()
-    return text or None
-
-
 def _optional_datetime(value: object) -> datetime | None:
     return _optional_datetime_field(value, field_name="next_due_at")
 
@@ -562,32 +332,10 @@ def _optional_datetime_field(value: object, *, field_name: str) -> datetime | No
     return parsed
 
 
-def _required_datetime_field(value: object, *, field_name: str) -> datetime:
-    parsed = _optional_datetime_field(value, field_name=field_name)
-    if parsed is None:
-        raise HTTPException(status_code=400, detail=f"{field_name} is required")
-    return parsed
-
-
 def _bounded_limit(value: int) -> int:
     if value < 1 or value > 100:
         raise HTTPException(status_code=400, detail="limit must be between 1 and 100")
     return value
-
-
-def _optional_int_value(value: object, *, default: int, field_name: str) -> int:
-    if value is None:
-        return default
-    if isinstance(value, bool) or not isinstance(value, int):
-        raise HTTPException(status_code=400, detail=f"{field_name} must be an integer")
-    return value
-
-
-def _optional_non_negative_int_value(value: object, *, default: int, field_name: str) -> int:
-    parsed = _optional_int_value(value, default=default, field_name=field_name)
-    if parsed < 0:
-        raise HTTPException(status_code=400, detail=f"{field_name} must be a non-negative integer")
-    return parsed
 
 
 def _required_text(value: object, *, field_name: str, max_length: int = 120) -> str:
@@ -607,14 +355,6 @@ def _optional_text_token(value: object, *, field_name: str, max_length: int = 25
     return _required_text(value, field_name=field_name, max_length=max_length)
 
 
-def _optional_dict(value: object) -> dict[str, object] | None:
-    if value is None:
-        return None
-    if not isinstance(value, dict):
-        raise HTTPException(status_code=400, detail="summary fields must be objects")
-    return value
-
-
 def _optional_ratio(value: object, *, field_name: str) -> float | None:
     if value in (None, ""):
         return None
@@ -622,13 +362,6 @@ def _optional_ratio(value: object, *, field_name: str) -> float | None:
         raise HTTPException(status_code=400, detail=f"{field_name} must be a number between 0 and 1")
     ratio = float(value)
     if ratio < 0 or ratio > 1:
-        raise HTTPException(status_code=400, detail=f"{field_name} must be a number between 0 and 1")
-    return ratio
-
-
-def _ratio_value(value: object, *, field_name: str) -> float:
-    ratio = _optional_ratio(value, field_name=field_name)
-    if ratio is None:
         raise HTTPException(status_code=400, detail=f"{field_name} must be a number between 0 and 1")
     return ratio
 
@@ -657,79 +390,6 @@ def _useful_payload_bytes_and_content_type(payload: dict[str, object]) -> tuple[
     return data, content_type or default_content_type
 
 
-def _optional_automation_kind(value: object) -> str | None:
-    if value is None:
-        return None
-    if not isinstance(value, str):
-        raise HTTPException(status_code=400, detail="automation_kind must be schedule")
-    automation_kind = value.strip()
-    if not automation_kind:
-        return None
-    if automation_kind != "schedule":
-        raise HTTPException(status_code=400, detail="automation_kind must be schedule")
-    return automation_kind
-
-
-def _optional_repair_action(value: object) -> str | None:
-    if value is None:
-        return None
-    if not isinstance(value, str):
-        raise HTTPException(status_code=400, detail=_REPAIR_ACTION_ERROR)
-    repair_action = value.strip()
-    if not repair_action:
-        return None
-    if repair_action not in {
-        "manual_review_before_requeue",
-        "prioritize_generated_spec_or_schema_repair",
-        "inspect_worker_runtime",
-        "inspect_failed_request_summary",
-    }:
-        raise HTTPException(status_code=400, detail=_REPAIR_ACTION_ERROR)
-    return repair_action
-
-
-def _optional_failure_reason(value: object) -> str | None:
-    if value is None:
-        return None
-    if not isinstance(value, str):
-        raise HTTPException(status_code=400, detail="failure_reason must be a compact low-cardinality token")
-    failure_reason = value.strip()
-    if not failure_reason:
-        return None
-    if len(failure_reason) > 160:
-        raise HTTPException(status_code=400, detail="failure_reason must be a compact low-cardinality token")
-    if any(marker in failure_reason.lower() for marker in ("://", "\n", "\r", "\t", " ")):
-        raise HTTPException(status_code=400, detail="failure_reason must be a compact low-cardinality token")
-    if not all(character.isalnum() or character in {"_", ".", "-"} for character in failure_reason):
-        raise HTTPException(status_code=400, detail="failure_reason must be a compact low-cardinality token")
-    return failure_reason
-
-
-_REPAIR_ACTION_ERROR = (
-    "repair_action must be manual_review_before_requeue, "
-    "prioritize_generated_spec_or_schema_repair, inspect_worker_runtime, "
-    "or inspect_failed_request_summary"
-)
-
-
-def _visibility_timeout_seconds(value: object) -> int:
-    if value is None:
-        return 300
-    if isinstance(value, bool) or not isinstance(value, int):
-        raise HTTPException(status_code=400, detail="visibility_timeout_seconds must be an integer")
-    if value < 1 or value > 3600:
-        raise HTTPException(status_code=400, detail="visibility_timeout_seconds must be between 1 and 3600")
-    return value
-
-
-def _max_stalled_count(value: object) -> int:
-    if isinstance(value, bool) or not isinstance(value, int):
-        raise HTTPException(status_code=400, detail="max_stalled_count must be an integer")
-    if value < 1 or value > 100:
-        raise HTTPException(status_code=400, detail="max_stalled_count must be between 1 and 100")
-    return value
-
-
 def _completion_status(value: object) -> str:
     if not isinstance(value, str):
         raise HTTPException(status_code=400, detail="completion_status must be completed or failed")
@@ -737,10 +397,6 @@ def _completion_status(value: object) -> str:
     if status not in {"completed", "failed"}:
         raise HTTPException(status_code=400, detail="completion_status must be completed or failed")
     return status
-
-
-def _optional_summary(value: object) -> dict[str, object] | None:
-    return _optional_limited_object(value, field_name="completion_summary")
 
 
 def _optional_limited_object(value: object, *, field_name: str) -> dict[str, object] | None:

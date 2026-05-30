@@ -27,23 +27,3 @@ def test_route_package_trial_runs_table_contract() -> None:
     assert "ix_rp_trial_runs_package_status" in {idx.name for idx in table.indexes}
     fk_targets = {str(fk.target_fullname) for fk in table.columns["package_id"].foreign_keys}
     assert fk_targets == {"domain_route_packages.id"}
-
-
-def test_route_package_blocked_urls_table_contract() -> None:
-    table = Base.metadata.tables["route_package_blocked_urls"]
-    assert set(table.columns.keys()) == {
-        "id",
-        "package_id",
-        "trial_run_id",
-        "url",
-        "status",
-        "blocked_reason",
-        "released_at",
-        "created_at",
-    }
-    assert table.columns["status"].type.enums == ["blocked_trial_quota", "released"]
-    assert "ix_rp_blocked_urls_package_status" in {idx.name for idx in table.indexes}
-    fk_targets = {str(fk.target_fullname) for fk in table.columns["package_id"].foreign_keys}
-    assert "domain_route_packages.id" in fk_targets
-    trial_fk_targets = {str(fk.target_fullname) for fk in table.columns["trial_run_id"].foreign_keys}
-    assert "route_package_trial_runs.id" in trial_fk_targets

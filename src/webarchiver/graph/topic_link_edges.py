@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from datetime import UTC, datetime
 from hashlib import sha256
 
 from sqlalchemy import and_, or_
@@ -16,6 +17,51 @@ TOPIC_LINK_GRAPH_COMPRESSION_CAPACITY_PLAN_PROFILE = (
 DEFAULT_TOPIC_LINK_ARC_STREAM_LIMIT = 1000
 MAX_TOPIC_LINK_ARC_STREAM_LIMIT = 10000
 TOPIC_GRAPH_FEATURE_PREVIEW_LIMIT = 10
+
+
+def record_topic_link_edge(
+    db: Session,
+    *,
+    source_url_id: int | None = None,
+    target_url_id: int | None = None,
+    score_json: dict | None = None,
+) -> TopicLinkEdge | None:
+    if source_url_id is None or target_url_id is None:
+        return None
+    now = datetime.now(UTC)
+    edge = (
+        db.query(TopicLinkEdge)
+        .filter(
+            TopicLinkEdge.source_url_id == source_url_id,
+            TopicLinkEdge.target_url_id == target_url_id,
+        )
+        .one_or_none()
+    )
+    topic_score = _score_value(score_json, "hit_score")
+    scorer_version = _string_value(score_json, "scorer_version")
+    if edge is None:
+        edge = TopicLinkEdge(
+            source_url_id=source_url_id,
+            target_url_id=target_url_id,
+            observation_count=1,
+            first_observed_at=now,
+            last_observed_at=now,
+            last_topic_score=topic_score,
+            max_topic_score=topic_score,
+            last_scorer_version=scorer_version,
+        )
+        db.add(edge)
+    else:
+        edge.observation_count = (edge.observation_count or 0) + 1
+        if edge.first_observed_at is None:
+            edge.first_observed_at = now
+        edge.last_observed_at = now
+        edge.last_topic_score = topic_score
+        if topic_score is not None:
+            edge.max_topic_score = topic_score if edge.max_topic_score is None else max(edge.max_topic_score, topic_score)
+        edge.last_scorer_version = scorer_version
+    db.flush()
+    return edge
 
 
 def build_topic_link_arc_stream(
@@ -159,6 +205,24 @@ def _top_graph_feature_rows(rows: object, *, degree_key: str) -> list[dict[str, 
             int(row.get("target_url_id", row.get("source_url_id", 0))),
         ),
     )[:TOPIC_GRAPH_FEATURE_PREVIEW_LIMIT]
+
+
+def _score_value(score_json: dict | None, key: str) -> int | None:
+    if not isinstance(score_json, dict):
+        return None
+    value = score_json.get(key)
+    if isinstance(value, bool):
+        return None
+    if isinstance(value, int):
+        return value
+    return None
+
+
+def _string_value(score_json: dict | None, key: str) -> str | None:
+    if not isinstance(score_json, dict):
+        return None
+    value = score_json.get(key)
+    return value if isinstance(value, str) and value else None
 
 
 def _top_aggregate_feature_rows(rows: object, *, degree_key: str) -> list[dict[str, object]]:

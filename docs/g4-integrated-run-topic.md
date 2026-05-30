@@ -28,7 +28,7 @@ python3 -m webarchiver.main run-topic \
 |---|---|---|
 | `--max-seconds` | 600 | frontier loop 阶段的时间预算（秒） |
 | `--max-iterations` | 100 | frontier loop 阶段的成功迭代数上限 |
-| `--reset` | off | 进 seed 之前先 `DELETE FROM topic_frontier_states / frontier_ready_queue / frontier_attempts` |
+| `--reset` | off | 进 seed 之前先 `DELETE FROM topic_frontier_states / frontier_attempts` |
 | `--no-seed` | off | 跳过 seed-topic 阶段（假定 topic_frontier_states 已经有数据） |
 | `--no-extractor` | off | 跳过 AI 抽取脚本生成阶段 |
 | `--extractor-top-apex` | 2 | frontier loop 后对前 K 个 apex 自动跑 generate-extractor |
@@ -43,7 +43,8 @@ Phase 1  seed                 (可选 --reset 重置 frontier_* 表)
 
 Phase 2  frontier_loop
   └─ archive_service.run_next_frontier(db)  循环：
-     ├─ 从 frontier_ready_queue claim 下一项（topic_score_bucket DESC 优先）
+     ├─ 从 URL/domain/topic frontier state 计算 runtime projection
+     ├─ 选择 topic score / priority 排序最高的可执行项
      ├─ 调 ScriptExecutionService.execute_url 抓页 + 抽链
      └─ UPSERT topic_frontier_states
   └─ 任一终止条件触发后退出：
@@ -93,7 +94,6 @@ python3 -m webarchiver.main run-topic --no-seed \
 |---|---|
 | urls | 2 804 |
 | topic_frontier_states | 2 684 |
-| frontier_ready_queue | 323 |
 | frontier_attempts | 46 |
 | get_captures | 57 |
 | generated_script_runs | 4 |

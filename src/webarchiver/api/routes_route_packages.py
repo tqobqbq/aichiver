@@ -7,8 +7,7 @@ from sqlalchemy.orm import Session
 
 from webarchiver.api.deps import db_session
 from webarchiver.api.runtime import route_package_service
-from webarchiver.db.enums import RoutePackageBlockedUrlStatus
-from webarchiver.db.models import DomainRoutePackage, RoutePackageBlockedUrl, RoutePackageTrialRun
+from webarchiver.db.models import DomainRoutePackage, RoutePackageTrialRun
 from webarchiver.route_packages.registry import _get_registry
 from webarchiver.route_packages.service import RoutePackageServiceError
 
@@ -197,33 +196,6 @@ def reject_trial_run(
         raise _route_package_service_error(exc) from exc
     _get_registry().reload(db)
     return _serialize_trial_run(run)
-
-
-@router.get("/{package_id}/blocked-urls")
-def list_blocked_urls(package_id: int, db: Session = Depends(db_session)) -> dict:
-    rows = (
-        db.query(RoutePackageBlockedUrl)
-        .filter(
-            RoutePackageBlockedUrl.package_id == package_id,
-            RoutePackageBlockedUrl.status == RoutePackageBlockedUrlStatus.BLOCKED_TRIAL_QUOTA,
-        )
-        .order_by(RoutePackageBlockedUrl.id.asc())
-        .all()
-    )
-    return {
-        "items": [
-            {
-                "id": row.id,
-                "package_id": row.package_id,
-                "trial_run_id": row.trial_run_id,
-                "url": row.url,
-                "status": getattr(row.status, "value", row.status),
-                "blocked_reason": row.blocked_reason,
-                "created_at": row.created_at.isoformat() if row.created_at is not None else None,
-            }
-            for row in rows
-        ]
-    }
 
 
 @router.post("/reload")

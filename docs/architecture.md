@@ -30,24 +30,25 @@ WebArchiver 维持两类明显不同的代码边界：
 
 ## 主线二：主题 frontier 调度
 
-`FrontierRunner.run_next()` 使用 `topic_frontier_states` 计算候选投影，先同步到 `frontier_ready_queue`，再只从 ready queue claim 后执行。`frontier_attempts`、`frontier_result_commits`、`frontier_worker_leases`、`host_budget_states`、`branch_yield_metrics` 支撑优先级、host budget、attempt 证据和学习反馈。主题命中判断由 `application.topic_learning` / scorer 持续从标注与运行证据中改进。
+`FrontierRunner.run_next()` 从 `urls`、域名行和 `topic_frontier_states` 直接计算运行时候选投影，选择一个可执行 URL，调用脚本执行，再把事实写回 `frontier_attempts` 和相关 URL/topic counters。调度选择、等待、分组和公平性是进程内计算，不再物化为执行控制表。
 
-调度审计与 claim 生命周期的当前语义：
+调度审计与学习的当前语义：
 
-- **决策审计**：每次 run-next decision audit 以 bounded candidate snapshot 形式**内嵌**在 `frontier_attempts.result_json.frontier_decision_audit`。历史独立表 `frontier_decision_audits` 已移除，不再重建。
-- **claim 生命周期**：当前用 `frontier_ready_queue` 的 claim marker + `frontier_worker_leases`（worker lease generation）表达 claim。历史的 `frontier_leases` 表已移除；其旧语义（synchronous claim lifecycle、manual claim expiry、claim_expired 状态）现由 ready-queue claim marker 与 worker lease 的 `claim_expires_at`/`expires_at` 推导承担。
-- **观测边界**：frontier 保留调度所需的 attempts、ready-queue、worker lease 和 bounded profile 证据；Prometheus metrics / alert-rule / webhook / runbook 观测端点已删除，避免把外部告警平台作为本机主流程的一部分。
+- **决策审计**：每次 run-next 的 bounded candidate snapshot 内嵌在 `frontier_attempts.result_json.frontier_decision_audit`，用于复盘为什么选择某个 URL。
+- **状态边界**：`topic_frontier_states` 只保存 topic score、uncertainty、crawl status、发现来源、计数和 compact metadata；下一次可执行性由运行时投影重新计算。
+- **执行事实**：`frontier_attempts` 是一次选择和执行的事实记录；成功 capture 会同步更新 URL 摘要，并为非 trial capture 写入 `replay_urlkey_capture_index`。
+- **观测边界**：后台维护只做轻量 projection probe 和 generated crawler due scan，不维护内部持久队列或内部告警状态机。
 
 ## 主线三：AI 站点爬虫生成
 
-generated workflow 分析站点、生成/注册/试跑脚本；`generated_site_crawlers`、`generated_site_crawler_payloads` 支撑站点级 crawler 与有用信息 payload（`record_useful_payload` 直写路径）。`generated_crawler_automation_requests` 只作为站点 crawler schedule request 的 lifecycle queue 存在，不再是通用 sensor/repair planner。
+generated workflow 分析站点、生成/注册/试跑脚本；`generated_site_crawlers`、`generated_site_crawler_payloads` 支撑站点级 crawler 与有用信息 payload（`record_useful_payload` 直写路径）。站点 crawler schedule worker 直接扫描 due crawler rows 并推进 cursor，不再维护单独的请求队列表。
 
 生成与评估证据（只保存有用信息、运行中变准）：
 
 - `site_structure_summary` 与 `site_structure_expectations`：AI 对站点结构的分析与期望，驱动脚本生成与漂移判断。
 - `benchmark_score_summary`：生成脚本在 inline trial / benchmark case 上的评分摘要，作为晋升与准确度跟踪依据。
-- generated workflow 的 `max_evaluation_repair_cycles` / `build_evaluation_repair_feedback` 保留 AI 评估修复闭环；站点 crawler 不再有独立 selector patch ledger/control workflow。
-- schedule worker 只消费 `automation_kind=schedule` 的站点 crawler schedule request；generic generated crawler automation planner/recorder 已删除。
+- generated workflow 的 `max_evaluation_repair_cycles` / `build_evaluation_repair_feedback` 保留 AI 评估修复闭环；站点 crawler 不再有独立 selector patch 控制面。
+- schedule worker 只读取 due crawler rows；generic generated crawler automation planner/recorder 已删除。
 - 历史的 AI 计费/配额/快照导出/离线重放分布式 work-queue、payload-extraction work-queue、LSH 相似度索引、prometheus/runbook 可观测性已删除（超配基础设施）。
 
 ## Trial 数据库与隔离

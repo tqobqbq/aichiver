@@ -159,7 +159,7 @@ def test_trial_quota_blocked_state_is_suppressed_not_retry_or_revisit(
         last_attempted_at=datetime.now(UTC),
         last_success_at=previous_success,
         last_capture_id=7,
-        last_error_kind=f"{TRIAL_QUOTA_BLOCKED_ERROR_KIND}:11",
+        last_error_kind=TRIAL_QUOTA_BLOCKED_ERROR_KIND,
         consecutive_failures=0,
     )
 

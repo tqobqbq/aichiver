@@ -8,7 +8,6 @@ class FrontierStrategyDescriptor:
     name: str
     version: str
     ranking_factors: tuple[str, ...]
-    pacing_policy: dict[str, int]
     focus_policy: dict[str, str]
     refetch_policy: dict[str, object]
     robots_policy: dict[str, object]
@@ -21,7 +20,6 @@ class FrontierStrategyDescriptor:
         return {
             "strategy_version": self.version,
             "ranking_factors": list(self.ranking_factors),
-            "pacing_policy": dict(self.pacing_policy),
             "focus_policy": dict(self.focus_policy),
             "refetch_policy": dict(self.refetch_policy),
             "robots_policy": dict(self.robots_policy),
@@ -36,7 +34,6 @@ class FrontierStrategyDescriptor:
             "name": self.name,
             "version": self.version,
             "ranking_factors": list(self.ranking_factors),
-            "pacing_policy": dict(self.pacing_policy),
             "focus_policy": dict(self.focus_policy),
             "refetch_policy": dict(self.refetch_policy),
             "robots_policy": dict(self.robots_policy),
@@ -59,19 +56,6 @@ DEFAULT_FRONTIER_STRATEGY = FrontierStrategyDescriptor(
         "path_priority",
         "render_hint",
     ),
-    pacing_policy={
-        "low_yield_single_concurrency_threshold": -50,
-        "high_latency_single_concurrency_ms": 5000,
-        "low_yield_cooldown_threshold": -80,
-        "low_yield_cooldown_seconds": 600,
-        "slow_success_cooldown_latency_ms": 10000,
-        "slow_success_cooldown_seconds": 300,
-        "autothrottle_enabled": 1,
-        "autothrottle_target_latency_ms": 3000,
-        "autothrottle_max_concurrency": 4,
-        "autothrottle_min_delay_ms": 500,
-        "autothrottle_max_delay_ms": 30000,
-    },
     focus_policy={
         "mode": "soft-focus",
         "irrelevant_page_outlink_policy": "score",
@@ -104,7 +88,6 @@ DEFAULT_FRONTIER_STRATEGY = FrontierStrategyDescriptor(
             "topic_hit_rate",
             "capture_success_rate",
             "mean_selected_priority",
-            "host_budget_block_rate",
             "duplicate_suppression_rate",
             "discovery_hit_rate",
             "mean_discovered_url_count",
@@ -138,7 +121,6 @@ _ALLOWED_EVALUATION_METRICS = {
     "topic_hit_rate",
     "capture_success_rate",
     "mean_selected_priority",
-    "host_budget_block_rate",
     "duplicate_suppression_rate",
     "discovery_hit_rate",
     "mean_discovered_url_count",
@@ -166,7 +148,6 @@ def frontier_strategy_descriptor(name: str | None) -> FrontierStrategyDescriptor
         name=str(name),
         version=f"{name}-unversioned",
         ranking_factors=DEFAULT_FRONTIER_STRATEGY.ranking_factors,
-        pacing_policy=dict(DEFAULT_FRONTIER_STRATEGY.pacing_policy),
         focus_policy=dict(DEFAULT_FRONTIER_STRATEGY.focus_policy),
         refetch_policy=dict(DEFAULT_FRONTIER_STRATEGY.refetch_policy),
         robots_policy=dict(DEFAULT_FRONTIER_STRATEGY.robots_policy),
@@ -192,15 +173,6 @@ def frontier_strategy_descriptor_from_json(
         or len(set(ranking_factors)) != len(ranking_factors)
     ):
         ranking_factors = list(DEFAULT_FRONTIER_STRATEGY.ranking_factors)
-    pacing_policy = dict(DEFAULT_FRONTIER_STRATEGY.pacing_policy)
-    raw_pacing_policy = descriptor_json.get("pacing_policy")
-    if isinstance(raw_pacing_policy, dict):
-        for key, value in raw_pacing_policy.items():
-            if key in pacing_policy:
-                try:
-                    pacing_policy[key] = int(value)
-                except (TypeError, ValueError):
-                    continue
     focus_policy = dict(DEFAULT_FRONTIER_STRATEGY.focus_policy)
     raw_focus_policy = descriptor_json.get("focus_policy")
     if isinstance(raw_focus_policy, dict):
@@ -290,7 +262,7 @@ def frontier_strategy_descriptor_from_json(
         if isinstance(source, str) and source:
             queue_policy["source"] = source
         queue_model = raw_queue_policy.get("queue_model")
-        if queue_model in {"projection", "durable_request_queue"}:
+        if queue_model == "projection":
             queue_policy["queue_model"] = queue_model
         ordering = raw_queue_policy.get("ordering")
         if ordering in {"priority", "fifo", "lifo"}:
@@ -334,7 +306,6 @@ def frontier_strategy_descriptor_from_json(
         name=name or DEFAULT_FRONTIER_STRATEGY.name,
         version=version or DEFAULT_FRONTIER_STRATEGY.version,
         ranking_factors=tuple(ranking_factors),
-        pacing_policy=pacing_policy,
         focus_policy=focus_policy,
         refetch_policy=refetch_policy,
         robots_policy=robots_policy,
@@ -508,10 +479,9 @@ def validate_frontier_strategy_descriptor_json(descriptor_json: dict | None) -> 
                     raise ValueError("invalid frontier strategy descriptor: queue_policy.source must be non-empty")
                 continue
             if key == "queue_model":
-                if value not in {"projection", "durable_request_queue"}:
+                if value != "projection":
                     raise ValueError(
-                        "invalid frontier strategy descriptor: "
-                        "queue_policy.queue_model must be projection or durable_request_queue"
+                        "invalid frontier strategy descriptor: queue_policy.queue_model must be projection"
                     )
                 continue
             if key == "ordering":
@@ -567,27 +537,5 @@ def validate_frontier_strategy_descriptor_json(descriptor_json: dict | None) -> 
                 if value <= 0:
                     raise ValueError(f"invalid frontier strategy descriptor: audit_policy.{key} must be positive")
 
-    if "pacing_policy" not in descriptor_json:
-        return
-    pacing_policy = descriptor_json["pacing_policy"]
-    if not isinstance(pacing_policy, dict):
-        raise ValueError("invalid frontier strategy descriptor: pacing_policy must be an object")
-
-    allowed_keys = set(DEFAULT_FRONTIER_STRATEGY.pacing_policy)
-    threshold_keys = {
-        "low_yield_single_concurrency_threshold",
-        "low_yield_cooldown_threshold",
-    }
-    for key, value in pacing_policy.items():
-        if key not in allowed_keys:
-            raise ValueError(f"invalid frontier strategy descriptor: unknown pacing_policy key {key}")
-        if isinstance(value, bool) or not isinstance(value, int):
-            raise ValueError(f"invalid frontier strategy descriptor: pacing_policy.{key} must be an integer")
-        if key in threshold_keys:
-            if value < -100 or value > 100:
-                raise ValueError(
-                    f"invalid frontier strategy descriptor: pacing_policy.{key} must be between -100 and 100"
-                )
-            continue
-        if value < 0:
-            raise ValueError(f"invalid frontier strategy descriptor: pacing_policy.{key} must be non-negative")
+    if "pacing_policy" in descriptor_json:
+        raise ValueError("invalid frontier strategy descriptor: pacing_policy is not supported")

@@ -209,7 +209,6 @@ def logged_feedback_metadata(
             "not_exploration_probability",
             "not_counterfactual_policy_evaluation",
             "not_candidate_action_export",
-            "host_budget_constraints_applied_before_selection",
             "raw_urls_not_returned",
             "raw_branch_scope_keys_not_returned",
         ],

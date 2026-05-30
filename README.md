@@ -27,7 +27,7 @@ WebArchiver 的目标不是做一个通用抓取脚本集合，而是做一个�
 系统应当支持：
 
 - 通过多种采集方式归档页面
-- 以 topic frontier 状态、调度尝试和 host budget 为基础迭代发现高价值 URL
+- 以 topic frontier 状态、运行时投影和调度尝试为基础迭代发现高价值 URL
 - 使用脚本持久化领域特定结果
 - 使用 AI 分析已抓取页面并生成新脚本
 - 让 AI 生成的路由包先试运行，再经人工审核晋升为受信任包
@@ -72,12 +72,13 @@ discovered URLs by topic relevance. Operators can review uncertain pages through
 
 1. `docs/requirements-and-framework.md`
 2. `docs/architecture.md`
-3. `docs/repository-structure.md`
-4. `docs/implementation-plan.md`
-5. `docs/2026-05-28-three-mainline-simplification-log.md`
-6. `docs/current-state-and-architecture-debt.md`
-7. `docs/productization-readiness.md`
-8. `docs/security.md`、`docs/rollout.md`、`docs/script-authoring.md`、`docs/setup-local.md`
+3. `docs/persistence-principles.md`
+4. `docs/repository-structure.md`
+5. `docs/implementation-plan.md`
+6. `docs/2026-05-28-three-mainline-simplification-log.md`
+7. `docs/current-state-and-architecture-debt.md`
+8. `docs/productization-readiness.md`
+9. `docs/security.md`、`docs/rollout.md`、`docs/script-authoring.md`、`docs/setup-local.md`
 
 ## 文档判定规则
 
@@ -90,8 +91,9 @@ discovered URLs by topic relevance. Operators can review uncertain pages through
 
 1. `docs/requirements-and-framework.md`
 2. `docs/architecture.md`
-3. `docs/repository-structure.md`
-4. `docs/implementation-plan.md`
+3. `docs/persistence-principles.md`
+4. `docs/repository-structure.md`
+5. `docs/implementation-plan.md`
 
 ## 代码结构摘要
 
@@ -100,7 +102,7 @@ discovered URLs by topic relevance. Operators can review uncertain pages through
 - `src/webarchiver/db/`：数据库模型、枚举、session、bootstrap
 - `src/webarchiver/route_packages/`：路由包治理、试运行、激活、回滚
 - `src/webarchiver/worker/`：试运行包受限子进程执行
-- `src/webarchiver/scheduler/`：共享调度与冷却策略
+- `src/webarchiver/scheduler/`：共享调度、URL 身份和运行时选择策略
 - `scripts/`：动态加载脚本和路由包目录
 - `tests/unit/`：契约、边界和回归测试
 

@@ -73,7 +73,6 @@ def frontier_trace(db: Session = Depends(db_session)) -> dict[str, list]:
                 "status": row.status,
                 "attempt_count": row.attempt_count,
                 "reason": _serialize_reason_tags(row.hints.reason_tags),
-                "next_eligible_at": row.next_eligible_at.isoformat() if row.next_eligible_at else None,
             }
             for row in rows
         ]

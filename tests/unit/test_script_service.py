@@ -183,7 +183,7 @@ def test_execute_url_blocks_trial_package_when_quota_is_exhausted() -> None:
     claim = SimpleNamespace(
         allowed=False,
         trial_run=SimpleNamespace(id=9),
-        blocked_url=SimpleNamespace(id=11, url="https://example.com/a"),
+        blocked_url="https://example.com/a",
     )
     service.route_package_service = MagicMock()
     service.route_package_service.claim_trial_execution.return_value = claim
@@ -193,7 +193,7 @@ def test_execute_url_blocks_trial_package_when_quota_is_exhausted() -> None:
     assert isinstance(result, TrialBlockedResult)
     assert result.package_id == 5
     assert result.trial_run_id == 9
-    assert result.blocked_url_id == 11
+    assert result.url == "https://example.com/a"
     assert result.reason == "trial_quota_exhausted"
 
 
@@ -767,7 +767,7 @@ def test_execute_url_raises_for_unknown_route_package_status() -> None:
         raise AssertionError("Expected ValueError for unsupported route package selection status")
 
 
-def test_execute_url_raises_clear_error_when_trial_claim_lacks_blocked_metadata() -> None:
+def test_execute_url_uses_requested_url_when_trial_claim_has_no_blocked_url() -> None:
     db = MagicMock()
     apex_domain = SimpleNamespace(id=7, apex_hostname="example.com")
     apex_query = MagicMock()
@@ -787,12 +787,10 @@ def test_execute_url_raises_clear_error_when_trial_claim_lacks_blocked_metadata(
     service.route_package_service = MagicMock()
     service.route_package_service.claim_trial_execution.return_value = claim
 
-    try:
-        service.execute_url(db, "https://example.com/a")
-    except RuntimeError as exc:
-        assert str(exc) == "Trial claim missing blocked execution metadata"
-    else:
-        raise AssertionError("Expected RuntimeError for malformed blocked trial claim")
+    result = service.execute_url(db, "https://example.com/a")
+
+    assert isinstance(result, TrialBlockedResult)
+    assert result.url == "https://example.com/a"
 
 
 def test_execute_url_raises_clear_error_when_trial_claim_lacks_trial_run_metadata() -> None:

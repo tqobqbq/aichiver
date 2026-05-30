@@ -1,12 +1,11 @@
 from __future__ import annotations
 
-from datetime import UTC, datetime
 import json
 import sys
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, patch
 
-from webarchiver.main import build_parser, main, run_background_maintenance_daemon, run_frontier_worker_daemon
+from webarchiver.main import build_parser, main, run_background_maintenance_daemon
 from webarchiver.settings import Settings
 
 
@@ -200,46 +199,28 @@ def test_parser_includes_artifact_storage_missing_reference_repair_command() -> 
 
 
 
-def test_parser_includes_frontier_reclaim_expired_claims_command() -> None:
-    parser = build_parser()
-
-    args = parser.parse_args(["frontier-reclaim-expired-claims", "--limit", "25"])
-
-    assert args.command == "frontier-reclaim-expired-claims"
-    assert args.limit == 25
-
-
-def test_parser_includes_frontier_worker_daemon_command() -> None:
+def test_parser_includes_frontier_loop_command() -> None:
     parser = build_parser()
 
     args = parser.parse_args(
         [
-            "frontier-worker-daemon",
-            "--worker-id",
-            "worker-a",
-            "--shard-id",
-            "7",
-            "--crawl-job-id",
-            "30",
-            "--tick-interval-seconds",
-            "0.5",
-            "--lease-duration-seconds",
-            "60",
-            "--heartbeat-interval-seconds",
-            "15",
-            "--max-ticks",
-            "2",
+            "frontier-loop",
+            "--max-iterations",
+            "3",
+            "--max-seconds",
+            "5",
+            "--progress-every",
+            "1",
+            "--idle-sleep-seconds",
+            "0.25",
         ]
     )
 
-    assert args.command == "frontier-worker-daemon"
-    assert args.worker_id == "worker-a"
-    assert args.shard_id == 7
-    assert args.crawl_job_id == 30
-    assert args.tick_interval_seconds == 0.5
-    assert args.lease_duration_seconds == 60
-    assert args.heartbeat_interval_seconds == 15
-    assert args.max_ticks == 2
+    assert args.command == "frontier-loop"
+    assert args.max_iterations == 3
+    assert args.max_seconds == 5
+    assert args.progress_every == 1
+    assert args.idle_sleep_seconds == 0.25
 
 
 
@@ -1216,44 +1197,45 @@ def test_main_artifact_storage_missing_reference_repair_prints_summary(capsys) -
 
 
 
-def test_main_frontier_reclaim_expired_claims_runs_runner_and_closes_session(capsys) -> None:
+def test_main_frontier_loop_runs_direct_projection_iteration_and_closes_session(capsys) -> None:
     db = MagicMock()
     session_factory = MagicMock(return_value=db)
     archive_service = MagicMock()
-    archive_service.frontier_runner.reclaim_expired_ready_queue_claims.return_value = [
-        SimpleNamespace(
-            id=12,
-            url_id=4,
-            url="https://example.com/page",
-            lease_token="expired-token",
-            status="expired",
-            expires_at=datetime(2026, 5, 12, 9, 50, tzinfo=UTC),
-            finished_at=datetime(2026, 5, 12, 10, 0, tzinfo=UTC),
-            result_json={"status": "expired", "reason": "claim_expired"},
-            created_at=datetime(2026, 5, 12, 9, 40, tzinfo=UTC),
-        )
-    ]
+    archive_service.run_next_frontier.return_value = {"status": "captured"}
 
-    with patch.object(sys, "argv", ["webarchiver", "frontier-reclaim-expired-claims", "--limit", "25"]), patch(
-        "webarchiver.main.SessionLocal",
-        session_factory,
-    ), patch("webarchiver.main.archive_service", archive_service):
+    with patch.object(
+        sys,
+        "argv",
+        [
+            "webarchiver",
+            "frontier-loop",
+            "--max-iterations",
+            "1",
+            "--max-seconds",
+            "60",
+            "--progress-every",
+            "99",
+        ],
+    ), patch("webarchiver.main.SessionLocal", session_factory), patch("webarchiver.main.archive_service", archive_service):
         main()
 
     session_factory.assert_called_once_with()
-    archive_service.frontier_runner.reclaim_expired_ready_queue_claims.assert_called_once_with(db, limit=25)
+    archive_service.run_next_frontier.assert_called_once_with(db)
     db.close.assert_called_once_with()
-    output = capsys.readouterr().out
-    assert '"expired_claim_count": 1' in output
-    assert '"reason": "claim_expired"' in output
+    assert json.loads(capsys.readouterr().out) == {
+        "elapsed_seconds": 0.0,
+        "iterations": 1,
+        "status_counts": {"captured": 1},
+        "stop_reason": "max_iterations",
+    }
 
 
 def test_run_background_maintenance_daemon_force_enables_service_and_stops() -> None:
     service = MagicMock()
     service.config = SimpleNamespace(enabled=False)
     service.status_snapshot.side_effect = [
-        {"enabled": True, "ready_queue_sync": {"status": "active"}},
-        {"enabled": True, "ready_queue_sync": {"status": "active", "tick_count": 1}},
+        {"enabled": True, "frontier_projection": {"status": "active"}},
+        {"enabled": True, "frontier_projection": {"status": "active", "tick_count": 1}},
     ]
     service.start = AsyncMock()
     service.stop = AsyncMock()
@@ -1275,8 +1257,8 @@ def test_run_background_maintenance_daemon_force_enables_service_and_stops() -> 
     assert result["status"] == "stopped_after_max_run_seconds"
     assert result["force_enabled"] is True
     assert result["max_run_seconds"] == 0
-    assert result["initial_background_maintenance"]["ready_queue_sync"]["status"] == "active"
-    assert result["final_background_maintenance"]["ready_queue_sync"]["tick_count"] == 1
+    assert result["initial_background_maintenance"]["frontier_projection"]["status"] == "active"
+    assert result["final_background_maintenance"]["frontier_projection"]["tick_count"] == 1
     assert "single_process_background_maintenance_daemon" in result["limitations"]
     assert "not_distributed_worker_cluster" in result["limitations"]
 
@@ -1319,154 +1301,6 @@ def test_main_background_maintenance_daemon_prints_summary(capsys) -> None:
         main()
 
     daemon.assert_called_once_with(max_run_seconds=0.0, force_enabled=True)
-    assert json.loads(capsys.readouterr().out) == payload
-
-
-def test_run_frontier_worker_daemon_acquires_lease_and_ticks_until_max_ticks() -> None:
-    runner = MagicMock()
-    acquired_at = datetime(2026, 5, 23, 10, 0, tzinfo=UTC)
-    runner.acquire_frontier_worker_lease.return_value = SimpleNamespace(
-        id=7,
-        worker_id="worker-a",
-        shard_id=3,
-        host_partition_id=9,
-        lease_generation=4,
-        status="active",
-        acquired_at=acquired_at,
-        renewed_at=acquired_at,
-        expires_at=acquired_at,
-        lease_duration_seconds=60,
-        heartbeat_interval_seconds=15,
-        transition_count=1,
-        worker_set_hash="workers-hash",
-        lease_json={"profile": "kubernetes-inspired-frontier-worker-lease-v1"},
-        created_at=acquired_at,
-        updated_at=acquired_at,
-    )
-    runner.frontier_worker_tick.side_effect = [
-        {"status": "ran", "lease_token": "secret-token"},
-        {"status": "no_claimable_ready_queue_item"},
-    ]
-    sessions = [MagicMock(), MagicMock(), MagicMock()]
-    session_factory = MagicMock(side_effect=sessions)
-    sleep_fn = MagicMock()
-
-    result = run_frontier_worker_daemon(
-        worker_id=" worker-a ",
-        shard_id=3,
-        crawl_job_id=30,
-        tick_interval_seconds=0.5,
-        lease_duration_seconds=60,
-        heartbeat_interval_seconds=15,
-        host_partition_id=9,
-        worker_set_hash="workers-hash",
-        max_ticks=2,
-        runner=runner,
-        session_factory=session_factory,
-        sleep_fn=sleep_fn,
-    )
-
-    runner.acquire_frontier_worker_lease.assert_called_once_with(
-        sessions[0],
-        worker_id="worker-a",
-        shard_id=3,
-        host_partition_id=9,
-        worker_set_hash="workers-hash",
-        lease_duration_seconds=60,
-        heartbeat_interval_seconds=15,
-    )
-    assert runner.frontier_worker_tick.call_count == 2
-    runner.frontier_worker_tick.assert_any_call(
-        sessions[1],
-        worker_id="worker-a",
-        shard_id=3,
-        worker_lease_generation=4,
-        crawl_job_id=30,
-    )
-    runner.frontier_worker_tick.assert_any_call(
-        sessions[2],
-        worker_id="worker-a",
-        shard_id=3,
-        worker_lease_generation=4,
-        crawl_job_id=30,
-    )
-    for session in sessions:
-        session.close.assert_called_once_with()
-    sleep_fn.assert_called_once_with(0.5)
-    assert result["profile"] == "frontier-worker-daemon-run-v1"
-    assert result["status"] == "stopped_after_max_ticks"
-    assert result["worker_id"] == "worker-a"
-    assert result["worker_lease_generation"] == 4
-    assert result["tick_count"] == 2
-    assert result["tick_status_counts"] == {"ran": 1, "no_claimable_ready_queue_item": 1}
-    assert result["acquired_worker_lease"]["lease_generation"] == 4
-    assert "single_process_worker_daemon" in result["limitations"]
-    assert "not_distributed_worker_cluster" in result["limitations"]
-
-
-def test_run_frontier_worker_daemon_can_reuse_existing_generation_without_acquire() -> None:
-    runner = MagicMock()
-    runner.frontier_worker_tick.return_value = {"status": "no_claimable_ready_queue_item"}
-    session = MagicMock()
-    session_factory = MagicMock(return_value=session)
-
-    result = run_frontier_worker_daemon(
-        worker_id="worker-a",
-        shard_id=3,
-        worker_lease_generation=5,
-        max_ticks=1,
-        runner=runner,
-        session_factory=session_factory,
-        sleep_fn=MagicMock(),
-    )
-
-    runner.acquire_frontier_worker_lease.assert_not_called()
-    runner.frontier_worker_tick.assert_called_once_with(
-        session,
-        worker_id="worker-a",
-        shard_id=3,
-        worker_lease_generation=5,
-        crawl_job_id=None,
-    )
-    assert result["worker_lease_generation"] == 5
-    assert result["acquired_worker_lease"] is None
-
-
-def test_main_frontier_worker_daemon_prints_summary(capsys) -> None:
-    payload = {
-        "profile": "frontier-worker-daemon-run-v1",
-        "status": "stopped_after_max_ticks",
-        "tick_count": 1,
-    }
-
-    with patch.object(
-        sys,
-        "argv",
-        [
-            "webarchiver",
-            "frontier-worker-daemon",
-            "--worker-id",
-            "worker-a",
-            "--shard-id",
-            "3",
-            "--max-ticks",
-            "1",
-        ],
-    ), patch("webarchiver.main.run_frontier_worker_daemon", return_value=payload) as daemon:
-        main()
-
-    daemon.assert_called_once_with(
-        worker_id="worker-a",
-        shard_id=3,
-        crawl_job_id=None,
-        tick_interval_seconds=1.0,
-        lease_duration_seconds=30,
-        heartbeat_interval_seconds=10,
-        worker_lease_generation=None,
-        host_partition_id=None,
-        worker_set_hash=None,
-        max_ticks=1,
-    )
     assert json.loads(capsys.readouterr().out) == payload
 
 

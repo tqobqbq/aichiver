@@ -15,7 +15,7 @@ def extract_apex_domain(url: str) -> str:
     this returns the eTLD+1 (e.g. ``forum.example.co.uk`` -> ``example.co.uk``,
     ``bar.github.io`` -> ``bar.github.io``). For IP addresses, ``localhost``,
     or hostnames not in the PSL, it falls back to the bare hostname so that
-    host budget aggregation still groups requests sensibly.
+    frontier grouping still groups requests sensibly.
     """
 
     apex = registered_domain(url)

@@ -147,7 +147,7 @@ Scheduling state is carried directly on the `urls` table rather than in a separa
 - `last_error_kind`
 - `consecutive_failures`
 
-`FrontierRunner` projects candidate URLs from the `urls` table, applying domain cooldown, path heuristics, and quota policies to determine eligibility.
+`FrontierRunner` projects candidate URLs from the `urls` table, domain rows, and topic frontier state, applying path heuristics and runtime policy checks to determine eligibility.
 
 This preserves room for future iterative formulas without forcing the formula into v1 immediately.
 

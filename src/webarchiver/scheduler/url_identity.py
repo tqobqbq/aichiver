@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-from datetime import UTC, datetime
 import hashlib
 import os
 from pathlib import Path
@@ -58,7 +57,7 @@ def _public_suffix_extractor():
 
     The extractor includes Mozilla PSL *private* domains so that GitHub Pages
     projects, S3 buckets, Vercel apps, and similar shared-suffix hosts are
-    treated as distinct registered domains for host-budget purposes. When
+    treated as distinct registered domains for scheduling and storage. When
     ``WEBARCHIVER_PUBLIC_SUFFIX_LIST_PATH`` points at a local snapshot, that
     file is used as the only suffix source. When ``WEBARCHIVER_TLDEXTRACT_OFFLINE``
     is truthy or ``tldextract`` is not importable, runtime network refreshes are
@@ -179,7 +178,7 @@ def public_suffix_identity_profile(sample_urls: list[str] | None = None) -> dict
         "read_only_identity_profile",
         "not_psl_update_checker",
         "not_domain_backfill_migration",
-        "not_runtime_budget_mutation",
+        "not_runtime_scheduling_mutation",
         "raw_urls_not_returned",
     ]
     if not snapshot_configured:
@@ -198,7 +197,7 @@ def public_suffix_identity_profile(sample_urls: list[str] | None = None) -> dict
         "configured_snapshot_available": snapshot_available,
         "apex_storage_contract": "apex_domains.apex_hostname=eTLD_plus_one_or_private_suffix_owner",
         "full_domain_storage_contract": "full_domains.subdomain=labels_above_apex_or_null",
-        "host_budget_contract": "host_budget_and_frontier_grouping_use_apex_domain",
+        "frontier_grouping_contract": "frontier_grouping_uses_apex_domain",
         "sample_limit": sample_limit,
         "sample_profiles": sample_profiles,
         "limitations": limitations,
@@ -307,201 +306,6 @@ def mercator_host_locality_key(url: str, *, prefix_bits: int = 64) -> dict[str, 
             "diagnostic_identity_only",
         ],
     }
-
-
-def frontier_host_partition(url: str, *, partition_count: int = 1024) -> dict[str, object]:
-    if partition_count < 1:
-        raise ValueError("partition_count must be >= 1")
-    parts = urlsplit(canonical_frontier_key(url))
-    partition_key = parts.hostname or ""
-    digest = hashlib.sha256(partition_key.encode("utf-8")).hexdigest()
-    hash_prefix = digest[:16]
-    return {
-        "profile": "ubicrawler-inspired-frontier-host-partition-v1",
-        "source": "scheduler.url_identity.frontier_host_partition",
-        "partition_key_kind": "host",
-        "partition_count": partition_count,
-        "partition_id": int(hash_prefix, 16) % partition_count,
-        "partition_key_hash_prefix": hash_prefix,
-        "hash_algorithm": "sha256",
-        "limitations": [
-            "modulo_partition_not_consistent_hash_ring",
-            "diagnostic_assignment_only",
-            "not_worker_lease",
-        ],
-    }
-
-
-def frontier_worker_assignment(
-    url: str,
-    *,
-    worker_ids: list[str],
-    ring_version: str = "default",
-    replica_count: int = 1,
-) -> dict[str, object]:
-    workers = _normalize_worker_ids(worker_ids)
-    _validate_replica_count(replica_count)
-    normalized_ring_version = ring_version.strip() or "default"
-    parts = urlsplit(canonical_frontier_key(url))
-    partition_key = parts.hostname or ""
-    partition_hash_prefix = hashlib.sha256(partition_key.encode("utf-8")).hexdigest()[:16]
-    assigned_worker, best_score = _highest_random_weight_worker(
-        partition_key,
-        workers=workers,
-        ring_version=normalized_ring_version,
-        replica_count=replica_count,
-    )
-
-    return {
-        "profile": "ubicrawler-inspired-frontier-worker-assignment-v1",
-        "source": "scheduler.url_identity.frontier_worker_assignment",
-        "partition_key_kind": "host",
-        "partition_key_hash_prefix": partition_hash_prefix,
-        "assignment_algorithm": "highest-random-weight",
-        "hash_algorithm": "sha256",
-        "ring_version": normalized_ring_version,
-        "replica_count": replica_count,
-        "worker_count": len(workers),
-        "worker_set_hash": _worker_set_hash(
-            workers=workers,
-            ring_version=normalized_ring_version,
-            replica_count=replica_count,
-        ),
-        "assigned_worker_id": assigned_worker,
-        "assignment_score_hash_prefix": best_score[:16],
-        "limitations": [
-            "diagnostic_assignment_only",
-            "not_frontier_claim",
-            "not_worker_lease",
-            "no_failure_detector",
-        ],
-    }
-
-
-def frontier_ready_row_key(
-    url: str,
-    *,
-    url_id: int,
-    frontier_state_id: int | None,
-    next_eligible_at: datetime | None,
-    priority: int,
-    status: str,
-    eligible_by_domain: bool,
-    suppression_hint: str | None,
-    should_render: bool,
-    partition_count: int = 1024,
-    ready_bucket_seconds: int = 300,
-    projection_now: datetime | None = None,
-) -> dict[str, object]:
-    if isinstance(url_id, bool) or url_id < 1:
-        raise ValueError("url_id must be >= 1")
-    if frontier_state_id is not None and (isinstance(frontier_state_id, bool) or frontier_state_id < 1):
-        raise ValueError("frontier_state_id must be >= 1 when provided")
-    if isinstance(priority, bool) or not isinstance(priority, int):
-        raise ValueError("priority must be an integer")
-    if isinstance(partition_count, bool) or partition_count < 1:
-        raise ValueError("partition_count must be >= 1")
-    if isinstance(ready_bucket_seconds, bool) or ready_bucket_seconds < 1:
-        raise ValueError("ready_bucket_seconds must be >= 1")
-
-    canonical_key = canonical_frontier_key(url)
-    host = urlsplit(canonical_key).hostname or ""
-    canonical_hash = canonical_frontier_hash(canonical_key)
-    host_hash = hashlib.sha256(host.encode("utf-8")).hexdigest()
-    partition = frontier_host_partition(url, partition_count=partition_count)
-    ready_at = next_eligible_at or projection_now or datetime.now(UTC)
-    if ready_at.tzinfo is None:
-        ready_at = ready_at.replace(tzinfo=UTC)
-    ready_at_ms = int(ready_at.timestamp() * 1000)
-    ready_bucket = (int(ready_at.timestamp()) // ready_bucket_seconds) * ready_bucket_seconds
-    bounded_priority = max(0, min(100, priority))
-    flags = 0
-    if eligible_by_domain:
-        flags |= 1
-    if suppression_hint:
-        flags |= 2
-    if should_render:
-        flags |= 4
-    if next_eligible_at is not None:
-        flags |= 8
-
-    return {
-        "profile": "cassandra-rocksdb-inspired-frontier-ready-row-key-v1",
-        "source": "scheduler.url_identity.frontier_ready_row_key",
-        "storage_model": "compact_hot_queue_ready_row",
-        "canonicalization_source": "scheduler.url_identity.canonical_frontier_key",
-        "partition_key": {
-            "shard_id": partition["partition_id"],
-            "ready_bucket": ready_bucket,
-        },
-        "clustering_key": {
-            "next_eligible_at_ms": ready_at_ms,
-            "priority_desc": -bounded_priority,
-            "url_id": url_id,
-        },
-        "value_shape": {
-            "frontier_state_id": frontier_state_id,
-            "url_digest64": canonical_hash[:16],
-            "host_hash64": host_hash[:16],
-            "score_pack32": bounded_priority,
-            "flags16": flags,
-        },
-        "ready_at_source": "next_eligible_at" if next_eligible_at is not None else "projection_now",
-        "raw_url_persisted": False,
-        "limitations": [
-            "diagnostic_key_only",
-            "not_new_durable_queue",
-            "not_runtime_storage_engine",
-            "not_worker_lease",
-            "not_raw_url_store",
-        ],
-    }
-
-
-def _normalize_worker_ids(worker_ids: list[str]) -> list[str]:
-    workers = sorted({worker_id.strip() for worker_id in worker_ids if worker_id.strip()})
-    if not workers:
-        raise ValueError("worker_ids must include at least one non-empty worker id")
-    return workers
-
-
-def _validate_replica_count(replica_count: int) -> None:
-    if isinstance(replica_count, bool) or replica_count < 1:
-        raise ValueError("replica_count must be >= 1")
-
-
-def _worker_set_hash(*, workers: list[str], ring_version: str, replica_count: int) -> str:
-    return hashlib.sha256(
-        "\n".join([ring_version, str(replica_count), *workers]).encode("utf-8")
-    ).hexdigest()
-
-
-def _highest_random_weight_worker(
-    partition_key: str,
-    *,
-    workers: list[str],
-    ring_version: str,
-    replica_count: int,
-) -> tuple[str, str]:
-    best_worker = workers[0]
-    best_score = ""
-    for worker in workers:
-        for replica in range(replica_count):
-            score = hashlib.sha256(
-                "\n".join(
-                    [
-                        "frontier-worker-assignment-v1",
-                        ring_version,
-                        partition_key,
-                        worker,
-                        str(replica),
-                    ]
-                ).encode("utf-8")
-            ).hexdigest()
-            if score > best_score:
-                best_score = score
-                best_worker = worker
-    return best_worker, best_score
 
 
 def _is_default_port(scheme: str, port: int) -> bool:

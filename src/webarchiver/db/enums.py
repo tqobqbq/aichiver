@@ -31,11 +31,6 @@ class RoutePackageTrialStatus(str, Enum):
     REJECTED = "rejected"
 
 
-class RoutePackageBlockedUrlStatus(str, Enum):
-    BLOCKED_TRIAL_QUOTA = "blocked_trial_quota"
-    RELEASED = "released"
-
-
 class DdlMode(str, Enum):
     SIMULATE = "simulate"
     ENABLED = "enabled"

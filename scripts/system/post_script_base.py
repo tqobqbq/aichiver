@@ -9,7 +9,6 @@ from webarchiver.db.codebooks import content_type_codes
 from webarchiver.db.enums import CaptureStatus, TriggerType
 from webarchiver.db.models import Artifact, PostCapture
 from webarchiver.db.session import SessionLocal
-from webarchiver.scheduler.domain_budget import record_domain_success
 from webarchiver.script_runtime.context import ScriptContext
 from webarchiver.storage.factory import build_artifact_storage
 
@@ -78,7 +77,8 @@ class PostBaselineCrawlerScript:
             )
             apex_domain = ctx.get_or_create_apex_domain(str(response.url))
             if apex_domain is not None:
-                record_domain_success(apex_domain)
+                apex_domain.crawl_count = (apex_domain.crawl_count or 0) + 1
+                apex_domain.success_count = (apex_domain.success_count or 0) + 1
             db.commit()
             return {
                 "capture_kind": "post",

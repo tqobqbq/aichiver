@@ -135,7 +135,6 @@ def system_overview(db: Session = Depends(db_session)) -> dict[str, object]:
                     "apex_hostname": row.apex_hostname,
                     "success_count": row.success_count,
                     "failure_count": row.failure_count,
-                    "cooldown_until": _isoformat(row.cooldown_until),
                 }
                 for row in recent_domains
             ],

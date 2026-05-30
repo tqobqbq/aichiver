@@ -9,6 +9,7 @@ import os
 import json
 from pathlib import Path
 import re
+import secrets
 import sys
 import time
 from urllib.parse import ParseResult, urlparse
@@ -24,7 +25,6 @@ from webarchiver.application.storage_lifecycle import (
     cleanup_orphan_artifacts,
     repair_missing_artifact_storage_references,
 )
-from webarchiver.application.work_queue_lifecycle import issue_claim_token
 from webarchiver.db.session import SessionLocal
 from webarchiver.application.readiness import build_ai_provider_status, build_readiness_snapshot
 from webarchiver.settings import get_settings
@@ -111,7 +111,7 @@ def build_parser() -> argparse.ArgumentParser:
     seed_topic_parser.add_argument(
         "--reset",
         action="store_true",
-        help="Truncate topic_frontier_states, frontier_ready_queue, and frontier_attempts before seeding",
+        help="Truncate topic_frontier_states and frontier_attempts before seeding",
     )
     frontier_loop_parser = subparsers.add_parser(
         "frontier-loop",
@@ -194,18 +194,18 @@ def build_parser() -> argparse.ArgumentParser:
         "--max-seconds",
         type=float,
         default=600.0,
-        help="Time budget for the frontier loop phase (default 600s)",
+        help="Time limit for the frontier loop phase (default 600s)",
     )
     run_topic_parser.add_argument(
         "--max-iterations",
         type=int,
         default=100,
-        help="Iteration budget for the frontier loop phase (default 100)",
+        help="Iteration limit for the frontier loop phase (default 100)",
     )
     run_topic_parser.add_argument(
         "--reset",
         action="store_true",
-        help="Wipe topic_frontier_states / frontier_ready_queue / frontier_attempts before seeding",
+        help="Wipe topic_frontier_states / frontier_attempts before seeding",
     )
     run_topic_parser.add_argument(
         "--no-seed",
@@ -271,61 +271,6 @@ def build_parser() -> argparse.ArgumentParser:
         "--apply",
         action="store_true",
         help="Actually copy verified duplicate payload bytes to missing target keys",
-    )
-
-    frontier_reclaim_parser = subparsers.add_parser(
-        "frontier-reclaim-expired-claims",
-        help="Reclaim expired frontier ready-queue claim markers",
-    )
-    frontier_reclaim_parser.add_argument("--limit", type=int, default=100, help="Maximum expired claim markers to reclaim")
-
-    frontier_worker_parser = subparsers.add_parser(
-        "frontier-worker-daemon",
-        help="Run a standalone frontier ready-queue worker loop for one shard",
-    )
-    frontier_worker_parser.add_argument("--worker-id", required=True, help="Stable worker identity")
-    frontier_worker_parser.add_argument("--shard-id", type=int, required=True, help="Ready-queue shard id to own")
-    frontier_worker_parser.add_argument("--crawl-job-id", type=int, default=None, help="Optional crawl job id")
-    frontier_worker_parser.add_argument(
-        "--tick-interval-seconds",
-        type=float,
-        default=1.0,
-        help="Seconds to sleep between worker ticks",
-    )
-    frontier_worker_parser.add_argument(
-        "--lease-duration-seconds",
-        type=int,
-        default=30,
-        help="Worker lease duration to acquire at startup",
-    )
-    frontier_worker_parser.add_argument(
-        "--heartbeat-interval-seconds",
-        type=int,
-        default=10,
-        help="Heartbeat interval recorded in the acquired worker lease",
-    )
-    frontier_worker_parser.add_argument(
-        "--worker-lease-generation",
-        type=int,
-        default=None,
-        help="Reuse an existing active worker lease generation instead of acquiring one",
-    )
-    frontier_worker_parser.add_argument(
-        "--host-partition-id",
-        type=int,
-        default=None,
-        help="Optional host partition id to record on acquired worker lease",
-    )
-    frontier_worker_parser.add_argument(
-        "--worker-set-hash",
-        default=None,
-        help="Optional worker set hash to record on acquired worker lease",
-    )
-    frontier_worker_parser.add_argument(
-        "--max-ticks",
-        type=int,
-        default=None,
-        help="Stop after this many ticks; intended for smoke tests",
     )
 
     return parser
@@ -450,7 +395,6 @@ def main() -> None:
         if args.reset:
             with SessionLocal() as db:
                 db.execute(sa_text("DELETE FROM frontier_attempts"))
-                db.execute(sa_text("DELETE FROM frontier_ready_queue"))
                 db.execute(sa_text("DELETE FROM topic_frontier_states"))
                 db.commit()
             print(f"# reset frontier_* tables before seeding topic={profile.canonical_name!r}")
@@ -532,7 +476,6 @@ def main() -> None:
         with SessionLocal() as db:
             urls_count = db.execute(sa_text("SELECT count(*) FROM urls")).scalar() or 0
             tfs_count = db.execute(sa_text("SELECT count(*) FROM topic_frontier_states")).scalar() or 0
-            ready_count = db.execute(sa_text("SELECT count(*) FROM frontier_ready_queue")).scalar() or 0
             attempts_count = db.execute(sa_text("SELECT count(*) FROM frontier_attempts")).scalar() or 0
             captures_count = db.execute(sa_text("SELECT count(*) FROM get_captures WHERE is_deleted=false")).scalar() or 0
             status_rows = db.execute(
@@ -561,7 +504,6 @@ def main() -> None:
             "totals": {
                 "urls": int(urls_count),
                 "topic_frontier_states": int(tfs_count),
-                "frontier_ready_queue": int(ready_count),
                 "frontier_attempts": int(attempts_count),
                 "get_captures": int(captures_count),
             },
@@ -668,7 +610,6 @@ def main() -> None:
             if args.reset:
                 with SessionLocal() as db:
                     db.execute(sa_text("DELETE FROM frontier_attempts"))
-                    db.execute(sa_text("DELETE FROM frontier_ready_queue"))
                     db.execute(sa_text("DELETE FROM topic_frontier_states"))
                     db.commit()
             seeded: list[dict[str, object]] = []
@@ -852,7 +793,6 @@ def main() -> None:
                 sa_text(
                     "SELECT (SELECT count(*) FROM urls) urls, "
                     "(SELECT count(*) FROM topic_frontier_states) tfs, "
-                    "(SELECT count(*) FROM frontier_ready_queue) ready, "
                     "(SELECT count(*) FROM frontier_attempts) attempts, "
                     "(SELECT count(*) FROM get_captures WHERE is_deleted=false) captures, "
                     "(SELECT count(*) FROM generated_script_runs) gen_runs "
@@ -865,10 +805,9 @@ def main() -> None:
             "totals": {
                 "urls": int(totals[0]),
                 "topic_frontier_states": int(totals[1]),
-                "frontier_ready_queue": int(totals[2]),
-                "frontier_attempts": int(totals[3]),
-                "get_captures": int(totals[4]),
-                "generated_script_runs": int(totals[5]),
+                "frontier_attempts": int(totals[2]),
+                "get_captures": int(totals[3]),
+                "generated_script_runs": int(totals[4]),
             },
         }
         print(json.dumps(summary, indent=2, sort_keys=True, default=str))
@@ -919,38 +858,6 @@ def main() -> None:
             raise
         finally:
             _close_session(db)
-        print(json.dumps(result, indent=2, sort_keys=True))
-        return
-
-    if args.command == "frontier-reclaim-expired-claims":
-        db = SessionLocal()
-        try:
-            rows = archive_service.frontier_runner.reclaim_expired_ready_queue_claims(db, limit=args.limit)
-            result = {
-                "expired_claim_count": len(rows),
-                "items": [_serialize_frontier_claim_marker(row) for row in rows],
-            }
-        finally:
-            db.close()
-        print(json.dumps(result, indent=2, sort_keys=True))
-        return
-
-    if args.command == "frontier-worker-daemon":
-        try:
-            result = run_frontier_worker_daemon(
-                worker_id=args.worker_id,
-                shard_id=args.shard_id,
-                crawl_job_id=args.crawl_job_id,
-                tick_interval_seconds=args.tick_interval_seconds,
-                lease_duration_seconds=args.lease_duration_seconds,
-                heartbeat_interval_seconds=args.heartbeat_interval_seconds,
-                worker_lease_generation=args.worker_lease_generation,
-                host_partition_id=args.host_partition_id,
-                worker_set_hash=args.worker_set_hash,
-                max_ticks=args.max_ticks,
-            )
-        except ValueError as exc:
-            parser.error(str(exc))
         print(json.dumps(result, indent=2, sort_keys=True))
         return
 
@@ -1012,7 +919,7 @@ def build_ai_provider_smoke(*, provider: object | None = None) -> dict[str, obje
 
 
 def generate_secret_key() -> str:
-    return issue_claim_token().token
+    return secrets.token_urlsafe(32)
 
 
 def _read_json_file(path: str) -> dict[str, object]:
@@ -1166,111 +1073,6 @@ async def _run_background_maintenance_daemon_async(
             "reuses_background_maintenance_service_loops",
             "not_leader_election",
             "not_distributed_worker_cluster",
-            "not_exactly_once_worker_runtime",
-        ],
-    }
-
-
-def run_frontier_worker_daemon(
-    *,
-    worker_id: str,
-    shard_id: int,
-    crawl_job_id: int | None = None,
-    tick_interval_seconds: float = 1.0,
-    lease_duration_seconds: int = 30,
-    heartbeat_interval_seconds: int = 10,
-    worker_lease_generation: int | None = None,
-    host_partition_id: int | None = None,
-    worker_set_hash: str | None = None,
-    max_ticks: int | None = None,
-    runner: object | None = None,
-    session_factory: Callable[[], object] | None = None,
-    sleep_fn: Callable[[float], None] = time.sleep,
-) -> dict[str, object]:
-    worker_id = _validate_worker_daemon_request(
-        worker_id=worker_id,
-        shard_id=shard_id,
-        crawl_job_id=crawl_job_id,
-        tick_interval_seconds=tick_interval_seconds,
-        lease_duration_seconds=lease_duration_seconds,
-        heartbeat_interval_seconds=heartbeat_interval_seconds,
-        worker_lease_generation=worker_lease_generation,
-        host_partition_id=host_partition_id,
-        max_ticks=max_ticks,
-    )
-    runner = runner or archive_service.frontier_runner
-    session_factory = session_factory or SessionLocal
-    acquired_worker_lease: dict[str, object] | None = None
-    active_generation = worker_lease_generation
-    if active_generation is None:
-        db = session_factory()
-        try:
-            lease = runner.acquire_frontier_worker_lease(
-                db,
-                worker_id=worker_id,
-                shard_id=shard_id,
-                host_partition_id=host_partition_id,
-                worker_set_hash=worker_set_hash,
-                lease_duration_seconds=lease_duration_seconds,
-                heartbeat_interval_seconds=heartbeat_interval_seconds,
-            )
-        finally:
-            _close_session(db)
-        active_generation = getattr(lease, "lease_generation", None)
-        if not isinstance(active_generation, int) or isinstance(active_generation, bool) or active_generation < 1:
-            raise ValueError("acquired worker lease did not include a valid lease_generation")
-        acquired_worker_lease = _serialize_frontier_worker_lease(lease)
-
-    started_at = datetime.now(UTC)
-    tick_count = 0
-    tick_status_counts: dict[str, int] = {}
-    last_tick: object | None = None
-    status = "stopped"
-    try:
-        while max_ticks is None or tick_count < max_ticks:
-            db = session_factory()
-            try:
-                tick = runner.frontier_worker_tick(
-                    db,
-                    worker_id=worker_id,
-                    shard_id=shard_id,
-                    worker_lease_generation=active_generation,
-                    crawl_job_id=crawl_job_id,
-                )
-            finally:
-                _close_session(db)
-            safe_tick = _sanitize_public_payload(tick)
-            last_tick = safe_tick
-            tick_count += 1
-            tick_status = str(tick.get("status") if isinstance(tick, dict) else "unknown")
-            tick_status_counts[tick_status] = tick_status_counts.get(tick_status, 0) + 1
-            if max_ticks is None or tick_count < max_ticks:
-                sleep_fn(tick_interval_seconds)
-    except KeyboardInterrupt:
-        status = "interrupted"
-    else:
-        status = "stopped_after_max_ticks" if max_ticks is not None else "stopped"
-    stopped_at = datetime.now(UTC)
-    return {
-        "profile": "frontier-worker-daemon-run-v1",
-        "status": status,
-        "worker_id": worker_id,
-        "shard_id": shard_id,
-        "crawl_job_id": crawl_job_id,
-        "worker_lease_generation": active_generation,
-        "acquired_worker_lease": acquired_worker_lease,
-        "tick_interval_seconds": tick_interval_seconds,
-        "tick_count": tick_count,
-        "tick_status_counts": tick_status_counts,
-        "started_at": started_at.isoformat(),
-        "stopped_at": stopped_at.isoformat(),
-        "last_tick": last_tick,
-        "limitations": [
-            "single_process_worker_daemon",
-            "requires_explicit_shard_assignment",
-            "not_distributed_worker_cluster",
-            "not_auto_rebalance",
-            "not_leader_election",
             "not_exactly_once_worker_runtime",
         ],
     }
@@ -1503,44 +1305,6 @@ def _httpx_response_json_object(response: object) -> dict[str, object]:
     return payload if isinstance(payload, dict) else {}
 
 
-def _validate_worker_daemon_request(
-    *,
-    worker_id: str,
-    shard_id: int,
-    crawl_job_id: int | None,
-    tick_interval_seconds: float,
-    lease_duration_seconds: int,
-    heartbeat_interval_seconds: int,
-    worker_lease_generation: int | None,
-    host_partition_id: int | None,
-    max_ticks: int | None,
-) -> str:
-    if not isinstance(worker_id, str) or not worker_id.strip():
-        raise ValueError("worker_id is required")
-    if isinstance(shard_id, bool) or shard_id < 0:
-        raise ValueError("shard_id must be >= 0")
-    if crawl_job_id is not None and (isinstance(crawl_job_id, bool) or crawl_job_id < 1):
-        raise ValueError("crawl_job_id must be >= 1")
-    if tick_interval_seconds <= 0:
-        raise ValueError("tick_interval_seconds must be > 0")
-    if isinstance(lease_duration_seconds, bool) or lease_duration_seconds < 1:
-        raise ValueError("lease_duration_seconds must be >= 1")
-    if isinstance(heartbeat_interval_seconds, bool) or heartbeat_interval_seconds < 1:
-        raise ValueError("heartbeat_interval_seconds must be >= 1")
-    if heartbeat_interval_seconds > lease_duration_seconds:
-        raise ValueError("heartbeat_interval_seconds must be <= lease_duration_seconds")
-    if (
-        worker_lease_generation is not None
-        and (isinstance(worker_lease_generation, bool) or worker_lease_generation < 1)
-    ):
-        raise ValueError("worker_lease_generation must be >= 1")
-    if host_partition_id is not None and (isinstance(host_partition_id, bool) or host_partition_id < 0):
-        raise ValueError("host_partition_id must be >= 0")
-    if max_ticks is not None and (isinstance(max_ticks, bool) or max_ticks < 1):
-        raise ValueError("max_ticks must be >= 1")
-    return worker_id.strip()
-
-
 def _public_mapping(payload: dict[str, object]) -> dict[str, object]:
     return {
         key: value
@@ -1624,48 +1388,6 @@ def _public_settings_payload(settings: object) -> dict[str, object]:
     return {
         key: "[REDACTED]" if key in _SENSITIVE_CONFIG_FIELDS and value is not None else value
         for key, value in payload.items()
-    }
-
-
-def _serialize_frontier_claim_marker(row: object) -> dict[str, object]:
-    expires_at = getattr(row, "expires_at", None)
-    finished_at = getattr(row, "finished_at", None)
-    created_at = getattr(row, "created_at", None)
-    return {
-        "claim_marker_id": getattr(row, "id", None),
-        "url_id": getattr(row, "url_id", None),
-        "status": getattr(row, "status", None),
-        "claim_expires_at": expires_at.isoformat() if expires_at else None,
-        "finished_at": finished_at.isoformat() if finished_at else None,
-        "result": getattr(row, "result_json", None),
-        "created_at": created_at.isoformat() if created_at else None,
-        "source": "frontier_ready_queue.row_key_json.claim",
-    }
-
-
-def _serialize_frontier_worker_lease(row: object) -> dict[str, object]:
-    acquired_at = getattr(row, "acquired_at", None)
-    renewed_at = getattr(row, "renewed_at", None)
-    expires_at = getattr(row, "expires_at", None)
-    created_at = getattr(row, "created_at", None)
-    updated_at = getattr(row, "updated_at", None)
-    return {
-        "id": getattr(row, "id", None),
-        "worker_id": getattr(row, "worker_id", None),
-        "shard_id": getattr(row, "shard_id", None),
-        "host_partition_id": getattr(row, "host_partition_id", None),
-        "lease_generation": getattr(row, "lease_generation", None),
-        "status": getattr(row, "status", None),
-        "acquired_at": acquired_at.isoformat() if acquired_at else None,
-        "renewed_at": renewed_at.isoformat() if renewed_at else None,
-        "expires_at": expires_at.isoformat() if expires_at else None,
-        "lease_duration_seconds": getattr(row, "lease_duration_seconds", None),
-        "heartbeat_interval_seconds": getattr(row, "heartbeat_interval_seconds", None),
-        "transition_count": getattr(row, "transition_count", None),
-        "worker_set_hash": getattr(row, "worker_set_hash", None),
-        "lease": getattr(row, "lease_json", None),
-        "created_at": created_at.isoformat() if created_at else None,
-        "updated_at": updated_at.isoformat() if updated_at else None,
     }
 
 

@@ -108,9 +108,8 @@ LLM 调用走 codex `aixj_vip1` provider，model=gpt-5.5，base_url
 - `--use-generated-spec` 用 Generated Spec v1（typed extraction_spec + 重试），
   CLI 已经接通但 G3 demo 还没真跑；脚本生成 + 字段重试在
   `src/webarchiver/ai/generated_spec.py` 里。
-- LLM 调用没有本地 cache 或内置 quota gate；`POST /api/generated-scripts` 会直接调用配置的
-  provider。旧 token quota / budget approval 环境 gate 已删除，避免维护不可用的 removed-ledger
-  控制面；成本控制应放在 provider/API key 层或后续真实运行队列层实现。
+- LLM 调用没有本地 cache 或内置成本审批 gate；`POST /api/generated-scripts` 会直接调用配置的
+  provider。成本控制应放在 provider/API key 层或后续真实产品需求中实现。
 - 跟主题画像的反馈闭环：当前 generate-extractor 用 capture 作为 sample，但
   没把 topic_profile 的 approved_terms / negative_terms 传进 prompt。这会在
   G4 整合时一起处理。

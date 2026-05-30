@@ -261,7 +261,7 @@ def test_baseline_capture_fetches_network_resource_again_without_pending_cache(m
             return SimpleNamespace(id=1)
 
         def get_or_create_apex_domain(self, url: str):
-            return SimpleNamespace(id=2)
+            return SimpleNamespace(id=2, crawl_count=0, success_count=0, failure_count=0)
 
     class Script(BaselineCrawlerScript):
         def capture_transport(self, url: str):
@@ -278,8 +278,6 @@ def test_baseline_capture_fetches_network_resource_again_without_pending_cache(m
     session_factory = FakeSessionFactory()
     monkeypatch.setattr("scripts.system.baseline_script_base.SessionLocal", session_factory)
     monkeypatch.setattr("scripts.system.baseline_script_base.ScriptContext", FakeContext)
-    monkeypatch.setattr("scripts.system.baseline_script_base.record_domain_success", lambda apex: None)
-
     result = Script().capture_url(9, "https://cdn.example.com/app.js")
 
     assert result["capture_kind"] == "get"

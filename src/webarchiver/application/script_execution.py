@@ -33,7 +33,6 @@ class ScriptExecutionResult:
 class TrialBlockedResult:
     package_id: int
     trial_run_id: int
-    blocked_url_id: int
     url: str
     reason: str = "trial_quota_exhausted"
 
@@ -116,13 +115,12 @@ class ScriptExecutionService:
                         url_id=url_id,
                     )
                     if not claim.allowed:
-                        if claim.trial_run is None or claim.blocked_url is None:
+                        if claim.trial_run is None:
                             raise TrialClaimContractError("Trial claim missing blocked execution metadata")
                         return TrialBlockedResult(
                             package_id=selection.package_id,
                             trial_run_id=claim.trial_run.id,
-                            blocked_url_id=claim.blocked_url.id,
-                            url=claim.blocked_url.url,
+                            url=claim.blocked_url or url,
                         )
                     if claim.trial_run is None:
                         raise TrialClaimContractError("Trial claim missing trial run metadata")

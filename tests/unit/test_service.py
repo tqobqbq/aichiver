@@ -19,7 +19,7 @@ def test_render_capture_signature_exists() -> None:
     assert callable(service.render_capture)
 
 
-def test_run_next_frontier_forwards_worker_lease_claim_fields() -> None:
+def test_run_next_frontier_forwards_only_direct_runtime_fields() -> None:
     db = MagicMock()
     service = ArchiveService()
     service.frontier_runner = MagicMock()
@@ -28,16 +28,12 @@ def test_run_next_frontier_forwards_worker_lease_claim_fields() -> None:
     result = service.run_next_frontier(
         db,
         crawl_job_id=12,
-        worker_id="worker-a",
-        worker_lease_generation=4,
     )
 
     assert result == {"status": "captured"}
     service.frontier_runner.run_next.assert_called_once_with(
         db,
         crawl_job_id=12,
-        worker_id="worker-a",
-        worker_lease_generation=4,
     )
 
 
@@ -145,7 +141,6 @@ def test_capture_url_serializes_trial_blocked_result() -> None:
     service.script_execution.execute_url.return_value = TrialBlockedResult(
         package_id=5,
         trial_run_id=9,
-        blocked_url_id=11,
         url="https://example.com/a",
     )
 
@@ -156,7 +151,6 @@ def test_capture_url_serializes_trial_blocked_result() -> None:
         "status": "blocked_trial_quota",
         "package_id": 5,
         "trial_run_id": 9,
-        "blocked_url_id": 11,
         "reason": "trial_quota_exhausted",
     }
 
