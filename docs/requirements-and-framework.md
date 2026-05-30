@@ -160,7 +160,6 @@ route package trial 写入通过隔离 trial schema 承载；晋升后的脚本�
 
 下一阶段需要补齐：
 
-- `crawl_job`：一次 crawl 运行、主题任务、策略批次或持续会话
 - `frontier_attempt`：一次 URL 被选择、执行、反馈和学习的事实记录
 - runtime pacing：以进程内状态和 recent attempts 派生，不创建持久控制表
 - `frontier_learning_event`：自动学习、人工审查、再次审查、参数生效和评分版本变化的追加式事件

@@ -26,7 +26,7 @@ from webarchiver.db.enums import (
     RoutePackageTrialStatus,
     ScriptStatus,
     TopicPageLabel,
-    TopicTermApprovalStatus,
+    TopicTermStatus,
     TriggerType,
 )
 from webarchiver.db.session import Base
@@ -379,49 +379,20 @@ class ReplayUrlkeyCaptureIndex(TimestampMixin, Base):
     digest: Mapped[str | None] = mapped_column(String(64), nullable=True)
 
 
-class CrawlJob(TimestampMixin, Base):
-    __tablename__ = "crawl_jobs"
-    __table_args__ = (
-        Index("ix_crawl_jobs_status_created", "status", "created_at"),
-        Index("ix_crawl_jobs_name", "name"),
-    )
-
-    id: Mapped[int] = mapped_column(primary_key=True)
-    name: Mapped[str] = mapped_column(String(160), nullable=False)
-    status: Mapped[str] = mapped_column(String(32), default="active", nullable=False)
-    topic: Mapped[str | None] = mapped_column(String(160), nullable=True)
-    objective: Mapped[str | None] = mapped_column(Text, nullable=True)
-    frontier_strategy: Mapped[str] = mapped_column(String(64), default="single-topic-best-first", nullable=False)
-    scorer_version: Mapped[str | None] = mapped_column(String(120), nullable=True)
-    policy_snapshot_json: Mapped[dict | None] = mapped_column(JSONB, nullable=True)
-    seed_urls_json: Mapped[list | None] = mapped_column(JSONB, nullable=True)
-    started_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
-    paused_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
-    finished_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
-    stop_reason: Mapped[str | None] = mapped_column(String(120), nullable=True)
-
-
 class FrontierAttempt(TimestampMixin, Base):
     __tablename__ = "frontier_attempts"
     __table_args__ = (
-        Index("ix_frontier_attempts_job_created", "crawl_job_id", "created_at"),
         Index("ix_frontier_attempts_url_created", "url_id", "created_at"),
         Index("ix_frontier_attempts_status", "status"),
     )
 
     id: Mapped[int] = mapped_column(primary_key=True)
-    crawl_job_id: Mapped[int] = mapped_column(ForeignKey("crawl_jobs.id"), index=True, nullable=False)
     url_id: Mapped[int] = mapped_column(ForeignKey("urls.id"), index=True, nullable=False)
     topic_frontier_state_id: Mapped[int | None] = mapped_column(
         ForeignKey("topic_frontier_states.id"),
         nullable=True,
     )
     status: Mapped[str] = mapped_column(String(64), default="selected", nullable=False)
-    selected_priority: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
-    selected_topic_score: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
-    selected_uncertainty_score: Mapped[int] = mapped_column(Integer, default=100, nullable=False)
-    selected_frontier_status: Mapped[str | None] = mapped_column(String(32), nullable=True)
-    decision_reason: Mapped[str | None] = mapped_column(Text, nullable=True)
     result_json: Mapped[dict | None] = mapped_column(JSONB, nullable=True)
     error_kind: Mapped[str | None] = mapped_column(String(120), nullable=True)
     error_message: Mapped[str | None] = mapped_column(Text, nullable=True)
@@ -448,7 +419,6 @@ class FrontierLearningEvent(CreatedOnlyMixin, Base):
     url_id: Mapped[int | None] = mapped_column(ForeignKey("urls.id"), nullable=True)
     topic_frontier_state_id: Mapped[int | None] = mapped_column(ForeignKey("topic_frontier_states.id"), nullable=True)
     frontier_attempt_id: Mapped[int | None] = mapped_column(ForeignKey("frontier_attempts.id"), nullable=True)
-    crawl_job_id: Mapped[int | None] = mapped_column(ForeignKey("crawl_jobs.id"), nullable=True)
     scorer_version: Mapped[str | None] = mapped_column(String(120), nullable=True)
     policy_version: Mapped[str | None] = mapped_column(String(120), nullable=True)
     effective_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
@@ -457,23 +427,6 @@ class FrontierLearningEvent(CreatedOnlyMixin, Base):
     before_json: Mapped[dict | None] = mapped_column(JSONB, nullable=True)
     after_json: Mapped[dict | None] = mapped_column(JSONB, nullable=True)
     evidence_json: Mapped[dict | None] = mapped_column(JSONB, nullable=True)
-
-
-class FrontierStrategyVersion(TimestampMixin, Base):
-    __tablename__ = "frontier_strategy_versions"
-    __table_args__ = (
-        UniqueConstraint("version", name="uq_frontier_strategy_versions_version"),
-        Index("ix_frontier_strategy_versions_name_status", "name", "status"),
-    )
-
-    id: Mapped[int] = mapped_column(primary_key=True)
-    name: Mapped[str] = mapped_column(String(120), nullable=False)
-    version: Mapped[str] = mapped_column(String(160), nullable=False)
-    status: Mapped[str] = mapped_column(String(32), default="candidate", nullable=False)
-    descriptor_json: Mapped[dict] = mapped_column(JSONB, nullable=False)
-    activated_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
-    created_by_event_id: Mapped[int | None] = mapped_column(ForeignKey("frontier_learning_events.id"), nullable=True)
-    metadata_json: Mapped[dict | None] = mapped_column(JSONB, nullable=True)
 
 
 class TopicFrontierState(TimestampMixin, Base):
@@ -546,22 +499,11 @@ class TopicTermCandidate(CreatedOnlyMixin, Base):
     id: Mapped[int] = mapped_column(primary_key=True)
     term: Mapped[str] = mapped_column(String(255), index=True, nullable=False)
     evidence_json: Mapped[dict | None] = mapped_column(JSONB, nullable=True)
-    status: Mapped[TopicTermApprovalStatus] = mapped_column(
-        Enum(TopicTermApprovalStatus, name="topic_term_approval_status", values_callable=_enum_values),
-        default=TopicTermApprovalStatus.PENDING,
+    status: Mapped[TopicTermStatus] = mapped_column(
+        Enum(TopicTermStatus, name="topic_term_status", values_callable=_enum_values),
+        default=TopicTermStatus.PENDING,
         nullable=False,
     )
-
-
-class TopicTermApproval(CreatedOnlyMixin, Base):
-    __tablename__ = "topic_term_approvals"
-
-    id: Mapped[int] = mapped_column(primary_key=True)
-    candidate_id: Mapped[int] = mapped_column(ForeignKey("topic_term_candidates.id"), index=True, nullable=False)
-    status: Mapped[TopicTermApprovalStatus] = mapped_column(
-        Enum(TopicTermApprovalStatus, name="topic_term_approval_status", values_callable=_enum_values), nullable=False
-    )
-    reviewer: Mapped[str | None] = mapped_column(String(120), nullable=True)
 
 
 class TopicScorerVersion(TimestampMixin, Base):
@@ -582,25 +524,6 @@ class TopicScorerVersion(TimestampMixin, Base):
     created_by_event_id: Mapped[int | None] = mapped_column(ForeignKey("frontier_learning_events.id"), nullable=True)
     activated_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     metadata_json: Mapped[dict | None] = mapped_column(JSONB, nullable=True)
-
-
-class TopicLearningRun(TimestampMixin, Base):
-    __tablename__ = "topic_learning_runs"
-    __table_args__ = (
-        Index("ix_topic_learning_runs_status_created", "status", "created_at"),
-        Index("ix_topic_learning_runs_candidate", "candidate_scorer_version"),
-    )
-
-    id: Mapped[int] = mapped_column(primary_key=True)
-    status: Mapped[str] = mapped_column(String(32), default="created", nullable=False)
-    base_scorer_version: Mapped[str] = mapped_column(String(120), nullable=False)
-    candidate_scorer_version: Mapped[str | None] = mapped_column(String(120), nullable=True)
-    training_snapshot_json: Mapped[dict | None] = mapped_column(JSONB, nullable=True)
-    evaluation_report_json: Mapped[dict | None] = mapped_column(JSONB, nullable=True)
-    auto_activation_decision_json: Mapped[dict | None] = mapped_column(JSONB, nullable=True)
-    created_event_id: Mapped[int | None] = mapped_column(ForeignKey("frontier_learning_events.id"), nullable=True)
-    finished_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
-    error_json: Mapped[dict | None] = mapped_column(JSONB, nullable=True)
 
 
 class CrawlProxy(TimestampMixin, SoftDeleteMixin, Base):

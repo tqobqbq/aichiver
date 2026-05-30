@@ -5,7 +5,7 @@ from sqlalchemy.orm import Session
 
 from webarchiver.api.deps import db_session
 from webarchiver.api.runtime import topic_learning_service, topic_review_service
-from webarchiver.db.enums import TopicPageLabel, TopicTermApprovalStatus
+from webarchiver.db.enums import TopicPageLabel, TopicTermStatus
 from webarchiver.graph.topic_link_edges import build_topic_graph_feature_snapshot, build_topic_link_arc_stream
 
 router = APIRouter(prefix="/api/topic-review", tags=["topic-review"])
@@ -82,7 +82,7 @@ def decide_term_candidate(
     db: Session = Depends(db_session),
 ) -> dict[str, object]:
     try:
-        status = TopicTermApprovalStatus(str(payload.get("status") or "").strip().lower())
+        status = TopicTermStatus(str(payload.get("status") or "").strip().lower())
     except ValueError as exc:
         raise HTTPException(status_code=400, detail="invalid status") from exc
     row = topic_review_service.record_term_candidate_decision(
@@ -120,8 +120,8 @@ def snapshot_training_examples(
     )
 
 
-@router.post("/learning-runs")
-def create_learning_run(
+@router.post("/scorer-versions/train")
+def train_scorer_version(
     payload: dict[str, object] | None = None,
     db: Session = Depends(db_session),
 ) -> dict[str, object]:
@@ -129,17 +129,12 @@ def create_learning_run(
     limit = _required_int(body.get("limit", 100), field_name="limit")
     raw_base_scorer_version = body.get("base_scorer_version")
     base_scorer_version = str(raw_base_scorer_version).strip() if raw_base_scorer_version is not None else None
-    return topic_learning_service.create_learning_run(
+    return topic_learning_service.train_scorer_version(
         db,
         limit=limit,
         auto_activate=_optional_bool(body.get("auto_activate"), field_name="auto_activate", default=True),
         base_scorer_version=base_scorer_version,
     )
-
-
-@router.get("/learning-runs")
-def learning_runs(limit: int = 50, db: Session = Depends(db_session)) -> dict[str, object]:
-    return {"items": topic_learning_service.list_learning_runs(db, limit=limit)}
 
 
 @router.get("/scorer-versions")

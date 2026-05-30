@@ -7,7 +7,7 @@ from sqlalchemy.orm import Session
 
 from webarchiver.api.deps import db_session
 from webarchiver.api.runtime import archive_service
-from webarchiver.db.models import CrawlJob, FrontierAttempt, FrontierLearningEvent, TopicFrontierState, Url
+from webarchiver.db.models import FrontierAttempt, FrontierLearningEvent, TopicFrontierState, Url
 from webarchiver.scheduler.url_identity import frontier_url_seen_filter_key as build_frontier_url_seen_filter_key
 
 router = APIRouter(prefix="/api/frontier", tags=["frontier"])
@@ -135,84 +135,12 @@ def frontier_attempt_decision_evidence(db: Session = Depends(db_session)) -> dic
     return {"items": items}
 
 
-def _serialize_crawl_job(row: CrawlJob) -> dict[str, object]:
-    return {
-        "id": row.id,
-        "name": row.name,
-        "status": row.status,
-        "topic": row.topic,
-        "objective": row.objective,
-        "frontier_strategy": row.frontier_strategy,
-        "scorer_version": row.scorer_version,
-        "seed_urls": row.seed_urls_json or [],
-        "policy_snapshot": row.policy_snapshot_json,
-        "started_at": row.started_at.isoformat() if row.started_at else None,
-        "paused_at": row.paused_at.isoformat() if row.paused_at else None,
-        "finished_at": row.finished_at.isoformat() if row.finished_at else None,
-        "stop_reason": row.stop_reason,
-        "created_at": row.created_at.isoformat() if row.created_at else None,
-        "updated_at": row.updated_at.isoformat() if row.updated_at else None,
-    }
-
-
-@router.get("/jobs")
-def frontier_jobs(db: Session = Depends(db_session), limit: int = 50) -> dict[str, list[dict[str, object]]]:
-    rows = service.frontier_runner.list_crawl_jobs(db, limit=limit)
-    return {"items": [_serialize_crawl_job(row) for row in rows]}
-
-
-@router.post("/jobs")
-def create_crawl_job(payload: dict[str, object] = Body(...), db: Session = Depends(db_session)) -> dict[str, object]:
-    seed_urls = payload.get("seed_urls") or []
-    if not isinstance(seed_urls, list):
-        raise HTTPException(status_code=400, detail="seed_urls must be a list")
-    row = service.frontier_runner.create_crawl_job(
-        db,
-        name=str(payload.get("name") or "frontier-job"),
-        topic=str(payload["topic"]) if payload.get("topic") is not None else None,
-        objective=str(payload["objective"]) if payload.get("objective") is not None else None,
-        seed_urls=[str(url) for url in seed_urls],
-    )
-    return _serialize_crawl_job(row)
-
-
-@router.post("/jobs/{job_id}/pause")
-def pause_crawl_job(job_id: int, db: Session = Depends(db_session)) -> dict[str, object]:
-    row = service.frontier_runner.pause_crawl_job(db, job_id)
-    if row is None:
-        raise HTTPException(status_code=404, detail="crawl job not found")
-    return _serialize_crawl_job(row)
-
-
-@router.post("/jobs/{job_id}/resume")
-def resume_crawl_job(job_id: int, db: Session = Depends(db_session)) -> dict[str, object]:
-    row = service.frontier_runner.resume_crawl_job(db, job_id)
-    if row is None:
-        raise HTTPException(status_code=404, detail="crawl job not found")
-    return _serialize_crawl_job(row)
-
-
-@router.post("/jobs/{job_id}/finish")
-def finish_crawl_job(job_id: int, payload: dict[str, object] | None = Body(default=None), db: Session = Depends(db_session)) -> dict[str, object]:
-    body = payload if isinstance(payload, dict) else {}
-    row = service.frontier_runner.finish_crawl_job(db, job_id, stop_reason=str(body["stop_reason"]) if body.get("stop_reason") is not None else None)
-    if row is None:
-        raise HTTPException(status_code=404, detail="crawl job not found")
-    return _serialize_crawl_job(row)
-
-
 def _serialize_frontier_attempt(row: FrontierAttempt) -> dict[str, object]:
     return {
         "id": row.id,
-        "crawl_job_id": row.crawl_job_id,
         "url_id": row.url_id,
         "topic_frontier_state_id": row.topic_frontier_state_id,
         "status": row.status,
-        "selected_priority": row.selected_priority,
-        "selected_topic_score": row.selected_topic_score,
-        "selected_uncertainty_score": row.selected_uncertainty_score,
-        "selected_frontier_status": row.selected_frontier_status,
-        "decision_reason": row.decision_reason,
         "result": row.result_json,
         "error_kind": row.error_kind,
         "error_message": row.error_message,
@@ -229,45 +157,6 @@ def frontier_attempts(db: Session = Depends(db_session)) -> dict[str, list[dict[
     return {"items": [_serialize_frontier_attempt(row) for row in rows]}
 
 
-@router.get("/strategy-versions")
-def frontier_strategy_versions(db: Session = Depends(db_session), limit: int = 50) -> dict[str, list[dict[str, object]]]:
-    return {"items": service.frontier_runner.list_frontier_strategy_versions(db, limit=limit)}
-
-
-@router.post("/strategy-versions")
-def create_frontier_strategy_version(payload: dict[str, object] = Body(default_factory=dict), db: Session = Depends(db_session)) -> dict[str, object]:
-    body = payload if isinstance(payload, dict) else {}
-    descriptor = body.get("descriptor", body.get("descriptor_json", {}))
-    metadata = body.get("metadata", body.get("metadata_json", {}))
-    try:
-        return service.frontier_runner.create_frontier_strategy_version(
-            db,
-            name=str(body.get("name", "")),
-            version=str(body.get("version", "")),
-            descriptor_json=descriptor if isinstance(descriptor, dict) else descriptor,
-            created_by=str(body["created_by"]) if body.get("created_by") is not None else None,
-            metadata_json=metadata if isinstance(metadata, dict) else {},
-        )
-    except ValueError as exc:
-        raise HTTPException(status_code=400, detail=str(exc)) from exc
-
-
-@router.post("/strategy-versions/{strategy_version_id}/activate")
-def activate_frontier_strategy_version(strategy_version_id: int, payload: dict[str, object] | None = Body(default=None), db: Session = Depends(db_session)) -> dict[str, object]:
-    body = payload if isinstance(payload, dict) else {}
-    try:
-        row = service.frontier_runner.activate_frontier_strategy_version(
-            db,
-            strategy_version_id=strategy_version_id,
-            reviewer=str(body["reviewer"]) if body.get("reviewer") is not None else None,
-        )
-    except ValueError as exc:
-        raise HTTPException(status_code=400, detail=str(exc)) from exc
-    if row is None:
-        raise HTTPException(status_code=404, detail="frontier strategy version not found")
-    return row
-
-
 def _serialize_frontier_learning_event(row: FrontierLearningEvent) -> dict[str, object]:
     return {
         "id": row.id,
@@ -281,7 +170,6 @@ def _serialize_frontier_learning_event(row: FrontierLearningEvent) -> dict[str, 
         "url_id": row.url_id,
         "topic_frontier_state_id": row.topic_frontier_state_id,
         "frontier_attempt_id": row.frontier_attempt_id,
-        "crawl_job_id": row.crawl_job_id,
         "scorer_version": row.scorer_version,
         "policy_version": row.policy_version,
         "effective_at": row.effective_at.isoformat() if row.effective_at else None,
@@ -363,17 +251,15 @@ def diagnose_frontier(frontier_id: int, db: Session = Depends(db_session)) -> di
 def run_next_frontier(payload: dict[str, object] | None = Body(default=None), db: Session = Depends(db_session)) -> dict[str, object]:
     body = payload if isinstance(payload, dict) else {}
     proxy_id = body.get("proxy_id")
-    crawl_job_id = body.get("crawl_job_id")
     try:
         parsed_proxy_id = int(proxy_id) if proxy_id not in (None, "", "none") else None
-        parsed_crawl_job_id = int(crawl_job_id) if crawl_job_id not in (None, "", "none") else None
     except (TypeError, ValueError) as exc:
-        raise HTTPException(status_code=400, detail="proxy_id and crawl_job_id must be integers") from exc
+        raise HTTPException(status_code=400, detail="proxy_id must be an integer") from exc
     try:
-        result = service.run_next_frontier(db, proxy_id=parsed_proxy_id, crawl_job_id=parsed_crawl_job_id)
+        result = service.run_next_frontier(db, proxy_id=parsed_proxy_id)
     except ValueError as exc:
         detail = str(exc)
-        if detail.startswith("Proxy not found:") or (detail.startswith("crawl job ") and " is not active" in detail):
+        if detail.startswith("Proxy not found:"):
             raise HTTPException(status_code=404, detail=detail) from exc
         raise HTTPException(status_code=400, detail=detail) from exc
     if result is None:

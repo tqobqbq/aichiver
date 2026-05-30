@@ -68,7 +68,7 @@ class TopicPageLabel(str, Enum):
     IRRELEVANT = "irrelevant"
 
 
-class TopicTermApprovalStatus(str, Enum):
+class TopicTermStatus(str, Enum):
     PENDING = "pending"
     APPROVED = "approved"
     REJECTED = "rejected"

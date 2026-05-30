@@ -5,7 +5,7 @@ from urllib.parse import urljoin, urlsplit
 from selectolax.parser import HTMLParser
 
 from webarchiver.capture.base import CaptureResult
-from webarchiver.db.enums import CaptureStatus, TopicTermApprovalStatus, TriggerType
+from webarchiver.db.enums import CaptureStatus, TopicTermStatus, TriggerType
 from webarchiver.db.codebooks import content_type_codes
 from webarchiver.db.models import GetCapture, TopicFrontierState, TopicScorerVersion, TopicTermCandidate, Url
 from webarchiver.db.session import SessionLocal
@@ -319,7 +319,7 @@ class BaselineCrawlerScript:
         try:
             candidates = (
                 db.query(TopicTermCandidate)
-                .filter(TopicTermCandidate.status == TopicTermApprovalStatus.APPROVED)
+                .filter(TopicTermCandidate.status == TopicTermStatus.APPROVED)
                 .all()
             )
         except Exception:
@@ -328,7 +328,7 @@ class BaselineCrawlerScript:
         approved_terms = list(profile.approved_terms)
         seen_terms = {term.strip().casefold() for term in approved_terms if term.strip()}
         for candidate in candidates:
-            if getattr(candidate, "status", None) != TopicTermApprovalStatus.APPROVED:
+            if getattr(candidate, "status", None) != TopicTermStatus.APPROVED:
                 continue
             term = str(getattr(candidate, "term", "") or "").strip()
             term_key = term.casefold()

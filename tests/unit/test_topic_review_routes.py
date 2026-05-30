@@ -5,7 +5,7 @@ from types import SimpleNamespace
 from fastapi.testclient import TestClient
 
 from webarchiver.api.app import app
-from webarchiver.db.enums import TopicPageLabel, TopicTermApprovalStatus
+from webarchiver.db.enums import TopicPageLabel, TopicTermStatus
 
 
 def test_topic_review_queue_endpoint_returns_items(monkeypatch) -> None:
@@ -201,7 +201,7 @@ def test_topic_review_term_candidate_decision_endpoint_returns_updated_candidate
 
     def fake_decision(db, *, candidate_id, status, reviewer):
         assert candidate_id == 9
-        assert status == TopicTermApprovalStatus.APPROVED
+        assert status == TopicTermStatus.APPROVED
         assert reviewer == "alice"
         return SimpleNamespace(id=9, term="福沢祐巳", status=status)
 
@@ -325,43 +325,43 @@ def test_topic_review_training_examples_snapshot_rejects_invalid_limit() -> None
     assert response.json() == {"detail": "limit must be an integer"}
 
 
-def test_topic_review_learning_runs_create_delegates_to_topic_learning_service(monkeypatch) -> None:
+def test_topic_review_scorer_version_train_delegates_to_topic_learning_service(monkeypatch) -> None:
     client = TestClient(app)
 
-    def fake_create(db, *, limit, auto_activate, base_scorer_version):
+    def fake_train(db, *, limit, auto_activate, base_scorer_version):
         assert limit == 25
         assert auto_activate is False
         assert base_scorer_version == "topic-link-rule-v1"
         return {
-            "id": 7,
+            "profile": "topic-scorer-training-result-v1",
             "status": "rejected",
             "base_scorer_version": base_scorer_version,
             "auto_activation_decision": {"activated": False},
         }
 
     monkeypatch.setattr(
-        "webarchiver.api.routes_topic_review.topic_learning_service.create_learning_run",
-        fake_create,
+        "webarchiver.api.routes_topic_review.topic_learning_service.train_scorer_version",
+        fake_train,
     )
 
     response = client.post(
-        "/api/topic-review/learning-runs",
+        "/api/topic-review/scorer-versions/train",
         json={"limit": 25, "auto_activate": False, "base_scorer_version": "topic-link-rule-v1"},
     )
 
     assert response.status_code == 200
     assert response.json() == {
-        "id": 7,
+        "profile": "topic-scorer-training-result-v1",
         "status": "rejected",
         "base_scorer_version": "topic-link-rule-v1",
         "auto_activation_decision": {"activated": False},
     }
 
 
-def test_topic_review_learning_runs_create_rejects_string_auto_activate() -> None:
+def test_topic_review_scorer_version_train_rejects_string_auto_activate() -> None:
     client = TestClient(app, raise_server_exceptions=False)
 
-    response = client.post("/api/topic-review/learning-runs", json={"auto_activate": "false"})
+    response = client.post("/api/topic-review/scorer-versions/train", json={"auto_activate": "false"})
 
     assert response.status_code == 400
     assert response.json() == {"detail": "auto_activate must be a boolean"}

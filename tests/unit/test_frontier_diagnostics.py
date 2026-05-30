@@ -61,10 +61,10 @@ def test_run_next_frontier_delegates_to_direct_runtime_runner() -> None:
     expected = {"profile": "runtime-frontier-queue-run-next-v1", "source": "runtime_frontier_queue"}
 
     with patch("webarchiver.api.routes_frontier.service.run_next_frontier", return_value=expected) as method:
-        result = run_next_frontier({"crawl_job_id": 12}, db=db)
+        result = run_next_frontier({}, db=db)
 
     assert result is expected
-    method.assert_called_once_with(db, proxy_id=None, crawl_job_id=12)
+    method.assert_called_once_with(db, proxy_id=None)
 
 
 def test_runtime_frontier_queue_reports_process_local_status() -> None:

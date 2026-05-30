@@ -6,7 +6,7 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import Mock
 
-from webarchiver.db.enums import TopicTermApprovalStatus
+from webarchiver.db.enums import TopicTermStatus
 from webarchiver.db.models import TopicFrontierState, TopicScorerVersion, TopicTermCandidate, Url
 from webarchiver.scoring.topic_profile import TopicProfile
 
@@ -423,7 +423,7 @@ def test_record_discovered_urls_scores_database_approved_terms_as_active_topic_t
             TopicTermCandidate(
                 id=9,
                 term="福沢祐巳",
-                status=TopicTermApprovalStatus.APPROVED,
+                status=TopicTermStatus.APPROVED,
                 evidence_json={"strong_count": 4},
             )
         ]

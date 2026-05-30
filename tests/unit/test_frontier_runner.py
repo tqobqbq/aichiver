@@ -7,7 +7,7 @@ from unittest.mock import MagicMock, patch
 
 from webarchiver.application.frontier import FrontierRunner, RuntimeFrontierItem
 from webarchiver.application.script_execution import ScriptExecutionResult, TrialBlockedResult
-from webarchiver.db.models import ApexDomain, CrawlJob, FullDomain, TopicFrontierState, Url
+from webarchiver.db.models import ApexDomain, FullDomain, TopicFrontierState, Url
 from webarchiver.scheduler.path_heuristics import PathHeuristicHints
 
 
@@ -66,7 +66,6 @@ def test_run_next_executes_selected_runtime_queue_item_and_indexes_replay_captur
     runner = FrontierRunner(script_execution=MagicMock())
     queue_report = {"profile": "runtime-frontier-queue-selection-v1", "durable": False}
     runner.next_runtime_frontier_item = MagicMock(return_value=(item, [item], queue_report))  # type: ignore[method-assign]
-    runner._ensure_active_crawl_job = MagicMock(return_value=CrawlJob(id=30, name="job", status="active"))  # type: ignore[method-assign]
     runner._ensure_runtime_frontier_state = MagicMock(return_value=item.frontier_state)  # type: ignore[method-assign]
     runner.script_execution.execute_url.return_value = ScriptExecutionResult(
         script_path="/tmp/script.py",
@@ -96,7 +95,6 @@ def test_run_next_trial_blocked_stays_in_memory_without_blocked_url_row() -> Non
     runner.next_runtime_frontier_item = MagicMock(  # type: ignore[method-assign]
         return_value=(item, [item], {"profile": "runtime-frontier-queue-selection-v1", "durable": False})
     )
-    runner._ensure_active_crawl_job = MagicMock(return_value=CrawlJob(id=30, name="job", status="active"))  # type: ignore[method-assign]
     runner._ensure_runtime_frontier_state = MagicMock(return_value=item.frontier_state)  # type: ignore[method-assign]
     runner.script_execution.execute_url.return_value = TrialBlockedResult(
         package_id=5,

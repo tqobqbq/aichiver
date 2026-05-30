@@ -2,7 +2,7 @@ from __future__ import annotations
 
 from collections import Counter, deque
 from dataclasses import dataclass
-from datetime import UTC, datetime, timedelta
+from datetime import UTC, datetime
 from threading import RLock
 from time import perf_counter
 from typing import Any, Callable
@@ -15,10 +15,8 @@ from webarchiver.application import frontier_content_signature
 from webarchiver.application import frontier_decision_audit
 from webarchiver.application import frontier_projection_policy
 from webarchiver.application import frontier_projection_summary
-from webarchiver.application import frontier_revisit_policy
 from webarchiver.application import frontier_robots_policy
 from webarchiver.application import frontier_run_policy_evidence
-from webarchiver.application import frontier_strategy_versions
 from webarchiver.application.frontier_evidence import FrontierDecisionEvidence
 from webarchiver.application.script_execution import (
     ScriptExecutionResult,
@@ -29,10 +27,8 @@ from webarchiver.application.script_execution import (
 )
 from webarchiver.db.models import (
     ApexDomain,
-    CrawlJob,
     FrontierAttempt,
     FrontierLearningEvent,
-    FrontierStrategyVersion,
     FullDomain,
     TopicFrontierState,
     TopicScorerVersion,
@@ -41,10 +37,6 @@ from webarchiver.db.models import (
 from webarchiver.replay.urlkey_index import upsert_replay_urlkey_capture_index
 from webarchiver.scheduler.frontier_strategy import (
     DEFAULT_FRONTIER_STRATEGY,
-    FrontierStrategyDescriptor,
-    frontier_strategy_descriptor,
-    frontier_strategy_descriptor_from_json,
-    validate_frontier_strategy_descriptor_json,
 )
 from webarchiver.scheduler.path_heuristics import (
     LatestUrlState,
@@ -56,8 +48,6 @@ from webarchiver.scheduler.path_heuristics import (
 from webarchiver.scheduler.url_identity import canonical_frontier_hash, canonical_frontier_key
 from webarchiver.scoring.topic_link_scorer import TOPIC_LINK_SCORER_VERSION
 
-_FRONTIER_REVISIT_DELAY = timedelta(days=7)
-_FRONTIER_RETRY_DELAY = timedelta(hours=1)
 _DEFAULT_PROJECTION_BATCH_SIZE = 5000
 _DEFAULT_RUNTIME_QUEUE_BATCH_SIZE = 100
 _RUN_NEXT_PROFILE = "runtime-frontier-queue-run-next-v1"
@@ -142,9 +132,7 @@ class FrontierRunner:
         self._runtime_frontier_queue_after_url_id: int | None = None
         self._runtime_frontier_queue_lock = RLock()
         self._runtime_frontier_strategy = DEFAULT_FRONTIER_STRATEGY
-        self._runtime_frontier_strategy_resolution: dict[str, object] | None = None
         self._runtime_frontier_strategy_source = "default"
-        self._active_frontier_strategy_source = "default"
 
     def runtime_frontier_queue_status(self) -> dict[str, object]:
         with self._runtime_frontier_queue_lock:
@@ -173,149 +161,6 @@ class FrontierRunner:
             raise ValueError("runtime queue min_size must be >= 1")
         with self._runtime_frontier_queue_lock:
             return self._refill_runtime_frontier_queue_locked(db, min_size=target_size)
-
-    def create_crawl_job(
-        self,
-        db: Session,
-        *,
-        name: str,
-        topic: str | None = None,
-        objective: str | None = None,
-        seed_urls: list[str] | None = None,
-        frontier_strategy: str = "single-topic-best-first",
-        scorer_version: str | None = None,
-        policy_snapshot: dict | None = None,
-    ) -> CrawlJob:
-        now = datetime.now(UTC)
-        strategy = frontier_strategy_descriptor(frontier_strategy)
-        job = CrawlJob(
-            name=name.strip() or "frontier-job",
-            status="active",
-            topic=topic,
-            objective=objective,
-            seed_urls_json=list(seed_urls or []),
-            frontier_strategy=strategy.name,
-            scorer_version=scorer_version,
-            policy_snapshot_json=policy_snapshot or strategy.to_policy_snapshot(),
-            started_at=now,
-        )
-        db.add(job)
-        db.commit()
-        return job
-
-    def list_crawl_jobs(self, db: Session, *, limit: int = 50) -> list[CrawlJob]:
-        return db.query(CrawlJob).order_by(CrawlJob.id.desc()).limit(limit).all()
-
-    def pause_crawl_job(self, db: Session, crawl_job_id: int) -> CrawlJob | None:
-        job = self._get_crawl_job(db, crawl_job_id)
-        if job is None:
-            return None
-        job.status = "paused"
-        job.paused_at = datetime.now(UTC)
-        db.commit()
-        return job
-
-    def resume_crawl_job(self, db: Session, crawl_job_id: int) -> CrawlJob | None:
-        job = self._get_crawl_job(db, crawl_job_id)
-        if job is None:
-            return None
-        job.status = "active"
-        job.paused_at = None
-        db.commit()
-        return job
-
-    def finish_crawl_job(self, db: Session, crawl_job_id: int, *, stop_reason: str | None = None) -> CrawlJob | None:
-        job = self._get_crawl_job(db, crawl_job_id)
-        if job is None:
-            return None
-        job.status = "finished"
-        job.finished_at = datetime.now(UTC)
-        job.stop_reason = stop_reason
-        db.commit()
-        return job
-
-    def list_frontier_strategy_versions(self, db: Session, *, limit: int = 50) -> list[dict[str, object]]:
-        rows = (
-            db.query(FrontierStrategyVersion)
-            .order_by(FrontierStrategyVersion.id.desc())
-            .limit(limit)
-            .all()
-        )
-        return [frontier_strategy_versions.serialize_strategy_version(row) for row in rows]
-
-    def create_frontier_strategy_version(
-        self,
-        db: Session,
-        *,
-        name: str,
-        version: str,
-        descriptor_json: dict | None,
-        created_by: str | None,
-        metadata_json: dict | None,
-    ) -> dict[str, object]:
-        candidate = frontier_strategy_versions.candidate_inputs(
-            name=name,
-            version=version,
-            descriptor_json=descriptor_json,
-            metadata_json=metadata_json,
-        )
-        event = FrontierLearningEvent(
-            **frontier_strategy_versions.candidate_created_event_kwargs(
-                strategy_name=str(candidate["name"]),
-                strategy_version=str(candidate["version"]),
-                created_by=created_by,
-            )
-        )
-        db.add(event)
-        db.flush()
-        strategy = FrontierStrategyVersion(
-            name=str(candidate["name"]),
-            version=str(candidate["version"]),
-            status="candidate",
-            descriptor_json=candidate["descriptor_json"],
-            created_by_event_id=event.id,
-            metadata_json=candidate["metadata_json"],
-        )
-        db.add(strategy)
-        db.commit()
-        return frontier_strategy_versions.serialize_strategy_version(strategy)
-
-    def activate_frontier_strategy_version(
-        self,
-        db: Session,
-        *,
-        strategy_version_id: int,
-        reviewer: str | None,
-    ) -> dict[str, object] | None:
-        strategy = db.query(FrontierStrategyVersion).filter(FrontierStrategyVersion.id == strategy_version_id).one_or_none()
-        if strategy is None:
-            return None
-        frontier_strategy_versions.validate_supported_strategy_name(strategy.name)
-        validate_frontier_strategy_descriptor_json(strategy.descriptor_json)
-        now = datetime.now(UTC)
-        active_rows = (
-            db.query(FrontierStrategyVersion)
-            .filter(FrontierStrategyVersion.name == strategy.name, FrontierStrategyVersion.status == "active")
-            .all()
-        )
-        for row in active_rows:
-            if row.id != strategy.id:
-                row.status = "inactive"
-        strategy.status = "active"
-        strategy.activated_at = now
-        db.add(
-            FrontierLearningEvent(
-                **frontier_strategy_versions.activated_event_kwargs(
-                    strategy_id=int(strategy.id),
-                    strategy_version=strategy.version,
-                    reviewer=reviewer,
-                    effective_at=now,
-                )
-            )
-        )
-        db.commit()
-        self.clear_runtime_frontier_queue()
-        return frontier_strategy_versions.serialize_strategy_version(strategy)
 
     def project_frontier(
         self,
@@ -402,19 +247,16 @@ class FrontierRunner:
             "next_eligible_at": frontier_projection_summary.earliest_next_eligible_at(diagnostic_projected),
         }
 
-    def run_next(self, db: Session, *, crawl_job_id: int | None = None) -> dict[str, object] | None:
+    def run_next(self, db: Session) -> dict[str, object] | None:
         run_now = datetime.now(UTC)
         selected, projected, queue_report = self.next_runtime_frontier_item(db)
         if selected is None:
             return None
         try:
-            crawl_job = self._ensure_active_crawl_job(db, crawl_job_id=crawl_job_id, now=run_now)
             frontier_state = self._ensure_runtime_frontier_state(db, selected, now=run_now)
-            if getattr(crawl_job, "scorer_version", None) is None:
-                crawl_job.scorer_version = selected.scorer_version
             if frontier_state is not None:
                 self._mark_frontier_selected(frontier_state, now=run_now)
-            attempt = self._record_frontier_attempt(db, crawl_job=crawl_job, item=selected, frontier_state=frontier_state, now=run_now)
+            attempt = self._record_frontier_attempt(db, item=selected, frontier_state=frontier_state, now=run_now)
             selected.url.last_attempted_at = run_now
             self._flush_if_possible(db)
             execution_started_at = self._monotonic()
@@ -423,12 +265,12 @@ class FrontierRunner:
             except TrialExecutionError as exc:
                 payload = self._trial_execution_error_payload(exc, item=selected, attempt=attempt)
                 payload["runtime_frontier_queue"] = queue_report
-                self._record_failure(db, selected, frontier_state, attempt, payload, status="trial_failed", error_kind=_runtime_error_kind(exc.error_kind), error_message=exc.reason, crawl_job=crawl_job, now=run_now, projected=projected)
+                self._record_failure(db, selected, frontier_state, attempt, payload, status="trial_failed", error_kind=_runtime_error_kind(exc.error_kind), error_message=exc.reason, now=run_now, projected=projected)
                 return payload
             except Exception as exc:
                 payload = self._runtime_failure_payload(exc, item=selected, attempt=attempt)
                 payload["runtime_frontier_queue"] = queue_report
-                self._record_failure(db, selected, frontier_state, attempt, payload, status="failed", error_kind=type(exc).__name__, error_message=str(exc), crawl_job=crawl_job, now=run_now, projected=projected)
+                self._record_failure(db, selected, frontier_state, attempt, payload, status="failed", error_kind=type(exc).__name__, error_message=str(exc), now=run_now, projected=projected)
                 return payload
 
             if isinstance(result, TrialBlockedResult):
@@ -466,7 +308,7 @@ class FrontierRunner:
                 }
                 payload = self._with_run_policy_evidence(self._with_default_run_next_source(payload, _RUN_NEXT_SOURCE), selected)
                 self._attach_frontier_decision_audit(payload, decision_kind=_RUN_NEXT_DECISION_KIND, projected=projected, selected=selected, status=result.status, reason="selected")
-                self._record_success(db, selected, frontier_state, attempt, crawl_job, payload, status=result.status, now=run_now, execution_latency_ms=self._execution_latency_ms(execution_started_at))
+                self._record_success(db, selected, frontier_state, attempt, payload, status=result.status, now=run_now, execution_latency_ms=self._execution_latency_ms(execution_started_at))
                 return payload
 
             if not isinstance(result, ScriptExecutionResult):
@@ -491,7 +333,7 @@ class FrontierRunner:
             payload.update(frontier_capture_result_evidence.capture_result_evidence(result.result))
             payload = self._with_run_policy_evidence(self._with_default_run_next_source(payload, _RUN_NEXT_SOURCE), selected)
             self._attach_frontier_decision_audit(payload, decision_kind=_RUN_NEXT_DECISION_KIND, projected=projected, selected=selected, status=status, reason="selected")
-            self._record_success(db, selected, frontier_state, attempt, crawl_job, payload, status=status, now=run_now, execution_latency_ms=execution_latency_ms)
+            self._record_success(db, selected, frontier_state, attempt, payload, status=status, now=run_now, execution_latency_ms=execution_latency_ms)
             if not result.is_trial:
                 upsert_replay_urlkey_capture_index(db, capture_kind=str(result.capture_kind), capture_id=int(result.capture_id))
             return payload
@@ -963,7 +805,6 @@ class FrontierRunner:
         status: str,
         error_kind: str,
         error_message: str,
-        crawl_job: CrawlJob,
         now: datetime,
         projected: list[RuntimeFrontierItem],
     ) -> None:
@@ -979,7 +820,6 @@ class FrontierRunner:
             item=item,
             frontier_state=frontier_state,
             attempt=attempt,
-            crawl_job=crawl_job,
             before_json={},
             after_json={"consecutive_failures": item.url.consecutive_failures},
             evidence_json={"result": payload},
@@ -993,7 +833,6 @@ class FrontierRunner:
         item: RuntimeFrontierItem,
         frontier_state: TopicFrontierState | None,
         attempt: FrontierAttempt,
-        crawl_job: CrawlJob,
         payload: dict[str, object],
         *,
         status: str,
@@ -1022,7 +861,6 @@ class FrontierRunner:
             item=item,
             frontier_state=frontier_state,
             attempt=attempt,
-            crawl_job=crawl_job,
             before_json={},
             after_json={"execution_latency_ms": execution_latency_ms},
             evidence_json={"result": payload},
@@ -1034,21 +872,14 @@ class FrontierRunner:
         self,
         db: Session,
         *,
-        crawl_job: CrawlJob,
         item: RuntimeFrontierItem,
         frontier_state: TopicFrontierState | None,
         now: datetime,
     ) -> FrontierAttempt:
         attempt = FrontierAttempt(
-            crawl_job_id=crawl_job.id,
             url_id=item.url.id,
             topic_frontier_state_id=frontier_state.id if frontier_state is not None else None,
             status="selected",
-            selected_priority=item.hints.priority_hint,
-            selected_topic_score=item.topic_hit_score,
-            selected_uncertainty_score=item.topic_uncertainty_score,
-            selected_frontier_status=item.status,
-            decision_reason=",".join(item.hints.reason_tags),
             started_at=now,
         )
         db.add(attempt)
@@ -1090,7 +921,7 @@ class FrontierRunner:
                     id=getattr(attempt, "id", None),
                     decision_kind=payload_decision_kind or None,
                     status=str(payload.get("status") or getattr(attempt, "status", "") or "") or None,
-                    reason=str(payload.get("reason") or getattr(attempt, "decision_reason", "") or "") or None,
+                    reason=str(payload.get("reason") or "") or None,
                     selected_url_id=_int_or_default(payload.get("selected_url_id"), 0)
                     or _int_or_default(getattr(attempt, "url_id", None), 0)
                     or None,
@@ -1135,7 +966,6 @@ class FrontierRunner:
         item: RuntimeFrontierItem,
         frontier_state: TopicFrontierState | None,
         attempt: FrontierAttempt,
-        crawl_job: CrawlJob,
         before_json: dict[str, object],
         after_json: dict[str, object],
         evidence_json: dict[str, object],
@@ -1149,7 +979,6 @@ class FrontierRunner:
                 url_id=item.url.id,
                 topic_frontier_state_id=frontier_state.id if frontier_state is not None else None,
                 frontier_attempt_id=attempt.id,
-                crawl_job_id=crawl_job.id,
                 scorer_version=item.scorer_version,
                 policy_version=self._runtime_frontier_strategy.version,
                 effective_at=effective_at,
@@ -1158,39 +987,6 @@ class FrontierRunner:
                 evidence_json=evidence_json,
             )
         )
-
-    def _ensure_active_crawl_job(self, db: Session, *, crawl_job_id: int | None, now: datetime) -> CrawlJob:
-        job: object | None = None
-        try:
-            query = db.query(CrawlJob)
-            if crawl_job_id is not None:
-                job = query.filter(CrawlJob.id == crawl_job_id).one_or_none()
-            else:
-                job = (
-                    query.filter(CrawlJob.name == "default-frontier", CrawlJob.status == "active")
-                    .order_by(CrawlJob.id.asc())
-                    .one_or_none()
-                )
-        except Exception:
-            job = None
-        if isinstance(job, CrawlJob):
-            if crawl_job_id is not None and job.status != "active":
-                raise ValueError(f"crawl job {crawl_job_id} is not active")
-            return job
-        job = CrawlJob(
-            name="default-frontier" if crawl_job_id is None else f"frontier-job-{crawl_job_id}",
-            status="active",
-            frontier_strategy=self._runtime_frontier_strategy.name,
-            policy_snapshot_json=self._runtime_frontier_strategy.to_policy_snapshot(),
-            started_at=now,
-        )
-        db.add(job)
-        self._flush_if_possible(db)
-        return job
-
-    def _get_crawl_job(self, db: Session, crawl_job_id: int) -> CrawlJob | None:
-        job = db.query(CrawlJob).filter(CrawlJob.id == crawl_job_id).one_or_none()
-        return job if isinstance(job, CrawlJob) else None
 
     def _ensure_runtime_frontier_state(self, db: Session, item: RuntimeFrontierItem, *, now: datetime) -> TopicFrontierState | None:
         if item.frontier_state is not None:
@@ -1241,63 +1037,14 @@ class FrontierRunner:
         state.failure_count = (state.failure_count or 0) + 1
         state.crawl_status = "retry"
 
-    def _revisit_delay(self, revisit_hint: str) -> timedelta:
-        return frontier_revisit_policy.revisit_delay(
-            revisit_hint,
-            refetch_policy=self._runtime_frontier_strategy.refetch_policy,
-            default_delay=_FRONTIER_REVISIT_DELAY,
-        )
-
     def _runtime_frontier_strategy_audit_json(self) -> dict[str, object]:
         payload = self._runtime_frontier_strategy.to_audit_json()
-        if self._runtime_frontier_strategy_resolution is not None:
-            payload["runtime_resolution"] = dict(self._runtime_frontier_strategy_resolution)
+        payload["runtime_resolution"] = {"source": self._runtime_frontier_strategy_source, "durable": False}
         return payload
 
-    def _active_frontier_strategy(self, db: Session) -> FrontierStrategyDescriptor:
-        self._runtime_frontier_strategy_resolution = None
-        self._active_frontier_strategy_source = "default"
-        try:
-            row = (
-                db.query(FrontierStrategyVersion)
-                .filter(FrontierStrategyVersion.name == DEFAULT_FRONTIER_STRATEGY.name, FrontierStrategyVersion.status == "active")
-                .order_by(FrontierStrategyVersion.activated_at.desc(), FrontierStrategyVersion.id.desc())
-                .first()
-            )
-        except Exception:
-            return DEFAULT_FRONTIER_STRATEGY
-        if not isinstance(row, FrontierStrategyVersion):
-            return DEFAULT_FRONTIER_STRATEGY
-        try:
-            validate_frontier_strategy_descriptor_json(row.descriptor_json)
-        except ValueError as exc:
-            self._active_frontier_strategy_source = "fallback_default"
-            self._runtime_frontier_strategy_resolution = {
-                "status": "fallback_to_default",
-                "reason": "invalid_active_descriptor",
-                "configured_strategy_version_id": row.id,
-                "configured_strategy_version": row.version,
-                "fallback_strategy_version": DEFAULT_FRONTIER_STRATEGY.version,
-                "validation_error": str(exc),
-            }
-            return DEFAULT_FRONTIER_STRATEGY
-        self._active_frontier_strategy_source = "database"
-        return frontier_strategy_descriptor_from_json(name=row.name, version=row.version, descriptor_json=row.descriptor_json)
-
     def _refresh_runtime_frontier_strategy(self, db: Session) -> None:
-        descriptor = self._active_frontier_strategy(db)
-        if self._active_frontier_strategy_source == "database":
-            self._runtime_frontier_strategy = descriptor
-            self._runtime_frontier_strategy_source = "database"
-        elif self._active_frontier_strategy_source == "fallback_default":
-            self._runtime_frontier_strategy = descriptor
-            self._runtime_frontier_strategy_source = "fallback_default"
-        elif self._runtime_frontier_strategy_source == "database":
-            self._runtime_frontier_strategy = descriptor
-            self._runtime_frontier_strategy_source = "default"
-        elif self._runtime_frontier_strategy.version == DEFAULT_FRONTIER_STRATEGY.version:
-            self._runtime_frontier_strategy = descriptor
-            self._runtime_frontier_strategy_source = "default"
+        self._runtime_frontier_strategy = DEFAULT_FRONTIER_STRATEGY
+        self._runtime_frontier_strategy_source = "default"
 
     def _active_topic_scorer_version(self, db: Session) -> str:
         try:

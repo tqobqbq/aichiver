@@ -12,7 +12,6 @@ from webarchiver.db.models import (
     FrontierAttempt,
     FrontierLearningEvent,
     TopicFrontierState,
-    TopicLearningRun,
     TopicPageLabelRecord,
     TopicScorerVersion,
     Url,
@@ -61,7 +60,7 @@ class TopicLearningService:
             id=getattr(attempt, "id", None),
             decision_kind=str(payload.get("decision_kind") or "") or None,
             status=str(payload.get("status") or getattr(attempt, "status", "") or "") or None,
-            reason=str(payload.get("reason") or getattr(attempt, "decision_reason", "") or "") or None,
+            reason=str(payload.get("reason") or "") or None,
             selected_url_id=self._safe_int_id(payload.get("selected_url_id"))
             or self._safe_int_id(getattr(attempt, "url_id", None)),
             selected_url=selected_url,
@@ -198,7 +197,7 @@ class TopicLearningService:
         }
 
 
-    def create_learning_run(
+    def train_scorer_version(
         self,
         db: Session,
         *,
@@ -219,31 +218,22 @@ class TopicLearningService:
         examples = self._training_examples(db, limit=limit, scorer_version=base_scorer_version)
         snapshot = self._training_snapshot(examples, limit=limit, scorer_version=base_scorer_version)
 
-        run = TopicLearningRun(
-            status="created",
-            base_scorer_version=base_scorer_version,
-            training_snapshot_json=snapshot,
-        )
-        db.add(run)
-        db.flush()
-
-        created_event = self._event(
-            "topic_learning_run_created",
+        training_event = self._event(
+            "topic_scorer_training_requested",
             scorer_version=base_scorer_version,
             effective_at=now,
-            after_json={"status": "created", "base_scorer_version": base_scorer_version},
+            after_json={"base_scorer_version": base_scorer_version},
             evidence_json={"limit": limit, "training_snapshot": snapshot},
         )
-        db.add(created_event)
+        db.add(training_event)
         db.flush()
-        run.created_event_id = created_event.id
 
         candidate_parameters = self._candidate_parameters(
             examples,
             base_scorer_version=base_scorer_version,
             base_parameters=base_parameters,
         )
-        candidate_version = self._candidate_version(base_scorer_version, run.id)
+        candidate_version = self._candidate_version(base_scorer_version, now=now)
         evaluation_report = self._evaluation_report(
             examples,
             base_parameters=base_parameters,
@@ -263,7 +253,11 @@ class TopicLearningService:
             effective_at=now,
             before_json={"scorer_version": base_scorer_version},
             after_json={"scorer_version": candidate_version, "parameters": candidate_parameters},
-            evidence_json={"learning_run_id": run.id, "evaluation_report": evaluation_report},
+            evidence_json={
+                "training_event_id": training_event.id,
+                "training_snapshot": snapshot,
+                "evaluation_report": evaluation_report,
+            },
         )
         db.add(candidate_event)
         db.flush()
@@ -281,15 +275,13 @@ class TopicLearningService:
             evaluation_report_json=evaluation_report,
             created_by_event_id=candidate_event.id,
             activated_at=now if activated else None,
-            metadata_json={"learning_run_id": run.id},
+            metadata_json={
+                "training_event_id": training_event.id,
+                "training_snapshot": snapshot,
+                "auto_activation_decision": activation_decision,
+            },
         )
         db.add(scorer)
-
-        run.status = "auto_activated" if activated else "rejected"
-        run.candidate_scorer_version = candidate_version
-        run.evaluation_report_json = evaluation_report
-        run.auto_activation_decision_json = activation_decision
-        run.finished_at = now
 
         if activated:
             db.add(
@@ -299,16 +291,17 @@ class TopicLearningService:
                     effective_at=now,
                     before_json={"scorer_version": base_scorer_version},
                     after_json={"scorer_version": candidate_version, "status": "active"},
-                    evidence_json={"learning_run_id": run.id, "activation_decision": activation_decision},
+                    evidence_json={"training_event_id": training_event.id, "activation_decision": activation_decision},
                 )
             )
 
         db.commit()
-        return self._serialize_learning_run(run)
-
-    def list_learning_runs(self, db: Session, *, limit: int = 50) -> list[dict[str, object]]:
-        rows = db.query(TopicLearningRun).order_by(TopicLearningRun.created_at.desc(), TopicLearningRun.id.desc()).limit(limit).all()
-        return [self._serialize_learning_run(row) for row in rows]
+        return self._serialize_scorer_training_result(
+            scorer,
+            training_snapshot=snapshot,
+            auto_activation_decision=activation_decision,
+            training_event_id=training_event.id,
+        )
 
     def list_scorer_versions(self, db: Session, *, limit: int = 50) -> list[dict[str, object]]:
         rows = (
@@ -682,7 +675,7 @@ class TopicLearningService:
             }
         if flags and labels_since_active >= self.minimum_examples:
             return {
-                "action": "create_learning_run_manual_review",
+                "action": "train_scorer_version_manual_review",
                 "reason": "drift_flags_with_new_labels",
                 "auto_activate": False,
             }
@@ -1075,8 +1068,8 @@ class TopicLearningService:
         weight_limit = int(parameter_drift.get("weight_delta_limit") or self.weight_delta_limit)
         return max_threshold_delta > threshold_limit or max_weight_delta > weight_limit
 
-    def _candidate_version(self, base_scorer_version: str, run_id: int | None) -> str:
-        suffix = run_id if run_id is not None else int(datetime.now(UTC).timestamp())
+    def _candidate_version(self, base_scorer_version: str, *, now: datetime) -> str:
+        suffix = now.strftime("%Y%m%d%H%M%S%f")
         if base_scorer_version.startswith("topic-link-rule-v"):
             return f"{base_scorer_version}-learned-{suffix}"
         return f"topic-link-rule-v1-learned-{suffix}"
@@ -1114,20 +1107,6 @@ class TopicLearningService:
             evidence_json=evidence_json,
         )
 
-    def _serialize_learning_run(self, run: TopicLearningRun) -> dict[str, object]:
-        return {
-            "id": run.id,
-            "status": run.status,
-            "base_scorer_version": run.base_scorer_version,
-            "candidate_scorer_version": run.candidate_scorer_version,
-            "training_snapshot": run.training_snapshot_json or {},
-            "evaluation_report": run.evaluation_report_json or {},
-            "auto_activation_decision": run.auto_activation_decision_json or {},
-            "created_event_id": run.created_event_id,
-            "finished_at": run.finished_at.isoformat() if run.finished_at else None,
-            "error": run.error_json,
-        }
-
     def _serialize_scorer_version(self, scorer: TopicScorerVersion) -> dict[str, object]:
         evaluation_report = scorer.evaluation_report_json or {}
         return {
@@ -1143,6 +1122,28 @@ class TopicLearningService:
             "created_by_event_id": scorer.created_by_event_id,
             "activated_at": scorer.activated_at.isoformat() if scorer.activated_at else None,
             "metadata": scorer.metadata_json or {},
+        }
+
+    def _serialize_scorer_training_result(
+        self,
+        scorer: TopicScorerVersion,
+        *,
+        training_snapshot: dict[str, object],
+        auto_activation_decision: dict[str, object],
+        training_event_id: int | None,
+    ) -> dict[str, object]:
+        return {
+            "profile": "topic-scorer-training-result-v1",
+            "status": scorer.status,
+            "scorer_version_id": scorer.id,
+            "candidate_scorer_version": scorer.version,
+            "base_scorer_version": scorer.base_version,
+            "training_event_id": training_event_id,
+            "created_event_id": scorer.created_by_event_id,
+            "training_snapshot": training_snapshot,
+            "evaluation_report": scorer.evaluation_report_json or {},
+            "auto_activation_decision": auto_activation_decision,
+            "activated_at": scorer.activated_at.isoformat() if scorer.activated_at else None,
         }
 
     def _frontier_selection_mode(self, *, topic_score: int, uncertainty_score: int) -> str:
@@ -1471,7 +1472,8 @@ class TopicLearningService:
     ) -> dict[str, object]:
         activation = evaluation_report.get("activation_decision")
         if not isinstance(activation, dict):
-            activation = scorer.auto_activation_decision_json or {}
+            metadata = scorer.metadata_json if isinstance(scorer.metadata_json, dict) else {}
+            activation = metadata.get("auto_activation_decision") if isinstance(metadata.get("auto_activation_decision"), dict) else {}
 
         parameter_drift = evaluation_report.get("parameter_drift")
         if isinstance(parameter_drift, dict):

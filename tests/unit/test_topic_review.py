@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 from webarchiver.application.topic_review import TopicReviewService
-from webarchiver.db.enums import TopicPageLabel, TopicTermApprovalStatus
+from webarchiver.db.enums import TopicPageLabel, TopicTermStatus
 from webarchiver.db.models import TopicFrontierState, TopicPageLabelRecord, TopicTermCandidate, Url
 
 
@@ -25,7 +25,7 @@ def test_mine_term_candidates_uses_labeled_frontier_pages() -> None:
     assert result
     assert {item["term"] for item in result} >= {"/maria-sama/yumi"}
     assert db.committed is True
-    assert all(item["status"] == TopicTermApprovalStatus.PENDING.value for item in result)
+    assert all(item["status"] == TopicTermStatus.PENDING.value for item in result)
 
 
 class _Query:

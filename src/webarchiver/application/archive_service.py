@@ -145,14 +145,10 @@ class ArchiveService:
         db: Session,
         *,
         proxy_id: int | None = None,
-        crawl_job_id: int | None = None,
     ) -> dict[str, object] | None:
         proxy_url = self._proxy_url_for_id(db, proxy_id)
         with use_capture_proxy(proxy_url):
-            runner_kwargs: dict[str, object] = {}
-            if crawl_job_id is not None:
-                runner_kwargs["crawl_job_id"] = crawl_job_id
-            return self.frontier_runner.run_next(db, **runner_kwargs)
+            return self.frontier_runner.run_next(db)
 
 
 def _capture_readable_text_extraction(

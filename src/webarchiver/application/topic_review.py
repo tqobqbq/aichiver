@@ -5,8 +5,8 @@ from datetime import UTC, datetime
 
 from sqlalchemy.orm import Session
 
-from webarchiver.db.enums import TopicPageLabel, TopicTermApprovalStatus
-from webarchiver.db.models import FrontierLearningEvent, TopicFrontierState, TopicPageLabelRecord, TopicScorerVersion, TopicTermApproval, TopicTermCandidate, Url
+from webarchiver.db.enums import TopicPageLabel, TopicTermStatus
+from webarchiver.db.models import FrontierLearningEvent, TopicFrontierState, TopicPageLabelRecord, TopicScorerVersion, TopicTermCandidate, Url
 from webarchiver.scoring.topic_link_scorer import TOPIC_LINK_SCORER_VERSION
 
 
@@ -135,14 +135,22 @@ class TopicReviewService:
         db: Session,
         *,
         candidate_id: int,
-        status: TopicTermApprovalStatus,
+        status: TopicTermStatus,
         reviewer: str | None,
     ) -> TopicTermCandidate | None:
         candidate = db.query(TopicTermCandidate).filter(TopicTermCandidate.id == candidate_id).one_or_none()
         if candidate is None:
             return None
         candidate.status = status
-        db.add(TopicTermApproval(candidate_id=candidate_id, status=status, reviewer=reviewer))
+        evidence = dict(candidate.evidence_json or {})
+        reviews = evidence.get("reviews")
+        if not isinstance(reviews, list):
+            reviews = []
+        reviewed_at = datetime.now(UTC).isoformat()
+        review = {"status": status.value, "reviewer": reviewer, "reviewed_at": reviewed_at}
+        evidence["last_review"] = review
+        evidence["reviews"] = [*reviews[-9:], review]
+        candidate.evidence_json = evidence
         db.commit()
         return candidate
 
@@ -183,7 +191,7 @@ class TopicReviewService:
                 candidate = TopicTermCandidate(
                     term=term,
                     evidence_json=evidence,
-                    status=TopicTermApprovalStatus.PENDING,
+                    status=TopicTermStatus.PENDING,
                 )
                 db.add(candidate)
             else:

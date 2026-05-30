@@ -119,7 +119,7 @@
 - 明确保留、兼容或移除的历史模型列表
 - 新迁移移除 `users`、`workspaces`、`workspace_members`、`plan_limits`、`access_tokens`、`audit_logs` 表及相关 `workspace_id` 列
 - `CrawlFrontier` 导入失败问题已修复：删除旧 `script_persistence.py`
-- `FrontierStatus`、`CrawlJobStatus` 枚举已清理
+- 旧 frontier/job 状态枚举已清理
 - `search/service.py` 中 `error_message` 列引用已修复
 
 ### 阶段 5：强化脚本包契约与运维面

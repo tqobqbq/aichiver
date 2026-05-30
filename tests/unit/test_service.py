@@ -25,16 +25,10 @@ def test_run_next_frontier_forwards_only_direct_runtime_fields() -> None:
     service.frontier_runner = MagicMock()
     service.frontier_runner.run_next.return_value = {"status": "captured"}
 
-    result = service.run_next_frontier(
-        db,
-        crawl_job_id=12,
-    )
+    result = service.run_next_frontier(db)
 
     assert result == {"status": "captured"}
-    service.frontier_runner.run_next.assert_called_once_with(
-        db,
-        crawl_job_id=12,
-    )
+    service.frontier_runner.run_next.assert_called_once_with(db)
 
 
 def test_capture_url_uses_script_execution() -> None:
