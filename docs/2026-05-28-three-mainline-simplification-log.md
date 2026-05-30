@@ -351,6 +351,8 @@
 
 190. **删除 topic_learning / url_identity 中孤立的过度设计容量/诊断函数（含 test 瘦身）**：上一轮删除 `*-plan`/`*-profile` 端点后，37 个 plan/profile/capacity 公共函数已无任何真实调用方（仅在 `complement_with` 字符串键中被提及）。删除 19 个 topic_learning 诊断函数（LTR feature store、reward join、logged bandit feedback、active-learning retention/aging、scorer deployment/promotion 等）与 18 个 url_identity 容量计划（exploration bandit、Citus distribution、host politeness token bucket、tiered seen filter、hot queue storage 等），并对 url_identity（纯模块函数）做可达性清理去掉孤立私有 helper。`topic_learning.py` 3958→1999，`url_identity.py` 2973→530。**test 瘦身**：删除 test_topic_learning 17 个 + test_url_identity / test_frontier_diagnostics 引用被删名字的测试。pillar-2 核心（scorer 训练/推理、URL 身份提取 surt_canonical_key 等）保留；tests 1609 passed / 3 skipped，pyflakes clean。
 
+191. **删除剩余孤立诊断模块与死 stub**：删除 `frontier_saved_information_scorecard.py`（0 导入，scorecard 删除后孤立）、`graph/topic_link_edges.py` 的 `topic_link_graph_compression_capacity_plan` / `build_topic_graph_host_domain_feature_profile`、`scheduler/sitemaps.py` 的 `sitemap_refresh_capacity_plan`（均为 0 真实调用方的诊断函数）；并删除 7 个 0-导入死 stub 模块（`scoring/page_value`、`ingest/extension_ingest`、`scheduler/recrawl`、`capture/normalize`、`scheduler/frontier`、`api/sse`、`extract/rollback`，均被各自的真实实现取代）。topic-link-graph 核心评分与各 pillar 核心保留；tests 1608 passed / 3 skipped。
+
 ## 后续优先级
 
 1. 继续把 frontier / generated site crawler queue 的 claim、renew、complete、reclaim 迁到 `work_queue_lifecycle`，不急于合表。

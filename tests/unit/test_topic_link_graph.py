@@ -4,11 +4,7 @@ from datetime import UTC, datetime
 from types import SimpleNamespace
 
 from webarchiver.db.models import ApexDomain, FullDomain, TopicLinkEdge, Url
-from webarchiver.graph.topic_link_edges import (
-    build_topic_graph_feature_snapshot,
-    build_topic_graph_host_domain_feature_profile,
-    build_topic_link_arc_stream,
-)
+from webarchiver.graph.topic_link_edges import build_topic_graph_feature_snapshot, build_topic_link_arc_stream
 
 
 class _RowsQuery:
@@ -208,108 +204,6 @@ def test_build_topic_graph_feature_snapshot_summarizes_bounded_graph_without_url
     assert db.query_obj.limit_value == 4
 
 
-def test_build_topic_graph_host_domain_feature_profile_summarizes_aggregates_without_raw_keys() -> None:
-    db = _ModelFakeDb(
-        {
-            TopicLinkEdge: [
-                _edge(source_url_id=10, target_url_id=20, observation_count=3, max_topic_score=91),
-                _edge(source_url_id=11, target_url_id=20, observation_count=1, max_topic_score=55),
-                _edge(source_url_id=10, target_url_id=21, observation_count=2, max_topic_score=70),
-                _edge(source_url_id=99, target_url_id=20, observation_count=1, max_topic_score=5),
-            ],
-            Url: [
-                SimpleNamespace(id=10, full_domain_id=100, original_url="https://www.source.example/a"),
-                SimpleNamespace(id=11, full_domain_id=101, original_url="https://blog.source.example/b"),
-                SimpleNamespace(id=20, full_domain_id=200, original_url="https://target.example/c"),
-                SimpleNamespace(id=21, full_domain_id=201, original_url="https://cdn.target.example/d"),
-            ],
-            FullDomain: [
-                SimpleNamespace(id=100, apex_domain_id=1000, subdomain="www"),
-                SimpleNamespace(id=101, apex_domain_id=1000, subdomain="blog"),
-                SimpleNamespace(id=200, apex_domain_id=2000, subdomain=None),
-                SimpleNamespace(id=201, apex_domain_id=2000, subdomain="cdn"),
-            ],
-            ApexDomain: [
-                SimpleNamespace(id=1000, apex_hostname="source.example"),
-                SimpleNamespace(id=2000, apex_hostname="target.example"),
-            ],
-        }
-    )
-
-    result = build_topic_graph_host_domain_feature_profile(db, limit=3)
-
-    assert result["profile"] == "commoncrawl-inspired-topic-link-host-domain-feature-profile-v1"
-    assert result["source"] == "topic_link_edges_plus_url_domain_metadata"
-    assert result["limit"] == 3
-    assert result["truncated"] is True
-    assert result["edge_count"] == 3
-    assert result["usable_edge_count"] == 3
-    assert result["missing_url_metadata_edge_count"] == 0
-    assert result["host_vertex_count"] == 4
-    assert result["domain_vertex_count"] == 2
-    assert result["observation_count_total"] == 6
-    assert result["max_topic_score"] == 91
-    assert result["host_target_fan_in"] == [
-        {
-            "host_hash_prefix": "0a9e2ee8f198a37e",
-            "in_degree": 2,
-            "out_degree": 0,
-            "observation_count": 4,
-            "max_topic_score": 91,
-        },
-        {
-            "host_hash_prefix": "9e96fcecec2fa932",
-            "in_degree": 1,
-            "out_degree": 0,
-            "observation_count": 2,
-            "max_topic_score": 70,
-        },
-        {
-            "host_hash_prefix": "be71a82aa25493f3",
-            "in_degree": 0,
-            "out_degree": 2,
-            "observation_count": 5,
-            "max_topic_score": 91,
-        },
-        {
-            "host_hash_prefix": "53ee9705298bc09d",
-            "in_degree": 0,
-            "out_degree": 1,
-            "observation_count": 1,
-            "max_topic_score": 55,
-        },
-    ]
-    assert result["domain_target_fan_in"] == [
-        {
-            "domain_hash_prefix": "0a9e2ee8f198a37e",
-            "in_degree": 3,
-            "out_degree": 0,
-            "observation_count": 6,
-            "max_topic_score": 91,
-        },
-        {
-            "domain_hash_prefix": "2dec16428463ee7e",
-            "in_degree": 0,
-            "out_degree": 3,
-            "observation_count": 6,
-            "max_topic_score": 91,
-        },
-    ]
-    assert result["feature_output_schema"] == {
-        "host_features": ["host_hash_prefix", "in_degree", "out_degree", "observation_count", "max_topic_score"],
-        "domain_features": ["domain_hash_prefix", "in_degree", "out_degree", "observation_count", "max_topic_score"],
-        "aggregate_key_hash": "sha256_16_hex_prefix",
-        "raw_url_persisted": False,
-        "raw_host_persisted": False,
-        "raw_domain_persisted": False,
-    }
-    assert result["frontier_learning_contract"]["hot_path_graph_traversal"] is False
-    assert "not_live_frontier_ranking" in result["limitations"]
-    dumped = repr(result)
-    assert "source.example" not in dumped
-    assert "target.example" not in dumped
-    assert "https://" not in dumped
-    assert db.queries[TopicLinkEdge].limit_value == 4
 
 
 def _edge(
