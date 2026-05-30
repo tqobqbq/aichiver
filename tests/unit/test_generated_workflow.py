@@ -6,7 +6,6 @@ import pytest
 
 from webarchiver.application.generated_workflow import GeneratedScriptWorkflow
 from webarchiver.application.generated_workflow import build_evaluation_repair_feedback
-from webarchiver.db.models import GeneratedScriptRun
 
 
 def test_generated_workflow_exists() -> None:
@@ -21,7 +20,6 @@ def test_generated_workflow_rejects_empty_samples_before_provider_calls() -> Non
         analyze_domain_fn=MagicMock(),
         generate_script_fn=MagicMock(),
         register_generated_script_fn=MagicMock(),
-        record_generated_run_fn=MagicMock(),
     )
 
     try:
@@ -42,7 +40,6 @@ def test_generated_workflow_rejects_non_string_sample_urls_before_provider_calls
         analyze_domain_fn=MagicMock(),
         generate_script_fn=MagicMock(),
         register_generated_script_fn=MagicMock(),
-        record_generated_run_fn=MagicMock(),
     )
 
     try:
@@ -139,7 +136,7 @@ def test_generated_workflow_surfaces_acceptance_and_lineage() -> None:
     assert result["lineage"] == {"model": "gpt-5.5", "provider_id": "codex_local"}
 
 
-def test_generated_workflow_persists_run_evidence_and_returns_run_id() -> None:
+def test_generated_workflow_returns_immediate_generation_result() -> None:
     db = MagicMock()
     provider = MagicMock()
     provider.evaluate.return_value = {
@@ -148,8 +145,6 @@ def test_generated_workflow_persists_run_evidence_and_returns_run_id() -> None:
         "acceptance": {"status": "accepted", "reason": "all_trials_succeeded"},
     }
     script = SimpleNamespace(id=12, status=SimpleNamespace(value="trial"))
-    persisted_run = GeneratedScriptRun(id=34)
-    record_generated_run_fn = MagicMock(return_value=persisted_run)
     workflow = GeneratedScriptWorkflow(
         provider=provider,
         archive_service=MagicMock(),
@@ -169,7 +164,6 @@ def test_generated_workflow_persists_run_evidence_and_returns_run_id() -> None:
             }
         ),
         register_generated_script_fn=MagicMock(return_value=script),
-        record_generated_run_fn=record_generated_run_fn,
     )
 
     result = workflow.create_and_optionally_trial(
@@ -178,21 +172,13 @@ def test_generated_workflow_persists_run_evidence_and_returns_run_id() -> None:
         trial_urls=["https://example.com/1"],
     )
 
-    assert result["run_id"] == 34
-    record_generated_run_fn.assert_called_once_with(
-        db,
-        script_id=12,
-        samples=[{"url": "https://example.com"}],
-        profile=result["profile"],
-        generation=result["generation"],
-        evaluation=result["evaluation"],
-        registration=result["registration"],
-        provider="claude",
-        pipeline_stage="evaluate",
-        acceptance={"status": "accepted", "reason": "all_trials_succeeded"},
-        lineage={"model": "gpt-5.5", "provider_id": "codex_local"},
-    )
-def test_generated_workflow_surfaces_runtime_capability_evidence_at_run_level() -> None:
+    assert result["script_id"] == 12
+    assert result["generation"]["script_path"] == "/tmp/generated.py"
+    assert result["evaluation"] == provider.evaluate.return_value
+    assert result["registration"] == {"script_id": 12, "status": "trial"}
+
+
+def test_generated_workflow_surfaces_runtime_capability_evidence_in_result() -> None:
     db = MagicMock()
     provider = MagicMock()
     provider.evaluate.return_value = {
@@ -207,7 +193,6 @@ def test_generated_workflow_surfaces_runtime_capability_evidence_at_run_level() 
         "non_runtime_capabilities": ["schema_declaration"],
         "runtime_capability_decision": {"decision": "allow", "requested_capabilities": ["requests_fetch"]},
     }
-    record_generated_run_fn = MagicMock(return_value=SimpleNamespace(id=34))
     workflow = GeneratedScriptWorkflow(
         provider=provider,
         archive_service=MagicMock(),
@@ -221,7 +206,6 @@ def test_generated_workflow_surfaces_runtime_capability_evidence_at_run_level() 
             }
         ),
         register_generated_script_fn=MagicMock(return_value=script),
-        record_generated_run_fn=record_generated_run_fn,
     )
 
     result = workflow.create_and_optionally_trial(
@@ -236,12 +220,10 @@ def test_generated_workflow_surfaces_runtime_capability_evidence_at_run_level() 
         "non_runtime_capabilities": ["schema_declaration"],
         "runtime_capability_decision": runtime_policy["runtime_capability_decision"],
     }
-    assert record_generated_run_fn.call_args.kwargs["generation"]["runtime_capability_evidence"] == result[
-        "runtime_capability_evidence"
-    ]
+    assert result["generation"]["runtime_capability_evidence"] == result["runtime_capability_evidence"]
 
 
-def test_generated_workflow_summarizes_samples_before_profile_and_persists_evidence() -> None:
+def test_generated_workflow_summarizes_samples_before_profile_and_returns_evidence() -> None:
     db = MagicMock()
     provider = MagicMock()
     provider.summarize_page.return_value = {
@@ -270,7 +252,6 @@ def test_generated_workflow_summarizes_samples_before_profile_and_persists_evide
         "acceptance": {"status": "accepted", "reason": "all_trials_succeeded"},
     }
     script = SimpleNamespace(id=12, status=SimpleNamespace(value="trial"))
-    record_generated_run_fn = MagicMock(return_value=SimpleNamespace(id=34))
     analyze_domain_fn = MagicMock(
         return_value={
             "stage": "profile",
@@ -292,7 +273,6 @@ def test_generated_workflow_summarizes_samples_before_profile_and_persists_evide
         analyze_domain_fn=analyze_domain_fn,
         generate_script_fn=generate_script_fn,
         register_generated_script_fn=MagicMock(return_value=script),
-        record_generated_run_fn=record_generated_run_fn,
     )
 
     result = workflow.create_and_optionally_trial(
@@ -321,20 +301,6 @@ def test_generated_workflow_summarizes_samples_before_profile_and_persists_evide
     generate_script_fn.assert_called_once_with(provider, result["profile"], enriched_samples)
     assert result["sample_summaries"] == [provider.summarize_page.return_value]
     assert result["lineage"] == {"model": "gpt-5.5", "provider_id": "codex_local"}
-    record_generated_run_fn.assert_called_once_with(
-        db,
-        script_id=12,
-        samples=enriched_samples,
-        sample_summaries=[provider.summarize_page.return_value],
-        profile=result["profile"],
-        generation=result["generation"],
-        evaluation=result["evaluation"],
-        registration=result["registration"],
-        provider="claude",
-        pipeline_stage="evaluate",
-        acceptance={"status": "accepted", "reason": "all_trials_succeeded"},
-        lineage={"model": "gpt-5.5", "provider_id": "codex_local"},
-    )
 
 
 def test_generated_workflow_adds_site_structure_to_html_samples_before_model_calls() -> None:
@@ -346,7 +312,6 @@ def test_generated_workflow_adds_site_structure_to_html_samples_before_model_cal
         "acceptance": {"status": "accepted", "reason": "all_trials_succeeded"},
     }
     script = SimpleNamespace(id=12, status=SimpleNamespace(value="trial"))
-    record_generated_run_fn = MagicMock(return_value=SimpleNamespace(id=34))
     analyze_domain_fn = MagicMock(
         return_value={
             "stage": "profile",
@@ -368,7 +333,6 @@ def test_generated_workflow_adds_site_structure_to_html_samples_before_model_cal
         analyze_domain_fn=analyze_domain_fn,
         generate_script_fn=generate_script_fn,
         register_generated_script_fn=MagicMock(return_value=script),
-        record_generated_run_fn=record_generated_run_fn,
     )
     html = """
     <article class="post"><h1>Launch</h1></article>
@@ -388,7 +352,6 @@ def test_generated_workflow_adds_site_structure_to_html_samples_before_model_cal
     assert site_structure["repeated_blocks"] == [{"selector_hint": ".post", "count": 2}]
     assert site_structure["pagination"]["has_next_link"] is True
     generate_script_fn.assert_called_once_with(provider, result["profile"], model_samples)
-    assert record_generated_run_fn.call_args.kwargs["samples"] == model_samples
 
 
 def test_generated_workflow_uses_inline_benchmark_case_urls_when_trial_urls_absent() -> None:
@@ -407,7 +370,6 @@ def test_generated_workflow_uses_inline_benchmark_case_urls_when_trial_urls_abse
         analyze_domain_fn=MagicMock(return_value={}),
         generate_script_fn=MagicMock(return_value={"stage": "generate", "script_name": "generated", "script_path": "/tmp/generated.py"}),
         register_generated_script_fn=MagicMock(return_value=script),
-        record_generated_run_fn=MagicMock(return_value=SimpleNamespace(id=34)),
     )
 
     result = workflow.create_and_optionally_trial(
@@ -446,14 +408,12 @@ def test_generated_workflow_scores_inline_benchmark_case_expectations() -> None:
         "acceptance": {"status": "accepted", "reason": "all_trials_succeeded"},
     }
     script = SimpleNamespace(id=12, status=SimpleNamespace(value="trial"))
-    record_generated_run_fn = MagicMock(return_value=SimpleNamespace(id=34))
     workflow = GeneratedScriptWorkflow(
         provider=provider,
         archive_service=MagicMock(),
         analyze_domain_fn=MagicMock(return_value={}),
         generate_script_fn=MagicMock(return_value={"stage": "generate", "script_name": "generated", "script_path": "/tmp/generated.py"}),
         register_generated_script_fn=MagicMock(return_value=script),
-        record_generated_run_fn=record_generated_run_fn,
     )
 
     result = workflow.create_and_optionally_trial(
@@ -472,10 +432,6 @@ def test_generated_workflow_scores_inline_benchmark_case_expectations() -> None:
     assert result["acceptance"] == {"status": "needs_review", "reason": "benchmark_expectations_failed"}
     assert result["evaluation"]["benchmark_score"]["failed"] == 1
     assert result["evaluation"]["trial_results"][0]["benchmark_expectation"]["passed"] is False
-    assert record_generated_run_fn.call_args.kwargs["acceptance"] == {
-        "status": "needs_review",
-        "reason": "benchmark_expectations_failed",
-    }
 
 
 def test_generated_workflow_can_compile_generated_spec_for_trial_path() -> None:
@@ -505,7 +461,6 @@ def test_generated_workflow_can_compile_generated_spec_for_trial_path() -> None:
         return_value={"script_path": "/tmp/generated_spec_example.py", "script_name": "generated_spec_example"}
     )
     generate_script_fn = MagicMock()
-    record_generated_run_fn = MagicMock(return_value=SimpleNamespace(id=34))
     workflow = GeneratedScriptWorkflow(
         provider=provider,
         archive_service=MagicMock(),
@@ -519,7 +474,6 @@ def test_generated_workflow_can_compile_generated_spec_for_trial_path() -> None:
         generate_script_fn=generate_script_fn,
         generate_script_from_plan_fn=generate_script_from_plan_fn,
         register_generated_script_fn=MagicMock(return_value=script),
-        record_generated_run_fn=record_generated_run_fn,
     )
 
     result = workflow.create_and_optionally_trial(
@@ -539,10 +493,8 @@ def test_generated_workflow_can_compile_generated_spec_for_trial_path() -> None:
     assert result["generated_spec_review_summary"] == {"record_type": "article"}
     assert result["generation"]["stage"] == "generate"
     assert result["generation"]["source_stage"] == "generate_spec"
-    assert record_generated_run_fn.call_args.kwargs["generation"]["generated_spec"] == {
-        "spec_version": "generated-spec-v1"
-    }
-    assert record_generated_run_fn.call_args.kwargs["generation"]["generated_spec_comparable"] == {
+    assert result["generation"]["generated_spec"] == {"spec_version": "generated-spec-v1"}
+    assert result["generation"]["generated_spec_comparable"] == {
         "spec_version": "generated-spec-v1",
         "route_spec": {"routes": []},
     }
@@ -584,7 +536,6 @@ def test_generated_workflow_forwards_max_repair_attempts_and_surfaces_repair_evi
         "acceptance": {"status": "accepted", "reason": "all_trials_succeeded"},
     }
     script = SimpleNamespace(id=12, status=SimpleNamespace(value="trial"))
-    record_generated_run_fn = MagicMock(return_value=SimpleNamespace(id=34))
     workflow = GeneratedScriptWorkflow(
         provider=provider,
         archive_service=MagicMock(),
@@ -594,7 +545,6 @@ def test_generated_workflow_forwards_max_repair_attempts_and_surfaces_repair_evi
             return_value={"script_path": "/tmp/x.py", "script_name": "generated_spec_example"}
         ),
         register_generated_script_fn=MagicMock(return_value=script),
-        record_generated_run_fn=record_generated_run_fn,
     )
 
     result = workflow.create_and_optionally_trial(
@@ -612,8 +562,7 @@ def test_generated_workflow_forwards_max_repair_attempts_and_surfaces_repair_evi
     )
     assert result["generated_spec_repair_attempts_used"] == 1
     assert result["generated_spec_repair_attempts"][0]["attempt"] == 1
-    persisted_generation = record_generated_run_fn.call_args.kwargs["generation"]
-    assert persisted_generation["generated_spec_repair_summary"] == {
+    assert result["generated_spec_repair_summary"] == {
         "profile": "guardrails-instructor-inspired-generated-spec-repair-summary-v1",
         "source": "generated_spec_validation",
         "repair_attempt_count": 1,
@@ -626,9 +575,9 @@ def test_generated_workflow_forwards_max_repair_attempts_and_surfaces_repair_evi
             "not_raw_prompt_or_completion",
         ],
     }
-    persisted_text = json.dumps(persisted_generation["generated_spec_repair_summary"])
-    assert "useful_information empty" not in persisted_text
-    assert "Add save_policy.useful_information" not in persisted_text
+    result_text = json.dumps(result["generated_spec_repair_summary"])
+    assert "useful_information empty" not in result_text
+    assert "Add save_policy.useful_information" not in result_text
 
 
 def test_generated_workflow_rejects_negative_max_repair_attempts() -> None:
@@ -665,7 +614,6 @@ def test_generated_workflow_emits_browser_escalation_recommendation_when_request
             "requested_capabilities": ["requests_fetch", "extract_structured"],
         },
     }
-    record_generated_run_fn = MagicMock(return_value=SimpleNamespace(id=34))
     workflow = GeneratedScriptWorkflow(
         provider=provider,
         archive_service=MagicMock(),
@@ -679,7 +627,6 @@ def test_generated_workflow_emits_browser_escalation_recommendation_when_request
             }
         ),
         register_generated_script_fn=MagicMock(return_value=script),
-        record_generated_run_fn=record_generated_run_fn,
     )
 
     result = workflow.create_and_optionally_trial(
@@ -695,8 +642,7 @@ def test_generated_workflow_emits_browser_escalation_recommendation_when_request
     assert recommendation["recommended_runtime_mode"] == "selective_render"
     assert recommendation["trigger"] == "schema_validation_failures"
     assert "advisory_only" in recommendation["limitations"]
-    persisted_evaluation = record_generated_run_fn.call_args.kwargs["evaluation"]
-    assert persisted_evaluation["browser_escalation_summary"] == {
+    assert result["browser_escalation_summary"] == {
         "profile": "stagehand-browser-use-inspired-browser-escalation-summary-v1",
         "source": "generated_workflow.browser_escalation_recommendation",
         "current_runtime_mode": "requests_only",
@@ -745,7 +691,6 @@ def test_generated_workflow_does_not_emit_browser_escalation_when_acceptance_is_
             }
         ),
         register_generated_script_fn=MagicMock(return_value=script),
-        record_generated_run_fn=MagicMock(return_value=SimpleNamespace(id=34)),
     )
 
     result = workflow.create_and_optionally_trial(
@@ -1343,7 +1288,6 @@ def test_generated_workflow_attaches_evaluation_repair_feedback_when_validation_
             }
         ),
         register_generated_script_fn=MagicMock(return_value=script),
-        record_generated_run_fn=MagicMock(return_value=SimpleNamespace(id=34)),
     )
 
     result = workflow.create_and_optionally_trial(
@@ -1431,7 +1375,6 @@ def test_generated_workflow_retries_generated_spec_with_evaluation_repair_feedba
             {"script_path": "/tmp/generated_repaired.py", "script_name": "generated_spec_repaired"},
         ]
     )
-    record_generated_run_fn = MagicMock(return_value=SimpleNamespace(id=34))
     workflow = GeneratedScriptWorkflow(
         provider=provider,
         archive_service=MagicMock(),
@@ -1439,7 +1382,6 @@ def test_generated_workflow_retries_generated_spec_with_evaluation_repair_feedba
         generate_script_fn=MagicMock(),
         generate_script_from_plan_fn=generate_script_from_plan_fn,
         register_generated_script_fn=register_generated_script_fn,
-        record_generated_run_fn=record_generated_run_fn,
     )
 
     result = workflow.create_and_optionally_trial(
@@ -1482,10 +1424,8 @@ def test_generated_workflow_retries_generated_spec_with_evaluation_repair_feedba
     assert result["script_name"] == "generated_spec_repaired"
     assert result["generated_spec"] == {"spec_version": "generated-spec-v1", "attempt": 1}
     assert "evaluation_repair_feedback" not in result
-    assert record_generated_run_fn.call_args.kwargs["script_id"] == 13
-    persisted_evaluation = record_generated_run_fn.call_args.kwargs["evaluation"]
-    assert persisted_evaluation["acceptance"] == repaired_evaluation["acceptance"]
-    assert persisted_evaluation["evaluation_repair_summary"] == {
+    assert result["evaluation"]["acceptance"] == repaired_evaluation["acceptance"]
+    assert result["evaluation_repair_summary"] == {
         "profile": "guardrails-instructor-inspired-evaluation-repair-summary-v1",
         "source": "evaluation_feedback",
         "repair_attempt_count": 1,
@@ -1499,9 +1439,9 @@ def test_generated_workflow_retries_generated_spec_with_evaluation_repair_feedba
             "not_raw_prompt_or_completion",
         ],
     }
-    persisted_text = json.dumps(persisted_evaluation["evaluation_repair_summary"])
-    assert "previous_feedback" not in persisted_text
-    assert "https://example.com" not in persisted_text
+    result_text = json.dumps(result["evaluation_repair_summary"])
+    assert "previous_feedback" not in result_text
+    assert "https://example.com" not in result_text
 
 
 def test_generated_workflow_retries_generated_spec_with_benchmark_schema_repair_feedback() -> None:
@@ -1583,7 +1523,6 @@ def test_generated_workflow_retries_generated_spec_with_benchmark_schema_repair_
             ]
         ),
         register_generated_script_fn=MagicMock(side_effect=scripts),
-        record_generated_run_fn=MagicMock(return_value=SimpleNamespace(id=34)),
     )
 
     result = workflow.create_and_optionally_trial(
@@ -1684,7 +1623,6 @@ def test_generated_workflow_retries_generated_spec_with_selector_drift_repair_fe
             ]
         ),
         register_generated_script_fn=MagicMock(side_effect=scripts),
-        record_generated_run_fn=MagicMock(return_value=SimpleNamespace(id=34)),
     )
 
     result = workflow.create_and_optionally_trial(
@@ -1811,7 +1749,6 @@ def test_generated_workflow_passes_cumulative_evaluation_repair_feedback_across_
             ]
         ),
         register_generated_script_fn=MagicMock(side_effect=scripts),
-        record_generated_run_fn=MagicMock(return_value=SimpleNamespace(id=34)),
     )
 
     result = workflow.create_and_optionally_trial(
@@ -1878,7 +1815,6 @@ def test_generated_workflow_does_not_repair_generated_spec_when_schema_fields_pa
     generate_script_from_plan_fn = MagicMock(
         return_value={"script_path": "/tmp/generated.py", "script_name": "generated_spec_example"}
     )
-    record_generated_run_fn = MagicMock(return_value=SimpleNamespace(id=34))
     workflow = GeneratedScriptWorkflow(
         provider=provider,
         archive_service=MagicMock(),
@@ -1886,7 +1822,6 @@ def test_generated_workflow_does_not_repair_generated_spec_when_schema_fields_pa
         generate_script_fn=MagicMock(),
         generate_script_from_plan_fn=generate_script_from_plan_fn,
         register_generated_script_fn=register_generated_script_fn,
-        record_generated_run_fn=record_generated_run_fn,
     )
 
     result = workflow.create_and_optionally_trial(
@@ -1907,4 +1842,3 @@ def test_generated_workflow_does_not_repair_generated_spec_when_schema_fields_pa
     assert "evaluation_repair_feedback" not in result
     assert "evaluation_repair_attempts" not in result
     assert result["evaluation"] == accepted_evaluation
-    assert record_generated_run_fn.call_args.kwargs["script_id"] == 12

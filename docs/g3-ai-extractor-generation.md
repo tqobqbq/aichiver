@@ -50,8 +50,8 @@ GeneratedScriptWorkflow.create_and_optionally_trial(db, samples, …)
  │    └─ 对每个 trial_url：
  │       ArchiveService.capture_url_with_script → script.capture_url
  │       打分（acceptance ∈ {accepted, needs_review, not_evaluated, …}）
- └─ record_generated_script_run(db, …)
-       └─ INSERT generated_script_runs (provider, acceptance_status, ...)
+ └─ 返回即时 workflow result
+       └─ profile / generation / evaluation / repair / registration evidence
 ```
 
 ## 端到端验证（历史记录，2026-05-26）
@@ -78,27 +78,16 @@ GeneratedScriptWorkflow.create_and_optionally_trial(db, samples, …)
 LLM 调用走 codex `aixj_vip1` provider，model=gpt-5.5，base_url
 `http://127.0.0.1:8317/v1`（本地 codex 代理）。
 
-`generated_script_runs` 持久化：
-
-```
- id | script_id | provider | acceptance_status | acceptance_reason
-----+-----------+----------+-------------------+-----------------------
-  1 |         5 | claude   | not_evaluated     | no_trial_urls
-  2 |         6 | claude   | accepted          | all_trials_succeeded
-```
-
-`crawler_scripts` 也记录 `script_path`、初始 `status='trial'`，对应路由可以走治理流程
-（route packages / trial / promote）。
+当前不再持久化 AI 生成运行摘要表；上述结果是即时 workflow response。长期事实落在 `crawler_scripts.script_path`、初始 `status='trial'`、试跑产生的 capture / trial evidence，以及后续 route package 治理记录。
 
 ## 治理路径（不在 G3 范围）
 
-- 当前 G3 只到 "trial 跑通 + 落到 generated_script_runs"。生成的脚本 status='trial'，
+- 当前 G3 只到 "trial 跑通 + 返回即时生成结果"。生成的脚本 status='trial'，
   没自动晋升为 'active'。
 - 要让某个 apex 自动走新脚本：通过 `src/webarchiver/route_packages/` 的
   control plane API（POST /api/route-packages/... 一系列 endpoint）从 trial →
   validated → active。未治理 apex 会继续走已注册 requests baseline。
-- `routes_generated_scripts.py` 保留脚本生成、run 查询、site crawler 注册 / 调度 / payload
-  写入等主线入口；脚本治理继续走 review / enable-ddl / trial-batch / route-package。
+- `routes_generated_scripts.py` 保留脚本生成、脚本文件列表、preview 和 diff；不再提供运行历史查询、站点级注册 / 调度 / payload 写入入口。脚本治理继续走 review / enable-ddl / trial-batch / route-package。
 
 ## 已知遗留 / 不在 G3 范围
 

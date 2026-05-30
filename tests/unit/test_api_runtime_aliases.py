@@ -29,7 +29,6 @@ def test_frontier_runner_factory_builds_runtime_frontier_runner() -> None:
 def test_generated_scripts_route_shares_api_runtime_workflow() -> None:
     assert routes_generated_scripts.workflow is runtime.generated_script_workflow
     assert routes_generated_scripts.file_service is runtime.generated_script_file_service
-    assert routes_generated_scripts.run_service is runtime.generated_script_run_service
 
 
 def test_generated_script_workflow_shares_api_runtime_archive_service() -> None:

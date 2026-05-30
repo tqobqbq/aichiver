@@ -588,7 +588,6 @@ def main() -> None:
             if isinstance(result.get("evaluation"), dict) else None,
             "trial_count": len((result.get("evaluation") or {}).get("trial_results", []))
             if isinstance(result.get("evaluation"), dict) else 0,
-            "run_id": result.get("run_id"),
             "lineage": result.get("lineage"),
         }
         print(json.dumps(compact, indent=2, sort_keys=True, default=str))
@@ -776,7 +775,6 @@ def main() -> None:
                     "script_id": ai_result.get("script_id"),
                     "script_name": ai_result.get("script_name"),
                     "acceptance": ai_result.get("acceptance"),
-                    "run_id": ai_result.get("run_id"),
                 })
             phases["extractor_generation"] = {
                 "count": len(extractor_results),
@@ -795,7 +793,7 @@ def main() -> None:
                     "(SELECT count(*) FROM topic_frontier_states) tfs, "
                     "(SELECT count(*) FROM frontier_attempts) attempts, "
                     "(SELECT count(*) FROM get_captures WHERE is_deleted=false) captures, "
-                    "(SELECT count(*) FROM generated_script_runs) gen_runs "
+                    "(SELECT count(*) FROM crawler_scripts) scripts "
                 )
             ).one()
         summary = {
@@ -807,7 +805,7 @@ def main() -> None:
                 "topic_frontier_states": int(totals[1]),
                 "frontier_attempts": int(totals[2]),
                 "get_captures": int(totals[3]),
-                "generated_script_runs": int(totals[4]),
+                "crawler_scripts": int(totals[4]),
             },
         }
         print(json.dumps(summary, indent=2, sort_keys=True, default=str))

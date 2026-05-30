@@ -8,8 +8,6 @@ from webarchiver.api.background_maintenance import BackgroundMaintenanceConfig, 
 def test_background_maintenance_config_validates_probe_limits() -> None:
     with pytest.raises(ValueError, match="runtime_frontier_queue_refill_size"):
         BackgroundMaintenanceConfig(runtime_frontier_queue_refill_size=0)
-    with pytest.raises(ValueError, match="generated_site_crawler_due_scan_batch_size"):
-        BackgroundMaintenanceConfig(generated_site_crawler_due_scan_batch_size=0)
 
 
 def test_tick_runtime_frontier_queue_refills_process_local_queue_and_closes_session() -> None:
@@ -30,25 +28,6 @@ def test_tick_runtime_frontier_queue_refills_process_local_queue_and_closes_sess
     assert snapshot["runtime_frontier_queue"]["last_error"] is None
 
 
-def test_tick_generated_site_crawler_due_scan_calls_direct_due_scan() -> None:
-    runner = _Runner()
-    site_crawlers = _SiteCrawlerService()
-    session = _Session()
-    service = BackgroundMaintenanceService(
-        frontier_runner=runner,
-        generated_site_crawler_service=site_crawlers,
-        session_factory=lambda: session,
-        config=BackgroundMaintenanceConfig(generated_site_crawler_due_scan_batch_size=12),
-    )
-
-    service.tick_generated_site_crawler_due_scan()
-
-    assert site_crawlers.calls == [(session, 12)]
-    assert session.closed is True
-    snapshot = service.status_snapshot()
-    assert snapshot["generated_site_crawler_due_scan"]["tick_count"] == 1
-
-
 class _Runner:
     def __init__(self) -> None:
         self.refill_calls = []
@@ -56,15 +35,6 @@ class _Runner:
     def refill_runtime_frontier_queue(self, session, *, min_size):
         self.refill_calls.append((session, min_size))
         return {"queue_size_after": min_size}
-
-
-class _SiteCrawlerService:
-    def __init__(self) -> None:
-        self.calls = []
-
-    def list_due_schedule_crawlers(self, session, *, limit):
-        self.calls.append((session, limit))
-        return {"crawlers": []}
 
 
 class _Session:

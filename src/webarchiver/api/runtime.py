@@ -8,8 +8,6 @@ shares one composition point instead of instantiating its own service objects.
 
 from webarchiver.application.archive_service import ArchiveService
 from webarchiver.application.frontier import FrontierRunner
-from webarchiver.application.generated_runs import GeneratedScriptRunService
-from webarchiver.application.generated_site_crawlers import GeneratedSiteCrawlerService
 from webarchiver.application.generated_workflow import GeneratedScriptWorkflow
 from webarchiver.db.models import CrawlerScript
 from webarchiver.route_packages.service import RoutePackageService
@@ -145,8 +143,6 @@ def _frontier_runner_from_env() -> FrontierRunner:
 
 archive_service = ArchiveService(frontier_runner=_frontier_runner_from_env())
 generated_script_file_service = GeneratedScriptFileService()
-generated_script_run_service = GeneratedScriptRunService()
-generated_site_crawler_service = GeneratedSiteCrawlerService()
 generated_script_workflow = GeneratedScriptWorkflow(
     archive_service=archive_service,
 )
@@ -162,8 +158,6 @@ ScriptGovernanceError = ScriptHelperError
 __all__ = [
     "archive_service",
     "generated_script_file_service",
-    "generated_script_run_service",
-    "generated_site_crawler_service",
     "generated_script_workflow",
     "review_dashboard_service",
     "route_package_service",

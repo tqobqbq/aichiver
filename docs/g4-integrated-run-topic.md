@@ -59,7 +59,7 @@ Phase 3  extractor_generation  (可选 --no-extractor)
         ├─ 写本机 scripts/generated/auto_<apex>_extractor.py（生成物不入库）
         ├─ INSERT crawler_scripts (status='trial')
         ├─ provider.evaluate（trial_url = 该 sample 的 final_url）
-        └─ INSERT generated_script_runs (provider, acceptance_status, ...)
+        └─ 返回即时 profile / generation / evaluation / registration evidence
 ```
 
 ## 端到端 demo（2026-05-26）
@@ -83,10 +83,10 @@ python3 -m webarchiver.main run-topic --no-seed \
 
 **Phase 3 extractor_generation（历史运行记录；生成脚本为本机产物，不作为源码保留）**
 
-| apex | capture_count | sample_capture_id | script | run_id | acceptance |
-|---|---|---|---|---|---|
-| fc2.com | 7 | 7 | auto_fc2_com_extractor (id=7) | 3 | **accepted** (all_trials_succeeded) |
-| wato.skr.jp | 6 | 10 | auto_wato_skr_jp_extractor (id=8) | 4 | **accepted** (all_trials_succeeded) |
+| apex | capture_count | sample_capture_id | script | acceptance |
+|---|---|---|---|---|
+| fc2.com | 7 | 7 | auto_fc2_com_extractor (id=7) | **accepted** (all_trials_succeeded) |
+| wato.skr.jp | 6 | 10 | auto_wato_skr_jp_extractor (id=8) | **accepted** (all_trials_succeeded) |
 
 **整体 totals**
 
@@ -96,7 +96,7 @@ python3 -m webarchiver.main run-topic --no-seed \
 | topic_frontier_states | 2 684 |
 | frontier_attempts | 46 |
 | get_captures | 57 |
-| generated_script_runs | 4 |
+| crawler_scripts | 8 |
 
 ## 与三个文档的对应
 
@@ -152,7 +152,7 @@ done
 - `make local-run-topic ARGS="--max-iterations 3 --max-seconds 180 --extractor-top-apex 1 --extractor-min-captures 2"`
   已完整跑通 seed + frontier + extractor 三阶段；结果：
   `seed_count=3`、`frontier_loop.iterations=3`、`extractor_generation.count=1`，
-  `run_id=5`，`auto_fc2_com_extractor` 以 `all_trials_succeeded` 被接受。
+  `auto_fc2_com_extractor` 以 `all_trials_succeeded` 被接受。
 - 本次 seed 产生的 `capture_id=62` 已通过 `make replay-capture ID=62 OUTPUT=.artifacts/full-run-capture-62.html`
   回放验证，可从存储重新渲染出 9406 字节 HTML。
 - robots.txt 获取已落到 `scheduler.robots.fetch_robots_txt()`，作为后续 frontier claim

@@ -33,7 +33,6 @@ def test_health_status_ok_when_background_probes_have_no_current_errors() -> Non
         {
             "enabled": True,
             "runtime_frontier_queue": _background_task_snapshot(name="runtime_frontier_queue"),
-            "generated_site_crawler_due_scan": _background_task_snapshot(name="generated_site_crawler_due_scan"),
         }
     )
     client = TestClient(create_app(background_maintenance_service=service))
@@ -49,7 +48,6 @@ def test_health_status_degraded_when_background_probe_has_current_error() -> Non
         {
             "enabled": True,
             "runtime_frontier_queue": _background_task_snapshot(name="runtime_frontier_queue", last_error="RuntimeError: failed"),
-            "generated_site_crawler_due_scan": _background_task_snapshot(name="generated_site_crawler_due_scan"),
         }
     )
     client = TestClient(create_app(background_maintenance_service=service))
@@ -60,7 +58,7 @@ def test_health_status_degraded_when_background_probe_has_current_error() -> Non
     assert response.json()["status"] == "degraded"
 
 
-def test_app_routes_expose_current_frontier_and_generated_site_crawler_surface() -> None:
+def test_app_routes_expose_current_frontier_surface() -> None:
     paths = {route.path for route in app.router.routes}
 
     assert "/api/frontier" in paths
@@ -70,10 +68,6 @@ def test_app_routes_expose_current_frontier_and_generated_site_crawler_surface()
     assert "/api/frontier/seen-filter-key" in paths
     assert "/api/frontier/attempt-decision-evidence" in paths
     assert "/api/frontier/learning-events" in paths
-    assert "/api/generated-scripts/site-crawlers/due" in paths
-    assert "/api/generated-scripts/site-crawlers/schedule-worker-tick" in paths
-    assert "/api/generated-scripts/site-crawlers/{crawler_id}/advance-schedule-cursor" in paths
-    assert "/api/generated-scripts/site-crawlers/{crawler_id}/payloads" in paths
 
 
 def test_app_routes_keep_frontier_runtime_surface_small() -> None:
@@ -82,4 +76,3 @@ def test_app_routes_keep_frontier_runtime_surface_small() -> None:
 
     assert "/api/frontier/worker-tick" not in paths
     assert "/api/generated-scripts/automation-requests" not in joined
-    assert "/api/generated-scripts/site-crawlers/schedule-requests" not in paths

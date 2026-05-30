@@ -1,8 +1,7 @@
 """Small optional background tasks for runtime-only scheduling.
 
-This loop fills the process-local frontier queue and scans generated-site-
-crawler due rows so operators can keep a lightweight health signal without
-materializing scheduler state.
+This loop fills the process-local frontier queue so operators can keep a
+lightweight health signal without materializing scheduler state.
 """
 
 from __future__ import annotations
@@ -22,8 +21,6 @@ logger = logging.getLogger(__name__)
 
 _DEFAULT_RUNTIME_FRONTIER_QUEUE_REFILL_INTERVAL_SECONDS = 5.0
 _DEFAULT_RUNTIME_FRONTIER_QUEUE_REFILL_SIZE = 500
-_DEFAULT_GENERATED_SITE_CRAWLER_DUE_SCAN_INTERVAL_SECONDS = 30.0
-_DEFAULT_GENERATED_SITE_CRAWLER_DUE_SCAN_BATCH_SIZE = 100
 
 
 @dataclass
@@ -33,10 +30,6 @@ class BackgroundMaintenanceConfig:
     enabled: bool = False
     runtime_frontier_queue_refill_interval_seconds: float = _DEFAULT_RUNTIME_FRONTIER_QUEUE_REFILL_INTERVAL_SECONDS
     runtime_frontier_queue_refill_size: int = _DEFAULT_RUNTIME_FRONTIER_QUEUE_REFILL_SIZE
-    generated_site_crawler_due_scan_interval_seconds: float = (
-        _DEFAULT_GENERATED_SITE_CRAWLER_DUE_SCAN_INTERVAL_SECONDS
-    )
-    generated_site_crawler_due_scan_batch_size: int = _DEFAULT_GENERATED_SITE_CRAWLER_DUE_SCAN_BATCH_SIZE
     advisory_locks_enabled: bool = False
 
     def __post_init__(self) -> None:
@@ -47,13 +40,6 @@ class BackgroundMaintenanceConfig:
             or self.runtime_frontier_queue_refill_size < 1
         ):
             raise ValueError("runtime_frontier_queue_refill_size must be >= 1")
-        if self.generated_site_crawler_due_scan_interval_seconds <= 0:
-            raise ValueError("generated_site_crawler_due_scan_interval_seconds must be > 0")
-        if (
-            isinstance(self.generated_site_crawler_due_scan_batch_size, bool)
-            or self.generated_site_crawler_due_scan_batch_size < 1
-        ):
-            raise ValueError("generated_site_crawler_due_scan_batch_size must be >= 1")
 
 
 @dataclass
@@ -90,32 +76,24 @@ class BackgroundMaintenanceService:
         *,
         frontier_runner: Any,
         session_factory: Callable[[], Any],
-        generated_site_crawler_service: Any | None = None,
         config: BackgroundMaintenanceConfig | None = None,
     ) -> None:
         self._frontier_runner = frontier_runner
-        self._generated_site_crawler_service = generated_site_crawler_service
         self._session_factory = session_factory
         self._config = config or BackgroundMaintenanceConfig()
         self._stop_event: asyncio.Event | None = None
         self._tasks: list[asyncio.Task[Any]] = []
         self._runtime_frontier_queue_status = _TaskStatus(name="runtime_frontier_queue")
-        self._generated_site_crawler_due_scan_status = _TaskStatus(name="generated_site_crawler_due_scan")
 
     @property
     def config(self) -> BackgroundMaintenanceConfig:
         return self._config
 
     def status_snapshot(self) -> dict[str, Any]:
-        generated_due_scan_enabled = self._config.enabled and self._generated_site_crawler_service is not None
         return {
             "enabled": self._config.enabled,
             "runtime_frontier_queue": self._runtime_frontier_queue_status.snapshot(
                 enabled=self._config.enabled,
-                advisory_locks_enabled=self._config.advisory_locks_enabled,
-            ),
-            "generated_site_crawler_due_scan": self._generated_site_crawler_due_scan_status.snapshot(
-                enabled=generated_due_scan_enabled,
                 advisory_locks_enabled=self._config.advisory_locks_enabled,
             ),
         }
@@ -134,24 +112,6 @@ class BackgroundMaintenanceService:
             lock_key="background-maintenance:runtime-frontier-queue",
             work=refill,
             log_label="runtime frontier queue",
-        )
-
-    def tick_generated_site_crawler_due_scan(self) -> None:
-        """Run one synchronous generated-site-crawler due scan."""
-
-        if self._generated_site_crawler_service is None:
-            self._generated_site_crawler_due_scan_status.last_error = None
-            self._generated_site_crawler_due_scan_status.tick_count += 1
-            return
-
-        self._tick(
-            status=self._generated_site_crawler_due_scan_status,
-            lock_key="background-maintenance:generated-site-crawler-due-scan",
-            work=lambda session: self._generated_site_crawler_service.list_due_schedule_crawlers(
-                session,
-                limit=self._config.generated_site_crawler_due_scan_batch_size,
-            ),
-            log_label="generated site crawler due scan",
         )
 
     def _tick(
@@ -258,8 +218,6 @@ class BackgroundMaintenanceService:
             return
         self._stop_event = asyncio.Event()
         self._tasks.append(asyncio.create_task(self._runtime_frontier_queue_loop()))
-        if self._generated_site_crawler_service is not None:
-            self._tasks.append(asyncio.create_task(self._generated_site_crawler_due_scan_loop()))
 
     async def stop(self) -> None:
         if self._stop_event is not None:
@@ -285,19 +243,6 @@ class BackgroundMaintenanceService:
             except asyncio.CancelledError:  # pragma: no cover - task cancellation
                 break
 
-    async def _generated_site_crawler_due_scan_loop(self) -> None:
-        assert self._stop_event is not None
-        interval = self._config.generated_site_crawler_due_scan_interval_seconds
-        while not self._stop_event.is_set():
-            await asyncio.to_thread(self.tick_generated_site_crawler_due_scan)
-            try:
-                await asyncio.wait_for(self._stop_event.wait(), timeout=interval)
-            except asyncio.TimeoutError:
-                continue
-            except asyncio.CancelledError:  # pragma: no cover - task cancellation
-                break
-
-
 @contextlib.asynccontextmanager
 async def maintenance_lifespan(service: BackgroundMaintenanceService):
     """Async context manager that drives ``start``/``stop`` for FastAPI lifespan."""
@@ -312,12 +257,11 @@ async def maintenance_lifespan(service: BackgroundMaintenanceService):
 def build_default_background_maintenance_service() -> BackgroundMaintenanceService:
     """Build a service wired to the project's default runner and DB."""
 
-    from webarchiver.api.runtime import archive_service, generated_site_crawler_service
+    from webarchiver.api.runtime import archive_service
     from webarchiver.db.session import SessionLocal
 
     return BackgroundMaintenanceService(
         frontier_runner=archive_service.frontier_runner,
-        generated_site_crawler_service=generated_site_crawler_service,
         session_factory=SessionLocal,
         config=BackgroundMaintenanceConfig(
             enabled=_env_bool("WEBARCHIVER_BACKGROUND_MAINTENANCE_ENABLED"),
@@ -328,14 +272,6 @@ def build_default_background_maintenance_service() -> BackgroundMaintenanceServi
             runtime_frontier_queue_refill_size=_env_int(
                 "WEBARCHIVER_RUNTIME_FRONTIER_QUEUE_REFILL_SIZE",
                 default=_DEFAULT_RUNTIME_FRONTIER_QUEUE_REFILL_SIZE,
-            ),
-            generated_site_crawler_due_scan_interval_seconds=_env_float(
-                "WEBARCHIVER_GENERATED_SITE_CRAWLER_DUE_SCAN_INTERVAL_SECONDS",
-                default=_DEFAULT_GENERATED_SITE_CRAWLER_DUE_SCAN_INTERVAL_SECONDS,
-            ),
-            generated_site_crawler_due_scan_batch_size=_env_int(
-                "WEBARCHIVER_GENERATED_SITE_CRAWLER_DUE_SCAN_BATCH_SIZE",
-                default=_DEFAULT_GENERATED_SITE_CRAWLER_DUE_SCAN_BATCH_SIZE,
             ),
             advisory_locks_enabled=_env_bool("WEBARCHIVER_BACKGROUND_MAINTENANCE_ADVISORY_LOCKS_ENABLED"),
         ),

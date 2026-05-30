@@ -17,8 +17,6 @@ EXPECTED_TABLES = {
     "frontier_attempts",
     "frontier_learning_events",
     "full_domains",
-    "generated_site_crawler_payloads",
-    "generated_site_crawlers",
     "get_captures",
     "post_captures",
     "replay_urlkey_capture_index",
@@ -133,14 +131,6 @@ def test_topic_link_edges_are_compact_without_observation_rows() -> None:
         "last_scorer_version",
     }.issubset(table.c.keys())
     assert any(constraint.name == "uq_topic_link_edges_source_target" for constraint in table.constraints)
-
-
-def test_generated_site_crawler_schedule_uses_direct_due_cursor_not_request_queue() -> None:
-    table = Base.metadata.tables["generated_site_crawlers"]
-
-    assert {"schedule_json", "schedule_status", "last_scheduled_at", "next_due_at"}.issubset(table.c.keys())
-    assert "claim_token_hash" not in table.c
-    assert "claimed_by_worker" not in table.c
 
 
 def test_alembic_revision_graph_is_squashed_to_final_schema_head() -> None:

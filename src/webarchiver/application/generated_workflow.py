@@ -13,7 +13,6 @@ from webarchiver.application.generated_benchmarks import (
     normalize_benchmark_cases,
     score_evaluation_against_benchmark_cases,
 )
-from webarchiver.application.generated_runs import record_generated_script_run
 from webarchiver.script_runtime.capabilities import RuntimeMode, decide_browser_escalation
 from webarchiver.application.script_generation import generate_script_file
 from webarchiver.application.script_generation import register_generated_script
@@ -29,7 +28,6 @@ class GeneratedScriptWorkflow:
         generate_script_fn: Callable[[Any, dict, list[dict]], dict] = generate_script,
         generate_script_from_plan_fn: Callable[[dict], dict] | None = None,
         register_generated_script_fn: Callable[[Session, str], Any] = register_generated_script,
-        record_generated_run_fn: Callable[..., Any] = record_generated_script_run,
     ) -> None:
         self.provider = provider or ClaudeProvider()
         self.archive_service = archive_service or ArchiveService()
@@ -37,7 +35,6 @@ class GeneratedScriptWorkflow:
         self._generate_script = generate_script_fn
         self._generate_script_from_plan = generate_script_from_plan_fn or _generate_script_from_plan
         self._register_generated_script = register_generated_script_fn
-        self._record_generated_run = record_generated_run_fn
 
     def create_and_optionally_trial(
         self,
@@ -200,33 +197,15 @@ class GeneratedScriptWorkflow:
                 result["generated_spec_repair_attempts_used"] = generated_spec_payload.get(
                     "repair_attempts_used", len(generated_spec_payload["repair_attempts"])
                 )
-        generation_for_record = dict(generation)
-        evaluation_for_record = dict(evaluation) if isinstance(evaluation, dict) else evaluation
         generated_spec_repair_summary = _generated_spec_repair_summary(generated_spec_payload)
         if generated_spec_repair_summary is not None:
-            generation_for_record["generated_spec_repair_summary"] = generated_spec_repair_summary
+            result["generated_spec_repair_summary"] = generated_spec_repair_summary
         evaluation_repair_summary = _evaluation_repair_summary_for_attempts(evaluation_repair_attempts)
-        if evaluation_repair_summary is not None and isinstance(evaluation_for_record, dict):
-            evaluation_for_record["evaluation_repair_summary"] = evaluation_repair_summary
+        if evaluation_repair_summary is not None:
+            result["evaluation_repair_summary"] = evaluation_repair_summary
         browser_escalation_summary = _browser_escalation_summary(browser_escalation_recommendation)
-        if browser_escalation_summary is not None and isinstance(evaluation_for_record, dict):
-            evaluation_for_record["browser_escalation_summary"] = browser_escalation_summary
-        run_kwargs = {
-            "script_id": script.id,
-            "samples": model_samples,
-            "profile": profile,
-            "generation": generation_for_record,
-            "evaluation": evaluation_for_record,
-            "registration": registration,
-            "provider": provider_name,
-            "pipeline_stage": "evaluate",
-            "acceptance": acceptance,
-            "lineage": lineage,
-        }
-        if sample_summaries:
-            run_kwargs["sample_summaries"] = sample_summaries
-        run = self._record_generated_run(db, **run_kwargs)
-        result["run_id"] = run.id
+        if browser_escalation_summary is not None:
+            result["browser_escalation_summary"] = browser_escalation_summary
         return result
 
     def _generate_from_generated_spec(

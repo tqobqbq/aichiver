@@ -38,18 +38,18 @@ WebArchiver 维持两类明显不同的代码边界：
 - **运行队列**：`runtime_frontier_queue` 是进程本地内存结构，只保存 URL id、keyset 游标和 inflight id；多进程之间不复用，不承诺跨 worker 去重。
 - **状态边界**：`topic_frontier_states` 只保存 topic score、uncertainty、crawl status、发现来源、计数和 compact metadata；下一次可执行性由运行时投影重新计算。
 - **执行事实**：`frontier_attempts` 是一次选择和执行的事实记录；成功 capture 会同步更新 URL 摘要，并为非 trial capture 写入 `replay_urlkey_capture_index`。
-- **观测边界**：后台维护只做进程内 runtime queue refill 和 generated crawler due scan，不维护内部持久队列或内部告警状态机。
+- **观测边界**：后台维护只做进程内 runtime queue refill，不维护内部持久队列、AI 生成脚本调度扫描或内部告警状态机。
 
 ## 主线三：AI 站点爬虫生成
 
-generated workflow 分析站点、生成/注册/试跑脚本；`generated_site_crawlers`、`generated_site_crawler_payloads` 支撑站点级 crawler 与有用信息 payload（`record_useful_payload` 直写路径）。站点 crawler schedule worker 直接扫描 due crawler rows 并推进 cursor，不再维护单独的请求队列表。
+generated workflow 分析站点、生成/注册/试跑脚本，并把 profile、generation、evaluation、repair、registration evidence 作为即时结果返回。持久事实只落在 `crawler_scripts`、script trials、captures、route package governance 与 artifacts；不再为 AI 生成过程的运行日志、站点级注册表或 payload store 建表。
 
 生成与评估证据（只保存有用信息、运行中变准）：
 
 - `site_structure_summary` 与 `site_structure_expectations`：AI 对站点结构的分析与期望，驱动脚本生成与漂移判断。
 - `benchmark_score_summary`：生成脚本在 inline trial / benchmark case 上的评分摘要，作为晋升与准确度跟踪依据。
 - generated workflow 的 `max_evaluation_repair_cycles` / `build_evaluation_repair_feedback` 保留 AI 评估修复闭环；站点 crawler 不再有独立 selector patch 控制面。
-- schedule worker 只读取 due crawler rows；generic generated crawler automation planner/recorder 已删除。
+- site-level AI 脚本 schedule worker、payload writer 和 generic automation planner/recorder 已删除；后续自动化应从 route package / frontier / artifact 等真实持久事实出发。
 - 历史的 AI 计费/配额/快照导出/离线重放分布式 work-queue、payload-extraction work-queue、LSH 相似度索引、prometheus/runbook 可观测性已删除（超配基础设施）。
 
 ## Trial 数据库与隔离

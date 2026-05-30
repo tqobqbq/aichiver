@@ -12,13 +12,6 @@ import sys
 
 # Mapping: full table-name portion -> abbreviation
 RENAMES: dict[str, str] = {
-    "generated_site_crawler_payload_similarity_verifications": "gscpsv",
-    "generated_site_crawler_payload_extraction_worker_leases": "gscpewl",
-    "generated_site_crawler_selector_repair_approvals": "gscsra",
-    "generated_site_crawler_selector_update_proposals": "gscsup",
-    "generated_site_crawler_selector_materialization_requests": "gscsmr",
-    "generated_site_crawler_selector_patch_artifacts": "gscspa",
-    "generated_site_crawler_payload_quality_alert_notifications": "gscpqan",
     "generated_ai_provider_billing_reconciliations": "gapbrec",
     "generated_prompt_model_offline_replay_work_items": "gpmorwi",
     "generated_learning_snapshot_export_work_items": "glsewi",

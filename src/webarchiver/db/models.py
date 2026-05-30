@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-from dataclasses import dataclass
 from datetime import datetime
 
 from sqlalchemy import (
@@ -9,7 +8,6 @@ from sqlalchemy import (
     DateTime,
     Enum,
     ForeignKey,
-    Float,
     Index,
     Integer,
     String,
@@ -125,137 +123,6 @@ class ScriptTrial(CreatedOnlyMixin, Base):
     success: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False)
     self_validation_passed: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False)
     validation_report_json: Mapped[dict | None] = mapped_column(JSONB, nullable=True)
-
-
-@dataclass(slots=True)
-class GeneratedScriptRun:
-    """In-memory summary for the current AI script generation flow.
-
-    Detailed generated-script run, benchmark, and prompt audit tables were removed
-    to keep generation state ephemeral. Existing downstream records may still keep
-    integer run markers for correlation, but they no longer point at a run table.
-    """
-
-    id: int
-    script_id: int | None = None
-    provider: str | None = None
-    pipeline_stage: str | None = None
-    status: str | None = None
-    model: str | None = None
-    provider_id: str | None = None
-    provider_name: str | None = None
-    base_url: str | None = None
-    wire_api: str | None = None
-    acceptance_status: str | None = None
-    acceptance_reason: str | None = None
-    samples_json: list | None = None
-    sample_summaries_json: list | None = None
-    profile_json: dict | None = None
-    generation_json: dict | None = None
-    evaluation_json: dict | None = None
-    registration_json: dict | None = None
-    lineage_json: dict | None = None
-    created_at: datetime | None = None
-
-
-class GeneratedSiteCrawler(TimestampMixin, Base):
-    __tablename__ = "generated_site_crawlers"
-    __table_args__ = (
-        UniqueConstraint("crawler_key", name="uq_generated_site_crawlers_crawler_key"),
-        Index("ix_generated_site_crawlers_status_next_due", "status", "next_due_at"),
-        Index(
-            "ix_generated_site_crawlers_schedule_due",
-            "status",
-            "schedule_status",
-            "review_status",
-            "next_due_at",
-        ),
-        Index("ix_generated_site_crawlers_script_status", "script_id", "status"),
-        Index("ix_generated_site_crawlers_apex_status", "apex_domain_id", "status"),
-        Index("ix_generated_site_crawlers_review_status", "review_status", "updated_at"),
-    )
-
-    id: Mapped[int] = mapped_column(primary_key=True)
-    crawler_key: Mapped[str] = mapped_column(String(255), nullable=False)
-    apex_domain_id: Mapped[int | None] = mapped_column(ForeignKey("apex_domains.id"), nullable=True)
-    script_id: Mapped[int] = mapped_column(ForeignKey("crawler_scripts.id"), nullable=False)
-    latest_run_id: Mapped[int | None] = mapped_column(Integer, nullable=True)
-    route_package_id: Mapped[int | None] = mapped_column(ForeignKey("domain_route_packages.id"), nullable=True)
-    site_name: Mapped[str | None] = mapped_column(String(255), nullable=True)
-    owner: Mapped[str | None] = mapped_column(String(120), nullable=True)
-    status: Mapped[str] = mapped_column(String(32), default="draft", nullable=False)
-    deployment_status: Mapped[str] = mapped_column(String(64), default="not_deployed", nullable=False)
-    schedule_status: Mapped[str] = mapped_column(String(32), default="inactive", nullable=False)
-    review_status: Mapped[str] = mapped_column(String(32), default="unreviewed", nullable=False)
-    scope_json: Mapped[dict] = mapped_column(JSONB, nullable=False)
-    seed_urls_json: Mapped[list | None] = mapped_column(JSONB, nullable=True)
-    topic_objective_json: Mapped[dict] = mapped_column(JSONB, nullable=False)
-    schedule_json: Mapped[dict] = mapped_column(JSONB, nullable=False)
-    field_schema_json: Mapped[dict | None] = mapped_column(JSONB, nullable=True)
-    quality_slo_json: Mapped[dict] = mapped_column(JSONB, nullable=False)
-    storage_policy_json: Mapped[dict] = mapped_column(JSONB, nullable=False)
-    reviewed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
-    reviewer: Mapped[str | None] = mapped_column(String(120), nullable=True)
-    review_note: Mapped[str | None] = mapped_column(Text, nullable=True)
-    last_scheduled_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
-    next_due_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
-    last_success_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
-    last_failure_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
-    metadata_json: Mapped[dict | None] = mapped_column(JSONB, nullable=True)
-
-
-class GeneratedSiteCrawlerPayload(CreatedOnlyMixin, Base):
-    __tablename__ = "generated_site_crawler_payloads"
-    __table_args__ = (
-        UniqueConstraint("idempotency_key", name="uq_generated_site_crawler_payloads_idempotency_key"),
-        Index("ix_generated_site_crawler_payloads_crawler_created", "site_crawler_id", "created_at"),
-        Index("ix_generated_site_crawler_payloads_run_decision", "generated_run_id", "storage_decision"),
-        Index("ix_generated_site_crawler_payloads_digest", "payload_digest", "payload_size_bytes"),
-        Index(
-            "ix_generated_site_crawler_payloads_signature",
-            "site_crawler_id",
-            "content_signature",
-            "storage_decision",
-        ),
-        Index(
-            "ix_generated_site_crawler_payloads_global_signature",
-            "content_signature",
-            "storage_decision",
-            "created_at",
-        ),
-        Index("ix_generated_site_crawler_payloads_duplicate_of", "duplicate_of_payload_id"),
-    )
-
-    id: Mapped[int] = mapped_column(primary_key=True)
-    site_crawler_id: Mapped[int] = mapped_column(ForeignKey("generated_site_crawlers.id"), nullable=False)
-    generated_run_id: Mapped[int] = mapped_column(Integer, nullable=False)
-    script_id: Mapped[int] = mapped_column(ForeignKey("crawler_scripts.id"), nullable=False)
-    source_capture_kind: Mapped[str | None] = mapped_column(String(16), nullable=True)
-    source_capture_id: Mapped[int | None] = mapped_column(Integer, nullable=True)
-    idempotency_key: Mapped[str] = mapped_column(String(255), nullable=False)
-    payload_storage_key: Mapped[str | None] = mapped_column(Text, nullable=True)
-    payload_digest: Mapped[str | None] = mapped_column(String(71), nullable=True)
-    payload_size_bytes: Mapped[int | None] = mapped_column(Integer, nullable=True)
-    payload_content_type: Mapped[str | None] = mapped_column(String(120), nullable=True)
-    payload_kind: Mapped[str] = mapped_column(String(64), nullable=False)
-    payload_role: Mapped[str] = mapped_column(String(32), nullable=False)
-    payload_storage_backend: Mapped[str] = mapped_column(String(64), nullable=False)
-    payload_hash_algorithm: Mapped[str] = mapped_column(String(32), nullable=False)
-    content_signature_algorithm: Mapped[str | None] = mapped_column(String(64), nullable=True)
-    content_signature: Mapped[str | None] = mapped_column(String(71), nullable=True)
-    duplicate_of_payload_id: Mapped[int | None] = mapped_column(
-        ForeignKey("generated_site_crawler_payloads.id"),
-        nullable=True,
-    )
-    near_duplicate_decision: Mapped[str | None] = mapped_column(String(32), nullable=True)
-    storage_decision: Mapped[str] = mapped_column(String(32), nullable=False)
-    decision_reason: Mapped[str] = mapped_column(String(120), nullable=False)
-    template_noise_ratio: Mapped[float | None] = mapped_column(Float, nullable=True)
-    source_response_digest: Mapped[str | None] = mapped_column(String(71), nullable=True)
-    schema_version: Mapped[str | None] = mapped_column(String(64), nullable=True)
-    selector_version: Mapped[str | None] = mapped_column(String(64), nullable=True)
-    storage_policy_json: Mapped[dict] = mapped_column(JSONB, nullable=False)
-    provenance_json: Mapped[dict | None] = mapped_column(JSONB, nullable=True)
 
 
 class ArtifactFile(Base):
