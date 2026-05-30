@@ -14,6 +14,7 @@ from webarchiver.db.models import (
     RoutePackageTrialRun,
     ScriptTrial,
 )
+from webarchiver.route_packages.trial_staging import RoutePackageTrialStaging
 
 router = APIRouter(prefix="/api/overview", tags=["overview"])
 service = archive_service
@@ -66,20 +67,18 @@ def _serialize_route_package(row: object) -> dict[str, object]:
 
 
 def _serialize_route_package_trial_run(row: object) -> dict[str, object]:
+    staging = RoutePackageTrialStaging()
     return {
         "id": row.id,
         "package_id": row.package_id,
         "status": _status_value(row.status),
-        "schema_name": row.schema_name,
-        "artifact_namespace": row.artifact_namespace,
-        "max_trial_urls": row.max_trial_urls,
+        "schema_name": staging.schema_name(row.package_id, row.id),
+        "artifact_namespace": staging.artifact_namespace(row.package_id, row.id),
         "executed_url_count": row.executed_url_count,
         "successful_url_count": row.successful_url_count,
         "failed_url_count": row.failed_url_count,
         "acceptance_status": row.acceptance_status,
         "acceptance_reason": row.acceptance_reason,
-        "promotion_policy": row.promotion_policy,
-        "promoted_schema_name": row.promoted_schema_name,
         "review_note": row.review_note,
         "promoted_at": _isoformat(row.promoted_at),
         "rejected_at": _isoformat(row.rejected_at),

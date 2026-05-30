@@ -26,6 +26,9 @@ class TrialExecutionClaim:
 
 
 class RoutePackageService:
+    def __init__(self, *, runtime_trial_url_limit: int = 10) -> None:
+        self.runtime_trial_url_limit = self._runtime_trial_url_limit(runtime_trial_url_limit)
+
     def create_package(self, db: Session, *, apex_domain_id: int, folder_id: int) -> DomainRoutePackage:
         folder_path = get_script_root() / str(folder_id)
         ensure_default_manifest(folder_path, apex_domain_id=apex_domain_id, folder_id=folder_id)
@@ -80,8 +83,7 @@ class RoutePackageService:
         repo = RoutePackageRepository(db)
         return repo.rollback_to_package(package_id=package_id)
 
-    def start_trial_run(self, db: Session, package_id: int, *, max_trial_urls: int = 10) -> RoutePackageTrialRun:
-        self._validate_max_trial_urls(max_trial_urls)
+    def start_trial_run(self, db: Session, package_id: int) -> RoutePackageTrialRun:
         package = (
             db.query(DomainRoutePackage)
             .filter(DomainRoutePackage.id == package_id)
@@ -91,7 +93,7 @@ class RoutePackageService:
         existing_trial = self._get_current_running_trial_run(db, package_id=package_id)
         if existing_trial is not None:
             raise RoutePackageServiceError(f"Package {package_id} already has running trial run {existing_trial.id}")
-        trial_run = self._create_trial_run_without_commit(db, package=package, max_trial_urls=max_trial_urls)
+        trial_run = self._create_trial_run_without_commit(db, package=package)
         db.commit()
         db.refresh(trial_run)
         return trial_run
@@ -101,9 +103,7 @@ class RoutePackageService:
         db: Session,
         *,
         package: DomainRoutePackage,
-        max_trial_urls: int,
     ) -> RoutePackageTrialRun:
-        self._validate_max_trial_urls(max_trial_urls)
         if package.status not in {"draft", "validated", "trial"}:
             raise RoutePackageServiceError(
                 f"Package {package.id} has status '{package.status}', expected one of: draft, validated, trial"
@@ -112,28 +112,23 @@ class RoutePackageService:
         trial_run = RoutePackageTrialRun(
             package_id=package.id,
             status=RoutePackageTrialStatus.RUNNING,
-            schema_name="pending",
-            artifact_namespace="pending",
-            max_trial_urls=max_trial_urls,
             executed_url_count=0,
             successful_url_count=0,
             failed_url_count=0,
             acceptance_status="not_evaluated",
             acceptance_reason="no_trial_urls_executed",
-            promotion_policy="promote_all",
         )
         db.add(trial_run)
         db.flush()
 
         staging = RoutePackageTrialStaging()
-        trial_run.schema_name = staging.schema_name(package.id, trial_run.id)
-        trial_run.artifact_namespace = staging.artifact_namespace(package.id, trial_run.id)
-        staging.create_trial_schema(db, schema_name=trial_run.schema_name)
+        trial_schema_name = self.trial_schema_name(trial_run)
+        staging.create_trial_schema(db, schema_name=trial_schema_name)
         trial_role = get_settings().trial_db_role_name
         if trial_role:
             staging.grant_trial_schema_access(
                 db,
-                schema_name=trial_run.schema_name,
+                schema_name=trial_schema_name,
                 role_name=trial_role,
             )
         package.status = "trial"
@@ -180,9 +175,9 @@ class RoutePackageService:
             .first()
         )
         if trial_run is None:
-            trial_run = self._create_trial_run_without_commit(db, package=package, max_trial_urls=10)
+            trial_run = self._create_trial_run_without_commit(db, package=package)
 
-        if trial_run.executed_url_count >= trial_run.max_trial_urls:
+        if trial_run.executed_url_count >= self.runtime_trial_url_limit:
             db.commit()
             return TrialExecutionClaim(allowed=False, trial_run=trial_run, blocked_url=url)
 
@@ -190,6 +185,12 @@ class RoutePackageService:
         db.commit()
         db.refresh(trial_run)
         return TrialExecutionClaim(allowed=True, trial_run=trial_run)
+
+    def trial_schema_name(self, trial_run: RoutePackageTrialRun) -> str:
+        return RoutePackageTrialStaging().schema_name(trial_run.package_id, trial_run.id)
+
+    def trial_artifact_namespace(self, trial_run: RoutePackageTrialRun) -> str:
+        return RoutePackageTrialStaging().artifact_namespace(trial_run.package_id, trial_run.id)
 
     def record_trial_execution_result(
         self,
@@ -233,7 +234,7 @@ class RoutePackageService:
 
         staging = RoutePackageTrialStaging()
         target_schema = staging.promoted_schema_name(package_id=package.id, version=package.version)
-        staging.promote_schema(db, source_schema=trial_run.schema_name, target_schema=target_schema)
+        staging.promote_schema(db, source_schema=self.trial_schema_name(trial_run), target_schema=target_schema)
 
         now = datetime.now(UTC)
         (
@@ -251,7 +252,6 @@ class RoutePackageService:
         package.enabled_at = now
         package.disabled_at = None
         trial_run.status = RoutePackageTrialStatus.PROMOTED
-        trial_run.promoted_schema_name = target_schema
         trial_run.review_note = review_note
         trial_run.promoted_at = now
         db.commit()
@@ -270,7 +270,7 @@ class RoutePackageService:
         self._ensure_trial_package(package, package_id=package_id)
         self._ensure_running_trial_run(trial_run, trial_run_id=trial_run_id)
 
-        RoutePackageTrialStaging().drop_schema(db, schema_name=trial_run.schema_name)
+        RoutePackageTrialStaging().drop_schema(db, schema_name=self.trial_schema_name(trial_run))
         now = datetime.now(UTC)
         package.status = "rejected"
         trial_run.status = RoutePackageTrialStatus.REJECTED
@@ -350,6 +350,7 @@ class RoutePackageService:
             trial_run.acceptance_status = "not_evaluated"
             trial_run.acceptance_reason = "no_trial_urls_executed"
 
-    def _validate_max_trial_urls(self, max_trial_urls: int) -> None:
-        if max_trial_urls < 1:
-            raise RoutePackageServiceError("max_trial_urls must be at least 1")
+    def _runtime_trial_url_limit(self, value: int) -> int:
+        if isinstance(value, bool) or value < 1:
+            raise RoutePackageServiceError("runtime_trial_url_limit must be at least 1")
+        return int(value)

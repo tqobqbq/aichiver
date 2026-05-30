@@ -131,7 +131,7 @@ class ScriptExecutionService:
                             selection=selection,
                             is_trial=True,
                             trial_run_id=claim.trial_run.id,
-                            trial_schema_name=claim.trial_run.schema_name,
+                            trial_schema_name=self.route_package_service.trial_schema_name(claim.trial_run),
                         )
                     except TrialClaimContractError:
                         raise

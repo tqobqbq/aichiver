@@ -44,11 +44,12 @@ Trial packages 在未确认前可以执行真实 capture 逻辑，但数据库�
 - trial database context fail-closed，不回退到 `public`
 - script-writable platform tables 在需要时克隆到 trial schema（当前克隆的表列表定义在 `src/webarchiver/route_packages/trial_staging.py` 的 `CORE_TRIAL_TABLES` 中，包括 `scheme_codes`、`request_method_codes`、`content_type_codes`、`apex_domains`、`full_domains`、`script_trials`、`urls`、`artifact_files`、`artifacts`、`get_captures`、`post_captures`）
 - 平台 SQLAlchemy 路径阻止显式 `public.*` 写入（通过 `db/session.py` 中的 `_block_public_schema_writes_during_trial` 实现，在 trial schema 绑定期间拦截所有对 `public` schema 的写操作）
-- trial runs 记录 artifact namespace metadata
+- artifact namespace 由 package id 和 trial run id 派生，不作为 trial run 表字段重复保存
 - trial runs 记录 successful / failed URL counts、`acceptance_status` 和 `acceptance_reason`
+- trial URL limit 是 `RoutePackageService` 的进程内策略，不写入 trial run 表
 - trial 成功、失败、配额阻塞都不直接更新正式 URL success / capture 字段或正式 domain success / failure 计数
 
-当 quota 用尽时，URL 会进入 `blocked_trial_quota`，而不是被默默丢弃。
+当 runtime trial URL limit 用尽时，本次 capture/frontier attempt 返回并记录 `blocked_trial_quota`，而不是把 URL 写入持久 blocked 状态或单独 parking 表。
 
 ### Trusted packages
 
@@ -59,10 +60,9 @@ Trial packages 在未确认前可以执行真实 capture 逻辑，但数据库�
 - 被审核的 trial run
 - `review_note`
 - 审核时间
-- `promotion_policy`
 - trial acceptance 状态与理由
 
-当前 MVP 已实现 `promote_all` 整体 schema 晋升和 `reject` 拒绝路径；promotion 只允许 `acceptance_status=accepted` 的 running trial run 进入 active。`DomainRoutePackage` 的生命周期状态包括 `draft`、`validated`、`trial`、`active`、`disabled`、`rejected`、`rolled_back`。selected promotion is reserved for a later phase。
+当前 MVP 只实现 accepted trial schema 整体晋升和 `reject` 拒绝路径；promotion 只允许 `acceptance_status=accepted` 的 running trial run 进入 active，不把可配置 promotion policy 作为持久字段。`DomainRoutePackage` 的生命周期状态包括 `draft`、`validated`、`trial`、`active`、`disabled`、`rejected`、`rolled_back`。selected promotion is reserved for a later phase。
 
 ## Trial DB Role Isolation
 

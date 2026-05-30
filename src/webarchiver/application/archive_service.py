@@ -14,7 +14,7 @@ from webarchiver.application.script_execution import (
 )
 from webarchiver.capture.proxy_context import use_capture_proxy
 from webarchiver.db.bootstrap import create_tables, ensure_codebooks, ensure_seed_script_registration
-from webarchiver.db.models import CrawlProxy, Artifact, GetCapture, PostCapture
+from webarchiver.db.models import Artifact, GetCapture, PostCapture
 from webarchiver.extract.readable_text import READABLE_TEXT_EXTRACTION_DESCRIPTOR, readability_signal
 from webarchiver.replay.urlkey_index import upsert_replay_urlkey_capture_index
 from webarchiver.settings import get_settings
@@ -71,20 +71,7 @@ class ArchiveService:
             self._ensure_seed_script_registration(db, script_path)
         return {"seed_script_count": len(seed_paths)}
 
-    def _proxy_url_for_id(self, db: Session, proxy_id: int | None) -> str | None:
-        if proxy_id is None:
-            return None
-        row = (
-            db.query(CrawlProxy)
-            .filter(CrawlProxy.id == proxy_id, CrawlProxy.is_deleted.is_(False), CrawlProxy.is_active.is_(True))
-            .one_or_none()
-        )
-        if row is None:
-            raise ValueError(f"Proxy not found: {proxy_id}")
-        return row.proxy_url
-
-    def capture_url(self, db: Session, url: str, *, proxy_id: int | None = None) -> dict[str, object]:
-        proxy_url = self._proxy_url_for_id(db, proxy_id)
+    def capture_url(self, db: Session, url: str, *, proxy_url: str | None = None) -> dict[str, object]:
         try:
             with use_capture_proxy(proxy_url):
                 result = self.script_execution.execute_url(db, url=url)
@@ -144,9 +131,8 @@ class ArchiveService:
         self,
         db: Session,
         *,
-        proxy_id: int | None = None,
+        proxy_url: str | None = None,
     ) -> dict[str, object] | None:
-        proxy_url = self._proxy_url_for_id(db, proxy_id)
         with use_capture_proxy(proxy_url):
             return self.frontier_runner.run_next(db)
 

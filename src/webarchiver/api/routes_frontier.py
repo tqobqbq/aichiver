@@ -7,7 +7,7 @@ from sqlalchemy.orm import Session
 
 from webarchiver.api.deps import db_session
 from webarchiver.api.runtime import archive_service
-from webarchiver.db.models import FrontierAttempt, FrontierLearningEvent, TopicFrontierState, Url
+from webarchiver.db.models import FrontierAttempt, TopicFrontierState, Url
 from webarchiver.scheduler.url_identity import frontier_url_seen_filter_key as build_frontier_url_seen_filter_key
 
 router = APIRouter(prefix="/api/frontier", tags=["frontier"])
@@ -157,37 +157,6 @@ def frontier_attempts(db: Session = Depends(db_session)) -> dict[str, list[dict[
     return {"items": [_serialize_frontier_attempt(row) for row in rows]}
 
 
-def _serialize_frontier_learning_event(row: FrontierLearningEvent) -> dict[str, object]:
-    return {
-        "id": row.id,
-        "event_type": row.event_type,
-        "source": row.source,
-        "reviewed": row.reviewed,
-        "reviewed_at": row.reviewed_at.isoformat() if row.reviewed_at else None,
-        "reviewer": row.reviewer,
-        "review_status": row.review_status,
-        "review_note": row.review_note,
-        "url_id": row.url_id,
-        "topic_frontier_state_id": row.topic_frontier_state_id,
-        "frontier_attempt_id": row.frontier_attempt_id,
-        "scorer_version": row.scorer_version,
-        "policy_version": row.policy_version,
-        "effective_at": row.effective_at.isoformat() if row.effective_at else None,
-        "supersedes_event_id": row.supersedes_event_id,
-        "relates_to_event_id": row.relates_to_event_id,
-        "before": row.before_json,
-        "after": row.after_json,
-        "evidence": row.evidence_json,
-        "created_at": row.created_at.isoformat() if row.created_at else None,
-    }
-
-
-@router.get("/learning-events")
-def frontier_learning_events(db: Session = Depends(db_session)) -> dict[str, list[dict[str, object]]]:
-    rows = db.query(FrontierLearningEvent).order_by(FrontierLearningEvent.id.desc()).limit(50).all()
-    return {"items": [_serialize_frontier_learning_event(row) for row in rows]}
-
-
 @router.get("/seen-filter-key")
 def frontier_url_seen_filter_key(url: str, shard_count: int = 1024) -> dict[str, object]:
     try:
@@ -250,21 +219,21 @@ def diagnose_frontier(frontier_id: int, db: Session = Depends(db_session)) -> di
 @router.post("/run-next")
 def run_next_frontier(payload: dict[str, object] | None = Body(default=None), db: Session = Depends(db_session)) -> dict[str, object]:
     body = payload if isinstance(payload, dict) else {}
-    proxy_id = body.get("proxy_id")
-    try:
-        parsed_proxy_id = int(proxy_id) if proxy_id not in (None, "", "none") else None
-    except (TypeError, ValueError) as exc:
-        raise HTTPException(status_code=400, detail="proxy_id must be an integer") from exc
-    try:
-        result = service.run_next_frontier(db, proxy_id=parsed_proxy_id)
-    except ValueError as exc:
-        detail = str(exc)
-        if detail.startswith("Proxy not found:"):
-            raise HTTPException(status_code=404, detail=detail) from exc
-        raise HTTPException(status_code=400, detail=detail) from exc
+    result = service.run_next_frontier(db, proxy_url=_optional_proxy_url(body.get("proxy_url")))
     if result is None:
         raise HTTPException(status_code=404, detail="no eligible frontier item")
     return result
+
+
+def _optional_proxy_url(value: object) -> str | None:
+    if value in (None, ""):
+        return None
+    if not isinstance(value, str):
+        raise HTTPException(status_code=400, detail="proxy_url must be a string")
+    text = value.strip()
+    if not text:
+        return None
+    return text
 
 
 @router.post("/{frontier_id}/retry")

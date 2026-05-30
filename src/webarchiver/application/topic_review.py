@@ -6,7 +6,7 @@ from datetime import UTC, datetime
 from sqlalchemy.orm import Session
 
 from webarchiver.db.enums import TopicPageLabel, TopicTermStatus
-from webarchiver.db.models import FrontierLearningEvent, TopicFrontierState, TopicPageLabelRecord, TopicScorerVersion, TopicTermCandidate, Url
+from webarchiver.db.models import TopicFrontierState, TopicPageLabelRecord, TopicScorerVersion, TopicTermCandidate, Url
 from webarchiver.scoring.topic_link_scorer import TOPIC_LINK_SCORER_VERSION
 
 
@@ -258,18 +258,6 @@ class TopicReviewService:
             examples,
             scorer_version=scorer_version,
         )
-        now = datetime.now(UTC)
-        event = FrontierLearningEvent(
-            event_type="topic_training_dataset_snapshot",
-            source="evaluation",
-            reviewed=False,
-            scorer_version=scorer_version,
-            effective_at=now,
-            after_json={"evaluation_report": evaluation_report},
-            evidence_json={"limit": limit, "examples": examples},
-        )
-        db.add(event)
-        db.commit()
         return {
             "scorer_version": scorer_version,
             "evaluation_report": evaluation_report,
@@ -598,20 +586,12 @@ class TopicReviewService:
         metadata["last_reviewed_at"] = reviewed_at.isoformat()
         if evidence:
             metadata["last_review_evidence"] = evidence
+        metadata["last_review_before"] = before
         state.metadata_json = metadata
 
         if label == TopicPageLabel.IRRELEVANT:
             state.crawl_status = "suppressed"
             state.suppression_reason = "review-irrelevant"
-            self._record_page_label_learning_event(
-                db,
-                state=state,
-                label=label,
-                reviewer=reviewer,
-                reviewed_at=reviewed_at,
-                evidence=evidence,
-                before=before,
-            )
             return
 
         if label == TopicPageLabel.STRONG:
@@ -620,15 +600,6 @@ class TopicReviewService:
             state.priority_score = 100
             state.topic_score = 100
             state.uncertainty_score = 0
-            self._record_page_label_learning_event(
-                db,
-                state=state,
-                label=label,
-                reviewer=reviewer,
-                reviewed_at=reviewed_at,
-                evidence=evidence,
-                before=before,
-            )
             return
 
         if label == TopicPageLabel.WEAK:
@@ -637,15 +608,6 @@ class TopicReviewService:
             state.priority_score = min(int(state.priority_score or 0), 40)
             state.topic_score = min(int(state.topic_score or 0), 40)
             state.uncertainty_score = max(int(state.uncertainty_score or 0), 60)
-            self._record_page_label_learning_event(
-                db,
-                state=state,
-                label=label,
-                reviewer=reviewer,
-                reviewed_at=reviewed_at,
-                evidence=evidence,
-                before=before,
-            )
 
     def _frontier_state_snapshot(self, state: TopicFrontierState) -> dict[str, object]:
         return {
@@ -656,31 +618,3 @@ class TopicReviewService:
             "uncertainty_score": int(state.uncertainty_score or 0),
             "metadata": state.metadata_json or {},
         }
-
-    def _record_page_label_learning_event(
-        self,
-        db: Session,
-        *,
-        state: TopicFrontierState,
-        label: TopicPageLabel,
-        reviewer: str | None,
-        reviewed_at: datetime,
-        evidence: dict | None,
-        before: dict[str, object],
-    ) -> None:
-        db.add(
-            FrontierLearningEvent(
-                event_type="topic_page_label_applied",
-                source="human",
-                reviewed=True,
-                reviewed_at=reviewed_at,
-                reviewer=reviewer,
-                review_status="accepted",
-                url_id=state.url_id,
-                topic_frontier_state_id=state.id,
-                effective_at=reviewed_at,
-                before_json=before,
-                after_json=self._frontier_state_snapshot(state),
-                evidence_json={"label": label.value, "evidence": evidence or {}},
-            )
-        )

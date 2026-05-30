@@ -2,7 +2,7 @@
 from __future__ import annotations
 
 from fastapi import APIRouter, Depends, HTTPException, Query
-from pydantic import BaseModel, Field
+from pydantic import BaseModel
 from sqlalchemy.orm import Session
 
 from webarchiver.api.deps import db_session
@@ -10,6 +10,7 @@ from webarchiver.api.runtime import route_package_service
 from webarchiver.db.models import DomainRoutePackage, RoutePackageTrialRun
 from webarchiver.route_packages.registry import _get_registry
 from webarchiver.route_packages.service import RoutePackageServiceError
+from webarchiver.route_packages.trial_staging import RoutePackageTrialStaging
 
 router = APIRouter(prefix="/api/route-packages", tags=["route-packages"])
 service = route_package_service
@@ -26,10 +27,6 @@ class CreatePackageRequest(BaseModel):
 
 class ReviewRequest(BaseModel):
     review_note: str | None = None
-
-
-class TrialRunRequest(BaseModel):
-    max_trial_urls: int = Field(default=10, ge=1)
 
 
 class TrialReviewRequest(BaseModel):
@@ -57,20 +54,18 @@ def _serialize_package(pkg: DomainRoutePackage) -> dict:
 
 def _serialize_trial_run(run: RoutePackageTrialRun) -> dict:
     status = getattr(run.status, "value", run.status)
+    staging = RoutePackageTrialStaging()
     return {
         "id": run.id,
         "package_id": run.package_id,
         "status": status,
-        "schema_name": run.schema_name,
-        "artifact_namespace": run.artifact_namespace,
-        "max_trial_urls": run.max_trial_urls,
+        "schema_name": staging.schema_name(run.package_id, run.id),
+        "artifact_namespace": staging.artifact_namespace(run.package_id, run.id),
         "executed_url_count": run.executed_url_count,
         "successful_url_count": run.successful_url_count,
         "failed_url_count": run.failed_url_count,
         "acceptance_status": run.acceptance_status,
         "acceptance_reason": run.acceptance_reason,
-        "promotion_policy": run.promotion_policy,
-        "promoted_schema_name": run.promoted_schema_name,
         "review_note": run.review_note,
         "promoted_at": run.promoted_at.isoformat() if run.promoted_at is not None else None,
         "rejected_at": run.rejected_at.isoformat() if run.rejected_at is not None else None,
@@ -140,10 +135,9 @@ def rollback_package(package_id: int, db: Session = Depends(db_session)) -> dict
 
 
 @router.post("/{package_id}/trial-runs")
-def start_trial_run(package_id: int, body: TrialRunRequest | None = None, db: Session = Depends(db_session)) -> dict:
-    max_trial_urls = body.max_trial_urls if body else 10
+def start_trial_run(package_id: int, db: Session = Depends(db_session)) -> dict:
     try:
-        run = service.start_trial_run(db, package_id, max_trial_urls=max_trial_urls)
+        run = service.start_trial_run(db, package_id)
     except RoutePackageServiceError as exc:
         raise _route_package_service_error(exc) from exc
     _get_registry().reload(db)

@@ -127,7 +127,7 @@ AI 在本项目中不是单纯做摘要或结构化抽取，而是直接参与�
 - 新生成的路由包先进入 trial 状态
 - trial 包可以执行真实抓取逻辑，但写入受隔离的 trial schema
 - trial 成功只产生审查证据，不直接记为正式归档成功
-- trial 配额耗尽时，URL 进入 `blocked_trial_quota`
+- trial 配额耗尽时，本次 attempt 返回并记录 `blocked_trial_quota`，不把 URL 写入持久 blocked 状态
 - 人工审核后，trial 包可以晋升为 trusted active package
 
 ## DDL 安全模型
@@ -160,9 +160,9 @@ route package trial 写入通过隔离 trial schema 承载；晋升后的脚本�
 
 下一阶段需要补齐：
 
-- `frontier_attempt`：一次 URL 被选择、执行、反馈和学习的事实记录
+- 更完整的 attempts 派生画像：从 `frontier_attempts.result_json.frontier_decision_audit`、topic labels 和 scorer-version metadata 生成 reward / ranking / drift 视图
 - runtime pacing：以进程内状态和 recent attempts 派生，不创建持久控制表
-- `frontier_learning_event`：自动学习、人工审查、再次审查、参数生效和评分版本变化的追加式事件
+- 人工审查后的 compact metadata 写回：审查证据归属到 label、topic state 或 scorer version，不新增 standalone learning-event 表
 
 基本原则：
 
@@ -170,8 +170,8 @@ route package trial 写入通过隔离 trial schema 承载；晋升后的脚本�
 - 平台调度层负责通用重试、重访、抑制和公平性，但短期执行控制保留在内存中
 - 领域特定抓取策略仍然留在 trusted package 中
 - 平台调度层提供共享宿主级策略，而不是接管全部领域策略
-- 低风险的调度学习、scorer 参数和优先级调整可以自动生效，但必须记录未审查状态，后续允许追加审查
-- 已审查的学习事件仍然保留历史记录，并允许再次审查形成新的审查事件
+- 低风险的调度学习、scorer 参数和优先级调整可以自动生效，但必须把证据记录在产生该事实的 row 上，后续允许追加审查 metadata
+- 已审查的学习证据保留在 label、topic state、attempt 或 scorer version 上，不维护独立 append-only event 表
 - 新脚本、新 DDL、capability policy 扩权和高风险执行逻辑仍然需要 trial、review 和 promotion
 
 ## 当前已确认的框架边界

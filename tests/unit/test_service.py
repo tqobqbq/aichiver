@@ -65,8 +65,6 @@ def test_capture_url_uses_script_execution() -> None:
 
 def test_capture_url_sets_selected_proxy_context() -> None:
     db = MagicMock()
-    proxy = type("ProxyRow", (), {"proxy_url": "http://proxy.local:8080"})()
-    db.query.return_value.filter.return_value.one_or_none.return_value = proxy
     execution_result = type(
         "ExecutionResult",
         (),
@@ -85,7 +83,7 @@ def test_capture_url_sets_selected_proxy_context() -> None:
     with patch("webarchiver.application.archive_service.use_capture_proxy") as mock_proxy_context:
         mock_proxy_context.return_value.__enter__.return_value = None
         mock_proxy_context.return_value.__exit__.return_value = None
-        result = service.capture_url(db, url="https://example.com", proxy_id=5)
+        result = service.capture_url(db, url="https://example.com", proxy_url="http://proxy.local:8080")
 
     assert result["capture_id"] == 12
     mock_proxy_context.assert_called_once_with("http://proxy.local:8080")

@@ -11,11 +11,9 @@ EXPECTED_TABLES = {
     "artifact_files",
     "artifacts",
     "content_type_codes",
-    "crawl_proxies",
     "crawler_scripts",
     "domain_route_packages",
     "frontier_attempts",
-    "frontier_learning_events",
     "full_domains",
     "get_captures",
     "post_captures",
@@ -117,6 +115,24 @@ def test_direct_frontier_attempts_keep_only_execution_fact_columns() -> None:
         "created_at",
         "updated_at",
     }.issubset(table.c.keys())
+
+
+def test_route_package_trial_runs_keep_only_trial_facts() -> None:
+    assert set(Base.metadata.tables["route_package_trial_runs"].c.keys()) == {
+        "id",
+        "package_id",
+        "status",
+        "executed_url_count",
+        "successful_url_count",
+        "failed_url_count",
+        "acceptance_status",
+        "acceptance_reason",
+        "review_note",
+        "promoted_at",
+        "rejected_at",
+        "created_at",
+        "updated_at",
+    }
 
 
 def test_topic_link_edges_are_compact_without_observation_rows() -> None:

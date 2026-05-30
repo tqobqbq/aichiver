@@ -68,9 +68,7 @@
             </label>
             <label class="field">
               <span>Proxy</span>
-              <select id="crawl-proxy">
-                <option value="">Direct connection</option>
-              </select>
+              <input id="crawl-proxy-url" type="url" placeholder="Optional one-off proxy URL">
             </label>
             <label class="check-field">
               <input id="render-first-capture" type="checkbox" checked>
@@ -98,24 +96,6 @@
       </section>
 
       <section class="workspace">
-        <article class="panel wide">
-          <div class="section-heading">
-            <h2>Proxy Manager</h2>
-            <span id="proxy-count" class="pill">Loading</span>
-          </div>
-          <form id="proxy-form" class="inline-form">
-            <label class="field">
-              <span>Name</span>
-              <input id="proxy-label" type="text" placeholder="Residential pool">
-            </label>
-            <label class="field">
-              <span>Proxy URL</span>
-              <input id="proxy-url" type="url" placeholder="http://user:pass@host:8080">
-            </label>
-            <button id="proxy-submit" type="submit">Add</button>
-          </form>
-          <ul id="proxy-list" class="list"></ul>
-        </article>
         <article class="panel wide">
           <div class="section-heading">
             <h2>Archive Search</h2>

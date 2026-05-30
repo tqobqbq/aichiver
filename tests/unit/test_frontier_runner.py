@@ -107,7 +107,8 @@ def test_run_next_trial_blocked_stays_in_memory_without_blocked_url_row() -> Non
     assert result["status"] == "blocked_trial_quota"
     assert result["source"] == "runtime_frontier_queue"
     assert result["reason"] == "trial_quota_exhausted"
-    assert item.frontier_state.crawl_status == "blocked"
+    assert item.frontier_state.crawl_status == "queued"
+    assert item.frontier_state.suppression_reason is None
     assert db.committed is True
 
 

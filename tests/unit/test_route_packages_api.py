@@ -5,8 +5,6 @@ from datetime import UTC, datetime
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
-import pytest
-from pydantic import ValidationError
 from fastapi.testclient import TestClient
 
 from webarchiver.api.app import app
@@ -253,34 +251,27 @@ class TestRollbackPackage:
 
 
 class TestTrialRunEndpoints:
-    def test_trial_run_request_rejects_non_positive_limit(self):
-        from webarchiver.api.routes_route_packages import TrialRunRequest
-
-        with pytest.raises(ValidationError):
-            TrialRunRequest(max_trial_urls=0)
-
     def test_start_trial_run_calls_service_and_reloads_registry(self):
-        from webarchiver.api.routes_route_packages import TrialRunRequest, start_trial_run
+        from webarchiver.api.routes_route_packages import start_trial_run
 
-        trial = _make_trial_run(max_trial_urls=3)
+        trial = _make_trial_run()
         mock_db = MagicMock()
         with patch("webarchiver.api.routes_route_packages.service") as mock_svc, patch(
             "webarchiver.api.routes_route_packages._get_registry"
         ) as mock_get_registry:
             mock_svc.start_trial_run.return_value = trial
-            result = start_trial_run(package_id=5, body=TrialRunRequest(max_trial_urls=3), db=mock_db)
+            result = start_trial_run(package_id=5, db=mock_db)
 
         assert result["id"] == 9
         assert result["status"] == "running"
-        assert result["max_trial_urls"] == 3
         assert result["successful_url_count"] == 0
         assert result["failed_url_count"] == 0
         assert result["acceptance_status"] == "not_evaluated"
-        mock_svc.start_trial_run.assert_called_once_with(mock_db, 5, max_trial_urls=3)
+        mock_svc.start_trial_run.assert_called_once_with(mock_db, 5)
         mock_get_registry.return_value.reload.assert_called_once_with(mock_db)
 
     def test_start_trial_run_maps_service_errors_to_structured_400_without_reload(self):
-        from webarchiver.api.routes_route_packages import TrialRunRequest, start_trial_run
+        from webarchiver.api.routes_route_packages import start_trial_run
 
         mock_db = MagicMock()
         with patch("webarchiver.api.routes_route_packages.service") as mock_svc, patch(
@@ -290,7 +281,7 @@ class TestTrialRunEndpoints:
                 "Package 5 already has running trial run 9"
             )
             try:
-                start_trial_run(package_id=5, body=TrialRunRequest(max_trial_urls=3), db=mock_db)
+                start_trial_run(package_id=5, db=mock_db)
             except Exception as exc:
                 assert getattr(exc, "status_code") == 400
                 assert getattr(exc, "detail") == {
@@ -318,16 +309,13 @@ class TestTrialRunEndpoints:
                     "id": 12,
                     "package_id": 5,
                     "status": "running",
-                    "schema_name": "trial_pkg_5_run_9",
-                    "artifact_namespace": "trial-artifacts/5/9",
-                    "max_trial_urls": 10,
+                    "schema_name": "trial_pkg_5_run_12",
+                    "artifact_namespace": "trial-artifacts/5/12",
                     "executed_url_count": 4,
                     "successful_url_count": 3,
                     "failed_url_count": 1,
                     "acceptance_status": "not_evaluated",
                     "acceptance_reason": "no_trial_urls_executed",
-                    "promotion_policy": "promote_all",
-                    "promoted_schema_name": None,
                     "review_note": None,
                     "promoted_at": None,
                     "rejected_at": None,
@@ -344,7 +332,6 @@ class TestTrialRunEndpoints:
 
         trial = _make_trial_run(
             status=SimpleNamespace(value="promoted"),
-            promoted_schema_name="pkg_5_v1",
             review_note="accepted",
             promoted_at=datetime(2026, 4, 25, 13, 0, 0, tzinfo=UTC),
         )
@@ -361,7 +348,6 @@ class TestTrialRunEndpoints:
             )
 
         assert result["status"] == "promoted"
-        assert result["promoted_schema_name"] == "pkg_5_v1"
         assert result["review_note"] == "accepted"
         mock_svc.promote_trial_run.assert_called_once_with(
             mock_db,
@@ -401,8 +387,8 @@ class TestTrialRunEndpoints:
         )
         mock_get_registry.return_value.reload.assert_called_once_with(mock_db)
 
-    def test_http_start_trial_run_accepts_missing_body_and_uses_default_limit(self):
-        trial = _make_trial_run(max_trial_urls=10)
+    def test_http_start_trial_run_accepts_missing_body(self):
+        trial = _make_trial_run()
         mock_db = MagicMock()
 
         def override_db_session():
@@ -420,8 +406,8 @@ class TestTrialRunEndpoints:
             app.dependency_overrides.clear()
 
         assert response.status_code == 200
-        assert response.json()["max_trial_urls"] == 10
-        mock_svc.start_trial_run.assert_called_once_with(mock_db, 5, max_trial_urls=10)
+        assert response.json()["id"] == 9
+        mock_svc.start_trial_run.assert_called_once_with(mock_db, 5)
         mock_get_registry.return_value.reload.assert_called_once_with(mock_db)
 
     def test_http_reload_route_remains_reachable_after_dynamic_trial_routes(self):
@@ -484,16 +470,11 @@ def _make_trial_run(**overrides):
         id=9,
         package_id=5,
         status=SimpleNamespace(value="running"),
-        schema_name="trial_pkg_5_run_9",
-        artifact_namespace="trial-artifacts/5/9",
-        max_trial_urls=10,
         executed_url_count=0,
         successful_url_count=0,
         failed_url_count=0,
         acceptance_status="not_evaluated",
         acceptance_reason="no_trial_urls_executed",
-        promotion_policy="promote_all",
-        promoted_schema_name=None,
         review_note=None,
         promoted_at=None,
         rejected_at=None,

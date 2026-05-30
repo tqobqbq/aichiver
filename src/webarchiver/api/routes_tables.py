@@ -4,7 +4,7 @@ from fastapi import APIRouter, Depends, HTTPException, Query
 from sqlalchemy.orm import Session
 
 from webarchiver.api.deps import db_session
-from webarchiver.db.models import CrawlProxy, GetCapture, PostCapture, Url
+from webarchiver.db.models import GetCapture, PostCapture, Url
 
 router = APIRouter(prefix="/api/tables", tags=["tables"])
 
@@ -57,23 +57,9 @@ def _frontier_url_rows(db: Session, limit: int) -> list[dict[str, object]]:
     ]
 
 
-def _proxy_rows(db: Session, limit: int) -> list[dict[str, object]]:
-    rows = db.query(CrawlProxy).filter(CrawlProxy.is_deleted.is_(False)).order_by(CrawlProxy.id.desc()).limit(limit).all()
-    return [
-        {
-            "id": row.id,
-            "label": row.label,
-            "is_active": row.is_active,
-            "created_at": _iso(row.created_at),
-        }
-        for row in rows
-    ]
-
-
 _TABLES = {
     "captures": {"label": "Captures", "loader": _capture_rows},
     "frontier_urls": {"label": "Frontier URLs", "loader": _frontier_url_rows},
-    "proxies": {"label": "Proxies", "loader": _proxy_rows},
 }
 
 

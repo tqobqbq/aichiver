@@ -10,7 +10,6 @@ from webarchiver.parsing.page_classifier import classify_page
 
 _TRANSIENT_HTTP_STATUSES = {408, 425, 429, 500, 502, 503, 504}
 _TERMINAL_HTTP_STATUSES = {400, 401, 403, 404, 405, 410, 451}
-TRIAL_QUOTA_BLOCKED_ERROR_KIND = "blocked_trial_quota"
 _SEARCH_QUERY_KEYS = {"q", "query", "search", "s", "term"}
 _PAGINATION_QUERY_KEYS = {"page", "p", "offset"}
 _QUERY_TRAP_TOTAL_VALUE_THRESHOLD = 8
@@ -61,18 +60,11 @@ StrategyHook = Callable[[str, LatestUrlState, PathHeuristicHints], PathHeuristic
 __all__ = [
     "LatestUrlState",
     "PathHeuristicHints",
-    "TRIAL_QUOTA_BLOCKED_ERROR_KIND",
     "evaluate_path_heuristics",
     "is_new_candidate",
     "is_retry_candidate",
     "is_revisit_candidate",
-    "is_trial_quota_blocked_candidate",
 ]
-
-
-def is_trial_quota_blocked_candidate(latest_state: LatestUrlState | None) -> bool:
-    state = latest_state or LatestUrlState()
-    return state.last_error_kind == TRIAL_QUOTA_BLOCKED_ERROR_KIND
 
 
 def is_new_candidate(latest_state: LatestUrlState | None) -> bool:
@@ -91,8 +83,6 @@ def is_retry_candidate(latest_state: LatestUrlState | None) -> bool:
     state = latest_state or LatestUrlState()
     if is_new_candidate(state):
         return False
-    if is_trial_quota_blocked_candidate(state):
-        return False
     if _is_terminal_http_status(state.last_http_status):
         return False
     return (
@@ -105,8 +95,6 @@ def is_retry_candidate(latest_state: LatestUrlState | None) -> bool:
 def is_revisit_candidate(latest_state: LatestUrlState | None) -> bool:
     state = latest_state or LatestUrlState()
     if is_new_candidate(state) or is_retry_candidate(state):
-        return False
-    if is_trial_quota_blocked_candidate(state):
         return False
     if _is_terminal_http_status(state.last_http_status):
         return False
@@ -134,13 +122,7 @@ def evaluate_path_heuristics(
     if _has_search_query(query):
         _append_reason(reasons, "query-search")
 
-    if is_trial_quota_blocked_candidate(state):
-        suppression_hint = "trial-quota-blocked"
-        revisit_hint = "rare"
-        should_render_hint = False
-        priority_hint = min(priority_hint, -80)
-        _append_reason(reasons, "trial-quota-blocked")
-    elif is_new_candidate(state):
+    if is_new_candidate(state):
         _append_reason(reasons, "new-candidate")
         priority_hint += 15
     elif is_retry_candidate(state):

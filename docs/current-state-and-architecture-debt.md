@@ -173,7 +173,7 @@ Frontier 调度运行时从 `urls`、domain rows 和 `topic_frontier_states` 投
 - `routes_frontier.attempt-decision-evidence` 直接读取 `frontier_attempts.result_json.frontier_decision_audit`
 - `application/frontier_records.py` 已删除；旧 fake-row 形状都不再保留
 - frontier attempt cold-export / hot-row-delete / full-fidelity restore 的 public API、`FrontierRunner` 方法和 background maintenance ticks 已删除
-- frontier 观测只保留当前投影、分页投影、进程内 runtime queue 状态、run-next、attempt evidence 和 learning events；内部持久执行控制面不保留
+- frontier 观测只保留当前投影、分页投影、进程内 runtime queue 状态、run-next 和 attempt evidence；学习证据从 attempts、labels、topic state metadata 与 scorer-version metadata 读取，内部持久执行控制面和 standalone learning-event 表不保留
 - capture preservation-event-log public API 和 helper 已删除；旧 `preservation_event_log` 只作为已删除表名出现在 schema/test 词汇和历史文档中。Wayback-like 主线保留 capture list/execute/get/manifest/dependency-index/render 和 payload reuse candidate。用户已明确不要 WARC/WACZ 导出，因此不提供 export.warc、export.wacz 或 WACZ integrity route。
 - search index alert notification、search worker fleet recommendation / target 和 AI payload-quality notification 的旧控制面已删除；当前运行面不维护内部 notification lifecycle。
 - 站点级 AI crawler registry、payload store、LSH / similarity verification 和 selector repair / patch control surface 已删除；不再有 registry、due scan/cursor、payload writer、repair-request、candidate-trial、approval、proposal、materialization、patch artifact、promotion 或 rollback endpoints/service methods。AI 生成后的持久事实只使用 script registration、script trials、captures、route packages 和 artifacts。

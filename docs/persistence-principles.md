@@ -21,8 +21,10 @@ WebArchiver keeps PostgreSQL as the system record source, but it does not turn e
 - Host or domain short-term control rows. Any per-run pacing, delay, fairness, limit, or wait state belongs in process memory and can be rebuilt from current rows and recent attempts.
 - AI generation logs, generated crawler registries, and generated payload stores. The generated workflow returns profile, generation, evaluation, repair, and registration evidence directly; durable follow-up uses script rows, trial/capture facts, route-package governance, and artifacts.
 - Route package trial parking rows. Trial capacity blocks are immediate runtime outcomes, not a separate persistent URL parking state.
+- Route package trial limits or promotion policy switches. Trial URL limits are process-local service policy; promotion currently has one explicit path: accepted trial schema promoted as a whole. The database records the resulting trial facts, not the runtime limit or a configurable policy placeholder.
+- Crawl proxy registries. A proxy URL is a one-off runtime input for a capture/frontier action; credentials and connection routing are not durable archive facts.
 - Topic term approval history rows. The current term decision lives on `topic_term_candidates.status`; reviewer/time context is compact metadata on the candidate, not a separate append-only table.
-- Topic learning run rows. Training is an immediate operation that creates a durable `topic_scorer_versions` row plus evaluation metadata and learning events. There is no separate run table unless a future requirement needs resumable offline training.
+- Topic learning event rows. Decision evidence belongs on the fact that produced it: `frontier_attempts.result_json.frontier_decision_audit`, topic label evidence, topic state metadata, or scorer-version evaluation metadata. Training is an immediate operation that creates a durable `topic_scorer_versions` row; there is no separate event/run table unless a future requirement needs resumable offline training.
 
 ## Design Rule
 

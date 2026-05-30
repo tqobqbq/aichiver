@@ -16,6 +16,17 @@ def _settings(*, hard_isolation: bool = False, trial_database_url: str | None = 
     )
 
 
+def _trial_run(id: int = 9, package_id: int = 5) -> SimpleNamespace:
+    return SimpleNamespace(id=id, package_id=package_id)
+
+
+def _mock_route_package_service_with_claim(claim: SimpleNamespace) -> MagicMock:
+    service = MagicMock()
+    service.claim_trial_execution.return_value = claim
+    service.trial_schema_name.side_effect = lambda trial_run: f"trial_pkg_{trial_run.package_id}_run_{trial_run.id}"
+    return service
+
+
 def test_script_execution_service_exists() -> None:
     service = ScriptExecutionService()
     assert service is not None
@@ -182,11 +193,10 @@ def test_execute_url_blocks_trial_package_when_quota_is_exhausted() -> None:
 
     claim = SimpleNamespace(
         allowed=False,
-        trial_run=SimpleNamespace(id=9),
+        trial_run=_trial_run(),
         blocked_url="https://example.com/a",
     )
-    service.route_package_service = MagicMock()
-    service.route_package_service.claim_trial_execution.return_value = claim
+    service.route_package_service = _mock_route_package_service_with_claim(claim)
 
     result = service.execute_url(db, "https://example.com/a")
 
@@ -219,11 +229,10 @@ def test_execute_url_runs_trial_package_inside_trial_search_path() -> None:
 
     claim = SimpleNamespace(
         allowed=True,
-        trial_run=SimpleNamespace(id=9, schema_name="trial_pkg_5_run_9", artifact_namespace="trial-artifacts/5/9"),
+        trial_run=_trial_run(),
         blocked_url=None,
     )
-    service.route_package_service = MagicMock()
-    service.route_package_service.claim_trial_execution.return_value = claim
+    service.route_package_service = _mock_route_package_service_with_claim(claim)
 
     entered: list[str] = []
 
@@ -293,11 +302,10 @@ def test_execute_url_delegates_trial_package_to_worker_when_hard_isolation_enabl
 
     claim = SimpleNamespace(
         allowed=True,
-        trial_run=SimpleNamespace(id=9, schema_name="trial_pkg_5_run_9", artifact_namespace="trial-artifacts/5/9"),
+        trial_run=_trial_run(),
         blocked_url=None,
     )
-    service.route_package_service = MagicMock()
-    service.route_package_service.claim_trial_execution.return_value = claim
+    service.route_package_service = _mock_route_package_service_with_claim(claim)
     service.trial_staging = MagicMock()
 
     result = service.execute_url(db, "https://example.com/a")
@@ -343,11 +351,12 @@ def test_execute_url_does_not_load_trial_router_in_parent_when_hard_isolation_en
             trial_database_url="postgresql+psycopg://trial@localhost/db",
         ),
     )
-    service.route_package_service = MagicMock()
-    service.route_package_service.claim_trial_execution.return_value = SimpleNamespace(
-        allowed=True,
-        trial_run=SimpleNamespace(id=9, schema_name="trial_pkg_5_run_9", artifact_namespace="trial-artifacts/5/9"),
-        blocked_url=None,
+    service.route_package_service = _mock_route_package_service_with_claim(
+        SimpleNamespace(
+            allowed=True,
+            trial_run=_trial_run(),
+            blocked_url=None,
+        )
     )
 
     result = service.execute_url(db, "https://example.com/a")
@@ -413,11 +422,12 @@ def test_execute_url_does_not_propagate_untrusted_trial_worker_capture_id() -> N
             trial_database_url="postgresql+psycopg://trial:secret@localhost/db",
         ),
     )
-    service.route_package_service = MagicMock()
-    service.route_package_service.claim_trial_execution.return_value = SimpleNamespace(
-        allowed=True,
-        trial_run=SimpleNamespace(id=9, schema_name="trial_pkg_5_run_9", artifact_namespace="trial-artifacts/5/9"),
-        blocked_url=None,
+    service.route_package_service = _mock_route_package_service_with_claim(
+        SimpleNamespace(
+            allowed=True,
+            trial_run=_trial_run(),
+            blocked_url=None,
+        )
     )
 
     result = service.execute_url(db, "https://example.com/a")
@@ -492,11 +502,12 @@ def test_execute_url_wraps_trial_worker_failure_as_trial_execution_error() -> No
             trial_database_url="postgresql+psycopg://trial@localhost/db",
         ),
     )
-    service.route_package_service = MagicMock()
-    service.route_package_service.claim_trial_execution.return_value = SimpleNamespace(
-        allowed=True,
-        trial_run=SimpleNamespace(id=9, schema_name="trial_pkg_5_run_9", artifact_namespace="trial-artifacts/5/9"),
-        blocked_url=None,
+    service.route_package_service = _mock_route_package_service_with_claim(
+        SimpleNamespace(
+            allowed=True,
+            trial_run=_trial_run(),
+            blocked_url=None,
+        )
     )
 
     try:
@@ -541,11 +552,12 @@ def test_execute_url_does_not_propagate_script_controlled_trial_worker_error() -
             trial_database_url="postgresql+psycopg://trial:secret@localhost/db",
         ),
     )
-    service.route_package_service = MagicMock()
-    service.route_package_service.claim_trial_execution.return_value = SimpleNamespace(
-        allowed=True,
-        trial_run=SimpleNamespace(id=9, schema_name="trial_pkg_5_run_9", artifact_namespace="trial-artifacts/5/9"),
-        blocked_url=None,
+    service.route_package_service = _mock_route_package_service_with_claim(
+        SimpleNamespace(
+            allowed=True,
+            trial_run=_trial_run(),
+            blocked_url=None,
+        )
     )
 
     try:
@@ -589,11 +601,12 @@ def test_execute_url_ignores_malformed_trial_worker_success_capture_id(capture_i
             trial_database_url="postgresql+psycopg://trial@localhost/db",
         ),
     )
-    service.route_package_service = MagicMock()
-    service.route_package_service.claim_trial_execution.return_value = SimpleNamespace(
-        allowed=True,
-        trial_run=SimpleNamespace(id=9, schema_name="trial_pkg_5_run_9", artifact_namespace="trial-artifacts/5/9"),
-        blocked_url=None,
+    service.route_package_service = _mock_route_package_service_with_claim(
+        SimpleNamespace(
+            allowed=True,
+            trial_run=_trial_run(),
+            blocked_url=None,
+        )
     )
 
     result = service.execute_url(db, "https://example.com/a")
@@ -631,11 +644,12 @@ def test_execute_url_ignores_invalid_trial_worker_capture_kind() -> None:
             trial_database_url="postgresql+psycopg://trial@localhost/db",
         ),
     )
-    service.route_package_service = MagicMock()
-    service.route_package_service.claim_trial_execution.return_value = SimpleNamespace(
-        allowed=True,
-        trial_run=SimpleNamespace(id=9, schema_name="trial_pkg_5_run_9", artifact_namespace="trial-artifacts/5/9"),
-        blocked_url=None,
+    service.route_package_service = _mock_route_package_service_with_claim(
+        SimpleNamespace(
+            allowed=True,
+            trial_run=_trial_run(),
+            blocked_url=None,
+        )
     )
 
     result = service.execute_url(db, "https://example.com/a")
@@ -676,11 +690,12 @@ def test_execute_url_does_not_propagate_untrusted_trial_worker_capture_kind() ->
             trial_database_url="postgresql+psycopg://trial:secret@localhost/db",
         ),
     )
-    service.route_package_service = MagicMock()
-    service.route_package_service.claim_trial_execution.return_value = SimpleNamespace(
-        allowed=True,
-        trial_run=SimpleNamespace(id=9, schema_name="trial_pkg_5_run_9", artifact_namespace="trial-artifacts/5/9"),
-        blocked_url=None,
+    service.route_package_service = _mock_route_package_service_with_claim(
+        SimpleNamespace(
+            allowed=True,
+            trial_run=_trial_run(),
+            blocked_url=None,
+        )
     )
 
     result = service.execute_url(db, "https://example.com/a")
@@ -711,11 +726,10 @@ def test_execute_url_wraps_trial_package_execution_failure() -> None:
 
     claim = SimpleNamespace(
         allowed=True,
-        trial_run=SimpleNamespace(id=9, schema_name="trial_pkg_5_run_9", artifact_namespace="trial-artifacts/5/9"),
+        trial_run=_trial_run(),
         blocked_url=None,
     )
-    service.route_package_service = MagicMock()
-    service.route_package_service.claim_trial_execution.return_value = claim
+    service.route_package_service = _mock_route_package_service_with_claim(claim)
 
     class FakeContext:
         def __enter__(self):
@@ -781,11 +795,10 @@ def test_execute_url_uses_requested_url_when_trial_claim_has_no_blocked_url() ->
 
     claim = SimpleNamespace(
         allowed=False,
-        trial_run=SimpleNamespace(id=9),
+        trial_run=_trial_run(),
         blocked_url=None,
     )
-    service.route_package_service = MagicMock()
-    service.route_package_service.claim_trial_execution.return_value = claim
+    service.route_package_service = _mock_route_package_service_with_claim(claim)
 
     result = service.execute_url(db, "https://example.com/a")
 
@@ -817,8 +830,7 @@ def test_execute_url_raises_clear_error_when_trial_claim_lacks_trial_run_metadat
         trial_run=None,
         blocked_url=None,
     )
-    service.route_package_service = MagicMock()
-    service.route_package_service.claim_trial_execution.return_value = claim
+    service.route_package_service = _mock_route_package_service_with_claim(claim)
 
     try:
         service.execute_url(db, "https://example.com/a")

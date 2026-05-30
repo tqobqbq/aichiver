@@ -28,7 +28,6 @@ from webarchiver.application.script_execution import (
 from webarchiver.db.models import (
     ApexDomain,
     FrontierAttempt,
-    FrontierLearningEvent,
     FullDomain,
     TopicFrontierState,
     TopicScorerVersion,
@@ -286,10 +285,6 @@ class FrontierRunner:
                     "limitations": list(_RUN_NEXT_LIMITATIONS),
                 }
                 payload = self._with_run_policy_evidence(self._with_default_run_next_source(payload, _RUN_NEXT_SOURCE), selected)
-                selected.url.last_error_kind = "blocked_trial_quota"
-                if frontier_state is not None:
-                    frontier_state.crawl_status = "blocked"
-                    frontier_state.suppression_reason = "trial-quota-blocked"
                 self._attach_frontier_decision_audit(payload, decision_kind=_RUN_NEXT_DECISION_KIND, projected=projected, selected=selected, status="blocked_trial_quota", reason=result.reason)
                 self._finish_frontier_attempt(attempt, status="blocked_trial_quota", result=payload)
                 db.commit()
@@ -814,17 +809,6 @@ class FrontierRunner:
             self._mark_frontier_failure(frontier_state, now=now)
         self._attach_frontier_decision_audit(payload, decision_kind=_RUN_NEXT_DECISION_KIND, projected=projected, selected=item, status=status, reason=error_message)
         self._finish_frontier_attempt(attempt, status=status, result=payload, error_kind=error_kind, error_message=error_message)
-        self._record_frontier_learning_event(
-            db,
-            event_type="frontier_attempt_failure",
-            item=item,
-            frontier_state=frontier_state,
-            attempt=attempt,
-            before_json={},
-            after_json={"consecutive_failures": item.url.consecutive_failures},
-            evidence_json={"result": payload},
-            effective_at=now,
-        )
         db.commit()
 
     def _record_success(
@@ -855,17 +839,6 @@ class FrontierRunner:
                 content_signature=frontier_content_signature.content_signature(payload),
             )
         self._finish_frontier_attempt(attempt, status=status, result=payload)
-        self._record_frontier_learning_event(
-            db,
-            event_type="frontier_attempt_success",
-            item=item,
-            frontier_state=frontier_state,
-            attempt=attempt,
-            before_json={},
-            after_json={"execution_latency_ms": execution_latency_ms},
-            evidence_json={"result": payload},
-            effective_at=now,
-        )
         db.commit()
 
     def _record_frontier_attempt(
@@ -956,36 +929,6 @@ class FrontierRunner:
             result=result,
             strategy=self._runtime_frontier_strategy,
             strategy_audit_json=self._runtime_frontier_strategy_audit_json(),
-        )
-
-    def _record_frontier_learning_event(
-        self,
-        db: Session,
-        *,
-        event_type: str,
-        item: RuntimeFrontierItem,
-        frontier_state: TopicFrontierState | None,
-        attempt: FrontierAttempt,
-        before_json: dict[str, object],
-        after_json: dict[str, object],
-        evidence_json: dict[str, object],
-        effective_at: datetime,
-    ) -> None:
-        db.add(
-            FrontierLearningEvent(
-                event_type=event_type,
-                source="auto",
-                reviewed=False,
-                url_id=item.url.id,
-                topic_frontier_state_id=frontier_state.id if frontier_state is not None else None,
-                frontier_attempt_id=attempt.id,
-                scorer_version=item.scorer_version,
-                policy_version=self._runtime_frontier_strategy.version,
-                effective_at=effective_at,
-                before_json=before_json,
-                after_json=after_json,
-                evidence_json=evidence_json,
-            )
         )
 
     def _ensure_runtime_frontier_state(self, db: Session, item: RuntimeFrontierItem, *, now: datetime) -> TopicFrontierState | None:

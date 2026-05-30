@@ -267,35 +267,6 @@ class FrontierAttempt(TimestampMixin, Base):
     finished_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
 
 
-class FrontierLearningEvent(CreatedOnlyMixin, Base):
-    __tablename__ = "frontier_learning_events"
-    __table_args__ = (
-        Index("ix_frontier_learning_events_type_source", "event_type", "source"),
-        Index("ix_frontier_learning_events_url_created", "url_id", "created_at"),
-        Index("ix_frontier_learning_events_reviewed", "reviewed", "created_at"),
-    )
-
-    id: Mapped[int] = mapped_column(primary_key=True)
-    event_type: Mapped[str] = mapped_column(String(64), nullable=False)
-    source: Mapped[str] = mapped_column(String(32), nullable=False)
-    reviewed: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False)
-    reviewed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
-    reviewer: Mapped[str | None] = mapped_column(String(120), nullable=True)
-    review_status: Mapped[str | None] = mapped_column(String(32), nullable=True)
-    review_note: Mapped[str | None] = mapped_column(Text, nullable=True)
-    url_id: Mapped[int | None] = mapped_column(ForeignKey("urls.id"), nullable=True)
-    topic_frontier_state_id: Mapped[int | None] = mapped_column(ForeignKey("topic_frontier_states.id"), nullable=True)
-    frontier_attempt_id: Mapped[int | None] = mapped_column(ForeignKey("frontier_attempts.id"), nullable=True)
-    scorer_version: Mapped[str | None] = mapped_column(String(120), nullable=True)
-    policy_version: Mapped[str | None] = mapped_column(String(120), nullable=True)
-    effective_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
-    supersedes_event_id: Mapped[int | None] = mapped_column(ForeignKey("frontier_learning_events.id"), nullable=True)
-    relates_to_event_id: Mapped[int | None] = mapped_column(ForeignKey("frontier_learning_events.id"), nullable=True)
-    before_json: Mapped[dict | None] = mapped_column(JSONB, nullable=True)
-    after_json: Mapped[dict | None] = mapped_column(JSONB, nullable=True)
-    evidence_json: Mapped[dict | None] = mapped_column(JSONB, nullable=True)
-
-
 class TopicFrontierState(TimestampMixin, Base):
     __tablename__ = "topic_frontier_states"
     __table_args__ = (
@@ -388,18 +359,8 @@ class TopicScorerVersion(TimestampMixin, Base):
     weights_json: Mapped[dict] = mapped_column(JSONB, nullable=False)
     thresholds_json: Mapped[dict] = mapped_column(JSONB, nullable=False)
     evaluation_report_json: Mapped[dict | None] = mapped_column(JSONB, nullable=True)
-    created_by_event_id: Mapped[int | None] = mapped_column(ForeignKey("frontier_learning_events.id"), nullable=True)
     activated_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     metadata_json: Mapped[dict | None] = mapped_column(JSONB, nullable=True)
-
-
-class CrawlProxy(TimestampMixin, SoftDeleteMixin, Base):
-    __tablename__ = "crawl_proxies"
-
-    id: Mapped[int] = mapped_column(primary_key=True)
-    label: Mapped[str] = mapped_column(String(120), nullable=False)
-    proxy_url: Mapped[str] = mapped_column(Text, nullable=False)
-    is_active: Mapped[bool] = mapped_column(Boolean, default=True, nullable=False)
 
 
 class DomainRoutePackage(CreatedOnlyMixin, Base):
@@ -433,16 +394,11 @@ class RoutePackageTrialRun(TimestampMixin, Base):
         default=RoutePackageTrialStatus.RUNNING,
         nullable=False,
     )
-    schema_name: Mapped[str] = mapped_column(String(255), nullable=False, unique=True)
-    artifact_namespace: Mapped[str] = mapped_column(Text, nullable=False)
-    max_trial_urls: Mapped[int] = mapped_column(Integer, default=10, nullable=False)
     executed_url_count: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
     successful_url_count: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
     failed_url_count: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
     acceptance_status: Mapped[str] = mapped_column(String(64), default="not_evaluated", nullable=False)
     acceptance_reason: Mapped[str] = mapped_column(String(120), default="no_trial_urls_executed", nullable=False)
-    promotion_policy: Mapped[str] = mapped_column(String(32), default="promote_all", nullable=False)
-    promoted_schema_name: Mapped[str | None] = mapped_column(String(255), nullable=True)
     review_note: Mapped[str | None] = mapped_column(Text, nullable=True)
     promoted_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     rejected_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)

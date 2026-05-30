@@ -64,7 +64,7 @@ def test_run_next_frontier_delegates_to_direct_runtime_runner() -> None:
         result = run_next_frontier({}, db=db)
 
     assert result is expected
-    method.assert_called_once_with(db, proxy_id=None)
+    method.assert_called_once_with(db, proxy_url=None)
 
 
 def test_runtime_frontier_queue_reports_process_local_status() -> None:

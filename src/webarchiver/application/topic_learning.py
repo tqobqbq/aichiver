@@ -10,7 +10,6 @@ from sqlalchemy.orm import Session
 from webarchiver.db.enums import TopicPageLabel
 from webarchiver.db.models import (
     FrontierAttempt,
-    FrontierLearningEvent,
     TopicFrontierState,
     TopicPageLabelRecord,
     TopicScorerVersion,
@@ -218,16 +217,6 @@ class TopicLearningService:
         examples = self._training_examples(db, limit=limit, scorer_version=base_scorer_version)
         snapshot = self._training_snapshot(examples, limit=limit, scorer_version=base_scorer_version)
 
-        training_event = self._event(
-            "topic_scorer_training_requested",
-            scorer_version=base_scorer_version,
-            effective_at=now,
-            after_json={"base_scorer_version": base_scorer_version},
-            evidence_json={"limit": limit, "training_snapshot": snapshot},
-        )
-        db.add(training_event)
-        db.flush()
-
         candidate_parameters = self._candidate_parameters(
             examples,
             base_scorer_version=base_scorer_version,
@@ -247,21 +236,6 @@ class TopicLearningService:
         )
         evaluation_report["activation_decision"] = activation_decision
 
-        candidate_event = self._event(
-            "topic_scorer_candidate_created",
-            scorer_version=candidate_version,
-            effective_at=now,
-            before_json={"scorer_version": base_scorer_version},
-            after_json={"scorer_version": candidate_version, "parameters": candidate_parameters},
-            evidence_json={
-                "training_event_id": training_event.id,
-                "training_snapshot": snapshot,
-                "evaluation_report": evaluation_report,
-            },
-        )
-        db.add(candidate_event)
-        db.flush()
-
         activated = bool(activation_decision["activated"])
         if activated:
             self._deactivate_active_scorers(db, scorer_kind="rule_weighted_topic_link")
@@ -273,34 +247,21 @@ class TopicLearningService:
             weights_json=dict(candidate_parameters["weights"]),
             thresholds_json=dict(candidate_parameters["thresholds"]),
             evaluation_report_json=evaluation_report,
-            created_by_event_id=candidate_event.id,
             activated_at=now if activated else None,
             metadata_json={
-                "training_event_id": training_event.id,
                 "training_snapshot": snapshot,
                 "auto_activation_decision": activation_decision,
+                "training_requested_at": now.isoformat(),
+                "candidate_parameters": candidate_parameters,
             },
         )
         db.add(scorer)
-
-        if activated:
-            db.add(
-                self._event(
-                    "topic_scorer_auto_activated",
-                    scorer_version=candidate_version,
-                    effective_at=now,
-                    before_json={"scorer_version": base_scorer_version},
-                    after_json={"scorer_version": candidate_version, "status": "active"},
-                    evidence_json={"training_event_id": training_event.id, "activation_decision": activation_decision},
-                )
-            )
 
         db.commit()
         return self._serialize_scorer_training_result(
             scorer,
             training_snapshot=snapshot,
             auto_activation_decision=activation_decision,
-            training_event_id=training_event.id,
         )
 
     def list_scorer_versions(self, db: Session, *, limit: int = 50) -> list[dict[str, object]]:
@@ -328,20 +289,12 @@ class TopicLearningService:
         self._deactivate_active_scorers(db, scorer_kind=scorer.scorer_kind)
         scorer.status = "active"
         scorer.activated_at = now
-        db.add(
-            FrontierLearningEvent(
-                event_type="topic_scorer_manually_activated",
-                source="human",
-                reviewed=True,
-                reviewed_at=now,
-                reviewer=reviewer,
-                review_status="accepted",
-                scorer_version=scorer.version,
-                effective_at=now,
-                after_json={"scorer_version": scorer.version, "status": "active"},
-                evidence_json={"scorer_version_id": scorer.id},
-            )
-        )
+        metadata = dict(scorer.metadata_json or {})
+        metadata["manual_activation"] = {
+            "reviewer": reviewer,
+            "activated_at": now.isoformat(),
+        }
+        scorer.metadata_json = metadata
         db.commit()
         return self._serialize_scorer_version(scorer)
 
@@ -1086,27 +1039,6 @@ class TopicLearningService:
         for row in rows:
             row.status = "inactive"
 
-    def _event(
-        self,
-        event_type: str,
-        *,
-        scorer_version: str,
-        effective_at: datetime,
-        before_json: dict[str, object] | None = None,
-        after_json: dict[str, object] | None = None,
-        evidence_json: dict[str, object] | None = None,
-    ) -> FrontierLearningEvent:
-        return FrontierLearningEvent(
-            event_type=event_type,
-            source="evaluation",
-            reviewed=False,
-            scorer_version=scorer_version,
-            effective_at=effective_at,
-            before_json=before_json,
-            after_json=after_json,
-            evidence_json=evidence_json,
-        )
-
     def _serialize_scorer_version(self, scorer: TopicScorerVersion) -> dict[str, object]:
         evaluation_report = scorer.evaluation_report_json or {}
         return {
@@ -1119,7 +1051,6 @@ class TopicLearningService:
             "thresholds": scorer.thresholds_json,
             "evaluation_report": evaluation_report,
             "model_ops_summary": self._model_ops_summary(scorer, evaluation_report),
-            "created_by_event_id": scorer.created_by_event_id,
             "activated_at": scorer.activated_at.isoformat() if scorer.activated_at else None,
             "metadata": scorer.metadata_json or {},
         }
@@ -1130,7 +1061,6 @@ class TopicLearningService:
         *,
         training_snapshot: dict[str, object],
         auto_activation_decision: dict[str, object],
-        training_event_id: int | None,
     ) -> dict[str, object]:
         return {
             "profile": "topic-scorer-training-result-v1",
@@ -1138,8 +1068,6 @@ class TopicLearningService:
             "scorer_version_id": scorer.id,
             "candidate_scorer_version": scorer.version,
             "base_scorer_version": scorer.base_version,
-            "training_event_id": training_event_id,
-            "created_event_id": scorer.created_by_event_id,
             "training_snapshot": training_snapshot,
             "evaluation_report": scorer.evaluation_report_json or {},
             "auto_activation_decision": auto_activation_decision,

@@ -78,10 +78,9 @@ def build_parser() -> argparse.ArgumentParser:
     )
     archive_url_parser.add_argument("url", help="URL to archive")
     archive_url_parser.add_argument(
-        "--proxy-id",
-        type=int,
+        "--proxy-url",
         default=None,
-        help="Optional crawl_proxy id to route the capture through",
+        help="Optional one-off proxy URL to route this capture through",
     )
     archive_url_parser.add_argument(
         "--save-render",
@@ -350,7 +349,7 @@ def main() -> None:
     if args.command == "archive-url":
         db = SessionLocal()
         try:
-            result = archive_service.capture_url(db, args.url, proxy_id=args.proxy_id)
+            result = archive_service.capture_url(db, args.url, proxy_url=args.proxy_url)
             db.commit()
         finally:
             db.close()

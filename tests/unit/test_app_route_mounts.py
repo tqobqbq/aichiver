@@ -67,7 +67,6 @@ def test_app_routes_expose_current_frontier_surface() -> None:
     assert "/api/frontier/run-next" in paths
     assert "/api/frontier/seen-filter-key" in paths
     assert "/api/frontier/attempt-decision-evidence" in paths
-    assert "/api/frontier/learning-events" in paths
 
 
 def test_app_routes_keep_frontier_runtime_surface_small() -> None:

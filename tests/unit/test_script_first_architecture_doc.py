@@ -40,7 +40,7 @@ def test_security_describes_trial_to_trusted_generated_packages() -> None:
     assert "Trial packages" in security
     assert "Trusted packages" in security
     assert "trial schema" in security
-    assert "artifact namespace metadata" in security
+    assert "artifact namespace 由 package id 和 trial run id 派生" in security
     assert "review_note" in security
 
 
@@ -50,8 +50,8 @@ def test_rollout_describes_package_promotion() -> None:
     assert "promote_all" in rollout
     assert "blocked_trial_quota" in rollout
     assert "selected promotion is reserved for a later phase" in rollout
-    assert "URL 回到正常调度路径" in rollout
-    assert "artifact namespace metadata" in rollout
+    assert "trial quota block 不落盘" in rollout
+    assert "artifact namespace derived from package id and trial run id" in rollout
 
 
 def test_security_and_architecture_describe_trial_db_role_isolation() -> None:

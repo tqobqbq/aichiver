@@ -63,17 +63,19 @@ def execute_capture(payload: dict[str, object], db: Session = Depends(db_session
     url = (payload.get("url") or "").strip()
     if not url:
         raise HTTPException(status_code=400, detail="url is required")
-    proxy_id = payload.get("proxy_id")
-    try:
-        parsed_proxy_id = int(proxy_id) if proxy_id not in (None, "", "none") else None
-    except (TypeError, ValueError) as exc:
-        raise HTTPException(status_code=400, detail="proxy_id must be an integer") from exc
-    try:
-        if parsed_proxy_id is None:
-            return service.capture_url(db, url=url)
-        return service.capture_url(db, url=url, proxy_id=parsed_proxy_id)
-    except ValueError as exc:
-        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    proxy_url = _optional_proxy_url(payload.get("proxy_url"))
+    return service.capture_url(db, url=url, proxy_url=proxy_url)
+
+
+def _optional_proxy_url(value: object) -> str | None:
+    if value in (None, ""):
+        return None
+    if not isinstance(value, str):
+        raise HTTPException(status_code=400, detail="proxy_url must be a string")
+    text = value.strip()
+    if not text:
+        return None
+    return text
 
 
 @router.get("/{capture_kind}/{capture_id}")

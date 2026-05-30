@@ -121,30 +121,30 @@ def test_execute_capture_calls_service() -> None:
         result = execute_capture({"url": "https://example.com"}, db=db)
 
     assert result == expected
-    mock_capture.assert_called_once_with(db, url="https://example.com")
+    mock_capture.assert_called_once_with(db, url="https://example.com", proxy_url=None)
 
 
-def test_execute_capture_passes_selected_proxy_id() -> None:
+def test_execute_capture_passes_one_off_proxy_url() -> None:
     db = MagicMock()
     expected = {"capture_id": 9}
 
     with patch("webarchiver.api.routes_captures.service.capture_url", return_value=expected) as mock_capture:
-        result = execute_capture({"url": "https://example.com", "proxy_id": 4}, db=db)
+        result = execute_capture({"url": "https://example.com", "proxy_url": " http://proxy.local:8080 "}, db=db)
 
     assert result == expected
-    mock_capture.assert_called_once_with(db, url="https://example.com", proxy_id=4)
+    mock_capture.assert_called_once_with(db, url="https://example.com", proxy_url="http://proxy.local:8080")
 
 
-def test_execute_capture_accepts_null_proxy_id_from_ui() -> None:
+def test_execute_capture_accepts_null_proxy_url_from_ui() -> None:
     client = TestClient(create_app())
     expected = {"capture_id": 9}
 
     with patch("webarchiver.api.routes_captures.service.capture_url", return_value=expected) as mock_capture:
-        response = client.post("/api/captures/execute", json={"url": "https://example.com", "proxy_id": None})
+        response = client.post("/api/captures/execute", json={"url": "https://example.com", "proxy_url": None})
 
     assert response.status_code == 200
     assert response.json() == expected
-    mock_capture.assert_called_once_with(ANY, url="https://example.com")
+    mock_capture.assert_called_once_with(ANY, url="https://example.com", proxy_url=None)
 
 
 def test_get_capture_returns_payload() -> None:

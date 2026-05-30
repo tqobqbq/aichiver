@@ -6,7 +6,6 @@ const endpoints = {
   captureExecute: '/api/captures/execute',
   frontierRunNext: '/api/frontier/run-next',
   generatedScripts: '/api/generated-scripts',
-  proxies: '/api/proxies',
   search: '/api/search',
   tables: '/api/tables',
 };
@@ -264,55 +263,6 @@ const renderGeneratedScripts = (payload) => {
   ]);
 };
 
-const renderProxies = (payload) => {
-  const proxies = payload.items || [];
-  text('proxy-count', `${proxies.length} proxy${proxies.length === 1 ? '' : 'ies'}`);
-  const select = document.getElementById('crawl-proxy');
-  if (select) {
-    const selected = select.value;
-    select.replaceChildren();
-    const direct = document.createElement('option');
-    direct.value = '';
-    direct.textContent = 'Direct connection';
-    select.appendChild(direct);
-    for (const proxy of proxies.filter((row) => row.is_active !== false)) {
-      const option = document.createElement('option');
-      option.value = String(proxy.id);
-      option.textContent = `${proxy.label} (${proxy.proxy_url_masked})`;
-      select.appendChild(option);
-    }
-    select.value = Array.from(select.options).some((option) => option.value === selected) ? selected : '';
-  }
-  const list = document.getElementById('proxy-list');
-  if (!list) {
-    return;
-  }
-  list.replaceChildren();
-  if (!proxies.length) {
-    const item = document.createElement('li');
-    item.textContent = 'No proxies configured';
-    list.appendChild(item);
-    return;
-  }
-  for (const proxy of proxies) {
-    const item = document.createElement('li');
-    const primary = document.createElement('span');
-    primary.textContent = proxy.label;
-    const secondary = document.createElement('span');
-    secondary.textContent = proxy.proxy_url_masked;
-    const remove = document.createElement('button');
-    remove.type = 'button';
-    remove.textContent = 'Delete';
-    remove.addEventListener('click', async () => {
-      await deleteJson(`${endpoints.proxies}/${proxy.id}`);
-      await loadProxies();
-    });
-    secondary.append(' / ', remove);
-    item.append(primary, secondary);
-    list.appendChild(item);
-  }
-};
-
 const renderTables = (payload) => {
   const tables = payload.items || [];
   text('table-browser-count', `${tables.length} tables`);
@@ -371,10 +321,6 @@ const renderTableRows = (payload) => {
   output.appendChild(table);
 };
 
-const loadProxies = async () => {
-  renderProxies(await fetchJson(endpoints.proxies));
-};
-
 const loadTables = async () => {
   renderTables(await fetchJson(endpoints.tables));
 };
@@ -431,16 +377,7 @@ const boot = async () => {
     renderList('generated-list', [], 'Generated script data unavailable', () => ['', '']);
   }
 
-  const [proxies, tables] = await Promise.allSettled([
-    fetchJson(endpoints.proxies),
-    fetchJson(endpoints.tables),
-  ]);
-  if (proxies.status === 'fulfilled') {
-    renderProxies(proxies.value);
-  } else {
-    text('proxy-count', 'Unavailable');
-    renderList('proxy-list', [], 'Proxy data unavailable', () => ['', '']);
-  }
+  const [tables] = await Promise.allSettled([fetchJson(endpoints.tables)]);
   if (tables.status === 'fulfilled') {
     renderTables(tables.value);
   } else {
@@ -481,19 +418,19 @@ const runCaptureUrls = async () => {
     throw new Error('Enter at least one URL');
   }
   const results = [];
-  const proxyId = document.getElementById('crawl-proxy')?.value || null;
+  const proxyUrl = document.getElementById('crawl-proxy-url')?.value || null;
   for (const url of urls) {
-    results.push(captureResultRow(await postJson(endpoints.captureExecute, { url, proxy_id: proxyId })));
+    results.push(captureResultRow(await postJson(endpoints.captureExecute, { url, proxy_url: proxyUrl })));
   }
   return results;
 };
 
 const runFrontier = async (count = boundedFrontierRunCount()) => {
   const results = [];
-  const proxyId = document.getElementById('crawl-proxy')?.value || null;
+  const proxyUrl = document.getElementById('crawl-proxy-url')?.value || null;
   for (let index = 0; index < count; index += 1) {
     try {
-      results.push(frontierResultRow(await postJson(endpoints.frontierRunNext, { proxy_id: proxyId }), index));
+      results.push(frontierResultRow(await postJson(endpoints.frontierRunNext, { proxy_url: proxyUrl }), index));
     } catch (error) {
       results.push({
         primary: `frontier run ${index + 1}`,
@@ -539,16 +476,6 @@ document.getElementById('frontier-run-next')?.addEventListener('click', () => {
 
 document.getElementById('refresh-dashboard')?.addEventListener('click', () => {
   boot();
-});
-
-document.getElementById('proxy-form')?.addEventListener('submit', async (event) => {
-  event.preventDefault();
-  const label = document.getElementById('proxy-label')?.value || '';
-  const proxyUrl = document.getElementById('proxy-url')?.value || '';
-  await postJson(endpoints.proxies, { label, proxy_url: proxyUrl });
-  document.getElementById('proxy-label').value = '';
-  document.getElementById('proxy-url').value = '';
-  await loadProxies();
 });
 
 document.getElementById('archive-search-form')?.addEventListener('submit', async (event) => {

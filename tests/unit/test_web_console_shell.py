@@ -13,15 +13,13 @@ def test_index_serves_operator_console_shell() -> None:
     assert "Search Metadata" in response.text
     assert "Route Packages" in response.text
     assert "Crawl Control" in response.text
-    assert "Proxy Manager" in response.text
     assert "Archive Search" in response.text
     assert "Table Browser" in response.text
     assert "Render Preview" in response.text
     assert 'id="crawl-form"' in response.text
     assert 'id="crawl-mode"' in response.text
     assert 'id="crawl-urls"' in response.text
-    assert 'id="crawl-proxy"' in response.text
-    assert 'id="proxy-form"' in response.text
+    assert 'id="crawl-proxy-url"' in response.text
     assert 'id="archive-search-form"' in response.text
     assert 'id="table-browser-form"' in response.text
     assert 'id="render-frame"' in response.text
@@ -44,13 +42,11 @@ def test_static_app_script_is_served_and_targets_operational_apis() -> None:
     assert "/api/captures/execute" in response.text
     assert "/api/frontier/run-next" in response.text
     assert "/api/generated-scripts" in response.text
-    assert "/api/proxies" in response.text
     assert "/api/search" in response.text
     assert "/api/tables" in response.text
     assert "/api/replay/" in response.text
     assert "crawl-form" in response.text
-    assert "crawl-proxy" in response.text
-    assert "proxy-form" in response.text
+    assert "crawl-proxy-url" in response.text
     assert "archive-search-form" in response.text
     assert "table-browser-form" in response.text
     assert "render-frame" in response.text
