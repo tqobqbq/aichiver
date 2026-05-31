@@ -120,13 +120,21 @@ trial 包的 restricted subprocess runtime，负责：
 
 后续 frontier 增强时，这一目录的评分信号可能扩展为 frontier decision scorer。
 
-### `src/webarchiver/graph/`
+### `src/webarchiver/candidate_discovery/`
 
-Topic frontier 的 link graph 构件：
+Topic frontier 的候选发现、过滤、评分和在线学习热路径：
 
-- `topic_link_edges.py` — compact edge stream, graph feature snapshot, host/domain graph profiles
+- `config.py` — URL hard-filter policy loader，配置落在 `config/url-filter-policy.json`
+- `hard_filters.py` — URL normalize、asset/auth/search/trap 等硬过滤
+- `frontier_gate.py` — domain status 和 cached robots policy admission
+- `rule_scorer.py` — 主题相关分、发现分和成本惩罚
+- `features.py` — hashed sparse feature vector
+- `online_model.py` — Hashed logistic/FTRL expected-reward model
+- `exploration.py` — Structural Thompson 和 risk-aware epsilon/probe sampling
+- `pending.py` — 进程内 pending probe feature cache
+- `pipeline.py` — baseline 抽链到 `urls` / `topic_frontier_states` 的 admission pipeline
 
-它属于 pillar-2 的 topic frontier learning 边界，不应作为根级 helper 扩散。
+这里不维护 source-target link graph；候选 URL 是否进入 frontier 由 admission pipeline 直接决定。
 
 ### `src/webarchiver/capture/`、`src/webarchiver/parsing/`、`src/webarchiver/storage/`
 

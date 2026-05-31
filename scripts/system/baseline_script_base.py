@@ -1,19 +1,14 @@
 from __future__ import annotations
 
-from urllib.parse import urljoin, urlsplit
-
-from selectolax.parser import HTMLParser
-
 from webarchiver.capture.base import CaptureResult
 from webarchiver.db.enums import CaptureStatus, TopicTermStatus, TriggerType
 from webarchiver.db.codebooks import content_type_codes
 from webarchiver.db.models import GetCapture, TopicFrontierState, TopicScorerVersion, TopicTermCandidate, Url
 from webarchiver.db.session import SessionLocal
-from webarchiver.parsing.links import extract_links
+from webarchiver.candidate_discovery.pipeline import DiscoveredUrlIngestor
 from webarchiver.replay.render_context import RenderContext, render_context_message
 from webarchiver.replay.render_interpretation import build_render_context
-from webarchiver.scoring.link_features import compute_features
-from webarchiver.scoring.topic_link_scorer import TOPIC_LINK_SCORER_VERSION, TopicLinkScore, TopicScorerParameters, score_topic_link_with_parameters
+from webarchiver.scoring.topic_link_scorer import TOPIC_LINK_SCORER_VERSION, TopicScorerParameters
 from webarchiver.scoring.topic_scorer_versions import DEFAULT_TOPIC_SCORER_PARAMETERS, scorer_parameters_from_json
 from webarchiver.script_runtime.context import ScriptContext
 from webarchiver.settings import get_settings
@@ -81,6 +76,9 @@ def ensure_topic_frontier_state(
 
 class BaselineCrawlerScript:
     script_tables = ["baseline_records"]
+
+    def _discovered_url_ingestor(self) -> DiscoveredUrlIngestor:
+        return DiscoveredUrlIngestor(ensure_frontier_state_fn=ensure_topic_frontier_state)
 
     def simulate_schema(self, script_id: int) -> dict:
         _ = script_id
@@ -219,92 +217,16 @@ class BaselineCrawlerScript:
         topic_profile = self._load_topic_profile_or_none(getattr(ctx, "db", None))
         scorer_parameters = self._active_topic_scorer_parameters(getattr(ctx, "db", None))
         source_page_score = self._source_page_topic_score(getattr(ctx, "db", None), source_url)
-        source_url_id = self._url_id_for_original_url(getattr(ctx, "db", None), source_url)
-        topic_scores_by_url: dict[str, TopicLinkScore] = {}
-        link_context_by_url: dict[str, dict[str, str | None]] = {}
-        topic_link_edges: list[tuple[object, TopicLinkScore | None]] = []
-        for link in extract_links(source_url, html):
-            parsed = urlsplit(link.target_url)
-            if parsed.scheme not in {"http", "https"} or parsed.fragment:
-                continue
-            link_context_by_url.setdefault(
-                link.target_url,
-                {
-                    "anchor_text": link.anchor_text,
-                    "surrounding_text": link.surrounding_text,
-                    "dom_region": link.dom_region,
-                    "rel": link.rel,
-                },
-            )
-            topic_score = self._score_extracted_topic_link(
-                topic_profile,
-                link,
-                source_page_score=source_page_score,
-                scorer_parameters=scorer_parameters,
-            )
-            if topic_score is not None:
-                current = topic_scores_by_url.get(link.target_url)
-                if current is None or topic_score.hit_score > current.hit_score:
-                    topic_scores_by_url[link.target_url] = topic_score
-                topic_link_edges.append((link, topic_score))
-        tree = HTMLParser(html)
-        discovered: list[dict[str, object]] = []
-        seen: set[str] = set()
-        for selector, attr in (("a[href]", "href"), ("img[src]", "src"), ("script[src]", "src"), ("link[href]", "href"), ("iframe[src]", "src")):
-            for node in tree.css(selector):
-                value = node.attributes.get(attr)
-                if not value:
-                    continue
-                absolute_url = urljoin(source_url, value)
-                absolute_parts = urlsplit(absolute_url)
-                if absolute_parts.scheme not in {"http", "https"} or absolute_parts.fragment:
-                    continue
-                if absolute_url in seen:
-                    continue
-                seen.add(absolute_url)
-                item: dict[str, object] = {
-                    "url": absolute_url,
-                    "source_attr": attr,
-                    "source_selector": selector,
-                    "suggested_priority": self.discovered_priority(attr, absolute_url),
-                    "reason": f"discovered_{attr}",
-                }
-                topic_score = topic_scores_by_url.get(absolute_url)
-                topic_evidence = self._topic_score_json(topic_score, scorer_version=scorer_parameters.version)
-                if topic_evidence is not None and topic_score is not None and topic_score.hit_score > 0:
-                    link_context = link_context_by_url.get(absolute_url)
-                    if link_context is not None:
-                        item["link_context"] = link_context
-                    item["topic_evidence"] = topic_evidence
-                discovered.append(item)
-        url_ids_by_url: dict[str, int] = {}
-        for item in discovered[:500]:
-            url_row = ctx.ingest_discovered_url(str(item["url"]), method_name="get")
-            url_id = getattr(url_row, "id", None)
-            if url_id is not None:
-                url_ids_by_url[str(item["url"])] = url_id
-                topic_score = topic_scores_by_url.get(str(item["url"]))
-                ensure_topic_frontier_state(
-                    db=getattr(ctx, "db", None),
-                    url_id=url_id,
-                    discovered_at=None,
-                    discovery_depth=1,
-                    discovery_source_capture_kind="get",
-                    discovery_source_capture_id=capture_id,
-                    priority_score=topic_score.hit_score if topic_score is not None else 0,
-                    topic_score=topic_score.hit_score if topic_score is not None else 0,
-                    uncertainty_score=topic_score.uncertainty_score if topic_score is not None else 100,
-                    score_breakdown_json=topic_score.breakdown if topic_score is not None else None,
-                    feature_log_json=topic_score.feature_log if topic_score is not None else None,
-                )
-        if hasattr(ctx, "record_topic_link_edge"):
-            for link, topic_score in topic_link_edges:
-                ctx.record_topic_link_edge(
-                    source_url_id=source_url_id,
-                    target_url_id=url_ids_by_url.get(link.target_url),
-                    score_json=self._topic_score_json(topic_score, scorer_version=scorer_parameters.version),
-                )
-        return discovered
+        result = self._discovered_url_ingestor().ingest_html_links(
+            ctx,
+            capture_id=capture_id,
+            source_url=source_url,
+            html=html,
+            topic_profile=topic_profile,
+            scorer_parameters=scorer_parameters,
+            source_page_score=source_page_score,
+        )
+        return result.discovered
 
     def _load_topic_profile_or_none(self, db=None) -> TopicProfile | None:
         try:
@@ -381,26 +303,6 @@ class BaselineCrawlerScript:
         except (TypeError, ValueError):
             return None
 
-    def _score_extracted_topic_link(
-        self,
-        profile: TopicProfile | None,
-        link,
-        *,
-        source_page_score: int = 0,
-        scorer_parameters: TopicScorerParameters = DEFAULT_TOPIC_SCORER_PARAMETERS,
-    ) -> TopicLinkScore | None:
-        if profile is None:
-            return None
-        features = compute_features(
-            source_url=link.source_url,
-            target_url=link.target_url,
-            anchor_text=link.anchor_text,
-            surrounding_text=link.surrounding_text,
-            dom_region=link.dom_region,
-            source_page_score=source_page_score,
-        )
-        return score_topic_link_with_parameters(profile, features, scorer_parameters)
-
     def _active_topic_scorer_parameters(self, db) -> TopicScorerParameters:
         if db is None or not hasattr(db, "query"):
             return DEFAULT_TOPIC_SCORER_PARAMETERS
@@ -426,54 +328,15 @@ class BaselineCrawlerScript:
             }
         )
 
-    def _topic_score_json(self, score: TopicLinkScore | None, *, scorer_version: str = TOPIC_LINK_SCORER_VERSION) -> dict | None:
-        if score is None:
-            return None
-        return {
-            "scorer_version": scorer_version,
-            "hit_score": score.hit_score,
-            "uncertainty_score": score.uncertainty_score,
-            "breakdown": score.breakdown,
-            "feature_log": score.feature_log,
-        }
-
     def _record_network_discovered_urls(self, ctx: ScriptContext, capture_result, *, source_capture_id: int | None = None) -> list[dict[str, object]]:
         metadata = getattr(capture_result, "metadata", None)
         raw_urls = metadata.get("route_discovered_urls", []) if isinstance(metadata, dict) else []
-        discovered: list[dict[str, object]] = []
-        seen: set[str] = set()
-        for raw_url in raw_urls:
-            if not isinstance(raw_url, str) or not raw_url:
-                continue
-            parts = urlsplit(raw_url)
-            if parts.scheme not in {"http", "https"} or parts.fragment:
-                continue
-            if raw_url in seen:
-                continue
-            seen.add(raw_url)
-            discovered.append(
-                {
-                    "url": raw_url,
-                    "source_attr": "network",
-                    "source_selector": "playwright",
-                    "suggested_priority": 35,
-                    "reason": "network_route_as_crawl",
-                }
-            )
-        for item in discovered[:500]:
-            url = str(item["url"])
-            url_row = ctx.ingest_discovered_url(url, method_name="get")
-            url_id = getattr(url_row, "id", None)
-            if url_id is not None:
-                ensure_topic_frontier_state(
-                    db=getattr(ctx, "db", None),
-                    url_id=url_id,
-                    discovered_at=None,
-                    discovery_depth=1,
-                    discovery_source_capture_kind="get",
-                    discovery_source_capture_id=source_capture_id,
-                )
-        return discovered
+        result = self._discovered_url_ingestor().ingest_network_urls(
+            ctx,
+            raw_urls=raw_urls,
+            source_capture_id=source_capture_id,
+        )
+        return result.discovered
 
 
 def _capture_content_type_code(db, content_type: str | None) -> int | None:

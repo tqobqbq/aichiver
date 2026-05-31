@@ -311,26 +311,6 @@ class TopicPageLabelRecord(CreatedOnlyMixin, Base):
     evidence_json: Mapped[dict | None] = mapped_column(JSONB, nullable=True)
 
 
-class TopicLinkEdge(TimestampMixin, Base):
-    __tablename__ = "topic_link_edges"
-    __table_args__ = (
-        UniqueConstraint("source_url_id", "target_url_id", name="uq_topic_link_edges_source_target"),
-        Index("ix_topic_link_edges_source", "source_url_id"),
-        Index("ix_topic_link_edges_target", "target_url_id"),
-        Index("ix_topic_link_edges_target_score", "target_url_id", "max_topic_score"),
-    )
-
-    id: Mapped[int] = mapped_column(primary_key=True)
-    source_url_id: Mapped[int] = mapped_column(ForeignKey("urls.id"), nullable=False)
-    target_url_id: Mapped[int] = mapped_column(ForeignKey("urls.id"), nullable=False)
-    observation_count: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
-    first_observed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
-    last_observed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
-    last_topic_score: Mapped[int | None] = mapped_column(Integer, nullable=True)
-    max_topic_score: Mapped[int | None] = mapped_column(Integer, nullable=True)
-    last_scorer_version: Mapped[str | None] = mapped_column(String(120), nullable=True)
-
-
 class TopicTermCandidate(CreatedOnlyMixin, Base):
     __tablename__ = "topic_term_candidates"
 

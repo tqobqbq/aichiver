@@ -7,6 +7,7 @@ from unittest.mock import MagicMock, patch
 
 from webarchiver.application.frontier import FrontierRunner, RuntimeFrontierItem
 from webarchiver.application.script_execution import ScriptExecutionResult, TrialBlockedResult
+from webarchiver.candidate_discovery.pending import PENDING_PROBES
 from webarchiver.db.models import ApexDomain, FullDomain, TopicFrontierState, Url
 from webarchiver.scheduler.path_heuristics import PathHeuristicHints
 
@@ -86,6 +87,34 @@ def test_run_next_executes_selected_runtime_queue_item_and_indexes_replay_captur
     assert result["frontier_decision_audit"]["decision_kind"] == "runtime_queue_run_next"
     assert db.committed is True
     replay_index.assert_called_once_with(db, capture_kind="get", capture_id=55)
+
+
+def test_run_next_trains_pending_probe_and_removes_feature_snapshot() -> None:
+    db = _Db()
+    item = _runtime_item(frontier_id=777)
+    runner = FrontierRunner(script_execution=MagicMock())
+    runner.next_runtime_frontier_item = MagicMock(  # type: ignore[method-assign]
+        return_value=(item, [item], {"profile": "runtime-frontier-queue-selection-v1", "durable": False})
+    )
+    runner._ensure_runtime_frontier_state = MagicMock(return_value=item.frontier_state)  # type: ignore[method-assign]
+    runner.script_execution.execute_url.return_value = ScriptExecutionResult(
+        script_path="/tmp/script.py",
+        capture_id=56,
+        capture_kind="get",
+        script_id=6,
+        result={
+            "saved_information_summary": {"saved_information_count": 1},
+            "capture_result_summary": {"discovered_count": 5},
+        },
+    )
+    PENDING_PROBES.put(item.url.id, apex_domain_id=item.apex_domain.id, x={101: 1.0})
+
+    with patch("webarchiver.application.frontier.upsert_replay_urlkey_capture_index"):
+        result = runner.run_next(db)
+
+    assert result["candidate_learning"]["trained"] is True
+    assert result["candidate_learning"]["reward"] > 0
+    assert PENDING_PROBES.pop(item.url.id) is None
 
 
 def test_run_next_trial_blocked_stays_in_memory_without_blocked_url_row() -> None:

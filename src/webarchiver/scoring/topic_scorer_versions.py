@@ -18,7 +18,6 @@ DEFAULT_TOPIC_SCORER_PARAMETERS = TopicScorerParameters(
         "negative_term_penalty": -35,
         "source_page_bonus_cap": 15,
         "trap_penalty": 0,
-        "graph_inlink_bonus_cap": 0,
     },
     thresholds={
         "strong": 70,

@@ -1,8 +1,9 @@
 from __future__ import annotations
 
-from collections import Counter, deque
+from collections import Counter
 from dataclasses import dataclass
 from datetime import UTC, datetime
+import heapq
 from threading import RLock
 from time import perf_counter
 from typing import Any, Callable
@@ -17,6 +18,8 @@ from webarchiver.application import frontier_projection_policy
 from webarchiver.application import frontier_projection_summary
 from webarchiver.application import frontier_robots_policy
 from webarchiver.application import frontier_run_policy_evidence
+from webarchiver.candidate_discovery.online_model import update_expected_reward
+from webarchiver.candidate_discovery.pending import PENDING_PROBES
 from webarchiver.application.frontier_evidence import FrontierDecisionEvidence
 from webarchiver.application.script_execution import (
     ScriptExecutionResult,
@@ -125,7 +128,7 @@ class FrontierRunner:
         self._monotonic = monotonic_fn
         self._runtime_queue_batch_size = runtime_queue_batch_size
         self._runtime_queue_refill_threshold = min(refill_threshold, runtime_queue_batch_size - 1)
-        self._runtime_frontier_queue: deque[int] = deque()
+        self._runtime_frontier_queue: list[tuple[tuple[int, ...], int]] = []
         self._runtime_frontier_queue_seen: set[int] = set()
         self._runtime_frontier_inflight: set[int] = set()
         self._runtime_frontier_queue_after_url_id: int | None = None
@@ -143,7 +146,7 @@ class FrontierRunner:
                 "batch_size": self._runtime_queue_batch_size,
                 "refill_threshold": self._runtime_queue_refill_threshold,
                 "after_url_id": self._runtime_frontier_queue_after_url_id,
-                "ordering": "url_id_keyset_batches",
+                "ordering": "priority_heap_from_url_id_keyset_batches",
                 "durable": False,
             }
 
@@ -362,7 +365,7 @@ class FrontierRunner:
                         refill_reports=refill_reports,
                     )
                     return None, [], report
-                frontier_id = self._runtime_frontier_queue.popleft()
+                _sort_key, frontier_id = heapq.heappop(self._runtime_frontier_queue)
                 self._runtime_frontier_queue_seen.discard(frontier_id)
                 self._runtime_frontier_inflight.add(frontier_id)
 
@@ -402,7 +405,7 @@ class FrontierRunner:
         snapshot_limit = frontier_decision_audit.candidate_snapshot_limit(self._runtime_frontier_strategy)
         queue_limit = max(0, snapshot_limit - 1)
         with self._runtime_frontier_queue_lock:
-            queue_ids = list(self._runtime_frontier_queue)[:queue_limit]
+            queue_ids = [frontier_id for _sort_key, frontier_id in sorted(self._runtime_frontier_queue)[:queue_limit]]
         queue_items = [
             item
             for item in self._frontier_items_for_url_ids(db, queue_ids, include_suppressed=False)
@@ -484,7 +487,11 @@ class FrontierRunner:
                 if frontier_id in self._runtime_frontier_queue_seen or frontier_id in self._runtime_frontier_inflight:
                     skipped_duplicate += 1
                     continue
-                self._runtime_frontier_queue.append(frontier_id)
+                sort_key = frontier_projection_policy.projection_sort_key(
+                    item,
+                    ranking_factors=self._runtime_frontier_strategy.ranking_factors,
+                )
+                heapq.heappush(self._runtime_frontier_queue, (sort_key, frontier_id))
                 self._runtime_frontier_queue_seen.add(frontier_id)
                 appended_count += 1
 
@@ -492,7 +499,7 @@ class FrontierRunner:
             "profile": "runtime-frontier-queue-refill-v1",
             "source": "runtime_frontier_projection",
             "queue_storage": "process_local_memory",
-            "ordering": "url_id_keyset_batches",
+            "ordering": "priority_heap_from_url_id_keyset_batches",
             "batch_size": self._runtime_queue_batch_size,
             "target_size": min_size,
             "queue_size_before": queue_size_before,
@@ -803,6 +810,7 @@ class FrontierRunner:
         now: datetime,
         projected: list[RuntimeFrontierItem],
     ) -> None:
+        PENDING_PROBES.discard(item.url.id)
         item.url.consecutive_failures = (item.url.consecutive_failures or 0) + 1
         item.url.last_error_kind = error_kind
         if frontier_state is not None:
@@ -823,6 +831,14 @@ class FrontierRunner:
         now: datetime,
         execution_latency_ms: int,
     ) -> None:
+        pending_probe = PENDING_PROBES.pop(item.url.id)
+        if pending_probe is not None:
+            payload["candidate_learning"] = {
+                "profile": "in-memory-immediate-probe-learning-v1",
+                "trained": True,
+                "reward": _candidate_learning_reward(payload),
+            }
+            update_expected_reward(pending_probe.x, float(payload["candidate_learning"]["reward"]))
         item.url.last_success_at = now
         capture_id = payload.get("capture_id")
         item.url.last_capture_id = int(capture_id) if isinstance(capture_id, int) and not isinstance(capture_id, bool) else None
@@ -1072,3 +1088,21 @@ def _int_or_default(value: object, default: int) -> int:
         return int(value)
     except (TypeError, ValueError):
         return default
+
+
+def _candidate_learning_reward(payload: dict[str, object]) -> float:
+    reward = 0.0
+    status = str(payload.get("status") or "")
+    if status in {"captured", "trial_captured"}:
+        reward += 0.2
+    saved_summary = payload.get("saved_information_summary")
+    if isinstance(saved_summary, dict):
+        saved_count = _int_or_default(saved_summary.get("saved_information_count"), 0)
+        if saved_count > 0:
+            reward += 0.6
+    capture_summary = payload.get("capture_result_summary")
+    if isinstance(capture_summary, dict):
+        discovered_count = _int_or_default(capture_summary.get("discovered_count"), 0)
+        if discovered_count > 0:
+            reward += min(0.2, discovered_count / 100.0)
+    return max(0.0, min(1.0, reward))

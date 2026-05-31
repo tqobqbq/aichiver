@@ -51,19 +51,8 @@ class _RecordingContext:
         self.created.append((url, method_name))
         return SimpleNamespace(id=len(self.created))
 
-    def record_topic_link_edge(
-        self,
-        *,
-        source_url_id: int | None = None,
-        target_url_id: int | None = None,
-        score_json: dict | None = None,
-    ):
-        return SimpleNamespace(
-            source_url_id=source_url_id,
-            target_url_id=target_url_id,
-            score_json=score_json,
-        )
-
+    def get_or_create_apex_domain(self, url: str):
+        return SimpleNamespace(id=1, status="active")
 
 class _RowsQuery:
     def __init__(self, rows: list[object]) -> None:
@@ -146,26 +135,9 @@ def test_record_discovered_urls_routes_candidates_through_shared_ingest_path() -
         """,
     )
 
-    assert discovered == [
-        {
-            "url": "https://example.com/about",
-            "source_attr": "href",
-            "source_selector": "a[href]",
-            "suggested_priority": 50,
-            "reason": "discovered_href",
-        },
-        {
-            "url": "https://cdn.example.com/logo.png",
-            "source_attr": "src",
-            "source_selector": "img[src]",
-            "suggested_priority": 25,
-            "reason": "discovered_src",
-        },
-    ]
-    assert ctx.ingested == [
-        ("https://example.com/about", "get"),
-        ("https://cdn.example.com/logo.png", "get"),
-    ]
+    assert [item["url"] for item in discovered] == ["https://example.com/about"]
+    assert discovered[0]["decision"] == "accepted"
+    assert ctx.ingested == [("https://example.com/about", "get")]
     assert ctx.created == []
     assert ctx.db.add_calls == []
 
@@ -210,15 +182,8 @@ def test_record_discovered_urls_deduplicates_before_ingest() -> None:
         """,
     )
 
-    assert discovered == [
-        {
-            "url": "https://example.com/same",
-            "source_attr": "href",
-            "source_selector": "a[href]",
-            "suggested_priority": 50,
-            "reason": "discovered_href",
-        }
-    ]
+    assert [item["url"] for item in discovered] == ["https://example.com/same"]
+    assert discovered[0]["decision"] == "accepted"
     assert ctx.ingested == [("https://example.com/same", "get")]
     assert ctx.created == []
     assert ctx.db.add_calls == []
@@ -241,31 +206,10 @@ def test_record_discovered_urls_skips_empty_html() -> None:
     assert ctx.created == []
     assert ctx.db.add_calls == []
 
-
-def test_record_discovered_urls_records_topic_link_edges() -> None:
+def test_record_discovered_urls_scores_topic_evidence_for_frontier_state() -> None:
     module = _load_baseline_module()
     script = module.BaselineCrawlerScript()
     ctx = _RecordingContext()
-    ctx.record_topic_link_edge = Mock()
-
-    script._record_discovered_urls(
-        ctx,
-        capture_id=17,
-        source_url="https://example.com/start",
-        html='<html><body><main><a href="/topic/maria-sama">マリみて</a></main></body></html>',
-    )
-
-    ctx.record_topic_link_edge.assert_called_once()
-    kwargs = ctx.record_topic_link_edge.call_args.kwargs
-    assert kwargs["source_url_id"] is None
-    assert kwargs["target_url_id"] == 1
-
-
-def test_record_discovered_urls_scores_topic_evidence_for_frontier_state_and_edge() -> None:
-    module = _load_baseline_module()
-    script = module.BaselineCrawlerScript()
-    ctx = _RecordingContext()
-    ctx.record_topic_link_edge = Mock()
     module.ensure_topic_frontier_state = Mock()
     module.load_topic_profile = Mock(
         return_value=TopicProfile(
@@ -290,41 +234,25 @@ def test_record_discovered_urls_scores_topic_evidence_for_frontier_state_and_edg
         """,
     )
 
-    edge_score = ctx.record_topic_link_edge.call_args.kwargs["score_json"]
-    assert edge_score["scorer_version"] == "topic-link-rule-v1"
-    assert edge_score["hit_score"] == 85
-    assert edge_score["uncertainty_score"] == 15
-    assert edge_score["breakdown"]["anchor_match"] == 40
-    assert edge_score["breakdown"]["surrounding_text_match"] == 25
-    assert edge_score["breakdown"]["approved_term_match"] == 10
-    assert edge_score["breakdown"]["main_region_bonus"] == 10
-    assert edge_score["feature_log"] == {
-        "same_domain": True,
-        "likely_content_path": True,
-        "looks_like_trap": False,
-        "dom_region": "main",
-        "source_page_score": 0,
-        "matched_signals": [
-            "anchor_match",
-            "surrounding_text_match",
-            "approved_term_match",
-            "main_region_bonus",
-        ],
-    }
-
     frontier_kwargs = module.ensure_topic_frontier_state.call_args.kwargs
-    assert frontier_kwargs["priority_score"] == 85
     assert frontier_kwargs["topic_score"] == 85
     assert frontier_kwargs["uncertainty_score"] == 15
-    assert frontier_kwargs["score_breakdown_json"] == edge_score["breakdown"]
-    assert frontier_kwargs["feature_log_json"] == edge_score["feature_log"]
+    assert frontier_kwargs["score_breakdown_json"]["anchor_match"] == 40
+    assert frontier_kwargs["score_breakdown_json"]["surrounding_text_match"] == 25
+    assert frontier_kwargs["score_breakdown_json"]["approved_term_match"] == 10
+    assert frontier_kwargs["score_breakdown_json"]["main_region_bonus"] == 10
+    assert frontier_kwargs["feature_log_json"]["matched_signals"] == [
+        "anchor_match",
+        "surrounding_text_match",
+        "approved_term_match",
+        "main_region_bonus",
+    ]
 
 
 def test_record_discovered_urls_applies_boilerplate_region_penalty_to_topic_evidence() -> None:
     module = _load_baseline_module()
     script = module.BaselineCrawlerScript()
     ctx = _RecordingContext()
-    ctx.record_topic_link_edge = Mock()
     module.ensure_topic_frontier_state = Mock()
     module.load_topic_profile = Mock(
         return_value=TopicProfile(
@@ -351,19 +279,14 @@ def test_record_discovered_urls_applies_boilerplate_region_penalty_to_topic_evid
         """,
     )
 
-    edge_score = ctx.record_topic_link_edge.call_args.kwargs["score_json"]
-    assert edge_score["hit_score"] == 50
-    assert edge_score["breakdown"]["anchor_match"] == 40
-    assert edge_score["breakdown"]["surrounding_text_match"] == 25
-    assert edge_score["breakdown"]["boilerplate_region_penalty"] == -15
-
     frontier_kwargs = module.ensure_topic_frontier_state.call_args.kwargs
-    assert frontier_kwargs["priority_score"] == 50
     assert frontier_kwargs["topic_score"] == 50
-    assert frontier_kwargs["score_breakdown_json"] == edge_score["breakdown"]
+    assert frontier_kwargs["score_breakdown_json"]["anchor_match"] == 40
+    assert frontier_kwargs["score_breakdown_json"]["surrounding_text_match"] == 25
+    assert frontier_kwargs["score_breakdown_json"]["boilerplate_region_penalty"] == -15
 
 
-def test_record_discovered_urls_uses_active_topic_scorer_version_for_edge_scores() -> None:
+def test_record_discovered_urls_uses_active_topic_scorer_version_for_frontier_scores() -> None:
     module = _load_baseline_module()
     script = module.BaselineCrawlerScript()
     ctx = _RecordingContext()
@@ -386,7 +309,6 @@ def test_record_discovered_urls_uses_active_topic_scorer_version_for_edge_scores
             thresholds_json={"strong": 70, "weak": 35, "irrelevant": 20},
         )
     )
-    ctx.record_topic_link_edge = Mock()
     module.ensure_topic_frontier_state = Mock()
     module.load_topic_profile = Mock(
         return_value=TopicProfile(
@@ -407,11 +329,10 @@ def test_record_discovered_urls_uses_active_topic_scorer_version_for_edge_scores
         html='<html><body><main><a href="/topic/maria-sama">マリみて</a></main></body></html>',
     )
 
-    edge_score = ctx.record_topic_link_edge.call_args.kwargs["score_json"]
-    assert edge_score["scorer_version"] == "topic-link-rule-v1-learned-7"
-    assert edge_score["hit_score"] == 65
-    assert edge_score["breakdown"]["anchor_match"] == 60
-    assert edge_score["breakdown"]["surrounding_text_match"] == 5
+    frontier_kwargs = module.ensure_topic_frontier_state.call_args.kwargs
+    assert frontier_kwargs["topic_score"] == 65
+    assert frontier_kwargs["score_breakdown_json"]["anchor_match"] == 60
+    assert frontier_kwargs["score_breakdown_json"]["surrounding_text_match"] == 5
 
 
 def test_record_discovered_urls_scores_database_approved_terms_as_active_topic_terms() -> None:
@@ -428,7 +349,6 @@ def test_record_discovered_urls_scores_database_approved_terms_as_active_topic_t
             )
         ]
     )
-    ctx.record_topic_link_edge = Mock()
     module.ensure_topic_frontier_state = Mock()
     module.load_topic_profile = Mock(
         return_value=TopicProfile(
@@ -449,12 +369,12 @@ def test_record_discovered_urls_scores_database_approved_terms_as_active_topic_t
         html='<html><body><main><a href="/character/yumi">福沢祐巳</a></main></body></html>',
     )
 
-    edge_score = ctx.record_topic_link_edge.call_args.kwargs["score_json"]
-    assert edge_score["hit_score"] == 85
-    assert edge_score["breakdown"]["anchor_match"] == 40
-    assert edge_score["breakdown"]["surrounding_text_match"] == 25
-    assert edge_score["breakdown"]["approved_term_match"] == 10
-    assert edge_score["breakdown"]["main_region_bonus"] == 10
+    frontier_kwargs = module.ensure_topic_frontier_state.call_args.kwargs
+    assert frontier_kwargs["topic_score"] == 85
+    assert frontier_kwargs["score_breakdown_json"]["anchor_match"] == 40
+    assert frontier_kwargs["score_breakdown_json"]["surrounding_text_match"] == 25
+    assert frontier_kwargs["score_breakdown_json"]["approved_term_match"] == 10
+    assert frontier_kwargs["score_breakdown_json"]["main_region_bonus"] == 10
 
 
 def test_record_discovered_urls_scores_source_page_topic_strength() -> None:
@@ -480,7 +400,6 @@ def test_record_discovered_urls_scores_source_page_topic_strength() -> None:
             uncertainty_score=20,
         ),
     )
-    ctx.record_topic_link_edge = Mock()
     module.ensure_topic_frontier_state = Mock()
     module.load_topic_profile = Mock(
         return_value=TopicProfile(
@@ -501,35 +420,15 @@ def test_record_discovered_urls_scores_source_page_topic_strength() -> None:
         html='<html><body><main><a href="/plain-destination">Details</a></main></body></html>',
     )
 
-    edge_score = ctx.record_topic_link_edge.call_args.kwargs["score_json"]
-    assert edge_score["breakdown"]["source_page_bonus"] == 8
-    assert edge_score["hit_score"] == 18
+    frontier_kwargs = module.ensure_topic_frontier_state.call_args.kwargs
+    assert frontier_kwargs["score_breakdown_json"]["source_page_bonus"] == 8
+    assert frontier_kwargs["topic_score"] == 18
 
 
-def test_record_discovered_urls_records_edge_url_ids_for_term_mining() -> None:
+def test_record_discovered_urls_records_source_summary() -> None:
     module = _load_baseline_module()
     script = module.BaselineCrawlerScript()
     ctx = _RecordingContext()
-    source_url = Url(
-        id=42,
-        full_domain_id=1,
-        scheme_code=1,
-        method_code=1,
-        path="/source",
-        original_url="https://example.com/source",
-    )
-    ctx.db = _SourcePageScoreDb(
-        source_url=source_url,
-        source_state=TopicFrontierState(
-            id=9,
-            url_id=source_url.id,
-            crawl_status="queued",
-            priority_score=0,
-            topic_score=0,
-            uncertainty_score=100,
-        ),
-    )
-    ctx.record_topic_link_edge = Mock()
     module.ensure_topic_frontier_state = Mock()
     module.load_topic_profile = Mock(
         return_value=TopicProfile(
@@ -550,10 +449,7 @@ def test_record_discovered_urls_records_edge_url_ids_for_term_mining() -> None:
         html='<html><body><main><a href="/target">福沢祐巳</a></main></body></html>',
     )
 
-    kwargs = ctx.record_topic_link_edge.call_args.kwargs
-    assert kwargs["source_url_id"] == 42
-    assert kwargs["target_url_id"] == 1
-
+    assert module.ensure_topic_frontier_state.call_args.kwargs["url_id"] == 1
 
 def test_record_network_discovered_urls_initializes_topic_frontier_state_for_ingested_urls() -> None:
     from webarchiver.capture.base import CaptureResult
@@ -565,7 +461,7 @@ def test_record_network_discovered_urls_initializes_topic_frontier_state_for_ing
     capture_result = CaptureResult(
         request_url="https://example.com/",
         final_url="https://example.com/",
-        metadata={"route_discovered_urls": ["https://cdn.example.com/app.js"]},
+        metadata={"route_discovered_urls": ["https://cdn.example.com/page"]},
     )
 
     script._record_network_discovered_urls(ctx, capture_result, source_capture_id=7)

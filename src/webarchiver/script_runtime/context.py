@@ -5,7 +5,6 @@ from dataclasses import dataclass
 from sqlalchemy.orm import Session
 
 from webarchiver.db.models import CrawlerScript
-from webarchiver.graph.topic_link_edges import record_topic_link_edge
 from webarchiver.script_runtime.helpers import (
     can_enable_real_ddl,
     get_script_trial_summary,
@@ -68,20 +67,6 @@ class ScriptContext:
 
     def ingest_discovered_url(self, url: str, method_name: str = "get"):
         return ingest_discovered_url(self.db, url, method_name)
-
-    def record_topic_link_edge(
-        self,
-        *,
-        source_url_id: int | None = None,
-        target_url_id: int | None = None,
-        score_json: dict | None = None,
-    ):
-        return record_topic_link_edge(
-            self.db,
-            source_url_id=source_url_id,
-            target_url_id=target_url_id,
-            score_json=score_json,
-        )
 
     def store_artifact(self, data: bytes, content_type: str | None):
         return store_artifact(self.db, data, content_type)

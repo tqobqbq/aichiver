@@ -4,7 +4,7 @@ import xxhash
 
 import webarchiver.script_runtime.context as script_context_module
 import webarchiver.storage.shared as shared_storage_module
-from webarchiver.db.models import Artifact, TopicLinkEdge
+from webarchiver.db.models import Artifact
 from webarchiver.script_runtime.context import ScriptContext
 
 
@@ -85,32 +85,6 @@ def test_store_artifact_reuses_existing_content_addressed_payload_without_storag
 
     assert row is existing
     storage.put_bytes.assert_not_called()
-
-
-def test_script_context_records_compact_topic_link_edge_for_url_ids() -> None:
-    db = _FakeDb({TopicLinkEdge: []})
-    ctx = ScriptContext(db=db, script_id=7)
-
-    ctx.record_topic_link_edge(source_url_id=1, target_url_id=2, score_json={"hit_score": 80, "scorer_version": "v1"})
-    ctx.record_topic_link_edge(source_url_id=1, target_url_id=2, score_json={"hit_score": 40, "scorer_version": "v2"})
-
-    edges = db._rows_by_model[TopicLinkEdge]
-    assert len(edges) == 1
-    assert edges[0].source_url_id == 1
-    assert edges[0].target_url_id == 2
-    assert edges[0].observation_count == 2
-    assert edges[0].last_topic_score == 40
-    assert edges[0].max_topic_score == 80
-    assert edges[0].last_scorer_version == "v2"
-    assert db.flush_calls == 2
-
-
-def test_script_context_does_not_create_topic_link_edge_without_both_url_ids() -> None:
-    db = _FakeDb({TopicLinkEdge: []})
-    ctx = ScriptContext(db=db, script_id=7)
-
-    assert ctx.record_topic_link_edge(source_url_id=None, target_url_id=2, score_json={"hit_score": 80}) is None
-    assert db._rows_by_model[TopicLinkEdge] == []
 
 
 class _FakeQuery:

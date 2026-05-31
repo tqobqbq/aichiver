@@ -23,7 +23,6 @@ EXPECTED_TABLES = {
     "scheme_codes",
     "script_trials",
     "topic_frontier_states",
-    "topic_link_edges",
     "topic_page_labels",
     "topic_scorer_versions",
     "topic_term_candidates",
@@ -133,20 +132,6 @@ def test_route_package_trial_runs_keep_only_trial_facts() -> None:
         "created_at",
         "updated_at",
     }
-
-
-def test_topic_link_edges_are_compact_without_observation_rows() -> None:
-    table = Base.metadata.tables["topic_link_edges"]
-
-    assert {
-        "source_url_id",
-        "target_url_id",
-        "observation_count",
-        "last_topic_score",
-        "max_topic_score",
-        "last_scorer_version",
-    }.issubset(table.c.keys())
-    assert any(constraint.name == "uq_topic_link_edges_source_target" for constraint in table.constraints)
 
 
 def test_alembic_revision_graph_is_squashed_to_final_schema_head() -> None:

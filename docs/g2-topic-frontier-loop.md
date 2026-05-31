@@ -44,7 +44,7 @@ G2 不再维护持久执行控制表。短期执行选择只存在于当前进�
 - topic frontier scoring state
 - frontier attempts 和内嵌 decision audit
 - captures、artifacts 和 replay URLKEY index
-- compact topic link edges
+- scorer/model state 和 bounded topic feature metadata
 
 这与 `docs/persistence-principles.md` 的原则一致：只有需要复盘、回放、审核或学习的事实落盘；“下一步该谁跑”这类瞬时协调不落盘。
 
@@ -67,5 +67,5 @@ FrontierRunner.run_next(db)
 ## 已知遗留
 
 - robots.txt 抓取与缓存仍需继续补强；当前 policy evidence 可以表达 missing-body 状态。
-- 链接打分仍主要依赖 `topic_link_scorer` 的静态特征；在线学习事件和 scorer 版本已经有持久边界，但训练闭环仍需继续成熟。
+- 候选发现已迁入 `candidate_discovery` pipeline；在线学习目前使用进程内 pending probe features 和轻量 FTRL 更新，模型持久化边界仍需继续收敛。
 - `frontier-loop` 是本机循环入口，不是分布式 worker 集群。

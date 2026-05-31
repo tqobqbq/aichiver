@@ -6,7 +6,6 @@ from sqlalchemy.orm import Session
 from webarchiver.api.deps import db_session
 from webarchiver.api.runtime import topic_learning_service, topic_review_service
 from webarchiver.db.enums import TopicPageLabel, TopicTermStatus
-from webarchiver.graph.topic_link_edges import build_topic_graph_feature_snapshot, build_topic_link_arc_stream
 
 router = APIRouter(prefix="/api/topic-review", tags=["topic-review"])
 
@@ -174,28 +173,3 @@ def activate_scorer_version(
     if row is None:
         raise HTTPException(status_code=404, detail="scorer version not found")
     return row
-
-
-@router.get("/topic-link-arc-stream")
-def topic_link_arc_stream(
-    limit: int = 1000,
-    after_source_url_id: int | None = None,
-    after_target_url_id: int | None = None,
-    db: Session = Depends(db_session),
-) -> dict[str, object]:
-    if (after_source_url_id is None) != (after_target_url_id is None):
-        raise HTTPException(
-            status_code=400,
-            detail="after_source_url_id and after_target_url_id must be provided together",
-        )
-    return build_topic_link_arc_stream(
-        db,
-        limit=limit,
-        after_source_url_id=after_source_url_id,
-        after_target_url_id=after_target_url_id,
-    )
-
-
-@router.get("/topic-graph-feature-snapshot")
-def topic_graph_feature_snapshot(limit: int = 1000, db: Session = Depends(db_session)) -> dict[str, object]:
-    return build_topic_graph_feature_snapshot(db, limit=limit)

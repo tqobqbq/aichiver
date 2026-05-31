@@ -12,7 +12,7 @@
 
 - 保留 codebooks：`scheme_codes`、`request_method_codes`、`content_type_codes`。
 - 保留 replay URLKEY lookup：`replay_urlkey_capture_index`，用于 URL key + capture timestamp 查找。
-- 保留 compact graph：`topic_link_edges` 聚合 source/target edge features，不维护单独 raw link event 表。
+- 不保留发现关系表；主题发现只持久化 `urls`、`topic_frontier_states`、`frontier_attempts` 和 scorer/model state。
 - 保留 route package trial facts，不维护单独 URL parking rows。
 
 ## Runtime-Only Decisions

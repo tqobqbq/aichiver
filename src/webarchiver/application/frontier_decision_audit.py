@@ -31,9 +31,6 @@ def serialize_decision_item(item: Any) -> dict[str, object]:
     scorer_version = getattr(item, "scorer_version", TOPIC_LINK_SCORER_VERSION)
     if scorer_version != TOPIC_LINK_SCORER_VERSION:
         payload["scorer_version"] = scorer_version
-    graph_feature_summary = graph_feature_audit_summary(item)
-    if graph_feature_summary is not None:
-        payload["graph_feature_audit_summary"] = graph_feature_summary
     canonical_key = getattr(item, "canonical_key", None)
     if canonical_key:
         payload["canonical_key"] = canonical_key
@@ -41,34 +38,6 @@ def serialize_decision_item(item: Any) -> dict[str, object]:
     if duplicate_of_frontier_id is not None:
         payload["duplicate_of_frontier_id"] = duplicate_of_frontier_id
     return payload
-
-
-def graph_feature_audit_summary(item: Any) -> dict[str, object] | None:
-    frontier_state = getattr(item, "frontier_state", None)
-    metadata = getattr(frontier_state, "metadata_json", None)
-    if not isinstance(metadata, dict):
-        return None
-    feature_log = metadata.get("topic_feature_log")
-    if not isinstance(feature_log, dict):
-        return None
-    adjustment = feature_log.get("graph_priority_adjustment")
-    if not isinstance(adjustment, dict):
-        return None
-    matched_signals = feature_log.get("matched_signals")
-    return {
-        "profile": "graphx-inspired-frontier-graph-feature-audit-summary-v1",
-        "source": str(adjustment.get("source") or "precomputed_topic_graph_features"),
-        "graph_feature_version": str(feature_log.get("graph_feature_version") or "unknown"),
-        "target_url_id": _int_or_default(adjustment.get("target_url_id"), 0),
-        "in_degree": _int_or_default(adjustment.get("in_degree"), 0),
-        "observation_count": _int_or_default(adjustment.get("observation_count"), 0),
-        "max_topic_score": _int_or_default(adjustment.get("max_topic_score"), 0),
-        "bonus": _int_or_default(adjustment.get("bonus"), 0),
-        "cap": _int_or_default(adjustment.get("cap"), 0),
-        "matched_graph_signal": isinstance(matched_signals, list) and "graph_inlink_bonus" in matched_signals,
-        "raw_url_persisted": False,
-        "limitations": ["precomputed_feature_only", "no_live_graph_traversal", "raw_url_not_returned"],
-    }
 
 
 def decision_rule_evidence(item: Any) -> dict[str, object]:

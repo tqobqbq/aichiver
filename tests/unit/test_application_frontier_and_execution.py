@@ -56,7 +56,7 @@ def test_application_frontier_runner_accepts_current_dependency_injection() -> N
     assert runner.script_execution is script_execution
 
 
-def test_frontier_decision_item_includes_graph_feature_summary_without_raw_url() -> None:
+def test_frontier_decision_item_serializes_compact_topic_metadata() -> None:
     item = SimpleNamespace(
         frontier_id=4,
         url=SimpleNamespace(id=42, original_url="https://example.com/topic/raw-url-not-copied"),
@@ -67,28 +67,15 @@ def test_frontier_decision_item_includes_graph_feature_summary_without_raw_url()
         attempt_count=0,
         topic_hit_score=62,
         topic_uncertainty_score=38,
-        topic_breakdown={"anchor_match": 40, "graph_inlink_bonus": 10},
+        topic_breakdown={"anchor_match": 40},
         branch_yield_adjustment=0,
-        scorer_version="graph-aware",
+        scorer_version="topic-rule",
         canonical_key=None,
         duplicate_of_frontier_id=None,
         frontier_state=SimpleNamespace(
             metadata_json={
                 "topic_feature_log": {
-                    "graph_feature_version": "topic-graph-feature-snapshot-2026-05-21",
-                    "matched_signals": ["anchor_match", "graph_inlink_bonus"],
-                    "graph_priority_adjustment": {
-                        "profile": "graphx-inspired-topic-link-graph-priority-adjustment-v1",
-                        "source": "precomputed_topic_graph_features",
-                        "target_url_id": 42,
-                        "in_degree": 6,
-                        "observation_count": 30,
-                        "max_topic_score": 88,
-                        "bonus": 10,
-                        "cap": 12,
-                        "raw_url": "https://example.com/topic/raw-url-not-copied",
-                        "raw_url_persisted": False,
-                    },
+                    "matched_signals": ["anchor_match"],
                 }
             }
         ),
@@ -96,5 +83,4 @@ def test_frontier_decision_item_includes_graph_feature_summary_without_raw_url()
 
     payload = serialize_decision_item(item)
 
-    assert payload["graph_feature_audit_summary"]["target_url_id"] == 42
-    assert "raw-url-not-copied" not in str(payload["graph_feature_audit_summary"])
+    assert payload["url"] == "https://example.com/topic/raw-url-not-copied"

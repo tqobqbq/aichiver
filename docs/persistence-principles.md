@@ -5,7 +5,7 @@ WebArchiver keeps PostgreSQL as the system record source, but it does not turn e
 ## What Stays Durable
 
 - Archived URL identity and capture evidence: `urls`, domain rows, artifact rows, captures, and route package trial records.
-- Compact topic state: `topic_frontier_states`, `frontier_attempts`, topic labels, current term candidate decisions, scorer versions, and compact link graph edges.
+- Compact topic state: `topic_frontier_states`, `frontier_attempts`, topic labels, current term candidate decisions, scorer versions, and in-memory candidate/probe learning state.
 - AI-generated script facts: registered script rows, script trial results, capture facts, route-package governance, and artifacts. Generation summaries are immediate response data, not a separate persistence family.
 - Replay lookup: `replay_urlkey_capture_index`, because Memento/Wayback-style URL key plus timestamp lookup needs a stable disk index.
 - Codebooks: `scheme_codes`, `request_method_codes`, and `content_type_codes`. These are shared canonical vocabularies and must survive process restarts. A table is acceptable; another disk-backed representation would also be acceptable if it remains explicit and queryable.

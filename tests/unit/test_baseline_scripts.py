@@ -31,8 +31,11 @@ def test_baseline_discovered_url_ingest_skips_non_http_urls() -> None:
         def __init__(self) -> None:
             self.urls: list[str] = []
 
-        def ingest_discovered_url(self, url: str, method_name: str = "get") -> None:
+        def ingest_discovered_url(self, url: str, method_name: str = "get"):
             self.urls.append(url)
+            from types import SimpleNamespace
+
+            return SimpleNamespace(id=len(self.urls))
 
     ctx = FakeContext()
     html = """
@@ -62,17 +65,20 @@ def test_baseline_ingests_playwright_network_urls_as_routed_crawl_candidates() -
         def __init__(self) -> None:
             self.urls: list[str] = []
 
-        def ingest_discovered_url(self, url: str, method_name: str = "get") -> None:
+        def ingest_discovered_url(self, url: str, method_name: str = "get"):
             self.urls.append(url)
+            from types import SimpleNamespace
+
+            return SimpleNamespace(id=len(self.urls))
 
     capture_result = CaptureResult(
         request_url="https://example.com/",
         final_url="https://example.com/",
         metadata={
             "route_discovered_urls": [
-                "https://cdn.example.com/app.js",
+                "https://cdn.example.com/page",
                 "data:image/png;base64,abc",
-                "https://cdn.example.com/app.js",
+                "https://cdn.example.com/page",
             ]
         },
     )
@@ -80,16 +86,11 @@ def test_baseline_ingests_playwright_network_urls_as_routed_crawl_candidates() -
 
     discovered = BaselineCrawlerScript()._record_network_discovered_urls(ctx, capture_result)
 
-    assert ctx.urls == ["https://cdn.example.com/app.js"]
-    assert discovered == [
-        {
-            "url": "https://cdn.example.com/app.js",
-            "source_attr": "network",
-            "source_selector": "playwright",
-            "suggested_priority": 35,
-            "reason": "network_route_as_crawl",
-        }
-    ]
+    assert ctx.urls == ["https://cdn.example.com/page"]
+    assert [item["url"] for item in discovered] == ["https://cdn.example.com/page"]
+    assert discovered[0]["source_attr"] == "network"
+    assert discovered[0]["source_selector"] == "playwright"
+    assert discovered[0]["decision"] == "accepted"
 
 
 def test_baseline_discovered_url_preview_includes_link_context_and_topic_evidence() -> None:
@@ -102,8 +103,11 @@ def test_baseline_discovered_url_preview_includes_link_context_and_topic_evidenc
         def __init__(self) -> None:
             self.urls: list[str] = []
 
-        def ingest_discovered_url(self, url: str, method_name: str = "get") -> None:
+        def ingest_discovered_url(self, url: str, method_name: str = "get"):
             self.urls.append(url)
+            from types import SimpleNamespace
+
+            return SimpleNamespace(id=len(self.urls))
 
     class ScriptWithProfile(BaselineCrawlerScript):
         def _load_topic_profile_or_none(self, db=None):
@@ -130,49 +134,15 @@ def test_baseline_discovered_url_preview_includes_link_context_and_topic_evidenc
         html=html,
     )
 
-    assert discovered == [
-        {
-            "url": "https://example.com/topic/maria",
-            "source_attr": "href",
-            "source_selector": "a[href]",
-            "suggested_priority": 50,
-            "reason": "discovered_href",
-            "link_context": {
-                "anchor_text": "マリみて archive",
-                "surrounding_text": "Article context about マリみて. マリみて archive",
-                "dom_region": "main",
-                "rel": None,
-            },
-            "topic_evidence": {
-                "scorer_version": "topic-link-rule-v1",
-                "hit_score": 75,
-                "uncertainty_score": 25,
-                "breakdown": {
-                    "anchor_match": 40,
-                    "surrounding_text_match": 25,
-                    "url_token_match": 0,
-                    "approved_term_match": 0,
-                    "main_region_bonus": 10,
-                    "footer_penalty": 0,
-                    "boilerplate_region_penalty": 0,
-                    "negative_term_penalty": 0,
-                    "source_page_bonus": 0,
-                    "trap_penalty": 0,
-                },
-                "feature_log": {
-                    "same_domain": True,
-                    "likely_content_path": True,
-                    "looks_like_trap": False,
-                    "dom_region": "main",
-                    "source_page_score": 0,
-                    "matched_signals": [
-                        "anchor_match",
-                        "surrounding_text_match",
-                        "main_region_bonus",
-                    ],
-                },
-            },
-        }
+    assert [item["url"] for item in discovered] == ["https://example.com/topic/maria"]
+    assert discovered[0]["decision"] == "accepted"
+    assert discovered[0]["topic_evidence"]["hit_score"] == 75
+    assert discovered[0]["topic_evidence"]["uncertainty_score"] == 25
+    assert discovered[0]["topic_evidence"]["breakdown"]["discovery_score"] == 33
+    assert discovered[0]["topic_evidence"]["feature_log"]["matched_signals"] == [
+        "anchor_match",
+        "surrounding_text_match",
+        "main_region_bonus",
     ]
 
 
@@ -189,7 +159,7 @@ def test_baseline_records_playwright_network_urls_without_persisting_response_bo
 
         def ingest_discovered_url(self, url: str, method_name: str = "get"):
             assert method_name == "get"
-            assert url == "https://cdn.example.com/app.js"
+            assert url == "https://cdn.example.com/page"
             self.ingested.append(url)
             return FakeUrlRow()
 
@@ -197,14 +167,14 @@ def test_baseline_records_playwright_network_urls_without_persisting_response_bo
         request_url="https://example.com/",
         final_url="https://example.com/",
         metadata={
-            "route_discovered_urls": ["https://cdn.example.com/app.js"],
+            "route_discovered_urls": ["https://cdn.example.com/page"],
         },
     )
     ctx = FakeContext()
 
     BaselineCrawlerScript()._record_network_discovered_urls(ctx, capture_result, source_capture_id=7)
 
-    assert ctx.ingested == ["https://cdn.example.com/app.js"]
+    assert ctx.ingested == ["https://cdn.example.com/page"]
 
 
 def test_baseline_capture_fetches_network_resource_again_without_pending_cache(monkeypatch) -> None:
