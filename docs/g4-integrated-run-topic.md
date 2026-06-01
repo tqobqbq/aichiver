@@ -31,8 +31,8 @@ python3 -m webarchiver.main run-topic \
 | `--reset` | off | 进 seed 之前先 `DELETE FROM topic_frontier_states / frontier_attempts` |
 | `--no-seed` | off | 跳过 seed-topic 阶段（假定 topic_frontier_states 已经有数据） |
 | `--no-extractor` | off | 跳过 AI 抽取脚本生成阶段 |
-| `--extractor-top-apex` | 2 | frontier loop 后对前 K 个 apex 自动跑 generate-extractor |
-| `--extractor-min-captures` | 2 | apex 必须有 ≥N 个 200 状态 capture 才会被自动生成抽取 |
+| `--extractor-top-apex` | 2 | frontier loop 后最多扫描前 K 个 apex 的 site_ai 生成条件 |
+| `--extractor-min-captures` | 2 | 旧参数；当前自动生成以 site_ai 固定阈值为准 |
 
 ## 三阶段流水线
 
@@ -52,14 +52,13 @@ Phase 2  frontier_loop
 
 Phase 3  extractor_generation  (可选 --no-extractor)
   └─ 查 codex provider 是否可用（resolve_codex_ai_config）
-  └─ SELECT 前 K 个 apex_domain（按 capture_count DESC）
-  └─ 每个 apex 取最早的 2xx capture 当 sample
-     └─ GeneratedScriptWorkflow.create_and_optionally_trial
-        ├─ provider.profile + provider.generate（gpt-5.5 via codex aixj_vip1）
-        ├─ 写本机 scripts/generated/auto_<apex>_extractor.py（生成物不入库）
-        ├─ INSERT crawler_scripts (status='trial')
-        ├─ provider.evaluate（trial_url = 该 sample 的 final_url）
-        └─ 返回即时 profile / generation / evaluation / registration evidence
+  └─ site_ai 扫描 apex_domain
+     ├─ route_script_id != 0 时跳过，避免重复生成
+     ├─ 不同 URL 的 HTML 成功数 >= 10，或不同 URL 成功数 >= 100，或失败-only URL 数 >= 10 时触发
+     ├─ GeneratedScriptWorkflow.create_and_optionally_trial
+     ├─ 写 scripts/<script_id>/crawler.py + router.py + manifest.json
+     ├─ UPDATE apex_domains.route_script_id = script_id
+     └─ 生成脚本默认只保存 useful artifact JSON，不重复保存网页模板框架
 ```
 
 ## 端到端 demo（2026-05-26）
@@ -118,9 +117,8 @@ python3 -m webarchiver.main run-topic --no-seed \
 - frontier_attempts=46 / get_captures=57：iter 数和 attempts 数对不上，因为旧 G1/G2
   里的 capture 也被算进 captures 总数。如果要严格审计本次 run，需要按 created_at >=
   run_started 过滤。
-- 自动生成的 extractor 默认 status='trial'，没自动走治理流程晋升为 'active'。
-  长期方案是 trial → inline benchmark cases 评分 → 人工 approve → 写进
-  route_packages registry；未治理 apex 继续走已注册 requests baseline。
+- site_ai 自动生成后直接写 `apex_domains.route_script_id`；`0` 表示默认行为。
+  route package 治理路径仍保留给需要显式 review / activate / rollback 的包。
 
 ## 下次跑
 

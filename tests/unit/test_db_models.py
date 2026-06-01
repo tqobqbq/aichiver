@@ -66,6 +66,7 @@ def test_direct_frontier_state_tables_have_current_columns_only() -> None:
         "crawl_count",
         "success_count",
         "failure_count",
+        "route_script_id",
         "created_at",
         "updated_at",
         "is_deleted",

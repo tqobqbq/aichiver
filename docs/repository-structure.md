@@ -17,7 +17,7 @@
 4. 本文
 5. `docs/implementation-plan.md`
 6. `docs/current-state-and-architecture-debt.md`
-7. 领域文档，例如 `docs/security.md`、`docs/rollout.md`、`docs/script-authoring.md`、`docs/setup-local.md`
+7. 领域文档，例如 `docs/security.md`、`docs/rollout.md`、`docs/script-authoring.md`、`docs/setup-local.md`、`docs/g3-external-ai-crawler-research.md`
 8. `docs/2026-05-28-three-mainline-simplification-log.md`（三主线简化决策与执行历史）
 
 如果代码与前几项主文档冲突，优先视为实现债务。
@@ -43,8 +43,6 @@ WebArchiver 当前目标不是“把所有抓取逻辑收进平台”，而是�
 - `script_execution.py`
 - `frontier.py`
 - `readiness.py`
-- `generated_workflow.py`
-- `script_generation.py`
 - `storage_lifecycle.py`
 - `topic_learning.py`
 - `topic_review.py`
@@ -147,16 +145,17 @@ Topic frontier 的候选发现、过滤、评分和在线学习热路径：
 
 这些目录应保持为可复用构件层，而不是新编排层。
 
-### `src/webarchiver/ai/`
+### `src/webarchiver/site_ai/`
 
-AI 分析与脚本生成支持代码。新命名方向以脚本生成为主：
+主线三的站点级 AI 爬虫生成实现目录：
 
-- `domain_analysis.py`
-- `generated_policy.py`
-- `script_generator.py`
-- `providers/`
+- `generated_workflow.py` — 分析样本、生成、注册、试跑和修复闭环
+- `script_generation.py` — 生成脚本文件与注册 helper
+- `service.py`、`policy.py`、`routing.py`、`script_folders.py` — apex 触发、路由和脚本目录物化
+- `generated_spec.py`、`generated_policy.py`、`prompts.py`、`providers/` — Generated Spec、能力策略、prompt 和 provider
 
-旧 extractor 命名只保留兼容含义，不应重新扩散。
+`src/webarchiver/ai/` 和 `application/generated_workflow.py` /
+`application/script_generation.py` 只保留兼容导出；新增主线三代码不要再放回这些旧入口。
 
 ### `src/webarchiver/search/`、`src/webarchiver/extract/`
 
@@ -240,8 +239,8 @@ AI 分析与脚本生成支持代码。新命名方向以脚本生成为主：
 - `src/webarchiver/application/archive_service.py`
 - `src/webarchiver/application/script_execution.py`
 - `src/webarchiver/application/frontier.py`
-- `src/webarchiver/application/generated_workflow.py`
-- `src/webarchiver/application/script_generation.py`
+- `src/webarchiver/site_ai/generated_workflow.py`
+- `src/webarchiver/site_ai/script_generation.py`
 - `src/webarchiver/application/storage_lifecycle.py`
 
 ### route package 治理入口

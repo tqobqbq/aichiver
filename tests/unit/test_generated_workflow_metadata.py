@@ -1,7 +1,7 @@
 from types import SimpleNamespace
 from unittest.mock import MagicMock
 
-from webarchiver.application.generated_workflow import GeneratedScriptWorkflow
+from webarchiver.site_ai.generated_workflow import GeneratedScriptWorkflow
 
 
 def test_generated_workflow_type_exists() -> None:

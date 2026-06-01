@@ -1,7 +1,3 @@
-from __future__ import annotations
+"""Compatibility exports for site AI domain analysis."""
 
-from webarchiver.ai.base import AIProvider
-
-
-def analyze_domain(provider: AIProvider, samples: list[dict]) -> dict:
-    return provider.profile(samples=samples)
+from webarchiver.site_ai.domain_analysis import *  # noqa: F401,F403

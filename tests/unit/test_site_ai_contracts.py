@@ -1,0 +1,129 @@
+import pytest
+from pydantic import ValidationError
+
+from webarchiver.site_ai.contracts import (
+    ChangePlan,
+    ContractRoute,
+    ExtractionContract,
+    RecordSchemaContract,
+    SemanticPolicyContract,
+    SiteAiPackageManifest,
+    StoragePolicy,
+)
+from webarchiver.site_ai.runtime_assertions import (
+    SiteAiAssertionError,
+    assert_record_view,
+    assert_render_result,
+    freeze_decision_for_failure,
+)
+
+
+def _contract() -> ExtractionContract:
+    return ExtractionContract(
+        apex_hostname="example.com",
+        routes=[
+            ContractRoute(
+                name="article",
+                url_patterns=["/articles/*"],
+                page_shape="article_detail",
+                extractor="scripts/article.py",
+                renderer="templates/article.html",
+            )
+        ],
+        record_schema=RecordSchemaContract(
+            record_type="article",
+            required_fields=["source_url", "title", "body"],
+            optional_fields=["author"],
+            key_fields=["source_url"],
+        ),
+        semantic_policy=SemanticPolicyContract(
+            useful_data=["title", "body", "inline article images"],
+            noise_even_if_variable=["ads", "previous/next links", "recommendations"],
+        ),
+    )
+
+
+def test_site_ai_manifest_declares_package_freedom() -> None:
+    manifest = SiteAiPackageManifest(
+        apex_hostname="Example.COM",
+        script_id=9,
+        storage_policy=StoragePolicy(
+            use_global_url_table=False,
+            use_global_capture_artifact_path=False,
+            use_custom_tables=True,
+            custom_tables=["example_queue", "example_records"],
+            url_storage_strategy="custom_table",
+        ),
+    )
+
+    assert manifest.apex_hostname == "example.com"
+    assert manifest.package_kind == "site_ai_apex_package"
+    assert manifest.entrypoints["capture"] == "scripts/crawler.py"
+    assert manifest.storage_policy.use_custom_tables is True
+    assert manifest.storage_policy.use_global_url_table is False
+
+
+def test_site_ai_manifest_rejects_custom_tables_without_declarations() -> None:
+    with pytest.raises(ValidationError, match="custom_tables must be declared"):
+        SiteAiPackageManifest(
+            apex_hostname="example.com",
+            storage_policy=StoragePolicy(use_custom_tables=True),
+        )
+
+
+def test_extraction_contract_requires_llm_semantic_policy() -> None:
+    contract = _contract()
+
+    assert contract.semantic_policy.llm_decides_borderline_cases is True
+    assert "previous/next links" in contract.semantic_policy.noise_even_if_variable
+    assert contract.record_schema.required_fields == ["source_url", "title", "body"]
+
+
+def test_record_and_render_assertions_freeze_on_bad_output() -> None:
+    contract = _contract()
+
+    with pytest.raises(SiteAiAssertionError) as exc:
+        assert_record_view({"source_url": "https://example.com/a", "title": "A"}, contract)
+
+    decision = freeze_decision_for_failure(exc.value)
+    assert decision["action"] == "freeze_apex_and_request_llm_rewrite"
+    assert decision["failure_kind"] == "record_assert_fail"
+    assert decision["evidence"] == {
+        "missing_fields": ["body"],
+        "record_type": "article",
+    }
+
+
+def test_render_assertion_validates_stable_render_interface() -> None:
+    contract = _contract()
+    contract.record_asserts.render_must_include = ["Article body"]
+
+    result = assert_render_result(
+        {
+            "html": "<main><h1>Title</h1><article>Article body</article></main>",
+            "record_keys": ["https://example.com/a"],
+            "record_type": "article",
+        },
+        contract,
+    )
+
+    assert result.record_keys == ["https://example.com/a"]
+    assert result.record_type == "article"
+
+
+def test_change_plan_allows_llm_to_choose_storage_and_migration_policy() -> None:
+    plan = ChangePlan(
+        decision="rewrite",
+        reason="Site changed article body structure.",
+        change_type="site_redesign",
+        data_policy=StoragePolicy(
+            store_artifacts=["images", "css"],
+            use_custom_tables=True,
+            custom_tables=["article_records_v2"],
+        ),
+        render_impact="Old records keep old renderer; v2 records render with article.html.",
+        rollback_plan="Restore previous approved tag and keep production data unchanged.",
+    )
+
+    assert plan.data_policy.store_artifacts == ["images", "css"]
+    assert plan.migration_policy.production_data_action == "none"

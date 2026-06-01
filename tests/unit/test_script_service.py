@@ -179,6 +179,31 @@ def test_execute_url_uses_route_package_registry() -> None:
     fake_router.route_url.assert_called_once_with("https://www.example.com/page")
 
 
+def test_execute_url_uses_apex_route_script_before_route_package_registry() -> None:
+    db = MagicMock()
+    apex_domain = SimpleNamespace(id=7, apex_hostname="example.com", route_script_id=42)
+    apex_query = MagicMock()
+    apex_query.filter.return_value.one_or_none.return_value = apex_domain
+
+    script = SimpleNamespace(id=42, script_path="/scripts/42/crawler.py")
+    script_query = MagicMock()
+    script_query.filter.return_value.one_or_none.return_value = script
+    db.query.side_effect = [apex_query, script_query]
+
+    fake_registry = MagicMock()
+    service = ScriptExecutionService(registry_getter=lambda: fake_registry)
+
+    expected = object()
+    calls: list[tuple[object, str, int]] = []
+    service.execute_with_script = lambda db_arg, *, url, script_id: (calls.append((db_arg, url, script_id)), expected)[1]
+
+    result = service.execute_url(db, "https://www.example.com/page")
+
+    assert result is expected
+    assert calls == [(db, "https://www.example.com/page", 42)]
+    fake_registry.resolve.assert_not_called()
+
+
 def test_execute_url_blocks_trial_package_when_quota_is_exhausted() -> None:
     db = MagicMock()
     apex_domain = SimpleNamespace(id=7, apex_hostname="example.com")

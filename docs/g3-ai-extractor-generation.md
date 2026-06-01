@@ -6,6 +6,14 @@
 
 让支柱 3（AI 针对站点定制的抽取脚本）从"有 prompt、有 spec 模型、没人触发"
 变成一条命令就能 "拉 capture → 调 LLM → 落到本机 scripts/generated → trial → 评分 → 入库"。
+当前自动主线已经前移到 `src/webarchiver/site_ai/`：它按 apex 域名的运行证据决定是否生成，
+生成后把脚本物化到 `scripts/<crawler_scripts.id>/crawler.py`，并把
+`apex_domains.route_script_id` 从 `0` 更新为该脚本 id；`0` 表示继续走默认路由。
+
+外部开源项目和成熟产品方案调研见
+[`docs/g3-external-ai-crawler-research.md`](g3-external-ai-crawler-research.md)。该文档记录了
+Crawl4AI、Firecrawl、Diffbot、Zyte、Crawlee、Apify、Algolia Crawler、Scrapy 等方案对
+“AI 生成站点专用爬虫、只保存有用信息、运行中持续变准”的可借鉴设计。
 
 ## 入口
 
@@ -37,19 +45,22 @@ python3 -m webarchiver.main generate-extractor \
 
 ```
 GeneratedScriptWorkflow.create_and_optionally_trial(db, samples, …)
-                                            (application/generated_workflow.py:51)
- ├─ samples 加上 site_structure                          (ai/site_structure.py)
- ├─ provider.profile(samples)                            (ai/providers/claude.py:203)
+                                            (site_ai/generated_workflow.py)
+ ├─ samples 加上 site_structure                          (site_ai/site_structure.py)
+ ├─ provider.profile(samples)                            (site_ai/providers/claude.py)
  │    └─ codex aixj_vip1 / gpt-5.5 → SITE_PROFILE_PROMPT
- ├─ provider.generate(profile, samples)                  (ai/providers/claude.py:230)
+ ├─ provider.generate(profile, samples)                  (site_ai/providers/claude.py)
  │    └─ codex aixj_vip1 / gpt-5.5 → SCRIPT_GENERATION_PROMPT
- │    └─ 写本机 scripts/generated/<name>.py（生成物不入库）
+ │    └─ 写本机 scripts/generated/<name>.py（中间产物）
  ├─ register_generated_script(db, script_path)
  │    └─ INSERT crawler_scripts (status='trial')
  ├─ provider.evaluate(archive_service, db, script_id, trial_urls)
  │    └─ 对每个 trial_url：
  │       ArchiveService.capture_url_with_script → script.capture_url
  │       打分（acceptance ∈ {accepted, needs_review, not_evaluated, …}）
+ ├─ site_ai materialize
+ │    └─ 写 scripts/<script_id>/crawler.py + router.py + manifest.json
+ │    └─ UPDATE apex_domains.route_script_id = script_id
  └─ 返回即时 workflow result
        └─ profile / generation / evaluation / repair / registration evidence
 ```
@@ -84,9 +95,8 @@ LLM 调用走 codex `aixj_vip1` provider，model=gpt-5.5，base_url
 
 - 当前 G3 只到 "trial 跑通 + 返回即时生成结果"。生成的脚本 status='trial'，
   没自动晋升为 'active'。
-- 要让某个 apex 自动走新脚本：通过 `src/webarchiver/route_packages/` 的
-  control plane API（POST /api/route-packages/... 一系列 endpoint）从 trial →
-  validated → active。未治理 apex 会继续走已注册 requests baseline。
+- 新的 site_ai 自动主线会直接写 `apex_domains.route_script_id`。值为 `0` 时继续默认行为；
+  非 0 时常规抓取直接按该脚本 id 执行。route package 治理路径仍保留给显式受治理包。
 - `routes_generated_scripts.py` 保留脚本生成、脚本文件列表、preview 和 diff；不再提供运行历史查询、站点级注册 / 调度 / payload 写入入口。脚本治理继续走 review / enable-ddl / trial-batch / route-package。
 
 ## 已知遗留 / 不在 G3 范围
@@ -96,7 +106,7 @@ LLM 调用走 codex `aixj_vip1` provider，model=gpt-5.5，base_url
   `benchmark_dataset_id` 控制面。
 - `--use-generated-spec` 用 Generated Spec v1（typed extraction_spec + 重试），
   CLI 已经接通但 G3 demo 还没真跑；脚本生成 + 字段重试在
-  `src/webarchiver/ai/generated_spec.py` 里。
+  `src/webarchiver/site_ai/generated_spec.py` 里。
 - LLM 调用没有本地 cache 或内置成本审批 gate；`POST /api/generated-scripts` 会直接调用配置的
   provider。成本控制应放在 provider/API key 层或后续真实产品需求中实现。
 - 跟主题画像的反馈闭环：当前 generate-extractor 用 capture 作为 sample，但

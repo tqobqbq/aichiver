@@ -38,6 +38,7 @@ def list_captures(db: Session = Depends(db_session)) -> dict[str, list]:
             "captured_at": item.finished_at.isoformat() if item.finished_at else None,
             "script_id": item.script_id,
             "artifact_id": item.artifact_id,
+            "artifact_processor_script_id": getattr(item, "artifact_processor_script_id", 0),
             "content_type_code": item.content_type_code,
         }
         for item in get_items
@@ -51,6 +52,7 @@ def list_captures(db: Session = Depends(db_session)) -> dict[str, list]:
             "script_id": item.script_id,
             "request_artifact_id": item.request_artifact_id,
             "response_artifact_id": item.response_artifact_id,
+            "artifact_processor_script_id": getattr(item, "artifact_processor_script_id", 0),
             "content_type_code": item.content_type_code,
         }
         for item in post_items
@@ -95,6 +97,7 @@ def get_capture(capture_kind: str, capture_id: int, db: Session = Depends(db_ses
         "captured_at": capture.finished_at.isoformat() if capture.finished_at else None,
         "script_id": capture.script_id,
         "script_path": script.script_path if script else None,
+        "artifact_processor_script_id": getattr(capture, "artifact_processor_script_id", 0),
         "used_session_reuse": False,
         "content_type_code": capture.content_type_code,
     }

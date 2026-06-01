@@ -4,8 +4,8 @@ from unittest.mock import MagicMock
 
 import pytest
 
-from webarchiver.application.generated_workflow import GeneratedScriptWorkflow
-from webarchiver.application.generated_workflow import build_evaluation_repair_feedback
+from webarchiver.site_ai.generated_workflow import GeneratedScriptWorkflow
+from webarchiver.site_ai.generated_workflow import build_evaluation_repair_feedback
 
 
 def test_generated_workflow_exists() -> None:

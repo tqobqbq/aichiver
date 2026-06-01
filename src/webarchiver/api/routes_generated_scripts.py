@@ -3,8 +3,8 @@ from __future__ import annotations
 from fastapi import APIRouter, Depends, HTTPException
 from sqlalchemy.orm import Session
 
-from webarchiver.ai.codex_config import CodexAIConfigError
-from webarchiver.ai.providers.claude import LLMProviderError, LLMProviderOutputError
+from webarchiver.site_ai.codex_config import CodexAIConfigError
+from webarchiver.site_ai.providers.claude import LLMProviderError, LLMProviderOutputError
 from webarchiver.api.deps import db_session
 from webarchiver.api.runtime import (
     generated_script_file_service,

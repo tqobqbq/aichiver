@@ -17,7 +17,7 @@ from urllib.parse import ParseResult, urlparse
 from sqlalchemy import text as sa_text  # alias for new G2 CLI subcommands
 import uvicorn
 
-from webarchiver.ai.providers.claude import ClaudeProvider, ai_response_cache_maintenance_profile
+from webarchiver.site_ai.providers.claude import ClaudeProvider, ai_response_cache_maintenance_profile
 from webarchiver.api.app import app
 from webarchiver.api.runtime import archive_service
 from webarchiver.application.storage_lifecycle import (
@@ -518,7 +518,7 @@ def main() -> None:
         return
 
     if args.command == "generate-extractor":
-        from webarchiver.application.generated_workflow import GeneratedScriptWorkflow
+        from webarchiver.site_ai.generated_workflow import GeneratedScriptWorkflow
         from webarchiver.db.models import ContentTypeCode, Artifact, GetCapture
         from webarchiver.storage.factory import build_artifact_storage
 
@@ -593,11 +593,9 @@ def main() -> None:
         return
 
     if args.command == "run-topic":
-        from webarchiver.application.generated_workflow import GeneratedScriptWorkflow
-        from webarchiver.db.models import Artifact, GetCapture
-        from webarchiver.replay.render_interpretation import _decode_with_charset_detection
-        from webarchiver.storage.factory import build_artifact_storage
+        from webarchiver.site_ai.generated_workflow import GeneratedScriptWorkflow
         from webarchiver.scoring.topic_profile import load_topic_profile
+        from webarchiver.site_ai.service import SiteAiCrawlerGenerationService
 
         topic = load_topic_profile(get_settings())
         run_started = time.monotonic()
@@ -671,94 +669,32 @@ def main() -> None:
         codex_available = False
         if not args.no_extractor:
             try:
-                from webarchiver.ai.codex_config import resolve_codex_ai_config
+                from webarchiver.site_ai.codex_config import resolve_codex_ai_config
                 resolve_codex_ai_config()
                 codex_available = True
             except Exception:
                 codex_available = False
         if not args.no_extractor and codex_available:
+            site_ai_generation = SiteAiCrawlerGenerationService(
+                workflow_factory=lambda: GeneratedScriptWorkflow(archive_service=archive_service),
+            )
             with SessionLocal() as db:
                 apex_rows = db.execute(
                     sa_text(
-                        "SELECT ad.id AS apex_id, ad.apex_hostname, count(*) AS capture_count "
-                        "FROM get_captures gc "
-                        "JOIN urls u ON u.id = gc.url_id "
-                        "JOIN full_domains fd ON fd.id = u.full_domain_id "
-                        "JOIN apex_domains ad ON ad.id = fd.apex_domain_id "
-                        "WHERE gc.is_deleted=false "
-                        "GROUP BY ad.id, ad.apex_hostname "
-                        "HAVING count(*) >= :min_cap "
-                        "ORDER BY capture_count DESC "
+                        "SELECT ad.id AS apex_id, ad.apex_hostname, ad.route_script_id, "
+                        "       ad.success_count, ad.failure_count "
+                        "FROM apex_domains ad "
+                        "WHERE ad.is_deleted=false "
+                        "ORDER BY (coalesce(ad.success_count, 0) + coalesce(ad.failure_count, 0)) DESC, ad.id ASC "
                         "LIMIT :top "
                     ),
-                    {"min_cap": args.extractor_min_captures, "top": args.extractor_top_apex},
+                    {"top": args.extractor_top_apex},
                 ).all()
-            workflow = GeneratedScriptWorkflow(archive_service=archive_service)
             for apex_row in apex_rows:
-                apex_id, apex_hostname, capture_count = int(apex_row[0]), str(apex_row[1]), int(apex_row[2])
-                # Pick the highest-status capture as sample.
-                with SessionLocal() as db:
-                    sample_capture_rows = db.execute(
-                        sa_text(
-                            "SELECT gc.id, gc.final_url, gc.artifact_id, gc.content_type_code "
-                            "FROM get_captures gc "
-                            "JOIN urls u ON u.id = gc.url_id "
-                            "JOIN full_domains fd ON fd.id = u.full_domain_id "
-                            "WHERE fd.apex_domain_id = :apex_id "
-                            "  AND gc.is_deleted = false "
-                            "  AND gc.artifact_id IS NOT NULL "
-                            "  AND gc.http_status BETWEEN 200 AND 299 "
-                            "ORDER BY gc.id ASC "
-                            "LIMIT 1 "
-                        ),
-                        {"apex_id": apex_id},
-                    ).all()
-                if not sample_capture_rows:
-                    extractor_results.append({"apex": apex_hostname, "status": "skipped_no_sample"})
-                    continue
-                sample_row = sample_capture_rows[0]
-                sample_capture_id = int(sample_row[0])
-                final_url = str(sample_row[1] or "")
-                artifact_id = int(sample_row[2])
-                content_type = "text/html"
-                content_type_code = int(sample_row[3]) if sample_row[3] is not None else None
-                storage = build_artifact_storage()
-                with SessionLocal() as db:
-                    artifact = (
-                        db.query(Artifact)
-                        .filter(Artifact.id == artifact_id, Artifact.is_deleted.is_(False))
-                        .one_or_none()
-                    )
-                    if content_type_code is not None:
-                        row = db.query(ContentTypeCode).filter(ContentTypeCode.id == content_type_code).one_or_none()
-                        if row is not None and getattr(row, "name", None):
-                            content_type = str(row.name)
-                if artifact is None:
-                    extractor_results.append({"apex": apex_hostname, "status": "skipped_missing_artifact"})
-                    continue
-                raw = storage.get_bytes(artifact.storage_path)
-                decoded, decoded_ok, _ = _decode_with_charset_detection(raw, content_type=content_type)
-                if not decoded_ok or decoded is None:
-                    extractor_results.append({"apex": apex_hostname, "status": "skipped_decode_failed"})
-                    continue
-                script_name = "auto_" + apex_hostname.replace(".", "_").replace("-", "_") + "_extractor"
-                samples = [
-                    {
-                        "url": final_url,
-                        "html": decoded,
-                        "content_type": content_type.split(";", 1)[0].strip().lower(),
-                        "source_capture_id": sample_capture_id,
-                    }
-                ]
+                apex_id, apex_hostname, route_script_id = int(apex_row[0]), str(apex_row[1]), int(apex_row[2] or 0)
                 try:
                     with SessionLocal() as db:
-                        ai_result = workflow.create_and_optionally_trial(
-                            db,
-                            samples=samples,
-                            suggested_script_name=script_name,
-                            apex_domain=apex_hostname,
-                            trial_urls=[final_url],
-                        )
+                        ai_result = site_ai_generation.maybe_generate_for_apex_id(db, apex_id)
                         db.commit()
                 except Exception as exc:
                     extractor_results.append({
@@ -767,14 +703,11 @@ def main() -> None:
                         "error": f"{type(exc).__name__}: {str(exc)[:200]}",
                     })
                     continue
-                extractor_results.append({
-                    "apex": apex_hostname,
-                    "capture_count": capture_count,
-                    "sample_capture_id": sample_capture_id,
-                    "script_id": ai_result.get("script_id"),
-                    "script_name": ai_result.get("script_name"),
-                    "acceptance": ai_result.get("acceptance"),
-                })
+                if isinstance(ai_result, dict):
+                    item = {"apex": apex_hostname, "previous_route_script_id": route_script_id, **ai_result}
+                else:
+                    item = {"apex": apex_hostname, "status": "skipped_no_result"}
+                extractor_results.append(item)
             phases["extractor_generation"] = {
                 "count": len(extractor_results),
                 "results": extractor_results,

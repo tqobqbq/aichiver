@@ -23,6 +23,7 @@ def render_script_template(class_name: str, module_capture_transport: str, scrip
         if isinstance(generated_spec_field_quality_expectations, list)
         else 'None'
     )
+    save_useful_information_only = bool(extra_logic.get('save_useful_information_only', True))
     thread_bias = bool(extra_logic.get('thread_bias'))
     article_bias = bool(extra_logic.get('article_bias'))
     tag_bias = bool(extra_logic.get('tag_bias'))
@@ -55,7 +56,7 @@ def render_script_template(class_name: str, module_capture_transport: str, scrip
         return html.replace('<html><body>', f'<html><body>{{banner}}', 1) if '<html><body>' in html else html
 ''')
     methods_block = "\n".join(extra_methods)
-    return f'''from __future__ import annotations\n\nfrom scripts.system.baseline_script_base import BaselineCrawlerScript\nfrom {module_capture_transport.rsplit('.', 1)[0]} import {module_capture_transport.rsplit('.', 1)[1]}\n\n\nclass {class_name}(BaselineCrawlerScript):\n    script_tables = {table_literal}\n    extraction_schema = {extraction_schema_literal}\n    capability_policy = {capability_policy_literal}\n    generated_spec_save_policy = {generated_spec_save_policy_literal}\n    generated_spec_browser_action_plan = {generated_spec_browser_action_plan_literal}\n    generated_spec_field_quality_expectations = {generated_spec_field_quality_expectations_literal}\n\n    def capture_transport(self, url: str):\n        return {module_capture_transport.rsplit('.', 1)[1]}(url)\n{methods_block}\n\n_SCRIPT = {class_name}()\n\nsimulate_schema = _SCRIPT.simulate_schema\napply_schema = _SCRIPT.apply_schema\ncapture_url = _SCRIPT.capture_url\nanalyze_html = _SCRIPT.analyze_html\nrender_view = _SCRIPT.render_view\n'''
+    return f'''from __future__ import annotations\n\nfrom scripts.system.baseline_script_base import BaselineCrawlerScript\nfrom {module_capture_transport.rsplit('.', 1)[0]} import {module_capture_transport.rsplit('.', 1)[1]}\n\n\nclass {class_name}(BaselineCrawlerScript):\n    script_tables = {table_literal}\n    extraction_schema = {extraction_schema_literal}\n    capability_policy = {capability_policy_literal}\n    generated_spec_save_policy = {generated_spec_save_policy_literal}\n    generated_spec_browser_action_plan = {generated_spec_browser_action_plan_literal}\n    generated_spec_field_quality_expectations = {generated_spec_field_quality_expectations_literal}\n    save_useful_information_only = {save_useful_information_only!r}\n\n    def capture_transport(self, url: str):\n        return {module_capture_transport.rsplit('.', 1)[1]}(url)\n{methods_block}\n\n_SCRIPT = {class_name}()\n\nsimulate_schema = _SCRIPT.simulate_schema\napply_schema = _SCRIPT.apply_schema\ncapture_url = _SCRIPT.capture_url\nanalyze_html = _SCRIPT.analyze_html\nrender_view = _SCRIPT.render_view\n'''
 
 
 def write_script_template(file_path: str, class_name: str, module_capture_transport: str, script_tables: list[str], extra_logic: dict | None = None) -> str:

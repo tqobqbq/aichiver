@@ -13,6 +13,12 @@ from webarchiver.route_packages.service import RoutePackageService
 from webarchiver.route_packages.trial_staging import RoutePackageTrialStaging
 from webarchiver.script_runtime.loader import ScriptNotFoundError, get_script_root, load_script_module
 from webarchiver.settings import get_settings
+from webarchiver.site_ai.package_runtime import (
+    package_dir_from_script_path,
+    render_url as render_site_package_url,
+)
+from webarchiver.site_ai.routing import route_script_id_for_apex
+from webarchiver.site_ai.contracts import RenderResult
 from webarchiver.worker.contracts import CaptureRequest, TrialCaptureRequest
 from webarchiver.worker.service import WorkerExecutionService
 
@@ -105,6 +111,12 @@ class ScriptExecutionService:
         apex = self._extract_apex_domain(url)
         apex_row = db.query(ApexDomain).filter(ApexDomain.apex_hostname == apex).one_or_none()
         if apex_row is not None:
+            route_script_id = route_script_id_for_apex(apex_row)
+            if route_script_id:
+                script = db.query(CrawlerScript).filter(CrawlerScript.id == route_script_id).one_or_none()
+                if script is None:
+                    raise ScriptNotFoundError(f"Apex route script not registered: {route_script_id}")
+                return self.execute_with_script(db, url=url, script_id=script.id)
             selection = self._registry_getter().resolve(apex_row.id)
             if selection is not None:
                 if selection.status == "trial":
@@ -341,3 +353,21 @@ class ScriptExecutionService:
             raise ScriptNotFoundError(f"Script not found for capture: {capture_kind}:{capture_id}")
         module = self._load_script_module(script.script_path)
         return module.render_view(capture_id)
+
+    def render_site_ai_url(self, db: Session, *, url: str) -> RenderResult:
+        apex = self._extract_apex_domain(url)
+        apex_row = (
+            db.query(ApexDomain)
+            .filter(ApexDomain.apex_hostname == apex, ApexDomain.is_deleted.is_(False))
+            .one_or_none()
+        )
+        if apex_row is None:
+            raise ScriptNotFoundError(f"Apex domain is not registered: {apex}")
+        route_script_id = route_script_id_for_apex(apex_row)
+        if not route_script_id:
+            raise ScriptNotFoundError(f"Apex domain is not routed to a site AI package: {apex}")
+        script = db.query(CrawlerScript).filter(CrawlerScript.id == route_script_id).one_or_none()
+        if script is None:
+            raise ScriptNotFoundError(f"Apex route script not registered: {route_script_id}")
+        package_dir = package_dir_from_script_path(script.script_path)
+        return render_site_package_url(package_dir, url)

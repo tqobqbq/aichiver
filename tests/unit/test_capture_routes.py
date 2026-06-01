@@ -66,6 +66,7 @@ def test_list_captures_returns_items() -> None:
             "finished_at": None,
             "script_id": 7,
             "artifact_id": 5,
+            "artifact_processor_script_id": 0,
             "content_type_code": 10,
         },
     )()
@@ -80,6 +81,7 @@ def test_list_captures_returns_items() -> None:
             "script_id": 8,
             "request_artifact_id": 6,
             "response_artifact_id": 9,
+            "artifact_processor_script_id": 0,
             "content_type_code": 11,
         },
     )()
@@ -97,6 +99,7 @@ def test_list_captures_returns_items() -> None:
             "captured_at": None,
             "script_id": 7,
             "artifact_id": 5,
+            "artifact_processor_script_id": 0,
             "content_type_code": 10,
         },
         {
@@ -108,6 +111,7 @@ def test_list_captures_returns_items() -> None:
             "script_id": 8,
             "request_artifact_id": 6,
             "response_artifact_id": 9,
+            "artifact_processor_script_id": 0,
             "content_type_code": 11,
         },
     ]
@@ -179,6 +183,7 @@ def test_get_capture_returns_payload() -> None:
         "captured_at": None,
         "script_id": 3,
         "script_path": "scripts/example.py",
+        "artifact_processor_script_id": 0,
         "used_session_reuse": False,
         "content_type_code": 12,
         "artifact_id": 99,

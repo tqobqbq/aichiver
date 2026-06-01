@@ -83,6 +83,7 @@ class ApexDomain(TimestampMixin, SoftDeleteMixin, Base):
     crawl_count: Mapped[int] = mapped_column(Integer, default=0)
     success_count: Mapped[int] = mapped_column(Integer, default=0)
     failure_count: Mapped[int] = mapped_column(Integer, default=0)
+    route_script_id: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
     notes_json: Mapped[dict | None] = mapped_column(JSONB, nullable=True)
 
 
@@ -179,6 +180,7 @@ class GetCapture(TimestampMixin, SoftDeleteMixin, Base):
     url_id: Mapped[int] = mapped_column(ForeignKey("urls.id"), index=True)
     script_id: Mapped[int] = mapped_column(ForeignKey("crawler_scripts.id"), index=True)
     artifact_id: Mapped[int | None] = mapped_column(ForeignKey("artifacts.id"), nullable=True)
+    artifact_processor_script_id: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
     trigger_type: Mapped[TriggerType] = mapped_column(
         Enum(TriggerType, name="trigger_type", values_callable=_enum_values),
         default=TriggerType.SEED,
@@ -202,6 +204,7 @@ class PostCapture(TimestampMixin, SoftDeleteMixin, Base):
     script_id: Mapped[int] = mapped_column(ForeignKey("crawler_scripts.id"), index=True)
     request_artifact_id: Mapped[int | None] = mapped_column(ForeignKey("artifacts.id"), nullable=True)
     response_artifact_id: Mapped[int | None] = mapped_column(ForeignKey("artifacts.id"), nullable=True)
+    artifact_processor_script_id: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
     trigger_type: Mapped[TriggerType] = mapped_column(
         Enum(TriggerType, name="trigger_type", values_callable=_enum_values),
         default=TriggerType.SEED,

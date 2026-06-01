@@ -53,6 +53,7 @@ class PostBaselineCrawlerScript:
                 script_id=script_id,
                 request_artifact_id=request_artifact.id,
                 response_artifact_id=response_artifact.id,
+                artifact_processor_script_id=0,
                 trigger_type=TriggerType.SEED,
                 status=CaptureStatus.COMPLETED,
                 http_status=response.status_code,

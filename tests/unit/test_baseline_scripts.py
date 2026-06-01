@@ -1,4 +1,5 @@
 from pathlib import Path
+import json
 
 
 def test_requests_baseline_script_exists() -> None:
@@ -22,6 +23,36 @@ def test_baseline_capture_constructors_use_current_capture_schema() -> None:
     assert "PostCapture(\n                url_id=request_url_row.id" in (
         root / "scripts" / "system" / "post_script_base.py"
     ).read_text()
+
+
+def test_generated_style_script_artifact_payload_keeps_useful_text_not_template_html() -> None:
+    from scripts.system.baseline_script_base import BaselineCrawlerScript
+    from webarchiver.capture.base import CaptureResult
+
+    class GeneratedStyleScript(BaselineCrawlerScript):
+        save_useful_information_only = True
+        extraction_schema = {"record_type": "article", "fields": [], "key_fields": []}
+        generated_spec_save_policy = {"useful_information": ["article body"], "template_noise": ["nav"]}
+
+    html = "<html><body><nav>Home Menu</nav><main><h1>Title</h1><p>Useful body text here.</p></main></body></html>"
+    payload_bytes, content_type, processor_script_id = GeneratedStyleScript().artifact_payload(
+        script_id=17,
+        url="https://example.com/a",
+        capture_result=CaptureResult(
+            request_url="https://example.com/a",
+            final_url="https://example.com/a",
+            status_code=200,
+            content_type="text/html",
+            raw_bytes=html.encode("utf-8"),
+            html=html,
+        ),
+    )
+
+    payload = json.loads(payload_bytes.decode("utf-8"))
+    assert content_type.startswith("application/json")
+    assert processor_script_id == 17
+    assert "Useful body text here." in payload["useful_text"]
+    assert "Home Menu" not in payload["useful_text"]
 
 
 def test_baseline_discovered_url_ingest_skips_non_http_urls() -> None:

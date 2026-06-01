@@ -18,6 +18,7 @@ from webarchiver.db.models import Artifact, GetCapture, PostCapture
 from webarchiver.extract.readable_text import READABLE_TEXT_EXTRACTION_DESCRIPTOR, readability_signal
 from webarchiver.replay.urlkey_index import upsert_replay_urlkey_capture_index
 from webarchiver.settings import get_settings
+from webarchiver.site_ai.service import SiteAiCrawlerGenerationService
 from webarchiver.storage.factory import build_artifact_storage
 
 
@@ -49,6 +50,7 @@ class ArchiveService:
         create_tables_fn: Callable[[], None] = create_tables,
         ensure_codebooks_fn: Callable[[Session], None] = ensure_codebooks,
         ensure_seed_script_registration_fn: Callable[[Session, str], Any] = ensure_seed_script_registration,
+        site_ai_generation: SiteAiCrawlerGenerationService | None = None,
     ) -> None:
         self.script_execution = script_execution or ScriptExecutionService()
         self.frontier_runner = frontier_runner or FrontierRunner()
@@ -56,6 +58,9 @@ class ArchiveService:
         self._create_tables = create_tables_fn
         self._ensure_codebooks = ensure_codebooks_fn
         self._ensure_seed_script_registration = ensure_seed_script_registration_fn
+        self.site_ai_generation = site_ai_generation or SiteAiCrawlerGenerationService(
+            workflow_factory=self._site_ai_workflow,
+        )
 
     def bootstrap(self, db: Session) -> dict[str, int]:
         self._create_tables()
@@ -100,7 +105,9 @@ class ArchiveService:
                 "trial_run_id": result.trial_run_id,
             }
         upsert_replay_urlkey_capture_index(db, capture_kind=str(result.capture_kind), capture_id=int(result.capture_id))
-        return _capture_result_payload(url, result)
+        payload = _capture_result_payload(url, result)
+        self._attach_site_ai_generation(db, payload, url=url)
+        return payload
 
     def capture_url_with_script(
         self,
@@ -127,6 +134,10 @@ class ArchiveService:
     def render_capture(self, db: Session, *, capture_kind: str, capture_id: int) -> str:
         return self.script_execution.render_capture(db, capture_kind=capture_kind, capture_id=capture_id)
 
+    def render_site_ai_url(self, db: Session, *, url: str) -> dict[str, object]:
+        result = self.script_execution.render_site_ai_url(db, url=url)
+        return result.model_dump(mode="json", exclude_none=True)
+
     def run_next_frontier(
         self,
         db: Session,
@@ -134,7 +145,35 @@ class ArchiveService:
         proxy_url: str | None = None,
     ) -> dict[str, object] | None:
         with use_capture_proxy(proxy_url):
-            return self.frontier_runner.run_next(db)
+            result = self.frontier_runner.run_next(db)
+        if isinstance(result, dict):
+            self._attach_site_ai_generation(db, result)
+        return result
+
+    def _site_ai_workflow(self):
+        from webarchiver.site_ai.generated_workflow import GeneratedScriptWorkflow
+
+        return GeneratedScriptWorkflow(archive_service=self)
+
+    def _attach_site_ai_generation(
+        self,
+        db: Session,
+        payload: dict[str, object],
+        *,
+        url: str | None = None,
+    ) -> None:
+        if self.site_ai_generation is None:
+            return
+        try:
+            generation = self.site_ai_generation.maybe_generate_after_capture_result(db, payload, url=url)
+        except Exception as exc:
+            generation = {
+                "status": "failed",
+                "error_kind": type(exc).__name__,
+                "error": str(exc)[:500],
+            }
+        if isinstance(generation, dict) and generation.get("status") != "not_eligible":
+            payload["site_ai_generation"] = generation
 
 
 def _capture_readable_text_extraction(

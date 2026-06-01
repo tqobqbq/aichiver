@@ -1,0 +1,594 @@
+from __future__ import annotations
+
+from datetime import UTC, datetime
+import re
+from typing import Any, Callable
+
+from sqlalchemy.orm import Session
+
+from webarchiver.db.enums import CaptureStatus
+from webarchiver.db.models import (
+    ApexDomain,
+    Artifact,
+    ContentTypeCode,
+    FrontierAttempt,
+    FullDomain,
+    GetCapture,
+    PostCapture,
+    Url,
+)
+from webarchiver.replay.render_interpretation import _decode_with_charset_detection
+from webarchiver.scheduler.domain_identity import extract_apex_domain
+from webarchiver.site_ai.policy import ApexGenerationSignal, GenerationTriggerPolicy
+from webarchiver.site_ai.routing import route_script_id_for_apex
+from webarchiver.site_ai.site_packages import materialize_site_package
+from webarchiver.storage.factory import build_artifact_storage
+
+
+WorkflowFactory = Callable[[], Any]
+
+
+class SiteAiCrawlerGenerationService:
+    """Threshold-triggered per-site crawler generation.
+
+    The service owns mainline-3 orchestration:
+    count apex-domain crawl evidence, call the generated-script workflow once
+    an apex qualifies, materialize the generated script under ``scripts/<id>/``,
+    and update ``apex_domains.route_script_id``. It deliberately does not own
+    capture execution or frontier scheduling.
+    """
+
+    def __init__(
+        self,
+        *,
+        policy: GenerationTriggerPolicy | None = None,
+        workflow_factory: WorkflowFactory | None = None,
+        storage_factory: Callable[[], Any] = build_artifact_storage,
+        now_fn: Callable[[], datetime] | None = None,
+    ) -> None:
+        self.policy = policy or GenerationTriggerPolicy()
+        self._workflow_factory = workflow_factory or _default_workflow_factory
+        self._storage_factory = storage_factory
+        self._now_fn = now_fn or (lambda: datetime.now(UTC))
+
+    def maybe_generate_after_capture_result(
+        self,
+        db: Session,
+        result: dict[str, object],
+        *,
+        url: str | None = None,
+    ) -> dict[str, object] | None:
+        if not isinstance(db, Session) or not isinstance(result, dict):
+            return None
+        if _is_trial_or_blocked_result(result):
+            return None
+        apex_id = self._apex_id_from_result(db, result, url=url)
+        if apex_id is None:
+            return None
+        return self.maybe_generate_for_apex_id(db, apex_id)
+
+    def maybe_generate_for_apex_id(self, db: Session, apex_domain_id: int) -> dict[str, object] | None:
+        if not isinstance(db, Session):
+            return None
+        apex = (
+            db.query(ApexDomain)
+            .filter(ApexDomain.id == apex_domain_id, ApexDomain.is_deleted.is_(False))
+            .one_or_none()
+        )
+        if apex is None:
+            return None
+        signal = self.generation_signal(db, apex)
+        if not signal.eligible:
+            return {"status": "not_eligible", "apex_domain_id": apex.id, "signal": signal.as_dict()}
+        return self.generate_for_apex(db, apex, signal)
+
+    def generation_signal(self, db: Session, apex: ApexDomain) -> ApexGenerationSignal:
+        route_script_id = route_script_id_for_apex(apex)
+        successful_html_url_count = len(
+            _successful_url_ids(
+                db,
+                apex_domain_id=apex.id,
+                limit=self.policy.successful_html_url_threshold,
+                html_only=True,
+            )
+        )
+        successful_url_count = len(
+            _successful_url_ids(
+                db,
+                apex_domain_id=apex.id,
+                limit=self.policy.successful_url_threshold,
+                html_only=False,
+            )
+        )
+        failed_only_url_count = len(
+            _failed_only_url_ids(
+                db,
+                apex_domain_id=apex.id,
+                limit=self.policy.failed_only_url_threshold,
+            )
+        )
+        if route_script_id:
+            return ApexGenerationSignal(
+                eligible=False,
+                reason="already_routed",
+                trigger=None,
+                successful_html_url_count=successful_html_url_count,
+                successful_url_count=successful_url_count,
+                failed_only_url_count=failed_only_url_count,
+                route_script_id=route_script_id,
+            )
+        if successful_html_url_count >= self.policy.successful_html_url_threshold:
+            trigger = "successful_html_url_threshold"
+        elif successful_url_count >= self.policy.successful_url_threshold:
+            trigger = "successful_url_threshold"
+        elif failed_only_url_count >= self.policy.failed_only_url_threshold:
+            trigger = "failed_only_url_threshold"
+        else:
+            trigger = None
+        return ApexGenerationSignal(
+            eligible=trigger is not None,
+            reason=trigger or "thresholds_not_met",
+            trigger=trigger,
+            successful_html_url_count=successful_html_url_count,
+            successful_url_count=successful_url_count,
+            failed_only_url_count=failed_only_url_count,
+            route_script_id=route_script_id,
+        )
+
+    def generate_for_apex(
+        self,
+        db: Session,
+        apex: ApexDomain,
+        signal: ApexGenerationSignal,
+    ) -> dict[str, object]:
+        if route_script_id_for_apex(apex):
+            return {"status": "skipped", "reason": "already_routed", "apex_domain_id": apex.id}
+
+        self._write_generation_note(
+            apex,
+            status="running",
+            signal=signal,
+            extra={"started_at": self._now_fn().isoformat()},
+        )
+        db.commit()
+
+        samples = self._build_samples(db, apex_domain_id=apex.id, trigger=signal.trigger)
+        if not samples:
+            self._write_generation_note(
+                apex,
+                status="skipped",
+                signal=signal,
+                extra={"reason": "no_usable_samples", "finished_at": self._now_fn().isoformat()},
+            )
+            db.commit()
+            return {
+                "status": "skipped",
+                "reason": "no_usable_samples",
+                "apex_domain_id": apex.id,
+                "signal": signal.as_dict(),
+            }
+
+        try:
+            workflow = self._workflow_factory()
+            generation_result = workflow.create_and_optionally_trial(
+                db,
+                samples=samples,
+                suggested_script_name=_suggested_script_name(apex.apex_hostname),
+                apex_domain=apex.apex_hostname,
+                trial_urls=_trial_urls_from_samples(samples, limit=self.policy.trial_url_limit),
+                summarize_samples=True,
+                use_generated_spec=True,
+                max_repair_attempts=1,
+                max_evaluation_repair_cycles=1,
+            )
+            script_id = _int_or_none(generation_result.get("script_id"))
+            script_path = generation_result.get("script_path")
+            if script_id is None or not isinstance(script_path, str) or not script_path:
+                raise RuntimeError("generated workflow did not return script_id and script_path")
+            folder = materialize_site_package(
+                db,
+                script_id=script_id,
+                source_script_path=script_path,
+                apex_hostname=apex.apex_hostname,
+                apex_domain_id=apex.id,
+                generated_spec=generation_result.get("generated_spec"),
+            )
+            apex.route_script_id = script_id
+            self._write_generation_note(
+                apex,
+                status="generated",
+                signal=signal,
+                extra={
+                    "script_id": script_id,
+                    "script_path": folder["script_path"],
+                    "folder_id": folder["folder_id"],
+                    "finished_at": self._now_fn().isoformat(),
+                    "acceptance": generation_result.get("acceptance"),
+                },
+            )
+            db.commit()
+            generation_result["script_path"] = folder["script_path"]
+            generation_result["script_folder"] = folder
+            return {
+                "status": "generated",
+                "apex_domain_id": apex.id,
+                "apex_hostname": apex.apex_hostname,
+                "route_script_id": script_id,
+                "signal": signal.as_dict(),
+                "script_id": script_id,
+                "script_path": folder["script_path"],
+                "script_folder": folder,
+                "acceptance": generation_result.get("acceptance"),
+            }
+        except Exception as exc:
+            db.rollback()
+            apex = db.query(ApexDomain).filter(ApexDomain.id == apex.id).one_or_none() or apex
+            self._write_generation_note(
+                apex,
+                status="failed",
+                signal=signal,
+                extra={
+                    "error_kind": type(exc).__name__,
+                    "error": str(exc)[:500],
+                    "finished_at": self._now_fn().isoformat(),
+                },
+            )
+            db.commit()
+            return {
+                "status": "failed",
+                "apex_domain_id": apex.id,
+                "apex_hostname": apex.apex_hostname,
+                "signal": signal.as_dict(),
+                "error_kind": type(exc).__name__,
+                "error": str(exc)[:500],
+            }
+
+    def _build_samples(
+        self,
+        db: Session,
+        *,
+        apex_domain_id: int,
+        trigger: str | None,
+    ) -> list[dict[str, object]]:
+        samples = _successful_capture_samples(
+            db,
+            apex_domain_id=apex_domain_id,
+            limit=self.policy.sample_limit,
+            storage=self._storage_factory(),
+        )
+        if samples:
+            return samples
+        if trigger == "failed_only_url_threshold":
+            return _failed_url_samples(db, apex_domain_id=apex_domain_id, limit=self.policy.sample_limit)
+        return _successful_url_only_samples(db, apex_domain_id=apex_domain_id, limit=self.policy.sample_limit)
+
+    def _apex_id_from_result(
+        self,
+        db: Session,
+        result: dict[str, object],
+        *,
+        url: str | None,
+    ) -> int | None:
+        capture_id = _int_or_none(result.get("capture_id"))
+        capture_kind = str(result.get("capture_kind") or "").strip().lower()
+        if capture_id is not None and capture_kind:
+            apex_id = _apex_id_for_capture(db, capture_kind=capture_kind, capture_id=capture_id)
+            if apex_id is not None:
+                return apex_id
+        attempt_id = _int_or_none(result.get("frontier_attempt_id"))
+        if attempt_id is not None:
+            attempt = db.query(FrontierAttempt).filter(FrontierAttempt.id == attempt_id).one_or_none()
+            if attempt is not None:
+                return _apex_id_for_url_id(db, attempt.url_id)
+        audit = result.get("frontier_decision_audit")
+        if isinstance(audit, dict):
+            selected_url_id = _int_or_none(audit.get("selected_url_id"))
+            if selected_url_id is not None:
+                apex_id = _apex_id_for_url_id(db, selected_url_id)
+                if apex_id is not None:
+                    return apex_id
+        if isinstance(url, str) and url.strip():
+            apex_hostname = extract_apex_domain(url)
+            row = db.query(ApexDomain).filter(ApexDomain.apex_hostname == apex_hostname).one_or_none()
+            return row.id if row is not None else None
+        return None
+
+    def _write_generation_note(
+        self,
+        apex: ApexDomain,
+        *,
+        status: str,
+        signal: ApexGenerationSignal,
+        extra: dict[str, object],
+    ) -> None:
+        notes = dict(apex.notes_json or {})
+        notes["site_ai_generation"] = {
+            "profile": "site-ai-generation-state-v1",
+            "status": status,
+            "signal": signal.as_dict(),
+            **extra,
+        }
+        apex.notes_json = notes
+
+
+def _default_workflow_factory() -> Any:
+    from webarchiver.site_ai.generated_workflow import GeneratedScriptWorkflow
+
+    return GeneratedScriptWorkflow()
+
+
+def _is_trial_or_blocked_result(result: dict[str, object]) -> bool:
+    status = str(result.get("status") or "").strip()
+    return status in {"trial_captured", "trial_failed", "blocked_trial_quota"}
+
+
+def _successful_url_ids(
+    db: Session,
+    *,
+    apex_domain_id: int,
+    limit: int,
+    html_only: bool,
+) -> set[int]:
+    url_ids: set[int] = set()
+    _extend_limited(url_ids, _successful_get_url_ids(db, apex_domain_id, limit=limit, html_only=html_only), limit)
+    if len(url_ids) < limit:
+        _extend_limited(url_ids, _successful_post_url_ids(db, apex_domain_id, limit=limit, html_only=html_only), limit)
+    return url_ids
+
+
+def _successful_get_url_ids(
+    db: Session,
+    apex_domain_id: int,
+    *,
+    limit: int,
+    html_only: bool,
+) -> list[int]:
+    query = (
+        db.query(GetCapture.url_id)
+        .join(Url, Url.id == GetCapture.url_id)
+        .join(FullDomain, FullDomain.id == Url.full_domain_id)
+        .filter(
+            FullDomain.apex_domain_id == apex_domain_id,
+            GetCapture.is_deleted.is_(False),
+            GetCapture.status == CaptureStatus.COMPLETED,
+            GetCapture.http_status >= 200,
+            GetCapture.http_status < 300,
+        )
+    )
+    if html_only:
+        query = query.join(ContentTypeCode, ContentTypeCode.id == GetCapture.content_type_code).filter(
+            _html_content_type_filter(ContentTypeCode.name)
+        )
+    return [int(row[0]) for row in query.distinct().limit(limit).all()]
+
+
+def _successful_post_url_ids(
+    db: Session,
+    apex_domain_id: int,
+    *,
+    limit: int,
+    html_only: bool,
+) -> list[int]:
+    query = (
+        db.query(PostCapture.url_id)
+        .join(Url, Url.id == PostCapture.url_id)
+        .join(FullDomain, FullDomain.id == Url.full_domain_id)
+        .filter(
+            FullDomain.apex_domain_id == apex_domain_id,
+            PostCapture.is_deleted.is_(False),
+            PostCapture.status == CaptureStatus.COMPLETED,
+            PostCapture.http_status >= 200,
+            PostCapture.http_status < 300,
+        )
+    )
+    if html_only:
+        query = query.join(ContentTypeCode, ContentTypeCode.id == PostCapture.content_type_code).filter(
+            _html_content_type_filter(ContentTypeCode.name)
+        )
+    return [int(row[0]) for row in query.distinct().limit(limit).all()]
+
+
+def _failed_only_url_ids(db: Session, *, apex_domain_id: int, limit: int) -> set[int]:
+    rows = (
+        db.query(Url.id)
+        .join(FullDomain, FullDomain.id == Url.full_domain_id)
+        .filter(
+            FullDomain.apex_domain_id == apex_domain_id,
+            Url.is_deleted.is_(False),
+            Url.last_success_at.is_(None),
+            Url.last_error_kind.isnot(None),
+            Url.consecutive_failures > 0,
+        )
+        .distinct()
+        .limit(limit)
+        .all()
+    )
+    return {int(row[0]) for row in rows}
+
+
+def _successful_capture_samples(
+    db: Session,
+    *,
+    apex_domain_id: int,
+    limit: int,
+    storage: Any,
+) -> list[dict[str, object]]:
+    samples: list[dict[str, object]] = []
+    rows = (
+        db.query(GetCapture, Url, ContentTypeCode.name)
+        .join(Url, Url.id == GetCapture.url_id)
+        .join(FullDomain, FullDomain.id == Url.full_domain_id)
+        .outerjoin(ContentTypeCode, ContentTypeCode.id == GetCapture.content_type_code)
+        .filter(
+            FullDomain.apex_domain_id == apex_domain_id,
+            GetCapture.is_deleted.is_(False),
+            GetCapture.status == CaptureStatus.COMPLETED,
+            GetCapture.http_status >= 200,
+            GetCapture.http_status < 300,
+            GetCapture.artifact_id.isnot(None),
+        )
+        .order_by(GetCapture.id.asc())
+        .limit(max(limit * 3, limit))
+        .all()
+    )
+    rows = sorted(rows, key=lambda row: (0 if _is_html_content_type(row[2]) else 1, row[0].id))
+    for capture, url, content_type in rows:
+        sample = _sample_from_get_capture(db, capture, url, content_type=content_type, storage=storage)
+        if sample is not None:
+            samples.append(sample)
+        if len(samples) >= limit:
+            break
+    return samples
+
+
+def _sample_from_get_capture(
+    db: Session,
+    capture: GetCapture,
+    url: Url,
+    *,
+    content_type: str | None,
+    storage: Any,
+) -> dict[str, object] | None:
+    if capture.artifact_id is None:
+        return None
+    artifact = (
+        db.query(Artifact)
+        .filter(Artifact.id == capture.artifact_id, Artifact.is_deleted.is_(False))
+        .one_or_none()
+    )
+    if artifact is None:
+        return None
+    try:
+        raw = storage.get_bytes(artifact.storage_path)
+    except FileNotFoundError:
+        return None
+    normalized_content_type = (content_type or "text/html").split(";", 1)[0].strip().lower()
+    decoded, decoded_ok, _ = _decode_with_charset_detection(raw, content_type=content_type or "text/html")
+    if not decoded_ok or decoded is None:
+        return None
+    sample: dict[str, object] = {
+        "url": capture.final_url or url.original_url,
+        "content_type": normalized_content_type,
+        "http_status": capture.http_status,
+        "source_capture_id": capture.id,
+        "capture_kind": "get",
+    }
+    if _is_html_content_type(content_type):
+        sample["html"] = decoded
+    else:
+        sample["text"] = decoded
+    return sample
+
+
+def _successful_url_only_samples(db: Session, *, apex_domain_id: int, limit: int) -> list[dict[str, object]]:
+    rows = (
+        db.query(Url)
+        .join(FullDomain, FullDomain.id == Url.full_domain_id)
+        .filter(
+            FullDomain.apex_domain_id == apex_domain_id,
+            Url.is_deleted.is_(False),
+            Url.last_success_at.isnot(None),
+        )
+        .order_by(Url.id.asc())
+        .limit(limit)
+        .all()
+    )
+    return [{"url": row.original_url, "source": "successful_url_without_decodable_capture"} for row in rows]
+
+
+def _failed_url_samples(db: Session, *, apex_domain_id: int, limit: int) -> list[dict[str, object]]:
+    rows = (
+        db.query(Url)
+        .join(FullDomain, FullDomain.id == Url.full_domain_id)
+        .filter(
+            FullDomain.apex_domain_id == apex_domain_id,
+            Url.is_deleted.is_(False),
+            Url.last_success_at.is_(None),
+            Url.last_error_kind.isnot(None),
+            Url.consecutive_failures > 0,
+        )
+        .order_by(Url.id.asc())
+        .limit(limit)
+        .all()
+    )
+    return [
+        {
+            "url": row.original_url,
+            "failure": True,
+            "error_kind": row.last_error_kind,
+            "consecutive_failures": row.consecutive_failures,
+        }
+        for row in rows
+    ]
+
+
+def _apex_id_for_capture(db: Session, *, capture_kind: str, capture_id: int) -> int | None:
+    capture: Any
+    if capture_kind == "get":
+        capture = db.query(GetCapture).filter(GetCapture.id == capture_id).one_or_none()
+    elif capture_kind == "post":
+        capture = db.query(PostCapture).filter(PostCapture.id == capture_id).one_or_none()
+    else:
+        return None
+    if capture is None:
+        return None
+    return _apex_id_for_url_id(db, capture.url_id)
+
+
+def _apex_id_for_url_id(db: Session, url_id: int | None) -> int | None:
+    if url_id is None:
+        return None
+    row = (
+        db.query(FullDomain.apex_domain_id)
+        .join(Url, Url.full_domain_id == FullDomain.id)
+        .filter(Url.id == url_id)
+        .one_or_none()
+    )
+    return int(row[0]) if row is not None else None
+
+
+def _html_content_type_filter(column: Any) -> Any:
+    lowered = column.ilike("text/html%")
+    return lowered | column.ilike("application/xhtml+xml%")
+
+
+def _is_html_content_type(content_type: str | None) -> bool:
+    text = (content_type or "").split(";", 1)[0].strip().lower()
+    return text in {"text/html", "application/xhtml+xml"}
+
+
+def _extend_limited(target: set[int], values: list[int], limit: int) -> None:
+    for value in values:
+        target.add(int(value))
+        if len(target) >= limit:
+            return
+
+
+def _suggested_script_name(apex_hostname: str) -> str:
+    normalized = re.sub(r"[^A-Za-z0-9_]+", "_", apex_hostname.strip().lower()).strip("_")
+    if not normalized:
+        normalized = "unknown_site"
+    if normalized[0].isdigit():
+        normalized = f"site_{normalized}"
+    return f"site_ai_{normalized}_crawler"
+
+
+def _trial_urls_from_samples(samples: list[dict[str, object]], *, limit: int) -> list[str]:
+    urls: list[str] = []
+    for sample in samples:
+        url = sample.get("url")
+        if isinstance(url, str) and url.strip() and url not in urls:
+            urls.append(url)
+        if len(urls) >= limit:
+            break
+    return urls
+
+
+def _int_or_none(value: object) -> int | None:
+    if isinstance(value, bool):
+        return None
+    if isinstance(value, int):
+        return value
+    if isinstance(value, str) and value.strip().isdigit():
+        return int(value)
+    return None

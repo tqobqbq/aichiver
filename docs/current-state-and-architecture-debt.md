@@ -21,14 +21,15 @@
 - `src/webarchiver/application/archive_service.py`
 - `src/webarchiver/application/script_execution.py`
 - `src/webarchiver/application/frontier.py`
-- `src/webarchiver/application/generated_workflow.py`
-- `src/webarchiver/application/script_generation.py`
+- `src/webarchiver/site_ai/generated_workflow.py`
+- `src/webarchiver/site_ai/script_generation.py`
 
 根级同名 orchestration facade 不再保留；新增编排代码直接进入 `application/` 或具体领域模块。
 
 ### 当前实现
 
 - `src/webarchiver/service.py`、`src/webarchiver/frontier_runner.py`、`src/webarchiver/generated_workflow.py`、`src/webarchiver/script_service.py`、`src/webarchiver/script_generation.py` 已删除
+- 主线三实现集中在 `src/webarchiver/site_ai/`；`src/webarchiver/ai/` 与 `application/generated_workflow.py`、`application/script_generation.py` 只保留兼容导出
 - `src/webarchiver/ai/extractor_generator.py` 和 `webarchiver.ai.script_generator.generate_extractor` 旧 Python alias 已删除；CLI `generate-extractor` 作为用户命令名保留
 - `src/webarchiver/application/__init__.py` 不再懒加载 re-export 编排类；内部代码直接从具体 `application.*` 模块导入
 - 仓库内部主要行为测试已迁到 `src/webarchiver/application/` 入口，根级模块不再作为默认实现入口
@@ -45,7 +46,7 @@
 
 ### 建议收敛顺序
 
-1. 新代码只走具体 `application.*` 模块或明确领域模块
+1. 新代码只走具体 `application.*` 模块或明确领域模块；主线三新增代码进入 `site_ai`
 2. 删除继续只做转发的 Python alias / wrapper
 3. 新增行为测试默认导入具体实现模块，例如 `webarchiver.application.frontier`
 

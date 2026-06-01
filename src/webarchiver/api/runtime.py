@@ -8,13 +8,13 @@ shares one composition point instead of instantiating its own service objects.
 
 from webarchiver.application.archive_service import ArchiveService
 from webarchiver.application.frontier import FrontierRunner
-from webarchiver.application.generated_workflow import GeneratedScriptWorkflow
+from webarchiver.site_ai.generated_workflow import GeneratedScriptWorkflow
 from webarchiver.db.models import CrawlerScript
 from webarchiver.route_packages.service import RoutePackageService
 from webarchiver.search.service import search_captures, summarize_search_facets
 from webarchiver.application.topic_learning import TopicLearningService
 from webarchiver.application.topic_review import TopicReviewService
-from webarchiver.application.script_generation import (
+from webarchiver.site_ai.script_generation import (
     generate_script_file,
     get_generated_scripts_dir,
     register_generated_script,

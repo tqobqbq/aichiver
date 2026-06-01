@@ -27,6 +27,7 @@ from webarchiver.api.routes_review_dashboard import router as review_dashboard_r
 from webarchiver.api.routes_scripts import router as scripts_router
 from webarchiver.api.routes_script_templates import router as script_templates_router
 from webarchiver.api.routes_search import router as search_router
+from webarchiver.api.routes_site_ai import router as site_ai_router
 from webarchiver.api.routes_topic_review import router as topic_review_router
 from webarchiver.api.routes_tables import router as tables_router
 from webarchiver.settings import get_settings
@@ -83,6 +84,7 @@ def create_app(
     app.include_router(script_templates_router)
     app.include_router(generated_scripts_router)
     app.include_router(search_router)
+    app.include_router(site_ai_router)
     app.include_router(topic_review_router)
     app.include_router(tables_router)
     app.include_router(replay_router)

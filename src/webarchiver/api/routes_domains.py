@@ -24,6 +24,7 @@ def list_apex_domains(db: Session = Depends(db_session)) -> dict[str, list]:
                 "crawl_count": item.crawl_count,
                 "success_count": item.success_count,
                 "failure_count": item.failure_count,
+                "route_script_id": item.route_script_id,
             }
             for item in items
         ]
@@ -70,6 +71,7 @@ def list_domain_captures(apex_domain_id: int, db: Session = Depends(db_session))
             "crawl_count": apex.crawl_count,
             "success_count": apex.success_count,
             "failure_count": apex.failure_count,
+            "route_script_id": apex.route_script_id,
         },
         "captures": {
             "get": [

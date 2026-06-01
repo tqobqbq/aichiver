@@ -9,10 +9,10 @@ from unittest.mock import MagicMock
 
 import pytest
 
-from webarchiver.ai.codex_config import CodexAIConfig
-from webarchiver.ai.generated_spec import GeneratedSpecV1
-from webarchiver.ai.prompts import GENERATED_SPEC_PROMPT
-from webarchiver.ai.providers.claude import (
+from webarchiver.site_ai.codex_config import CodexAIConfig
+from webarchiver.site_ai.generated_spec import GeneratedSpecV1
+from webarchiver.site_ai.prompts import GENERATED_SPEC_PROMPT
+from webarchiver.site_ai.providers.claude import (
     ClaudeProvider,
     CircuitBreakerOpenError,
     LLMProviderBudgetError,

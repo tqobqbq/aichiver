@@ -2,7 +2,7 @@ from types import SimpleNamespace
 from unittest.mock import MagicMock
 
 from webarchiver.application.archive_service import ArchiveService
-from webarchiver.application.generated_workflow import GeneratedScriptWorkflow
+from webarchiver.site_ai.generated_workflow import GeneratedScriptWorkflow
 from webarchiver.db.models import Artifact, GetCapture
 
 

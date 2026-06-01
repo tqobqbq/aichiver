@@ -1,11 +1,14 @@
 from __future__ import annotations
 
+import json
+
 from webarchiver.capture.base import CaptureResult
 from webarchiver.db.enums import CaptureStatus, TopicTermStatus, TriggerType
 from webarchiver.db.codebooks import content_type_codes
 from webarchiver.db.models import GetCapture, TopicFrontierState, TopicScorerVersion, TopicTermCandidate, Url
 from webarchiver.db.session import SessionLocal
 from webarchiver.candidate_discovery.pipeline import DiscoveredUrlIngestor
+from webarchiver.extract.readable_text import readability_signal, readable_text_preview
 from webarchiver.replay.render_context import RenderContext, render_context_message
 from webarchiver.replay.render_interpretation import build_render_context
 from webarchiver.scoring.topic_link_scorer import TOPIC_LINK_SCORER_VERSION, TopicScorerParameters
@@ -76,6 +79,7 @@ def ensure_topic_frontier_state(
 
 class BaselineCrawlerScript:
     script_tables = ["baseline_records"]
+    save_useful_information_only = False
 
     def _discovered_url_ingestor(self) -> DiscoveredUrlIngestor:
         return DiscoveredUrlIngestor(ensure_frontier_state_fn=ensure_topic_frontier_state)
@@ -109,38 +113,73 @@ class BaselineCrawlerScript:
             return 25
         return 20
 
+    def artifact_payload(
+        self,
+        *,
+        script_id: int,
+        url: str,
+        capture_result: CaptureResult,
+    ) -> tuple[bytes, str, int]:
+        response_bytes = capture_result.raw_bytes or (capture_result.html or capture_result.text_content or "").encode("utf-8")
+        if not self.save_useful_information_only:
+            return response_bytes, capture_result.content_type or "application/octet-stream", 0
+
+        source_text = capture_result.html or capture_result.text_content or response_bytes.decode("utf-8", errors="ignore")
+        useful_text = readable_text_preview(source_text)
+        payload = {
+            "profile": "site-ai-useful-artifact-v1",
+            "source_url": capture_result.final_url or url,
+            "source_content_type": capture_result.content_type,
+            "useful_text": useful_text,
+            "readability_signal": readability_signal(source_text),
+            "extraction_schema": getattr(self, "extraction_schema", None),
+            "save_policy": getattr(self, "generated_spec_save_policy", None),
+        }
+        return (
+            json.dumps(payload, ensure_ascii=False, sort_keys=True).encode("utf-8"),
+            "application/json; profile=webarchiver.site-ai-useful-artifact-v1",
+            script_id,
+        )
+
     def capture_url(self, script_id: int, url: str, **kwargs) -> dict:
         db = SessionLocal()
         try:
             ctx = ScriptContext(db=db, script_id=script_id)
             capture_result = self.capture_transport(url)
             url_row = ctx.get_or_create_url(url, method_name="get")
-            response_bytes = capture_result.raw_bytes or (capture_result.html or capture_result.text_content or "").encode("utf-8")
-            artifact = ctx.store_artifact(response_bytes, capture_result.content_type)
+            response_bytes, artifact_content_type, artifact_processor_script_id = self.artifact_payload(
+                script_id=script_id,
+                url=url,
+                capture_result=capture_result,
+            )
+            artifact = ctx.store_artifact(response_bytes, artifact_content_type)
             capture = GetCapture(
                 url_id=url_row.id,
                 script_id=script_id,
                 artifact_id=artifact.id,
+                artifact_processor_script_id=artifact_processor_script_id,
                 trigger_type=TriggerType.SEED,
                 status=CaptureStatus.COMPLETED,
                 http_status=capture_result.status_code,
-                content_type_code=_capture_content_type_code(db, capture_result.content_type),
+                content_type_code=_capture_content_type_code(db, artifact_content_type),
                 final_url=capture_result.final_url,
             )
             db.add(capture)
             db.flush()
             discovered = self._record_discovered_urls(ctx, capture_id=capture.id, source_url=capture_result.final_url or url, html=capture_result.html or "")
             discovered.extend(self._record_network_discovered_urls(ctx, capture_result, source_capture_id=capture.id))
-            self_validation_passed = bool(capture_result.raw_bytes)
+            self_validation_passed = bool(response_bytes)
             ctx.record_trial(
                 capture_kind="get",
                 capture_id=capture.id,
                 success=True,
                 self_validation_passed=self_validation_passed,
                 validation_report_json={
-                    "raw_present": bool(capture_result.raw_bytes),
+                    "raw_present": bool(response_bytes),
                     "status_code": capture_result.status_code,
-                    "content_type": capture_result.content_type,
+                    "content_type": artifact_content_type,
+                    "source_content_type": capture_result.content_type,
+                    "artifact_processor_script_id": artifact_processor_script_id,
                     "discovered_count": len(discovered),
                 },
             )

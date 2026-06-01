@@ -11,8 +11,8 @@ PRIMARY_ORCHESTRATION_TESTS = {
     "tests/unit/test_service.py": "from webarchiver.application.archive_service import ArchiveService",
     "tests/unit/test_script_service.py": "from webarchiver.application.script_execution import ScriptExecutionService",
     "tests/unit/test_frontier_runner.py": "from webarchiver.application.frontier import FrontierRunner",
-    "tests/unit/test_generated_workflow.py": "from webarchiver.application.generated_workflow import GeneratedScriptWorkflow",
-    "tests/unit/test_generated_workflow_metadata.py": "from webarchiver.application.generated_workflow import GeneratedScriptWorkflow",
+    "tests/unit/test_generated_workflow.py": "from webarchiver.site_ai.generated_workflow import GeneratedScriptWorkflow",
+    "tests/unit/test_generated_workflow_metadata.py": "from webarchiver.site_ai.generated_workflow import GeneratedScriptWorkflow",
     "tests/unit/test_route_package_e2e.py": "from webarchiver.application.script_execution import ScriptExecutionService",
 }
 
@@ -117,7 +117,7 @@ def test_application_modules_do_not_import_root_compatibility_orchestration() ->
         "src/webarchiver/application/archive_service.py",
         "src/webarchiver/application/script_execution.py",
         "src/webarchiver/application/frontier.py",
-        "src/webarchiver/application/generated_workflow.py",
+        "src/webarchiver/site_ai/generated_workflow.py",
     ]
     forbidden_imports = (
         "from webarchiver.service import",

@@ -1,6 +1,6 @@
 from unittest.mock import MagicMock
 
-from webarchiver.ai.script_generator import generate_script
+from webarchiver.site_ai.script_generator import generate_script
 
 
 def test_script_generator_uses_preferred_name() -> None:

@@ -1,0 +1,135 @@
+from types import SimpleNamespace
+from unittest.mock import MagicMock
+
+from webarchiver.site_ai.site_packages import (
+    load_extraction_contract,
+    load_package_manifest,
+    materialize_site_package,
+    safe_apex_folder,
+)
+
+
+def _generated_spec_payload() -> dict[str, object]:
+    return {
+        "site_profile": {
+            "site_name": "Example",
+            "domains": ["example.com"],
+            "site_type": "article_site",
+            "confidence": 0.9,
+        },
+        "route_spec": {
+            "routes": [
+                {
+                    "name": "article_detail",
+                    "url_patterns": ["/articles/*"],
+                    "page_type": "article_detail",
+                    "extraction_target": "article",
+                }
+            ]
+        },
+        "extraction_spec": {
+            "record_type": "article",
+            "fields": [
+                {"name": "source_url", "field_type": "url", "required": True, "description": "Source URL"},
+                {"name": "title", "field_type": "string", "required": True, "description": "Title"},
+                {"name": "body", "field_type": "text", "required": True, "description": "Body"},
+                {"name": "hero_image", "field_type": "url", "required": False, "description": "Hero image"},
+            ],
+            "key_fields": ["source_url"],
+            "selector_artifacts": [
+                {
+                    "field": "body",
+                    "primary_selector": "article .body",
+                    "dom_region": "article",
+                    "selector_fingerprint": "body-fingerprint",
+                    "confidence_threshold": 0.8,
+                }
+            ],
+        },
+        "save_policy": {
+            "useful_information": ["title", "full body text", "inline images"],
+            "template_noise": ["ads", "previous/next links"],
+            "evidence_requirements": ["article body selector"],
+            "raw_capture_policy": "structured_only",
+        },
+    }
+
+
+def test_safe_apex_folder_rejects_path_like_values() -> None:
+    assert safe_apex_folder("HTTPS://Example.COM:443/path?q=1") == "example.com"
+
+
+def test_materialize_site_package_writes_contract_manifest_and_render_surface(tmp_path) -> None:
+    source = tmp_path / "generated.py"
+    source.write_text("def capture_url(**kwargs):\n    return {'record_view': {}}\n", encoding="utf-8")
+    script = SimpleNamespace(id=42, script_path=str(source))
+    query = MagicMock()
+    query.filter.return_value.one_or_none.return_value = script
+    db = MagicMock()
+    db.query.return_value = query
+
+    result = materialize_site_package(
+        db,
+        script_id=42,
+        source_script_path=str(source),
+        apex_hostname="Example.COM",
+        apex_domain_id=7,
+        generated_spec=_generated_spec_payload(),
+        root=tmp_path / "site_packages",
+    )
+
+    package_dir = tmp_path / "site_packages" / "example.com"
+    manifest = load_package_manifest(package_dir)
+    contract = load_extraction_contract(package_dir)
+
+    assert result["package_kind"] == "site_ai_apex_package"
+    assert result["script_path"] == str(package_dir / "scripts" / "crawler.py")
+    assert script.script_path == result["script_path"]
+    assert manifest.apex_hostname == "example.com"
+    assert manifest.status == "staging"
+    assert manifest.storage_policy.store_record_view is True
+    assert manifest.storage_policy.use_global_capture_artifact_path is False
+    assert contract.record_schema.record_type == "article"
+    assert contract.semantic_policy.noise_even_if_variable == ["ads", "previous/next links"]
+    assert contract.html_structure_asserts.field_asserts["body"].forbidden_ancestors == [
+        "nav",
+        "footer",
+        "aside",
+        ".ad",
+        ".recommend",
+        ".pagination",
+    ]
+    assert (package_dir / "render.py").exists()
+    assert (package_dir / "assertions.py").exists()
+    assert (package_dir / "change_plan.json").exists()
+    assert (package_dir / "change_log.jsonl").read_text(encoding="utf-8").strip()
+    assert (package_dir / "notes" / "local_notes.md").exists()
+    assert db.flush.call_count == 1
+
+
+def test_materialize_site_package_respects_llm_body_storage_decision(tmp_path) -> None:
+    source = tmp_path / "generated.py"
+    source.write_text("VALUE = 1\n", encoding="utf-8")
+    script = SimpleNamespace(id=43, script_path=str(source))
+    query = MagicMock()
+    query.filter.return_value.one_or_none.return_value = script
+    db = MagicMock()
+    db.query.return_value = query
+    spec = _generated_spec_payload()
+    save_policy = spec["save_policy"]
+    assert isinstance(save_policy, dict)
+    save_policy["useful_information"] = ["title", "source URL"]
+
+    materialize_site_package(
+        db,
+        script_id=43,
+        source_script_path=str(source),
+        apex_hostname="example.org",
+        apex_domain_id=8,
+        generated_spec=spec,
+        root=tmp_path / "site_packages",
+    )
+
+    manifest = load_package_manifest(tmp_path / "site_packages" / "example.org")
+    assert manifest.storage_policy.store_record_view is True
+    assert manifest.storage_policy.store_body is False

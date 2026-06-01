@@ -3,11 +3,11 @@ from unittest.mock import patch
 
 import pytest
 
-from webarchiver.application.script_generation import DEFAULT_GENERATED_DIR, generate_script_file
+from webarchiver.site_ai.script_generation import DEFAULT_GENERATED_DIR, generate_script_file
 
 
 def test_generate_script_file_returns_generated_path() -> None:
-    with patch('webarchiver.application.script_generation.write_script_template') as mock_write:
+    with patch('webarchiver.site_ai.script_generation.write_script_template') as mock_write:
         mock_write.side_effect = lambda **kwargs: kwargs['file_path']
 
         path = generate_script_file('tmp_generated_example', 'webarchiver.capture.requests_capture.fetch_url')
@@ -17,7 +17,7 @@ def test_generate_script_file_returns_generated_path() -> None:
 
 
 def test_generate_script_file_supports_extra_logic() -> None:
-    with patch('webarchiver.application.script_generation.write_script_template') as mock_write:
+    with patch('webarchiver.site_ai.script_generation.write_script_template') as mock_write:
         mock_write.side_effect = lambda **kwargs: kwargs['file_path']
 
         path = generate_script_file(
@@ -30,7 +30,7 @@ def test_generate_script_file_supports_extra_logic() -> None:
 
 
 def test_generate_script_file_injects_default_allowed_capability_policy() -> None:
-    with patch('webarchiver.application.script_generation.write_script_template') as mock_write:
+    with patch('webarchiver.site_ai.script_generation.write_script_template') as mock_write:
         mock_write.side_effect = lambda **kwargs: kwargs['file_path']
 
         generate_script_file('tmp_generated_policy', 'webarchiver.capture.requests_capture.fetch_url')
@@ -43,7 +43,7 @@ def test_generate_script_file_injects_default_allowed_capability_policy() -> Non
 
 
 def test_generate_script_file_capability_policy_exposes_runtime_mapping_evidence() -> None:
-    with patch('webarchiver.application.script_generation.write_script_template') as mock_write:
+    with patch('webarchiver.site_ai.script_generation.write_script_template') as mock_write:
         mock_write.side_effect = lambda **kwargs: kwargs['file_path']
 
         generate_script_file('tmp_generated_runtime_policy', 'webarchiver.capture.requests_capture.fetch_url')
@@ -57,7 +57,7 @@ def test_generate_script_file_capability_policy_exposes_runtime_mapping_evidence
 
 
 def test_generated_schema_declaration_is_non_runtime_evidence() -> None:
-    with patch('webarchiver.application.script_generation.write_script_template') as mock_write:
+    with patch('webarchiver.site_ai.script_generation.write_script_template') as mock_write:
         mock_write.side_effect = lambda **kwargs: kwargs['file_path']
 
         generate_script_file(
@@ -95,7 +95,7 @@ def test_generate_script_file_rejects_blocked_capability_policy() -> None:
         'failures': ['unsupported capability: filesystem_write'],
     }
 
-    with patch('webarchiver.application.script_generation.write_script_template') as mock_write, pytest.raises(
+    with patch('webarchiver.site_ai.script_generation.write_script_template') as mock_write, pytest.raises(
         ValueError,
         match='capability_policy must be allowed',
     ):
@@ -114,7 +114,7 @@ def test_generate_script_file_revalidates_explicit_capability_policy() -> None:
         'requested_capabilities': [],
     }
 
-    with patch('webarchiver.application.script_generation.write_script_template') as mock_write, pytest.raises(
+    with patch('webarchiver.site_ai.script_generation.write_script_template') as mock_write, pytest.raises(
         ValueError,
         match='capability_policy must be allowed',
     ):
@@ -130,8 +130,8 @@ def test_generate_script_file_revalidates_explicit_capability_policy() -> None:
 def test_generate_script_file_uses_configured_generated_dir(tmp_path) -> None:
     configured_dir = tmp_path / 'generated'
 
-    with patch('webarchiver.application.script_generation.get_settings', create=True) as mock_get_settings, patch(
-        'webarchiver.application.script_generation.write_script_template'
+    with patch('webarchiver.site_ai.script_generation.get_settings', create=True) as mock_get_settings, patch(
+        'webarchiver.site_ai.script_generation.write_script_template'
     ) as mock_write:
         mock_get_settings.return_value = type('Settings', (), {'generated_scripts_dir': str(configured_dir)})()
         mock_write.side_effect = lambda **kwargs: kwargs['file_path']
@@ -155,7 +155,7 @@ def test_generate_script_file_uses_configured_generated_dir(tmp_path) -> None:
     ],
 )
 def test_generate_script_file_rejects_unsafe_generated_inputs(name: str, transport: str, tables: list[str] | None, message: str) -> None:
-    with patch('webarchiver.application.script_generation.write_script_template') as mock_write, pytest.raises(ValueError, match=message):
+    with patch('webarchiver.site_ai.script_generation.write_script_template') as mock_write, pytest.raises(ValueError, match=message):
         generate_script_file(name, transport, script_tables=tables)
 
     mock_write.assert_not_called()
