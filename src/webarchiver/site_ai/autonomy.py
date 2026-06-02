@@ -5,9 +5,12 @@ from dataclasses import dataclass
 
 from sqlalchemy import text
 from sqlalchemy.orm import Session
+import os
+from pathlib import Path
 
 from webarchiver.db.models import ApexDomain, SiteAiPackage
 from webarchiver.site_ai.governance import record_production_review_decision
+from webarchiver.script_runtime.loader import load_script_module
 
 
 @dataclass(frozen=True, slots=True)
@@ -98,6 +101,62 @@ def enforce_autonomy_storage_limit(db: Session, *, package: SiteAiPackage) -> di
             apex.status = "paused"
         payload["action"] = "freeze_and_rewrite"
     return payload
+
+
+def apply_autonomy_resources(db: Session, *, package: SiteAiPackage) -> dict[str, object]:
+    plan = autonomy_resource_plan(package)
+    bind = db.get_bind()
+    enabled = os.environ.get("WEBARCHIVER_SITE_AI_APPLY_AUTONOMY_DDL", "").strip().lower() in {"1", "true", "yes"}
+    payload: dict[str, object] = {
+        "profile": "site-ai-autonomy-resource-apply-v1",
+        "enabled": enabled,
+        "schema_name": plan.schema_name,
+        "role_name": plan.role_name,
+        "ddl": plan.ddl_statements(),
+        "status": "skipped",
+    }
+    if not enabled:
+        payload["reason"] = "ddl_apply_disabled"
+        return payload
+    if bind is None or bind.dialect.name != "postgresql":
+        payload["reason"] = "postgresql_required"
+        return payload
+    for statement in plan.ddl_statements():
+        db.execute(text(statement))
+    payload["status"] = "applied"
+    return payload
+
+
+def run_autonomous_once(db: Session, *, package: SiteAiPackage) -> dict[str, object]:
+    apex = db.query(ApexDomain).filter(ApexDomain.id == package.apex_domain_id).one_or_none()
+    if package.status != "autonomous" or (apex is not None and apex.status == "paused"):
+        return {
+            "profile": "site-ai-autonomous-daemon-run-once-v1",
+            "status": "held",
+            "package_status": package.status,
+            "apex_status": getattr(apex, "status", None),
+        }
+    manifest = package.manifest_json if isinstance(package.manifest_json, dict) else {}
+    autonomy = manifest.get("autonomy") if isinstance(manifest.get("autonomy"), dict) else {}
+    entrypoint = str(autonomy.get("daemon_entrypoint") or "scripts/autonomous_daemon.py:run_once")
+    path_text, _, function_name = entrypoint.partition(":")
+    function_name = function_name or "run_once"
+    path = (Path(package.package_path) / path_text).resolve(strict=False)
+    try:
+        path.relative_to(Path(package.package_path).resolve(strict=False))
+    except ValueError as exc:
+        raise ValueError("autonomous daemon entrypoint escapes package root") from exc
+    module = load_script_module(str(path))
+    fn = getattr(module, function_name, None)
+    if not callable(fn):
+        raise ValueError("autonomous daemon entrypoint is not callable")
+    result = fn()
+    return {
+        "profile": "site-ai-autonomous-daemon-run-once-v1",
+        "status": "ran",
+        "entrypoint": entrypoint,
+        "result": result if isinstance(result, dict) else {"value": str(result)},
+    }
 
 
 def _identifier(value: str) -> str:

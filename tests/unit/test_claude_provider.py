@@ -53,6 +53,16 @@ class _FakeClient:
         self.responses = responses
 
 
+class _ToolResponses:
+    def __init__(self, payloads: list[object]) -> None:
+        self.payloads = list(payloads)
+        self.calls: list[dict] = []
+
+    def create(self, **kwargs):
+        self.calls.append(kwargs)
+        return self.payloads.pop(0)
+
+
 class _FailingResponses:
     def __init__(self) -> None:
         self.calls: list[dict] = []
@@ -677,58 +687,7 @@ def test_claude_provider_generate_validates_and_forwards_extraction_schema() -> 
 
 
 def test_claude_provider_generate_spec_calls_responses_api_and_validates_generated_spec() -> None:
-    responses = _FakeResponses(
-        [
-            {
-                "site_profile": {
-                    "site_name": "Example News",
-                    "domains": ["Example.com"],
-                    "site_type": "news",
-                    "page_types": ["article"],
-                    "risk_flags": [],
-                    "capture_goals": ["capture article facts"],
-                    "confidence": 0.81,
-                },
-                "route_spec": {
-                    "routes": [
-                        {
-                            "name": "article",
-                            "matcher_style": "route_package",
-                            "matcher": {"entrypoint": "route_url", "path_prefixes": ["/article/"]},
-                            "page_type": "article",
-                            "extraction_target": "article_record",
-                        }
-                    ],
-                    "default_route": "article",
-                },
-                "extraction_spec": {
-                    "record_type": "article_record",
-                    "fields": [
-                        {"name": "url", "field_type": "url", "required": True, "description": "Canonical URL"},
-                        {"name": "title", "field_type": "string", "required": True, "description": "Headline"},
-                    ],
-                    "key_fields": ["url"],
-                    "quality_expectations": ["title is present"],
-                },
-                "save_policy": {
-                    "useful_information": ["article title", "canonical URL"],
-                    "template_noise": ["navigation", "footer"],
-                    "evidence_requirements": ["source URL"],
-                    "raw_capture_policy": "optional",
-                },
-                "action_plan": {
-                    "steps": [
-                        {"name": "fetch", "capability": "requests_fetch", "description": "Fetch HTML"},
-                        {"name": "extract", "capability": "extract_structured", "description": "Extract fields"},
-                    ]
-                },
-                "capability_policy": {
-                    "requested_capabilities": ["requests_fetch", "extract_structured"],
-                    "allowed_capabilities": ["requests_fetch", "extract_structured"],
-                },
-            }
-        ]
-    )
+    responses = _FakeResponses([_VALID_GENERATED_SPEC_PAYLOAD])
     provider = ClaudeProvider(
         config_resolver=lambda: _config(),
         client_factory=lambda config: _FakeClient(responses),
@@ -753,6 +712,49 @@ def test_claude_provider_generate_spec_calls_responses_api_and_validates_generat
     assert result["compiled_script_plan"]["script_name"] == "generated_article_record"
     assert result["prompt"]["key"] == "webarchiver.generated_spec_v1"
     assert result["prompt"]["schema_name"] == "webarchiver_generated_spec_v1"
+
+
+def test_claude_provider_generate_spec_runs_site_ai_tool_loop() -> None:
+    responses = _ToolResponses(
+        [
+            SimpleNamespace(
+                id="resp-1",
+                output=[
+                    {
+                        "type": "function_call",
+                        "call_id": "call-1",
+                        "name": "count_apex_evidence",
+                        "arguments": "{}",
+                    }
+                ],
+                usage=None,
+            ),
+            SimpleNamespace(output_text=json.dumps(_VALID_GENERATED_SPEC_PAYLOAD), usage=None),
+        ]
+    )
+    tool_calls = []
+
+    def execute_tool(name, arguments):
+        tool_calls.append((name, arguments))
+        return {"status": "ok", "url_count": 7}
+
+    provider = ClaudeProvider(
+        config_resolver=lambda: _config(),
+        client_factory=lambda config: _FakeClient(responses),
+    )
+
+    result = provider.generate_spec(
+        profile={"suggested_script_name": "example", "page_types": [], "url_patterns": [], "confidence": 0.8},
+        samples=[{"url": "https://example.com/article/1"}],
+        tools=[{"type": "function", "name": "count_apex_evidence", "parameters": {"type": "object", "properties": {}}}],
+        tool_executor=execute_tool,
+    )
+
+    assert result["status"] == "generated_spec"
+    assert tool_calls == [("count_apex_evidence", {})]
+    assert responses.calls[0]["tools"]
+    assert responses.calls[1]["previous_response_id"] == "resp-1"
+    assert responses.calls[1]["input"][0]["type"] == "function_call_output"
     assert responses.calls[0]["text"]["format"]["name"] == GENERATED_SPEC_PROMPT.schema_name
 
 
@@ -867,6 +869,8 @@ def test_generated_spec_prompt_describes_browser_action_step_contract() -> None:
     assert "template_noise" in GENERATED_SPEC_PROMPT.instructions
     assert "field_quality_expectations" in GENERATED_SPEC_PROMPT.instructions
     assert "evidence_selectors" in GENERATED_SPEC_PROMPT.instructions
+    assert "change_plan" in GENERATED_SPEC_PROMPT.instructions
+    assert "required_selectors" in GENERATED_SPEC_PROMPT.instructions
 
 
 def test_generated_spec_prompt_uses_generated_spec_v1_json_schema_for_constrained_output() -> None:
@@ -879,6 +883,7 @@ def test_generated_spec_prompt_uses_generated_spec_v1_json_schema_for_constraine
     extraction_spec_schema = schema["$defs"][extraction_spec_name]
     assert "field_quality_expectations" in extraction_spec_schema["properties"]
     assert "save_policy" in schema["properties"]
+    assert "change_plan" in schema["properties"]
     action_plan_ref = schema["properties"]["action_plan"]["anyOf"][0]["$ref"]
     action_plan_schema = schema["$defs"][action_plan_ref.rsplit("/", 1)[-1]]
     action_step_ref = action_plan_schema["properties"]["steps"]["items"]["$ref"]
@@ -1211,6 +1216,25 @@ _VALID_GENERATED_SPEC_PAYLOAD = {
         "requested_capabilities": ["requests_fetch", "extract_structured"],
         "allowed_capabilities": ["requests_fetch", "extract_structured"],
     },
+    "change_plan": {
+        "decision": "generate",
+        "reason": "Generate an article crawler for repeated article pages.",
+        "change_type": "initial_site_package",
+        "data_policy": {
+            "store_record_view": True,
+            "store_body": False,
+            "store_artifacts": [],
+            "use_global_url_table": True,
+            "use_global_capture_artifact_path": False,
+            "use_custom_tables": False,
+            "custom_tables": [],
+            "url_storage_strategy": "llm_decides",
+        },
+        "migration_policy": {"production_data_action": "none", "recrawl_needed": False},
+        "assert_policy": {"new_asserts": ["record", "render"], "failure_freeze_scope": "apex"},
+        "render_impact": "Render article records with package render.py.",
+        "rollback_plan": "Reject candidate or restore previous approved tag.",
+    },
 }
 
 
@@ -1486,12 +1510,14 @@ def test_claude_provider_generate_spec_passes_previous_evaluation_failures_into_
         profile=_profile_for_repair_tests(),
         samples=[{"url": "https://example.com/article/1"}],
         previous_evaluation_failures=feedback,
+        site_ai_context={"global_assets": {"global_notes": "note"}, "local_assets": {}},
     )
 
     assert result["status"] == "generated_spec"
     assert len(responses.calls) == 1
     input_payload = json.loads(responses.calls[0]["input"])
     assert input_payload["previous_evaluation_failures"] == feedback
+    assert input_payload["site_ai_context"]["global_assets"]["global_notes"] == "note"
 
 
 def test_claude_provider_generate_spec_rejects_non_list_previous_evaluation_failures() -> None:

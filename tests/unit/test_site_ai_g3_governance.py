@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 from pathlib import Path
+import subprocess
 from types import SimpleNamespace
 
 import pytest
@@ -68,7 +69,7 @@ def test_generation_materializes_staging_package_without_production_route(db, tm
             "script_id": script.id,
             "script_path": str(source),
             "acceptance": {"status": "accepted"},
-            "generated_spec": None,
+            "generated_spec": _generated_spec_payload(),
         }
     )
     monkeypatch.setattr("webarchiver.site_ai.site_packages.get_script_root", lambda: tmp_path / "scripts_root")
@@ -256,7 +257,7 @@ def test_rewrite_frozen_package_materializes_new_staging_candidate(db, tmp_path,
             "status": "trial",
             "script_id": 99,
             "script_path": str(source),
-            "generated_spec": None,
+            "generated_spec": _generated_spec_payload(decision="rewrite"),
         }
     )
     script = CrawlerScript(script_path=str(source), status=ScriptStatus.TRIAL, is_active=False)
@@ -266,7 +267,7 @@ def test_rewrite_frozen_package_materializes_new_staging_candidate(db, tmp_path,
         "status": "trial",
         "script_id": script.id,
         "script_path": str(source),
-        "generated_spec": None,
+        "generated_spec": _generated_spec_payload(decision="rewrite"),
     }
     monkeypatch.setattr("webarchiver.site_ai.site_packages.get_script_root", lambda: tmp_path / "scripts_root")
     service = SiteAiCrawlerGenerationService(workflow_factory=lambda: workflow)
@@ -312,7 +313,42 @@ def test_staging_assert_failure_freezes_apex_and_clears_staging(db, tmp_path) ->
     assert db.query(SiteAiRecordView).filter(SiteAiRecordView.stage == STAGING_STAGE, SiteAiRecordView.is_deleted.is_(False)).count() == 0
 
 
+def test_unknown_route_fails_platform_route_assert(db, tmp_path) -> None:
+    package, _script, _router_path, crawler_path = _create_site_ai_package(db, tmp_path)
+    contract = _contract(url_patterns=["/articles/*"])
+    Path(package.package_path, "contracts", "extraction_contract.json").write_text(
+        json.dumps(contract.model_dump(mode="json"), sort_keys=True),
+        encoding="utf-8",
+    )
+    package.contract_json = contract.model_dump(mode="json")
+    db.commit()
+    service = _service_for_package(crawler_path)
+
+    with pytest.raises(TrialExecutionError) as exc:
+        service.execute_url(db, "https://example.com/other")
+
+    assert exc.value.error_kind == "unknown_route"
+
+
+def test_trial_uses_package_render_py_for_render_assert(db, tmp_path) -> None:
+    package, _script, _router_path, crawler_path = _create_site_ai_package(db, tmp_path)
+    Path(package.package_path, "render.py").write_text(
+        "def render_url(url, *, db=None, stage='production'):\n"
+        "    return {'html': '<main>empty package render</main>', 'record_keys': []}\n"
+        "def get_record_by_url(url, *, db=None, stage='production'):\n    return []\n"
+        "def render_record(record_key, *, db=None, stage='production'):\n    return {'html': '<main>empty</main>', 'record_keys': []}\n",
+        encoding="utf-8",
+    )
+    service = _service_for_package(crawler_path)
+
+    with pytest.raises(TrialExecutionError) as exc:
+        service.execute_url(db, "https://example.com/a")
+
+    assert exc.value.error_kind == "render_assert_fail"
+
+
 def _create_site_ai_package(db, tmp_path: Path) -> tuple[SiteAiPackage, CrawlerScript, Path, Path]:
+    _init_git_repo(tmp_path)
     apex = ApexDomain(apex_hostname="example.com", status="active", route_script_id=0)
     db.add(apex)
     db.flush()
@@ -367,9 +403,78 @@ def _create_site_ai_package(db, tmp_path: Path) -> tuple[SiteAiPackage, CrawlerS
     return package, script, router_path, crawler_path
 
 
-def _contract() -> ExtractionContract:
+def _generated_spec_payload(*, decision: str = "generate") -> dict[str, object]:
+    return {
+        "site_profile": {
+            "site_name": "Example",
+            "domains": ["example.com"],
+            "site_type": "article_site",
+            "confidence": 0.9,
+        },
+        "route_spec": {
+            "routes": [
+                {
+                    "name": "article",
+                    "url_patterns": ["*"],
+                    "page_type": "article",
+                    "extraction_target": "article",
+                    "extractor": "scripts/crawler.py",
+                }
+            ]
+        },
+        "extraction_spec": {
+            "record_type": "article",
+            "fields": [
+                {"name": "source_url", "field_type": "url", "required": True, "description": "Source URL"},
+                {"name": "title", "field_type": "string", "required": True, "description": "Title"},
+                {"name": "body", "field_type": "text", "required": True, "description": "Body"},
+            ],
+            "key_fields": ["source_url"],
+        },
+        "save_policy": {
+            "useful_information": ["title", "full body text"],
+            "template_noise": ["navigation"],
+            "evidence_requirements": ["article body selector"],
+            "raw_capture_policy": "structured_only",
+        },
+        "change_plan": {
+            "decision": decision,
+            "reason": "LLM-authored site AI package change plan.",
+            "change_type": "script_fix" if decision == "rewrite" else "initial_site_package",
+            "data_policy": {
+                "store_record_view": True,
+                "store_body": True,
+                "store_artifacts": [],
+                "use_global_url_table": True,
+                "use_global_capture_artifact_path": False,
+                "use_custom_tables": False,
+                "custom_tables": [],
+                "url_storage_strategy": "llm_decides",
+            },
+            "migration_policy": {"production_data_action": "none", "recrawl_needed": decision == "rewrite"},
+            "assert_policy": {"new_asserts": ["route", "record", "render"], "failure_freeze_scope": "apex"},
+            "render_impact": "Render record_view through package render.py.",
+            "rollback_plan": "Reject candidate or restore previous approved tag.",
+        },
+    }
+
+
+def _init_git_repo(root: Path) -> None:
+    if (root / ".git").exists():
+        return
+    _git(root, "init")
+    _git(root, "config", "user.email", "test@example.com")
+    _git(root, "config", "user.name", "Test User")
+
+
+def _git(root: Path, *args: str) -> None:
+    root.mkdir(parents=True, exist_ok=True)
+    subprocess.run(["git", "-C", str(root), *args], check=True, capture_output=True, text=True)
+
+
+def _contract(*, url_patterns: list[str] | None = None) -> ExtractionContract:
     return ExtractionContract(
-        routes=[ContractRoute(name="article", url_patterns=["*"], page_shape="article", extractor="scripts/crawler.py", renderer="templates/record.html")],
+        routes=[ContractRoute(name="article", url_patterns=url_patterns or ["*"], page_shape="article", extractor="scripts/crawler.py", renderer="templates/record.html")],
         record_schema=RecordSchemaContract(record_type="article", required_fields=["source_url", "title", "body"], key_fields=["source_url"]),
         semantic_policy=SemanticPolicyContract(useful_data=["full body text"]),
         html_structure_asserts=HtmlStructureAsserts(

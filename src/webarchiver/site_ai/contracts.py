@@ -131,6 +131,7 @@ class ContractRoute(BaseModel):
     page_shape: str
     extractor: str
     renderer: str
+    required_selectors: list[str] = Field(default_factory=list)
 
     @field_validator("name", "page_shape", "extractor", "renderer")
     @classmethod
@@ -140,6 +141,11 @@ class ContractRoute(BaseModel):
     @field_validator("url_patterns")
     @classmethod
     def _normalize_patterns(cls, value: list[str]) -> list[str]:
+        return _dedupe_non_empty(value)
+
+    @field_validator("required_selectors")
+    @classmethod
+    def _normalize_required_selectors(cls, value: list[str]) -> list[str]:
         return _dedupe_non_empty(value)
 
 

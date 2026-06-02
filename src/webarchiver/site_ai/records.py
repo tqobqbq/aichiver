@@ -35,6 +35,7 @@ def store_record_views(
     records: list[dict[str, Any]],
     stage: str,
     staging_run_id: str,
+    script_id: int | None = None,
 ) -> list[SiteAiRecordView]:
     rows: list[SiteAiRecordView] = []
     normalized_stage = _stage(stage)
@@ -57,7 +58,7 @@ def store_record_views(
             row = SiteAiRecordView(
                 apex_domain_id=package.apex_domain_id,
                 site_package_id=package.id,
-                script_id=package.script_id,
+                script_id=script_id if script_id is not None else package.script_id,
                 source_url=source_url,
                 record_key=record_key,
                 record_type=contract.record_schema.record_type,
@@ -69,6 +70,7 @@ def store_record_views(
             db.add(row)
         else:
             row.source_url = source_url
+            row.script_id = script_id if script_id is not None else package.script_id
             row.record_type = contract.record_schema.record_type
             row.record_json = _record_json(record)
             row.artifact_refs_json = _artifact_refs(record)

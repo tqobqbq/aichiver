@@ -24,6 +24,7 @@ from webarchiver.ai.prompts import (
     PAGE_SUMMARY_PROMPT,
     PromptVersion,
     SCRIPT_GENERATION_PROMPT,
+    SITE_AI_PRODUCTION_REVIEW_PROMPT,
     SITE_PROFILE_PROMPT,
 )
 from webarchiver.extract.runtime import ScriptValidationRuntime
@@ -67,6 +68,12 @@ PAGE_SUMMARY_REQUIRED_FIELDS = (
     "topics",
     "risk_flags",
     "confidence",
+)
+
+PRODUCTION_REVIEW_REQUIRED_FIELDS = (
+    "decision",
+    "reason",
+    "note",
 )
 
 
@@ -268,6 +275,9 @@ class ClaudeProvider:
         max_repair_attempts: int = 0,
         previous_evaluation_failures: list[dict] | None = None,
         rewrite_context: dict | None = None,
+        site_ai_context: dict[str, object] | None = None,
+        tools: list[dict[str, object]] | None = None,
+        tool_executor: Any | None = None,
     ) -> dict:
         """Generate a ``GeneratedSpecV1`` payload, optionally repairing failures.
 
@@ -292,6 +302,12 @@ class ClaudeProvider:
             raise ValueError("previous_evaluation_failures must be a list of feedback dicts")
         if rewrite_context is not None and not isinstance(rewrite_context, dict):
             raise ValueError("rewrite_context must be a dict")
+        if site_ai_context is not None and not isinstance(site_ai_context, dict):
+            raise ValueError("site_ai_context must be a dict")
+        if tools is not None and not isinstance(tools, list):
+            raise ValueError("tools must be a list")
+        if tools and not callable(tool_executor):
+            raise ValueError("tool_executor is required when tools are provided")
 
         config = self._config_resolver()
         client = self._client_factory(config)
@@ -307,11 +323,15 @@ class ClaudeProvider:
                 input_payload["previous_evaluation_failures"] = evaluation_failures
             if rewrite_context:
                 input_payload["rewrite_context"] = rewrite_context
+            if site_ai_context:
+                input_payload["site_ai_context"] = site_ai_context
             payload = self._call_json_response(
                 client,
                 config=config,
                 prompt=GENERATED_SPEC_PROMPT,
                 input_payload=input_payload,
+                tools=tools,
+                tool_executor=tool_executor,
             )
             ai_call = _pop_ai_call_metadata(payload)
             try:
@@ -496,6 +516,33 @@ class ClaudeProvider:
             "prompt": PAGE_SUMMARY_PROMPT.metadata(),
         }
 
+    def review_site_ai_production(self, *, summary: dict[str, object]) -> dict[str, object]:
+        if not isinstance(summary, dict):
+            raise ValueError("summary must be a dict")
+        config = self._config_resolver()
+        client = self._client_factory(config)
+        payload = self._call_json_response(
+            client,
+            config=config,
+            prompt=SITE_AI_PRODUCTION_REVIEW_PROMPT,
+            input_payload={"summary": summary},
+        )
+        ai_call = _pop_ai_call_metadata(payload)
+        _require_fields(payload, PRODUCTION_REVIEW_REQUIRED_FIELDS)
+        decision = str(payload.get("decision") or "").strip()
+        if decision not in {"continue", "freeze_and_rewrite", "request_human_review", "update_notes"}:
+            raise LLMProviderOutputError("site AI production review returned invalid decision")
+        return {
+            **payload,
+            "provider": "claude",
+            "stage": "site_ai_production_review",
+            "model": config.model,
+            "status": "reviewed",
+            "ai_call": ai_call,
+            "lineage": config.public_lineage(),
+            "prompt": SITE_AI_PRODUCTION_REVIEW_PROMPT.metadata(),
+        }
+
     def _call_json_response(
         self,
         client: Any,
@@ -503,6 +550,8 @@ class ClaudeProvider:
         config: CodexAIConfig,
         prompt: PromptVersion,
         input_payload: dict[str, object],
+        tools: list[dict[str, object]] | None = None,
+        tool_executor: Any | None = None,
     ) -> dict:
         if not self._circuit_breaker.allow_request():
             raise CircuitBreakerOpenError(
@@ -516,8 +565,9 @@ class ClaudeProvider:
             input_json=input_json,
         )
         cache_policy = _ai_response_cache_policy()
+        use_tools = bool(tools)
         cache_key = _ai_response_cache_key(config=config, prompt=prompt, input_json=input_json)
-        if cache_policy["enabled"]:
+        if cache_policy["enabled"] and not use_tools:
             cached = _get_ai_response_cache_entry(
                 cache_key,
                 ttl_seconds=cache_policy["ttl_seconds"],
@@ -561,10 +611,17 @@ class ClaudeProvider:
                 max_output_tokens = budget_metadata.get("max_output_tokens")
                 if isinstance(max_output_tokens, int):
                     request_payload["max_output_tokens"] = max_output_tokens
-                response = client.responses.create(**request_payload)
+                if use_tools:
+                    request_payload["tools"] = tools
+                response = _call_responses_with_tools(
+                    client,
+                    request_payload,
+                    tool_executor=tool_executor if callable(tool_executor) else None,
+                    max_tool_rounds=_resolve_max_tool_rounds(),
+                )
                 result = _parse_json_response(response)
                 cache_write = False
-                if cache_policy["enabled"]:
+                if cache_policy["enabled"] and not use_tools:
                     _store_ai_response_cache_entry(
                         cache_key,
                         result,
@@ -630,6 +687,10 @@ def _resolve_request_timeout_seconds() -> float:
     if timeout <= 0:
         raise LLMProviderError("WEBARCHIVER_AI_REQUEST_TIMEOUT_SECONDS must be greater than 0")
     return timeout
+
+
+def _resolve_max_tool_rounds() -> int:
+    return _env_positive_int("WEBARCHIVER_AI_MAX_TOOL_ROUNDS") or 8
 
 
 def _resolve_circuit_breaker_failure_threshold() -> int:
@@ -1047,6 +1108,101 @@ def _parse_json_response(response: Any) -> dict:
     if not isinstance(payload, dict):
         raise LLMProviderOutputError("model response JSON must be an object")
     return payload
+
+
+def _call_responses_with_tools(
+    client: Any,
+    request_payload: dict[str, object],
+    *,
+    tool_executor: Any | None,
+    max_tool_rounds: int,
+) -> Any:
+    response = client.responses.create(**request_payload)
+    if not request_payload.get("tools"):
+        return response
+    if tool_executor is None:
+        return response
+    for _round in range(max_tool_rounds):
+        calls = _response_tool_calls(response)
+        if not calls:
+            return response
+        tool_results = []
+        for call in calls:
+            result = tool_executor(call["name"], call["arguments"])
+            tool_results.append(
+                {
+                    "type": "function_call_output",
+                    "call_id": call["call_id"],
+                    "output": json.dumps(result, ensure_ascii=False, sort_keys=True, default=str),
+                }
+            )
+        followup_payload = {
+            key: value
+            for key, value in request_payload.items()
+            if key in {"model", "tools", "text", "max_output_tokens"}
+        }
+        response_id = _response_id(response)
+        if response_id is not None:
+            followup_payload["previous_response_id"] = response_id
+            followup_payload["input"] = tool_results
+        else:
+            followup_payload["instructions"] = request_payload.get("instructions")
+            followup_payload["input"] = [request_payload.get("input"), *tool_results]
+        response = client.responses.create(**followup_payload)
+    raise LLMProviderOutputError("model exceeded site AI tool round limit")
+
+
+def _response_tool_calls(response: Any) -> list[dict[str, object]]:
+    calls: list[dict[str, object]] = []
+    for item in _response_output_items(response):
+        kind = _item_value(item, "type")
+        if kind not in {"function_call", "tool_call"}:
+            continue
+        name = _item_value(item, "name") or _item_value(item, "function", "name")
+        if not isinstance(name, str) or not name.strip():
+            continue
+        call_id = _item_value(item, "call_id") or _item_value(item, "id")
+        if not isinstance(call_id, str) or not call_id.strip():
+            call_id = name
+        raw_arguments = _item_value(item, "arguments") or _item_value(item, "function", "arguments") or {}
+        calls.append({"call_id": call_id, "name": name, "arguments": _tool_arguments(raw_arguments)})
+    return calls
+
+
+def _response_output_items(response: Any) -> list[Any]:
+    output = getattr(response, "output", None)
+    if output is None and isinstance(response, dict):
+        output = response.get("output")
+    return list(output) if isinstance(output, list) else []
+
+
+def _response_id(response: Any) -> str | None:
+    value = getattr(response, "id", None)
+    if value is None and isinstance(response, dict):
+        value = response.get("id")
+    return value if isinstance(value, str) and value.strip() else None
+
+
+def _item_value(item: Any, *path: str) -> Any:
+    value = item
+    for key in path:
+        if isinstance(value, dict):
+            value = value.get(key)
+        else:
+            value = getattr(value, key, None)
+    return value
+
+
+def _tool_arguments(value: object) -> dict[str, object]:
+    if isinstance(value, dict):
+        return dict(value)
+    if isinstance(value, str) and value.strip():
+        try:
+            parsed = json.loads(value)
+        except json.JSONDecodeError:
+            return {}
+        return dict(parsed) if isinstance(parsed, dict) else {}
+    return {}
 
 
 def _pop_ai_call_metadata(payload: dict[str, object]) -> dict[str, object]:

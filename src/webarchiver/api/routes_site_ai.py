@@ -201,6 +201,19 @@ def check_site_ai_autonomy_storage(
         raise HTTPException(status_code=404, detail=str(exc)) from exc
 
 
+@router.post("/packages/{package_id}/autonomy/run-once")
+def run_site_ai_autonomy_once(
+    package_id: int,
+    db: Session = Depends(db_session),
+) -> dict[str, object]:
+    try:
+        return review_service.run_autonomy_once(db, package_id=package_id)
+    except LookupError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
 @router.get("/render")
 def render_site_ai_url(url: str, db: Session = Depends(db_session)) -> dict[str, object]:
     normalized_url = _required_url(url)

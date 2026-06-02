@@ -10,7 +10,7 @@ from sqlalchemy.orm import Session
 from webarchiver.db.enums import ScriptStatus
 from webarchiver.db.models import ApexDomain, CrawlerScript, SiteAiPackage, SiteAiTrialRun
 from webarchiver.site_ai.contracts import ExtractionContract, SiteAiPackageManifest
-from webarchiver.site_ai.gitops import snapshot_candidate_package, tag_approved_package
+from webarchiver.site_ai.gitops import snapshot_candidate_package, tag_approved_package, tag_reviewed_package
 from webarchiver.site_ai.records import clear_staging_records, promote_staging_records
 from webarchiver.site_ai.review_assets import append_review_event
 
@@ -195,6 +195,7 @@ def approve_candidate_package(
     *,
     package_id: int,
     review_note: str | None = None,
+    require_git_approval: bool = True,
 ) -> SiteAiPackage:
     package = db.query(SiteAiPackage).filter(SiteAiPackage.id == package_id).one_or_none()
     if package is None:
@@ -213,6 +214,8 @@ def approve_candidate_package(
         apex_hostname=package.apex_hostname,
         package_id=package.id,
     )
+    if require_git_approval and (not git_approval.get("managed") or git_approval.get("tagged") is not True):
+        raise ValueError(f"site_ai package cannot be approved without an approved Git tag: {git_approval.get('reason') or git_approval.get('error') or 'tag_failed'}")
     now = datetime.now(UTC)
     (
         db.query(SiteAiPackage)
@@ -265,6 +268,7 @@ def record_refused_generation(
     generated_spec: dict[str, object] | None,
     refusal: dict[str, object],
 ) -> SiteAiPackage:
+    change_plan = _refusal_change_plan(generated_spec, refusal)
     package = SiteAiPackage(
         apex_domain_id=apex_domain_id,
         apex_hostname=apex_hostname,
@@ -274,11 +278,7 @@ def record_refused_generation(
         status="refused",
         manifest_json={"status": "refused", "apex_hostname": apex_hostname},
         contract_json=generated_spec or {},
-        change_plan_json={
-            "decision": "refuse_generation",
-            "reason": str(refusal.get("reason") or "LLM refused generation"),
-            "recommended_action": refusal.get("recommended_action") or "keep_default_capture",
-        },
+        change_plan_json=change_plan,
         review_note=str(refusal.get("reason") or "LLM refused generation"),
     )
     db.add(package)
@@ -289,6 +289,21 @@ def record_refused_generation(
         payload={"profile": "site-ai-refusal-v1", **package.change_plan_json},
     )
     return package
+
+
+def _refusal_change_plan(generated_spec: dict[str, object] | None, refusal: dict[str, object]) -> dict[str, object]:
+    if isinstance(generated_spec, dict) and isinstance(generated_spec.get("change_plan"), dict):
+        plan = dict(generated_spec["change_plan"])
+        plan.setdefault("recommended_action", refusal.get("recommended_action") or "keep_default_capture")
+        return plan
+    return {
+        "decision": "refuse_generation",
+        "reason": str(refusal.get("reason") or "LLM refused generation"),
+        "change_type": "refusal",
+        "recommended_action": refusal.get("recommended_action") or "keep_default_capture",
+        "render_impact": "No site AI renderer will be promoted.",
+        "rollback_plan": "Continue default capture.",
+    }
 
 
 def record_production_success(db: Session, *, package: SiteAiPackage) -> SiteAiPackage:
@@ -379,13 +394,35 @@ def record_production_review_decision(
         "raw_html_included": False,
         "created_at": datetime.now(UTC).isoformat(),
     }
-    package.review_checkpoint_json = payload
     append_review_event(package.package_path, event="production_review", payload=payload)
     if normalized in {"freeze_and_rewrite", "request_human_review"}:
         package.status = "frozen"
         apex = db.query(ApexDomain).filter(ApexDomain.id == package.apex_domain_id).one_or_none()
         if apex is not None:
             apex.status = "paused"
+        payload["git_review_snapshot"] = snapshot_candidate_package(
+            package_path=package.package_path,
+            apex_hostname=package.apex_hostname,
+            package_id=package.id,
+        )
+    elif package.status in {"approved", "autonomous"}:
+        git_review = tag_reviewed_package(
+            package_path=package.package_path,
+            apex_hostname=package.apex_hostname,
+            package_id=package.id,
+            label=f"production-review-{package.production_success_count or 0}-{uuid4().hex[:8]}",
+        )
+        payload["git_review_snapshot"] = git_review
+        if git_review.get("tagged") is True:
+            package.approved_git_tag = _git_tag(git_review)
+            package.approved_git_commit = _git_commit(git_review)
+        else:
+            package.status = "frozen"
+            apex = db.query(ApexDomain).filter(ApexDomain.id == package.apex_domain_id).one_or_none()
+            if apex is not None:
+                apex.status = "paused"
+            payload["action"] = "freeze_apex_due_to_review_git_tag_failure"
+    package.review_checkpoint_json = payload
     db.flush()
     return package
 
@@ -395,6 +432,7 @@ def approve_autonomy(
     *,
     package_id: int,
     review_note: str | None = None,
+    resource_apply: dict[str, object] | None = None,
 ) -> SiteAiPackage:
     package = db.query(SiteAiPackage).filter(SiteAiPackage.id == package_id).one_or_none()
     if package is None:
@@ -410,7 +448,7 @@ def approve_autonomy(
     append_review_event(
         package.package_path,
         event="autonomy_approved",
-        payload={"profile": "site-ai-autonomy-approval-v1", "review_note": review_note},
+        payload={"profile": "site-ai-autonomy-approval-v1", "review_note": review_note, "resource_apply": resource_apply or {}},
     )
     db.flush()
     return package

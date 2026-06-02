@@ -50,6 +50,9 @@ class GeneratedScriptWorkflow:
         max_repair_attempts: int = 0,
         max_evaluation_repair_cycles: int = 0,
         rewrite_context: dict[str, object] | None = None,
+        site_ai_context: dict[str, object] | None = None,
+        site_ai_tools: list[dict[str, object]] | None = None,
+        site_ai_tool_executor: Any | None = None,
     ) -> dict[str, object]:
         if isinstance(max_repair_attempts, bool) or max_repair_attempts < 0:
             raise ValueError("max_repair_attempts must be >= 0")
@@ -71,6 +74,9 @@ class GeneratedScriptWorkflow:
                 model_samples=model_samples,
                 max_repair_attempts=max_repair_attempts,
                 rewrite_context=rewrite_context,
+                site_ai_context=site_ai_context,
+                site_ai_tools=site_ai_tools,
+                site_ai_tool_executor=site_ai_tool_executor,
             )
             if _is_generation_refusal(generated_spec_payload):
                 return _refusal_result(
@@ -125,6 +131,9 @@ class GeneratedScriptWorkflow:
                     max_repair_attempts=max_repair_attempts,
                     previous_evaluation_failures=list(cumulative_evaluation_repair_feedback),
                     rewrite_context=rewrite_context,
+                    site_ai_context=site_ai_context,
+                    site_ai_tools=site_ai_tools,
+                    site_ai_tool_executor=site_ai_tool_executor,
                 )
                 if _is_generation_refusal(generated_spec_payload):
                     return _refusal_result(
@@ -250,6 +259,9 @@ class GeneratedScriptWorkflow:
         max_repair_attempts: int,
         previous_evaluation_failures: list[dict] | None = None,
         rewrite_context: dict[str, object] | None = None,
+        site_ai_context: dict[str, object] | None = None,
+        site_ai_tools: list[dict[str, object]] | None = None,
+        site_ai_tool_executor: Any | None = None,
     ) -> tuple[dict[str, object], dict[str, object]]:
         generate_spec = getattr(self.provider, "generate_spec", None)
         if not callable(generate_spec):
@@ -261,6 +273,11 @@ class GeneratedScriptWorkflow:
             generate_spec_kwargs["previous_evaluation_failures"] = previous_evaluation_failures
         if rewrite_context:
             generate_spec_kwargs["rewrite_context"] = rewrite_context
+        if site_ai_context:
+            generate_spec_kwargs["site_ai_context"] = site_ai_context
+        if site_ai_tools:
+            generate_spec_kwargs["tools"] = site_ai_tools
+            generate_spec_kwargs["tool_executor"] = site_ai_tool_executor
         generated_spec_payload = generate_spec(**generate_spec_kwargs)
         if _is_generation_refusal(generated_spec_payload):
             return generated_spec_payload, {

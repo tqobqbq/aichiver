@@ -52,6 +52,25 @@ def _generated_spec_payload() -> dict[str, object]:
             "evidence_requirements": ["article body selector"],
             "raw_capture_policy": "structured_only",
         },
+        "change_plan": {
+            "decision": "generate",
+            "reason": "Generate an apex-level article crawler from repeated structured pages.",
+            "change_type": "initial_site_package",
+            "data_policy": {
+                "store_record_view": True,
+                "store_body": True,
+                "store_artifacts": ["inline images"],
+                "use_global_url_table": True,
+                "use_global_capture_artifact_path": False,
+                "use_custom_tables": False,
+                "custom_tables": [],
+                "url_storage_strategy": "llm_decides",
+            },
+            "migration_policy": {"production_data_action": "none", "recrawl_needed": False},
+            "assert_policy": {"new_asserts": ["route", "record", "render"], "failure_freeze_scope": "apex"},
+            "render_impact": "Render package record_view through render.py.",
+            "rollback_plan": "Reject candidate or restore the previous approved tag.",
+        },
     }
 
 
@@ -83,15 +102,25 @@ def test_materialize_site_package_writes_contract_manifest_and_render_surface(tm
     contract = load_extraction_contract(package_dir)
 
     assert result["package_kind"] == "site_ai_apex_package"
-    assert result["script_path"] == str(package_dir / "scripts" / "crawler.py")
+    assert result["script_path"] == str(package_dir / "scripts" / "article_detail.py")
     assert script.script_path == result["script_path"]
     assert manifest.apex_hostname == "example.com"
     assert manifest.status == "staging"
     assert manifest.storage_policy.store_record_view is True
+    assert manifest.storage_policy.store_body is True
+    assert manifest.storage_policy.store_artifacts == ["inline images"]
     assert manifest.storage_policy.use_global_capture_artifact_path is False
     assert manifest.review_policy["production_review_milestones"] == [100, 1000, 10000]
     assert manifest.autonomy.allowed_network_hosts == []
     assert contract.record_schema.record_type == "article"
+    assert contract.routes[0].extractor == "scripts/article_detail.py"
+    assert result["route_scripts"] == [
+        {
+            "script_id": 42,
+            "script_path": str(package_dir / "scripts" / "article_detail.py"),
+            "package_relative_path": "scripts/article_detail.py",
+        }
+    ]
     assert contract.semantic_policy.noise_even_if_variable == ["ads", "previous/next links"]
     assert contract.html_structure_asserts.field_asserts["body"].forbidden_ancestors == [
         "nav",
@@ -122,9 +151,12 @@ def test_materialize_site_package_respects_llm_body_storage_decision(tmp_path) -
     db = MagicMock()
     db.query.return_value = query
     spec = _generated_spec_payload()
-    save_policy = spec["save_policy"]
-    assert isinstance(save_policy, dict)
-    save_policy["useful_information"] = ["title", "source URL"]
+    change_plan = spec["change_plan"]
+    assert isinstance(change_plan, dict)
+    data_policy = change_plan["data_policy"]
+    assert isinstance(data_policy, dict)
+    data_policy["store_body"] = False
+    data_policy["store_artifacts"] = []
 
     materialize_site_package(
         db,

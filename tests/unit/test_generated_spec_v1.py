@@ -65,6 +65,25 @@ def _valid_spec_payload() -> dict[str, object]:
                 "emit_discovered_url",
             ],
         },
+        "change_plan": {
+            "decision": "generate",
+            "reason": "Generate an article crawler for repeated structured article pages.",
+            "change_type": "initial_site_package",
+            "data_policy": {
+                "store_record_view": True,
+                "store_body": False,
+                "store_artifacts": [],
+                "use_global_url_table": True,
+                "use_global_capture_artifact_path": False,
+                "use_custom_tables": False,
+                "custom_tables": [],
+                "url_storage_strategy": "llm_decides",
+            },
+            "migration_policy": {"production_data_action": "none", "recrawl_needed": False},
+            "assert_policy": {"new_asserts": ["record", "render"], "failure_freeze_scope": "apex"},
+            "render_impact": "Render article record_view through package render.py.",
+            "rollback_plan": "Reject candidate or restore the previous approved package tag.",
+        },
     }
 
 
@@ -105,6 +124,7 @@ def test_generated_spec_v1_normalizes_policy_and_produces_review_summary() -> No
             "link_step_count": 0,
             "emit_step_count": 1,
         },
+        "change_plan": _valid_spec_payload()["change_plan"],
     }
 
 
@@ -612,6 +632,13 @@ def test_generated_spec_v1_accepts_refuse_generation_decision() -> None:
             "decision": "refuse_generation",
             "refusal_reason": "low template repetition",
             "recommended_action": "keep_default_capture",
+            "change_plan": {
+                "decision": "refuse_generation",
+                "reason": "low template repetition",
+                "change_type": "refusal",
+                "render_impact": "No site AI renderer will be promoted.",
+                "rollback_plan": "Continue default capture.",
+            },
         }
     )
 
@@ -620,6 +647,25 @@ def test_generated_spec_v1_accepts_refuse_generation_decision() -> None:
         "decision": "refuse_generation",
         "refusal_reason": "low template repetition",
         "recommended_action": "keep_default_capture",
+        "change_plan": {
+            "decision": "refuse_generation",
+            "reason": "low template repetition",
+            "change_type": "refusal",
+            "data_policy": {
+                "store_record_view": True,
+                "store_body": False,
+                "store_artifacts": [],
+                "use_global_url_table": True,
+                "use_global_capture_artifact_path": False,
+                "use_custom_tables": False,
+                "custom_tables": [],
+                "url_storage_strategy": "llm_decides",
+            },
+            "migration_policy": {"production_data_action": "none", "recrawl_needed": False},
+            "assert_policy": {"new_asserts": [], "failure_freeze_scope": "apex"},
+            "render_impact": "No site AI renderer will be promoted.",
+            "rollback_plan": "Continue default capture.",
+        },
     }
     with pytest.raises(ValueError):
         compile_generated_spec_to_script_plan(spec)

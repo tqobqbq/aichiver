@@ -13,6 +13,7 @@ from webarchiver.api.routes_site_ai import (
     render_site_ai_url,
     render_site_ai_url_html,
     request_site_ai_generation,
+    run_site_ai_autonomy_once,
     rewrite_site_ai_package,
     site_ai_package_review,
     update_site_ai_global_asset,
@@ -189,3 +190,13 @@ def test_check_site_ai_autonomy_storage_forwards_package_id() -> None:
 
     assert result == expected
     mock_check.assert_called_once_with(db, package_id=9)
+
+
+def test_run_site_ai_autonomy_once_forwards_package_id() -> None:
+    db = MagicMock()
+    expected = {"status": "ran"}
+    with patch("webarchiver.api.routes_site_ai.review_service.run_autonomy_once", return_value=expected) as mock_run:
+        result = run_site_ai_autonomy_once(9, db=db)
+
+    assert result == expected
+    mock_run.assert_called_once_with(db, package_id=9)

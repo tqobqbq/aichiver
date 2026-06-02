@@ -1,5 +1,7 @@
-from webarchiver.db.models import SiteAiPackage
-from webarchiver.site_ai.autonomy import autonomy_resource_plan
+from unittest.mock import MagicMock
+
+from webarchiver.db.models import ApexDomain, SiteAiPackage
+from webarchiver.site_ai.autonomy import apply_autonomy_resources, autonomy_resource_plan, run_autonomous_once
 
 
 def test_autonomy_resource_plan_declares_isolated_schema_role_and_limits() -> None:
@@ -28,3 +30,28 @@ def test_autonomy_resource_plan_declares_isolated_schema_role_and_limits() -> No
     assert payload["max_schema_bytes"] == 4096
     assert payload["network_policy"] == {"mode": "platform_fetch_only", "allowed_hosts": ["example.com"]}
     assert 'CREATE SCHEMA IF NOT EXISTS "site_ai_example_com_7"' in payload["ddl"]
+
+
+def test_apply_autonomy_resources_is_explicitly_gated(monkeypatch) -> None:
+    package = SiteAiPackage(id=7, apex_domain_id=3, apex_hostname="example.com", package_path="/tmp/example")
+    db = type("Db", (), {"get_bind": lambda self: None})()
+
+    monkeypatch.delenv("WEBARCHIVER_SITE_AI_APPLY_AUTONOMY_DDL", raising=False)
+    result = apply_autonomy_resources(db, package=package)
+
+    assert result["status"] == "skipped"
+    assert result["reason"] == "ddl_apply_disabled"
+
+
+def test_run_autonomous_once_holds_paused_apex() -> None:
+    package = SiteAiPackage(id=7, apex_domain_id=3, apex_hostname="example.com", package_path="/tmp/example", status="autonomous")
+    apex = ApexDomain(id=3, apex_hostname="example.com", status="paused")
+    query = MagicMock()
+    query.filter.return_value.one_or_none.return_value = apex
+    db = MagicMock()
+    db.query.return_value = query
+
+    result = run_autonomous_once(db, package=package)
+
+    assert result["status"] == "held"
+    assert result["apex_status"] == "paused"

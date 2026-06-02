@@ -64,6 +64,11 @@ GENERATED_SPEC_PROMPT = PromptVersion(
     stage="generate_spec",
     instructions=(
         "Create a WebArchiver Generated Spec v1. Return JSON only. "
+        "When the provider exposes tools, you may freely call them before returning the final JSON: query apex URLs, "
+        "captures, artifacts, allowed system tables, declared script-owned tables, capture summaries, fetch extra "
+        "samples, read/write local or global notes, declare change-plan intents, and declare reviewed "
+        "table/global-URL/artifact/capture-artifact/script-file writes. Use paginated/count/summary "
+        "tool results rather than asking for raw full-site input. "
         "Set decision to refuse_generation, include refusal_reason, and recommended_action keep_default_capture "
         "when the site has low template repetition and no repeated structured data across URLs; this is a valid outcome, not an error. "
         "Do not return raw Python source. Prefer route_package matcher_style with route_url exact_paths "
@@ -86,7 +91,11 @@ GENERATED_SPEC_PROMPT = PromptVersion(
         "When declaring extraction_spec fields, include field_quality_expectations for fields whose correctness depends "
         "on page evidence, with quality_expectations and evidence_selectors that point to source DOM/content evidence. "
         "When decision is generate, include the complete site_profile, route_spec, extraction_spec, save_policy, action_plan, "
-        "and capability_policy because Generated Spec v1 compiles deterministically from the typed spec."
+        "capability_policy, and an LLM-authored change_plan with decision, reason, change_type, data_policy, "
+        "migration_policy, assert_policy, render_impact, and rollback_plan because Generated Spec v1 compiles "
+        "deterministically from the typed spec. For each route, include an extractor file name when separate scripts "
+        "would make review clearer, and include required_selectors when a route must prove a page shape. When refusing, "
+        "include a refusal change_plan as well."
     ),
     schema_name="webarchiver_generated_spec_v1",
     response_schema=GeneratedSpecV1.model_json_schema(mode="validation"),
@@ -200,6 +209,46 @@ PAGE_SUMMARY_PROMPT = PromptVersion(
             "topics": {"type": "array", "items": {"type": "string"}},
             "risk_flags": {"type": "array", "items": {"type": "string"}},
             "confidence": {"type": "number"},
+        },
+    },
+)
+
+
+SITE_AI_PRODUCTION_REVIEW_PROMPT = PromptVersion(
+    key="webarchiver.siteai_production_review",
+    version="2026-06-02.1",
+    stage="site_ai_production_review",
+    instructions=(
+        "Review a production site AI crawler from compressed record, contract, failure, change_plan, notes hash, "
+        "and Git evidence. Return JSON only. Do not request or assume raw HTML. Choose decision continue, "
+        "freeze_and_rewrite, request_human_review, or update_notes. Use freeze_and_rewrite for route, structure, "
+        "record, render, approved-tag, or data-quality failures that can corrupt production records."
+    ),
+    schema_name="webarchiver_site_ai_production_review",
+    response_schema={
+        "type": "object",
+        "additionalProperties": False,
+        "required": ["decision", "reason", "note"],
+        "properties": {
+            "decision": {
+                "type": "string",
+                "enum": ["continue", "freeze_and_rewrite", "request_human_review", "update_notes"],
+            },
+            "reason": {"type": "string"},
+            "note": {"type": "string"},
+            "note_updates": {
+                "type": "array",
+                "items": {
+                    "type": "object",
+                    "additionalProperties": False,
+                    "required": ["scope", "key", "content"],
+                    "properties": {
+                        "scope": {"type": "string", "enum": ["local", "global"]},
+                        "key": {"type": "string"},
+                        "content": {"type": "string"},
+                    },
+                },
+            },
         },
     },
 )

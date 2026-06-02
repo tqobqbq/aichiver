@@ -17,7 +17,7 @@ from webarchiver.route_packages.service import RoutePackageService
 from webarchiver.search.service import search_captures, summarize_search_facets
 from webarchiver.site_ai.generated_workflow import GeneratedScriptWorkflow
 from webarchiver.site_ai.gitops import package_diff_summary
-from webarchiver.site_ai.autonomy import autonomy_resource_plan, enforce_autonomy_storage_limit
+from webarchiver.site_ai.autonomy import autonomy_resource_plan, apply_autonomy_resources, enforce_autonomy_storage_limit, run_autonomous_once
 from webarchiver.site_ai.governance import (
     approve_autonomy as approve_autonomous_package,
     approve_candidate_package,
@@ -34,6 +34,7 @@ from webarchiver.site_ai.review_assets import (
     write_global_asset,
     write_package_asset,
 )
+from webarchiver.site_ai.runtime_guard import assert_approved_package_runtime
 from webarchiver.site_ai.service import SiteAiCrawlerGenerationService
 from webarchiver.site_ai.script_generation import (
     generate_script_file,
@@ -220,6 +221,7 @@ class SiteAiReviewService:
             "manifest": package.manifest_json or {},
             "contract": package.contract_json or {},
             "change_plan": package.change_plan_json or {},
+            "refusal": _refusal_payload(package),
             "failure_summary": package.failure_summary_json or {},
             "notes": read_package_assets(package.package_path),
             "global_assets": read_global_assets(),
@@ -320,15 +322,29 @@ class SiteAiReviewService:
         return self.package_review(db, package_id=package.id)
 
     def approve_autonomy(self, db, *, package_id: int, review_note: str | None = None) -> dict[str, object]:
-        package = approve_autonomous_package(db, package_id=package_id, review_note=review_note)
+        package = db.query(SiteAiPackage).filter(SiteAiPackage.id == package_id).one_or_none()
+        if package is None:
+            raise LookupError("site AI package not found")
+        resource_apply = apply_autonomy_resources(db, package=package)
+        package = approve_autonomous_package(db, package_id=package_id, review_note=review_note, resource_apply=resource_apply)
         db.commit()
-        return self.package_review(db, package_id=package.id)
+        review = self.package_review(db, package_id=package.id)
+        review["autonomy_resource_apply"] = resource_apply
+        return review
 
     def check_autonomy_storage(self, db, *, package_id: int) -> dict[str, object]:
         package = db.query(SiteAiPackage).filter(SiteAiPackage.id == package_id).one_or_none()
         if package is None:
             raise LookupError("site AI package not found")
         result = enforce_autonomy_storage_limit(db, package=package)
+        db.commit()
+        return result
+
+    def run_autonomy_once(self, db, *, package_id: int) -> dict[str, object]:
+        package = db.query(SiteAiPackage).filter(SiteAiPackage.id == package_id).one_or_none()
+        if package is None:
+            raise LookupError("site AI package not found")
+        result = run_autonomous_once(db, package=package)
         db.commit()
         return result
 
@@ -410,6 +426,8 @@ class SiteAiReviewService:
     ) -> dict[str, object]:
         if url:
             try:
+                if stage == PRODUCTION_STAGE:
+                    assert_approved_package_runtime(package)
                 rendered = render_site_package_url(package.package_path, url, db=db, stage=stage)
                 return rendered.model_dump(mode="json", exclude_none=True)
             except Exception as exc:
@@ -455,6 +473,20 @@ def _record_payload(row: SiteAiRecordView) -> dict[str, object]:
         "staging_run_id": row.staging_run_id,
         "record": row.record_json or {},
         "artifact_refs": row.artifact_refs_json or {},
+    }
+
+
+def _refusal_payload(package: SiteAiPackage) -> dict[str, object] | None:
+    if package.status != "refused":
+        return None
+    plan = package.change_plan_json if isinstance(package.change_plan_json, dict) else {}
+    decision = str(plan.get("decision") or "")
+    if decision not in {"refuse", "refuse_generation"}:
+        return None
+    return {
+        "decision": decision,
+        "reason": plan.get("reason") or package.review_note,
+        "recommended_action": plan.get("recommended_action") or "keep_default_capture",
     }
 
 

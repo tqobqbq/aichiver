@@ -21,8 +21,10 @@ from webarchiver.db.models import (
 from webarchiver.replay.render_interpretation import _decode_with_charset_detection
 from webarchiver.scheduler.domain_identity import extract_apex_domain
 from webarchiver.site_ai.policy import ApexGenerationSignal, GenerationTriggerPolicy
+from webarchiver.site_ai.review_assets import read_global_assets, read_package_assets
 from webarchiver.site_ai.routing import route_script_id_for_apex
-from webarchiver.site_ai.site_packages import materialize_site_package
+from webarchiver.site_ai.site_packages import materialize_site_package, site_package_dir
+from webarchiver.site_ai.tools import SiteAiToolContext, build_site_ai_tool_executor, site_ai_tool_definitions
 from webarchiver.site_ai.governance import mark_package_rewrite_started, record_refused_generation
 from webarchiver.storage.factory import build_artifact_storage
 
@@ -45,11 +47,13 @@ class SiteAiCrawlerGenerationService:
         policy: GenerationTriggerPolicy | None = None,
         workflow_factory: WorkflowFactory | None = None,
         storage_factory: Callable[[], Any] = build_artifact_storage,
+        archive_service_factory: Callable[[], Any] | None = None,
         now_fn: Callable[[], datetime] | None = None,
     ) -> None:
         self.policy = policy or GenerationTriggerPolicy()
         self._workflow_factory = workflow_factory or _default_workflow_factory
         self._storage_factory = storage_factory
+        self._archive_service_factory = archive_service_factory or _default_archive_service_factory
         self._now_fn = now_fn or (lambda: datetime.now(UTC))
 
     def maybe_generate_after_capture_result(
@@ -204,6 +208,17 @@ class SiteAiCrawlerGenerationService:
 
         try:
             workflow = self._workflow_factory()
+            storage = self._storage_factory()
+            package_path = str(site_package_dir(apex.apex_hostname))
+            tool_context = SiteAiToolContext(
+                db=db,
+                apex_domain_id=apex.id,
+                apex_hostname=apex.apex_hostname,
+                storage=storage,
+                archive_service=self._archive_service_factory(),
+                package_path=package_path,
+                script_table_names=(),
+            )
             generation_result = workflow.create_and_optionally_trial(
                 db,
                 samples=samples,
@@ -214,6 +229,9 @@ class SiteAiCrawlerGenerationService:
                 use_generated_spec=True,
                 max_repair_attempts=1,
                 max_evaluation_repair_cycles=1,
+                site_ai_context=_site_ai_generation_context(package_path),
+                site_ai_tools=site_ai_tool_definitions(),
+                site_ai_tool_executor=build_site_ai_tool_executor(tool_context),
             )
             if generation_result.get("status") == "refused":
                 package = record_refused_generation(
@@ -326,6 +344,17 @@ class SiteAiCrawlerGenerationService:
             raise ValueError("no usable samples for rewrite")
         rewrite_context = _rewrite_context(package, instruction=instruction)
         workflow = self._workflow_factory()
+        storage = self._storage_factory()
+        package_path = str(site_package_dir(apex.apex_hostname))
+        tool_context = SiteAiToolContext(
+            db=db,
+            apex_domain_id=apex.id,
+            apex_hostname=apex.apex_hostname,
+            storage=storage,
+            archive_service=self._archive_service_factory(),
+            package_path=package_path,
+            script_table_names=_script_table_names(package),
+        )
         generation_result = workflow.create_and_optionally_trial(
             db,
             samples=samples,
@@ -337,6 +366,9 @@ class SiteAiCrawlerGenerationService:
             max_repair_attempts=1,
             max_evaluation_repair_cycles=1,
             rewrite_context=rewrite_context,
+            site_ai_context=_site_ai_generation_context(package_path),
+            site_ai_tools=site_ai_tool_definitions(),
+            site_ai_tool_executor=build_site_ai_tool_executor(tool_context),
         )
         if generation_result.get("status") == "refused":
             refused = record_refused_generation(
@@ -354,7 +386,6 @@ class SiteAiCrawlerGenerationService:
         script_path = generation_result.get("script_path")
         if script_id is None or not isinstance(script_path, str) or not script_path:
             raise RuntimeError("generated workflow did not return script_id and script_path")
-        change_plan = _rewrite_change_plan(package, instruction=instruction)
         folder = materialize_site_package(
             db,
             script_id=script_id,
@@ -362,7 +393,6 @@ class SiteAiCrawlerGenerationService:
             apex_hostname=apex.apex_hostname,
             apex_domain_id=apex.id,
             generated_spec=generation_result.get("generated_spec"),
-            change_plan=change_plan,
         )
         new_package = db.query(SiteAiPackage).filter(SiteAiPackage.id == folder.get("site_package_id")).one()
         new_package.rewrite_failures = package.rewrite_failures
@@ -453,6 +483,21 @@ def _default_workflow_factory() -> Any:
     from webarchiver.site_ai.generated_workflow import GeneratedScriptWorkflow
 
     return GeneratedScriptWorkflow()
+
+
+def _default_archive_service_factory() -> Any:
+    from webarchiver.application.archive_service import ArchiveService
+
+    return ArchiveService()
+
+
+def _site_ai_generation_context(package_path: str) -> dict[str, object]:
+    return {
+        "profile": "site-ai-generation-context-v1",
+        "global_assets": read_global_assets(),
+        "local_assets": read_package_assets(package_path),
+        "raw_html_included": False,
+    }
 
 
 def _is_trial_or_blocked_result(result: dict[str, object]) -> bool:
@@ -745,28 +790,21 @@ def _rewrite_context(package: SiteAiPackage, *, instruction: str | None) -> dict
     return context
 
 
-def _rewrite_change_plan(package: SiteAiPackage, *, instruction: str | None) -> dict[str, object]:
-    reason = "Rewrite frozen site AI package after assert failure or human instruction."
-    if instruction is not None and instruction.strip():
-        reason = instruction.strip()
-    return {
-        "decision": "rewrite",
-        "reason": reason,
-        "change_type": "script_fix",
-        "data_policy": _dict_or_empty((package.change_plan_json or {}).get("data_policy")),
-        "migration_policy": {"production_data_action": "none", "recrawl_needed": True},
-        "assert_policy": {"new_asserts": [], "failure_freeze_scope": "apex"},
-        "render_impact": "Candidate rewrite restarts staging trial and does not modify production data until approval.",
-        "rollback_plan": "Keep the previous approved package active; reject this rewrite candidate if review fails.",
-    }
-
-
 def _dict_or_none(value: object) -> dict[str, object] | None:
     return dict(value) if isinstance(value, dict) else None
 
 
 def _dict_or_empty(value: object) -> dict[str, object]:
     return dict(value) if isinstance(value, dict) else {}
+
+
+def _script_table_names(package: SiteAiPackage) -> tuple[str, ...]:
+    plan = package.change_plan_json if isinstance(package.change_plan_json, dict) else {}
+    data_policy = plan.get("data_policy") if isinstance(plan.get("data_policy"), dict) else {}
+    tables = data_policy.get("custom_tables") if isinstance(data_policy, dict) else []
+    if not isinstance(tables, list):
+        return ()
+    return tuple(str(table).strip() for table in tables if isinstance(table, str) and table.strip())
 
 
 def _pending_site_ai_package(db: Session, *, apex_domain_id: int) -> SiteAiPackage | None:

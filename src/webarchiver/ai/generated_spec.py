@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import re
 from typing import Literal, TypeVar
 
 from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator, model_validator
@@ -119,6 +120,8 @@ class RouteSpecRule(BaseModel):
     matcher: RoutePackageMatcherSpec | None = None
     page_type: str
     extraction_target: str
+    extractor: str | None = None
+    required_selectors: list[str] = Field(default_factory=list)
 
     @field_validator("name", "page_type", "extraction_target")
     @classmethod
@@ -132,6 +135,25 @@ class RouteSpecRule(BaseModel):
     @classmethod
     def _normalize_patterns(cls, value: list[str]) -> list[str]:
         return _dedupe_non_empty(value)
+
+    @field_validator("required_selectors")
+    @classmethod
+    def _normalize_required_selectors(cls, value: list[str]) -> list[str]:
+        return _dedupe_non_empty(value)
+
+    @field_validator("extractor")
+    @classmethod
+    def _normalize_extractor(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
+        text = value.strip()
+        if not text:
+            return None
+        if text.startswith("/") or ".." in text.replace("\\", "/").split("/"):
+            raise ValueError("route extractor must stay inside the package scripts directory")
+        if not text.endswith(".py"):
+            raise ValueError("route extractor must be a Python file")
+        return text
 
     @model_validator(mode="after")
     def validate_matcher_shape(self) -> "RouteSpecRule":
@@ -273,6 +295,64 @@ class SavePolicySpec(BaseModel):
         return self
 
 
+class GeneratedStoragePolicySpec(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    store_record_view: bool = True
+    store_body: bool = False
+    store_artifacts: list[str] = Field(default_factory=list)
+    use_global_url_table: bool = True
+    use_global_capture_artifact_path: bool = False
+    use_custom_tables: bool = False
+    custom_tables: list[str] = Field(default_factory=list)
+    url_storage_strategy: Literal["global_url_table", "custom_table", "both", "none", "llm_decides"] = "llm_decides"
+
+    @field_validator("store_artifacts", "custom_tables")
+    @classmethod
+    def _normalize_items(cls, value: list[str]) -> list[str]:
+        return _dedupe_non_empty(value)
+
+
+class GeneratedMigrationPolicySpec(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    production_data_action: Literal["none", "copy", "overwrite", "migrate", "llm_review_needed"] = "none"
+    recrawl_needed: bool = False
+
+
+class GeneratedAssertPolicySpec(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    new_asserts: list[str] = Field(default_factory=list)
+    failure_freeze_scope: Literal["apex", "route", "none"] = "apex"
+
+    @field_validator("new_asserts")
+    @classmethod
+    def _normalize_asserts(cls, value: list[str]) -> list[str]:
+        return _dedupe_non_empty(value)
+
+
+class GeneratedChangePlanSpec(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    decision: Literal["generate", "rewrite", "refuse", "refuse_generation", "migrate", "hold_for_human"]
+    reason: str
+    change_type: str
+    data_policy: GeneratedStoragePolicySpec = Field(default_factory=GeneratedStoragePolicySpec)
+    migration_policy: GeneratedMigrationPolicySpec = Field(default_factory=GeneratedMigrationPolicySpec)
+    assert_policy: GeneratedAssertPolicySpec = Field(default_factory=GeneratedAssertPolicySpec)
+    render_impact: str = ""
+    rollback_plan: str = ""
+
+    @field_validator("reason", "change_type")
+    @classmethod
+    def _strip_required_text(cls, value: str) -> str:
+        text = value.strip()
+        if not text:
+            raise ValueError("value must be non-empty")
+        return text
+
+
 class ActionPlanStep(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
@@ -355,6 +435,7 @@ class GeneratedSpecV1(BaseModel):
     save_policy: SavePolicySpec | None = None
     action_plan: ActionPlanSpec | None = None
     capability_policy: CapabilityPolicySpec | None = None
+    change_plan: GeneratedChangePlanSpec | None = None
 
     @field_validator("refusal_reason")
     @classmethod
@@ -373,6 +454,10 @@ class GeneratedSpecV1(BaseModel):
                 raise ValueError("refusal_reason is required when decision is refuse_generation")
             if self.recommended_action is None:
                 raise ValueError("recommended_action is required when decision is refuse_generation")
+            if self.change_plan is None:
+                raise ValueError("change_plan is required when decision is refuse_generation")
+            if self.change_plan.decision not in {"refuse", "refuse_generation"}:
+                raise ValueError("refuse_generation decision requires refusal change_plan")
             return self
         missing = [
             name
@@ -383,6 +468,7 @@ class GeneratedSpecV1(BaseModel):
                 ("save_policy", self.save_policy),
                 ("action_plan", self.action_plan),
                 ("capability_policy", self.capability_policy),
+                ("change_plan", self.change_plan),
             )
             if value is None
         ]
@@ -406,6 +492,7 @@ class GeneratedSpecV1(BaseModel):
                 "decision": self.decision,
                 "refusal_reason": self.refusal_reason,
                 "recommended_action": self.recommended_action,
+                "change_plan": _require(self.change_plan).model_dump(mode="json", exclude_none=True),
             }
         site_profile = _require(self.site_profile)
         route_spec = _require(self.route_spec)
@@ -431,6 +518,7 @@ class GeneratedSpecV1(BaseModel):
             "capability_status": capability_policy.status,
             "browser_action_count": len(_browser_action_plan_steps(self)),
             "workflow_graph": _workflow_graph_summary(self),
+            "change_plan": _require(self.change_plan).model_dump(mode="json", exclude_none=True),
         }
         browser_observation_count = len(
             [
@@ -503,10 +591,12 @@ def compile_generated_spec_to_script_plan(spec: GeneratedSpecV1) -> dict[str, ob
     script_name = f"generated_{extraction_spec.record_type}"
     requested_capabilities = _capabilities_for_compiled_plan(spec)
     extraction_schema = extraction_spec.model_dump(mode="json", exclude_none=False)
+    route_scripts = _route_scripts_for_spec(spec)
     return {
         "script_name": script_name,
         "transport": _DEFAULT_REQUESTS_TRANSPORT,
         "script_tables": [f"{script_name}_{extraction_spec.record_type}_records"],
+        "route_scripts": route_scripts,
         "render_label": f"generated:{script_name}",
         "template_hints": {
             "generated_spec_version": spec.spec_version,
@@ -514,6 +604,7 @@ def compile_generated_spec_to_script_plan(spec: GeneratedSpecV1) -> dict[str, ob
             "generated_spec_review_summary": spec.review_summary(),
             "generated_spec_route_matcher_styles": spec.review_summary()["route_matcher_styles"],
             "generated_spec_save_policy": save_policy.model_dump(mode="json", exclude_none=True),
+            "generated_spec_change_plan": _require(spec.change_plan).model_dump(mode="json", exclude_none=True),
             "generated_spec_browser_action_plan": _browser_action_plan_steps(spec),
             "generated_spec_field_quality_expectations": _field_quality_expectation_payload(spec),
             "generated_spec_selector_artifacts": _selector_artifact_payload(spec),
@@ -524,6 +615,7 @@ def compile_generated_spec_to_script_plan(spec: GeneratedSpecV1) -> dict[str, ob
         ],
         "requested_capabilities": requested_capabilities,
         "extraction_schema": extraction_schema,
+        "change_plan": _require(spec.change_plan).model_dump(mode="json", exclude_none=True),
     }
 
 
@@ -735,3 +827,27 @@ def _capabilities_for_compiled_plan(spec: GeneratedSpecV1) -> list[str]:
         "browser_screenshot",
     ]
     return sorted(capabilities, key=lambda item: order.index(item) if item in order else len(order))
+
+
+def _route_scripts_for_spec(spec: GeneratedSpecV1) -> list[dict[str, str]]:
+    scripts: list[dict[str, str]] = []
+    seen_paths: set[str] = set()
+    for route in _require(spec.route_spec).routes:
+        path = _route_script_path(route)
+        if path in seen_paths:
+            continue
+        seen_paths.add(path)
+        scripts.append({"route_name": route.name, "script_path": path})
+    return scripts
+
+
+def _route_script_path(route: RouteSpecRule) -> str:
+    if route.extractor is not None:
+        text = route.extractor.replace("\\", "/")
+        if text.startswith("scripts/"):
+            return text
+        return f"scripts/{text}"
+    slug = re.sub(r"[^A-Za-z0-9_]+", "_", route.name.strip().lower()).strip("_") or "default"
+    if slug[0].isdigit():
+        slug = f"route_{slug}"
+    return f"scripts/{slug}.py"

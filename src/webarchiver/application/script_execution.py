@@ -2,6 +2,8 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 from pathlib import Path
+from fnmatch import fnmatch
+from urllib.parse import urlparse
 from typing import Any, Callable
 
 from sqlalchemy.orm import Session
@@ -38,13 +40,16 @@ from webarchiver.site_ai.records import (
     render_records,
     store_record_views,
 )
+from webarchiver.site_ai.runtime_guard import assert_approved_package_runtime
 from webarchiver.site_ai.runtime_assertions import (
     SiteAiAssertionError,
+    assert_known_route,
     assert_artifact_refs,
     assert_html_structure,
     assert_render_contains_record,
 )
 from webarchiver.site_ai.site_packages import load_extraction_contract
+from webarchiver.site_ai.production_review import run_due_production_review
 from webarchiver.worker.contracts import CaptureRequest, TrialCaptureRequest
 from webarchiver.worker.service import WorkerExecutionService
 
@@ -103,6 +108,12 @@ class TrialExecutionError(RuntimeError):
         self.reason = "trial_execution_failed"
 
 
+@dataclass(slots=True)
+class SiteAiRouteSelection:
+    route_name: str
+    script: CrawlerScript
+
+
 def _artifact_id_from_ref(ref: object) -> int | None:
     if isinstance(ref, bool):
         return None
@@ -132,6 +143,7 @@ class ScriptExecutionService:
         get_script_root_fn: Callable[[], Path] = get_script_root,
         settings_provider: Callable[[], Any] = get_settings,
         worker_execution_factory: Callable[[], WorkerExecutionService] = WorkerExecutionService,
+        production_review_runner: Callable[[Session, SiteAiPackage], Any] | None = None,
     ) -> None:
         self.route_package_service = route_package_service or RoutePackageService()
         self.trial_staging = trial_staging or RoutePackageTrialStaging()
@@ -142,6 +154,7 @@ class ScriptExecutionService:
         self._get_script_root = get_script_root_fn
         self._settings_provider = settings_provider
         self._worker_execution_factory = worker_execution_factory
+        self._production_review_runner = production_review_runner
 
     def execute_url(
         self,
@@ -273,7 +286,10 @@ class ScriptExecutionService:
         contract = load_extraction_contract(Path(package.package_path))
         trial = current_trial_run(db, package) if stage == STAGING_STAGE else None
         try:
-            script = self._route_site_ai_package_script(db, package=package, url=url)
+            if stage == PRODUCTION_STAGE:
+                assert_approved_package_runtime(package)
+            selection = self._route_site_ai_package_script(db, package=package, contract=contract, url=url)
+            script = selection.script
             result = self.execute_with_script(
                 db,
                 url=url,
@@ -290,12 +306,20 @@ class ScriptExecutionService:
                 result=result,
                 stage=stage,
                 staging_run_id=package.staging_run_id or "",
+                route_name=selection.route_name,
+                script_id=script.id,
             )
             if stage == STAGING_STAGE and trial is not None:
                 record_trial_success(db, package=package, trial=trial)
                 result.trial_run_id = trial.id
             elif stage == PRODUCTION_STAGE:
                 record_production_success(db, package=package)
+                if (package.review_checkpoint_json or {}).get("action") == "llm_review_due":
+                    runner = self._production_review_runner
+                    if runner is None:
+                        run_due_production_review(db, package=package)
+                    else:
+                        runner(db, package)
             result.result = self._site_ai_public_result(
                 result.result or {},
                 record_count=len(records),
@@ -315,7 +339,9 @@ class ScriptExecutionService:
             freeze_package_for_failure(db, package=package, failure=exc)
             raise
 
-    def _route_site_ai_package_script(self, db: Session, *, package: SiteAiPackage, url: str) -> CrawlerScript:
+    def _route_site_ai_package_script(self, db: Session, *, package: SiteAiPackage, contract: Any, url: str) -> SiteAiRouteSelection:
+        route = _contract_route_for_url(contract, url)
+        assert_known_route(url, route.name if route is not None else None, contract)
         router_path = str(Path(package.package_path) / "router.py")
         router_mod = self._load_script_module(router_path)
         route_url = getattr(router_mod, "route_url", None)
@@ -327,7 +353,15 @@ class ScriptExecutionService:
         script = db.query(CrawlerScript).filter(CrawlerScript.script_path == script_path).one_or_none()
         if script is None:
             raise ScriptNotFoundError(f"Script not registered for path: {script_path}")
-        return script
+        expected_path = str((Path(package.package_path) / route.extractor).resolve(strict=False)) if route is not None else None
+        actual_path = str(Path(script.script_path).resolve(strict=False))
+        if expected_path is not None and actual_path != expected_path:
+            raise SiteAiAssertionError(
+                "site AI router selected a script outside the contract route",
+                failure_kind="unknown_route",
+                evidence={"url": url, "route_name": route.name, "expected_script_path": expected_path, "actual_script_path": actual_path},
+            )
+        return SiteAiRouteSelection(route_name=route.name if route is not None else "", script=script)
 
     def _store_site_ai_result(
         self,
@@ -339,6 +373,8 @@ class ScriptExecutionService:
         result: ScriptExecutionResult,
         stage: str,
         staging_run_id: str,
+        route_name: str,
+        script_id: int,
     ) -> list[dict[str, Any]]:
         payload = dict(result.result or {})
         assert_html = payload.pop("_site_ai_assert_html", None)
@@ -352,6 +388,7 @@ class ScriptExecutionService:
             )
         for record in records:
             if isinstance(assert_html, str) and assert_html.strip():
+                _assert_route_shape(assert_html, route_name=route_name, contract=contract)
                 assert_html_structure(assert_html, record, contract)
             assert_artifact_refs(record, contract, artifact_exists=lambda ref: self._site_ai_artifact_exists(db, ref))
         store_record_views(
@@ -361,12 +398,16 @@ class ScriptExecutionService:
             records=records,
             stage=stage,
             staging_run_id=staging_run_id if stage == STAGING_STAGE else "",
+            script_id=script_id,
         )
-        render = render_records(
-            records,
-            record_type=contract.record_schema.record_type,
-            script_version=package.package_version,
-        )
+        if stage == STAGING_STAGE:
+            render = render_site_package_url(package.package_path, url, db=db, stage=STAGING_STAGE)
+        else:
+            render = render_records(
+                records,
+                record_type=contract.record_schema.record_type,
+                script_version=package.package_version,
+            )
         for record in records:
             assert_render_contains_record(render, record, contract)
         return records
@@ -594,8 +635,51 @@ class ScriptExecutionService:
         if package is not None and package.status not in {"approved", "autonomous"}:
             raise ScriptNotFoundError(f"Apex domain has no approved site AI package: {apex}")
         if package is not None:
+            assert_approved_package_runtime(package)
+            contract = load_extraction_contract(Path(package.package_path))
+            route = _contract_route_for_url(contract, url)
+            assert_known_route(url, route.name if route is not None else None, contract)
             package_dir = Path(package.package_path)
         else:
             package_dir = package_dir_from_script_path(script.script_path)
         render_db = db if isinstance(db, Session) else None
         return render_site_package_url(package_dir, url, db=render_db, stage=PRODUCTION_STAGE)
+
+def _contract_route_for_url(contract: Any, url: str) -> Any | None:
+    parsed = urlparse(url)
+    candidates = [url, parsed.path or "/"]
+    for route in contract.routes:
+        patterns = route.url_patterns or ["*"]
+        if any(_pattern_matches(candidate, pattern) for pattern in patterns for candidate in candidates):
+            return route
+    return None
+
+
+def _pattern_matches(value: str, pattern: str) -> bool:
+    text = str(pattern or "").strip()
+    if not text:
+        return False
+    if text == "*":
+        return True
+    if fnmatch(value, text):
+        return True
+    if text.startswith("/") and fnmatch(urlparse(value).path or "/", text):
+        return True
+    return False
+
+
+def _assert_route_shape(html: str, *, route_name: str, contract: Any) -> None:
+    route = next((item for item in contract.routes if item.name == route_name), None)
+    selectors = getattr(route, "required_selectors", []) if route is not None else []
+    if not selectors:
+        return
+    from webarchiver.parsing.html import parse_html
+
+    tree = parse_html(html)
+    missing = [selector for selector in selectors if tree.css_first(selector) is None]
+    if missing:
+        raise SiteAiAssertionError(
+            "route required selectors are missing",
+            failure_kind="structure_assert_fail",
+            evidence={"route_name": route_name, "missing_selectors": missing},
+        )

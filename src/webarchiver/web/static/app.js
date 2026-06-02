@@ -315,10 +315,17 @@ const renderSiteAiReview = (payload) => {
   preview.title = 'Site AI render preview';
   preview.sandbox = '';
   preview.srcdoc = payload.render_preview?.html || '<main><p>No preview</p></main>';
+  if (payload.refusal) {
+    const refusal = document.createElement('div');
+    refusal.className = 'status needs_review';
+    refusal.textContent = `REFUSED / ${payload.refusal.reason || 'no reason'} / ${payload.refusal.recommended_action || 'keep_default_capture'}`;
+    detail.append(refusal);
+  }
   const summary = document.createElement('pre');
   summary.textContent = JSON.stringify({
     package: pkg,
     trial: payload.trial,
+    refusal: payload.refusal,
     behavior: payload.script_behavior_summary,
     autonomy_resource_plan: payload.autonomy_resource_plan,
     git: payload.git,

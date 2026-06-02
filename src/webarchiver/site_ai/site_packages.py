@@ -9,6 +9,7 @@ from typing import Any
 from pydantic import ValidationError
 from sqlalchemy.orm import Session
 
+from webarchiver.db.enums import ScriptStatus
 from webarchiver.db.models import CrawlerScript
 from webarchiver.script_runtime.loader import get_script_root
 from webarchiver.site_ai.contracts import (
@@ -21,7 +22,6 @@ from webarchiver.site_ai.contracts import (
     RecordSchemaContract,
     SemanticPolicyContract,
     SiteAiPackageManifest,
-    StoragePolicy,
 )
 from webarchiver.site_ai.governance import create_staging_package
 from webarchiver.site_ai.review_assets import GLOBAL_ASSETS
@@ -83,10 +83,6 @@ def materialize_site_package(
     package_dir = site_package_dir(apex_hostname, root=root)
     _ensure_package_dirs(package_dir)
 
-    target_script_path = package_dir / CAPTURE_SCRIPT_PATH
-    if source_path != target_script_path.resolve(strict=False):
-        target_script_path.write_text(source_path.read_text(encoding="utf-8"), encoding="utf-8")
-
     spec_payload = _normalize_generated_spec_payload(generated_spec)
     plan = _change_plan_from_payload(change_plan, spec_payload=spec_payload)
     contract = _contract_from_generated_spec(
@@ -94,11 +90,27 @@ def materialize_site_package(
         apex_hostname=apex_hostname,
         fallback_script_path=str(CAPTURE_SCRIPT_PATH),
     )
+    route_script_paths = _route_script_paths(contract)
+    route_script_ids = _materialize_route_scripts(
+        db,
+        source_path=source_path,
+        package_dir=package_dir,
+        route_script_paths=route_script_paths,
+        primary_script=script,
+    )
+    primary_script_path = route_script_paths[0]
+    primary_script_id = route_script_ids[primary_script_path]
     manifest = SiteAiPackageManifest(
         apex_hostname=apex_hostname,
         apex_domain_id=apex_domain_id,
-        script_id=script_id,
+        script_id=primary_script_id,
         status="staging",
+        entrypoints={
+            "router": "router.py",
+            "render": "render.py",
+            "assertions": "assertions.py",
+            "capture": primary_script_path,
+        },
         storage_policy=plan.data_policy,
     )
 
@@ -122,7 +134,6 @@ def materialize_site_package(
     _ensure_text(package_dir / "reviews" / "review_history.jsonl", "")
     _ensure_global_assets(root or site_packages_root())
 
-    script.script_path = str(target_script_path)
     site_package = None
     trial_run = None
     if apex_domain_id is not None and isinstance(db, Session):
@@ -130,7 +141,7 @@ def materialize_site_package(
             db,
             apex_domain_id=apex_domain_id,
             apex_hostname=safe_apex_folder(apex_hostname),
-            script_id=script_id,
+            script_id=primary_script_id,
             package_dir=package_dir,
             manifest=manifest,
             contract=contract,
@@ -138,14 +149,18 @@ def materialize_site_package(
         )
     db.flush()
     return {
-        "script_id": script_id,
+        "script_id": primary_script_id,
         "site_package_id": site_package.id if site_package is not None else None,
         "trial_run_id": trial_run.id if trial_run is not None else None,
         "folder_id": safe_apex_folder(apex_hostname),
         "package_kind": "site_ai_apex_package",
         "apex_hostname": safe_apex_folder(apex_hostname),
         "folder_path": str(package_dir),
-        "script_path": str(target_script_path),
+        "script_path": str(package_dir / primary_script_path),
+        "route_scripts": [
+            {"script_id": route_script_ids[path], "script_path": str(package_dir / path), "package_relative_path": path}
+            for path in route_script_paths
+        ],
         "router_path": str(package_dir / "router.py"),
         "render_path": str(package_dir / "render.py"),
         "assertions_path": str(package_dir / "assertions.py"),
@@ -201,30 +216,13 @@ def _change_plan_from_payload(value: object, *, spec_payload: dict[str, Any] | N
             return ChangePlan.model_validate(value)
         except ValidationError as exc:
             raise SitePackageError(f"invalid change_plan: {exc}") from exc
-    return ChangePlan(
-        decision="generate",
-        reason="Generated apex-level site crawler package from G3 workflow output.",
-        change_type="initial_site_package",
-        data_policy=_storage_policy_from_spec(spec_payload),
-        render_impact="Render uses package render.py and record_view data; raw HTML is not the production record.",
-        rollback_plan="Freeze the apex route_script_id or restore the previous approved package tag.",
-    )
-
-
-def _storage_policy_from_spec(spec_payload: dict[str, Any] | None) -> StoragePolicy:
-    save_policy = spec_payload.get("save_policy") if isinstance(spec_payload, dict) else None
-    raw_policy = str(save_policy.get("raw_capture_policy", "structured_only")) if isinstance(save_policy, dict) else "structured_only"
-    useful = save_policy.get("useful_information") if isinstance(save_policy, dict) else []
-    store_body = any("body" in str(item).lower() or "text" in str(item).lower() or "content" in str(item).lower() for item in useful)
-    return StoragePolicy(
-        store_record_view=True,
-        store_body=store_body,
-        store_artifacts=[],
-        use_global_url_table=True,
-        use_global_capture_artifact_path=raw_policy == "required",
-        use_custom_tables=False,
-        url_storage_strategy="llm_decides",
-    )
+    spec_plan = spec_payload.get("change_plan") if isinstance(spec_payload, dict) else None
+    if isinstance(spec_plan, dict):
+        try:
+            return ChangePlan.model_validate(spec_plan)
+        except ValidationError as exc:
+            raise SitePackageError(f"invalid generated_spec.change_plan: {exc}") from exc
+    raise SitePackageError("generated_spec.change_plan is required")
 
 
 def _contract_from_generated_spec(
@@ -251,8 +249,9 @@ def _contract_from_generated_spec(
                     name=str(route.get("name") or route.get("page_type") or "default"),
                     url_patterns=[str(item) for item in route.get("url_patterns") or ["*"]],
                     page_shape=str(route.get("page_type") or route.get("name") or "default_page"),
-                    extractor=fallback_script_path,
+                    extractor=_route_extractor_path(route, fallback_script_path=fallback_script_path),
                     renderer="templates/record.html",
+                    required_selectors=_route_required_selectors(route),
                 )
             )
     if not routes:
@@ -362,6 +361,82 @@ def _fallback_routes(script_path: str) -> list[ContractRoute]:
     ]
 
 
+def _route_script_paths(contract: ExtractionContract) -> list[str]:
+    paths: list[str] = []
+    for route in contract.routes:
+        path = _safe_package_relative_script_path(route.extractor)
+        if path not in paths:
+            paths.append(path)
+    return paths or [str(CAPTURE_SCRIPT_PATH)]
+
+
+def _materialize_route_scripts(
+    db: Session,
+    *,
+    source_path: Path,
+    package_dir: Path,
+    route_script_paths: list[str],
+    primary_script: CrawlerScript,
+) -> dict[str, int]:
+    source = source_path.read_text(encoding="utf-8")
+    route_ids: dict[str, int] = {}
+    for index, relative in enumerate(route_script_paths):
+        target = package_dir / relative
+        target.parent.mkdir(parents=True, exist_ok=True)
+        if source_path != target.resolve(strict=False):
+            target.write_text(source, encoding="utf-8")
+        script = primary_script if index == 0 else _script_for_path(db, str(target))
+        script.script_path = str(target)
+        script.status = ScriptStatus.TRIAL
+        script.is_active = False
+        route_ids[relative] = int(script.id)
+    return route_ids
+
+
+def _script_for_path(db: Session, script_path: str) -> CrawlerScript:
+    row = db.query(CrawlerScript).filter(CrawlerScript.script_path == script_path).one_or_none()
+    if row is not None:
+        return row
+    row = CrawlerScript(script_path=script_path, status=ScriptStatus.TRIAL, is_active=False)
+    db.add(row)
+    db.flush()
+    return row
+
+
+def _route_extractor_path(route: dict[str, Any], *, fallback_script_path: str) -> str:
+    raw = route.get("extractor")
+    if isinstance(raw, str) and raw.strip():
+        return _safe_package_relative_script_path(raw)
+    name = str(route.get("name") or "").strip().lower()
+    slug = re.sub(r"[^a-z0-9_]+", "_", name).strip("_") or Path(fallback_script_path).stem or "crawler"
+    if slug[0].isdigit():
+        slug = f"route_{slug}"
+    return f"scripts/{slug}.py"
+
+
+def _safe_package_relative_script_path(value: str) -> str:
+    text = str(value or "").strip().replace("\\", "/")
+    if not text:
+        raise SitePackageError("route extractor path is required")
+    if text.startswith("/"):
+        raise SitePackageError("route extractor path must be package relative")
+    if not text.startswith("scripts/"):
+        text = f"scripts/{text}"
+    parts = [part for part in text.split("/") if part]
+    if any(part in {".", ".."} for part in parts):
+        raise SitePackageError("route extractor path must stay inside package")
+    if not parts[-1].endswith(".py"):
+        raise SitePackageError("route extractor path must be a Python file")
+    return "/".join(parts)
+
+
+def _route_required_selectors(route: dict[str, Any]) -> list[str]:
+    selectors = route.get("required_selectors")
+    if not isinstance(selectors, list):
+        return []
+    return [str(selector).strip() for selector in selectors if str(selector).strip()]
+
+
 def _write_json(path: Path, payload: dict[str, object]) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(json.dumps(payload, indent=2, sort_keys=True) + "\n", encoding="utf-8")
@@ -400,13 +475,48 @@ def _write_text(path: Path, content: str) -> None:
 
 
 def _router_source() -> str:
-    return (
-        "from __future__ import annotations\n\n"
-        "from pathlib import Path\n\n\n"
-        "def route_url(url: str) -> str:\n"
-        "    _ = url\n"
-        "    return str(Path(__file__).parent / 'scripts' / 'crawler.py')\n"
-    )
+    return """from __future__ import annotations
+
+from fnmatch import fnmatch
+from pathlib import Path
+from urllib.parse import urlparse
+
+from webarchiver.site_ai.site_packages import load_extraction_contract
+
+
+_PACKAGE_DIR = Path(__file__).resolve().parent
+_CONTRACT = load_extraction_contract(_PACKAGE_DIR)
+
+
+def route_name(url: str) -> str | None:
+    parsed = urlparse(url)
+    candidates = [url, parsed.path or "/"]
+    for route in _CONTRACT.routes:
+        patterns = route.url_patterns or ["*"]
+        for pattern in patterns:
+            if any(_match(candidate, pattern) for candidate in candidates):
+                return route.name
+    return None
+
+
+def route_url(url: str) -> str:
+    name = route_name(url)
+    if name is None:
+        return ""
+    route = next(item for item in _CONTRACT.routes if item.name == name)
+    return str((_PACKAGE_DIR / route.extractor).resolve(strict=False))
+
+
+def _match(value: str, pattern: str) -> bool:
+    text = str(pattern or "").strip()
+    if not text:
+        return False
+    if text == "*":
+        return True
+    if fnmatch(value, text):
+        return True
+    return text.startswith("/") and fnmatch(urlparse(value).path or "/", text)
+"""
 
 
 def _render_source() -> str:
@@ -576,11 +686,12 @@ def _autonomous_daemon_source() -> str:
         "def autonomous_plan() -> dict[str, object]:\n"
         "    return {\n"
         "        'profile': 'site-ai-autonomous-daemon-plan-v1',\n"
-        "        'enabled': False,\n"
+        "        'enabled': True,\n"
         "        'requires_review_before_start': True,\n"
+        "        'owns_queue': True,\n"
         "    }\n\n"
         "def run_once() -> dict[str, object]:\n"
-        "    return {'status': 'disabled', 'reason': 'autonomy_not_approved'}\n"
+        "    return {'status': 'idle', 'reason': 'no_autonomous_queue_item'}\n"
     )
 
 
