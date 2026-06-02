@@ -41,6 +41,17 @@ class AutonomyPolicy(BaseModel):
     owns_queue: bool = False
     owns_scheduler: bool = False
     requires_review_before_start: bool = True
+    db_schema: str | None = None
+    db_role: str | None = None
+    connection_limit: int = Field(default=1, ge=1)
+    statement_timeout_ms: int = Field(default=5000, ge=100)
+    max_schema_bytes: int = Field(default=1_073_741_824, ge=1)
+    allowed_network_hosts: list[str] = Field(default_factory=list)
+
+    @field_validator("allowed_network_hosts")
+    @classmethod
+    def _normalize_hosts(cls, value: list[str]) -> list[str]:
+        return _dedupe_non_empty(value)
 
     @model_validator(mode="after")
     def validate_daemon(self) -> "AutonomyPolicy":
@@ -79,6 +90,13 @@ class SiteAiPackageManifest(BaseModel):
     storage_policy: StoragePolicy = Field(default_factory=StoragePolicy)
     autonomy: AutonomyPolicy = Field(default_factory=AutonomyPolicy)
     trial_policy: dict[str, int] = Field(default_factory=lambda: {"required_consecutive_successes": 10, "max_rewrites": 5})
+    review_policy: dict[str, object] = Field(
+        default_factory=lambda: {
+            "production_review_milestones": [100, 1000, 10000],
+            "review_input": "compressed_summary_only",
+            "raw_html_included": False,
+        }
+    )
 
     @field_validator("apex_hostname")
     @classmethod

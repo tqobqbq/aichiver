@@ -6,9 +6,13 @@ const endpoints = {
   captureExecute: '/api/captures/execute',
   frontierRunNext: '/api/frontier/run-next',
   generatedScripts: '/api/generated-scripts',
+  siteAiPackages: '/api/site-ai/packages',
   search: '/api/search',
   tables: '/api/tables',
 };
+
+let selectedSiteAiPackageId = null;
+let selectedSiteAiReview = null;
 
 const text = (id, value) => {
   const element = document.getElementById(id);
@@ -263,6 +267,142 @@ const renderGeneratedScripts = (payload) => {
   ]);
 };
 
+const renderSiteAiPackages = (payload) => {
+  const packages = payload.items || [];
+  text('site-ai-count', `${packages.length} packages`);
+  const list = document.getElementById('site-ai-package-list');
+  list?.replaceChildren();
+  if (!packages.length) {
+    const item = document.createElement('li');
+    item.textContent = 'No Site AI packages';
+    list?.appendChild(item);
+    return;
+  }
+  for (const row of packages) {
+    const item = document.createElement('li');
+    const primary = document.createElement('span');
+    primary.textContent = `${row.apex_hostname || 'apex'} #${row.id}`;
+    const secondary = document.createElement('span');
+    secondary.textContent = `${row.status} / ${row.consecutive_successes ?? 0}/10 trial / ${row.production_success_count ?? 0} production`;
+    const button = document.createElement('button');
+    button.type = 'button';
+    button.textContent = 'review';
+    button.addEventListener('click', () => loadSiteAiReview(row.id));
+    secondary.append(' ', button);
+    item.append(primary, secondary);
+    list?.appendChild(item);
+  }
+  if (!selectedSiteAiPackageId && packages[0]) {
+    loadSiteAiReview(packages[0].id);
+  }
+};
+
+const loadSiteAiReview = async (packageId) => {
+  selectedSiteAiPackageId = packageId;
+  selectedSiteAiReview = await fetchJson(`${endpoints.siteAiPackages}/${packageId}`);
+  renderSiteAiReview(selectedSiteAiReview);
+};
+
+const renderSiteAiReview = (payload) => {
+  const pkg = payload.package || {};
+  text('site-ai-status', `${pkg.status || 'unknown'} #${pkg.id || ''}`.trim());
+  const detail = document.getElementById('site-ai-detail');
+  detail?.replaceChildren();
+  if (!detail) {
+    return;
+  }
+  const preview = document.createElement('iframe');
+  preview.title = 'Site AI render preview';
+  preview.sandbox = '';
+  preview.srcdoc = payload.render_preview?.html || '<main><p>No preview</p></main>';
+  const summary = document.createElement('pre');
+  summary.textContent = JSON.stringify({
+    package: pkg,
+    trial: payload.trial,
+    behavior: payload.script_behavior_summary,
+    autonomy_resource_plan: payload.autonomy_resource_plan,
+    git: payload.git,
+    change_plan: payload.change_plan,
+    failure_summary: payload.failure_summary,
+    records: payload.records,
+  }, null, 2);
+  detail.append(preview, summary);
+  syncSiteAiAssetEditor('local_prompt');
+};
+
+const selectedAssetText = (key) => {
+  if (!selectedSiteAiReview) {
+    return '';
+  }
+  if (key === 'global_prompt' || key === 'global_notes') {
+    return selectedSiteAiReview.global_assets?.[key] || '';
+  }
+  return selectedSiteAiReview.notes?.[key] || '';
+};
+
+const syncSiteAiAssetEditor = (key = document.getElementById('site-ai-asset-key')?.value || 'local_prompt') => {
+  const input = document.getElementById('site-ai-asset-content');
+  if (input) {
+    input.value = selectedAssetText(key);
+  }
+};
+
+const runSiteAiCommand = async () => {
+  if (!selectedSiteAiPackageId) {
+    throw new Error('Select a Site AI package');
+  }
+  const command = document.getElementById('site-ai-command')?.value || 'instruction';
+  const note = document.getElementById('site-ai-command-text')?.value || '';
+  const base = `${endpoints.siteAiPackages}/${selectedSiteAiPackageId}`;
+  if (command === 'instruction') {
+    await postJson(`${base}/instructions`, { instruction: note || 'rewrite script', reviewer: 'operator' });
+  } else if (command === 'rewrite') {
+    const result = await postJson(`${base}/rewrite`, { instruction: note });
+    selectedSiteAiPackageId = result.site_package_id || selectedSiteAiPackageId;
+  } else if (command === 'approve') {
+    await postJson(`${base}/approve`, { review_note: note });
+  } else if (command === 'reject') {
+    await postJson(`${base}/reject`, { review_note: note });
+  } else if (command === 'production_continue') {
+    await postJson(`${base}/production-review`, { decision: 'continue', note, reviewer: 'operator' });
+  } else if (command === 'production_freeze') {
+    await postJson(`${base}/production-review`, { decision: 'freeze_and_rewrite', note, reviewer: 'operator' });
+  } else if (command === 'autonomy_storage_check') {
+    await postJson(`${base}/autonomy/check-storage`, {});
+  }
+  await loadSiteAiReview(selectedSiteAiPackageId);
+  renderSiteAiPackages(await fetchJson(endpoints.siteAiPackages));
+};
+
+const saveSiteAiAsset = async () => {
+  const key = document.getElementById('site-ai-asset-key')?.value || 'local_prompt';
+  const content = document.getElementById('site-ai-asset-content')?.value || '';
+  if (key === 'global_prompt' || key === 'global_notes') {
+    await postJson(`/api/site-ai/assets/${encodeURIComponent(key)}`, { content });
+  } else {
+    if (!selectedSiteAiPackageId) {
+      throw new Error('Select a Site AI package');
+    }
+    await postJson(`${endpoints.siteAiPackages}/${selectedSiteAiPackageId}/assets/${encodeURIComponent(key)}`, { content });
+  }
+  await loadSiteAiReview(selectedSiteAiPackageId);
+};
+
+const requestSiteAiGeneration = async () => {
+  const apex = document.getElementById('site-ai-generate-apex')?.value || '';
+  if (!apex.trim()) {
+    throw new Error('Enter an apex hostname');
+  }
+  const result = await postJson('/api/site-ai/generate', { apex_hostname: apex.trim() });
+  if (result.site_package_id) {
+    selectedSiteAiPackageId = result.site_package_id;
+  }
+  renderSiteAiPackages(await fetchJson(endpoints.siteAiPackages));
+  if (selectedSiteAiPackageId) {
+    await loadSiteAiReview(selectedSiteAiPackageId);
+  }
+};
+
 const renderTables = (payload) => {
   const tables = payload.items || [];
   text('table-browser-count', `${tables.length} tables`);
@@ -333,12 +473,13 @@ const renderError = (label, error) => {
 
 const boot = async () => {
   text('last-updated', new Date().toLocaleString());
-  const [readiness, overview, frontierSummary, captures, generatedScripts] = await Promise.allSettled([
+  const [readiness, overview, frontierSummary, captures, generatedScripts, siteAiPackages] = await Promise.allSettled([
     fetchJson(endpoints.readiness),
     fetchJson(endpoints.overview),
     fetchJson(endpoints.frontierSummary),
     fetchJson(endpoints.captures),
     fetchJson(endpoints.generatedScripts),
+    fetchJson(endpoints.siteAiPackages),
   ]);
 
   if (readiness.status === 'fulfilled') {
@@ -375,6 +516,13 @@ const boot = async () => {
   } else {
     text('generated-count', 'Unavailable');
     renderList('generated-list', [], 'Generated script data unavailable', () => ['', '']);
+  }
+
+  if (siteAiPackages.status === 'fulfilled') {
+    renderSiteAiPackages(siteAiPackages.value);
+  } else {
+    text('site-ai-count', 'Unavailable');
+    renderList('site-ai-package-list', [], 'Site AI data unavailable', () => ['', '']);
   }
 
   const [tables] = await Promise.allSettled([fetchJson(endpoints.tables)]);
@@ -505,6 +653,40 @@ document.getElementById('table-browser-form')?.addEventListener('submit', async 
   const tableName = document.getElementById('table-browser-name')?.value || 'captures';
   const limit = document.getElementById('table-browser-limit')?.value || '50';
   renderTableRows(await fetchJson(`${endpoints.tables}/${encodeURIComponent(tableName)}?limit=${encodeURIComponent(limit)}`));
+});
+
+document.getElementById('site-ai-command-form')?.addEventListener('submit', async (event) => {
+  event.preventDefault();
+  text('site-ai-status', 'Working');
+  try {
+    await runSiteAiCommand();
+  } catch (error) {
+    text('site-ai-status', error.message);
+  }
+});
+
+document.getElementById('site-ai-generate-form')?.addEventListener('submit', async (event) => {
+  event.preventDefault();
+  text('site-ai-count', 'Generating');
+  try {
+    await requestSiteAiGeneration();
+  } catch (error) {
+    text('site-ai-count', error.message);
+  }
+});
+
+document.getElementById('site-ai-asset-form')?.addEventListener('submit', async (event) => {
+  event.preventDefault();
+  text('site-ai-status', 'Saving');
+  try {
+    await saveSiteAiAsset();
+  } catch (error) {
+    text('site-ai-status', error.message);
+  }
+});
+
+document.getElementById('site-ai-asset-key')?.addEventListener('change', (event) => {
+  syncSiteAiAssetEditor(event.target.value);
 });
 
 boot();

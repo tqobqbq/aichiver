@@ -64,6 +64,8 @@ GENERATED_SPEC_PROMPT = PromptVersion(
     stage="generate_spec",
     instructions=(
         "Create a WebArchiver Generated Spec v1. Return JSON only. "
+        "Set decision to refuse_generation, include refusal_reason, and recommended_action keep_default_capture "
+        "when the site has low template repetition and no repeated structured data across URLs; this is a valid outcome, not an error. "
         "Do not return raw Python source. Prefer route_package matcher_style with route_url exact_paths "
         "or path_prefixes when sample URLs show stable path routes. Declare runtime capabilities using "
         "requests_fetch, proxy_fetch, browser_navigate, browser_click, browser_type, browser_wait, browser_scroll, browser_screenshot, "
@@ -83,7 +85,8 @@ GENERATED_SPEC_PROMPT = PromptVersion(
         "as evidence for this site. "
         "When declaring extraction_spec fields, include field_quality_expectations for fields whose correctness depends "
         "on page evidence, with quality_expectations and evidence_selectors that point to source DOM/content evidence. "
-        "Do not include fallback script metadata; Generated Spec v1 compiles deterministically from the typed spec."
+        "When decision is generate, include the complete site_profile, route_spec, extraction_spec, save_policy, action_plan, "
+        "and capability_policy because Generated Spec v1 compiles deterministically from the typed spec."
     ),
     schema_name="webarchiver_generated_spec_v1",
     response_schema=GeneratedSpecV1.model_json_schema(mode="validation"),

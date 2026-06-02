@@ -82,6 +82,7 @@ def test_generated_spec_v1_normalizes_policy_and_produces_review_summary() -> No
 
     assert spec.review_summary() == {
         "spec_version": "generated-spec-v1",
+        "decision": "generate",
         "site": "Example News",
         "domains": ["example.com"],
         "route_count": 1,
@@ -603,3 +604,22 @@ def test_generated_spec_v1_rejects_save_policy_without_evidence_requirements() -
 
     with pytest.raises(ValidationError, match="save_policy evidence_requirements must include at least one item"):
         GeneratedSpecV1.model_validate(payload)
+
+
+def test_generated_spec_v1_accepts_refuse_generation_decision() -> None:
+    spec = GeneratedSpecV1.model_validate(
+        {
+            "decision": "refuse_generation",
+            "refusal_reason": "low template repetition",
+            "recommended_action": "keep_default_capture",
+        }
+    )
+
+    assert spec.review_summary() == {
+        "spec_version": "generated-spec-v1",
+        "decision": "refuse_generation",
+        "refusal_reason": "low template repetition",
+        "recommended_action": "keep_default_capture",
+    }
+    with pytest.raises(ValueError):
+        compile_generated_spec_to_script_plan(spec)

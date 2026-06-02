@@ -874,12 +874,12 @@ def test_generated_spec_prompt_uses_generated_spec_v1_json_schema_for_constraine
 
     assert schema == GeneratedSpecV1.model_json_schema(mode="validation")
     assert schema["additionalProperties"] is False
-    extraction_spec_ref = schema["properties"]["extraction_spec"]["$ref"]
+    extraction_spec_ref = schema["properties"]["extraction_spec"]["anyOf"][0]["$ref"]
     extraction_spec_name = extraction_spec_ref.rsplit("/", 1)[-1]
     extraction_spec_schema = schema["$defs"][extraction_spec_name]
     assert "field_quality_expectations" in extraction_spec_schema["properties"]
     assert "save_policy" in schema["properties"]
-    action_plan_ref = schema["properties"]["action_plan"]["$ref"]
+    action_plan_ref = schema["properties"]["action_plan"]["anyOf"][0]["$ref"]
     action_plan_schema = schema["$defs"][action_plan_ref.rsplit("/", 1)[-1]]
     action_step_ref = action_plan_schema["properties"]["steps"]["items"]["$ref"]
     action_step_schema = schema["$defs"][action_step_ref.rsplit("/", 1)[-1]]

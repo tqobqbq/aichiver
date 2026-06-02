@@ -23,6 +23,23 @@ def list_site_ai_packages(
     return review_service.list_packages(db, status=_optional_text(status), limit=limit)
 
 
+@router.post("/generate")
+def request_site_ai_generation(
+    payload: dict[str, object],
+    db: Session = Depends(db_session),
+) -> dict[str, object]:
+    try:
+        return review_service.request_generation(
+            db,
+            apex_domain_id=_optional_int(payload.get("apex_domain_id")) if isinstance(payload, dict) else None,
+            apex_hostname=_optional_text(payload.get("apex_hostname")) if isinstance(payload, dict) else None,
+        )
+    except LookupError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
 @router.get("/packages/{package_id}")
 def site_ai_package_review(
     package_id: int,
@@ -82,6 +99,108 @@ def record_site_ai_instruction(
         raise HTTPException(status_code=400, detail=str(exc)) from exc
 
 
+@router.post("/packages/{package_id}/rewrite")
+def rewrite_site_ai_package(
+    package_id: int,
+    payload: dict[str, object] | None = None,
+    db: Session = Depends(db_session),
+) -> dict[str, object]:
+    try:
+        return review_service.rewrite_package(
+            db,
+            package_id=package_id,
+            instruction=_optional_text(payload.get("instruction")) if isinstance(payload, dict) else None,
+        )
+    except LookupError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    except ValueError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+
+
+@router.post("/packages/{package_id}/assets/{key}")
+def update_site_ai_package_asset(
+    package_id: int,
+    key: str,
+    payload: dict[str, object],
+    db: Session = Depends(db_session),
+) -> dict[str, object]:
+    try:
+        return review_service.update_asset(
+            db,
+            package_id=package_id,
+            key=key,
+            content=_required_content(payload),
+            scope="package",
+        )
+    except LookupError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+@router.post("/assets/{key}")
+def update_site_ai_global_asset(
+    key: str,
+    payload: dict[str, object],
+    db: Session = Depends(db_session),
+) -> dict[str, object]:
+    try:
+        return review_service.update_asset(
+            db,
+            package_id=None,
+            key=key,
+            content=_required_content(payload),
+            scope="global",
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+@router.post("/packages/{package_id}/production-review")
+def record_site_ai_production_review(
+    package_id: int,
+    payload: dict[str, object],
+    db: Session = Depends(db_session),
+) -> dict[str, object]:
+    try:
+        return review_service.record_production_review(
+            db,
+            package_id=package_id,
+            decision=_required_decision(payload),
+            reviewer=_optional_text(payload.get("reviewer")),
+            note=_optional_text(payload.get("note")),
+        )
+    except LookupError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+@router.post("/packages/{package_id}/autonomy/approve")
+def approve_site_ai_autonomy(
+    package_id: int,
+    payload: dict[str, object] | None = None,
+    db: Session = Depends(db_session),
+) -> dict[str, object]:
+    try:
+        return review_service.approve_autonomy(db, package_id=package_id, review_note=_review_note(payload))
+    except LookupError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    except ValueError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+
+
+@router.post("/packages/{package_id}/autonomy/check-storage")
+def check_site_ai_autonomy_storage(
+    package_id: int,
+    db: Session = Depends(db_session),
+) -> dict[str, object]:
+    try:
+        return review_service.check_autonomy_storage(db, package_id=package_id)
+    except LookupError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+
+
 @router.get("/render")
 def render_site_ai_url(url: str, db: Session = Depends(db_session)) -> dict[str, object]:
     normalized_url = _required_url(url)
@@ -114,6 +233,16 @@ def _optional_text(value: object) -> str | None:
     return text or None
 
 
+def _optional_int(value: object) -> int | None:
+    if isinstance(value, bool):
+        return None
+    if isinstance(value, int):
+        return value
+    if isinstance(value, str) and value.strip().isdigit():
+        return int(value)
+    return None
+
+
 def _review_note(payload: dict[str, object] | None) -> str | None:
     if not isinstance(payload, dict):
         return None
@@ -124,4 +253,17 @@ def _required_instruction(payload: dict[str, object]) -> str:
     text = _optional_text(payload.get("instruction")) if isinstance(payload, dict) else None
     if text is None:
         raise ValueError("instruction is required")
+    return text
+
+
+def _required_content(payload: dict[str, object]) -> str:
+    if not isinstance(payload, dict) or not isinstance(payload.get("content"), str):
+        raise ValueError("content is required")
+    return str(payload["content"])
+
+
+def _required_decision(payload: dict[str, object]) -> str:
+    text = _optional_text(payload.get("decision")) if isinstance(payload, dict) else None
+    if text is None:
+        raise ValueError("decision is required")
     return text

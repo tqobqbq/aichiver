@@ -23,6 +23,7 @@ from webarchiver.scheduler.domain_identity import extract_apex_domain
 from webarchiver.site_ai.policy import ApexGenerationSignal, GenerationTriggerPolicy
 from webarchiver.site_ai.routing import route_script_id_for_apex
 from webarchiver.site_ai.site_packages import materialize_site_package
+from webarchiver.site_ai.governance import mark_package_rewrite_started, record_refused_generation
 from webarchiver.storage.factory import build_artifact_storage
 
 
@@ -81,6 +82,28 @@ class SiteAiCrawlerGenerationService:
         if not signal.eligible:
             return {"status": "not_eligible", "apex_domain_id": apex.id, "signal": signal.as_dict()}
         return self.generate_for_apex(db, apex, signal)
+
+    def request_generation_for_apex(
+        self,
+        db: Session,
+        *,
+        apex_domain_id: int | None = None,
+        apex_hostname: str | None = None,
+    ) -> dict[str, object]:
+        apex = _apex_for_generation_request(db, apex_domain_id=apex_domain_id, apex_hostname=apex_hostname)
+        signal = self.generation_signal(db, apex)
+        if not signal.eligible and signal.reason.startswith("site_ai_package_"):
+            return {"status": "not_eligible", "apex_domain_id": apex.id, "signal": signal.as_dict()}
+        manual_signal = ApexGenerationSignal(
+            eligible=True,
+            reason="manual_request",
+            trigger="manual_request",
+            successful_html_url_count=signal.successful_html_url_count,
+            successful_url_count=signal.successful_url_count,
+            failed_only_url_count=signal.failed_only_url_count,
+            route_script_id=signal.route_script_id,
+        )
+        return self.generate_for_apex(db, apex, manual_signal)
 
     def generation_signal(self, db: Session, apex: ApexDomain) -> ApexGenerationSignal:
         route_script_id = route_script_id_for_apex(apex)
@@ -192,6 +215,34 @@ class SiteAiCrawlerGenerationService:
                 max_repair_attempts=1,
                 max_evaluation_repair_cycles=1,
             )
+            if generation_result.get("status") == "refused":
+                package = record_refused_generation(
+                    db,
+                    apex_domain_id=apex.id,
+                    apex_hostname=apex.apex_hostname,
+                    package_dir=_refusal_package_dir(apex.apex_hostname),
+                    generated_spec=_dict_or_none(generation_result.get("generated_spec")),
+                    refusal=_dict_or_empty(generation_result.get("refusal")),
+                )
+                self._write_generation_note(
+                    apex,
+                    status="refused",
+                    signal=signal,
+                    extra={
+                        "site_package_id": package.id,
+                        "finished_at": self._now_fn().isoformat(),
+                        "refusal": generation_result.get("refusal"),
+                    },
+                )
+                db.commit()
+                return {
+                    "status": "refused",
+                    "apex_domain_id": apex.id,
+                    "apex_hostname": apex.apex_hostname,
+                    "signal": signal.as_dict(),
+                    "site_package_id": package.id,
+                    "refusal": generation_result.get("refusal"),
+                }
             script_id = _int_or_none(generation_result.get("script_id"))
             script_path = generation_result.get("script_path")
             if script_id is None or not isinstance(script_path, str) or not script_path:
@@ -256,6 +307,79 @@ class SiteAiCrawlerGenerationService:
                 "error_kind": type(exc).__name__,
                 "error": str(exc)[:500],
             }
+
+    def rewrite_frozen_package(
+        self,
+        db: Session,
+        *,
+        package_id: int,
+        instruction: str | None = None,
+    ) -> dict[str, object]:
+        package = db.query(SiteAiPackage).filter(SiteAiPackage.id == package_id).one_or_none()
+        if package is None:
+            raise LookupError("site AI package not found")
+        if package.status != "frozen":
+            raise ValueError("site AI package must be frozen before rewrite")
+        apex = db.query(ApexDomain).filter(ApexDomain.id == package.apex_domain_id).one()
+        samples = self._build_samples(db, apex_domain_id=apex.id, trigger="rewrite")
+        if not samples:
+            raise ValueError("no usable samples for rewrite")
+        rewrite_context = _rewrite_context(package, instruction=instruction)
+        workflow = self._workflow_factory()
+        generation_result = workflow.create_and_optionally_trial(
+            db,
+            samples=samples,
+            suggested_script_name=_suggested_script_name(apex.apex_hostname),
+            apex_domain=apex.apex_hostname,
+            trial_urls=_trial_urls_from_samples(samples, limit=self.policy.trial_url_limit),
+            summarize_samples=True,
+            use_generated_spec=True,
+            max_repair_attempts=1,
+            max_evaluation_repair_cycles=1,
+            rewrite_context=rewrite_context,
+        )
+        if generation_result.get("status") == "refused":
+            refused = record_refused_generation(
+                db,
+                apex_domain_id=apex.id,
+                apex_hostname=apex.apex_hostname,
+                package_dir=_refusal_package_dir(apex.apex_hostname),
+                generated_spec=_dict_or_none(generation_result.get("generated_spec")),
+                refusal=_dict_or_empty(generation_result.get("refusal")),
+            )
+            mark_package_rewrite_started(db, package=package, rewrite_package_id=refused.id)
+            db.commit()
+            return {"status": "refused", "site_package_id": refused.id, "refusal": generation_result.get("refusal")}
+        script_id = _int_or_none(generation_result.get("script_id"))
+        script_path = generation_result.get("script_path")
+        if script_id is None or not isinstance(script_path, str) or not script_path:
+            raise RuntimeError("generated workflow did not return script_id and script_path")
+        change_plan = _rewrite_change_plan(package, instruction=instruction)
+        folder = materialize_site_package(
+            db,
+            script_id=script_id,
+            source_script_path=script_path,
+            apex_hostname=apex.apex_hostname,
+            apex_domain_id=apex.id,
+            generated_spec=generation_result.get("generated_spec"),
+            change_plan=change_plan,
+        )
+        new_package = db.query(SiteAiPackage).filter(SiteAiPackage.id == folder.get("site_package_id")).one()
+        new_package.rewrite_failures = package.rewrite_failures
+        mark_package_rewrite_started(db, package=package, rewrite_package_id=new_package.id)
+        apex.status = "active"
+        db.commit()
+        return {
+            "status": "staging",
+            "apex_domain_id": apex.id,
+            "apex_hostname": apex.apex_hostname,
+            "previous_package_id": package.id,
+            "site_package_id": new_package.id,
+            "trial_run_id": folder.get("trial_run_id"),
+            "script_id": script_id,
+            "script_path": folder["script_path"],
+            "rewrite_context": rewrite_context,
+        }
 
     def _build_samples(
         self,
@@ -598,16 +722,81 @@ def _trial_urls_from_samples(samples: list[dict[str, object]], *, limit: int) ->
     return urls
 
 
+def _refusal_package_dir(apex_hostname: str) -> Path:
+    from webarchiver.site_ai.site_packages import site_package_dir
+
+    path = site_package_dir(apex_hostname)
+    (path / "reviews").mkdir(parents=True, exist_ok=True)
+    return path
+
+
+def _rewrite_context(package: SiteAiPackage, *, instruction: str | None) -> dict[str, object]:
+    context = {
+        "profile": "site-ai-rewrite-context-v1",
+        "previous_package_id": package.id,
+        "previous_status": package.status,
+        "rewrite_failures": package.rewrite_failures,
+        "failure_summary": package.failure_summary_json or {},
+        "change_plan": package.change_plan_json or {},
+        "raw_html_included": False,
+    }
+    if instruction is not None and instruction.strip():
+        context["human_instruction"] = instruction.strip()[:1000]
+    return context
+
+
+def _rewrite_change_plan(package: SiteAiPackage, *, instruction: str | None) -> dict[str, object]:
+    reason = "Rewrite frozen site AI package after assert failure or human instruction."
+    if instruction is not None and instruction.strip():
+        reason = instruction.strip()
+    return {
+        "decision": "rewrite",
+        "reason": reason,
+        "change_type": "script_fix",
+        "data_policy": _dict_or_empty((package.change_plan_json or {}).get("data_policy")),
+        "migration_policy": {"production_data_action": "none", "recrawl_needed": True},
+        "assert_policy": {"new_asserts": [], "failure_freeze_scope": "apex"},
+        "render_impact": "Candidate rewrite restarts staging trial and does not modify production data until approval.",
+        "rollback_plan": "Keep the previous approved package active; reject this rewrite candidate if review fails.",
+    }
+
+
+def _dict_or_none(value: object) -> dict[str, object] | None:
+    return dict(value) if isinstance(value, dict) else None
+
+
+def _dict_or_empty(value: object) -> dict[str, object]:
+    return dict(value) if isinstance(value, dict) else {}
+
+
 def _pending_site_ai_package(db: Session, *, apex_domain_id: int) -> SiteAiPackage | None:
     return (
         db.query(SiteAiPackage)
         .filter(
             SiteAiPackage.apex_domain_id == apex_domain_id,
-            SiteAiPackage.status.in_(("staging", "candidate", "frozen")),
+            SiteAiPackage.status.in_(("staging", "candidate", "frozen", "refused")),
         )
         .order_by(SiteAiPackage.id.desc())
         .first()
     )
+
+
+def _apex_for_generation_request(
+    db: Session,
+    *,
+    apex_domain_id: int | None,
+    apex_hostname: str | None,
+) -> ApexDomain:
+    query = db.query(ApexDomain).filter(ApexDomain.is_deleted.is_(False))
+    if apex_domain_id is not None:
+        row = query.filter(ApexDomain.id == apex_domain_id).one_or_none()
+    elif apex_hostname is not None and apex_hostname.strip():
+        row = query.filter(ApexDomain.apex_hostname == apex_hostname.strip().lower().strip(".")).one_or_none()
+    else:
+        raise ValueError("apex_domain_id or apex_hostname is required")
+    if row is None:
+        raise LookupError("apex domain not found")
+    return row
 
 
 def _int_or_none(value: object) -> int | None:

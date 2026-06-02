@@ -540,6 +540,49 @@ def test_generated_workflow_can_compile_generated_spec_for_trial_path() -> None:
     }
 
 
+def test_generated_workflow_returns_refusal_without_registering_or_evaluating() -> None:
+    db = MagicMock()
+    provider = MagicMock()
+    provider.generate_spec.return_value = {
+        "stage": "generate_spec",
+        "status": "refused",
+        "generated_spec": {
+            "spec_version": "generated-spec-v1",
+            "decision": "refuse_generation",
+            "refusal_reason": "low template repetition",
+            "recommended_action": "keep_default_capture",
+        },
+        "review_summary": {"decision": "refuse_generation"},
+        "comparable_spec": {"decision": "refuse_generation"},
+        "refusal": {"reason": "low template repetition", "recommended_action": "keep_default_capture"},
+    }
+    register = MagicMock()
+    workflow = GeneratedScriptWorkflow(
+        provider=provider,
+        archive_service=MagicMock(),
+        analyze_domain_fn=MagicMock(return_value={"stage": "profile"}),
+        generate_script_fn=MagicMock(),
+        generate_script_from_plan_fn=MagicMock(),
+        register_generated_script_fn=register,
+    )
+
+    result = workflow.create_and_optionally_trial(
+        db,
+        samples=[{"url": "https://example.com/a"}],
+        use_generated_spec=True,
+        rewrite_context={"failure_summary": {"failure_kind": "unknown_route"}},
+    )
+
+    assert result["status"] == "refused"
+    assert result["pipeline_stage"] == "refuse_generation"
+    assert result["refusal"] == {"reason": "low template repetition", "recommended_action": "keep_default_capture"}
+    assert provider.generate_spec.call_args.kwargs["rewrite_context"] == {
+        "failure_summary": {"failure_kind": "unknown_route"}
+    }
+    register.assert_not_called()
+    provider.evaluate.assert_not_called()
+
+
 def test_generated_workflow_forwards_max_repair_attempts_and_surfaces_repair_evidence() -> None:
     """Workflow must thread ``max_repair_attempts`` into ``generate_spec`` and
     surface the resulting repair evidence on the response payload."""

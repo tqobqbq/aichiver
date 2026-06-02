@@ -89,6 +89,8 @@ def test_materialize_site_package_writes_contract_manifest_and_render_surface(tm
     assert manifest.status == "staging"
     assert manifest.storage_policy.store_record_view is True
     assert manifest.storage_policy.use_global_capture_artifact_path is False
+    assert manifest.review_policy["production_review_milestones"] == [100, 1000, 10000]
+    assert manifest.autonomy.allowed_network_hosts == []
     assert contract.record_schema.record_type == "article"
     assert contract.semantic_policy.noise_even_if_variable == ["ads", "previous/next links"]
     assert contract.html_structure_asserts.field_asserts["body"].forbidden_ancestors == [
@@ -101,9 +103,13 @@ def test_materialize_site_package_writes_contract_manifest_and_render_surface(tm
     ]
     assert (package_dir / "render.py").exists()
     assert (package_dir / "assertions.py").exists()
+    assert (package_dir / "scripts" / "migrations.py").exists()
+    assert (package_dir / "scripts" / "autonomous_daemon.py").exists()
     assert (package_dir / "change_plan.json").exists()
     assert (package_dir / "change_log.jsonl").read_text(encoding="utf-8").strip()
     assert (package_dir / "notes" / "local_notes.md").exists()
+    assert (tmp_path / "site_packages" / "global_prompt.md").exists()
+    assert (tmp_path / "site_packages" / "global_notes.md").exists()
     assert db.flush.call_count == 1
 
 

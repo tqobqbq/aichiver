@@ -24,6 +24,7 @@ from webarchiver.site_ai.contracts import (
     StoragePolicy,
 )
 from webarchiver.site_ai.governance import create_staging_package
+from webarchiver.site_ai.review_assets import GLOBAL_ASSETS
 
 
 SITE_PACKAGES_DIRNAME = "site_packages"
@@ -111,12 +112,15 @@ def materialize_site_package(
     _write_text(package_dir / "router.py", _router_source())
     _write_text(package_dir / "render.py", _render_source())
     _write_text(package_dir / "assertions.py", _assertions_source())
+    _write_text(package_dir / "scripts" / "migrations.py", _migrations_source())
+    _write_text(package_dir / "scripts" / "autonomous_daemon.py", _autonomous_daemon_source())
     _write_text(package_dir / "templates" / "record.html", _template_source())
     _ensure_text(package_dir / "notes" / "local_notes.md", "# Local notes\n")
     _ensure_text(package_dir / "notes" / "route_notes.md", "# Route notes\n")
     _ensure_text(package_dir / "notes" / "known_failures.md", "# Known failures\n")
     _ensure_text(package_dir / "prompts" / "local_prompt.md", "# Local prompt\n")
     _ensure_text(package_dir / "reviews" / "review_history.jsonl", "")
+    _ensure_global_assets(root or site_packages_root())
 
     script.script_path = str(target_script_path)
     site_package = None
@@ -169,6 +173,12 @@ def _ensure_package_dirs(package_dir: Path) -> None:
         Path("reviews"),
     ):
         (package_dir / relative).mkdir(parents=True, exist_ok=True)
+
+
+def _ensure_global_assets(root: Path) -> None:
+    for key, relative in GLOBAL_ASSETS.items():
+        label = key.replace("_", " ").title()
+        _ensure_text(root / relative, f"# {label}\n")
 
 
 def _normalize_generated_spec_payload(value: object) -> dict[str, Any] | None:
@@ -544,6 +554,33 @@ def _assertions_source() -> str:
         "    'assert_render_contains_record',\n"
         "    'assert_render_result',\n"
         "]\n"
+    )
+
+
+def _migrations_source() -> str:
+    return (
+        "from __future__ import annotations\n\n"
+        "def migration_plan() -> dict[str, object]:\n"
+        "    return {\n"
+        "        'profile': 'site-ai-migration-plan-v1',\n"
+        "        'production_data_action': 'none',\n"
+        "        'recrawl_needed': False,\n"
+        "        'custom_tables': [],\n"
+        "    }\n"
+    )
+
+
+def _autonomous_daemon_source() -> str:
+    return (
+        "from __future__ import annotations\n\n"
+        "def autonomous_plan() -> dict[str, object]:\n"
+        "    return {\n"
+        "        'profile': 'site-ai-autonomous-daemon-plan-v1',\n"
+        "        'enabled': False,\n"
+        "        'requires_review_before_start': True,\n"
+        "    }\n\n"
+        "def run_once() -> dict[str, object]:\n"
+        "    return {'status': 'disabled', 'reason': 'autonomy_not_approved'}\n"
     )
 
 

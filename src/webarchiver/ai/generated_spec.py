@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from typing import Literal
+from typing import Literal, TypeVar
 
 from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator, model_validator
 
@@ -8,6 +8,7 @@ from webarchiver.extract.schemas import ExtractionSchema
 
 _DEFAULT_REQUESTS_TRANSPORT = "webarchiver.capture.requests_capture.fetch_url"
 _DEFAULT_TRANSPORT_CAPABILITY = "requests_fetch"
+_T = TypeVar("_T")
 
 
 GeneratedSpecCapability = Literal[
@@ -345,40 +346,89 @@ class GeneratedSpecV1(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     spec_version: Literal["generated-spec-v1"] = "generated-spec-v1"
-    site_profile: SiteProfileSpec
-    route_spec: RouteSpec
-    extraction_spec: ExtractionSpec
-    save_policy: SavePolicySpec
-    action_plan: ActionPlanSpec
-    capability_policy: CapabilityPolicySpec
+    decision: Literal["generate", "refuse_generation"] = "generate"
+    refusal_reason: str | None = None
+    recommended_action: Literal["keep_default_capture", "hold_for_human"] | None = None
+    site_profile: SiteProfileSpec | None = None
+    route_spec: RouteSpec | None = None
+    extraction_spec: ExtractionSpec | None = None
+    save_policy: SavePolicySpec | None = None
+    action_plan: ActionPlanSpec | None = None
+    capability_policy: CapabilityPolicySpec | None = None
+
+    @field_validator("refusal_reason")
+    @classmethod
+    def _strip_refusal_reason(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
+        text = value.strip()
+        if not text:
+            raise ValueError("refusal_reason must be non-empty")
+        return text
 
     @model_validator(mode="after")
     def validate_cross_references(self) -> "GeneratedSpecV1":
-        route_targets = {route.extraction_target for route in self.route_spec.routes}
-        if self.extraction_spec.record_type not in route_targets:
-            raise ValueError(f"extraction record_type is not targeted by any route: {self.extraction_spec.record_type}")
-        for step in self.action_plan.steps:
-            if step.capability not in self.capability_policy.requested_capabilities:
+        if self.decision == "refuse_generation":
+            if not self.refusal_reason:
+                raise ValueError("refusal_reason is required when decision is refuse_generation")
+            if self.recommended_action is None:
+                raise ValueError("recommended_action is required when decision is refuse_generation")
+            return self
+        missing = [
+            name
+            for name, value in (
+                ("site_profile", self.site_profile),
+                ("route_spec", self.route_spec),
+                ("extraction_spec", self.extraction_spec),
+                ("save_policy", self.save_policy),
+                ("action_plan", self.action_plan),
+                ("capability_policy", self.capability_policy),
+            )
+            if value is None
+        ]
+        if missing:
+            raise ValueError(f"generate decision requires: {', '.join(missing)}")
+        route_spec = _require(self.route_spec)
+        extraction_spec = _require(self.extraction_spec)
+        capability_policy = _require(self.capability_policy)
+        route_targets = {route.extraction_target for route in route_spec.routes}
+        if extraction_spec.record_type not in route_targets:
+            raise ValueError(f"extraction record_type is not targeted by any route: {extraction_spec.record_type}")
+        for step in _require(self.action_plan).steps:
+            if step.capability not in capability_policy.requested_capabilities:
                 raise ValueError(f"action capability not requested: {step.capability}")
         return self
 
     def review_summary(self) -> dict[str, object]:
-        required_fields = [field.name for field in self.extraction_spec.fields if field.required]
+        if self.decision == "refuse_generation":
+            return {
+                "spec_version": self.spec_version,
+                "decision": self.decision,
+                "refusal_reason": self.refusal_reason,
+                "recommended_action": self.recommended_action,
+            }
+        site_profile = _require(self.site_profile)
+        route_spec = _require(self.route_spec)
+        extraction_spec = _require(self.extraction_spec)
+        save_policy = _require(self.save_policy)
+        capability_policy = _require(self.capability_policy)
+        required_fields = [field.name for field in extraction_spec.fields if field.required]
         summary: dict[str, object] = {
             "spec_version": self.spec_version,
-            "site": self.site_profile.site_name,
-            "domains": self.site_profile.domains,
-            "route_count": len(self.route_spec.routes),
-            "route_matcher_styles": _dedupe_non_empty([route.matcher_style for route in self.route_spec.routes]),
-            "record_type": self.extraction_spec.record_type,
+            "decision": self.decision,
+            "site": site_profile.site_name,
+            "domains": site_profile.domains,
+            "route_count": len(route_spec.routes),
+            "route_matcher_styles": _dedupe_non_empty([route.matcher_style for route in route_spec.routes]),
+            "record_type": extraction_spec.record_type,
             "required_fields": required_fields,
             "save_policy": {
-                "useful_information_count": len(self.save_policy.useful_information),
-                "template_noise_count": len(self.save_policy.template_noise),
-                "raw_capture_policy": self.save_policy.raw_capture_policy,
+                "useful_information_count": len(save_policy.useful_information),
+                "template_noise_count": len(save_policy.template_noise),
+                "raw_capture_policy": save_policy.raw_capture_policy,
             },
-            "requested_capabilities": self.capability_policy.requested_capabilities,
-            "capability_status": self.capability_policy.status,
+            "requested_capabilities": capability_policy.requested_capabilities,
+            "capability_status": capability_policy.status,
             "browser_action_count": len(_browser_action_plan_steps(self)),
             "workflow_graph": _workflow_graph_summary(self),
         }
@@ -391,10 +441,10 @@ class GeneratedSpecV1(BaseModel):
         )
         if browser_observation_count:
             summary["browser_observation_count"] = browser_observation_count
-        if self.extraction_spec.incremental_cursor_field is not None:
+        if extraction_spec.incremental_cursor_field is not None:
             summary["record_identity"] = {
-                "key_fields": list(self.extraction_spec.key_fields),
-                "incremental_cursor_field": self.extraction_spec.incremental_cursor_field,
+                "key_fields": list(extraction_spec.key_fields),
+                "incremental_cursor_field": extraction_spec.incremental_cursor_field,
             }
         field_quality_expectations = _field_quality_expectation_summary(self)
         if field_quality_expectations:
@@ -421,6 +471,12 @@ def _dedupe_non_empty(values: list[str], *, lower: bool = False) -> list[str]:
     return normalized
 
 
+def _require(value: _T | None) -> _T:
+    if value is None:
+        raise ValueError("generated spec is missing fields for generate decision")
+    return value
+
+
 def _drop_empty_route_matcher_lists(payload: dict[str, object]) -> None:
     route_spec = payload.get("route_spec")
     if not isinstance(route_spec, dict):
@@ -440,20 +496,24 @@ def _drop_empty_route_matcher_lists(payload: dict[str, object]) -> None:
 
 
 def compile_generated_spec_to_script_plan(spec: GeneratedSpecV1) -> dict[str, object]:
-    script_name = f"generated_{spec.extraction_spec.record_type}"
+    if spec.decision != "generate":
+        raise ValueError("refused generated spec cannot be compiled to a script plan")
+    extraction_spec = _require(spec.extraction_spec)
+    save_policy = _require(spec.save_policy)
+    script_name = f"generated_{extraction_spec.record_type}"
     requested_capabilities = _capabilities_for_compiled_plan(spec)
-    extraction_schema = spec.extraction_spec.model_dump(mode="json", exclude_none=False)
+    extraction_schema = extraction_spec.model_dump(mode="json", exclude_none=False)
     return {
         "script_name": script_name,
         "transport": _DEFAULT_REQUESTS_TRANSPORT,
-        "script_tables": [f"{script_name}_{spec.extraction_spec.record_type}_records"],
+        "script_tables": [f"{script_name}_{extraction_spec.record_type}_records"],
         "render_label": f"generated:{script_name}",
         "template_hints": {
             "generated_spec_version": spec.spec_version,
             "extraction_schema": extraction_schema,
             "generated_spec_review_summary": spec.review_summary(),
             "generated_spec_route_matcher_styles": spec.review_summary()["route_matcher_styles"],
-            "generated_spec_save_policy": spec.save_policy.model_dump(mode="json", exclude_none=True),
+            "generated_spec_save_policy": save_policy.model_dump(mode="json", exclude_none=True),
             "generated_spec_browser_action_plan": _browser_action_plan_steps(spec),
             "generated_spec_field_quality_expectations": _field_quality_expectation_payload(spec),
             "generated_spec_selector_artifacts": _selector_artifact_payload(spec),
@@ -539,13 +599,15 @@ def _append_unique(values: list[str], value: str) -> None:
 
 
 def _field_quality_expectation_payload(spec: GeneratedSpecV1) -> list[dict[str, object]]:
+    extraction_spec = _require(spec.extraction_spec)
     return [
         expectation.model_dump(mode="json", exclude_none=True)
-        for expectation in spec.extraction_spec.field_quality_expectations
+        for expectation in extraction_spec.field_quality_expectations
     ]
 
 
 def _field_quality_expectation_summary(spec: GeneratedSpecV1) -> list[dict[str, object]]:
+    extraction_spec = _require(spec.extraction_spec)
     return [
         {
             "field": expectation.field,
@@ -553,19 +615,20 @@ def _field_quality_expectation_summary(spec: GeneratedSpecV1) -> list[dict[str, 
             "evidence_selector_count": len(expectation.evidence_selectors),
             "evidence_required": expectation.evidence_required,
         }
-        for expectation in spec.extraction_spec.field_quality_expectations
+        for expectation in extraction_spec.field_quality_expectations
     ]
 
 
 def _selector_artifact_payload(spec: GeneratedSpecV1) -> list[dict[str, object]]:
+    extraction_spec = _require(spec.extraction_spec)
     return [
         artifact.model_dump(mode="json", exclude_none=True)
-        for artifact in spec.extraction_spec.selector_artifacts
+        for artifact in extraction_spec.selector_artifacts
     ]
 
 
 def _selector_artifact_summary(spec: GeneratedSpecV1) -> dict[str, object] | None:
-    artifacts = spec.extraction_spec.selector_artifacts
+    artifacts = _require(spec.extraction_spec).selector_artifacts
     if not artifacts:
         return None
     return {
@@ -580,7 +643,7 @@ def _selector_artifact_summary(spec: GeneratedSpecV1) -> dict[str, object] | Non
 
 
 def _workflow_graph_summary(spec: GeneratedSpecV1) -> dict[str, object]:
-    capabilities = [step.capability for step in spec.action_plan.steps]
+    capabilities = [step.capability for step in _require(spec.action_plan).steps]
     browser_capabilities = {
         "browser_navigate",
         "browser_click",
@@ -605,7 +668,7 @@ def _workflow_graph_summary(spec: GeneratedSpecV1) -> dict[str, object]:
 
 def _browser_action_plan_steps(spec: GeneratedSpecV1) -> list[dict[str, object]]:
     steps = []
-    for step in spec.action_plan.steps:
+    for step in _require(spec.action_plan).steps:
         if step.browser_action is None:
             continue
         tool_name = step.browser_action.tool_name or _browser_tool_for_capability(step.capability)
@@ -647,11 +710,11 @@ def _capabilities_for_compiled_plan(spec: GeneratedSpecV1) -> list[str]:
     if _DEFAULT_TRANSPORT_CAPABILITY not in capabilities:
         capabilities.append(_DEFAULT_TRANSPORT_CAPABILITY)
 
-    for capability in spec.capability_policy.requested_capabilities:
+    for capability in _require(spec.capability_policy).requested_capabilities:
         if capability not in capabilities:
             capabilities.append(capability)
 
-    if spec.extraction_spec.fields:
+    if _require(spec.extraction_spec).fields:
         for capability in ("extract_structured", "schema_declaration"):
             if capability not in capabilities:
                 capabilities.append(capability)

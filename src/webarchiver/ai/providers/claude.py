@@ -267,6 +267,7 @@ class ClaudeProvider:
         samples: list[dict],
         max_repair_attempts: int = 0,
         previous_evaluation_failures: list[dict] | None = None,
+        rewrite_context: dict | None = None,
     ) -> dict:
         """Generate a ``GeneratedSpecV1`` payload, optionally repairing failures.
 
@@ -289,6 +290,8 @@ class ClaudeProvider:
             raise ValueError("max_repair_attempts must be >= 0")
         if previous_evaluation_failures is not None and not isinstance(previous_evaluation_failures, list):
             raise ValueError("previous_evaluation_failures must be a list of feedback dicts")
+        if rewrite_context is not None and not isinstance(rewrite_context, dict):
+            raise ValueError("rewrite_context must be a dict")
 
         config = self._config_resolver()
         client = self._client_factory(config)
@@ -302,6 +305,8 @@ class ClaudeProvider:
                 input_payload["previous_attempt_validation_errors"] = previous_attempt_errors
             if evaluation_failures:
                 input_payload["previous_evaluation_failures"] = evaluation_failures
+            if rewrite_context:
+                input_payload["rewrite_context"] = rewrite_context
             payload = self._call_json_response(
                 client,
                 config=config,
@@ -339,6 +344,29 @@ class ClaudeProvider:
                 )
                 continue
 
+            generated_spec = spec.model_dump(mode="json", exclude_none=True)
+            if spec.decision == "refuse_generation":
+                result = {
+                    "provider": "claude",
+                    "stage": "generate_spec",
+                    "model": config.model,
+                    "status": "refused",
+                    "profile": profile,
+                    "generated_spec": generated_spec,
+                    "review_summary": spec.review_summary(),
+                    "comparable_spec": spec.comparable_dict(),
+                    "refusal": {
+                        "reason": spec.refusal_reason,
+                        "recommended_action": spec.recommended_action,
+                    },
+                    "ai_call": ai_call,
+                    "lineage": config.public_lineage(),
+                    "prompt": GENERATED_SPEC_PROMPT.metadata(),
+                }
+                if repair_attempts:
+                    result["repair_attempts"] = repair_attempts
+                    result["repair_attempts_used"] = attempt_index
+                return result
             compiled_plan = compile_generated_spec_to_script_plan(spec)
             result: dict[str, object] = {
                 "provider": "claude",
@@ -346,7 +374,7 @@ class ClaudeProvider:
                 "model": config.model,
                 "status": "generated_spec",
                 "profile": profile,
-                "generated_spec": spec.model_dump(mode="json", exclude_none=True),
+                "generated_spec": generated_spec,
                 "review_summary": spec.review_summary(),
                 "comparable_spec": spec.comparable_dict(),
                 "compiled_script_plan": compiled_plan,

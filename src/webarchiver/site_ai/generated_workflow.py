@@ -49,11 +49,14 @@ class GeneratedScriptWorkflow:
         use_generated_spec: bool = False,
         max_repair_attempts: int = 0,
         max_evaluation_repair_cycles: int = 0,
+        rewrite_context: dict[str, object] | None = None,
     ) -> dict[str, object]:
         if isinstance(max_repair_attempts, bool) or max_repair_attempts < 0:
             raise ValueError("max_repair_attempts must be >= 0")
         if isinstance(max_evaluation_repair_cycles, bool) or max_evaluation_repair_cycles < 0:
             raise ValueError("max_evaluation_repair_cycles must be >= 0")
+        if rewrite_context is not None and not isinstance(rewrite_context, dict):
+            raise ValueError("rewrite_context must be a dict")
         samples = _validate_samples(samples)
         model_samples = _samples_with_site_structure(samples)
         sample_summaries = _summarize_samples(self.provider, model_samples) if summarize_samples else []
@@ -67,7 +70,22 @@ class GeneratedScriptWorkflow:
                 profile=profile,
                 model_samples=model_samples,
                 max_repair_attempts=max_repair_attempts,
+                rewrite_context=rewrite_context,
             )
+            if _is_generation_refusal(generated_spec_payload):
+                return _refusal_result(
+                    profile=profile,
+                    generation=generation,
+                    generated_spec_payload=generated_spec_payload,
+                    sample_summaries=sample_summaries,
+                    provider_name=_select_provider_name(
+                        self.provider,
+                        evaluation={},
+                        generation=generation,
+                        profile=profile,
+                        sample_summaries=sample_summaries,
+                    ),
+                )
         else:
             generation = self._generate_script(self.provider, profile, model_samples)
         generation = self._materialize_generation(generation)
@@ -106,7 +124,22 @@ class GeneratedScriptWorkflow:
                     model_samples=model_samples,
                     max_repair_attempts=max_repair_attempts,
                     previous_evaluation_failures=list(cumulative_evaluation_repair_feedback),
+                    rewrite_context=rewrite_context,
                 )
+                if _is_generation_refusal(generated_spec_payload):
+                    return _refusal_result(
+                        profile=profile,
+                        generation=generation,
+                        generated_spec_payload=generated_spec_payload,
+                        sample_summaries=sample_summaries,
+                        provider_name=_select_provider_name(
+                            self.provider,
+                            evaluation=evaluation if isinstance(evaluation, dict) else {},
+                            generation=generation,
+                            profile=profile,
+                            sample_summaries=sample_summaries,
+                        ),
+                    )
                 script = self._register_generated_script(db, generation["script_path"])
                 evaluate_kwargs = {
                     "archive_service": self.archive_service,
@@ -216,6 +249,7 @@ class GeneratedScriptWorkflow:
         model_samples: list[dict],
         max_repair_attempts: int,
         previous_evaluation_failures: list[dict] | None = None,
+        rewrite_context: dict[str, object] | None = None,
     ) -> tuple[dict[str, object], dict[str, object]]:
         generate_spec = getattr(self.provider, "generate_spec", None)
         if not callable(generate_spec):
@@ -225,7 +259,19 @@ class GeneratedScriptWorkflow:
             generate_spec_kwargs["max_repair_attempts"] = max_repair_attempts
         if previous_evaluation_failures:
             generate_spec_kwargs["previous_evaluation_failures"] = previous_evaluation_failures
+        if rewrite_context:
+            generate_spec_kwargs["rewrite_context"] = rewrite_context
         generated_spec_payload = generate_spec(**generate_spec_kwargs)
+        if _is_generation_refusal(generated_spec_payload):
+            return generated_spec_payload, {
+                "stage": "refuse_generation",
+                "source_stage": "generate_spec",
+                "status": "refused",
+                "generated_spec": generated_spec_payload.get("generated_spec"),
+                "generated_spec_review_summary": generated_spec_payload.get("review_summary"),
+                "generated_spec_comparable": generated_spec_payload.get("comparable_spec"),
+                "refusal": generated_spec_payload.get("refusal") or _refusal_from_generated_spec(generated_spec_payload),
+            }
         compiled_plan = generated_spec_payload.get("compiled_script_plan")
         if not isinstance(compiled_plan, dict):
             raise ValueError("generated spec payload must include compiled_script_plan")
@@ -332,6 +378,56 @@ def _select_provider_name(
         if isinstance(payload, dict) and payload.get("provider"):
             return str(payload["provider"])
     return type(provider).__name__
+
+
+def _is_generation_refusal(payload: object) -> bool:
+    if not isinstance(payload, dict):
+        return False
+    spec = payload.get("generated_spec")
+    return payload.get("status") == "refused" or (
+        isinstance(spec, dict) and spec.get("decision") == "refuse_generation"
+    )
+
+
+def _refusal_from_generated_spec(payload: dict[str, object]) -> dict[str, object]:
+    spec = payload.get("generated_spec")
+    if not isinstance(spec, dict):
+        return {}
+    return {
+        "reason": spec.get("refusal_reason"),
+        "recommended_action": spec.get("recommended_action"),
+    }
+
+
+def _refusal_result(
+    *,
+    profile: dict,
+    generation: dict[str, object],
+    generated_spec_payload: dict[str, object],
+    sample_summaries: list[dict],
+    provider_name: str,
+) -> dict[str, object]:
+    refusal = generation.get("refusal") if isinstance(generation.get("refusal"), dict) else None
+    payload: dict[str, object] = {
+        "profile": profile,
+        "generation": generation,
+        "sample_summaries": sample_summaries,
+        "evaluation": {"stage": "skipped", "reason": "refuse_generation"},
+        "registration": None,
+        "provider": provider_name,
+        "pipeline_stage": "refuse_generation",
+        "acceptance": {"status": "refused", "reason": "llm_refused_generation"},
+        "lineage": generated_spec_payload.get("lineage") if isinstance(generated_spec_payload.get("lineage"), dict) else {},
+        "status": "refused",
+        "generated_spec": generated_spec_payload.get("generated_spec"),
+        "generated_spec_review_summary": generated_spec_payload.get("review_summary"),
+        "generated_spec_comparable": generated_spec_payload.get("comparable_spec"),
+        "refusal": refusal or _refusal_from_generated_spec(generated_spec_payload),
+    }
+    generated_spec_repair_summary = _generated_spec_repair_summary(generated_spec_payload)
+    if generated_spec_repair_summary is not None:
+        payload["generated_spec_repair_summary"] = generated_spec_repair_summary
+    return payload
 
 
 def _runtime_capability_evidence(generation: object) -> dict[str, object]:

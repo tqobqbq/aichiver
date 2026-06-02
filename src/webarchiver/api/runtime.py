@@ -17,14 +17,24 @@ from webarchiver.route_packages.service import RoutePackageService
 from webarchiver.search.service import search_captures, summarize_search_facets
 from webarchiver.site_ai.generated_workflow import GeneratedScriptWorkflow
 from webarchiver.site_ai.gitops import package_diff_summary
+from webarchiver.site_ai.autonomy import autonomy_resource_plan, enforce_autonomy_storage_limit
 from webarchiver.site_ai.governance import (
+    approve_autonomy as approve_autonomous_package,
     approve_candidate_package,
     package_for_script,
+    record_production_review_decision,
     record_human_instruction,
     reject_candidate_package,
 )
 from webarchiver.site_ai.package_runtime import render_url as render_site_package_url
 from webarchiver.site_ai.records import PRODUCTION_STAGE, STAGING_STAGE, records_for_package, render_records
+from webarchiver.site_ai.review_assets import (
+    read_global_assets,
+    read_package_assets,
+    write_global_asset,
+    write_package_asset,
+)
+from webarchiver.site_ai.service import SiteAiCrawlerGenerationService
 from webarchiver.site_ai.script_generation import (
     generate_script_file,
     get_generated_scripts_dir,
@@ -173,12 +183,28 @@ class ReviewDashboardService:
 
 
 class SiteAiReviewService:
+    def __init__(self, *, generation_service: SiteAiCrawlerGenerationService | None = None) -> None:
+        self.generation_service = generation_service or SiteAiCrawlerGenerationService()
+
     def list_packages(self, db, *, status: str | None = None, limit: int = 50) -> dict[str, object]:
         query = db.query(SiteAiPackage)
         if status:
             query = query.filter(SiteAiPackage.status == status)
         rows = query.order_by(SiteAiPackage.id.desc()).limit(_bounded_limit(limit)).all()
         return {"items": [self._package_summary(db, package) for package in rows]}
+
+    def request_generation(
+        self,
+        db,
+        *,
+        apex_domain_id: int | None = None,
+        apex_hostname: str | None = None,
+    ) -> dict[str, object]:
+        return self.generation_service.request_generation_for_apex(
+            db,
+            apex_domain_id=apex_domain_id,
+            apex_hostname=apex_hostname,
+        )
 
     def package_review(self, db, *, package_id: int, url: str | None = None) -> dict[str, object]:
         package = db.query(SiteAiPackage).filter(SiteAiPackage.id == package_id).one_or_none()
@@ -195,9 +221,12 @@ class SiteAiReviewService:
             "contract": package.contract_json or {},
             "change_plan": package.change_plan_json or {},
             "failure_summary": package.failure_summary_json or {},
+            "notes": read_package_assets(package.package_path),
+            "global_assets": read_global_assets(),
             "records": records,
             "render_preview": self._render_preview(db, package=package, stage=stage, url=url, rows=rows),
             "script_behavior_summary": _script_behavior_summary(package),
+            "autonomy_resource_plan": autonomy_resource_plan(package).review_payload(),
             "git": self._git_review_payload(db, package),
             "human_instruction": {
                 "accepted_inputs": [
@@ -236,6 +265,72 @@ class SiteAiReviewService:
         )
         db.commit()
         return self.package_review(db, package_id=package.id)
+
+    def rewrite_package(
+        self,
+        db,
+        *,
+        package_id: int,
+        instruction: str | None = None,
+    ) -> dict[str, object]:
+        result = self.generation_service.rewrite_frozen_package(db, package_id=package_id, instruction=instruction)
+        new_package_id = result.get("site_package_id")
+        if isinstance(new_package_id, int):
+            result["review"] = self.package_review(db, package_id=new_package_id)
+        return result
+
+    def update_asset(
+        self,
+        db,
+        *,
+        package_id: int | None,
+        key: str,
+        content: str,
+        scope: str,
+    ) -> dict[str, object]:
+        text = str(content)
+        if scope == "global":
+            path = write_global_asset(key, text)
+            return {"scope": scope, "key": key, "path": path, "content": text}
+        if scope != "package" or package_id is None:
+            raise ValueError("package asset updates require package_id")
+        package = db.query(SiteAiPackage).filter(SiteAiPackage.id == package_id).one_or_none()
+        if package is None:
+            raise LookupError("site AI package not found")
+        path = write_package_asset(package.package_path, key, text)
+        return {"scope": scope, "key": key, "path": path, "content": text}
+
+    def record_production_review(
+        self,
+        db,
+        *,
+        package_id: int,
+        decision: str,
+        reviewer: str | None = None,
+        note: str | None = None,
+    ) -> dict[str, object]:
+        package = record_production_review_decision(
+            db,
+            package_id=package_id,
+            decision=decision,
+            reviewer=reviewer,
+            note=note,
+        )
+        db.commit()
+        return self.package_review(db, package_id=package.id)
+
+    def approve_autonomy(self, db, *, package_id: int, review_note: str | None = None) -> dict[str, object]:
+        package = approve_autonomous_package(db, package_id=package_id, review_note=review_note)
+        db.commit()
+        return self.package_review(db, package_id=package.id)
+
+    def check_autonomy_storage(self, db, *, package_id: int) -> dict[str, object]:
+        package = db.query(SiteAiPackage).filter(SiteAiPackage.id == package_id).one_or_none()
+        if package is None:
+            raise LookupError("site AI package not found")
+        result = enforce_autonomy_storage_limit(db, package=package)
+        db.commit()
+        return result
 
     def _package_summary(self, db, package: SiteAiPackage) -> dict[str, object]:
         return {

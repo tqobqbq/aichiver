@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-import json
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
@@ -13,6 +12,7 @@ from webarchiver.db.models import ApexDomain, CrawlerScript, SiteAiPackage, Site
 from webarchiver.site_ai.contracts import ExtractionContract, SiteAiPackageManifest
 from webarchiver.site_ai.gitops import snapshot_candidate_package, tag_approved_package
 from webarchiver.site_ai.records import clear_staging_records, promote_staging_records
+from webarchiver.site_ai.review_assets import append_review_event
 
 REQUIRED_CONSECUTIVE_SUCCESSES = 10
 MAX_REWRITE_FAILURES = 5
@@ -256,6 +256,41 @@ def reject_candidate_package(db: Session, *, package_id: int, review_note: str |
     return package
 
 
+def record_refused_generation(
+    db: Session,
+    *,
+    apex_domain_id: int,
+    apex_hostname: str,
+    package_dir: Path,
+    generated_spec: dict[str, object] | None,
+    refusal: dict[str, object],
+) -> SiteAiPackage:
+    package = SiteAiPackage(
+        apex_domain_id=apex_domain_id,
+        apex_hostname=apex_hostname,
+        script_id=None,
+        package_path=str(package_dir),
+        package_version="refused",
+        status="refused",
+        manifest_json={"status": "refused", "apex_hostname": apex_hostname},
+        contract_json=generated_spec or {},
+        change_plan_json={
+            "decision": "refuse_generation",
+            "reason": str(refusal.get("reason") or "LLM refused generation"),
+            "recommended_action": refusal.get("recommended_action") or "keep_default_capture",
+        },
+        review_note=str(refusal.get("reason") or "LLM refused generation"),
+    )
+    db.add(package)
+    db.flush()
+    append_review_event(
+        package.package_path,
+        event="refuse_generation",
+        payload={"profile": "site-ai-refusal-v1", **package.change_plan_json},
+    )
+    return package
+
+
 def record_production_success(db: Session, *, package: SiteAiPackage) -> SiteAiPackage:
     package.production_success_count = (package.production_success_count or 0) + 1
     next_milestone = package.next_review_milestone or PRODUCTION_REVIEW_MILESTONES[0]
@@ -301,7 +336,82 @@ def record_human_instruction(
     apex = db.query(ApexDomain).filter(ApexDomain.id == package.apex_domain_id).one_or_none()
     if apex is not None:
         apex.status = "paused"
-    _append_review_history(package, event="human_instruction", payload=package.failure_summary_json)
+    append_review_event(package.package_path, event="human_instruction", payload=package.failure_summary_json)
+    db.flush()
+    return package
+
+
+def mark_package_rewrite_started(db: Session, *, package: SiteAiPackage, rewrite_package_id: int) -> SiteAiPackage:
+    package.status = "refused"
+    package.review_note = f"rewritten by site AI package {rewrite_package_id}"
+    append_review_event(
+        package.package_path,
+        event="rewrite_started",
+        payload={
+            "profile": "site-ai-rewrite-started-v1",
+            "rewrite_package_id": rewrite_package_id,
+            "raw_html_included": False,
+        },
+    )
+    db.flush()
+    return package
+
+
+def record_production_review_decision(
+    db: Session,
+    *,
+    package_id: int,
+    decision: str,
+    reviewer: str | None = None,
+    note: str | None = None,
+) -> SiteAiPackage:
+    package = db.query(SiteAiPackage).filter(SiteAiPackage.id == package_id).one_or_none()
+    if package is None:
+        raise LookupError("site AI package not found")
+    normalized = decision.strip().lower()
+    if normalized not in {"continue", "freeze_and_rewrite", "request_human_review", "update_notes"}:
+        raise ValueError("invalid production review decision")
+    payload = {
+        "profile": "site-ai-production-review-decision-v1",
+        "decision": normalized,
+        "reviewer": reviewer,
+        "note": note,
+        "raw_html_included": False,
+        "created_at": datetime.now(UTC).isoformat(),
+    }
+    package.review_checkpoint_json = payload
+    append_review_event(package.package_path, event="production_review", payload=payload)
+    if normalized in {"freeze_and_rewrite", "request_human_review"}:
+        package.status = "frozen"
+        apex = db.query(ApexDomain).filter(ApexDomain.id == package.apex_domain_id).one_or_none()
+        if apex is not None:
+            apex.status = "paused"
+    db.flush()
+    return package
+
+
+def approve_autonomy(
+    db: Session,
+    *,
+    package_id: int,
+    review_note: str | None = None,
+) -> SiteAiPackage:
+    package = db.query(SiteAiPackage).filter(SiteAiPackage.id == package_id).one_or_none()
+    if package is None:
+        raise LookupError("site AI package not found")
+    if package.status != "approved":
+        raise ValueError("site_ai autonomy requires an approved package")
+    manifest = dict(package.manifest_json or {})
+    autonomy = dict(manifest.get("autonomy") or {})
+    if autonomy.get("enabled") is not True:
+        raise ValueError("site_ai package manifest does not enable autonomy")
+    package.status = "autonomous"
+    package.review_note = review_note
+    append_review_event(
+        package.package_path,
+        event="autonomy_approved",
+        payload={"profile": "site-ai-autonomy-approval-v1", "review_note": review_note},
+    )
     db.flush()
     return package
 
@@ -364,6 +474,8 @@ def _git_ref(payload: dict[str, object]) -> str | None:
 
 
 def _git_tag(payload: dict[str, object]) -> str | None:
+    if payload.get("tagged") is not True:
+        return None
     value = payload.get("approved_tag")
     return str(value) if isinstance(value, str) and value else None
 
@@ -371,14 +483,6 @@ def _git_tag(payload: dict[str, object]) -> str | None:
 def _git_commit(payload: dict[str, object]) -> str | None:
     value = payload.get("approved_commit") or payload.get("commit")
     return str(value) if isinstance(value, str) and value else None
-
-
-def _append_review_history(package: SiteAiPackage, *, event: str, payload: dict[str, object]) -> None:
-    path = Path(package.package_path) / "reviews" / "review_history.jsonl"
-    path.parent.mkdir(parents=True, exist_ok=True)
-    row = {"event": event, "recorded_at": datetime.now(UTC).isoformat(), **payload}
-    with path.open("a", encoding="utf-8") as handle:
-        handle.write(json.dumps(row, sort_keys=True) + "\n")
 
 
 def _compact_mapping(value: dict[str, object]) -> dict[str, object]:

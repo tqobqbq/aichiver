@@ -153,6 +153,67 @@
           <ul id="review-list" class="list"></ul>
         </article>
       </section>
+
+      <section class="workspace site-ai-workspace">
+        <article class="panel wide">
+          <div class="section-heading">
+            <h2>Site AI Review</h2>
+            <span id="site-ai-count" class="pill">Loading</span>
+          </div>
+          <form id="site-ai-generate-form" class="inline-form compact-form">
+            <label class="field">
+              <span>Apex</span>
+              <input id="site-ai-generate-apex" type="text" placeholder="example.com">
+            </label>
+            <button type="submit">Generate</button>
+          </form>
+          <ul id="site-ai-package-list" class="list rich-list"></ul>
+        </article>
+        <article class="panel wide">
+          <div class="section-heading">
+            <h2>Package Controls</h2>
+            <span id="site-ai-status" class="pill">No package</span>
+          </div>
+          <div id="site-ai-detail" class="site-ai-detail"></div>
+          <form id="site-ai-command-form" class="inline-form site-ai-command-form">
+            <label class="field">
+              <span>Command</span>
+              <select id="site-ai-command">
+                <option value="instruction">Freeze with instruction</option>
+                <option value="rewrite">Rewrite frozen package</option>
+                <option value="approve">Approve candidate</option>
+                <option value="reject">Reject candidate</option>
+                <option value="production_continue">Production continue</option>
+                <option value="production_freeze">Production freeze</option>
+                <option value="autonomy_storage_check">Autonomy storage check</option>
+              </select>
+            </label>
+            <label class="field">
+              <span>Text</span>
+              <input id="site-ai-command-text" type="text" placeholder="Review note or rewrite instruction">
+            </label>
+            <button type="submit">Submit</button>
+          </form>
+          <form id="site-ai-asset-form" class="inline-form site-ai-asset-form">
+            <label class="field">
+              <span>Asset</span>
+              <select id="site-ai-asset-key">
+                <option value="local_prompt">Local prompt</option>
+                <option value="local_notes">Local notes</option>
+                <option value="route_notes">Route notes</option>
+                <option value="known_failures">Known failures</option>
+                <option value="global_prompt">Global prompt</option>
+                <option value="global_notes">Global notes</option>
+              </select>
+            </label>
+            <label class="field wide-field">
+              <span>Content</span>
+              <textarea id="site-ai-asset-content" rows="6"></textarea>
+            </label>
+            <button type="submit">Save</button>
+          </form>
+        </article>
+      </section>
     </main>
     <script src="/static/app.js"></script>
   </body>

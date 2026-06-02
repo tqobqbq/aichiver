@@ -90,6 +90,76 @@ def test_generation_materializes_staging_package_without_production_route(db, tm
     assert trial.site_package_id == package.id
 
 
+def test_generation_refusal_records_refused_site_ai_package(db, tmp_path, monkeypatch) -> None:
+    apex = ApexDomain(apex_hostname="example.com", status="active", route_script_id=0)
+    db.add(apex)
+    db.commit()
+    workflow = SimpleNamespace(
+        create_and_optionally_trial=lambda *args, **kwargs: {
+            "status": "refused",
+            "generated_spec": {"decision": "refuse_generation"},
+            "refusal": {"reason": "low template repetition", "recommended_action": "keep_default_capture"},
+        }
+    )
+    monkeypatch.setattr("webarchiver.site_ai.site_packages.get_script_root", lambda: tmp_path / "scripts_root")
+    monkeypatch.setattr("webarchiver.site_ai.review_assets.get_script_root", lambda: tmp_path / "scripts_root")
+    service = SiteAiCrawlerGenerationService(workflow_factory=lambda: workflow)
+    service._build_samples = lambda *args, **kwargs: [{"url": "https://example.com/a"}]  # type: ignore[method-assign]
+    signal = ApexGenerationSignal(True, "successful_html_url_threshold", "successful_html_url_threshold", 10, 10, 0, 0)
+
+    result = service.generate_for_apex(db, apex, signal)
+
+    package = db.query(SiteAiPackage).one()
+    assert result["status"] == "refused"
+    assert package.status == "refused"
+    assert package.script_id is None
+    assert package.change_plan_json["decision"] == "refuse_generation"
+
+
+def test_refused_generation_blocks_repeated_automatic_generation(db) -> None:
+    apex = ApexDomain(apex_hostname="example.com", status="active", route_script_id=0)
+    db.add(apex)
+    db.flush()
+    db.add(
+        SiteAiPackage(
+            apex_domain_id=apex.id,
+            script_id=None,
+            apex_hostname="example.com",
+            package_path="/tmp/site_packages/example.com",
+            status="refused",
+            change_plan_json={"decision": "refuse_generation"},
+        )
+    )
+    db.commit()
+
+    signal = SiteAiCrawlerGenerationService().generation_signal(db, apex)
+
+    assert signal.eligible is False
+    assert signal.reason == "site_ai_package_refused"
+
+
+def test_manual_generation_request_uses_manual_signal(db) -> None:
+    apex = ApexDomain(apex_hostname="example.com", status="active", route_script_id=0)
+    db.add(apex)
+    db.commit()
+    captured = {}
+    service = SiteAiCrawlerGenerationService()
+
+    def fake_generate(db_arg, apex_arg, signal_arg):
+        captured["db"] = db_arg
+        captured["apex"] = apex_arg
+        captured["signal"] = signal_arg
+        return {"status": "manual"}
+
+    service.generate_for_apex = fake_generate  # type: ignore[method-assign]
+
+    result = service.request_generation_for_apex(db, apex_hostname="example.com")
+
+    assert result == {"status": "manual"}
+    assert captured["apex"].id == apex.id
+    assert captured["signal"].trigger == "manual_request"
+
+
 def test_ten_staging_successes_make_candidate_without_production_route(db, tmp_path) -> None:
     package, _script, _router_path, crawler_path = _create_site_ai_package(db, tmp_path)
     service = _service_for_package(crawler_path)
@@ -174,6 +244,44 @@ def test_human_instruction_freezes_package_and_records_review_history(db, tmp_pa
     assert package.failure_summary_json["instruction"] == "Do not save recommendations"
     assert "human_instruction" in history
     assert db.query(SiteAiRecordView).filter(SiteAiRecordView.is_deleted.is_(False)).count() == 0
+
+
+def test_rewrite_frozen_package_materializes_new_staging_candidate(db, tmp_path, monkeypatch) -> None:
+    package, _script, _router_path, _crawler_path = _create_site_ai_package(db, tmp_path)
+    record_human_instruction(db, package_id=package.id, instruction="rewrite body selector")
+    source = tmp_path / "rewrite.py"
+    source.write_text("def capture_url(**kwargs):\n    return {'record_view': {}}\n", encoding="utf-8")
+    workflow = SimpleNamespace(
+        create_and_optionally_trial=lambda *args, **kwargs: {
+            "status": "trial",
+            "script_id": 99,
+            "script_path": str(source),
+            "generated_spec": None,
+        }
+    )
+    script = CrawlerScript(script_path=str(source), status=ScriptStatus.TRIAL, is_active=False)
+    db.add(script)
+    db.flush()
+    workflow.create_and_optionally_trial = lambda *args, **kwargs: {  # type: ignore[method-assign]
+        "status": "trial",
+        "script_id": script.id,
+        "script_path": str(source),
+        "generated_spec": None,
+    }
+    monkeypatch.setattr("webarchiver.site_ai.site_packages.get_script_root", lambda: tmp_path / "scripts_root")
+    service = SiteAiCrawlerGenerationService(workflow_factory=lambda: workflow)
+    service._build_samples = lambda *args, **kwargs: [{"url": "https://example.com/a"}]  # type: ignore[method-assign]
+
+    result = service.rewrite_frozen_package(db, package_id=package.id, instruction="skip recommendations")
+
+    db.refresh(package)
+    apex = db.query(ApexDomain).filter(ApexDomain.id == package.apex_domain_id).one()
+    new_package = db.query(SiteAiPackage).filter(SiteAiPackage.id == result["site_package_id"]).one()
+    assert result["status"] == "staging"
+    assert package.status == "refused"
+    assert new_package.status == "staging"
+    assert new_package.change_plan_json["decision"] == "rewrite"
+    assert apex.status == "active"
 
 
 def test_staging_assert_failure_freezes_apex_and_clears_staging(db, tmp_path) -> None:

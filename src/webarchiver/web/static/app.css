@@ -162,6 +162,43 @@ input[type="search"] {
   font: inherit;
 }
 
+.site-ai-detail {
+  display: grid;
+  gap: 12px;
+  margin-top: 14px;
+}
+
+.site-ai-detail iframe {
+  width: 100%;
+  min-height: 280px;
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  background: #fff;
+}
+
+.site-ai-detail pre {
+  max-height: 360px;
+  margin: 0;
+  overflow: auto;
+  padding: 12px;
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  background: #f9fafb;
+  color: var(--text);
+  font-size: 0.82rem;
+  line-height: 1.45;
+  white-space: pre-wrap;
+}
+
+.site-ai-command-form,
+.site-ai-asset-form {
+  margin-top: 14px;
+}
+
+.site-ai-asset-form {
+  grid-template-columns: minmax(160px, 0.35fr) minmax(0, 1fr) auto;
+}
+
 textarea {
   min-height: 112px;
   resize: vertical;
