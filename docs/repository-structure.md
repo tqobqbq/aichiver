@@ -120,19 +120,29 @@ trial 包的 restricted subprocess runtime，负责：
 
 ### `src/webarchiver/candidate_discovery/`
 
-Topic frontier 的候选发现、过滤、评分和在线学习热路径：
+Topic frontier 的候选发现、过滤、评分和在线学习接入热路径：
 
 - `config.py` — URL hard-filter policy loader，配置落在 `config/url-filter-policy.json`
 - `hard_filters.py` — URL normalize、asset/auth/search/trap 等硬过滤
 - `frontier_gate.py` — domain status 和 cached robots policy admission
 - `rule_scorer.py` — 主题相关分、发现分和成本惩罚
 - `features.py` — hashed sparse feature vector
-- `online_model.py` — Hashed logistic/FTRL expected-reward model
 - `exploration.py` — Structural Thompson 和 risk-aware epsilon/probe sampling
 - `pending.py` — 进程内 pending probe feature cache
 - `pipeline.py` — baseline 抽链到 `urls` / `topic_frontier_states` 的 admission pipeline
 
 这里不维护 source-target link graph；候选 URL 是否进入 frontier 由 admission pipeline 直接决定。
+
+### `src/webarchiver/ai/`
+
+跨主线复用的 LLM / ML 接口和模型边界：
+
+- `base.py`、`codex_config.py`、`providers/` — AI provider 协议、配置解析和具体 provider
+- `prompts.py`、`generated_spec.py`、`generated_policy.py` — LLM prompt / typed output schema / AI 生成能力策略
+- `domain_analysis.py`、`script_generator.py`、`site_structure.py` — AI 生成流程使用的输入分析和 provider 调用适配
+- `online_model.py` — 主线二候选发现使用的 Hashed logistic/FTRL expected-reward model
+
+这里不写 apex 路由、脚本包物化、trial/staging、数据库注册等主线三生命周期逻辑；这些由 `site_ai` 承接。
 
 ### `src/webarchiver/capture/`、`src/webarchiver/parsing/`、`src/webarchiver/storage/`
 
@@ -147,15 +157,14 @@ Topic frontier 的候选发现、过滤、评分和在线学习热路径：
 
 ### `src/webarchiver/site_ai/`
 
-主线三的站点级 AI 爬虫生成实现目录：
+主线三的站点级 AI 爬虫生命周期目录：
 
 - `generated_workflow.py` — 分析样本、生成、注册、试跑和修复闭环
 - `script_generation.py` — 生成脚本文件与注册 helper
 - `service.py`、`policy.py`、`routing.py`、`script_folders.py` — apex 触发、路由和脚本目录物化
-- `generated_spec.py`、`generated_policy.py`、`prompts.py`、`providers/` — Generated Spec、能力策略、prompt 和 provider
+- `contracts.py`、`site_packages.py`、`package_runtime.py`、`runtime_assertions.py` — apex 包契约、物化、渲染入口和运行时断言
 
-`src/webarchiver/ai/` 和 `application/generated_workflow.py` /
-`application/script_generation.py` 只保留兼容导出；新增主线三代码不要再放回这些旧入口。
+`site_ai` 可以调用 `src/webarchiver/ai/` 的 LLM/ML 接口，但 `ai` 不应反向依赖 `site_ai`。
 
 ### `src/webarchiver/search/`、`src/webarchiver/extract/`
 

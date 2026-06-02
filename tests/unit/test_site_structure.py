@@ -1,4 +1,4 @@
-from webarchiver.site_ai.site_structure import build_site_structure
+from webarchiver.ai.site_structure import build_site_structure
 
 
 def test_build_site_structure_extracts_dom_and_specialization_signals() -> None:

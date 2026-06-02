@@ -178,6 +178,46 @@ def test_generated_workflow_returns_immediate_generation_result() -> None:
     assert result["registration"] == {"script_id": 12, "status": "trial"}
 
 
+def test_generated_workflow_materializes_ai_generation_plan_inside_site_ai() -> None:
+    db = MagicMock()
+    provider = MagicMock()
+    provider.evaluate.return_value = {
+        "provider": "claude",
+        "stage": "evaluate",
+        "acceptance": {"status": "accepted", "reason": "all_trials_succeeded"},
+    }
+    script = SimpleNamespace(id=12, status=SimpleNamespace(value="trial"))
+    plan = {
+        "script_name": "generated",
+        "transport": "webarchiver.capture.requests_capture.fetch_url",
+        "script_tables": ["generated_records"],
+        "template_hints": {"render_label": "generated"},
+    }
+    materialize = MagicMock(return_value={"script_name": "generated", "script_path": "/tmp/generated.py"})
+    workflow = GeneratedScriptWorkflow(
+        provider=provider,
+        archive_service=MagicMock(),
+        analyze_domain_fn=MagicMock(return_value={"stage": "profile"}),
+        generate_script_fn=MagicMock(
+            return_value={
+                "stage": "generate",
+                "script_name": "generated",
+                "generation_plan": plan,
+                "status": "planned",
+            }
+        ),
+        generate_script_from_plan_fn=materialize,
+        register_generated_script_fn=MagicMock(return_value=script),
+    )
+
+    result = workflow.create_and_optionally_trial(db, samples=[{"url": "https://example.com"}])
+
+    materialize.assert_called_once_with(plan)
+    assert result["generation"]["script_path"] == "/tmp/generated.py"
+    assert result["generation"]["status"] == "generated"
+    assert result["script_path"] == "/tmp/generated.py"
+
+
 def test_generated_workflow_surfaces_runtime_capability_evidence_in_result() -> None:
     db = MagicMock()
     provider = MagicMock()

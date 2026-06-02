@@ -5,7 +5,7 @@ from types import SimpleNamespace
 from webarchiver.candidate_discovery.config import policy_from_json
 from webarchiver.candidate_discovery.exploration import choose_probe
 from webarchiver.candidate_discovery.hard_filters import apply_hard_filters
-from webarchiver.candidate_discovery.online_model import HashedFtrlModel
+from webarchiver.ai.online_model import HashedFtrlModel
 from webarchiver.candidate_discovery.pending import PendingProbeFeatureCache
 from webarchiver.candidate_discovery.pipeline import DiscoveredUrlIngestor
 from webarchiver.candidate_discovery.types import CandidateScore, UrlCandidate

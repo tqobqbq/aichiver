@@ -1,7 +1,7 @@
 import pytest
 from pydantic import ValidationError
 
-from webarchiver.site_ai.generated_spec import (
+from webarchiver.ai.generated_spec import (
     GeneratedSpecV1,
     compile_generated_spec_to_script_plan,
     generated_spec_validation_feedback,

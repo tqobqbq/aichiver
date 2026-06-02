@@ -17,7 +17,7 @@ from urllib.parse import ParseResult, urlparse
 from sqlalchemy import text as sa_text  # alias for new G2 CLI subcommands
 import uvicorn
 
-from webarchiver.site_ai.providers.claude import ClaudeProvider, ai_response_cache_maintenance_profile
+from webarchiver.ai.providers.claude import ClaudeProvider, ai_response_cache_maintenance_profile
 from webarchiver.api.app import app
 from webarchiver.api.runtime import archive_service
 from webarchiver.application.storage_lifecycle import (
@@ -669,7 +669,7 @@ def main() -> None:
         codex_available = False
         if not args.no_extractor:
             try:
-                from webarchiver.site_ai.codex_config import resolve_codex_ai_config
+                from webarchiver.ai.codex_config import resolve_codex_ai_config
                 resolve_codex_ai_config()
                 codex_available = True
             except Exception:

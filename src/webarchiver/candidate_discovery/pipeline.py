@@ -11,7 +11,7 @@ from webarchiver.candidate_discovery.config import UrlFilterPolicy, cached_url_f
 from webarchiver.candidate_discovery.exploration import choose_probe
 from webarchiver.candidate_discovery.frontier_gate import apex_domain_id, eligible_for_frontier
 from webarchiver.candidate_discovery.hard_filters import apply_hard_filters
-from webarchiver.candidate_discovery.online_model import predict_expected_reward
+from webarchiver.ai.online_model import predict_expected_reward
 from webarchiver.candidate_discovery.pending import PENDING_PROBES
 from webarchiver.candidate_discovery.rule_scorer import score_candidate
 from webarchiver.candidate_discovery.types import UrlCandidate

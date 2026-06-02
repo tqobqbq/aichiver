@@ -46,12 +46,12 @@ python3 -m webarchiver.main generate-extractor \
 ```
 GeneratedScriptWorkflow.create_and_optionally_trial(db, samples, …)
                                             (site_ai/generated_workflow.py)
- ├─ samples 加上 site_structure                          (site_ai/site_structure.py)
- ├─ provider.profile(samples)                            (site_ai/providers/claude.py)
+ ├─ samples 加上 site_structure                          (ai/site_structure.py)
+ ├─ provider.profile(samples)                            (ai/providers/claude.py)
  │    └─ codex aixj_vip1 / gpt-5.5 → SITE_PROFILE_PROMPT
- ├─ provider.generate(profile, samples)                  (site_ai/providers/claude.py)
+ ├─ provider.generate(profile, samples)                  (ai/providers/claude.py)
  │    └─ codex aixj_vip1 / gpt-5.5 → SCRIPT_GENERATION_PROMPT
- │    └─ 写本机 scripts/generated/<name>.py（中间产物）
+ ├─ site_ai 根据 AI plan 写本机 scripts/generated/<name>.py（中间产物）
  ├─ register_generated_script(db, script_path)
  │    └─ INSERT crawler_scripts (status='trial')
  ├─ provider.evaluate(archive_service, db, script_id, trial_urls)
@@ -106,7 +106,7 @@ LLM 调用走 codex `aixj_vip1` provider，model=gpt-5.5，base_url
   `benchmark_dataset_id` 控制面。
 - `--use-generated-spec` 用 Generated Spec v1（typed extraction_spec + 重试），
   CLI 已经接通但 G3 demo 还没真跑；脚本生成 + 字段重试在
-  `src/webarchiver/site_ai/generated_spec.py` 里。
+  `src/webarchiver/ai/generated_spec.py` 里。
 - LLM 调用没有本地 cache 或内置成本审批 gate；`POST /api/generated-scripts` 会直接调用配置的
   provider。成本控制应放在 provider/API key 层或后续真实产品需求中实现。
 - 跟主题画像的反馈闭环：当前 generate-extractor 用 capture 作为 sample，但

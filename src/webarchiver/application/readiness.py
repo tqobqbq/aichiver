@@ -6,7 +6,7 @@ from typing import Callable
 from sqlalchemy import func
 from sqlalchemy.orm import Session
 
-from webarchiver.site_ai.codex_config import CodexAIConfig, CodexAIConfigError, resolve_codex_ai_config
+from webarchiver.ai.codex_config import CodexAIConfig, CodexAIConfigError, resolve_codex_ai_config
 from webarchiver.application.frontier import FrontierRunner
 from webarchiver.db.models import (
     CrawlerScript,

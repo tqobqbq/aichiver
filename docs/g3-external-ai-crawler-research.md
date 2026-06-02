@@ -458,7 +458,7 @@ diff `<lastmod>`（及 Atom `atom:updated`/`atom:id`）对比上次状态；只�
 
 | 概念 | 现状 | 说明（符号/位置） |
 |---|---|---|
-| `save_policy.useful_information` / `template_noise` / `evidence_requirements` / `raw_capture_policy` | **已存在** | `GeneratedSpecV1.save_policy`（`site_ai/generated_spec.py`），即第 7 节“只保存有用信息”的契约字段 |
+| `save_policy.useful_information` / `template_noise` / `evidence_requirements` / `raw_capture_policy` | **已存在** | `GeneratedSpecV1.save_policy`（`ai/generated_spec.py`），即第 7 节“只保存有用信息”的契约字段 |
 | evaluation 计算模板噪声 / 可读性 | **已存在** | `benchmark_quality` 含 `max_template_noise_ratio`、`require_probably_readable`、`min_readability_score`、`expected_useful_text_digest`（`generated_workflow.py`） |
 | `selector_artifacts`（primary/fallback/relocation_strategy/confidence_threshold/fingerprint） | **已存在** | `ExtractionSpec.selector_artifacts`（`generated_spec.py`） |
 | `field_quality_expectations` / `incremental_cursor_field` | **已存在** | 字段级质量期望 + evidence_selectors；增量游标字段 |

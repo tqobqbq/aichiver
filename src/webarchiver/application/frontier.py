@@ -18,7 +18,7 @@ from webarchiver.application import frontier_projection_policy
 from webarchiver.application import frontier_projection_summary
 from webarchiver.application import frontier_robots_policy
 from webarchiver.application import frontier_run_policy_evidence
-from webarchiver.candidate_discovery.online_model import update_expected_reward
+from webarchiver.ai.online_model import update_expected_reward
 from webarchiver.candidate_discovery.pending import PENDING_PROBES
 from webarchiver.application.frontier_evidence import FrontierDecisionEvidence
 from webarchiver.application.script_execution import (

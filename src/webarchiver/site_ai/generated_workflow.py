@@ -4,10 +4,10 @@ from typing import Any, Callable
 
 from sqlalchemy.orm import Session
 
-from webarchiver.site_ai.domain_analysis import analyze_domain
-from webarchiver.site_ai.script_generator import generate_script
-from webarchiver.site_ai.providers.claude import ClaudeProvider
-from webarchiver.site_ai.site_structure import build_site_structure
+from webarchiver.ai.domain_analysis import analyze_domain
+from webarchiver.ai.script_generator import generate_script
+from webarchiver.ai.providers.claude import ClaudeProvider
+from webarchiver.ai.site_structure import build_site_structure
 from webarchiver.application.archive_service import ArchiveService
 from webarchiver.application.generated_benchmarks import (
     normalize_benchmark_cases,
@@ -70,6 +70,7 @@ class GeneratedScriptWorkflow:
             )
         else:
             generation = self._generate_script(self.provider, profile, model_samples)
+        generation = self._materialize_generation(generation)
         script = self._register_generated_script(db, generation["script_path"])
         effective_trial_urls = trial_urls
         normalized_benchmark_cases = normalize_benchmark_cases(benchmark_cases) if benchmark_cases is not None else []
@@ -237,6 +238,21 @@ class GeneratedScriptWorkflow:
             "generated_spec_comparable": generated_spec_payload.get("comparable_spec"),
             "compiled_script_plan": compiled_plan,
             **generation,
+        }
+
+    def _materialize_generation(self, generation: dict[str, object]) -> dict[str, object]:
+        if not isinstance(generation, dict):
+            raise ValueError("generation must be a dict")
+        if generation.get("script_path") and generation.get("script_name"):
+            return generation
+        plan = generation.get("generation_plan")
+        if not isinstance(plan, dict):
+            raise ValueError("generation must include script_path or generation_plan")
+        materialized = self._generate_script_from_plan(plan)
+        return {
+            **generation,
+            **materialized,
+            "status": "generated",
         }
 
 

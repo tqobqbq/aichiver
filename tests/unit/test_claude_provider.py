@@ -9,10 +9,10 @@ from unittest.mock import MagicMock
 
 import pytest
 
-from webarchiver.site_ai.codex_config import CodexAIConfig
-from webarchiver.site_ai.generated_spec import GeneratedSpecV1
-from webarchiver.site_ai.prompts import GENERATED_SPEC_PROMPT
-from webarchiver.site_ai.providers.claude import (
+from webarchiver.ai.codex_config import CodexAIConfig
+from webarchiver.ai.generated_spec import GeneratedSpecV1
+from webarchiver.ai.prompts import GENERATED_SPEC_PROMPT
+from webarchiver.ai.providers.claude import (
     ClaudeProvider,
     CircuitBreakerOpenError,
     LLMProviderBudgetError,
@@ -639,11 +639,9 @@ def test_claude_provider_generate_validates_and_forwards_extraction_schema() -> 
             }
         ]
     )
-    write_script = MagicMock(return_value="/tmp/generated_example.py")
     provider = ClaudeProvider(
         config_resolver=lambda: _config(),
         client_factory=lambda config: _FakeClient(responses),
-        generate_script_file_fn=write_script,
     )
 
     result = provider.generate(
@@ -667,14 +665,15 @@ def test_claude_provider_generate_validates_and_forwards_extraction_schema() -> 
         "key_fields": ["title"],
         "page_type": None,
     }
-    write_script.assert_called_once()
-    extra_logic = write_script.call_args.kwargs["extra_logic"]
+    extra_logic = result["template_hints"]
     assert extra_logic["article_bias"] is True
     assert extra_logic["render_label"] == "generated:generated_example"
     assert extra_logic["extraction_schema"] == expected_schema
     assert extra_logic["capability_policy"]["status"] == "allowed"
     assert "extract_structured" in extra_logic["capability_policy"]["requested_capabilities"]
     assert result["generation_plan"]["extraction_schema"] == expected_schema
+    assert result["generation_plan"]["template_hints"] == extra_logic
+    assert result["status"] == "planned"
 
 
 def test_claude_provider_generate_spec_calls_responses_api_and_validates_generated_spec() -> None:
@@ -904,11 +903,9 @@ def test_claude_provider_generate_rejects_missing_requested_capabilities() -> No
             }
         ]
     )
-    write_script = MagicMock()
     provider = ClaudeProvider(
         config_resolver=lambda: _config(),
         client_factory=lambda config: _FakeClient(responses),
-        generate_script_file_fn=write_script,
     )
 
     with pytest.raises(LLMProviderOutputError, match="requested_capabilities"):
@@ -923,8 +920,6 @@ def test_claude_provider_generate_rejects_missing_requested_capabilities() -> No
             },
             samples=[{"url": "https://example.com/article/1"}],
         )
-
-    write_script.assert_not_called()
 
 
 @pytest.mark.parametrize(
@@ -951,11 +946,9 @@ def test_claude_provider_generate_rejects_unsafe_generation_policy(override: dic
     }
     plan.update(override)
     responses = _FakeResponses([plan])
-    write_script = MagicMock()
     provider = ClaudeProvider(
         config_resolver=lambda: _config(),
         client_factory=lambda config: _FakeClient(responses),
-        generate_script_file_fn=write_script,
     )
 
     with pytest.raises(LLMProviderOutputError, match=message):
@@ -970,8 +963,6 @@ def test_claude_provider_generate_rejects_unsafe_generation_policy(override: dic
             },
             samples=[{"url": "https://example.com/article/1"}],
         )
-
-    write_script.assert_not_called()
 
 
 def test_claude_provider_generate_rejects_invalid_extraction_schema() -> None:
@@ -993,11 +984,9 @@ def test_claude_provider_generate_rejects_invalid_extraction_schema() -> None:
             }
         ]
     )
-    write_script = MagicMock()
     provider = ClaudeProvider(
         config_resolver=lambda: _config(),
         client_factory=lambda config: _FakeClient(responses),
-        generate_script_file_fn=write_script,
     )
 
     with pytest.raises(LLMProviderOutputError, match="extraction_schema is invalid"):
@@ -1012,8 +1001,6 @@ def test_claude_provider_generate_rejects_invalid_extraction_schema() -> None:
             },
             samples=[{"url": "https://example.com/article/1"}],
         )
-
-    write_script.assert_not_called()
 
 
 def test_claude_provider_summarize_page_calls_responses_api_and_validates_output() -> None:

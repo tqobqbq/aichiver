@@ -131,3 +131,31 @@ def test_application_modules_do_not_import_root_compatibility_orchestration() ->
             assert forbidden_import not in source, (
                 f"{relative_path} should not import {forbidden_import}"
             )
+
+
+def test_site_ai_keeps_only_mainline_three_lifecycle_modules() -> None:
+    site_ai_files = {path.name for path in (ROOT / "src/webarchiver/site_ai").glob("*.py")}
+
+    assert {
+        "base.py",
+        "codex_config.py",
+        "domain_analysis.py",
+        "generated_policy.py",
+        "generated_spec.py",
+        "prompts.py",
+        "script_generator.py",
+        "site_structure.py",
+    }.isdisjoint(site_ai_files)
+    assert not (ROOT / "src/webarchiver/site_ai/providers").exists()
+
+
+def test_ai_package_does_not_import_site_ai_mainline() -> None:
+    for path in (ROOT / "src/webarchiver/ai").rglob("*.py"):
+        source = path.read_text(encoding="utf-8")
+        assert "webarchiver.site_ai" not in source, f"{path} should not import site_ai"
+
+
+def test_mainline_two_online_model_lives_in_ai_package() -> None:
+    assert (ROOT / "src/webarchiver/ai/online_model.py").exists()
+    assert not (ROOT / "src/webarchiver/candidate_discovery/online_model.py").exists()
+    assert "from webarchiver.ai.online_model import" in _read("src/webarchiver/application/frontier.py")

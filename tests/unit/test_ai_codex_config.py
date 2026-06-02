@@ -4,7 +4,7 @@ from pathlib import Path
 
 import pytest
 
-from webarchiver.site_ai.codex_config import (
+from webarchiver.ai.codex_config import (
     CodexAIConfigError,
     resolve_codex_ai_config,
 )
