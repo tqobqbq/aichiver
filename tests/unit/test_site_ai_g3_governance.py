@@ -1,0 +1,249 @@
+from __future__ import annotations
+
+import json
+from pathlib import Path
+from types import SimpleNamespace
+
+import pytest
+from sqlalchemy import create_engine
+from sqlalchemy.orm import sessionmaker
+
+from webarchiver.application.script_execution import ScriptExecutionService, TrialBlockedResult, TrialExecutionError
+from webarchiver.db.enums import ScriptStatus
+from webarchiver.db.models import ApexDomain, CrawlerScript, SiteAiPackage, SiteAiRecordView, SiteAiTrialRun
+from webarchiver.db.session import Base
+from webarchiver.site_ai.policy import ApexGenerationSignal
+from webarchiver.site_ai.service import SiteAiCrawlerGenerationService
+from webarchiver.site_ai.contracts import (
+    ContractRoute,
+    ExtractionContract,
+    HtmlStructureAsserts,
+    RecordAsserts,
+    RecordSchemaContract,
+    SemanticPolicyContract,
+    SiteAiPackageManifest,
+)
+from webarchiver.site_ai.governance import approve_candidate_package
+from webarchiver.site_ai.records import PRODUCTION_STAGE, STAGING_STAGE
+from webarchiver.site_ai.site_packages import _render_source
+
+
+@pytest.fixture
+def db():
+    engine = create_engine("sqlite+pysqlite:///:memory:", future=True)
+    Base.metadata.create_all(engine)
+    Session = sessionmaker(bind=engine, future=True)
+    session = Session()
+    try:
+        yield session
+    finally:
+        session.close()
+        engine.dispose()
+
+
+def test_staging_package_runs_naturally_and_stores_record_view(db, tmp_path) -> None:
+    package, _script, _router_path, crawler_path = _create_site_ai_package(db, tmp_path)
+    service = _service_for_package(crawler_path)
+
+    result = service.execute_url(db, "https://example.com/a")
+
+    row = db.query(SiteAiRecordView).one()
+    assert result.is_trial is True
+    assert result.result["site_ai"]["stage"] == STAGING_STAGE
+    assert row.stage == STAGING_STAGE
+    assert row.record_json["body"] == "Body text for https://example.com/a"
+    assert db.query(ApexDomain).filter(ApexDomain.id == package.apex_domain_id).one().route_script_id == 0
+
+
+def test_generation_materializes_staging_package_without_production_route(db, tmp_path, monkeypatch) -> None:
+    source = tmp_path / "generated.py"
+    source.write_text("def capture_url(**kwargs):\n    return {'capture_kind': 'get', 'capture_id': 1}\n", encoding="utf-8")
+    apex = ApexDomain(apex_hostname="example.com", status="active", route_script_id=0)
+    script = CrawlerScript(script_path=str(source), status=ScriptStatus.TRIAL, is_active=False)
+    db.add_all([apex, script])
+    db.commit()
+
+    workflow = SimpleNamespace(
+        create_and_optionally_trial=lambda *args, **kwargs: {
+            "script_id": script.id,
+            "script_path": str(source),
+            "acceptance": {"status": "accepted"},
+            "generated_spec": None,
+        }
+    )
+    monkeypatch.setattr("webarchiver.site_ai.site_packages.get_script_root", lambda: tmp_path / "scripts_root")
+    service = SiteAiCrawlerGenerationService(workflow_factory=lambda: workflow)
+    service._build_samples = lambda *args, **kwargs: [{"url": "https://example.com/a"}]  # type: ignore[method-assign]
+    signal = ApexGenerationSignal(True, "successful_html_url_threshold", "successful_html_url_threshold", 10, 10, 0, 0)
+
+    result = service.generate_for_apex(db, apex, signal)
+
+    db.refresh(apex)
+    db.refresh(script)
+    package = db.query(SiteAiPackage).one()
+    trial = db.query(SiteAiTrialRun).one()
+    assert result["status"] == "staging"
+    assert result["route_script_id"] == 0
+    assert apex.route_script_id == 0
+    assert script.is_active is False
+    assert package.status == "staging"
+    assert trial.site_package_id == package.id
+
+
+def test_ten_staging_successes_make_candidate_without_production_route(db, tmp_path) -> None:
+    package, _script, _router_path, crawler_path = _create_site_ai_package(db, tmp_path)
+    service = _service_for_package(crawler_path)
+
+    for index in range(10):
+        service.execute_url(db, f"https://example.com/a-{index}")
+
+    db.refresh(package)
+    apex = db.query(ApexDomain).filter(ApexDomain.id == package.apex_domain_id).one()
+    trial = db.query(SiteAiTrialRun).filter(SiteAiTrialRun.site_package_id == package.id).one()
+    blocked = service.execute_url(db, "https://example.com/pending-review")
+
+    assert package.status == "candidate"
+    assert trial.consecutive_successes == 10
+    assert apex.route_script_id == 0
+    assert isinstance(blocked, TrialBlockedResult)
+    assert blocked.reason == "site_ai_candidate_pending_review"
+
+
+def test_approve_candidate_promotes_records_and_enables_production_render(db, tmp_path) -> None:
+    package, script, _router_path, crawler_path = _create_site_ai_package(db, tmp_path)
+    service = _service_for_package(crawler_path)
+    service.execute_url(db, "https://example.com/a")
+    for index in range(9):
+        service.execute_url(db, f"https://example.com/extra-{index}")
+
+    approve_candidate_package(db, package_id=package.id, review_note="looks good")
+
+    db.refresh(package)
+    db.refresh(script)
+    apex = db.query(ApexDomain).filter(ApexDomain.id == package.apex_domain_id).one()
+    rendered = service.render_site_ai_url(db, url="https://example.com/a")
+
+    assert package.status == "approved"
+    assert script.status == ScriptStatus.ACTIVE
+    assert script.is_active is True
+    assert apex.route_script_id == script.id
+    assert db.query(SiteAiRecordView).filter(SiteAiRecordView.stage == PRODUCTION_STAGE).count() == 10
+    assert "Body text for https://example.com/a" in rendered.html
+
+
+def test_staging_assert_failure_freezes_apex_and_clears_staging(db, tmp_path) -> None:
+    package, _script, _router_path, crawler_path = _create_site_ai_package(db, tmp_path)
+    db.add(
+        SiteAiRecordView(
+            apex_domain_id=package.apex_domain_id,
+            site_package_id=package.id,
+            script_id=package.script_id,
+            source_url="https://example.com/old",
+            record_key="https://example.com/old",
+            record_type="article",
+            stage=STAGING_STAGE,
+            staging_run_id=package.staging_run_id,
+            record_json={"source_url": "https://example.com/old", "title": "Old", "body": "Old body"},
+        )
+    )
+    db.commit()
+    service = _service_for_package(crawler_path, fail=True)
+
+    with pytest.raises(TrialExecutionError):
+        service.execute_url(db, "https://example.com/bad")
+
+    db.refresh(package)
+    apex = db.query(ApexDomain).filter(ApexDomain.id == package.apex_domain_id).one()
+    assert package.status == "frozen"
+    assert apex.status == "paused"
+    assert db.query(SiteAiRecordView).filter(SiteAiRecordView.stage == STAGING_STAGE, SiteAiRecordView.is_deleted.is_(False)).count() == 0
+
+
+def _create_site_ai_package(db, tmp_path: Path) -> tuple[SiteAiPackage, CrawlerScript, Path, Path]:
+    apex = ApexDomain(apex_hostname="example.com", status="active", route_script_id=0)
+    db.add(apex)
+    db.flush()
+    package_dir = tmp_path / "site_packages" / "example.com"
+    package_dir.mkdir(parents=True)
+    (package_dir / "contracts").mkdir()
+    (package_dir / "scripts").mkdir()
+    router_path = package_dir / "router.py"
+    crawler_path = package_dir / "scripts" / "crawler.py"
+    render_path = package_dir / "render.py"
+    router_path.write_text("VALUE = 1\n", encoding="utf-8")
+    crawler_path.write_text("VALUE = 1\n", encoding="utf-8")
+    render_path.write_text(_render_source(), encoding="utf-8")
+    manifest = SiteAiPackageManifest(
+        apex_hostname="example.com",
+        apex_domain_id=apex.id,
+        script_id=None,
+        package_version="test-v1",
+    )
+    contract = _contract()
+    (package_dir / "manifest.json").write_text(json.dumps(manifest.model_dump(mode="json"), sort_keys=True), encoding="utf-8")
+    (package_dir / "contracts" / "extraction_contract.json").write_text(
+        json.dumps(contract.model_dump(mode="json"), sort_keys=True),
+        encoding="utf-8",
+    )
+    script = CrawlerScript(script_path=str(crawler_path), status=ScriptStatus.TRIAL, is_active=False)
+    db.add(script)
+    db.flush()
+    package = SiteAiPackage(
+        apex_domain_id=apex.id,
+        script_id=script.id,
+        apex_hostname="example.com",
+        package_path=str(package_dir),
+        package_version="test-v1",
+        status="staging",
+        staging_run_id="staging-test",
+        manifest_json=manifest.model_dump(mode="json"),
+        contract_json=contract.model_dump(mode="json"),
+        change_plan_json={"decision": "generate", "reason": "test"},
+    )
+    db.add(package)
+    db.flush()
+    db.add(
+        SiteAiTrialRun(
+            site_package_id=package.id,
+            apex_domain_id=apex.id,
+            script_id=script.id,
+            staging_run_id=package.staging_run_id,
+        )
+    )
+    db.commit()
+    return package, script, router_path, crawler_path
+
+
+def _contract() -> ExtractionContract:
+    return ExtractionContract(
+        routes=[ContractRoute(name="article", url_patterns=["*"], page_shape="article", extractor="scripts/crawler.py", renderer="templates/record.html")],
+        record_schema=RecordSchemaContract(record_type="article", required_fields=["source_url", "title", "body"], key_fields=["source_url"]),
+        semantic_policy=SemanticPolicyContract(useful_data=["full body text"]),
+        html_structure_asserts=HtmlStructureAsserts(
+            page_required_selectors=["main", "article"],
+            field_asserts={
+                "title": {"required": True, "allowed_tags": ["h1"], "forbidden_ancestors": ["nav", "footer", "aside"]},
+                "body": {"required": True, "allowed_ancestors": ["article"], "forbidden_ancestors": ["nav", "footer", "aside"], "min_text_length": 5},
+            },
+        ),
+        record_asserts=RecordAsserts(body_not_empty=True, body_min_chars=5, title_min_chars=3, render_must_include=["title", "body"]),
+    )
+
+
+def _service_for_package(crawler_path: Path, *, fail: bool = False) -> ScriptExecutionService:
+    def load_module(path: str):
+        if path.endswith("router.py"):
+            return SimpleNamespace(route_url=lambda _url: str(crawler_path))
+
+        def capture_url(*, script_id: int, url: str):
+            body = f"Body text for {url}"
+            record = {"source_url": url, "title": "Title", "body": body, "_field_sources": {"title": "h1", "body": "article"}}
+            html = f"<main><article><h1>Title</h1><p>{body}</p></article></main>"
+            if fail:
+                record["body"] = "bad"
+                html = "<main><nav><p>bad</p></nav></main>"
+            return {"capture_kind": "get", "capture_id": 100, "record_view": record, "_site_ai_assert_html": html}
+
+        return SimpleNamespace(capture_url=capture_url, __file__=str(crawler_path))
+
+    return ScriptExecutionService(load_script_module_fn=load_module)

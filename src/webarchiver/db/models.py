@@ -10,12 +10,13 @@ from sqlalchemy import (
     ForeignKey,
     Index,
     Integer,
+    JSON,
     String,
     Text,
     UniqueConstraint,
     func,
 )
-from sqlalchemy.dialects.postgresql import JSONB
+from sqlalchemy.dialects.postgresql import JSONB as PostgreSQLJSONB
 from sqlalchemy.orm import Mapped, mapped_column
 
 from webarchiver.db.enums import (
@@ -28,6 +29,8 @@ from webarchiver.db.enums import (
     TriggerType,
 )
 from webarchiver.db.session import Base
+
+JSONB = JSON().with_variant(PostgreSQLJSONB(), "postgresql")
 
 
 def _enum_values(enum_cls: type) -> list[str]:
@@ -385,3 +388,79 @@ class RoutePackageTrialRun(TimestampMixin, Base):
     review_note: Mapped[str | None] = mapped_column(Text, nullable=True)
     promoted_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     rejected_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+
+
+class SiteAiPackage(TimestampMixin, Base):
+    __tablename__ = "site_ai_packages"
+    __table_args__ = (
+        Index("ix_site_ai_packages_apex_status", "apex_domain_id", "status"),
+        Index("ix_site_ai_packages_script", "script_id"),
+    )
+
+    id: Mapped[int] = mapped_column(primary_key=True)
+    apex_domain_id: Mapped[int] = mapped_column(ForeignKey("apex_domains.id"), nullable=False, index=True)
+    script_id: Mapped[int | None] = mapped_column(ForeignKey("crawler_scripts.id"), nullable=True)
+    apex_hostname: Mapped[str] = mapped_column(String(255), nullable=False)
+    package_path: Mapped[str] = mapped_column(Text, nullable=False)
+    package_version: Mapped[str] = mapped_column(String(120), default="draft", nullable=False)
+    status: Mapped[str] = mapped_column(String(32), default="staging", nullable=False)
+    staging_run_id: Mapped[str | None] = mapped_column(String(120), nullable=True)
+    consecutive_successes: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
+    rewrite_failures: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
+    manifest_json: Mapped[dict | None] = mapped_column(JSONB, nullable=True)
+    contract_json: Mapped[dict | None] = mapped_column(JSONB, nullable=True)
+    change_plan_json: Mapped[dict | None] = mapped_column(JSONB, nullable=True)
+    failure_summary_json: Mapped[dict | None] = mapped_column(JSONB, nullable=True)
+    reviewed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    approved_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    review_note: Mapped[str | None] = mapped_column(Text, nullable=True)
+
+
+class SiteAiTrialRun(TimestampMixin, Base):
+    __tablename__ = "site_ai_trial_runs"
+    __table_args__ = (Index("ix_site_ai_trial_runs_package_status", "site_package_id", "status"),)
+
+    id: Mapped[int] = mapped_column(primary_key=True)
+    site_package_id: Mapped[int] = mapped_column(ForeignKey("site_ai_packages.id"), nullable=False, index=True)
+    apex_domain_id: Mapped[int] = mapped_column(ForeignKey("apex_domains.id"), nullable=False, index=True)
+    script_id: Mapped[int | None] = mapped_column(ForeignKey("crawler_scripts.id"), nullable=True)
+    staging_run_id: Mapped[str] = mapped_column(String(120), nullable=False)
+    status: Mapped[str] = mapped_column(String(32), default="running", nullable=False)
+    executed_url_count: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
+    successful_url_count: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
+    failed_url_count: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
+    consecutive_successes: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
+    rewrite_attempt: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
+    acceptance_status: Mapped[str] = mapped_column(String(64), default="not_evaluated", nullable=False)
+    acceptance_reason: Mapped[str] = mapped_column(String(120), default="no_trial_urls_executed", nullable=False)
+    review_note: Mapped[str | None] = mapped_column(Text, nullable=True)
+    promoted_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    rejected_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+
+
+class SiteAiRecordView(TimestampMixin, SoftDeleteMixin, Base):
+    __tablename__ = "site_ai_record_views"
+    __table_args__ = (
+        UniqueConstraint(
+            "site_package_id",
+            "stage",
+            "staging_run_id",
+            "record_key",
+            "is_deleted",
+            name="uq_site_ai_record_stage_key",
+        ),
+        Index("ix_site_ai_records_apex_stage_url", "apex_domain_id", "stage", "source_url"),
+        Index("ix_site_ai_records_package_stage", "site_package_id", "stage"),
+    )
+
+    id: Mapped[int] = mapped_column(primary_key=True)
+    apex_domain_id: Mapped[int] = mapped_column(ForeignKey("apex_domains.id"), nullable=False, index=True)
+    site_package_id: Mapped[int] = mapped_column(ForeignKey("site_ai_packages.id"), nullable=False, index=True)
+    script_id: Mapped[int | None] = mapped_column(ForeignKey("crawler_scripts.id"), nullable=True)
+    source_url: Mapped[str] = mapped_column(Text, nullable=False)
+    record_key: Mapped[str] = mapped_column(Text, nullable=False)
+    record_type: Mapped[str] = mapped_column(String(120), nullable=False)
+    stage: Mapped[str] = mapped_column(String(16), nullable=False)
+    staging_run_id: Mapped[str] = mapped_column(String(120), default="", nullable=False)
+    record_json: Mapped[dict] = mapped_column(JSONB, nullable=False)
+    artifact_refs_json: Mapped[dict | None] = mapped_column(JSONB, nullable=True)

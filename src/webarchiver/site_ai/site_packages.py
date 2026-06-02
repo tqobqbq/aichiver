@@ -23,6 +23,7 @@ from webarchiver.site_ai.contracts import (
     SiteAiPackageManifest,
     StoragePolicy,
 )
+from webarchiver.site_ai.governance import create_staging_package
 
 
 SITE_PACKAGES_DIRNAME = "site_packages"
@@ -101,24 +102,42 @@ def materialize_site_package(
     )
 
     _write_json(package_dir / "manifest.json", manifest.model_dump(mode="json", exclude_none=True))
-    _write_json(package_dir / CONTRACT_PATH, contract.model_dump(mode="json", exclude_none=True))
-    _write_json(package_dir / "change_plan.json", plan.model_dump(mode="json", exclude_none=True))
+    contract_payload = contract.model_dump(mode="json", exclude_none=True)
+    change_plan_payload = plan.model_dump(mode="json", exclude_none=True)
+    _write_json(package_dir / CONTRACT_PATH, contract_payload)
+    _write_json(package_dir / "change_plan.json", change_plan_payload)
     _append_change_log(package_dir, plan)
     _ensure_text(package_dir / QUALITY_CASES_PATH, "")
-    _ensure_text(package_dir / "router.py", _router_source())
-    _ensure_text(package_dir / "render.py", _render_source())
-    _ensure_text(package_dir / "assertions.py", _assertions_source())
-    _ensure_text(package_dir / "templates" / "record.html", _template_source())
+    _write_text(package_dir / "router.py", _router_source())
+    _write_text(package_dir / "render.py", _render_source())
+    _write_text(package_dir / "assertions.py", _assertions_source())
+    _write_text(package_dir / "templates" / "record.html", _template_source())
     _ensure_text(package_dir / "notes" / "local_notes.md", "# Local notes\n")
+    _ensure_text(package_dir / "notes" / "route_notes.md", "# Route notes\n")
     _ensure_text(package_dir / "notes" / "known_failures.md", "# Known failures\n")
     _ensure_text(package_dir / "prompts" / "local_prompt.md", "# Local prompt\n")
     _ensure_text(package_dir / "reviews" / "review_history.jsonl", "")
 
     script.script_path = str(target_script_path)
+    site_package = None
+    trial_run = None
+    if apex_domain_id is not None and isinstance(db, Session):
+        site_package, trial_run = create_staging_package(
+            db,
+            apex_domain_id=apex_domain_id,
+            apex_hostname=safe_apex_folder(apex_hostname),
+            script_id=script_id,
+            package_dir=package_dir,
+            manifest=manifest,
+            contract=contract,
+            change_plan=change_plan_payload,
+        )
     db.flush()
     return {
         "script_id": script_id,
-        "folder_id": script_id,
+        "site_package_id": site_package.id if site_package is not None else None,
+        "trial_run_id": trial_run.id if trial_run is not None else None,
+        "folder_id": safe_apex_folder(apex_hostname),
         "package_kind": "site_ai_apex_package",
         "apex_hostname": safe_apex_folder(apex_hostname),
         "folder_path": str(package_dir),
@@ -365,6 +384,11 @@ def _ensure_text(path: Path, content: str) -> None:
         path.write_text(content, encoding="utf-8")
 
 
+def _write_text(path: Path, content: str) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(content, encoding="utf-8")
+
+
 def _router_source() -> str:
     return (
         "from __future__ import annotations\n\n"
@@ -376,28 +400,150 @@ def _router_source() -> str:
 
 
 def _render_source() -> str:
+    return """from __future__ import annotations
+
+from html import escape
+from pathlib import Path
+
+from webarchiver.db.models import SiteAiRecordView
+from webarchiver.db.session import SessionLocal
+from webarchiver.site_ai.site_packages import load_package_manifest
+
+
+_PACKAGE_DIR = Path(__file__).resolve().parent
+_MANIFEST = load_package_manifest(_PACKAGE_DIR)
+
+
+def get_record_by_url(url: str, *, db=None, stage: str = "production") -> list[dict[str, object]]:
+    return _with_db(db, lambda session: [_record_summary(row) for row in _query_url(session, url, stage=stage)])
+
+
+def render_url(url: str, *, db=None, stage: str = "production") -> dict[str, object]:
+    return _with_db(db, lambda session: _render_rows(_query_url(session, url, stage=stage)))
+
+
+def render_record(record_key: str, *, db=None, stage: str = "production") -> dict[str, object]:
+    return _with_db(db, lambda session: _render_rows(_query_key(session, record_key, stage=stage)))
+
+
+def _query_url(db, url: str, *, stage: str) -> list[SiteAiRecordView]:
+    if _MANIFEST.apex_domain_id is None:
+        return []
     return (
-        "from __future__ import annotations\n\n"
-        "from html import escape\n\n\n"
-        "def get_record_by_url(url: str) -> list[dict[str, object]]:\n"
-        "    _ = url\n"
-        "    return []\n\n\n"
-        "def render_url(url: str) -> dict[str, object]:\n"
-        "    records = get_record_by_url(url)\n"
-        "    body = ''.join(f'<pre>{escape(str(record))}</pre>' for record in records)\n"
-        "    if not body:\n"
-        "        body = '<p>No record_view is available for this URL yet.</p>'\n"
-        "    return {'html': f'<main>{body}</main>', 'record_keys': [], 'warnings': []}\n\n\n"
-        "def render_record(record_key: str) -> dict[str, object]:\n"
-        "    return {'html': f'<main><p>{escape(record_key)}</p></main>', 'record_keys': [record_key], 'warnings': []}\n"
+        db.query(SiteAiRecordView)
+        .filter(
+            SiteAiRecordView.apex_domain_id == _MANIFEST.apex_domain_id,
+            SiteAiRecordView.source_url == url,
+            SiteAiRecordView.stage == _stage(stage),
+            SiteAiRecordView.is_deleted.is_(False),
+        )
+        .order_by(SiteAiRecordView.id.asc())
+        .all()
     )
+
+
+def _query_key(db, record_key: str, *, stage: str) -> list[SiteAiRecordView]:
+    if _MANIFEST.apex_domain_id is None:
+        return []
+    return (
+        db.query(SiteAiRecordView)
+        .filter(
+            SiteAiRecordView.apex_domain_id == _MANIFEST.apex_domain_id,
+            SiteAiRecordView.record_key == record_key,
+            SiteAiRecordView.stage == _stage(stage),
+            SiteAiRecordView.is_deleted.is_(False),
+        )
+        .order_by(SiteAiRecordView.id.asc())
+        .all()
+    )
+
+
+def _render_rows(rows: list[SiteAiRecordView]) -> dict[str, object]:
+    records = [dict(row.record_json or {}) for row in rows]
+    sections = [_render_record(row, record) for row, record in zip(rows, records)]
+    if not sections:
+        sections = ["<p>No record_view is available for this URL yet.</p>"]
+    return {
+        "html": "<main>" + "".join(sections) + "</main>",
+        "record_keys": [row.record_key for row in rows],
+        "record_type": rows[0].record_type if rows else None,
+        "script_version": _MANIFEST.package_version,
+        "template_version": "record.html",
+        "warnings": [],
+    }
+
+
+def _record_summary(row: SiteAiRecordView) -> dict[str, object]:
+    record = dict(row.record_json or {})
+    return {
+        "record_key": row.record_key,
+        "record_type": row.record_type,
+        "source_url": row.source_url,
+        "title": record.get("title"),
+        "fields": record,
+        "warnings": [],
+    }
+
+
+def _render_record(row: SiteAiRecordView, record: dict[str, object]) -> str:
+    title = str(record.get("title") or row.record_key or row.source_url)
+    fields = []
+    for key, value in record.items():
+        fields.append("<dt>" + escape(str(key)) + "</dt><dd>" + _render_value(value) + "</dd>")
+    return (
+        "<article data-record-key=\\"" + escape(row.record_key, quote=True) + "\\"><h1>"
+        + escape(title)
+        + "</h1><dl>"
+        + "".join(fields)
+        + "</dl></article>"
+    )
+
+
+def _render_value(value: object) -> str:
+    if isinstance(value, str):
+        return "<p>" + escape(value).replace("\\n", "<br>") + "</p>"
+    return "<pre>" + escape(str(value)) + "</pre>"
+
+
+def _stage(value: str) -> str:
+    text = str(value or "").strip().lower()
+    if text not in {"staging", "production"}:
+        raise ValueError("stage must be staging or production")
+    return text
+
+
+def _with_db(db, fn):
+    if db is not None:
+        return fn(db)
+    session = SessionLocal()
+    try:
+        return fn(session)
+    finally:
+        session.close()
+"""
 
 
 def _assertions_source() -> str:
     return (
         "from __future__ import annotations\n\n"
-        "from webarchiver.site_ai.runtime_assertions import assert_record_view, assert_render_result\n\n"
-        "__all__ = ['assert_record_view', 'assert_render_result']\n"
+        "from webarchiver.site_ai.runtime_assertions import (\n"
+        "    UnknownRoute,\n"
+        "    assert_artifact_refs,\n"
+        "    assert_html_structure,\n"
+        "    assert_known_route,\n"
+        "    assert_record_view,\n"
+        "    assert_render_contains_record,\n"
+        "    assert_render_result,\n"
+        ")\n\n"
+        "__all__ = [\n"
+        "    'UnknownRoute',\n"
+        "    'assert_artifact_refs',\n"
+        "    'assert_html_structure',\n"
+        "    'assert_known_route',\n"
+        "    'assert_record_view',\n"
+        "    'assert_render_contains_record',\n"
+        "    'assert_render_result',\n"
+        "]\n"
     )
 
 

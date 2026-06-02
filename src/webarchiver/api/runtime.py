@@ -6,20 +6,30 @@ Route modules should import orchestration objects from here so the HTTP layer
 shares one composition point instead of instantiating its own service objects.
 """
 
+from sqlalchemy.orm import Session
+
 from webarchiver.application.archive_service import ArchiveService
 from webarchiver.application.frontier import FrontierRunner
-from webarchiver.site_ai.generated_workflow import GeneratedScriptWorkflow
-from webarchiver.db.models import CrawlerScript
-from webarchiver.route_packages.service import RoutePackageService
-from webarchiver.search.service import search_captures, summarize_search_facets
 from webarchiver.application.topic_learning import TopicLearningService
 from webarchiver.application.topic_review import TopicReviewService
+from webarchiver.db.models import CrawlerScript, SiteAiPackage, SiteAiRecordView, SiteAiTrialRun
+from webarchiver.route_packages.service import RoutePackageService
+from webarchiver.search.service import search_captures, summarize_search_facets
+from webarchiver.site_ai.generated_workflow import GeneratedScriptWorkflow
+from webarchiver.site_ai.governance import approve_candidate_package, package_for_script, reject_candidate_package
+from webarchiver.site_ai.package_runtime import render_url as render_site_package_url
+from webarchiver.site_ai.records import PRODUCTION_STAGE, STAGING_STAGE, records_for_package, render_records
 from webarchiver.site_ai.script_generation import (
     generate_script_file,
     get_generated_scripts_dir,
     register_generated_script,
 )
-from webarchiver.script_runtime.helpers import ScriptHelperError, can_enable_real_ddl, get_script_trial_summary, review_script
+from webarchiver.script_runtime.helpers import (
+    ScriptHelperError,
+    can_enable_real_ddl,
+    get_script_trial_summary,
+    review_script,
+)
 from webarchiver.script_runtime.loader import load_script_module
 
 
@@ -32,7 +42,14 @@ class SearchService:
 
 
 class ScriptTemplateService:
-    def create_script_template(self, db, *, name: str, module_capture_transport: str, script_tables: list[str] | None) -> dict[str, object]:
+    def create_script_template(
+        self,
+        db,
+        *,
+        name: str,
+        module_capture_transport: str,
+        script_tables: list[str] | None,
+    ) -> dict[str, object]:
         file_path = generate_script_file(
             name=name,
             module_capture_transport=module_capture_transport,
@@ -117,7 +134,8 @@ class ReviewDashboardService:
             "archive_bias": bool(source and "/archive/" in source),
         }
         trial_summary = self.get_script_trial_summary(db, script_id)
-        return {
+        site_ai_package = package_for_script(db, script.id) if isinstance(db, Session) else None
+        payload = {
             "script": {
                 "id": script.id,
                 "script_path": script.script_path,
@@ -135,6 +153,213 @@ class ReviewDashboardService:
                 "ready_for_ddl_enable": trial_summary["can_enable_real_ddl"],
             },
         }
+        if site_ai_package is not None:
+            payload["site_ai_package"] = {
+                "id": site_ai_package.id,
+                "status": site_ai_package.status,
+                "apex_hostname": site_ai_package.apex_hostname,
+                "consecutive_successes": site_ai_package.consecutive_successes,
+                "rewrite_failures": site_ai_package.rewrite_failures,
+                "change_plan": site_ai_package.change_plan_json or {},
+            }
+            payload["review_surface"]["site_ai_ready_for_review"] = site_ai_package.status == "candidate"
+        return payload
+
+
+class SiteAiReviewService:
+    def list_packages(self, db, *, status: str | None = None, limit: int = 50) -> dict[str, object]:
+        query = db.query(SiteAiPackage)
+        if status:
+            query = query.filter(SiteAiPackage.status == status)
+        rows = query.order_by(SiteAiPackage.id.desc()).limit(_bounded_limit(limit)).all()
+        return {"items": [self._package_summary(db, package) for package in rows]}
+
+    def package_review(self, db, *, package_id: int, url: str | None = None) -> dict[str, object]:
+        package = db.query(SiteAiPackage).filter(SiteAiPackage.id == package_id).one_or_none()
+        if package is None:
+            raise LookupError("site AI package not found")
+        stage = _review_stage(package)
+        rows = self._records_for_review(db, package=package, stage=stage, url=url)
+        records = [_record_payload(row) for row in rows]
+        return {
+            "package": self._package_summary(db, package),
+            "trial": self._latest_trial_payload(db, package),
+            "stage": stage,
+            "manifest": package.manifest_json or {},
+            "contract": package.contract_json or {},
+            "change_plan": package.change_plan_json or {},
+            "failure_summary": package.failure_summary_json or {},
+            "records": records,
+            "render_preview": self._render_preview(db, package=package, stage=stage, url=url, rows=rows),
+            "script_behavior_summary": _script_behavior_summary(package),
+            "human_instruction": {
+                "accepted_inputs": [
+                    "rewrite_instruction",
+                    "approve",
+                    "reject",
+                    "artifact_policy_change",
+                ],
+                "status": "ready" if package.status == "candidate" else "trial_or_hold",
+            },
+        }
+
+    def approve_package(self, db, *, package_id: int, review_note: str | None = None) -> dict[str, object]:
+        package = approve_candidate_package(db, package_id=package_id, review_note=review_note)
+        db.commit()
+        return self.package_review(db, package_id=package.id)
+
+    def reject_package(self, db, *, package_id: int, review_note: str | None = None) -> dict[str, object]:
+        package = reject_candidate_package(db, package_id=package_id, review_note=review_note)
+        db.commit()
+        return self.package_review(db, package_id=package.id)
+
+    def _package_summary(self, db, package: SiteAiPackage) -> dict[str, object]:
+        return {
+            "id": package.id,
+            "apex_domain_id": package.apex_domain_id,
+            "apex_hostname": package.apex_hostname,
+            "script_id": package.script_id,
+            "package_path": package.package_path,
+            "package_version": package.package_version,
+            "status": package.status,
+            "staging_run_id": package.staging_run_id,
+            "consecutive_successes": package.consecutive_successes,
+            "rewrite_failures": package.rewrite_failures,
+            "reviewed_at": package.reviewed_at.isoformat() if package.reviewed_at else None,
+            "approved_at": package.approved_at.isoformat() if package.approved_at else None,
+            "review_note": package.review_note,
+            "trial": self._latest_trial_payload(db, package),
+        }
+
+    def _latest_trial_payload(self, db, package: SiteAiPackage) -> dict[str, object] | None:
+        trial = (
+            db.query(SiteAiTrialRun)
+            .filter(SiteAiTrialRun.site_package_id == package.id)
+            .order_by(SiteAiTrialRun.id.desc())
+            .first()
+        )
+        if trial is None:
+            return None
+        return {
+            "id": trial.id,
+            "status": trial.status,
+            "executed_url_count": trial.executed_url_count,
+            "successful_url_count": trial.successful_url_count,
+            "failed_url_count": trial.failed_url_count,
+            "consecutive_successes": trial.consecutive_successes,
+            "acceptance_status": trial.acceptance_status,
+            "acceptance_reason": trial.acceptance_reason,
+            "review_note": trial.review_note,
+        }
+
+    def _records_for_review(
+        self,
+        db,
+        *,
+        package: SiteAiPackage,
+        stage: str,
+        url: str | None,
+    ) -> list[SiteAiRecordView]:
+        if url:
+            return (
+                db.query(SiteAiRecordView)
+                .filter(
+                    SiteAiRecordView.site_package_id == package.id,
+                    SiteAiRecordView.stage == stage,
+                    SiteAiRecordView.source_url == url,
+                    SiteAiRecordView.is_deleted.is_(False),
+                )
+                .order_by(SiteAiRecordView.id.asc())
+                .all()
+            )
+        return records_for_package(db, package=package, stage=stage, limit=10)
+
+    def _render_preview(
+        self,
+        db,
+        *,
+        package: SiteAiPackage,
+        stage: str,
+        url: str | None,
+        rows: list[SiteAiRecordView],
+    ) -> dict[str, object]:
+        if url:
+            try:
+                rendered = render_site_package_url(package.package_path, url, db=db, stage=stage)
+                return rendered.model_dump(mode="json", exclude_none=True)
+            except Exception as exc:
+                return {
+                    "html": "<main><p>Render preview failed.</p></main>",
+                    "record_keys": [],
+                    "warnings": [str(exc)[:200]],
+                }
+        return render_records(
+            [dict(row.record_json or {}) for row in rows],
+            record_type=rows[0].record_type if rows else "record",
+            script_version=package.package_version,
+        )
+
+
+def _record_payload(row: SiteAiRecordView) -> dict[str, object]:
+    return {
+        "id": row.id,
+        "source_url": row.source_url,
+        "record_key": row.record_key,
+        "record_type": row.record_type,
+        "stage": row.stage,
+        "staging_run_id": row.staging_run_id,
+        "record": row.record_json or {},
+        "artifact_refs": row.artifact_refs_json or {},
+    }
+
+
+def _review_stage(package: SiteAiPackage) -> str:
+    return PRODUCTION_STAGE if package.status in {"approved", "autonomous"} else STAGING_STAGE
+
+
+def _script_behavior_summary(package: SiteAiPackage) -> dict[str, object]:
+    manifest = package.manifest_json if isinstance(package.manifest_json, dict) else {}
+    contract = package.contract_json if isinstance(package.contract_json, dict) else {}
+    storage_policy = manifest.get("storage_policy") if isinstance(manifest.get("storage_policy"), dict) else {}
+    routes = contract.get("routes") if isinstance(contract.get("routes"), list) else []
+    return {
+        "uses_global_url_table": bool(storage_policy.get("use_global_url_table", True)),
+        "uses_capture_artifact_path": bool(storage_policy.get("use_global_capture_artifact_path", False)),
+        "uses_custom_tables": bool(storage_policy.get("use_custom_tables", False)),
+        "custom_tables": storage_policy.get("custom_tables")
+        if isinstance(storage_policy.get("custom_tables"), list)
+        else [],
+        "stores_artifacts": storage_policy.get("store_artifacts")
+        if isinstance(storage_policy.get("store_artifacts"), list)
+        else [],
+        "autonomy": manifest.get("autonomy") if isinstance(manifest.get("autonomy"), dict) else {},
+        "route_names": [str(route.get("name")) for route in routes if isinstance(route, dict) and route.get("name")],
+        "route_patterns": [
+            pattern
+            for route in routes
+            if isinstance(route, dict)
+            for pattern in route.get("url_patterns", [])
+            if isinstance(pattern, str)
+        ],
+        "trial_required_consecutive_successes": _trial_success_requirement(manifest),
+        "change_plan": package.change_plan_json or {},
+    }
+
+
+def _bounded_limit(value: int) -> int:
+    try:
+        limit = int(value)
+    except (TypeError, ValueError):
+        return 50
+    return max(1, min(limit, 200))
+
+
+def _trial_success_requirement(manifest: dict[str, object]) -> int:
+    trial_policy = manifest.get("trial_policy")
+    if not isinstance(trial_policy, dict):
+        return 10
+    value = trial_policy.get("required_consecutive_successes", 10)
+    return value if isinstance(value, int) and not isinstance(value, bool) else 10
 
 
 def _frontier_runner_from_env() -> FrontierRunner:
@@ -151,6 +376,7 @@ review_dashboard_service = ReviewDashboardService()
 search_service = SearchService()
 script_governance_service = ScriptGovernanceService()
 script_template_service = ScriptTemplateService()
+site_ai_review_service = SiteAiReviewService()
 topic_review_service = TopicReviewService()
 topic_learning_service = TopicLearningService()
 ScriptGovernanceError = ScriptHelperError
@@ -165,6 +391,7 @@ __all__ = [
     "ScriptGovernanceError",
     "script_governance_service",
     "script_template_service",
+    "site_ai_review_service",
     "topic_learning_service",
     "topic_review_service",
 ]

@@ -97,7 +97,7 @@ def register_generated_script(db: Session, script_path: str) -> CrawlerScript:
     row = db.query(CrawlerScript).filter(CrawlerScript.script_path == script_path).one_or_none()
     if row:
         return row
-    row = CrawlerScript(script_path=script_path, status=ScriptStatus.TRIAL, is_active=True)
+    row = CrawlerScript(script_path=script_path, status=ScriptStatus.TRIAL, is_active=False)
     db.add(row)
     db.commit()
     db.refresh(row)

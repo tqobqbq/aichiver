@@ -6,7 +6,7 @@ from typing import Any, Callable
 
 from sqlalchemy.orm import Session
 
-from webarchiver.db.models import ApexDomain, CrawlerScript, GetCapture, PostCapture
+from webarchiver.db.models import ApexDomain, Artifact, CrawlerScript, GetCapture, PostCapture, SiteAiPackage
 from webarchiver.scheduler.domain_identity import extract_apex_domain
 from webarchiver.route_packages import _get_registry
 from webarchiver.route_packages.service import RoutePackageService
@@ -19,6 +19,31 @@ from webarchiver.site_ai.package_runtime import (
 )
 from webarchiver.site_ai.routing import route_script_id_for_apex
 from webarchiver.site_ai.contracts import RenderResult
+from webarchiver.site_ai.governance import (
+    candidate_package_for_apex,
+    current_trial_run,
+    freeze_package_for_failure,
+    frozen_package_for_apex,
+    latest_trial_run,
+    package_for_script,
+    record_trial_failure,
+    record_trial_success,
+    staging_package_for_apex,
+)
+from webarchiver.site_ai.records import (
+    PRODUCTION_STAGE,
+    STAGING_STAGE,
+    record_views_from_result,
+    render_records,
+    store_record_views,
+)
+from webarchiver.site_ai.runtime_assertions import (
+    SiteAiAssertionError,
+    assert_artifact_refs,
+    assert_html_structure,
+    assert_render_contains_record,
+)
+from webarchiver.site_ai.site_packages import load_extraction_contract
 from webarchiver.worker.contracts import CaptureRequest, TrialCaptureRequest
 from webarchiver.worker.service import WorkerExecutionService
 
@@ -77,6 +102,22 @@ class TrialExecutionError(RuntimeError):
         self.reason = "trial_execution_failed"
 
 
+def _artifact_id_from_ref(ref: object) -> int | None:
+    if isinstance(ref, bool):
+        return None
+    if isinstance(ref, int) and ref > 0:
+        return ref
+    if isinstance(ref, dict):
+        return _artifact_id_from_ref(ref.get("artifact_id"))
+    if isinstance(ref, str) and ref.startswith("artifact-pack://"):
+        parts = ref.removeprefix("artifact-pack://").split("/", 1)
+        try:
+            return int(parts[0])
+        except (TypeError, ValueError):
+            return None
+    return None
+
+
 class ScriptExecutionService:
     def __init__(
         self,
@@ -111,11 +152,17 @@ class ScriptExecutionService:
         apex = self._extract_apex_domain(url)
         apex_row = db.query(ApexDomain).filter(ApexDomain.apex_hostname == apex).one_or_none()
         if apex_row is not None:
+            site_ai_result = self._execute_site_ai_controlled_apex(db, apex=apex_row, url=url)
+            if site_ai_result is not None:
+                return site_ai_result
             route_script_id = route_script_id_for_apex(apex_row)
             if route_script_id:
                 script = db.query(CrawlerScript).filter(CrawlerScript.id == route_script_id).one_or_none()
                 if script is None:
                     raise ScriptNotFoundError(f"Apex route script not registered: {route_script_id}")
+                package = package_for_script(db, script.id) if isinstance(db, Session) else None
+                if package is not None and package.status in {"approved", "autonomous"}:
+                    return self._execute_site_ai_package(db, url=url, package=package, stage=PRODUCTION_STAGE)
                 return self.execute_with_script(db, url=url, script_id=script.id)
             selection = self._registry_getter().resolve(apex_row.id)
             if selection is not None:
@@ -178,6 +225,177 @@ class ScriptExecutionService:
         if script is None:
             raise ScriptNotFoundError(f"Baseline script not registered for path: {script_path}")
         return self.execute_with_script(db, url=url, script_id=script.id)
+
+    def _execute_site_ai_controlled_apex(
+        self,
+        db: Session,
+        *,
+        apex: ApexDomain,
+        url: str,
+    ) -> ScriptExecutionResult | TrialBlockedResult | None:
+        if not isinstance(db, Session):
+            return None
+
+        staging = staging_package_for_apex(db, apex.id)
+        if staging is not None:
+            return self._execute_site_ai_package(db, url=url, package=staging, stage=STAGING_STAGE)
+
+        candidate = candidate_package_for_apex(db, apex.id)
+        if candidate is not None:
+            trial = latest_trial_run(db, candidate)
+            return TrialBlockedResult(
+                package_id=candidate.id,
+                trial_run_id=trial.id,
+                url=url,
+                reason="site_ai_candidate_pending_review",
+            )
+
+        frozen = frozen_package_for_apex(db, apex.id)
+        if frozen is not None and getattr(apex, "status", None) == "paused":
+            trial = latest_trial_run(db, frozen)
+            return TrialBlockedResult(
+                package_id=frozen.id,
+                trial_run_id=trial.id,
+                url=url,
+                reason="site_ai_apex_frozen",
+            )
+        return None
+
+    def _execute_site_ai_package(
+        self,
+        db: Session,
+        *,
+        url: str,
+        package: SiteAiPackage,
+        stage: str,
+    ) -> ScriptExecutionResult:
+        contract = load_extraction_contract(Path(package.package_path))
+        trial = current_trial_run(db, package) if stage == STAGING_STAGE else None
+        try:
+            script = self._route_site_ai_package_script(db, package=package, url=url)
+            result = self.execute_with_script(
+                db,
+                url=url,
+                script_id=script.id,
+                script_path=script.script_path,
+                is_trial=stage == STAGING_STAGE,
+                trial_run_id=trial.id if trial is not None else None,
+            )
+            records = self._store_site_ai_result(
+                db,
+                url=url,
+                package=package,
+                contract=contract,
+                result=result,
+                stage=stage,
+                staging_run_id=package.staging_run_id or "",
+            )
+            if stage == STAGING_STAGE and trial is not None:
+                record_trial_success(db, package=package, trial=trial)
+                result.trial_run_id = trial.id
+            result.result = self._site_ai_public_result(
+                result.result or {},
+                record_count=len(records),
+                package=package,
+                stage=stage,
+            )
+            return result
+        except Exception as exc:
+            if stage == STAGING_STAGE and trial is not None:
+                record_trial_failure(db, package=package, trial=trial, failure=exc)
+                raise TrialExecutionError(
+                    package_id=package.id,
+                    trial_run_id=trial.id,
+                    url=url,
+                    error_kind=str(getattr(exc, "failure_kind", type(exc).__name__)),
+                ) from exc
+            freeze_package_for_failure(db, package=package, failure=exc)
+            raise
+
+    def _route_site_ai_package_script(self, db: Session, *, package: SiteAiPackage, url: str) -> CrawlerScript:
+        router_path = str(Path(package.package_path) / "router.py")
+        router_mod = self._load_script_module(router_path)
+        route_url = getattr(router_mod, "route_url", None)
+        if not callable(route_url):
+            raise ScriptNotFoundError("site AI package router.py must define route_url")
+        script_path = route_url(url)
+        if not isinstance(script_path, str) or not script_path.strip():
+            raise ScriptNotFoundError("site AI package router returned an empty script path")
+        script = db.query(CrawlerScript).filter(CrawlerScript.script_path == script_path).one_or_none()
+        if script is None:
+            raise ScriptNotFoundError(f"Script not registered for path: {script_path}")
+        return script
+
+    def _store_site_ai_result(
+        self,
+        db: Session,
+        *,
+        url: str,
+        package: SiteAiPackage,
+        contract: Any,
+        result: ScriptExecutionResult,
+        stage: str,
+        staging_run_id: str,
+    ) -> list[dict[str, Any]]:
+        payload = dict(result.result or {})
+        assert_html = payload.pop("_site_ai_assert_html", None)
+        result.result = payload
+        records = record_views_from_result(payload, url=url)
+        if not records and contract.record_identity.url_to_record_cardinality != "none":
+            raise SiteAiAssertionError(
+                "site AI script produced no record_view rows",
+                failure_kind="record_assert_fail",
+                evidence={"url": url, "package_id": package.id},
+            )
+        for record in records:
+            if isinstance(assert_html, str) and assert_html.strip():
+                assert_html_structure(assert_html, record, contract)
+            assert_artifact_refs(record, contract, artifact_exists=lambda ref: self._site_ai_artifact_exists(db, ref))
+        store_record_views(
+            db,
+            package=package,
+            contract=contract,
+            records=records,
+            stage=stage,
+            staging_run_id=staging_run_id if stage == STAGING_STAGE else "",
+        )
+        render = render_records(
+            records,
+            record_type=contract.record_schema.record_type,
+            script_version=package.package_version,
+        )
+        for record in records:
+            assert_render_contains_record(render, record, contract)
+        return records
+
+    def _site_ai_artifact_exists(self, db: Session, ref: object) -> bool:
+        artifact_id = _artifact_id_from_ref(ref)
+        if artifact_id is None:
+            return True
+        return (
+            db.query(Artifact)
+            .filter(Artifact.id == artifact_id, Artifact.is_deleted.is_(False))
+            .one_or_none()
+            is not None
+        )
+
+    def _site_ai_public_result(
+        self,
+        payload: dict[str, object],
+        *,
+        record_count: int,
+        package: SiteAiPackage,
+        stage: str,
+    ) -> dict[str, object]:
+        public = {key: value for key, value in payload.items() if not str(key).startswith("_site_ai_")}
+        public["site_ai"] = {
+            "package_id": package.id,
+            "stage": stage,
+            "status": package.status,
+            "record_view_count": record_count,
+            "staging_run_id": package.staging_run_id if stage == STAGING_STAGE else None,
+        }
+        return public
 
     def _execute_route_package_selection(
         self,
@@ -369,5 +587,12 @@ class ScriptExecutionService:
         script = db.query(CrawlerScript).filter(CrawlerScript.id == route_script_id).one_or_none()
         if script is None:
             raise ScriptNotFoundError(f"Apex route script not registered: {route_script_id}")
-        package_dir = package_dir_from_script_path(script.script_path)
-        return render_site_package_url(package_dir, url)
+        package = package_for_script(db, script.id) if isinstance(db, Session) else None
+        if package is not None and package.status not in {"approved", "autonomous"}:
+            raise ScriptNotFoundError(f"Apex domain has no approved site AI package: {apex}")
+        if package is not None:
+            package_dir = Path(package.package_path)
+        else:
+            package_dir = package_dir_from_script_path(script.script_path)
+        render_db = db if isinstance(db, Session) else None
+        return render_site_package_url(package_dir, url, db=render_db, stage=PRODUCTION_STAGE)

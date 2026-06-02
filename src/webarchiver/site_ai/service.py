@@ -15,6 +15,7 @@ from webarchiver.db.models import (
     FullDomain,
     GetCapture,
     PostCapture,
+    SiteAiPackage,
     Url,
 )
 from webarchiver.replay.render_interpretation import _decode_with_charset_detection
@@ -31,11 +32,10 @@ WorkflowFactory = Callable[[], Any]
 class SiteAiCrawlerGenerationService:
     """Threshold-triggered per-site crawler generation.
 
-    The service owns mainline-3 orchestration:
-    count apex-domain crawl evidence, call the generated-script workflow once
-    an apex qualifies, materialize the generated script under ``scripts/<id>/``,
-    and update ``apex_domains.route_script_id``. It deliberately does not own
-    capture execution or frontier scheduling.
+    The service owns mainline-3 orchestration: count apex-domain crawl
+    evidence, call the generated-script workflow once an apex qualifies, and
+    materialize the generated output as a staging site package. Production
+    routing is left to the review/approval gate.
     """
 
     def __init__(
@@ -84,6 +84,7 @@ class SiteAiCrawlerGenerationService:
 
     def generation_signal(self, db: Session, apex: ApexDomain) -> ApexGenerationSignal:
         route_script_id = route_script_id_for_apex(apex)
+        pending_site_ai_package = _pending_site_ai_package(db, apex_domain_id=apex.id)
         successful_html_url_count = len(
             _successful_url_ids(
                 db,
@@ -111,6 +112,16 @@ class SiteAiCrawlerGenerationService:
             return ApexGenerationSignal(
                 eligible=False,
                 reason="already_routed",
+                trigger=None,
+                successful_html_url_count=successful_html_url_count,
+                successful_url_count=successful_url_count,
+                failed_only_url_count=failed_only_url_count,
+                route_script_id=route_script_id,
+            )
+        if pending_site_ai_package is not None:
+            return ApexGenerationSignal(
+                eligible=False,
+                reason=f"site_ai_package_{pending_site_ai_package.status}",
                 trigger=None,
                 successful_html_url_count=successful_html_url_count,
                 successful_url_count=successful_url_count,
@@ -193,15 +204,16 @@ class SiteAiCrawlerGenerationService:
                 apex_domain_id=apex.id,
                 generated_spec=generation_result.get("generated_spec"),
             )
-            apex.route_script_id = script_id
             self._write_generation_note(
                 apex,
-                status="generated",
+                status="staging",
                 signal=signal,
                 extra={
                     "script_id": script_id,
                     "script_path": folder["script_path"],
                     "folder_id": folder["folder_id"],
+                    "site_package_id": folder.get("site_package_id"),
+                    "trial_run_id": folder.get("trial_run_id"),
                     "finished_at": self._now_fn().isoformat(),
                     "acceptance": generation_result.get("acceptance"),
                 },
@@ -210,14 +222,16 @@ class SiteAiCrawlerGenerationService:
             generation_result["script_path"] = folder["script_path"]
             generation_result["script_folder"] = folder
             return {
-                "status": "generated",
+                "status": "staging",
                 "apex_domain_id": apex.id,
                 "apex_hostname": apex.apex_hostname,
-                "route_script_id": script_id,
+                "route_script_id": route_script_id_for_apex(apex),
                 "signal": signal.as_dict(),
                 "script_id": script_id,
                 "script_path": folder["script_path"],
                 "script_folder": folder,
+                "site_package_id": folder.get("site_package_id"),
+                "trial_run_id": folder.get("trial_run_id"),
                 "acceptance": generation_result.get("acceptance"),
             }
         except Exception as exc:
@@ -582,6 +596,18 @@ def _trial_urls_from_samples(samples: list[dict[str, object]], *, limit: int) ->
         if len(urls) >= limit:
             break
     return urls
+
+
+def _pending_site_ai_package(db: Session, *, apex_domain_id: int) -> SiteAiPackage | None:
+    return (
+        db.query(SiteAiPackage)
+        .filter(
+            SiteAiPackage.apex_domain_id == apex_domain_id,
+            SiteAiPackage.status.in_(("staging", "candidate", "frozen")),
+        )
+        .order_by(SiteAiPackage.id.desc())
+        .first()
+    )
 
 
 def _int_or_none(value: object) -> int | None:

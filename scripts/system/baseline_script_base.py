@@ -1,14 +1,17 @@
 from __future__ import annotations
 
+from dataclasses import replace
 import json
 
 from webarchiver.capture.base import CaptureResult
+from webarchiver.candidate_discovery.config import cached_url_filter_policy
 from webarchiver.db.enums import CaptureStatus, TopicTermStatus, TriggerType
 from webarchiver.db.codebooks import content_type_codes
 from webarchiver.db.models import GetCapture, TopicFrontierState, TopicScorerVersion, TopicTermCandidate, Url
 from webarchiver.db.session import SessionLocal
 from webarchiver.candidate_discovery.pipeline import DiscoveredUrlIngestor
 from webarchiver.extract.readable_text import readability_signal, readable_text_preview
+from webarchiver.parsing.html import parse_html
 from webarchiver.replay.render_context import RenderContext, render_context_message
 from webarchiver.replay.render_interpretation import build_render_context
 from webarchiver.scoring.topic_link_scorer import TOPIC_LINK_SCORER_VERSION, TopicScorerParameters
@@ -82,7 +85,8 @@ class BaselineCrawlerScript:
     save_useful_information_only = False
 
     def _discovered_url_ingestor(self) -> DiscoveredUrlIngestor:
-        return DiscoveredUrlIngestor(ensure_frontier_state_fn=ensure_topic_frontier_state)
+        policy = replace(cached_url_filter_policy(), probe_probability=0.0)
+        return DiscoveredUrlIngestor(policy=policy, ensure_frontier_state_fn=ensure_topic_frontier_state)
 
     def simulate_schema(self, script_id: int) -> dict:
         _ = script_id
@@ -153,6 +157,12 @@ class BaselineCrawlerScript:
                 capture_result=capture_result,
             )
             artifact = ctx.store_artifact(response_bytes, artifact_content_type)
+            site_ai_record = self.site_ai_record_view(
+                script_id=script_id,
+                url=url,
+                capture_result=capture_result,
+                artifact_id=artifact.id,
+            )
             capture = GetCapture(
                 url_id=url_row.id,
                 script_id=script_id,
@@ -190,12 +200,16 @@ class BaselineCrawlerScript:
                     apex_domain.crawl_count = (apex_domain.crawl_count or 0) + 1
                     apex_domain.success_count = (apex_domain.success_count or 0) + 1
             db.commit()
-            return {
+            result = {
                 "capture_kind": "get",
                 "capture_id": capture.id,
                 "artifact_id": artifact.id,
                 "discovered_count": len(discovered),
             }
+            if site_ai_record is not None:
+                result["record_view"] = site_ai_record
+                result["_site_ai_assert_html"] = capture_result.html or ""
+            return result
         finally:
             db.close()
 
@@ -377,8 +391,93 @@ class BaselineCrawlerScript:
         )
         return result.discovered
 
+    def site_ai_record_view(
+        self,
+        *,
+        script_id: int,
+        url: str,
+        capture_result: CaptureResult,
+        artifact_id: int,
+    ) -> dict[str, object] | None:
+        if not self.save_useful_information_only:
+            return None
+        source_url = capture_result.final_url or url
+        source_text = capture_result.html or capture_result.text_content or (capture_result.raw_bytes or b"").decode("utf-8", errors="ignore")
+        body = readable_text_preview(source_text)
+        title, title_selector = _extract_title(source_text)
+        body_selector = _body_selector(source_text)
+        record: dict[str, object] = {
+            "source_url": source_url,
+            "readability_signal": readability_signal(source_text),
+            "artifact_refs": {
+                "useful_payload": {
+                    "artifact_id": artifact_id,
+                    "script_id": script_id,
+                    "kind": "site_ai_useful_artifact",
+                }
+            },
+        }
+        if title:
+            record["title"] = title
+        if body:
+            record["body"] = body
+        schema = getattr(self, "extraction_schema", None)
+        if isinstance(schema, dict):
+            fields = schema.get("fields")
+            if isinstance(fields, list):
+                for field in fields:
+                    if not isinstance(field, dict):
+                        continue
+                    name = str(field.get("name") or "").strip()
+                    if name in {"content", "text"} and body:
+                        record.setdefault(name, body)
+                    elif name == "url":
+                        record.setdefault(name, source_url)
+        field_sources: dict[str, str] = {}
+        if title_selector and title:
+            field_sources["title"] = title_selector
+        if body_selector and body:
+            field_sources["body"] = body_selector
+            if "content" in record:
+                field_sources["content"] = body_selector
+            if "text" in record:
+                field_sources["text"] = body_selector
+        if field_sources:
+            record["_field_sources"] = field_sources
+        return record
+
 
 def _capture_content_type_code(db, content_type: str | None) -> int | None:
     if hasattr(db, "query"):
         return content_type_codes.get_or_create(db, content_type or "application/octet-stream")
+    return None
+
+
+def _extract_title(html_or_text: str) -> tuple[str | None, str | None]:
+    if not html_or_text.strip():
+        return None, None
+    try:
+        tree = parse_html(html_or_text)
+    except Exception:
+        return None, None
+    for selector in ("h1", "title", "h2"):
+        node = tree.css_first(selector)
+        if node is not None:
+            title = " ".join(node.text(separator=" ", strip=True).split())
+            if title:
+                return title[:500], selector
+    return None, None
+
+
+def _body_selector(html_or_text: str) -> str | None:
+    if not html_or_text.strip():
+        return None
+    try:
+        tree = parse_html(html_or_text)
+    except Exception:
+        return None
+    for selector in ("article", "main", ".content", "body"):
+        node = tree.css_first(selector)
+        if node is not None and node.text(separator=" ", strip=True):
+            return selector
     return None

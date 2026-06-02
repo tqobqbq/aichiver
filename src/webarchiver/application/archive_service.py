@@ -32,12 +32,16 @@ def _capture_result_payload(url: str, result: Any) -> dict[str, object]:
         "script_id": result.script_id,
         "capture_id": result.capture_id,
         "capture_kind": result.capture_kind,
-        "result": result.result or {},
+        "result": _public_script_result(result.result or {}),
     }
     worker_logs = getattr(result, "worker_logs", None)
     if worker_logs:
         payload["worker_logs"] = list(worker_logs)
     return payload
+
+
+def _public_script_result(result: dict[str, object]) -> dict[str, object]:
+    return {key: value for key, value in result.items() if not str(key).startswith("_site_ai_")}
 
 
 class ArchiveService:
