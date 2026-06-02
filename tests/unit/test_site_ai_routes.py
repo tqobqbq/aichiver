@@ -6,6 +6,7 @@ from webarchiver.api.app import create_app
 from webarchiver.api.routes_site_ai import (
     approve_site_ai_package,
     list_site_ai_packages,
+    record_site_ai_instruction,
     render_site_ai_url,
     render_site_ai_url_html,
     site_ai_package_review,
@@ -80,3 +81,23 @@ def test_approve_site_ai_package_forwards_review_note() -> None:
 
     assert result == expected
     mock_approve.assert_called_once_with(db, package_id=3, review_note="ok")
+
+
+def test_record_site_ai_instruction_forwards_reviewer_and_instruction() -> None:
+    db = MagicMock()
+    expected = {"package": {"status": "frozen"}}
+
+    with patch("webarchiver.api.routes_site_ai.review_service.record_instruction", return_value=expected) as mock_instruction:
+        result = record_site_ai_instruction(
+            4,
+            payload={"instruction": "rewrite body selector", "reviewer": "human"},
+            db=db,
+        )
+
+    assert result == expected
+    mock_instruction.assert_called_once_with(
+        db,
+        package_id=4,
+        instruction="rewrite body selector",
+        reviewer="human",
+    )

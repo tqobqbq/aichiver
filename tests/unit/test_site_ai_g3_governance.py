@@ -23,7 +23,7 @@ from webarchiver.site_ai.contracts import (
     SemanticPolicyContract,
     SiteAiPackageManifest,
 )
-from webarchiver.site_ai.governance import approve_candidate_package
+from webarchiver.site_ai.governance import approve_candidate_package, record_human_instruction
 from webarchiver.site_ai.records import PRODUCTION_STAGE, STAGING_STAGE
 from webarchiver.site_ai.site_packages import _render_source
 
@@ -129,6 +129,51 @@ def test_approve_candidate_promotes_records_and_enables_production_render(db, tm
     assert apex.route_script_id == script.id
     assert db.query(SiteAiRecordView).filter(SiteAiRecordView.stage == PRODUCTION_STAGE).count() == 10
     assert "Body text for https://example.com/a" in rendered.html
+
+
+def test_production_execution_marks_review_milestone(db, tmp_path) -> None:
+    package, _script, _router_path, crawler_path = _create_site_ai_package(db, tmp_path)
+    service = _service_for_package(crawler_path)
+    for index in range(10):
+        service.execute_url(db, f"https://example.com/staging-{index}")
+    approve_candidate_package(db, package_id=package.id)
+    package.next_review_milestone = 1
+
+    service.execute_url(db, "https://example.com/production")
+
+    db.refresh(package)
+    assert package.production_success_count == 1
+    assert package.review_checkpoint_json["action"] == "llm_review_due"
+    assert package.next_review_milestone == 100
+
+
+def test_human_instruction_freezes_package_and_records_review_history(db, tmp_path) -> None:
+    package, _script, _router_path, _crawler_path = _create_site_ai_package(db, tmp_path)
+    db.add(
+        SiteAiRecordView(
+            apex_domain_id=package.apex_domain_id,
+            site_package_id=package.id,
+            script_id=package.script_id,
+            source_url="https://example.com/old",
+            record_key="https://example.com/old",
+            record_type="article",
+            stage=STAGING_STAGE,
+            staging_run_id=package.staging_run_id,
+            record_json={"source_url": "https://example.com/old", "title": "Old", "body": "Old body"},
+        )
+    )
+    db.commit()
+
+    record_human_instruction(db, package_id=package.id, instruction="Do not save recommendations", reviewer="human")
+
+    db.refresh(package)
+    apex = db.query(ApexDomain).filter(ApexDomain.id == package.apex_domain_id).one()
+    history = Path(package.package_path, "reviews", "review_history.jsonl").read_text(encoding="utf-8")
+    assert package.status == "frozen"
+    assert apex.status == "paused"
+    assert package.failure_summary_json["instruction"] == "Do not save recommendations"
+    assert "human_instruction" in history
+    assert db.query(SiteAiRecordView).filter(SiteAiRecordView.is_deleted.is_(False)).count() == 0
 
 
 def test_staging_assert_failure_freezes_apex_and_clears_staging(db, tmp_path) -> None:

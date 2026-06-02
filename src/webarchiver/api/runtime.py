@@ -16,7 +16,13 @@ from webarchiver.db.models import CrawlerScript, SiteAiPackage, SiteAiRecordView
 from webarchiver.route_packages.service import RoutePackageService
 from webarchiver.search.service import search_captures, summarize_search_facets
 from webarchiver.site_ai.generated_workflow import GeneratedScriptWorkflow
-from webarchiver.site_ai.governance import approve_candidate_package, package_for_script, reject_candidate_package
+from webarchiver.site_ai.gitops import package_diff_summary
+from webarchiver.site_ai.governance import (
+    approve_candidate_package,
+    package_for_script,
+    record_human_instruction,
+    reject_candidate_package,
+)
 from webarchiver.site_ai.package_runtime import render_url as render_site_package_url
 from webarchiver.site_ai.records import PRODUCTION_STAGE, STAGING_STAGE, records_for_package, render_records
 from webarchiver.site_ai.script_generation import (
@@ -192,6 +198,7 @@ class SiteAiReviewService:
             "records": records,
             "render_preview": self._render_preview(db, package=package, stage=stage, url=url, rows=rows),
             "script_behavior_summary": _script_behavior_summary(package),
+            "git": self._git_review_payload(db, package),
             "human_instruction": {
                 "accepted_inputs": [
                     "rewrite_instruction",
@@ -213,6 +220,23 @@ class SiteAiReviewService:
         db.commit()
         return self.package_review(db, package_id=package.id)
 
+    def record_instruction(
+        self,
+        db,
+        *,
+        package_id: int,
+        instruction: str,
+        reviewer: str | None = None,
+    ) -> dict[str, object]:
+        package = record_human_instruction(
+            db,
+            package_id=package_id,
+            instruction=instruction,
+            reviewer=reviewer,
+        )
+        db.commit()
+        return self.package_review(db, package_id=package.id)
+
     def _package_summary(self, db, package: SiteAiPackage) -> dict[str, object]:
         return {
             "id": package.id,
@@ -228,6 +252,12 @@ class SiteAiReviewService:
             "reviewed_at": package.reviewed_at.isoformat() if package.reviewed_at else None,
             "approved_at": package.approved_at.isoformat() if package.approved_at else None,
             "review_note": package.review_note,
+            "candidate_git_ref": package.candidate_git_ref,
+            "approved_git_tag": package.approved_git_tag,
+            "approved_git_commit": package.approved_git_commit,
+            "production_success_count": package.production_success_count,
+            "next_review_milestone": package.next_review_milestone,
+            "review_checkpoint": package.review_checkpoint_json or {},
             "trial": self._latest_trial_payload(db, package),
         }
 
@@ -298,6 +328,26 @@ class SiteAiReviewService:
             record_type=rows[0].record_type if rows else "record",
             script_version=package.package_version,
         )
+
+    def _git_review_payload(self, db, package: SiteAiPackage) -> dict[str, object]:
+        previous = (
+            db.query(SiteAiPackage)
+            .filter(
+                SiteAiPackage.apex_domain_id == package.apex_domain_id,
+                SiteAiPackage.status.in_(("approved", "autonomous", "frozen")),
+                SiteAiPackage.approved_git_tag.isnot(None),
+                SiteAiPackage.id != package.id,
+            )
+            .order_by(SiteAiPackage.approved_at.desc(), SiteAiPackage.id.desc())
+            .first()
+        )
+        base_ref = previous.approved_git_tag if previous is not None else package.approved_git_tag
+        return {
+            "candidate_git_ref": package.candidate_git_ref,
+            "approved_git_tag": package.approved_git_tag,
+            "approved_git_commit": package.approved_git_commit,
+            "diff": package_diff_summary(package_path=package.package_path, base_ref=base_ref),
+        }
 
 
 def _record_payload(row: SiteAiRecordView) -> dict[str, object]:

@@ -26,6 +26,7 @@ from webarchiver.site_ai.governance import (
     frozen_package_for_apex,
     latest_trial_run,
     package_for_script,
+    record_production_success,
     record_trial_failure,
     record_trial_success,
     staging_package_for_apex,
@@ -293,6 +294,8 @@ class ScriptExecutionService:
             if stage == STAGING_STAGE and trial is not None:
                 record_trial_success(db, package=package, trial=trial)
                 result.trial_run_id = trial.id
+            elif stage == PRODUCTION_STAGE:
+                record_production_success(db, package=package)
             result.result = self._site_ai_public_result(
                 result.result or {},
                 record_count=len(records),

@@ -63,6 +63,25 @@ def reject_site_ai_package(
         raise HTTPException(status_code=409, detail=str(exc)) from exc
 
 
+@router.post("/packages/{package_id}/instructions")
+def record_site_ai_instruction(
+    package_id: int,
+    payload: dict[str, object],
+    db: Session = Depends(db_session),
+) -> dict[str, object]:
+    try:
+        return review_service.record_instruction(
+            db,
+            package_id=package_id,
+            instruction=_required_instruction(payload),
+            reviewer=_optional_text(payload.get("reviewer")),
+        )
+    except LookupError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
 @router.get("/render")
 def render_site_ai_url(url: str, db: Session = Depends(db_session)) -> dict[str, object]:
     normalized_url = _required_url(url)
@@ -99,3 +118,10 @@ def _review_note(payload: dict[str, object] | None) -> str | None:
     if not isinstance(payload, dict):
         return None
     return _optional_text(payload.get("review_note"))
+
+
+def _required_instruction(payload: dict[str, object]) -> str:
+    text = _optional_text(payload.get("instruction")) if isinstance(payload, dict) else None
+    if text is None:
+        raise ValueError("instruction is required")
+    return text

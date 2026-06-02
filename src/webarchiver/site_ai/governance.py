@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import json
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
@@ -10,10 +11,12 @@ from sqlalchemy.orm import Session
 from webarchiver.db.enums import ScriptStatus
 from webarchiver.db.models import ApexDomain, CrawlerScript, SiteAiPackage, SiteAiTrialRun
 from webarchiver.site_ai.contracts import ExtractionContract, SiteAiPackageManifest
+from webarchiver.site_ai.gitops import snapshot_candidate_package, tag_approved_package
 from webarchiver.site_ai.records import clear_staging_records, promote_staging_records
 
 REQUIRED_CONSECUTIVE_SUCCESSES = 10
 MAX_REWRITE_FAILURES = 5
+PRODUCTION_REVIEW_MILESTONES = (100, 1000, 10000)
 
 
 def create_staging_package(
@@ -42,6 +45,12 @@ def create_staging_package(
     )
     db.add(package)
     db.flush()
+    git_snapshot = snapshot_candidate_package(
+        package_path=str(package_dir),
+        apex_hostname=apex_hostname,
+        package_id=package.id,
+    )
+    package.candidate_git_ref = _git_ref(git_snapshot)
     trial = _create_trial_run(db, package=package)
     db.flush()
     return package, trial
@@ -199,6 +208,11 @@ def approve_candidate_package(
     promoted_count = promote_staging_records(db, package=package)
     if promoted_count <= 0:
         raise ValueError("site_ai package has no staging record_view rows to promote")
+    git_approval = tag_approved_package(
+        package_path=package.package_path,
+        apex_hostname=package.apex_hostname,
+        package_id=package.id,
+    )
     now = datetime.now(UTC)
     (
         db.query(SiteAiPackage)
@@ -213,6 +227,8 @@ def approve_candidate_package(
     package.reviewed_at = now
     package.approved_at = now
     package.review_note = review_note
+    package.approved_git_tag = _git_tag(git_approval)
+    package.approved_git_commit = _git_commit(git_approval)
     script.reviewed_at = now
     script.review_note = review_note
     script.status = ScriptStatus.ACTIVE
@@ -236,6 +252,56 @@ def reject_candidate_package(db: Session, *, package_id: int, review_note: str |
     apex = db.query(ApexDomain).filter(ApexDomain.id == package.apex_domain_id).one_or_none()
     if apex is not None:
         apex.status = "active"
+    db.flush()
+    return package
+
+
+def record_production_success(db: Session, *, package: SiteAiPackage) -> SiteAiPackage:
+    package.production_success_count = (package.production_success_count or 0) + 1
+    next_milestone = package.next_review_milestone or PRODUCTION_REVIEW_MILESTONES[0]
+    if package.production_success_count >= next_milestone:
+        package.review_checkpoint_json = {
+            "profile": "site-ai-production-review-checkpoint-v1",
+            "milestone": next_milestone,
+            "production_success_count": package.production_success_count,
+            "action": "llm_review_due",
+            "raw_html_included": False,
+            "created_at": datetime.now(UTC).isoformat(),
+        }
+        package.next_review_milestone = _next_milestone(next_milestone)
+    db.flush()
+    return package
+
+
+def record_human_instruction(
+    db: Session,
+    *,
+    package_id: int,
+    instruction: str,
+    reviewer: str | None = None,
+) -> SiteAiPackage:
+    text = instruction.strip()
+    if not text:
+        raise ValueError("instruction is required")
+    package = db.query(SiteAiPackage).filter(SiteAiPackage.id == package_id).one_or_none()
+    if package is None:
+        raise LookupError("site AI package not found")
+    clear_staging_records(db, package=package)
+    package.status = "frozen"
+    package.consecutive_successes = 0
+    package.review_note = text
+    package.failure_summary_json = {
+        "profile": "site-ai-human-rewrite-instruction-v1",
+        "action": "freeze_apex_and_request_llm_rewrite",
+        "instruction": text[:1000],
+        "reviewer": reviewer,
+        "raw_html_included": False,
+        "created_at": datetime.now(UTC).isoformat(),
+    }
+    apex = db.query(ApexDomain).filter(ApexDomain.id == package.apex_domain_id).one_or_none()
+    if apex is not None:
+        apex.status = "paused"
+    _append_review_history(package, event="human_instruction", payload=package.failure_summary_json)
     db.flush()
     return package
 
@@ -283,6 +349,36 @@ def _required_successes(package: SiteAiPackage) -> int:
 
 def _new_staging_run_id() -> str:
     return f"staging-{uuid4().hex[:16]}"
+
+
+def _next_milestone(current: int) -> int:
+    for milestone in PRODUCTION_REVIEW_MILESTONES:
+        if milestone > current:
+            return milestone
+    return current * 10
+
+
+def _git_ref(payload: dict[str, object]) -> str | None:
+    value = payload.get("commit")
+    return str(value) if isinstance(value, str) and value else None
+
+
+def _git_tag(payload: dict[str, object]) -> str | None:
+    value = payload.get("approved_tag")
+    return str(value) if isinstance(value, str) and value else None
+
+
+def _git_commit(payload: dict[str, object]) -> str | None:
+    value = payload.get("approved_commit") or payload.get("commit")
+    return str(value) if isinstance(value, str) and value else None
+
+
+def _append_review_history(package: SiteAiPackage, *, event: str, payload: dict[str, object]) -> None:
+    path = Path(package.package_path) / "reviews" / "review_history.jsonl"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    row = {"event": event, "recorded_at": datetime.now(UTC).isoformat(), **payload}
+    with path.open("a", encoding="utf-8") as handle:
+        handle.write(json.dumps(row, sort_keys=True) + "\n")
 
 
 def _compact_mapping(value: dict[str, object]) -> dict[str, object]:
