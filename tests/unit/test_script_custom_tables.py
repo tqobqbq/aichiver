@@ -1,0 +1,87 @@
+import pytest
+from sqlalchemy import create_engine
+from sqlalchemy.orm import sessionmaker
+
+from webarchiver.db.enums import ScriptStatus
+from webarchiver.db.models import CrawlerScript
+from webarchiver.db.session import Base, bind_trial_schema, reset_trial_schema
+from webarchiver.script_runtime.custom_tables import (
+    CustomTableError,
+    _authorize_ddl,
+    ensure_custom_table,
+    write_custom_rows,
+)
+
+
+@pytest.fixture
+def db():
+    engine = create_engine("sqlite+pysqlite:///:memory:", future=True)
+    Base.metadata.create_all(engine)
+    Session = sessionmaker(bind=engine, future=True)
+    session = Session()
+    try:
+        yield session
+    finally:
+        session.close()
+        engine.dispose()
+
+
+def test_ensure_custom_table_skipped_on_non_postgres(db) -> None:
+    result = ensure_custom_table(db, script_id=1, name="my_table", columns={"title": "text", "score": "int"})
+    assert result["status"] == "skipped"
+    assert result["reason"] == "postgresql_required"
+    assert result["table"] == "my_table"
+    assert result["columns"] == ["title", "score"]
+
+
+def test_write_custom_rows_skipped_on_non_postgres(db) -> None:
+    result = write_custom_rows(db, script_id=1, name="my_table", rows=[{"title": "x"}])
+    assert result["status"] == "skipped"
+    assert result["reason"] == "postgresql_required"
+
+
+def test_validation_rejects_unsafe_table_name(db) -> None:
+    with pytest.raises(ValueError):
+        ensure_custom_table(db, script_id=1, name="bad-name; drop table", columns={"a": "text"})
+
+
+def test_validation_rejects_unknown_column_type(db) -> None:
+    with pytest.raises(CustomTableError):
+        ensure_custom_table(db, script_id=1, name="t", columns={"a": "blob"})
+
+
+def test_validation_rejects_reserved_id_column(db) -> None:
+    with pytest.raises(CustomTableError):
+        ensure_custom_table(db, script_id=1, name="t", columns={"id": "int"})
+
+
+def test_validation_requires_at_least_one_column(db) -> None:
+    with pytest.raises(CustomTableError):
+        ensure_custom_table(db, script_id=1, name="t", columns={})
+
+
+def test_authorize_trial_sandbox_allows_without_production_gate(db) -> None:
+    token = bind_trial_schema("trial_pkg_1_run_1")
+    try:
+        auth = _authorize_ddl(db, 1)
+    finally:
+        reset_trial_schema(token)
+    assert auth["allowed"] is True
+    assert auth["mode"] == "trial_sandbox"
+
+
+def test_authorize_production_blocked_without_env_flag(db, monkeypatch) -> None:
+    monkeypatch.delenv("WEBARCHIVER_SITE_AI_APPLY_SCRIPT_DDL", raising=False)
+    auth = _authorize_ddl(db, 1)
+    assert auth["allowed"] is False
+    assert auth["reason"] == "ddl_apply_disabled"
+
+
+def test_authorize_production_blocked_when_review_gate_not_met(db, monkeypatch) -> None:
+    monkeypatch.setenv("WEBARCHIVER_SITE_AI_APPLY_SCRIPT_DDL", "1")
+    script = CrawlerScript(script_path="/tmp/custom_table_script.py", status=ScriptStatus.TRIAL, is_active=False)
+    db.add(script)
+    db.commit()
+    auth = _authorize_ddl(db, script.id)
+    assert auth["allowed"] is False
+    assert auth["reason"] == "ddl_gate_not_met"

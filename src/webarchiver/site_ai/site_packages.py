@@ -31,7 +31,7 @@ SITE_PACKAGES_DIRNAME = "site_packages"
 CONTRACT_PATH = Path("contracts") / "extraction_contract.json"
 CHANGE_LOG_PATH = "change_log.jsonl"
 QUALITY_CASES_PATH = "quality_cases.jsonl"
-CAPTURE_SCRIPT_PATH = Path("scripts") / "crawler.py"
+PRIMARY_SCRIPT_PATH = Path("0.py")
 
 _SAFE_APEX_RE = re.compile(r"[^a-z0-9.-]+")
 
@@ -44,9 +44,21 @@ def site_packages_root() -> Path:
     return get_script_root() / SITE_PACKAGES_DIRNAME
 
 
-def site_package_dir(apex_hostname: str, *, root: Path | None = None) -> Path:
+def site_package_dir(apex_domain_id: int, *, root: Path | None = None) -> Path:
     base = root or site_packages_root()
-    return base / safe_apex_folder(apex_hostname)
+    return base / str(_positive_apex_domain_id(apex_domain_id))
+
+
+def _positive_apex_domain_id(value: int) -> int:
+    if isinstance(value, bool):
+        raise ValueError("apex_domain_id must be a positive integer")
+    try:
+        parsed = int(value)
+    except (TypeError, ValueError) as exc:
+        raise ValueError("apex_domain_id must be a positive integer") from exc
+    if parsed <= 0:
+        raise ValueError("apex_domain_id must be a positive integer")
+    return parsed
 
 
 def safe_apex_folder(apex_hostname: str) -> str:
@@ -80,7 +92,10 @@ def materialize_site_package(
     if not source_path.exists():
         raise FileNotFoundError(f"generated script source not found: {source_script_path}")
 
-    package_dir = site_package_dir(apex_hostname, root=root)
+    if apex_domain_id is None:
+        raise SitePackageError("apex_domain_id is required for site package materialization")
+
+    package_dir = site_package_dir(apex_domain_id, root=root)
     _ensure_package_dirs(package_dir)
 
     spec_payload = _normalize_generated_spec_payload(generated_spec)
@@ -88,8 +103,9 @@ def materialize_site_package(
     contract = _contract_from_generated_spec(
         spec_payload,
         apex_hostname=apex_hostname,
-        fallback_script_path=str(CAPTURE_SCRIPT_PATH),
+        fallback_script_path=str(PRIMARY_SCRIPT_PATH),
     )
+    contract = _numbered_contract(contract)
     route_script_paths = _route_script_paths(contract)
     route_script_ids = _materialize_route_scripts(
         db,
@@ -107,9 +123,7 @@ def materialize_site_package(
         status="staging",
         entrypoints={
             "router": "router.py",
-            "render": "render.py",
             "assertions": "assertions.py",
-            "capture": primary_script_path,
         },
         storage_policy=plan.data_policy,
     )
@@ -121,8 +135,7 @@ def materialize_site_package(
     _write_json(package_dir / "change_plan.json", change_plan_payload)
     _append_change_log(package_dir, plan)
     _ensure_text(package_dir / QUALITY_CASES_PATH, "")
-    _write_text(package_dir / "router.py", _router_source())
-    _write_text(package_dir / "render.py", _render_source())
+    _write_text(package_dir / "router.py", _router_source(_route_file_ids(contract)))
     _write_text(package_dir / "assertions.py", _assertions_source())
     _write_text(package_dir / "scripts" / "migrations.py", _migrations_source())
     _write_text(package_dir / "scripts" / "autonomous_daemon.py", _autonomous_daemon_source())
@@ -152,7 +165,7 @@ def materialize_site_package(
         "script_id": primary_script_id,
         "site_package_id": site_package.id if site_package is not None else None,
         "trial_run_id": trial_run.id if trial_run is not None else None,
-        "folder_id": safe_apex_folder(apex_hostname),
+        "folder_id": apex_domain_id,
         "package_kind": "site_ai_apex_package",
         "apex_hostname": safe_apex_folder(apex_hostname),
         "folder_path": str(package_dir),
@@ -162,7 +175,6 @@ def materialize_site_package(
             for path in route_script_paths
         ],
         "router_path": str(package_dir / "router.py"),
-        "render_path": str(package_dir / "render.py"),
         "assertions_path": str(package_dir / "assertions.py"),
         "manifest_path": str(package_dir / "manifest.json"),
         "contract_path": str(package_dir / CONTRACT_PATH),
@@ -367,7 +379,22 @@ def _route_script_paths(contract: ExtractionContract) -> list[str]:
         path = _safe_package_relative_script_path(route.extractor)
         if path not in paths:
             paths.append(path)
-    return paths or [str(CAPTURE_SCRIPT_PATH)]
+    return paths or [str(PRIMARY_SCRIPT_PATH)]
+
+
+def _numbered_contract(contract: ExtractionContract) -> ExtractionContract:
+    routes = [route.model_copy(update={"extractor": f"{index}.py"}) for index, route in enumerate(contract.routes)]
+    return contract.model_copy(update={"routes": routes})
+
+
+def _route_file_ids(contract: ExtractionContract) -> dict[str, int]:
+    file_ids: dict[str, int] = {}
+    for route in contract.routes:
+        try:
+            file_ids[route.name] = int(Path(route.extractor).stem)
+        except ValueError as exc:
+            raise SitePackageError(f"route extractor must be a numbered Python file: {route.extractor}") from exc
+    return file_ids
 
 
 def _materialize_route_scripts(
@@ -411,7 +438,7 @@ def _route_extractor_path(route: dict[str, Any], *, fallback_script_path: str) -
     slug = re.sub(r"[^a-z0-9_]+", "_", name).strip("_") or Path(fallback_script_path).stem or "crawler"
     if slug[0].isdigit():
         slug = f"route_{slug}"
-    return f"scripts/{slug}.py"
+    return f"{slug}.py"
 
 
 def _safe_package_relative_script_path(value: str) -> str:
@@ -420,8 +447,6 @@ def _safe_package_relative_script_path(value: str) -> str:
         raise SitePackageError("route extractor path is required")
     if text.startswith("/"):
         raise SitePackageError("route extractor path must be package relative")
-    if not text.startswith("scripts/"):
-        text = f"scripts/{text}"
     parts = [part for part in text.split("/") if part]
     if any(part in {".", ".."} for part in parts):
         raise SitePackageError("route extractor path must stay inside package")
@@ -474,8 +499,9 @@ def _write_text(path: Path, content: str) -> None:
     path.write_text(content, encoding="utf-8")
 
 
-def _router_source() -> str:
-    return """from __future__ import annotations
+def _router_source(route_file_ids: dict[str, int]) -> str:
+    route_file_ids_literal = repr(dict(sorted(route_file_ids.items())))
+    return f"""from __future__ import annotations
 
 from fnmatch import fnmatch
 from pathlib import Path
@@ -486,6 +512,7 @@ from webarchiver.site_ai.site_packages import load_extraction_contract
 
 _PACKAGE_DIR = Path(__file__).resolve().parent
 _CONTRACT = load_extraction_contract(_PACKAGE_DIR)
+_ROUTE_FILE_IDS = {route_file_ids_literal}
 
 
 def route_name(url: str) -> str | None:
@@ -503,8 +530,10 @@ def route_url(url: str) -> str:
     name = route_name(url)
     if name is None:
         return ""
-    route = next(item for item in _CONTRACT.routes if item.name == name)
-    return str((_PACKAGE_DIR / route.extractor).resolve(strict=False))
+    file_id = _ROUTE_FILE_IDS.get(name)
+    if file_id is None:
+        return ""
+    return str((_PACKAGE_DIR / (str(file_id) + ".py")).resolve(strict=False))
 
 
 def _match(value: str, pattern: str) -> bool:
@@ -516,130 +545,6 @@ def _match(value: str, pattern: str) -> bool:
     if fnmatch(value, text):
         return True
     return text.startswith("/") and fnmatch(urlparse(value).path or "/", text)
-"""
-
-
-def _render_source() -> str:
-    return """from __future__ import annotations
-
-from html import escape
-from pathlib import Path
-
-from webarchiver.db.models import SiteAiRecordView
-from webarchiver.db.session import SessionLocal
-from webarchiver.site_ai.site_packages import load_package_manifest
-
-
-_PACKAGE_DIR = Path(__file__).resolve().parent
-_MANIFEST = load_package_manifest(_PACKAGE_DIR)
-
-
-def get_record_by_url(url: str, *, db=None, stage: str = "production") -> list[dict[str, object]]:
-    return _with_db(db, lambda session: [_record_summary(row) for row in _query_url(session, url, stage=stage)])
-
-
-def render_url(url: str, *, db=None, stage: str = "production") -> dict[str, object]:
-    return _with_db(db, lambda session: _render_rows(_query_url(session, url, stage=stage)))
-
-
-def render_record(record_key: str, *, db=None, stage: str = "production") -> dict[str, object]:
-    return _with_db(db, lambda session: _render_rows(_query_key(session, record_key, stage=stage)))
-
-
-def _query_url(db, url: str, *, stage: str) -> list[SiteAiRecordView]:
-    if _MANIFEST.apex_domain_id is None:
-        return []
-    return (
-        db.query(SiteAiRecordView)
-        .filter(
-            SiteAiRecordView.apex_domain_id == _MANIFEST.apex_domain_id,
-            SiteAiRecordView.source_url == url,
-            SiteAiRecordView.stage == _stage(stage),
-            SiteAiRecordView.is_deleted.is_(False),
-        )
-        .order_by(SiteAiRecordView.id.asc())
-        .all()
-    )
-
-
-def _query_key(db, record_key: str, *, stage: str) -> list[SiteAiRecordView]:
-    if _MANIFEST.apex_domain_id is None:
-        return []
-    return (
-        db.query(SiteAiRecordView)
-        .filter(
-            SiteAiRecordView.apex_domain_id == _MANIFEST.apex_domain_id,
-            SiteAiRecordView.record_key == record_key,
-            SiteAiRecordView.stage == _stage(stage),
-            SiteAiRecordView.is_deleted.is_(False),
-        )
-        .order_by(SiteAiRecordView.id.asc())
-        .all()
-    )
-
-
-def _render_rows(rows: list[SiteAiRecordView]) -> dict[str, object]:
-    records = [dict(row.record_json or {}) for row in rows]
-    sections = [_render_record(row, record) for row, record in zip(rows, records)]
-    if not sections:
-        sections = ["<p>No record_view is available for this URL yet.</p>"]
-    return {
-        "html": "<main>" + "".join(sections) + "</main>",
-        "record_keys": [row.record_key for row in rows],
-        "record_type": rows[0].record_type if rows else None,
-        "script_version": _MANIFEST.package_version,
-        "template_version": "record.html",
-        "warnings": [],
-    }
-
-
-def _record_summary(row: SiteAiRecordView) -> dict[str, object]:
-    record = dict(row.record_json or {})
-    return {
-        "record_key": row.record_key,
-        "record_type": row.record_type,
-        "source_url": row.source_url,
-        "title": record.get("title"),
-        "fields": record,
-        "warnings": [],
-    }
-
-
-def _render_record(row: SiteAiRecordView, record: dict[str, object]) -> str:
-    title = str(record.get("title") or row.record_key or row.source_url)
-    fields = []
-    for key, value in record.items():
-        fields.append("<dt>" + escape(str(key)) + "</dt><dd>" + _render_value(value) + "</dd>")
-    return (
-        "<article data-record-key=\\"" + escape(row.record_key, quote=True) + "\\"><h1>"
-        + escape(title)
-        + "</h1><dl>"
-        + "".join(fields)
-        + "</dl></article>"
-    )
-
-
-def _render_value(value: object) -> str:
-    if isinstance(value, str):
-        return "<p>" + escape(value).replace("\\n", "<br>") + "</p>"
-    return "<pre>" + escape(str(value)) + "</pre>"
-
-
-def _stage(value: str) -> str:
-    text = str(value or "").strip().lower()
-    if text not in {"staging", "production"}:
-        raise ValueError("stage must be staging or production")
-    return text
-
-
-def _with_db(db, fn):
-    if db is not None:
-        return fn(db)
-    session = SessionLocal()
-    try:
-        return fn(session)
-    finally:
-        session.close()
 """
 
 

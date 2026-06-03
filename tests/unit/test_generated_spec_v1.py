@@ -81,7 +81,7 @@ def _valid_spec_payload() -> dict[str, object]:
             },
             "migration_policy": {"production_data_action": "none", "recrawl_needed": False},
             "assert_policy": {"new_asserts": ["record", "render"], "failure_freeze_scope": "apex"},
-            "render_impact": "Render article record_view through package render.py.",
+            "render_impact": "Render article record_view through the routed numbered script.",
             "rollback_plan": "Reject candidate or restore the previous approved package tag.",
         },
     }

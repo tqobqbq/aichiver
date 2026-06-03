@@ -68,8 +68,8 @@ def _generated_spec_payload() -> dict[str, object]:
             },
             "migration_policy": {"production_data_action": "none", "recrawl_needed": False},
             "assert_policy": {"new_asserts": ["route", "record", "render"], "failure_freeze_scope": "apex"},
-            "render_impact": "Render package record_view through render.py.",
-            "rollback_plan": "Reject candidate or restore the previous approved tag.",
+            "render_impact": "Render package record_view through the routed numbered script.",
+            "rollback_plan": "Reject candidate or route back to the previous numbered script.",
         },
     }
 
@@ -97,12 +97,12 @@ def test_materialize_site_package_writes_contract_manifest_and_render_surface(tm
         root=tmp_path / "site_packages",
     )
 
-    package_dir = tmp_path / "site_packages" / "example.com"
+    package_dir = tmp_path / "site_packages" / "7"
     manifest = load_package_manifest(package_dir)
     contract = load_extraction_contract(package_dir)
 
     assert result["package_kind"] == "site_ai_apex_package"
-    assert result["script_path"] == str(package_dir / "scripts" / "article_detail.py")
+    assert result["script_path"] == str(package_dir / "0.py")
     assert script.script_path == result["script_path"]
     assert manifest.apex_hostname == "example.com"
     assert manifest.status == "staging"
@@ -113,12 +113,12 @@ def test_materialize_site_package_writes_contract_manifest_and_render_surface(tm
     assert manifest.review_policy["production_review_milestones"] == [100, 1000, 10000]
     assert manifest.autonomy.allowed_network_hosts == []
     assert contract.record_schema.record_type == "article"
-    assert contract.routes[0].extractor == "scripts/article_detail.py"
+    assert contract.routes[0].extractor == "0.py"
     assert result["route_scripts"] == [
         {
             "script_id": 42,
-            "script_path": str(package_dir / "scripts" / "article_detail.py"),
-            "package_relative_path": "scripts/article_detail.py",
+            "script_path": str(package_dir / "0.py"),
+            "package_relative_path": "0.py",
         }
     ]
     assert contract.semantic_policy.noise_even_if_variable == ["ads", "previous/next links"]
@@ -130,7 +130,8 @@ def test_materialize_site_package_writes_contract_manifest_and_render_surface(tm
         ".recommend",
         ".pagination",
     ]
-    assert (package_dir / "render.py").exists()
+    assert "render" not in manifest.entrypoints
+    assert (package_dir / "0.py").exists()
     assert (package_dir / "assertions.py").exists()
     assert (package_dir / "scripts" / "migrations.py").exists()
     assert (package_dir / "scripts" / "autonomous_daemon.py").exists()
@@ -168,6 +169,6 @@ def test_materialize_site_package_respects_llm_body_storage_decision(tmp_path) -
         root=tmp_path / "site_packages",
     )
 
-    manifest = load_package_manifest(tmp_path / "site_packages" / "example.org")
+    manifest = load_package_manifest(tmp_path / "site_packages" / "8")
     assert manifest.storage_policy.store_record_view is True
     assert manifest.storage_policy.store_body is False

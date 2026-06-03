@@ -73,9 +73,7 @@ class SiteAiPackageManifest(BaseModel):
     entrypoints: dict[str, str] = Field(
         default_factory=lambda: {
             "router": "router.py",
-            "render": "render.py",
             "assertions": "assertions.py",
-            "capture": "scripts/crawler.py",
         }
     )
     capabilities: list[str] = Field(
@@ -115,7 +113,7 @@ class SiteAiPackageManifest(BaseModel):
 
     @model_validator(mode="after")
     def validate_entrypoints(self) -> "SiteAiPackageManifest":
-        for key in ("router", "render", "assertions", "capture"):
+        for key in ("router", "assertions"):
             if not _non_empty(self.entrypoints.get(key)):
                 raise ValueError(f"entrypoints.{key} is required")
         if self.manifest_version != 1:

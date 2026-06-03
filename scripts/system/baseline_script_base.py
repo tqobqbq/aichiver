@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from dataclasses import replace
+from dataclasses import dataclass, field, replace
 import json
 
 from webarchiver.capture.base import CaptureResult
@@ -19,6 +19,27 @@ from webarchiver.scoring.topic_scorer_versions import DEFAULT_TOPIC_SCORER_PARAM
 from webarchiver.script_runtime.context import ScriptContext
 from webarchiver.settings import get_settings
 from webarchiver.scoring.topic_profile import TopicProfile, load_topic_profile
+
+
+@dataclass(slots=True)
+class SaveResult:
+    """Outcome of a script's save_data step.
+
+    storage_kind records where the useful data landed so the platform and the
+    script's render() agree on how to read it back:
+      - "capture_artifact": GetCapture + Artifact (default; raw or useful JSON)
+      - "artifact_only": Artifact stored without a record_view row
+      - "custom_table": rows written to a script-owned table
+      - "none": nothing persisted (e.g. URL-dedupe-only scripts)
+    """
+
+    capture_id: int | None
+    artifact_id: int | None
+    storage_kind: str
+    record_view: dict | None = None
+    saved_records: list[dict] | None = None
+    assert_html: str | None = None
+    extra: dict = field(default_factory=dict)
 
 
 def ensure_topic_frontier_state(
@@ -145,51 +166,85 @@ class BaselineCrawlerScript:
             script_id,
         )
 
-    def capture_url(self, script_id: int, url: str, **kwargs) -> dict:
-        db = SessionLocal()
-        try:
-            ctx = ScriptContext(db=db, script_id=script_id)
-            capture_result = self.capture_transport(url)
-            url_row = ctx.get_or_create_url(url, method_name="get")
-            response_bytes, artifact_content_type, artifact_processor_script_id = self.artifact_payload(
-                script_id=script_id,
-                url=url,
-                capture_result=capture_result,
-            )
-            artifact = ctx.store_artifact(response_bytes, artifact_content_type)
-            site_ai_record = self.site_ai_record_view(
-                script_id=script_id,
-                url=url,
-                capture_result=capture_result,
-                artifact_id=artifact.id,
-            )
-            capture = GetCapture(
+    def fetch(self, url: str) -> CaptureResult:
+        return self.capture_transport(url)
+
+    def save_data(self, ctx: ScriptContext, url: str, capture_result: CaptureResult) -> SaveResult:
+        url_row = ctx.get_or_create_url(url, method_name="get")
+        response_bytes, artifact_content_type, artifact_processor_script_id = self.artifact_payload(
+            script_id=ctx.script_id,
+            url=url,
+            capture_result=capture_result,
+        )
+        artifact = ctx.store_artifact(response_bytes, artifact_content_type)
+        site_ai_record = self.site_ai_record_view(
+            script_id=ctx.script_id,
+            url=url,
+            capture_result=capture_result,
+            artifact_id=artifact.id,
+        )
+        capture = GetCapture(
                 url_id=url_row.id,
-                script_id=script_id,
+                script_id=ctx.script_id,
                 artifact_id=artifact.id,
                 artifact_processor_script_id=artifact_processor_script_id,
                 trigger_type=TriggerType.SEED,
                 status=CaptureStatus.COMPLETED,
                 http_status=capture_result.status_code,
-                content_type_code=_capture_content_type_code(db, artifact_content_type),
+                content_type_code=_capture_content_type_code(ctx.db, artifact_content_type),
                 final_url=capture_result.final_url,
-            )
-            db.add(capture)
-            db.flush()
-            discovered = self._record_discovered_urls(ctx, capture_id=capture.id, source_url=capture_result.final_url or url, html=capture_result.html or "")
-            discovered.extend(self._record_network_discovered_urls(ctx, capture_result, source_capture_id=capture.id))
-            self_validation_passed = bool(response_bytes)
+        )
+        ctx.db.add(capture)
+        ctx.db.flush()
+        return SaveResult(
+            capture_id=capture.id,
+            artifact_id=artifact.id,
+            storage_kind="capture_artifact",
+            record_view=site_ai_record,
+            assert_html=capture_result.html or "",
+            extra={
+                "self_validation_passed": bool(response_bytes),
+                "status_code": capture_result.status_code,
+                "artifact_content_type": artifact_content_type,
+                "source_content_type": capture_result.content_type,
+                "artifact_processor_script_id": artifact_processor_script_id,
+            },
+        )
+
+    def discover_urls(
+        self,
+        ctx: ScriptContext,
+        url: str,
+        capture_result: CaptureResult,
+        capture_id: int | None,
+    ) -> list[dict[str, object]]:
+        discovered = self._record_discovered_urls(
+            ctx,
+            capture_id=capture_id,
+            source_url=capture_result.final_url or url,
+            html=capture_result.html or "",
+        )
+        discovered.extend(self._record_network_discovered_urls(ctx, capture_result, source_capture_id=capture_id))
+        return discovered
+
+    def capture_url(self, script_id: int, url: str, **kwargs) -> dict:
+        db = SessionLocal()
+        try:
+            ctx = ScriptContext(db=db, script_id=script_id)
+            capture_result = self.fetch(url)
+            save = self.save_data(ctx, url, capture_result)
+            discovered = self.discover_urls(ctx, url, capture_result, save.capture_id)
             ctx.record_trial(
                 capture_kind="get",
-                capture_id=capture.id,
+                capture_id=save.capture_id,
                 success=True,
-                self_validation_passed=self_validation_passed,
+                self_validation_passed=bool(save.extra.get("self_validation_passed")),
                 validation_report_json={
-                    "raw_present": bool(response_bytes),
-                    "status_code": capture_result.status_code,
-                    "content_type": artifact_content_type,
-                    "source_content_type": capture_result.content_type,
-                    "artifact_processor_script_id": artifact_processor_script_id,
+                    "raw_present": bool(save.extra.get("self_validation_passed")),
+                    "status_code": save.extra.get("status_code"),
+                    "content_type": save.extra.get("artifact_content_type"),
+                    "source_content_type": save.extra.get("source_content_type"),
+                    "artifact_processor_script_id": save.extra.get("artifact_processor_script_id"),
                     "discovered_count": len(discovered),
                 },
             )
@@ -202,13 +257,16 @@ class BaselineCrawlerScript:
             db.commit()
             result = {
                 "capture_kind": "get",
-                "capture_id": capture.id,
-                "artifact_id": artifact.id,
+                "capture_id": save.capture_id,
+                "artifact_id": save.artifact_id,
                 "discovered_count": len(discovered),
             }
-            if site_ai_record is not None:
-                result["record_view"] = site_ai_record
-                result["_site_ai_assert_html"] = capture_result.html or ""
+            if save.record_view is not None:
+                result["record_view"] = save.record_view
+                result["_site_ai_assert_html"] = save.assert_html or ""
+            if save.storage_kind != "capture_artifact":
+                result["_site_ai_storage_kind"] = save.storage_kind
+                result["_site_ai_assert_html"] = save.assert_html or ""
             return result
         finally:
             db.close()
@@ -228,6 +286,47 @@ class BaselineCrawlerScript:
             return self._render_view_from_context(context)
         finally:
             db.close()
+
+    def render(self, url: str, *, db=None, stage: str = "production") -> "RenderResult":
+        """Per-URL render (primary interface). No-script default: resolve the
+        latest capture for this URL and render its artifact via the same
+        build_render_context path that render_view (replay) uses. Scripted
+        subclasses override this to read their own store + template.
+        """
+        from webarchiver.site_ai.contracts import RenderResult
+
+        own_session = db is None
+        session = db if db is not None else SessionLocal()
+        try:
+            capture = None
+            url_id = self._url_id_for_original_url(session, url)
+            if url_id is not None:
+                capture = (
+                    session.query(GetCapture)
+                    .filter(GetCapture.url_id == url_id, GetCapture.is_deleted.is_(False))
+                    .order_by(GetCapture.id.desc())
+                    .first()
+                )
+            if capture is None:
+                return RenderResult(
+                    html="<html><body><p>No capture is available for this URL yet.</p></body></html>",
+                    record_keys=[],
+                    warnings=["no_capture_for_url"],
+                )
+            context = build_render_context(session, capture.id)
+            message = render_context_message(context)
+            if message is not None:
+                html = self._wrap_shell(self._render_pre(message))
+            else:
+                html = self._render_view_from_context(context)
+            return RenderResult(
+                html=html or self._wrap_shell(self._render_pre("Unable to render capture.")),
+                record_keys=[url],
+                warnings=[],
+            )
+        finally:
+            if own_session:
+                session.close()
 
     def _render_view_from_context(self, context: RenderContext) -> str:
         if context.decode_ok and context.decoded_html_or_text is not None:

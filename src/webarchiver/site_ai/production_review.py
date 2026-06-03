@@ -112,7 +112,6 @@ def production_review_summary(db: Session, *, package: SiteAiPackage, checkpoint
             "apex_hostname": package.apex_hostname,
             "status": package.status,
             "package_version": package.package_version,
-            "approved_git_tag": package.approved_git_tag,
             "approved_git_commit": package.approved_git_commit,
             "production_success_count": package.production_success_count,
         },

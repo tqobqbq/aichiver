@@ -155,7 +155,6 @@ def test_site_ai_final_g3_tables_exist() -> None:
         "change_plan_json",
         "failure_summary_json",
         "candidate_git_ref",
-        "approved_git_tag",
         "approved_git_commit",
         "production_success_count",
         "next_review_milestone",

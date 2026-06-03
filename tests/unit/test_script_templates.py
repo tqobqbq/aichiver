@@ -12,6 +12,8 @@ def test_render_script_template_contains_class_name() -> None:
     assert 'class MyGeneratedScript' in content
     assert 'generated_records' in content
     assert 'save_useful_information_only = True' in content
+    assert 'package_dir = str(_Path(__file__).resolve().parent)' in content
+    assert 'render_record' not in content
 
 
 def test_render_script_template_exposes_extraction_schema_metadata() -> None:

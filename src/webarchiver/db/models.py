@@ -183,7 +183,7 @@ class GetCapture(TimestampMixin, SoftDeleteMixin, Base):
     url_id: Mapped[int] = mapped_column(ForeignKey("urls.id"), index=True)
     script_id: Mapped[int] = mapped_column(ForeignKey("crawler_scripts.id"), index=True)
     artifact_id: Mapped[int | None] = mapped_column(ForeignKey("artifacts.id"), nullable=True)
-    artifact_processor_script_id: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
+    artifact_processor_script_id: Mapped[int] = mapped_column(BigInteger, default=0, nullable=False)
     trigger_type: Mapped[TriggerType] = mapped_column(
         Enum(TriggerType, name="trigger_type", values_callable=_enum_values),
         default=TriggerType.SEED,
@@ -207,7 +207,7 @@ class PostCapture(TimestampMixin, SoftDeleteMixin, Base):
     script_id: Mapped[int] = mapped_column(ForeignKey("crawler_scripts.id"), index=True)
     request_artifact_id: Mapped[int | None] = mapped_column(ForeignKey("artifacts.id"), nullable=True)
     response_artifact_id: Mapped[int | None] = mapped_column(ForeignKey("artifacts.id"), nullable=True)
-    artifact_processor_script_id: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
+    artifact_processor_script_id: Mapped[int] = mapped_column(BigInteger, default=0, nullable=False)
     trigger_type: Mapped[TriggerType] = mapped_column(
         Enum(TriggerType, name="trigger_type", values_callable=_enum_values),
         default=TriggerType.SEED,
@@ -412,7 +412,6 @@ class SiteAiPackage(TimestampMixin, Base):
     change_plan_json: Mapped[dict | None] = mapped_column(JSONB, nullable=True)
     failure_summary_json: Mapped[dict | None] = mapped_column(JSONB, nullable=True)
     candidate_git_ref: Mapped[str | None] = mapped_column(String(120), nullable=True)
-    approved_git_tag: Mapped[str | None] = mapped_column(String(255), nullable=True)
     approved_git_commit: Mapped[str | None] = mapped_column(String(64), nullable=True)
     production_success_count: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
     next_review_milestone: Mapped[int] = mapped_column(Integer, default=100, nullable=False)

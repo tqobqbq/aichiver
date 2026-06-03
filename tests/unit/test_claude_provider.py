@@ -1232,8 +1232,8 @@ _VALID_GENERATED_SPEC_PAYLOAD = {
         },
         "migration_policy": {"production_data_action": "none", "recrawl_needed": False},
         "assert_policy": {"new_asserts": ["record", "render"], "failure_freeze_scope": "apex"},
-        "render_impact": "Render article records with package render.py.",
-        "rollback_plan": "Reject candidate or restore previous approved tag.",
+        "render_impact": "Render article records with the routed numbered script.",
+        "rollback_plan": "Reject candidate or route back to the previous numbered script.",
     },
 }
 

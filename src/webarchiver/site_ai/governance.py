@@ -10,7 +10,7 @@ from sqlalchemy.orm import Session
 from webarchiver.db.enums import ScriptStatus
 from webarchiver.db.models import ApexDomain, CrawlerScript, SiteAiPackage, SiteAiTrialRun
 from webarchiver.site_ai.contracts import ExtractionContract, SiteAiPackageManifest
-from webarchiver.site_ai.gitops import snapshot_candidate_package, tag_approved_package, tag_reviewed_package
+from webarchiver.site_ai.gitops import snapshot_candidate_package
 from webarchiver.site_ai.records import clear_staging_records, promote_staging_records
 from webarchiver.site_ai.review_assets import append_review_event
 
@@ -195,7 +195,7 @@ def approve_candidate_package(
     *,
     package_id: int,
     review_note: str | None = None,
-    require_git_approval: bool = True,
+    require_git_commit: bool = True,
 ) -> SiteAiPackage:
     package = db.query(SiteAiPackage).filter(SiteAiPackage.id == package_id).one_or_none()
     if package is None:
@@ -209,13 +209,13 @@ def approve_candidate_package(
     promoted_count = promote_staging_records(db, package=package)
     if promoted_count <= 0:
         raise ValueError("site_ai package has no staging record_view rows to promote")
-    git_approval = tag_approved_package(
+    git_approval = snapshot_candidate_package(
         package_path=package.package_path,
         apex_hostname=package.apex_hostname,
         package_id=package.id,
     )
-    if require_git_approval and (not git_approval.get("managed") or git_approval.get("tagged") is not True):
-        raise ValueError(f"site_ai package cannot be approved without an approved Git tag: {git_approval.get('reason') or git_approval.get('error') or 'tag_failed'}")
+    if require_git_commit and (not git_approval.get("managed") or not git_approval.get("commit")):
+        raise ValueError(f"site_ai package cannot be approved without a Git commit: {git_approval.get('reason') or git_approval.get('error') or 'commit_failed'}")
     now = datetime.now(UTC)
     (
         db.query(SiteAiPackage)
@@ -230,7 +230,7 @@ def approve_candidate_package(
     package.reviewed_at = now
     package.approved_at = now
     package.review_note = review_note
-    package.approved_git_tag = _git_tag(git_approval)
+    package.failure_summary_json = None
     package.approved_git_commit = _git_commit(git_approval)
     script.reviewed_at = now
     script.review_note = review_note
@@ -252,6 +252,9 @@ def reject_candidate_package(db: Session, *, package_id: int, review_note: str |
     package.status = "refused"
     package.reviewed_at = datetime.now(UTC)
     package.review_note = review_note
+    # Rejection resolves the freeze; the transient failure evidence is no longer
+    # needed by any consumer, so delete it rather than persist it indefinitely.
+    package.failure_summary_json = None
     apex = db.query(ApexDomain).filter(ApexDomain.id == package.apex_domain_id).one_or_none()
     if apex is not None:
         apex.status = "active"
@@ -359,12 +362,19 @@ def record_human_instruction(
 def mark_package_rewrite_started(db: Session, *, package: SiteAiPackage, rewrite_package_id: int) -> SiteAiPackage:
     package.status = "refused"
     package.review_note = f"rewritten by site AI package {rewrite_package_id}"
+    # Failure evidence is persisted only long enough to drive the rewrite that
+    # consumes it: rewrite_frozen_package reads failure_summary_json into the
+    # rewrite prompt before reaching this point. Once a rewrite has started the
+    # evidence has served its purpose, so delete it instead of letting it linger.
+    evidence_cleared = package.failure_summary_json is not None
+    package.failure_summary_json = None
     append_review_event(
         package.package_path,
         event="rewrite_started",
         payload={
             "profile": "site-ai-rewrite-started-v1",
             "rewrite_package_id": rewrite_package_id,
+            "failure_evidence_cleared": evidence_cleared,
             "raw_html_included": False,
         },
     )
@@ -406,22 +416,17 @@ def record_production_review_decision(
             package_id=package.id,
         )
     elif package.status in {"approved", "autonomous"}:
-        git_review = tag_reviewed_package(
+        git_review = snapshot_candidate_package(
             package_path=package.package_path,
             apex_hostname=package.apex_hostname,
             package_id=package.id,
-            label=f"production-review-{package.production_success_count or 0}-{uuid4().hex[:8]}",
+            message=f"Record site AI production review for {package.apex_hostname} #{package.id}",
         )
         payload["git_review_snapshot"] = git_review
-        if git_review.get("tagged") is True:
-            package.approved_git_tag = _git_tag(git_review)
+        if git_review.get("commit"):
             package.approved_git_commit = _git_commit(git_review)
         else:
-            package.status = "frozen"
-            apex = db.query(ApexDomain).filter(ApexDomain.id == package.apex_domain_id).one_or_none()
-            if apex is not None:
-                apex.status = "paused"
-            payload["action"] = "freeze_apex_due_to_review_git_tag_failure"
+            payload["action"] = "review_git_commit_unavailable"
     package.review_checkpoint_json = payload
     db.flush()
     return package
@@ -508,13 +513,6 @@ def _next_milestone(current: int) -> int:
 
 def _git_ref(payload: dict[str, object]) -> str | None:
     value = payload.get("commit")
-    return str(value) if isinstance(value, str) and value else None
-
-
-def _git_tag(payload: dict[str, object]) -> str | None:
-    if payload.get("tagged") is not True:
-        return None
-    value = payload.get("approved_tag")
     return str(value) if isinstance(value, str) and value else None
 
 

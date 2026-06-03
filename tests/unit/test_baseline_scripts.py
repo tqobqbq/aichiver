@@ -55,6 +55,27 @@ def test_generated_style_script_artifact_payload_keeps_useful_text_not_template_
     assert "Home Menu" not in payload["useful_text"]
 
 
+def test_baseline_render_returns_no_capture_result_for_unknown_url() -> None:
+    from sqlalchemy import create_engine
+    from sqlalchemy.orm import sessionmaker
+
+    from scripts.system.baseline_script_base import BaselineCrawlerScript
+    from webarchiver.db.session import Base
+
+    engine = create_engine("sqlite+pysqlite:///:memory:", future=True)
+    Base.metadata.create_all(engine)
+    Session = sessionmaker(bind=engine, future=True)
+    db = Session()
+    try:
+        result = BaselineCrawlerScript().render("https://example.com/missing", db=db)
+        assert result.html
+        assert result.record_keys == []
+        assert result.warnings == ["no_capture_for_url"]
+    finally:
+        db.close()
+        engine.dispose()
+
+
 def test_baseline_discovered_url_ingest_skips_non_http_urls() -> None:
     from scripts.system.baseline_script_base import BaselineCrawlerScript
 

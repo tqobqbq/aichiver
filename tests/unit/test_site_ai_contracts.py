@@ -58,7 +58,7 @@ def test_site_ai_manifest_declares_package_freedom() -> None:
 
     assert manifest.apex_hostname == "example.com"
     assert manifest.package_kind == "site_ai_apex_package"
-    assert manifest.entrypoints["capture"] == "scripts/crawler.py"
+    assert manifest.entrypoints == {"router": "router.py", "assertions": "assertions.py"}
     assert manifest.storage_policy.use_custom_tables is True
     assert manifest.storage_policy.use_global_url_table is False
 
@@ -122,7 +122,7 @@ def test_change_plan_allows_llm_to_choose_storage_and_migration_policy() -> None
             custom_tables=["article_records_v2"],
         ),
         render_impact="Old records keep old renderer; v2 records render with article.html.",
-        rollback_plan="Restore previous approved tag and keep production data unchanged.",
+        rollback_plan="Route back to the previous numbered script and keep production data unchanged.",
     )
 
     assert plan.data_policy.store_artifacts == ["images", "css"]

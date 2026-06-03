@@ -1,10 +1,14 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+from typing import Any, Mapping, Sequence
 
 from sqlalchemy.orm import Session
 
+from webarchiver.db.enums import DdlMode
 from webarchiver.db.models import CrawlerScript
+from webarchiver.db.session import current_trial_schema
+from webarchiver.script_runtime.custom_tables import ensure_custom_table, write_custom_rows
 from webarchiver.script_runtime.helpers import (
     can_enable_real_ddl,
     get_script_trial_summary,
@@ -33,10 +37,19 @@ class ScriptContext:
     def can_enable_real_ddl(self) -> bool:
         return can_enable_real_ddl(self.db, self.script_id)
 
+    def in_trial_sandbox(self) -> bool:
+        return current_trial_schema() is not None
+
+    def ensure_custom_table(self, name: str, columns: Mapping[str, str] | Sequence[tuple[str, str]]) -> dict[str, object]:
+        return ensure_custom_table(self.db, script_id=self.script_id, name=name, columns=columns)
+
+    def write_custom_rows(self, name: str, rows: Sequence[Mapping[str, Any]]) -> dict[str, object]:
+        return write_custom_rows(self.db, script_id=self.script_id, name=name, rows=rows)
+
     def trial_summary(self) -> dict[str, object]:
         return get_script_trial_summary(self.db, self.script_id)
 
-    def record_trial(self, *, capture_kind: str, capture_id: int | None, success: bool, self_validation_passed: bool, validation_report_json: dict | None):
+    def record_trial(self, *, capture_kind: str, capture_id: int | None, success: bool, self_validation_passed: bool, validation_report_json: dict | None, ddl_mode: DdlMode = DdlMode.SIMULATE):
         return record_script_trial(
             self.db,
             script_id=self.script_id,
@@ -45,6 +58,7 @@ class ScriptContext:
             success=success,
             self_validation_passed=self_validation_passed,
             validation_report_json=validation_report_json,
+            ddl_mode=ddl_mode,
         )
 
     def scheme_code(self, value: str) -> int:

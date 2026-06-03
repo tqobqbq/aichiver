@@ -45,6 +45,16 @@ def reset_trial_schema(token: Token[str | None]) -> None:
     _trial_schema_context.reset(token)
 
 
+def current_trial_schema() -> str | None:
+    """Return the active trial schema name, or None outside a trial sandbox.
+
+    A non-None value means writes are confined to an isolated trial schema
+    (search_path bound + public-schema writes blocked), which is the
+    authorization boundary for trial-time script-owned DDL.
+    """
+    return _trial_schema_context.get()
+
+
 def _trial_search_path_sql(schema_name: str):
     schema = safe_sql_identifier(schema_name)
     return text(f"SET LOCAL search_path TO {schema}")

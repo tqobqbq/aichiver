@@ -23,10 +23,10 @@ def package_dir_from_script_path(script_path: str | Path) -> Path:
 
 
 def get_record_by_url(package_dir: str | Path, url: str, *, db: Any | None = None, stage: str | None = None) -> list[RecordSummary]:
-    module = _load_render_module(package_dir)
+    module = _load_routed_module(package_dir, url)
     fn = getattr(module, "get_record_by_url", None)
     if not callable(fn):
-        raise SitePackageRuntimeError("site package render entrypoint must define get_record_by_url")
+        raise SitePackageRuntimeError("routed site package script must define get_record_by_url")
     payload = _call_entrypoint(fn, url, db=db, stage=stage)
     if not isinstance(payload, list):
         raise SitePackageRuntimeError("get_record_by_url must return a list")
@@ -34,33 +34,37 @@ def get_record_by_url(package_dir: str | Path, url: str, *, db: Any | None = Non
 
 
 def render_url(package_dir: str | Path, url: str, *, db: Any | None = None, stage: str | None = None) -> RenderResult:
-    module = _load_render_module(package_dir)
+    module = _load_routed_module(package_dir, url)
     fn = getattr(module, "render_url", None)
     if not callable(fn):
-        raise SitePackageRuntimeError("site package render entrypoint must define render_url")
+        raise SitePackageRuntimeError("routed site package script must define render_url")
     return RenderResult.model_validate(_call_entrypoint(fn, url, db=db, stage=stage))
 
 
-def render_record(package_dir: str | Path, record_key: str, *, db: Any | None = None, stage: str | None = None) -> RenderResult:
-    module = _load_render_module(package_dir)
-    fn = getattr(module, "render_record", None)
-    if not callable(fn):
-        raise SitePackageRuntimeError("site package render entrypoint must define render_record")
-    return RenderResult.model_validate(_call_entrypoint(fn, record_key, db=db, stage=stage))
-
-
-def _load_render_module(package_dir: str | Path) -> Any:
+def _load_routed_module(package_dir: str | Path, url: str) -> Any:
     root = Path(package_dir).expanduser().resolve(strict=False)
     manifest = load_package_manifest(root)
-    render_entrypoint = manifest.entrypoints.get("render")
-    if not render_entrypoint:
-        raise SitePackageRuntimeError("site package manifest missing render entrypoint")
-    render_path = (root / render_entrypoint).resolve(strict=False)
+    router_entrypoint = manifest.entrypoints.get("router")
+    if not router_entrypoint:
+        raise SitePackageRuntimeError("site package manifest missing router entrypoint")
+    router_path = (root / router_entrypoint).resolve(strict=False)
     try:
-        render_path.relative_to(root)
+        router_path.relative_to(root)
     except ValueError as exc:
-        raise SitePackageRuntimeError("site package render entrypoint escapes package root") from exc
-    return load_script_module(str(render_path))
+        raise SitePackageRuntimeError("site package router entrypoint escapes package root") from exc
+    router = load_script_module(str(router_path))
+    route_url = getattr(router, "route_url", None)
+    if not callable(route_url):
+        raise SitePackageRuntimeError("site package router must define route_url")
+    script_path = route_url(url)
+    if not isinstance(script_path, str) or not script_path.strip():
+        raise SitePackageRuntimeError("site package router did not select a script")
+    routed_path = Path(script_path).expanduser().resolve(strict=False)
+    try:
+        routed_path.relative_to(root)
+    except ValueError as exc:
+        raise SitePackageRuntimeError("site package router selected a script outside the package root") from exc
+    return load_script_module(str(routed_path))
 
 
 def _call_entrypoint(fn: Any, value: str, *, db: Any | None, stage: str | None) -> Any:

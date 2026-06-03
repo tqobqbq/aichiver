@@ -9,23 +9,23 @@ from sqlalchemy.orm import sessionmaker
 from webarchiver.db.enums import ScriptStatus
 from webarchiver.db.models import ApexDomain, CrawlerScript, SiteAiPackage, SiteAiRecordView
 from webarchiver.db.session import Base
-from webarchiver.site_ai.gitops import approved_package_runtime_status, tag_approved_package
+from webarchiver.site_ai.gitops import snapshot_candidate_package
 from webarchiver.site_ai.production_review import run_due_production_review
 from webarchiver.site_ai.records import PRODUCTION_STAGE
 
 
-def test_llm_production_review_update_notes_refreshes_approved_runtime_tag(tmp_path, monkeypatch) -> None:
+def test_llm_production_review_update_notes_refreshes_approved_commit(tmp_path, monkeypatch) -> None:
     db = _db_session()
     try:
         repo = tmp_path / "repo"
-        package_dir = repo / "site_packages" / "example.com"
+        package_dir = repo / "site_packages" / "7"
         _init_git_repo(repo)
         _write_package_files(repo, package_dir)
-        script = CrawlerScript(script_path=str(package_dir / "scripts" / "crawler.py"), status=ScriptStatus.ACTIVE, is_active=True)
+        script = CrawlerScript(script_path=str(package_dir / "0.py"), status=ScriptStatus.ACTIVE, is_active=True)
         apex = ApexDomain(apex_hostname="example.com", status="active", route_script_id=0)
         db.add_all([script, apex])
         db.flush()
-        approved = tag_approved_package(package_path=str(package_dir), apex_hostname="example.com", package_id=7)
+        approved = snapshot_candidate_package(package_path=str(package_dir), apex_hostname="example.com", package_id=7)
         package = SiteAiPackage(
             id=7,
             apex_domain_id=apex.id,
@@ -34,8 +34,7 @@ def test_llm_production_review_update_notes_refreshes_approved_runtime_tag(tmp_p
             package_path=str(package_dir),
             package_version="test-v1",
             status="approved",
-            approved_git_tag=str(approved["approved_tag"]),
-            approved_git_commit=str(approved["approved_commit"]),
+            approved_git_commit=str(approved["commit"]),
             production_success_count=100,
             review_checkpoint_json={"action": "llm_review_due", "milestone": 100, "raw_html_included": False},
             change_plan_json={"decision": "generate", "reason": "test"},
@@ -83,8 +82,7 @@ def test_llm_production_review_update_notes_refreshes_approved_runtime_tag(tmp_p
         assert "stable article selectors" in (repo / "site_packages" / "global_notes.md").read_text(encoding="utf-8")
         history = (package_dir / "reviews" / "review_history.jsonl").read_text(encoding="utf-8")
         assert "production_review_note_update" in history
-        assert package.approved_git_tag != approved["approved_tag"]
-        assert approved_package_runtime_status(package_path=str(package_dir), approved_tag=package.approved_git_tag)["runtime_approved"] is True
+        assert package.approved_git_commit != approved["commit"]
     finally:
         db.close()
 
@@ -109,7 +107,7 @@ def _db_session():
 
 
 def _write_package_files(repo: Path, package_dir: Path) -> None:
-    for relative in ("contracts", "notes", "reviews", "scripts"):
+    for relative in ("contracts", "notes", "reviews"):
         (package_dir / relative).mkdir(parents=True, exist_ok=True)
     (repo / "site_packages").mkdir(parents=True, exist_ok=True)
     (repo / "site_packages" / "global_prompt.md").write_text("# Global prompt\n", encoding="utf-8")
@@ -118,7 +116,7 @@ def _write_package_files(repo: Path, package_dir: Path) -> None:
     (package_dir / "contracts" / "extraction_contract.json").write_text("{}\n", encoding="utf-8")
     (package_dir / "notes" / "local_notes.md").write_text("# Local notes\n", encoding="utf-8")
     (package_dir / "reviews" / "review_history.jsonl").write_text("", encoding="utf-8")
-    (package_dir / "scripts" / "crawler.py").write_text("VALUE = 1\n", encoding="utf-8")
+    (package_dir / "0.py").write_text("VALUE = 1\n", encoding="utf-8")
 
 
 def _init_git_repo(root: Path) -> None:

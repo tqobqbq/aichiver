@@ -209,7 +209,7 @@ class SiteAiCrawlerGenerationService:
         try:
             workflow = self._workflow_factory()
             storage = self._storage_factory()
-            package_path = str(site_package_dir(apex.apex_hostname))
+            package_path = str(site_package_dir(apex.id))
             tool_context = SiteAiToolContext(
                 db=db,
                 apex_domain_id=apex.id,
@@ -238,7 +238,7 @@ class SiteAiCrawlerGenerationService:
                     db,
                     apex_domain_id=apex.id,
                     apex_hostname=apex.apex_hostname,
-                    package_dir=_refusal_package_dir(apex.apex_hostname),
+                    package_dir=_refusal_package_dir(apex.id),
                     generated_spec=_dict_or_none(generation_result.get("generated_spec")),
                     refusal=_dict_or_empty(generation_result.get("refusal")),
                 )
@@ -345,7 +345,7 @@ class SiteAiCrawlerGenerationService:
         rewrite_context = _rewrite_context(package, instruction=instruction)
         workflow = self._workflow_factory()
         storage = self._storage_factory()
-        package_path = str(site_package_dir(apex.apex_hostname))
+        package_path = str(site_package_dir(apex.id))
         tool_context = SiteAiToolContext(
             db=db,
             apex_domain_id=apex.id,
@@ -375,7 +375,7 @@ class SiteAiCrawlerGenerationService:
                 db,
                 apex_domain_id=apex.id,
                 apex_hostname=apex.apex_hostname,
-                package_dir=_refusal_package_dir(apex.apex_hostname),
+                package_dir=_refusal_package_dir(apex.id),
                 generated_spec=_dict_or_none(generation_result.get("generated_spec")),
                 refusal=_dict_or_empty(generation_result.get("refusal")),
             )
@@ -767,10 +767,10 @@ def _trial_urls_from_samples(samples: list[dict[str, object]], *, limit: int) ->
     return urls
 
 
-def _refusal_package_dir(apex_hostname: str) -> Path:
+def _refusal_package_dir(apex_domain_id: int) -> Path:
     from webarchiver.site_ai.site_packages import site_package_dir
 
-    path = site_package_dir(apex_hostname)
+    path = site_package_dir(apex_domain_id)
     (path / "reviews").mkdir(parents=True, exist_ok=True)
     return path
 

@@ -37,10 +37,8 @@ from webarchiver.site_ai.records import (
     PRODUCTION_STAGE,
     STAGING_STAGE,
     record_views_from_result,
-    render_records,
     store_record_views,
 )
-from webarchiver.site_ai.runtime_guard import assert_approved_package_runtime
 from webarchiver.site_ai.runtime_assertions import (
     SiteAiAssertionError,
     assert_known_route,
@@ -286,8 +284,6 @@ class ScriptExecutionService:
         contract = load_extraction_contract(Path(package.package_path))
         trial = current_trial_run(db, package) if stage == STAGING_STAGE else None
         try:
-            if stage == PRODUCTION_STAGE:
-                assert_approved_package_runtime(package)
             selection = self._route_site_ai_package_script(db, package=package, contract=contract, url=url)
             script = selection.script
             result = self.execute_with_script(
@@ -378,7 +374,15 @@ class ScriptExecutionService:
     ) -> list[dict[str, Any]]:
         payload = dict(result.result or {})
         assert_html = payload.pop("_site_ai_assert_html", None)
+        storage_kind = str(payload.pop("_site_ai_storage_kind", "capture_artifact") or "capture_artifact")
         result.result = payload
+        if storage_kind != "capture_artifact":
+            # The script persisted its own useful data (custom_table / artifact_only),
+            # so there are no platform record_view rows to assert or store. Still exercise
+            # the package render so the trial proves the URL renders from the script's own
+            # store (render_site_package_url returns a validated, non-empty RenderResult).
+            render_site_package_url(package.package_path, url, db=db, stage=stage)
+            return []
         records = record_views_from_result(payload, url=url)
         if not records and contract.record_identity.url_to_record_cardinality != "none":
             raise SiteAiAssertionError(
@@ -400,14 +404,11 @@ class ScriptExecutionService:
             staging_run_id=staging_run_id if stage == STAGING_STAGE else "",
             script_id=script_id,
         )
-        if stage == STAGING_STAGE:
-            render = render_site_package_url(package.package_path, url, db=db, stage=STAGING_STAGE)
-        else:
-            render = render_records(
-                records,
-                record_type=contract.record_schema.record_type,
-                script_version=package.package_version,
-            )
+        # Render assert must exercise the package's routed render script for
+        # both stages, so the assertion validates exactly what review preview and
+        # user queries (render_site_ai_url) will serve. The production record_view
+        # rows were just stored and flushed above, so render_url can read them back.
+        render = render_site_package_url(package.package_path, url, db=db, stage=stage)
         for record in records:
             assert_render_contains_record(render, record, contract)
         return records
@@ -616,6 +617,18 @@ class ScriptExecutionService:
         module = self._load_script_module(script.script_path)
         return module.render_view(capture_id)
 
+    def render(self, db: Session, *, url: str) -> RenderResult:
+        """Permissive per-URL render (primary interface).
+
+        Resolves who owns the URL the same way capture does: a scripted apex
+        with an approved/autonomous package renders through that package; any
+        other URL falls back to the no-script baseline render (latest capture).
+        """
+        package = self._approved_package_for_url(db, url)
+        if package is not None:
+            return self._render_site_ai_package(db, package=package, url=url)
+        return self._render_no_script(db, url=url)
+
     def render_site_ai_url(self, db: Session, *, url: str) -> RenderResult:
         apex = self._extract_apex_domain(url)
         apex_row = (
@@ -635,15 +648,50 @@ class ScriptExecutionService:
         if package is not None and package.status not in {"approved", "autonomous"}:
             raise ScriptNotFoundError(f"Apex domain has no approved site AI package: {apex}")
         if package is not None:
-            assert_approved_package_runtime(package)
-            contract = load_extraction_contract(Path(package.package_path))
-            route = _contract_route_for_url(contract, url)
-            assert_known_route(url, route.name if route is not None else None, contract)
-            package_dir = Path(package.package_path)
-        else:
-            package_dir = package_dir_from_script_path(script.script_path)
+            return self._render_site_ai_package(db, package=package, url=url)
+        package_dir = package_dir_from_script_path(script.script_path)
         render_db = db if isinstance(db, Session) else None
         return render_site_package_url(package_dir, url, db=render_db, stage=PRODUCTION_STAGE)
+
+    def _approved_package_for_url(self, db: Session, url: str) -> SiteAiPackage | None:
+        if not isinstance(db, Session):
+            return None
+        apex = self._extract_apex_domain(url)
+        apex_row = (
+            db.query(ApexDomain)
+            .filter(ApexDomain.apex_hostname == apex, ApexDomain.is_deleted.is_(False))
+            .one_or_none()
+        )
+        if apex_row is None:
+            return None
+        route_script_id = route_script_id_for_apex(apex_row)
+        if not route_script_id:
+            return None
+        script = db.query(CrawlerScript).filter(CrawlerScript.id == route_script_id).one_or_none()
+        if script is None:
+            return None
+        package = package_for_script(db, script.id)
+        if package is not None and package.status in {"approved", "autonomous"}:
+            return package
+        return None
+
+    def _render_site_ai_package(self, db: Session, *, package: SiteAiPackage, url: str) -> RenderResult:
+        contract = load_extraction_contract(Path(package.package_path))
+        route = _contract_route_for_url(contract, url)
+        assert_known_route(url, route.name if route is not None else None, contract)
+        render_db = db if isinstance(db, Session) else None
+        return render_site_package_url(Path(package.package_path), url, db=render_db, stage=PRODUCTION_STAGE)
+
+    def _render_no_script(self, db: Session, *, url: str) -> RenderResult:
+        baseline_path = str(self._get_script_root() / "domain" / "requests_baseline.py")
+        module = self._load_script_module(baseline_path)
+        render_fn = getattr(module, "render", None)
+        if not callable(render_fn):
+            raise ScriptNotFoundError("baseline script must define render")
+        render_db = db if isinstance(db, Session) else None
+        result = render_fn(url, db=render_db, stage=PRODUCTION_STAGE)
+        return result if isinstance(result, RenderResult) else RenderResult.model_validate(result)
+
 
 def _contract_route_for_url(contract: Any, url: str) -> Any | None:
     parsed = urlparse(url)

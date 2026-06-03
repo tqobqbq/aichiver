@@ -34,7 +34,6 @@ from webarchiver.site_ai.review_assets import (
     write_global_asset,
     write_package_asset,
 )
-from webarchiver.site_ai.runtime_guard import assert_approved_package_runtime
 from webarchiver.site_ai.service import SiteAiCrawlerGenerationService
 from webarchiver.site_ai.script_generation import (
     generate_script_file,
@@ -364,7 +363,6 @@ class SiteAiReviewService:
             "approved_at": package.approved_at.isoformat() if package.approved_at else None,
             "review_note": package.review_note,
             "candidate_git_ref": package.candidate_git_ref,
-            "approved_git_tag": package.approved_git_tag,
             "approved_git_commit": package.approved_git_commit,
             "production_success_count": package.production_success_count,
             "next_review_milestone": package.next_review_milestone,
@@ -426,8 +424,6 @@ class SiteAiReviewService:
     ) -> dict[str, object]:
         if url:
             try:
-                if stage == PRODUCTION_STAGE:
-                    assert_approved_package_runtime(package)
                 rendered = render_site_package_url(package.package_path, url, db=db, stage=stage)
                 return rendered.model_dump(mode="json", exclude_none=True)
             except Exception as exc:
@@ -448,16 +444,15 @@ class SiteAiReviewService:
             .filter(
                 SiteAiPackage.apex_domain_id == package.apex_domain_id,
                 SiteAiPackage.status.in_(("approved", "autonomous", "frozen")),
-                SiteAiPackage.approved_git_tag.isnot(None),
+                SiteAiPackage.approved_git_commit.isnot(None),
                 SiteAiPackage.id != package.id,
             )
             .order_by(SiteAiPackage.approved_at.desc(), SiteAiPackage.id.desc())
             .first()
         )
-        base_ref = previous.approved_git_tag if previous is not None else package.approved_git_tag
+        base_ref = previous.approved_git_commit if previous is not None else package.approved_git_commit
         return {
             "candidate_git_ref": package.candidate_git_ref,
-            "approved_git_tag": package.approved_git_tag,
             "approved_git_commit": package.approved_git_commit,
             "diff": package_diff_summary(package_path=package.package_path, base_ref=base_ref),
         }

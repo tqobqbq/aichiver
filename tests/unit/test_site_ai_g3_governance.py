@@ -24,9 +24,9 @@ from webarchiver.site_ai.contracts import (
     SemanticPolicyContract,
     SiteAiPackageManifest,
 )
-from webarchiver.site_ai.governance import approve_candidate_package, record_human_instruction
+from webarchiver.site_ai.governance import approve_candidate_package, record_human_instruction, reject_candidate_package
 from webarchiver.site_ai.records import PRODUCTION_STAGE, STAGING_STAGE
-from webarchiver.site_ai.site_packages import _render_source
+from webarchiver.site_ai.runtime_assertions import SiteAiAssertionError
 
 
 @pytest.fixture
@@ -202,6 +202,20 @@ def test_approve_candidate_promotes_records_and_enables_production_render(db, tm
     assert "Body text for https://example.com/a" in rendered.html
 
 
+def test_render_dispatcher_routes_approved_apex_to_package_render(db, tmp_path) -> None:
+    package, _script, _router_path, crawler_path = _create_site_ai_package(db, tmp_path)
+    service = _service_for_package(crawler_path)
+    for index in range(10):
+        service.execute_url(db, f"https://example.com/a-{index}")
+    approve_candidate_package(db, package_id=package.id)
+
+    via_render = service.render(db, url="https://example.com/a-0")
+    via_site_ai = service.render_site_ai_url(db, url="https://example.com/a-0")
+
+    assert via_render.html == via_site_ai.html
+    assert "Body text for https://example.com/a-0" in via_render.html
+
+
 def test_production_execution_marks_review_milestone(db, tmp_path) -> None:
     package, _script, _router_path, crawler_path = _create_site_ai_package(db, tmp_path)
     service = _service_for_package(crawler_path)
@@ -330,13 +344,12 @@ def test_unknown_route_fails_platform_route_assert(db, tmp_path) -> None:
     assert exc.value.error_kind == "unknown_route"
 
 
-def test_trial_uses_package_render_py_for_render_assert(db, tmp_path) -> None:
+def test_trial_uses_routed_numbered_script_for_render_assert(db, tmp_path) -> None:
     package, _script, _router_path, crawler_path = _create_site_ai_package(db, tmp_path)
-    Path(package.package_path, "render.py").write_text(
+    crawler_path.write_text(
         "def render_url(url, *, db=None, stage='production'):\n"
         "    return {'html': '<main>empty package render</main>', 'record_keys': []}\n"
-        "def get_record_by_url(url, *, db=None, stage='production'):\n    return []\n"
-        "def render_record(record_key, *, db=None, stage='production'):\n    return {'html': '<main>empty</main>', 'record_keys': []}\n",
+        "def get_record_by_url(url, *, db=None, stage='production'):\n    return []\n",
         encoding="utf-8",
     )
     service = _service_for_package(crawler_path)
@@ -347,21 +360,136 @@ def test_trial_uses_package_render_py_for_render_assert(db, tmp_path) -> None:
     assert exc.value.error_kind == "render_assert_fail"
 
 
+def test_production_uses_routed_numbered_script_for_render_assert(db, tmp_path) -> None:
+    package, _script, _router_path, crawler_path = _create_site_ai_package(db, tmp_path)
+    crawler_path.write_text(
+        "def render_url(url, *, db=None, stage='production'):\n"
+        "    if stage == 'production':\n"
+        "        return {'html': '<main><dt>title</dt><dt>body</dt></main>', 'record_keys': []}\n"
+        "    body = 'Body text for ' + url\n"
+        "    return {'html': '<main><dt>title</dt><dd>Title</dd><dt>body</dt><dd>' + body + '</dd></main>', 'record_keys': [url]}\n"
+        "def get_record_by_url(url, *, db=None, stage='production'):\n    return []\n",
+        encoding="utf-8",
+    )
+    service = _service_for_package(crawler_path)
+    for index in range(10):
+        service.execute_url(db, f"https://example.com/staging-{index}")
+    approve_candidate_package(db, package_id=package.id)
+
+    with pytest.raises(SiteAiAssertionError) as exc:
+        service.execute_url(db, "https://example.com/production")
+
+    db.refresh(package)
+    apex = db.query(ApexDomain).filter(ApexDomain.id == package.apex_domain_id).one()
+    assert exc.value.failure_kind == "render_assert_fail"
+    assert package.status == "frozen"
+    assert apex.status == "paused"
+
+
+def test_failure_evidence_is_temporary_and_cleared_after_rewrite(db, tmp_path, monkeypatch) -> None:
+    package, _script, _router_path, crawler_path = _create_site_ai_package(db, tmp_path)
+    failing_service = _service_for_package(crawler_path, fail=True)
+
+    with pytest.raises(TrialExecutionError):
+        failing_service.execute_url(db, "https://example.com/bad")
+
+    db.refresh(package)
+    # 暂时落盘: evidence is persisted so a deferred rewrite can consume it, but
+    # it must never carry raw HTML.
+    assert package.status == "frozen"
+    assert package.failure_summary_json is not None
+    assert package.failure_summary_json["raw_html_included"] is False
+
+    source = tmp_path / "rewrite.py"
+    source.write_text("def capture_url(**kwargs):\n    return {'record_view': {}}\n", encoding="utf-8")
+    rewrite_script = CrawlerScript(script_path=str(source), status=ScriptStatus.TRIAL, is_active=False)
+    db.add(rewrite_script)
+    db.flush()
+    workflow = SimpleNamespace(
+        create_and_optionally_trial=lambda *args, **kwargs: {
+            "status": "trial",
+            "script_id": rewrite_script.id,
+            "script_path": str(source),
+            "generated_spec": _generated_spec_payload(decision="rewrite"),
+        }
+    )
+    monkeypatch.setattr("webarchiver.site_ai.site_packages.get_script_root", lambda: tmp_path / "scripts_root")
+    rewrite_service = SiteAiCrawlerGenerationService(workflow_factory=lambda: workflow)
+    rewrite_service._build_samples = lambda *args, **kwargs: [{"url": "https://example.com/a"}]  # type: ignore[method-assign]
+
+    rewrite_service.rewrite_frozen_package(db, package_id=package.id, instruction="fix body selector")
+
+    db.refresh(package)
+    # 用完即删: once the rewrite has consumed the evidence it is deleted.
+    assert package.status == "refused"
+    assert package.failure_summary_json is None
+
+
+def test_failure_evidence_cleared_when_frozen_package_rejected(db, tmp_path) -> None:
+    package, _script, _router_path, crawler_path = _create_site_ai_package(db, tmp_path)
+    failing_service = _service_for_package(crawler_path, fail=True)
+
+    with pytest.raises(TrialExecutionError):
+        failing_service.execute_url(db, "https://example.com/bad")
+
+    db.refresh(package)
+    assert package.failure_summary_json is not None
+
+    reject_candidate_package(db, package_id=package.id, review_note="not worth a script")
+
+    db.refresh(package)
+    assert package.status == "refused"
+    assert package.failure_summary_json is None
+
+
+def _custom_table_service_for_package(crawler_path: Path) -> ScriptExecutionService:
+    def load_module(path: str):
+        if path.endswith("router.py"):
+            return SimpleNamespace(route_url=lambda _url: str(crawler_path))
+
+        def capture_url(*, script_id: int, url: str):
+            return {
+                "capture_kind": "get",
+                "capture_id": 100,
+                "_site_ai_storage_kind": "custom_table",
+                "_site_ai_assert_html": "<main><article><h1>Title</h1></article></main>",
+            }
+
+        return SimpleNamespace(capture_url=capture_url, __file__=str(crawler_path))
+
+    return ScriptExecutionService(load_script_module_fn=load_module, production_review_runner=lambda _db, _package: None)
+
+
+def test_custom_table_storage_skips_record_view_and_still_trials(db, tmp_path) -> None:
+    package, _script, _router_path, crawler_path = _create_site_ai_package(db, tmp_path)
+    service = _custom_table_service_for_package(crawler_path)
+
+    for index in range(10):
+        service.execute_url(db, f"https://example.com/c-{index}")
+
+    db.refresh(package)
+    assert package.status == "candidate"
+    # The script self-stored via its custom table, so no platform record_view rows exist.
+    assert db.query(SiteAiRecordView).filter(SiteAiRecordView.is_deleted.is_(False)).count() == 0
+
+
 def _create_site_ai_package(db, tmp_path: Path) -> tuple[SiteAiPackage, CrawlerScript, Path, Path]:
     _init_git_repo(tmp_path)
     apex = ApexDomain(apex_hostname="example.com", status="active", route_script_id=0)
     db.add(apex)
     db.flush()
-    package_dir = tmp_path / "site_packages" / "example.com"
+    package_dir = tmp_path / "site_packages" / str(apex.id)
     package_dir.mkdir(parents=True)
     (package_dir / "contracts").mkdir()
-    (package_dir / "scripts").mkdir()
     router_path = package_dir / "router.py"
-    crawler_path = package_dir / "scripts" / "crawler.py"
-    render_path = package_dir / "render.py"
-    router_path.write_text("VALUE = 1\n", encoding="utf-8")
-    crawler_path.write_text("VALUE = 1\n", encoding="utf-8")
-    render_path.write_text(_render_source(), encoding="utf-8")
+    crawler_path = package_dir / "0.py"
+    router_path.write_text(
+        "from pathlib import Path\n\n"
+        "def route_url(url: str) -> str:\n"
+        "    return str(Path(__file__).resolve().parent / '0.py')\n",
+        encoding="utf-8",
+    )
+    crawler_path.write_text(_site_script_source(), encoding="utf-8")
     manifest = SiteAiPackageManifest(
         apex_hostname="example.com",
         apex_domain_id=apex.id,
@@ -418,7 +546,7 @@ def _generated_spec_payload(*, decision: str = "generate") -> dict[str, object]:
                     "url_patterns": ["*"],
                     "page_type": "article",
                     "extraction_target": "article",
-                    "extractor": "scripts/crawler.py",
+                    "extractor": "0.py",
                 }
             ]
         },
@@ -453,8 +581,8 @@ def _generated_spec_payload(*, decision: str = "generate") -> dict[str, object]:
             },
             "migration_policy": {"production_data_action": "none", "recrawl_needed": decision == "rewrite"},
             "assert_policy": {"new_asserts": ["route", "record", "render"], "failure_freeze_scope": "apex"},
-            "render_impact": "Render record_view through package render.py.",
-            "rollback_plan": "Reject candidate or restore previous approved tag.",
+            "render_impact": "Render record_view through the routed numbered script.",
+            "rollback_plan": "Reject candidate or route back to the previous numbered script.",
         },
     }
 
@@ -474,7 +602,7 @@ def _git(root: Path, *args: str) -> None:
 
 def _contract(*, url_patterns: list[str] | None = None) -> ExtractionContract:
     return ExtractionContract(
-        routes=[ContractRoute(name="article", url_patterns=url_patterns or ["*"], page_shape="article", extractor="scripts/crawler.py", renderer="templates/record.html")],
+        routes=[ContractRoute(name="article", url_patterns=url_patterns or ["*"], page_shape="article", extractor="0.py", renderer="templates/record.html")],
         record_schema=RecordSchemaContract(record_type="article", required_fields=["source_url", "title", "body"], key_fields=["source_url"]),
         semantic_policy=SemanticPolicyContract(useful_data=["full body text"]),
         html_structure_asserts=HtmlStructureAsserts(
@@ -504,4 +632,20 @@ def _service_for_package(crawler_path: Path, *, fail: bool = False) -> ScriptExe
 
         return SimpleNamespace(capture_url=capture_url, __file__=str(crawler_path))
 
-    return ScriptExecutionService(load_script_module_fn=load_module)
+    return ScriptExecutionService(load_script_module_fn=load_module, production_review_runner=lambda _db, _package: None)
+
+
+def _site_script_source() -> str:
+    return (
+        "from __future__ import annotations\n\n"
+        "from pathlib import Path as _Path\n\n"
+        "from scripts.system.site_script_base import SiteScript\n\n\n"
+        "class TestSiteScript(SiteScript):\n"
+        "    package_dir = str(_Path(__file__).resolve().parent)\n"
+        "    script_provenance_path = str(_Path(__file__).resolve())\n\n"
+        "    def capture_transport(self, url):\n"
+        "        raise NotImplementedError\n\n\n"
+        "_SCRIPT = TestSiteScript()\n"
+        "render_url = _SCRIPT.render_url\n"
+        "get_record_by_url = _SCRIPT.get_record_by_url\n"
+    )
