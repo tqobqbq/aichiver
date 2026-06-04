@@ -90,11 +90,11 @@
 **意图**：提取与归纳**同一引擎**——归纳=多页对齐找模板，提取=单页对模板锚点匹配。
 
 **实现方案（已定：token 锚点匹配为主）**
-- **token 锚点匹配为主路**：把新页 token 流匹配模板里的**固定字面锚点**，取锚点之间洞里的值。锚点 = 模板中**长而独特的固定字面串**；遇到意外结构失步时，靠下一个锚点重同步。
-- **兜底**：树 `_resolve`（带 `:nth-of-type`，复用 `assert_page` 的 `extracted` 副产品）作健壮回退 / drift 信号。模板每洞**同时携带** token 锚点上下文与 `:nth-of-type` 地址（解析模板一次即可派生两者）。
+- **token 锚点匹配为主路**：把新页 token 流匹配模板里的**固定字面锚点**，取锚点之间洞里的值。锚点 = 模板中**长而独特的固定字面串**。
+- **兜底 = 锚点重同步（resync）**：某固定锚点在页面中找不到时，跳到**下一个能找到的锚点**重新同步，其间的洞标为缺失（而非吞掉后文）。这取代了早期设想的”树 `_resolve` 兜底”——浅层树已退役，resync 更贴合 token 引擎。
 - noise 槽**不抽**（精度/召回收益）。
 - 取数路径：默认纯 HTTP fetch；失步/大量洞缺失（数据缺失=JS 渲染）→ 升级 Playwright（§11）。
-- **失步风险（诚实）**：token 锚点对“页面中段插入意外结构”敏感，依赖固定字面够独特；不够独特的页型可切到树 `_resolve` 兜底。
+- **失步风险（诚实）**：token 锚点对”页面中段插入意外结构”敏感，依赖固定字面够独特；resync 缓解，仍以归纳期评审 + drift 报告兜底。
 
 ---
 
@@ -122,7 +122,7 @@
 - 任一历史页 = `render(该页型模板, 该页 record)`。
 - 长尾对不齐模板的页：退化为**每页结构化存**（单棵 token 模板，不去重），仍不存 raw；低置信不上线。
 - **数据型式自定义 + 自定义表**：现有 `ensure_custom_table` + `StoragePolicy` 已支持。新方案让**树的 useful field_name + 类型驱动建表**（field_name→列；类型由 LLM 标或推断）。嵌套/迭代器 → 子表（FK）或 JSON 列。
-- **存储策略完全由 LLM 决定（已定）**：**append vs upsert、一页一条 vs 一页多条、是否需要身份键（key_fields）/ UNIQUE、保留/压缩**——都由 LLM 在生成包时按站点/页型选，落进 `StoragePolicy`。一页一条 → URL 即身份（无 key_fields）；一页多条（列表/迭代器抽多条）→ LLM 声明页内键。`extraction_spec` 退役，useful field_name 即 schema。
+- **存储策略完全由 LLM 决定（已定）**：**append vs upsert、一页一条 vs 一页多条、是否需要身份键（key_fields）/ UNIQUE、保留/压缩**——都由 LLM 在生成包时按站点/页型选，落进 `StoragePolicy`。一页一条 → URL 即身份（无 key_fields）；一页多条（列表/迭代器抽多条）→ LLM 声明页内键。useful field_name 即 record schema（与既有 `extraction_spec` 并存，后者为后续清理项）。
 
 ---
 
@@ -205,7 +205,7 @@
 - **FIXED 字节保真**：token diff on raw HTML 使 FIXED 公共段=原始字节，**恒定内联 chrome（svg/style/head）逐字保留，无需白名单**。整页仍非 wire-byte，但被去的只有 **noise（故意）+ 易变垃圾（故意）+ 未归档的外部资产 + JS 行为**——**没有“内联 chrome 丢失”这一项**。
 - **完整性相对样本**（承 induction spec §7）：样本没出现的形态推不出 → 显式 OPTIONAL/低置信，不静默漏。
 - **硬删不可逆**（§10.2）：无 raw 下 LLM 误标 noise = 永久丢失；以归纳期评审 diff 为闸。
-- **提取失步风险**（§4）：token 锚点靠固定字面重同步；锚点不够独特时切树 `_resolve` 兜底。
+- **提取失步风险**（§4）：token 锚点靠固定字面重同步——锚点找不到则 **resync 到下一个能找到的锚点**；归纳期评审 + drift 报告兜底。
 
 ---
 
@@ -219,7 +219,7 @@
 | 归属/易变 | 跨页测定归属 + 易变判别器；`_classify` 的 hashy 过滤扩到 id/data-*（§3.6） |
 | 节点内容 | 归纳期**保留文本/属性**（现仅留 stats，内容被丢）；FIXED 常量文本必留（渲染脚手架） |
 | 模板产出 | 新增 `compile_template(tree) -> template.hbs` + sidecar `template.tree.json`（每洞带 field_name + token 锚点 + 地址）（§2） |
-| 提取 | **token 锚点匹配为主**（与 §3 同引擎）；树 `_resolve`（复用 `assert_page` 的 `extracted`）兜底（§4） |
+| 提取 | **token 锚点匹配 + resync 兜底**（与 §3 同引擎，`extract.py`）；`assert_page` 同走 extract（§4） |
 | 渲染 | `render_tree`/Handlebars 取代 `render_records` 通用平铺；无树回退（§5） |
 | 内嵌数据 | handler 注册表 + JSON 树对齐（§8） |
 | 存储 | template.hbs + sidecar + record；custom tables via `ensure_custom_table`；**无 raw**；**存储策略由 LLM 决定**（append/upsert/一页一·多条/key_fields/保留）（§6） |
@@ -242,6 +242,31 @@
 7. **外部资产** → **全部可抓**，具体抓哪些由 N.py 的**发现 url 函数**决定（主线二）（§7/§11）。
 
 > 仍开放（实现期再定的工程细节，非方向性）：token 锚点的“独特度”阈值与失步重同步策略；易变判别器的具体熵/字符集规则；LLM 存储策略的声明 schema 形态。
+
+---
+
+## 15. 实现状态（2026-06-04 已落地）
+
+引擎与包级集成已实现，全量 `make test` 绿。模块映射：
+
+| 模块 | 职责 | § |
+|---|---|---|
+| `template_tree/lex.py` | 字节保真 token 化（不丢标签） | §3/§7 |
+| `template_tree/induce.py` | token diff + N 路归并 + 迭代器/可选 + 归属 | §3 |
+| `template_tree/model.py` | Template/Hole；to_hbs / sidecar / to_dict·from_dict / prune | §2/§6/§10.2 |
+| `template_tree/extract.py` | 锚点切分 + resync + 内嵌 JSON 折叠 | §4/§8 |
+| `template_tree/render.py` | 填洞 + sanitize | §5/§10.3 |
+| `template_tree/derive.py` | 派生 + 合一校验 + 失败处置策略 | §9 |
+| `template_tree/embedded.py` | 可追加内嵌数据注册表 + JSON 对齐 | §8 |
+| `template_tree/safety.py` | sanitize + 易变判别器 | §10.3/§3.6 |
+| `template_tree/labels.py` | apply_labels：消费 LLM 决策（改名/删噪/派生/content_kind） | §8/§9/§10 |
+| `template_tree/store.py` | 内容寻址 dedup（content_key / ContentStore） | §13 |
+| `template_tree/assertions.py` | 逐字段 drift | §4 |
+| `template_tree/tool.py` | LLM 数据前置视图 + extract/render/compile 工具 | §2/§5 |
+| `site_ai/discovery.py` + `SiteScript.discover_urls/receive_url` + 模板绑定 | 发现/接收 url + content-type 分叉 | §11 |
+| `site_packages._persist_render_template` + `SiteScript._render_rows/_wrapper_template` | 持久化 `contracts/template.json` + render_url 切 wrapper（无模板回退） | §5/§6 |
+
+**边界（LLM/网络/跨子系统，按约定不入单测；机制均已就绪、留接线）**：实际 LLM 打标推理（`apply_labels` 消费其输出）；frontier 调度内部（主线二既有）；把 `ContentStore` 接到既有 xxh3 制品后端做跨包去重；`extraction_spec` 物理删除（field_name schema 已并存）。
 
 ---
 

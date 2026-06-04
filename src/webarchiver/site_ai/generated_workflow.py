@@ -367,14 +367,13 @@ def _samples_with_summaries(samples: list[dict], sample_summaries: list[dict]) -
 
 
 def _template_structure(samples: list[dict]) -> dict | None:
-    """Induce the cross-page template tree once as the authoritative structure evidence.
+    """Induce the cross-page wrapper template once as the authoritative structure evidence.
 
-    Replaces the former per-page DOM fingerprint: the LLM receives one compact
-    annotated tree (FIXED skeleton + VARIANT/ITERATOR data slots with envelopes)
-    and only labels each slot useful vs noise.
+    The LLM labels each field useful vs noise and names it; ``full_tree`` also carries
+    the renderable artifact (``template``) + ``hbs`` so the package can render from it (§5/§6).
     """
     try:
-        result = induce_page_template(samples)
+        result = induce_page_template(samples, full_tree=True)
     except Exception:
         return None
     return result if result.get("status") == "ok" else None

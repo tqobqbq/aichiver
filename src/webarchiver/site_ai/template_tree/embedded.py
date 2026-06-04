@@ -60,6 +60,16 @@ def parse(tok: Tok, body: str) -> tuple[str, object] | None:
     return (h.name, obj) if obj is not None else None
 
 
+def parse_named(name: str, body: str) -> object | None:
+    h = next((h for h in HANDLERS if h.name == name), None)
+    return h.parse(body) if h else None
+
+
+def flatten(obj) -> list[tuple[str, object]]:
+    """Leaf (json-path, value) pairs — the embedded data fields folded into a record."""
+    return list(_flatten(obj))
+
+
 def align(objs: list[object]) -> dict:
     """JSON analog of the HTML diff: which leaf paths vary (data) vs are constant."""
     leaves = [dict(_flatten(o)) for o in objs]

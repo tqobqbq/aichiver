@@ -48,6 +48,20 @@ def validate(hole, record: dict, observed: str, *, mode: str = "exact") -> bool:
     return matches(resolve(hole, record), observed, mode=mode)
 
 
+_POLICIES = ("hard_fail", "fallback_store", "warn", "re_derive")
+
+
+def enforce(hole, record: dict, observed: str, *, mode: str = "exact", policy: str = "hard_fail") -> str:
+    """Validate a derived field; on mismatch return the §9 action for the chosen policy.
+
+    Returns ``"ok"`` when it holds, else one of hard_fail | fallback_store | warn | re_derive.
+    The criterion (mode) and the policy are the LLM/spec's call (§9).
+    """
+    if validate(hole, record, observed, mode=mode):
+        return "ok"
+    return policy if policy in _POLICIES else "hard_fail"
+
+
 def _norm(s: str) -> str:
     return " ".join(str(s).split()).casefold()
 

@@ -23,6 +23,7 @@ class Hole:
     samples: tuple[str, ...] = ()                # provenance only — NEVER rendered as data
     derived_from: tuple[str, ...] = ()           # §9: if set, value computed not stored
     derive_fn: str | None = None
+    embedded: str | None = None                  # §8: handler name if this hole is script-embedded data
 
     @property
     def stored(self) -> bool:
@@ -98,6 +99,57 @@ class Template:
             "url_patterns": list(self.url_patterns),
             "fields": [_hole_schema(h) for h in self.holes()],
         }
+
+    # --- persistence: the renderable artifact (§6) -----------------------
+    def to_dict(self) -> dict:
+        return {
+            "page_type": self.page_type,
+            "sample_count": self.sample_count,
+            "confidence": round(self.confidence, 3),
+            "url_patterns": list(self.url_patterns),
+            "parts": [p if isinstance(p, str) else _hole_to_dict(p) for p in self.parts],
+        }
+
+    @staticmethod
+    def from_dict(d: dict) -> "Template":
+        return Template(
+            parts=[p if isinstance(p, str) else _hole_from_dict(p) for p in d.get("parts", [])],
+            page_type=d.get("page_type", "type-0"),
+            sample_count=int(d.get("sample_count", 0)),
+            confidence=float(d.get("confidence", 0.0)),
+            url_patterns=tuple(d.get("url_patterns", ())),
+        )
+
+
+def _hole_to_dict(h: Hole) -> dict:
+    out: dict = {"hole": {"field": h.field, "kind": h.kind, "content_kind": h.content_kind,
+                          "presence": round(h.presence, 3)}}
+    inner = out["hole"]
+    if h.derived_from:
+        inner["derived_from"] = list(h.derived_from)
+        inner["derive_fn"] = h.derive_fn
+    if h.embedded:
+        inner["embedded"] = h.embedded
+    if h.count is not None:
+        inner["count"] = list(h.count)
+    if h.item is not None:
+        inner["item"] = h.item.to_dict()
+    if h.body is not None:
+        inner["body"] = h.body.to_dict()
+    return out
+
+
+def _hole_from_dict(d: dict) -> Hole:
+    h = d["hole"]
+    return Hole(
+        field=h["field"], kind=h.get("kind", "var"), content_kind=h.get("content_kind", "atomic"),
+        presence=float(h.get("presence", 1.0)),
+        derived_from=tuple(h.get("derived_from", ())), derive_fn=h.get("derive_fn"),
+        embedded=h.get("embedded"),
+        count=tuple(h["count"]) if h.get("count") else None,
+        item=Template.from_dict(h["item"]) if h.get("item") else None,
+        body=Template.from_dict(h["body"]) if h.get("body") else None,
+    )
 
 
 def _hole_schema(h: Hole) -> dict:

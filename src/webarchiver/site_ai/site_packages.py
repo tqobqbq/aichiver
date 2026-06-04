@@ -138,6 +138,7 @@ def materialize_site_package(
     _write_json(package_dir / "change_plan.json", change_plan_payload)
     if isinstance(template_structure, dict) and template_structure:
         _write_json(package_dir / "contracts" / "template_tree.json", template_structure)
+        _persist_render_template(package_dir, template_structure)
     _append_change_log(package_dir, plan)
     _ensure_text(package_dir / QUALITY_CASES_PATH, "")
     _write_text(package_dir / "router.py", _router_source(_route_file_ids(contract)))
@@ -483,6 +484,20 @@ def _route_required_selectors(route: dict[str, Any]) -> list[str]:
 def _write_json(path: Path, payload: dict[str, object]) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(json.dumps(payload, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+
+
+def _persist_render_template(package_dir: Path, template_structure: dict) -> None:
+    """Persist the primary page-type's renderable wrapper artifact (§5/§6).
+
+    Written as ``contracts/template.json``; the package's render_url loads it to
+    fill holes from each record (falling back to the generic dump when absent).
+    """
+    templates = template_structure.get("templates")
+    if not isinstance(templates, list) or not templates:
+        return
+    artifact = templates[0].get("template") if isinstance(templates[0], dict) else None
+    if isinstance(artifact, dict) and artifact.get("parts"):
+        _write_json(package_dir / "contracts" / "template.json", artifact)
 
 
 def _read_json(path: Path) -> dict[str, object]:

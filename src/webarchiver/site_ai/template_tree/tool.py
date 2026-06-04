@@ -51,6 +51,17 @@ def render_record(samples: list[dict], html: str) -> dict:
     return {"status": "ok", "html": render(t, extract(t, html))}
 
 
+def compile_template_artifact(samples: list[dict]) -> dict | None:
+    """The persistable renderable artifact (parts) for the primary page-type (§6)."""
+    templates = induce(samples)
+    return templates[0].to_dict() if templates else None
+
+
+def render_from_artifact(template_artifact: dict, record: dict) -> str:
+    """Render a stored template artifact against a record (runtime render, §5)."""
+    return render(Template.from_dict(template_artifact), record or {})
+
+
 def _compact(t: Template, *, full_tree: bool) -> dict:
     view: dict = {
         "page_type": t.page_type,
@@ -64,6 +75,7 @@ def _compact(t: Template, *, full_tree: bool) -> dict:
     if full_tree:
         view["hbs"] = t.to_hbs()
         view["sidecar"] = t.sidecar()
+        view["template"] = t.to_dict()       # renderable artifact for package persistence (§6)
     return view
 
 

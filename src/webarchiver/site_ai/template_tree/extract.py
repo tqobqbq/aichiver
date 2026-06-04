@@ -1,13 +1,15 @@
 """Extract a record from a page by anchor-splitting on the template literals (§4).
 
 Backward reading of the one artifact: the FIXED literals are anchors; whatever
-sits between consecutive anchors is a hole's value. Iterators re-split their
-block by the item's own anchors; optionals are present iff their lead anchor is
-found. Token-native, no DOM, no regex group-name clashes.
+sits between consecutive anchors is a hole's value. A missing anchor resyncs on
+the next findable one (so an absent optional doesn't derail the rest). Iterators
+re-split their block by the item's own anchors; optionals are present iff their
+lead anchor is found. Token-native, no DOM, no regex group-name clashes.
 """
 
 from __future__ import annotations
 
+from webarchiver.site_ai.template_tree import embedded
 from webarchiver.site_ai.template_tree.model import Template
 
 
@@ -18,22 +20,13 @@ def extract(template: Template, html: str) -> dict:
 
 def _extract(parts: list, text: str, pos: int) -> tuple[dict, int]:
     record: dict = {}
-    i = 0
-    while i < len(parts):
-        p = parts[i]
+    for i, p in enumerate(parts):
         if isinstance(p, str):
             idx = text.find(p, pos)
-            if idx == -1:
-                return record, pos          # anchor missing → stop (caller treats as drift/absent)
-            pos = idx + len(p)
-            i += 1
+            if idx != -1:                       # missing anchor → skip, resync on a later one
+                pos = idx + len(p)
             continue
-        nxt = _next_literal(parts, i + 1)
-        if nxt:
-            end = text.find(nxt, pos)
-            end = len(text) if end == -1 else end
-        else:
-            end = len(text)
+        end = _next_anchor(parts, i + 1, text, pos)
         chunk = text[pos:end]
         if p.kind == "iter":
             record[p.field] = _items(p.item, chunk)
@@ -46,10 +39,14 @@ def _extract(parts: list, text: str, pos: int) -> tuple[dict, int]:
                 record[p.field] = None
         elif p.content_kind == "rich_html":
             record[p.field] = chunk
+            if p.embedded:                       # §8: fold embedded JSON data into the record
+                obj = embedded.parse_named(p.embedded, chunk)
+                if obj is not None:
+                    for path, val in embedded.flatten(obj):
+                        record[f"{p.field}.{path}"] = val
         else:
             record[p.field] = chunk.strip()
         pos = end
-        i += 1
     return record, pos
 
 
@@ -69,12 +66,15 @@ def _items(item: Template, block: str) -> list[dict]:
     return out
 
 
-def _next_literal(parts: list, i: int) -> str | None:
-    for p in parts[i:]:
+def _next_anchor(parts: list, start: int, text: str, pos: int) -> int:
+    """Index of the first subsequent literal that is actually present (resync point)."""
+    for p in parts[start:]:
         if isinstance(p, str) and p:
-            return p
-    return None
+            idx = text.find(p, pos)
+            if idx != -1:
+                return idx
+    return len(text)
 
 
 def _first_literal(parts: list) -> str | None:
-    return _next_literal(parts, 0)
+    return next((p for p in parts if isinstance(p, str) and p), None)

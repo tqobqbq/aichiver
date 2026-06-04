@@ -18,6 +18,7 @@ from urllib.parse import urlparse
 from webarchiver.site_ai.template_tree import embedded
 from webarchiver.site_ai.template_tree.lex import Tok, tokenize
 from webarchiver.site_ai.template_tree.model import Hole, Template
+from webarchiver.site_ai.template_tree.safety import is_volatile
 
 _ITER_MIN = 3          # a unit repeating >= this many times (in any page) is an iterator
 _CLUSTER_JACCARD = 0.7
@@ -291,9 +292,10 @@ def _to_parts(slots: list[_Slot], total: int, namer: _Namer) -> list:
                 lit.append(tok.raw)
             else:
                 flush()
-                rich = bool(stack) and stack[-1].name == "script" and embedded.match(stack[-1]) is not None
+                eh = embedded.match(stack[-1]) if stack and stack[-1].name == "script" else None
                 parts.append(Hole(field=namer.name(ctx()), kind="var",
-                                  content_kind="rich_html" if rich else "atomic",
+                                  content_kind="rich_html" if eh else "atomic",
+                                  embedded=eh.name if eh else None,
                                   samples=tuple(r.strip() for r in s.raws[:3])))
         else:
             lit.append(tok.raw)
@@ -304,34 +306,43 @@ def _to_parts(slots: list[_Slot], total: int, namer: _Namer) -> list:
 
 def _emit_tag(tok: Tok, attrsets: list[tuple], lit: list[str], parts: list, namer: _Namer, flush) -> None:
     """A FIXED tag is emitted verbatim; a tag with a varying attr becomes literal
-    fragments around attr holes (so href/src/state-class variation is a hole)."""
-    varying = _varying_attrs(attrsets)
-    if not varying:
-        lit.append(tok.raw)
+    fragments around attr holes; a per-page-random attr (nonce/csrf) is dropped."""
+    disp = _attr_disposition(attrsets)
+    if not any(d in ("hole", "drop") for d in disp.values()):
+        lit.append(tok.raw)                      # byte-faithful: nothing varies
         return
     base = tok.classes[-1] if tok.classes else tok.name
     lit.append(f"<{tok.name}")
     for name, value in tok.attrs:
-        if name in varying:
+        d = disp.get(name, "fixed")
+        if d == "drop":
+            continue
+        if d == "hole":
             lit.append(f' {name}="')
             flush()
-            parts.append(Hole(field=namer.name(f"{base}_{name}"), kind="var", samples=()))
+            vals = [dict(a).get(name) for a in attrsets if name in dict(a)]
+            parts.append(Hole(field=namer.name(f"{base}_{name}"), kind="var",
+                              samples=tuple(v for v in vals if v)[:3]))
             lit.append('"')
         else:
             lit.append(f' {name}="{value}"' if value else f" {name}")
     lit.append("/>" if tok.kind == "void" else ">")
 
 
-def _varying_attrs(attrsets: list[tuple]) -> set[str]:
+def _attr_disposition(attrsets: list[tuple]) -> dict[str, str]:
+    """Per attribute across pages: 'fixed' (constant) | 'hole' (data) | 'drop' (volatile)."""
     if len(attrsets) <= 1:
-        return set()
-    keys = {k for a in attrsets for k, _ in a}
-    out = set()
-    for k in keys:
-        vals = {dict(a).get(k) for a in attrsets}
-        if len(vals) > 1:
-            out.add(k)
-    return out
+        return {}
+    disp: dict[str, str] = {}
+    for k in {k for a in attrsets for k, _ in a}:
+        vals = [dict(a)[k] for a in attrsets if k in dict(a)]
+        if len(set(vals)) <= 1 and len(vals) == len(attrsets):
+            disp[k] = "fixed"
+        elif is_volatile(vals):
+            disp[k] = "drop"
+        else:
+            disp[k] = "hole"
+    return disp
 
 
 def _confidence(slots: list[_Slot], total: int) -> float:

@@ -11,6 +11,7 @@ from html import escape
 
 from webarchiver.site_ai.template_tree.derive import resolve
 from webarchiver.site_ai.template_tree.model import Template
+from webarchiver.site_ai.template_tree.safety import sanitize
 
 
 def render(template: Template, record: dict) -> str:
@@ -32,5 +33,5 @@ def _render(template: Template, record: dict) -> str:
                 out.append(_render(p.body, sub if isinstance(sub, dict) else record))
         else:
             value = resolve(p, record)
-            out.append(value if p.content_kind == "rich_html" else escape(str(value)))
+            out.append(sanitize(value) if p.content_kind == "rich_html" else escape(str(value)))
     return "".join(out)

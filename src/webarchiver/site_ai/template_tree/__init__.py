@@ -13,6 +13,7 @@ from webarchiver.site_ai.template_tree.assertions import (
 )
 from webarchiver.site_ai.template_tree.extract import extract
 from webarchiver.site_ai.template_tree.induce import induce
+from webarchiver.site_ai.template_tree.labels import apply_labels
 from webarchiver.site_ai.template_tree.lex import Tok, tokenize
 from webarchiver.site_ai.template_tree.model import Hole, Template
 from webarchiver.site_ai.template_tree.render import render
@@ -23,6 +24,7 @@ __all__ = [
     "Tok",
     "extract",
     "render",
+    "apply_labels",
     "assert_page",
     "AssertResult",
     "DriftItem",

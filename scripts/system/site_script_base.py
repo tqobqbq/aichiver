@@ -112,6 +112,18 @@ class SiteScript(BaselineCrawlerScript):
     def get_record_by_url(self, url: str, *, db=None, stage: str = "production") -> list[dict]:
         return self._with_db(db, lambda session: [self._record_summary(row) for row in self._query_url(session, url, stage=stage)])
 
+    def discover_urls(self, html: str, base_url: str = "") -> list[str]:
+        """Outlinks + asset URLs found in a fetched page (§11 发现 url 函数)."""
+        from webarchiver.site_ai.discovery import discover_urls as _discover
+
+        return _discover(html, base_url)
+
+    def receive_url(self, url: str, *, apex: str | None = None, seen=None) -> dict:
+        """Disposition for an incoming URL: scope + single owner + content fork (§11)."""
+        from webarchiver.site_ai.discovery import receive
+
+        return receive(url, apex=apex, seen=seen)
+
     # --- internals -------------------------------------------------------
 
     def _manifest(self):
@@ -141,11 +153,40 @@ class SiteScript(BaselineCrawlerScript):
         manifest = self._manifest()
         records = [dict(row.record_json or {}) for row in rows]
         record_type = rows[0].record_type if rows else None
+        template = self._wrapper_template()
+        if template is not None and records:
+            from webarchiver.site_ai.template_tree.render import render
+
+            return {
+                "html": "".join(render(template, rec) for rec in records),
+                "record_keys": [str(r.get("record_key") or r.get("source_url") or "") for r in records],
+                "record_type": record_type,
+                "script_version": getattr(manifest, "package_version", None),
+                "template_version": "template.hbs",
+                "warnings": [],
+            }
         return render_records(
             records,
             record_type=record_type,
             script_version=getattr(manifest, "package_version", None),
         )
+
+    def _wrapper_template(self):
+        """Load the persisted wrapper template (§5/§6); None → fall back to render_records."""
+        if not self.package_dir:
+            return None
+        import json
+        from pathlib import Path
+
+        path = Path(self.package_dir) / "contracts" / "template.json"
+        if not path.exists():
+            return None
+        try:
+            from webarchiver.site_ai.template_tree.model import Template
+
+            return Template.from_dict(json.loads(path.read_text(encoding="utf-8")))
+        except Exception:
+            return None
 
     def _record_summary(self, row) -> dict:
         record = dict(row.record_json or {})
