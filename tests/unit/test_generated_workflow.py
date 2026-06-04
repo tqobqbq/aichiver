@@ -343,7 +343,7 @@ def test_generated_workflow_summarizes_samples_before_profile_and_returns_eviden
     assert result["lineage"] == {"model": "gpt-5.5", "provider_id": "codex_local"}
 
 
-def test_generated_workflow_adds_site_structure_to_html_samples_before_model_calls() -> None:
+def test_generated_workflow_injects_induced_template_structure_into_profile() -> None:
     db = MagicMock()
     provider = MagicMock()
     provider.evaluate.return_value = {
@@ -374,23 +374,32 @@ def test_generated_workflow_adds_site_structure_to_html_samples_before_model_cal
         generate_script_fn=generate_script_fn,
         register_generated_script_fn=MagicMock(return_value=script),
     )
-    html = """
-    <article class="post"><h1>Launch</h1></article>
-    <article class="post"><h1>Follow-up</h1></article>
-    <a rel="next" href="/page/2">Next</a>
-    """
+
+    def thread(idx: int) -> str:
+        posts = "".join(
+            f'<article class="post"><h1>Post {idx}-{j} title</h1><p>body {idx}-{j} text long enough</p></article>'
+            for j in range(3)
+        )
+        return f'<html><body><nav><a href="/">Home</a></nav><main>{posts}</main><footer>(c) Example</footer></body></html>'
+
+    samples = [{"url": f"https://example.com/thread/{i}", "html": thread(i)} for i in range(4)]
 
     result = workflow.create_and_optionally_trial(
         db,
-        samples=[{"url": "https://example.com/thread/1", "html": html}],
-        trial_urls=["https://example.com/thread/1"],
+        samples=samples,
+        trial_urls=[s["url"] for s in samples],
     )
 
+    # the induced cross-page template tree is injected into the profile the model sees
+    template_structure = result["profile"]["template_structure"]
+    assert template_structure["status"] == "ok"
+    template = template_structure["templates"][0]
+    assert template["fields"]  # differential data was found
+    assert template["shippable"] is True
+
+    # the former per-page DOM fingerprint is gone from the model samples
     model_samples = analyze_domain_fn.call_args.args[1]
-    site_structure = model_samples[0]["site_structure"]
-    assert site_structure["dom"]["tag_counts"]["article"] == 2
-    assert site_structure["repeated_blocks"] == [{"selector_hint": ".post", "count": 2}]
-    assert site_structure["pagination"]["has_next_link"] is True
+    assert "site_structure" not in model_samples[0]
     generate_script_fn.assert_called_once_with(provider, result["profile"], model_samples)
 
 

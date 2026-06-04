@@ -25,6 +25,7 @@ from webarchiver.site_ai.contracts import (
 )
 from webarchiver.site_ai.governance import create_staging_package
 from webarchiver.site_ai.review_assets import GLOBAL_ASSETS
+from webarchiver.site_ai.template_tree.tool import page_required_selectors as template_tree_page_required_selectors
 
 
 SITE_PACKAGES_DIRNAME = "site_packages"
@@ -82,6 +83,7 @@ def materialize_site_package(
     apex_domain_id: int | None = None,
     generated_spec: object | None = None,
     change_plan: object | None = None,
+    template_structure: dict | None = None,
     root: Path | None = None,
 ) -> dict[str, object]:
     script = db.query(CrawlerScript).filter(CrawlerScript.id == script_id).one_or_none()
@@ -104,6 +106,7 @@ def materialize_site_package(
         spec_payload,
         apex_hostname=apex_hostname,
         fallback_script_path=str(PRIMARY_SCRIPT_PATH),
+        template_structure=template_structure,
     )
     contract = _numbered_contract(contract)
     route_script_paths = _route_script_paths(contract)
@@ -133,6 +136,8 @@ def materialize_site_package(
     change_plan_payload = plan.model_dump(mode="json", exclude_none=True)
     _write_json(package_dir / CONTRACT_PATH, contract_payload)
     _write_json(package_dir / "change_plan.json", change_plan_payload)
+    if isinstance(template_structure, dict) and template_structure:
+        _write_json(package_dir / "contracts" / "template_tree.json", template_structure)
     _append_change_log(package_dir, plan)
     _ensure_text(package_dir / QUALITY_CASES_PATH, "")
     _write_text(package_dir / "router.py", _router_source(_route_file_ids(contract)))
@@ -242,6 +247,7 @@ def _contract_from_generated_spec(
     *,
     apex_hostname: str,
     fallback_script_path: str,
+    template_structure: dict | None = None,
 ) -> ExtractionContract:
     if not spec_payload:
         return _fallback_contract(apex_hostname=apex_hostname, script_path=fallback_script_path)
@@ -308,7 +314,9 @@ def _contract_from_generated_spec(
             noise_even_if_variable=[str(item) for item in noise or []],
             llm_decides_borderline_cases=True,
         ),
-        html_structure_asserts=_html_asserts_from_spec(spec_payload, required_fields=required_fields),
+        html_structure_asserts=_html_asserts_from_spec(
+            spec_payload, required_fields=required_fields, template_structure=template_structure
+        ),
         record_asserts=RecordAsserts(
             body_not_empty="body" in required_fields or "content" in required_fields,
             body_min_chars=0,
@@ -319,7 +327,12 @@ def _contract_from_generated_spec(
     )
 
 
-def _html_asserts_from_spec(spec_payload: dict[str, Any], *, required_fields: list[str]) -> HtmlStructureAsserts:
+def _html_asserts_from_spec(
+    spec_payload: dict[str, Any],
+    *,
+    required_fields: list[str],
+    template_structure: dict | None = None,
+) -> HtmlStructureAsserts:
     extraction_spec = spec_payload.get("extraction_spec") if isinstance(spec_payload, dict) else None
     selector_artifacts = extraction_spec.get("selector_artifacts") if isinstance(extraction_spec, dict) else None
     field_asserts = {}
@@ -336,8 +349,13 @@ def _html_asserts_from_spec(spec_payload: dict[str, Any], *, required_fields: li
                 "allowed_ancestors": [region] if region != "unknown" else [],
                 "forbidden_ancestors": ["nav", "footer", "aside", ".ad", ".recommend", ".pagination"],
             }
+    required_selectors = ["main", "article"]
+    if isinstance(template_structure, dict):
+        derived = template_tree_page_required_selectors(template_structure)
+        if derived:
+            required_selectors = derived
     return HtmlStructureAsserts(
-        page_required_selectors=["main", "article"],
+        page_required_selectors=required_selectors,
         field_asserts=field_asserts,
     )
 

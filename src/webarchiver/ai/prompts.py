@@ -32,7 +32,8 @@ SITE_PROFILE_PROMPT = PromptVersion(
     stage="profile",
     instructions=(
         "Analyze these WebArchiver crawler samples. Return only JSON matching the schema. "
-        "Use any site_structure evidence to identify DOM patterns, repeated blocks, pagination, forms, "
+        "Use any profile.template_structure evidence (an induced cross-page template tree with a FIXED "
+        "skeleton and VARIANT/ITERATOR data slots) to identify DOM patterns, repeated blocks, pagination, forms, "
         "auth-wall risks, page types, URL patterns, list-detail relationships, and a safe script name."
     ),
     schema_name="webarchiver_site_profile",
@@ -108,8 +109,9 @@ SCRIPT_GENERATION_PROMPT = PromptVersion(
     instructions=(
         "Create a constrained WebArchiver generated-script plan. Return JSON only. "
         "Do not return raw Python source. The runtime will write the script through its template writer. "
-        "Use sample site_structure evidence when choosing transport, template hints, traversal assumptions, "
-        "and extraction fields. "
+        "Use profile.template_structure evidence (the induced template tree: FIXED skeleton selectors plus "
+        "VARIANT/ITERATOR data slots with learned envelopes) when choosing transport, template hints, traversal "
+        "assumptions, and extraction fields. "
         "Declare requested_capabilities using only these runtime capabilities: requests_fetch, proxy_fetch, "
         "browser_navigate, browser_click, browser_type, browser_wait, browser_scroll, browser_screenshot, "
         "extract_structured, collect_links, emit_capture, emit_discovered_url; schema_declaration may be included "
@@ -188,7 +190,7 @@ PAGE_SUMMARY_PROMPT = PromptVersion(
     instructions=(
         "Summarize this WebArchiver page snapshot for operator review and downstream extraction. "
         "Return JSON only. Keep the summary factual, avoid inventing facts not present in the snapshot, "
-        "use site_structure evidence when present, and flag content risks that may affect extraction quality or trust."
+        "use profile.template_structure evidence when present, and flag content risks that may affect extraction quality or trust."
     ),
     schema_name="webarchiver_page_summary",
     response_schema={

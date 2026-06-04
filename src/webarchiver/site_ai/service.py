@@ -272,6 +272,7 @@ class SiteAiCrawlerGenerationService:
                 apex_hostname=apex.apex_hostname,
                 apex_domain_id=apex.id,
                 generated_spec=generation_result.get("generated_spec"),
+                template_structure=_template_structure_from_result(generation_result),
             )
             self._write_generation_note(
                 apex,
@@ -393,6 +394,7 @@ class SiteAiCrawlerGenerationService:
             apex_hostname=apex.apex_hostname,
             apex_domain_id=apex.id,
             generated_spec=generation_result.get("generated_spec"),
+            template_structure=_template_structure_from_result(generation_result),
         )
         new_package = db.query(SiteAiPackage).filter(SiteAiPackage.id == folder.get("site_package_id")).one()
         new_package.rewrite_failures = package.rewrite_failures
@@ -796,6 +798,12 @@ def _dict_or_none(value: object) -> dict[str, object] | None:
 
 def _dict_or_empty(value: object) -> dict[str, object]:
     return dict(value) if isinstance(value, dict) else {}
+
+
+def _template_structure_from_result(result: object) -> dict | None:
+    profile = result.get("profile") if isinstance(result, dict) else None
+    structure = profile.get("template_structure") if isinstance(profile, dict) else None
+    return structure if isinstance(structure, dict) and structure else None
 
 
 def _script_table_names(package: SiteAiPackage) -> tuple[str, ...]:

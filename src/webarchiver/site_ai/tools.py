@@ -12,6 +12,7 @@ from sqlalchemy import text
 from webarchiver.db.models import Artifact, ContentTypeCode, FullDomain, GetCapture, Url
 from webarchiver.replay.render_interpretation import _decode_with_charset_detection
 from webarchiver.site_ai.review_assets import append_review_event, read_global_assets, read_package_assets, write_global_asset, write_package_asset
+from webarchiver.site_ai.template_tree.tool import assert_page_against_template, induce_page_template
 
 
 LOCAL_NOTE_KEYS = {"local_notes", "route_notes", "known_failures"}
@@ -149,6 +150,23 @@ def site_ai_tool_definitions() -> list[dict[str, object]]:
             {"reason": {"type": "string"}, "content_types": {"type": "array", "items": {"type": "string"}}},
             required=["reason"],
         ),
+        _tool(
+            "induce_page_template",
+            "Induce the apex page-structure template from stored HTML captures: returns a compact, "
+            "data-forward view — each field with its kind, presence, and a few real sample values "
+            "(no raw HTML). Use it to see page structure, then label each field useful vs noise and name it.",
+            {
+                "limit": {"type": "integer", "minimum": 2, "maximum": 30},
+                "full_tree": {"type": "boolean"},
+            },
+        ),
+        _tool(
+            "assert_page_against_template",
+            "Assert one stored capture against the induced apex template; returns per-field drift "
+            "items with status route_mismatch, drift, ok, or low_confidence.",
+            {"capture_id": {"type": "integer", "minimum": 1}},
+            required=["capture_id"],
+        ),
     ]
 
 
@@ -192,6 +210,10 @@ def build_site_ai_tool_executor(context: SiteAiToolContext | None) -> ToolExecut
                 return _declare_change_plan_intent(context, {"intent": {"kind": "artifact_write", **arguments}})
             if name == "declare_capture_artifact_path":
                 return _declare_change_plan_intent(context, {"intent": {"kind": "capture_artifact_path", **arguments}})
+            if name == "induce_page_template":
+                return _induce_page_template(context, arguments)
+            if name == "assert_page_against_template":
+                return _assert_page_against_template(context, arguments)
             return {"status": "error", "error": "unknown_tool", "tool": name}
         except Exception as exc:
             return {"status": "error", "error": type(exc).__name__, "message": str(exc)[:300]}
@@ -427,6 +449,95 @@ def _fetch_extra_sample(context: SiteAiToolContext, arguments: dict[str, object]
         return {"status": "unavailable", "reason": "archive_service_not_configured"}
     result = context.archive_service.capture_url(context.db, url)
     return {"status": "ok", "capture_result": _json_compact(result)}
+
+
+def _induce_page_template(context: SiteAiToolContext, arguments: dict[str, object]) -> dict[str, object]:
+    limit = _bounded_int(arguments.get("limit"), default=10, minimum=2, maximum=30)
+    samples = _apex_html_samples(context, limit)
+    if len(samples) < 2:
+        return {"status": "insufficient_samples", "sample_count": len(samples), "reason": "need_at_least_two_html_captures"}
+    return induce_page_template(samples, full_tree=bool(arguments.get("full_tree")))
+
+
+def _assert_page_against_template(context: SiteAiToolContext, arguments: dict[str, object]) -> dict[str, object]:
+    capture_id = _required_int(arguments.get("capture_id"), "capture_id")
+    target = _capture_html(context, capture_id)
+    if target is None:
+        return {"status": "not_found", "capture_id": capture_id}
+    samples = _apex_html_samples(context, limit=10)
+    if len(samples) < 2:
+        return {"status": "insufficient_samples", "sample_count": len(samples)}
+    return assert_page_against_template(samples, target)
+
+
+def _apex_html_samples(context: SiteAiToolContext, limit: int) -> list[dict[str, str]]:
+    if context.storage is None:
+        return []
+    rows = (
+        context.db.query(GetCapture, Url, ContentTypeCode.name)
+        .join(Url, Url.id == GetCapture.url_id)
+        .join(FullDomain, FullDomain.id == Url.full_domain_id)
+        .outerjoin(ContentTypeCode, ContentTypeCode.id == GetCapture.content_type_code)
+        .filter(
+            FullDomain.apex_domain_id == context.apex_domain_id,
+            GetCapture.is_deleted.is_(False),
+            GetCapture.http_status >= 200,
+            GetCapture.http_status < 300,
+            GetCapture.artifact_id.isnot(None),
+        )
+        .order_by(GetCapture.id.asc())
+        .limit(max(limit * 3, limit))
+        .all()
+    )
+    samples: list[dict[str, str]] = []
+    for capture, url, content_type in rows:
+        if not _is_html_type(content_type):
+            continue
+        html = _decoded_artifact(context, capture.artifact_id, content_type)
+        if html is None:
+            continue
+        samples.append({"url": capture.final_url or url.original_url, "html": html})
+        if len(samples) >= limit:
+            break
+    return samples
+
+
+def _capture_html(context: SiteAiToolContext, capture_id: int) -> str | None:
+    row = (
+        context.db.query(GetCapture, ContentTypeCode.name)
+        .join(FullDomain, FullDomain.id == Url.full_domain_id)
+        .join(Url, Url.id == GetCapture.url_id)
+        .outerjoin(ContentTypeCode, ContentTypeCode.id == GetCapture.content_type_code)
+        .filter(
+            FullDomain.apex_domain_id == context.apex_domain_id,
+            GetCapture.id == capture_id,
+            GetCapture.is_deleted.is_(False),
+        )
+        .one_or_none()
+    )
+    if row is None:
+        return None
+    capture, content_type = row
+    return _decoded_artifact(context, capture.artifact_id, content_type)
+
+
+def _decoded_artifact(context: SiteAiToolContext, artifact_id: int | None, content_type: str | None) -> str | None:
+    if artifact_id is None or context.storage is None:
+        return None
+    artifact = context.db.query(Artifact).filter(Artifact.id == artifact_id, Artifact.is_deleted.is_(False)).one_or_none()
+    if artifact is None:
+        return None
+    try:
+        raw = context.storage.get_bytes(artifact.storage_path)
+    except FileNotFoundError:
+        return None
+    decoded, decoded_ok, _ = _decode_with_charset_detection(raw, content_type=content_type or "text/html")
+    return decoded if decoded_ok and decoded is not None else None
+
+
+def _is_html_type(content_type: str | None) -> bool:
+    head = (content_type or "").split(";", 1)[0].strip().lower()
+    return head in {"text/html", "application/xhtml+xml"}
 
 
 def _read_notes(context: SiteAiToolContext) -> dict[str, object]:

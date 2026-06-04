@@ -7,7 +7,6 @@ from sqlalchemy.orm import Session
 from webarchiver.ai.domain_analysis import analyze_domain
 from webarchiver.ai.script_generator import generate_script
 from webarchiver.ai.providers.claude import ClaudeProvider
-from webarchiver.ai.site_structure import build_site_structure
 from webarchiver.application.archive_service import ArchiveService
 from webarchiver.application.generated_benchmarks import (
     normalize_benchmark_cases,
@@ -16,6 +15,7 @@ from webarchiver.application.generated_benchmarks import (
 from webarchiver.script_runtime.capabilities import RuntimeMode, decide_browser_escalation
 from webarchiver.site_ai.script_generation import generate_script_file
 from webarchiver.site_ai.script_generation import register_generated_script
+from webarchiver.site_ai.template_tree.tool import induce_page_template
 
 
 class GeneratedScriptWorkflow:
@@ -61,12 +61,17 @@ class GeneratedScriptWorkflow:
         if rewrite_context is not None and not isinstance(rewrite_context, dict):
             raise ValueError("rewrite_context must be a dict")
         samples = _validate_samples(samples)
-        model_samples = _samples_with_site_structure(samples)
+        model_samples = [_sample_snapshot(sample) for sample in samples]
         sample_summaries = _summarize_samples(self.provider, model_samples) if summarize_samples else []
-        model_samples = _samples_with_summaries(model_samples, sample_summaries) if sample_summaries else model_samples
+        if sample_summaries:
+            model_samples = _samples_with_summaries(model_samples, sample_summaries)
         profile = self._analyze_domain(self.provider, model_samples)
         if suggested_script_name:
             profile["suggested_script_name"] = suggested_script_name
+        if isinstance(profile, dict):
+            template_structure = _template_structure(samples)
+            if template_structure is not None:
+                profile["template_structure"] = template_structure
         generated_spec_payload: dict[str, object] | None = None
         if use_generated_spec:
             generated_spec_payload, generation = self._generate_from_generated_spec(
@@ -361,15 +366,18 @@ def _samples_with_summaries(samples: list[dict], sample_summaries: list[dict]) -
     return enriched_samples
 
 
-def _samples_with_site_structure(samples: list[dict]) -> list[dict]:
-    enriched_samples: list[dict] = []
-    for sample in samples:
-        enriched = _sample_snapshot(sample)
-        site_structure = build_site_structure(enriched)
-        if site_structure is not None:
-            enriched["site_structure"] = site_structure
-        enriched_samples.append(enriched)
-    return enriched_samples
+def _template_structure(samples: list[dict]) -> dict | None:
+    """Induce the cross-page template tree once as the authoritative structure evidence.
+
+    Replaces the former per-page DOM fingerprint: the LLM receives one compact
+    annotated tree (FIXED skeleton + VARIANT/ITERATOR data slots with envelopes)
+    and only labels each slot useful vs noise.
+    """
+    try:
+        result = induce_page_template(samples)
+    except Exception:
+        return None
+    return result if result.get("status") == "ok" else None
 
 
 def _compact_sample_summary(sample_summary: dict) -> dict[str, object]:
