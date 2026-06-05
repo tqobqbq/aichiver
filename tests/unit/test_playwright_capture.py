@@ -90,11 +90,22 @@ def test_playwright_capture_records_route_discovered_urls_with_temporary_respons
         def __init__(self) -> None:
             self.page = FakePage()
 
-        def new_page(self):
-            return self.page
+        def new_context(self, **kwargs):
+            self.context_kwargs = kwargs
+            return FakeContext(self.page)
 
         def close(self):
             pass
+
+    class FakeContext:
+        def __init__(self, page) -> None:
+            self.page = page
+
+        def new_page(self):
+            return self.page
+
+        def storage_state(self):
+            return {"cookies": [], "origins": []}
 
     class FakeChromium:
         def launch(self, **kwargs):
@@ -156,5 +167,7 @@ def test_playwright_capture_records_route_discovered_urls_with_temporary_respons
         "resource_urls",
         "network_requests",
         "route_discovered_urls",
+        "storage_state",
     }
+    assert result.metadata["storage_state"] == {"cookies": [], "origins": []}
     assert result.artifacts == []

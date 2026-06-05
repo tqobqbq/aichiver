@@ -1,0 +1,14 @@
+{
+  "manifest_version": 3,
+  "name": "WebArchiver Human Handoff",
+  "version": "1.0.0",
+  "description": "Auto-opens anti-bot challenges parked by the WebArchiver crawler, lets a human solve them, and returns the session cookies so the crawl resumes.",
+  "permissions": ["storage", "alarms", "cookies", "tabs"],
+  "host_permissions": ["<all_urls>"],
+  "background": { "service_worker": "background.js" },
+  "action": { "default_popup": "popup.html", "default_title": "WebArchiver Handoff" },
+  "options_page": "options.html",
+  "content_scripts": [
+    { "matches": ["<all_urls>"], "js": ["content.js"], "run_at": "document_idle" }
+  ]
+}

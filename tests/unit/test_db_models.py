@@ -7,7 +7,9 @@ from webarchiver.db.models import Base
 
 
 EXPECTED_TABLES = {
+    "apex_credentials",
     "apex_domains",
+    "apex_sessions",
     "artifact_files",
     "artifacts",
     "content_type_codes",
@@ -16,7 +18,9 @@ EXPECTED_TABLES = {
     "frontier_attempts",
     "full_domains",
     "get_captures",
+    "pending_human_challenges",
     "post_captures",
+    "proxy_endpoints",
     "replay_urlkey_capture_index",
     "request_method_codes",
     "route_package_trial_runs",

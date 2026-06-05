@@ -15,6 +15,9 @@ class CaptureStatus(str, Enum):
     RUNNING = "running"
     COMPLETED = "completed"
     FAILED = "failed"
+    CHALLENGED = "challenged"
+    BLOCKED = "blocked"
+    PENDING_HUMAN = "pending_human"
 
 
 class ScriptStatus(str, Enum):

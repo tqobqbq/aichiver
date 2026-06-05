@@ -1,0 +1,109 @@
+"""Per-apex login credentials, encrypted at rest with Fernet.
+
+Plaintext usernames/secrets exist only transiently in memory (the returned
+:class:`LoginCredential`). The DB stores Fernet ciphertext, derived from the
+configured ``credential_encryption_key`` or, failing that, the app
+``secret_key`` — so tests are hermetic without extra configuration.
+"""
+
+from __future__ import annotations
+
+import base64
+import hashlib
+from dataclasses import dataclass, field
+from functools import lru_cache
+
+from cryptography.fernet import Fernet
+from sqlalchemy.orm import Session
+
+from webarchiver.db.models import ApexCredential
+from webarchiver.settings import get_settings
+
+
+@lru_cache(maxsize=8)
+def _fernet(key_material: str) -> Fernet:
+    digest = hashlib.sha256(key_material.encode("utf-8")).digest()
+    return Fernet(base64.urlsafe_b64encode(digest))
+
+
+def _active_fernet() -> Fernet:
+    settings = get_settings()
+    return _fernet(settings.credential_encryption_key or settings.secret_key)
+
+
+def encrypt(plaintext: str) -> str:
+    return _active_fernet().encrypt(plaintext.encode("utf-8")).decode("ascii")
+
+
+def decrypt(token: str) -> str:
+    return _active_fernet().decrypt(token.encode("ascii")).decode("utf-8")
+
+
+@dataclass(slots=True)
+class LoginCredential:
+    apex_domain_id: int
+    login_url: str
+    username: str
+    secret: str
+    login_kind: str = "form_post"
+    username_field: str | None = None
+    password_field: str | None = None
+    extra_fields: dict[str, str] = field(default_factory=dict)
+    success_markers: list[str] = field(default_factory=list)
+
+
+def store_credential(
+    db: Session,
+    *,
+    apex_domain_id: int,
+    login_url: str,
+    username: str,
+    secret: str,
+    login_kind: str = "form_post",
+    username_field: str | None = None,
+    password_field: str | None = None,
+    extra_fields: dict[str, str] | None = None,
+    success_markers: list[str] | None = None,
+) -> ApexCredential:
+    """Upsert the (single, soft-delete-aware) credential row for an apex."""
+
+    row = (
+        db.query(ApexCredential)
+        .filter(ApexCredential.apex_domain_id == apex_domain_id, ApexCredential.is_deleted.is_(False))
+        .one_or_none()
+    )
+    if row is None:
+        row = ApexCredential(apex_domain_id=apex_domain_id, login_url=login_url, username_enc="", secret_enc="")
+        db.add(row)
+    row.login_url = login_url
+    row.login_kind = login_kind
+    row.username_field = username_field
+    row.password_field = password_field
+    row.extra_fields_json = dict(extra_fields) if extra_fields else None
+    row.success_markers_json = {"markers": list(success_markers)} if success_markers else None
+    row.username_enc = encrypt(username)
+    row.secret_enc = encrypt(secret)
+    db.flush()
+    return row
+
+
+def load_credential(db: Session, apex_domain_id: int) -> LoginCredential | None:
+    row = (
+        db.query(ApexCredential)
+        .filter(ApexCredential.apex_domain_id == apex_domain_id, ApexCredential.is_deleted.is_(False))
+        .one_or_none()
+    )
+    if row is None:
+        return None
+    markers = (row.success_markers_json or {}).get("markers") if isinstance(row.success_markers_json, dict) else None
+    return LoginCredential(
+        apex_domain_id=apex_domain_id,
+        login_url=row.login_url,
+        username=decrypt(row.username_enc),
+        secret=decrypt(row.secret_enc),
+        login_kind=row.login_kind,
+        username_field=row.username_field,
+        password_field=row.password_field,
+        extra_fields=dict(row.extra_fields_json) if isinstance(row.extra_fields_json, dict) else {},
+        success_markers=list(markers) if isinstance(markers, list) else [],
+    )

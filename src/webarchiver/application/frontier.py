@@ -71,6 +71,17 @@ def _runtime_error_kind(value: object) -> str:
     return text
 
 
+def _escalation_outcome(result_payload: object) -> str | None:
+    """Read the fetch-escalation outcome a capture recorded, if any
+    (``pending_human`` or ``blocked``)."""
+
+    if isinstance(result_payload, dict):
+        escalation = result_payload.get("escalation")
+        if isinstance(escalation, dict):
+            return escalation.get("outcome")
+    return None
+
+
 @dataclass(slots=True)
 class RuntimeFrontierItem:
     frontier_id: int
@@ -330,6 +341,16 @@ class FrontierRunner:
                 payload["trial_run_id"] = result.trial_run_id
             payload.update(frontier_capture_result_evidence.capture_result_evidence(result.result))
             payload = self._with_run_policy_evidence(self._with_default_run_next_source(payload, _RUN_NEXT_SOURCE), selected)
+            escalation_outcome = _escalation_outcome(result.result)
+            if escalation_outcome == "pending_human":
+                payload["status"] = "pending_human"
+                self._attach_frontier_decision_audit(payload, decision_kind=_RUN_NEXT_DECISION_KIND, projected=projected, selected=selected, status="pending_human", reason="human_handoff")
+                self._record_parked(db, selected, frontier_state, attempt, payload, status="pending_human", now=run_now)
+                return payload
+            if escalation_outcome == "blocked":
+                payload["status"] = "blocked"
+                self._record_failure(db, selected, frontier_state, attempt, payload, status="blocked", error_kind="escalation_blocked", error_message="capture blocked by anti-bot challenge", now=run_now, projected=projected)
+                return payload
             self._attach_frontier_decision_audit(payload, decision_kind=_RUN_NEXT_DECISION_KIND, projected=projected, selected=selected, status=status, reason="selected")
             self._record_success(db, selected, frontier_state, attempt, payload, status=status, now=run_now, execution_latency_ms=execution_latency_ms)
             if not result.is_trial:
@@ -854,6 +875,29 @@ class FrontierRunner:
                 revisit_hint=getattr(item.hints, "revisit_hint", "normal"),
                 content_signature=frontier_content_signature.content_signature(payload),
             )
+        self._finish_frontier_attempt(attempt, status=status, result=payload)
+        db.commit()
+
+    def _record_parked(
+        self,
+        db: Session,
+        item: RuntimeFrontierItem,
+        frontier_state: TopicFrontierState | None,
+        attempt: FrontierAttempt,
+        payload: dict[str, object],
+        *,
+        status: str,
+        now: datetime,
+    ) -> None:
+        """Hold a capture out of the selectable frontier (``queued``/``retry``/
+        ``revisit``) pending a human solve. ``handoff.submit_solution`` flips the
+        state back to ``retry`` once cookies arrive, resuming the crawl."""
+
+        PENDING_PROBES.discard(item.url.id)
+        item.url.last_attempted_at = now
+        if frontier_state is not None:
+            frontier_state.crawl_status = status
+            frontier_state.last_selected_at = now
         self._finish_frontier_attempt(attempt, status=status, result=payload)
         db.commit()
 

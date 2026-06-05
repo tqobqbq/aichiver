@@ -166,8 +166,10 @@ class BaselineCrawlerScript:
             script_id,
         )
 
-    def fetch(self, url: str) -> CaptureResult:
-        return self.capture_transport(url)
+    def fetch(self, url: str, *, db=None) -> CaptureResult:
+        from webarchiver.capture.escalation import CaptureOrchestrator
+
+        return CaptureOrchestrator().capture(url, requests_transport=self.capture_transport, db=db)
 
     def save_data(self, ctx: ScriptContext, url: str, capture_result: CaptureResult) -> SaveResult:
         url_row = ctx.get_or_create_url(url, method_name="get")
@@ -189,7 +191,7 @@ class BaselineCrawlerScript:
                 artifact_id=artifact.id,
                 artifact_processor_script_id=artifact_processor_script_id,
                 trigger_type=TriggerType.SEED,
-                status=CaptureStatus.COMPLETED,
+                status=_escalation_capture_status(capture_result),
                 http_status=capture_result.status_code,
                 content_type_code=_capture_content_type_code(ctx.db, artifact_content_type),
                 final_url=capture_result.final_url,
@@ -231,7 +233,7 @@ class BaselineCrawlerScript:
         db = SessionLocal()
         try:
             ctx = ScriptContext(db=db, script_id=script_id)
-            capture_result = self.fetch(url)
+            capture_result = self.fetch(url, db=db)
             save = self.save_data(ctx, url, capture_result)
             discovered = self.discover_urls(ctx, url, capture_result, save.capture_id)
             ctx.record_trial(
@@ -261,6 +263,9 @@ class BaselineCrawlerScript:
                 "artifact_id": save.artifact_id,
                 "discovered_count": len(discovered),
             }
+            escalation = capture_result.metadata.get("escalation") if isinstance(capture_result.metadata, dict) else None
+            if escalation:
+                result["escalation"] = escalation
             if save.record_view is not None:
                 result["record_view"] = save.record_view
                 result["_site_ai_assert_html"] = save.assert_html or ""
@@ -550,6 +555,21 @@ def _capture_content_type_code(db, content_type: str | None) -> int | None:
     if hasattr(db, "query"):
         return content_type_codes.get_or_create(db, content_type or "application/octet-stream")
     return None
+
+
+_ESCALATION_CAPTURE_STATUS = {
+    "pending_human": CaptureStatus.PENDING_HUMAN,
+    "blocked": CaptureStatus.BLOCKED,
+    "challenged": CaptureStatus.CHALLENGED,
+}
+
+
+def _escalation_capture_status(capture_result) -> CaptureStatus:
+    metadata = getattr(capture_result, "metadata", None)
+    escalation = metadata.get("escalation") if isinstance(metadata, dict) else None
+    if isinstance(escalation, dict):
+        return _ESCALATION_CAPTURE_STATUS.get(str(escalation.get("outcome")), CaptureStatus.COMPLETED)
+    return CaptureStatus.COMPLETED
 
 
 def _extract_title(html_or_text: str) -> tuple[str | None, str | None]:

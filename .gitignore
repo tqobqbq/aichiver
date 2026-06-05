@@ -3,7 +3,6 @@
 *.pyc
 __pycache__/
 .venv/
-extension/
 .env
 .env.local
 src/webarchiver.egg-info/

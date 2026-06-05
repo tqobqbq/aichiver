@@ -1,0 +1,28 @@
+<!doctype html>
+<html>
+  <head>
+    <meta charset="utf-8" />
+    <style>
+      body { font-family: sans-serif; max-width: 420px; padding: 20px; }
+      label { display: block; margin: 12px 0 2px; font-size: 13px; }
+      input { width: 100%; box-sizing: border-box; padding: 8px; }
+      button { margin-top: 14px; padding: 8px 16px; cursor: pointer; }
+      p { color: #555; font-size: 13px; }
+    </style>
+  </head>
+  <body>
+    <h2>WebArchiver Handoff</h2>
+    <p>
+      Point this at your crawler and the extension will poll for parked anti-bot
+      challenges, open each so you can solve it, and return the session cookies
+      to resume crawling automatically.
+    </p>
+    <label for="apiBase">Crawler API base URL</label>
+    <input id="apiBase" placeholder="https://crawler.internal:8000" />
+    <label for="token">Handoff token (WEBARCHIVER_HUMAN_HANDOFF_TOKEN)</label>
+    <input id="token" type="password" />
+    <button id="save">Save</button>
+    <span id="status"></span>
+    <script src="options.js"></script>
+  </body>
+</html>

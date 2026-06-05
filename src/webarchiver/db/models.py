@@ -469,3 +469,92 @@ class SiteAiRecordView(TimestampMixin, SoftDeleteMixin, Base):
     staging_run_id: Mapped[str] = mapped_column(String(120), default="", nullable=False)
     record_json: Mapped[dict] = mapped_column(JSONB, nullable=False)
     artifact_refs_json: Mapped[dict | None] = mapped_column(JSONB, nullable=True)
+
+
+# --- Fetch-escalation / anti-bot pipeline (g5) --------------------------------
+# All per-apex; apex count << URL count, so one row per apex is cheap. No new
+# per-URL tables — per-attempt state stays in FrontierAttempt.result_json.
+
+
+class ProxyEndpoint(TimestampMixin, SoftDeleteMixin, Base):
+    """A proxy the crawler may route through. ``proxy_url`` is a secret and must
+    never be logged or surfaced in evidence payloads."""
+
+    __tablename__ = "proxy_endpoints"
+    __table_args__ = (UniqueConstraint("proxy_url", name="uq_proxy_endpoints_url"),)
+
+    id: Mapped[int] = mapped_column(primary_key=True)
+    proxy_url: Mapped[str] = mapped_column(String(500), nullable=False)
+    label: Mapped[str | None] = mapped_column(String(120), nullable=True)
+    enabled: Mapped[bool] = mapped_column(Boolean, default=True, nullable=False)
+    weight: Mapped[int] = mapped_column(Integer, default=100, nullable=False)
+    health: Mapped[str] = mapped_column(String(16), default="unknown", nullable=False)
+    success_count: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
+    failure_count: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
+    last_used_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    last_failed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    cooldown_until: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+
+
+class ApexSession(TimestampMixin, Base):
+    """Sticky, learned per-apex fetch state: a shared cookie jar, the proxy this
+    apex is pinned to, the authentication state, the minimum capture tier we have
+    learned this apex needs, and coarse challenge/render flags."""
+
+    __tablename__ = "apex_sessions"
+    __table_args__ = (UniqueConstraint("apex_domain_id", name="uq_apex_sessions_apex"),)
+
+    id: Mapped[int] = mapped_column(primary_key=True)
+    apex_domain_id: Mapped[int] = mapped_column(ForeignKey("apex_domains.id"), index=True, nullable=False)
+    # Playwright storage_state shape {"cookies": [...], "origins": [...]} so that
+    # httpx and Playwright read/write the same jar.
+    cookies_json: Mapped[dict | None] = mapped_column(JSONB, nullable=True)
+    sticky_proxy_id: Mapped[int | None] = mapped_column(ForeignKey("proxy_endpoints.id"), nullable=True)
+    auth_state: Mapped[str] = mapped_column(String(32), default="unknown", nullable=False)
+    tier_floor: Mapped[str] = mapped_column(String(24), default="requests", nullable=False)
+    flags_json: Mapped[dict | None] = mapped_column(JSONB, nullable=True)
+    cookies_updated_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    last_login_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+
+
+class ApexCredential(TimestampMixin, SoftDeleteMixin, Base):
+    """Per-apex login credentials. ``username_enc``/``secret_enc`` hold Fernet
+    ciphertext; plaintext credentials are never stored or logged."""
+
+    __tablename__ = "apex_credentials"
+    __table_args__ = (UniqueConstraint("apex_domain_id", "is_deleted", name="uq_apex_credentials_apex"),)
+
+    id: Mapped[int] = mapped_column(primary_key=True)
+    apex_domain_id: Mapped[int] = mapped_column(ForeignKey("apex_domains.id"), index=True, nullable=False)
+    login_url: Mapped[str] = mapped_column(Text, nullable=False)
+    login_kind: Mapped[str] = mapped_column(String(16), default="form_post", nullable=False)
+    username_field: Mapped[str | None] = mapped_column(String(120), nullable=True)
+    password_field: Mapped[str | None] = mapped_column(String(120), nullable=True)
+    extra_fields_json: Mapped[dict | None] = mapped_column(JSONB, nullable=True)
+    username_enc: Mapped[str] = mapped_column(Text, nullable=False)
+    secret_enc: Mapped[str] = mapped_column(Text, nullable=False)
+    success_markers_json: Mapped[dict | None] = mapped_column(JSONB, nullable=True)
+
+
+class PendingHumanChallenge(TimestampMixin, Base):
+    """A capture parked for a human to solve in a browser. The companion
+    extension claims it, a person clears the challenge, and the resulting cookies
+    are posted back to resume the crawl."""
+
+    __tablename__ = "pending_human_challenges"
+    __table_args__ = (
+        Index("ix_pending_human_status_created", "status", "created_at"),
+        Index("ix_pending_human_apex", "apex_domain_id"),
+    )
+
+    id: Mapped[int] = mapped_column(primary_key=True)
+    url_id: Mapped[int] = mapped_column(ForeignKey("urls.id"), index=True, nullable=False)
+    apex_domain_id: Mapped[int] = mapped_column(ForeignKey("apex_domains.id"), index=True, nullable=False)
+    challenge_kind: Mapped[str] = mapped_column(String(24), default="unknown", nullable=False)
+    status: Mapped[str] = mapped_column(String(16), default="pending", nullable=False)
+    claim_token: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    final_url: Mapped[str | None] = mapped_column(Text, nullable=True)
+    detail_json: Mapped[dict | None] = mapped_column(JSONB, nullable=True)
+    claimed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    solved_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    expires_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)

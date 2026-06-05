@@ -2,29 +2,44 @@ from __future__ import annotations
 
 from webarchiver.capture.base import CaptureResult
 from webarchiver.capture.network_policy import NetworkRouteAction, decide_network_route
-from webarchiver.capture.proxy_context import current_capture_proxy
+from webarchiver.capture.proxy_context import current_capture_proxy, current_capture_storage_state
 from webarchiver.capture.requests_capture import fetch_url
 from webarchiver.settings import get_settings
 
 
+def capture_with_playwright(
+    url: str,
+    *,
+    storage_state: dict | None = None,
+    proxy: str | None = None,
+) -> CaptureResult:
+    """Render ``url`` in headless Chromium.
 
-def capture_with_playwright(url: str) -> CaptureResult:
+    ``storage_state`` (Playwright's ``{"cookies": [...], "origins": [...]}``
+    shape) seeds the browser context so a per-apex session carries over; the
+    post-navigation state is returned in ``metadata["storage_state"]`` so the
+    caller can persist any cookies the page set.
+    """
+
     try:
         from playwright.sync_api import sync_playwright
     except Exception:
         return fetch_url(url)
 
     settings = get_settings()
+    if storage_state is None:
+        storage_state = current_capture_storage_state()
     resource_urls: list[str] = []
     network_requests: list[dict[str, str]] = []
     route_discovered_urls: list[str] = []
     with sync_playwright() as playwright:
         launch_kwargs: dict[str, object] = {"headless": True}
-        proxy_url = current_capture_proxy()
+        proxy_url = proxy or current_capture_proxy()
         if proxy_url:
             launch_kwargs["proxy"] = {"server": proxy_url}
         browser = playwright.chromium.launch(**launch_kwargs)
-        page = browser.new_page()
+        context = browser.new_context(storage_state=storage_state)
+        page = context.new_page()
 
         def route_network_request(route, request) -> None:
             decision = decide_network_route(
@@ -49,21 +64,17 @@ def capture_with_playwright(url: str) -> CaptureResult:
             route.continue_()
 
         page.route("**/*", route_network_request)
+        page.on("response", lambda response: resource_urls.append(response.url))
 
-        def record_network_response(response) -> None:
-            resource_urls.append(response.url)
-
-        page.on("response", record_network_response)
         response = page.goto(url, wait_until="networkidle", timeout=int(settings.default_playwright_timeout_seconds * 1000))
         html = page.content()
         final_url = page.url
-        raw_bytes = html.encode("utf-8")
+        headers: dict[str, str] = {}
         content_type = None
         status_code = None
-        headers = {}
         if response is not None:
             try:
-                headers = response.headers
+                headers = dict(response.headers)
             except Exception:
                 headers = {}
             content_type = headers.get("content-type")
@@ -71,6 +82,7 @@ def capture_with_playwright(url: str) -> CaptureResult:
                 status_code = response.status
             except Exception:
                 status_code = None
+        captured_state = _safe_storage_state(context)
         browser.close()
     return CaptureResult(
         request_url=url,
@@ -78,13 +90,21 @@ def capture_with_playwright(url: str) -> CaptureResult:
         status_code=status_code,
         content_type=content_type or "text/html",
         html=html,
-        raw_bytes=raw_bytes,
+        raw_bytes=html.encode("utf-8"),
         text_content=html,
         metadata={
-            "headers": dict(headers),
+            "headers": headers,
             "transport": "playwright",
             "resource_urls": resource_urls,
             "network_requests": network_requests,
             "route_discovered_urls": route_discovered_urls,
+            "storage_state": captured_state,
         },
     )
+
+
+def _safe_storage_state(context) -> dict:
+    try:
+        return context.storage_state()
+    except Exception:
+        return {"cookies": [], "origins": []}

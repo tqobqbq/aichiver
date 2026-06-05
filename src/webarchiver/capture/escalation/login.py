@@ -1,0 +1,99 @@
+"""Auto-login executor.
+
+Given a decrypted :class:`LoginCredential`, submit the site's login — either a
+form POST (httpx, sharing the apex cookie jar so the session cookie persists) or
+a browser-driven fill+submit (Playwright, returning the post-login
+storage_state). Success is verified against ``success_markers`` when provided,
+otherwise by a sane default (2xx/3xx with cookies set).
+"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass, field
+
+import httpx
+
+from webarchiver.capture.escalation.credentials import LoginCredential
+from webarchiver.capture.requests_capture import cookie_jar_to_list
+from webarchiver.settings import get_settings
+
+
+@dataclass(frozen=True, slots=True)
+class LoginResult:
+    success: bool
+    cookies: list[dict] = field(default_factory=list)
+    storage_state: dict | None = None
+    reason: str = ""
+
+
+def attempt_login(
+    credential: LoginCredential,
+    *,
+    proxy_url: str | None = None,
+    cookies: httpx.Cookies | None = None,
+    storage_state: dict | None = None,
+) -> LoginResult:
+    if credential.login_kind == "browser":
+        return _browser_login(credential, proxy_url=proxy_url, storage_state=storage_state)
+    return _form_post_login(credential, proxy_url=proxy_url, cookies=cookies)
+
+
+def _form_post_login(credential: LoginCredential, *, proxy_url: str | None, cookies: httpx.Cookies | None) -> LoginResult:
+    payload = {
+        (credential.username_field or "username"): credential.username,
+        (credential.password_field or "password"): credential.secret,
+        **credential.extra_fields,
+    }
+    client_kwargs: dict[str, object] = {
+        "timeout": get_settings().default_request_timeout_seconds,
+        "follow_redirects": True,
+    }
+    if proxy_url:
+        client_kwargs["proxy"] = proxy_url
+    if cookies is not None:
+        client_kwargs["cookies"] = cookies
+    with httpx.Client(**client_kwargs) as client:
+        response = client.post(credential.login_url, data=payload)
+        result_cookies = cookie_jar_to_list(client.cookies)
+    success = _verify(
+        status_code=response.status_code,
+        body=response.text,
+        cookie_names=[cookie["name"] for cookie in result_cookies],
+        markers=credential.success_markers,
+        has_cookies=bool(result_cookies),
+    )
+    return LoginResult(success, cookies=result_cookies, reason="form_post")
+
+
+def _browser_login(credential: LoginCredential, *, proxy_url: str | None, storage_state: dict | None) -> LoginResult:  # pragma: no cover - browser
+    try:
+        from playwright.sync_api import sync_playwright
+    except Exception:
+        return LoginResult(False, reason="playwright_unavailable")
+    with sync_playwright() as playwright:
+        launch_kwargs: dict[str, object] = {"headless": True}
+        if proxy_url:
+            launch_kwargs["proxy"] = {"server": proxy_url}
+        browser = playwright.chromium.launch(**launch_kwargs)
+        context = browser.new_context(storage_state=storage_state)
+        page = context.new_page()
+        page.goto(credential.login_url, wait_until="networkidle")
+        page.fill(credential.username_field or 'input[type="email"], input[name="username"]', credential.username)
+        page.fill(credential.password_field or 'input[type="password"]', credential.secret)
+        page.click('button[type="submit"], input[type="submit"]')
+        page.wait_for_load_state("networkidle")
+        body = page.content()
+        state = context.storage_state()
+        browser.close()
+    success = _verify(status_code=200, body=body, cookie_names=[], markers=credential.success_markers, has_cookies=bool(state.get("cookies")))
+    return LoginResult(success, storage_state=state, reason="browser")
+
+
+def _verify(*, status_code: int, body: str, cookie_names: list[str], markers: list[str], has_cookies: bool) -> bool:
+    if status_code >= 400:
+        return False
+    if markers:
+        haystack = body.lower()
+        names = {name.lower() for name in cookie_names}
+        return any(marker.lower() in haystack for marker in markers) or any(marker.lower() in names for marker in markers)
+    return has_cookies

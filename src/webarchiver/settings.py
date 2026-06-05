@@ -54,6 +54,23 @@ class Settings(BaseSettings):
     worker_apply_schema_timeout_seconds: float = Field(default=30.0, gt=0)
     worker_memory_limit_mb: int = Field(default=2048, gt=0)
 
+    # --- Fetch-escalation / anti-bot pipeline (g5) ---------------------------
+    # The pipeline runs by default; each capability stays inert until its inputs
+    # exist (no proxy rows -> direct fetch; no solver key -> Playwright-only; no
+    # credentials -> no login). External solvers are opt-in via the keys below.
+    escalation_enabled: bool = True
+    escalation_max_tiers: int = Field(default=4, gt=0)
+    escalation_tier_floor_decay_successes: int = Field(default=5, gt=0)
+    proxy_pool_enabled: bool = False
+    proxy_cooldown_seconds: float = Field(default=300.0, ge=0)
+    human_handoff_enabled: bool = True
+    human_handoff_token: str | None = None
+    human_handoff_claim_ttl_seconds: float = Field(default=900.0, gt=0)
+    credential_encryption_key: str | None = None
+    flaresolverr_endpoint: str | None = None
+    twocaptcha_api_key: str | None = None
+    capsolver_api_key: str | None = None
+
     @model_validator(mode="after")
     def _validate_trial_db_role_isolation(self) -> "Settings":
         if self.enable_trial_db_role_isolation and not (self.trial_database_url or "").strip():
