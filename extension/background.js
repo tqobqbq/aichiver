@@ -52,7 +52,17 @@ async function submitSolved(tabId, challenge) {
   const body = JSON.stringify({
     claim_token: challenge.claim_token,
     final_url: target,
-    cookies: cookies.map((c) => ({ name: c.name, value: c.value, domain: c.domain, path: c.path })),
+    user_agent: navigator.userAgent,
+    cookies: cookies.map((c) => ({
+      name: c.name,
+      value: c.value,
+      domain: c.domain,
+      path: c.path,
+      secure: c.secure,
+      httpOnly: c.httpOnly,
+      expires: c.expirationDate,
+      sameSite: c.sameSite,
+    })),
   });
   try {
     await fetch(`${apiBase}/api/handoff/${challenge.challenge_id}/cookies`, {

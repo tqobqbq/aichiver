@@ -30,6 +30,30 @@ def test_storage_state_to_httpx_and_back() -> None:
     assert jar.get("sid", domain="example.com") == "abc"
 
 
+def test_cookie_fidelity_preserves_secure_expires_httponly() -> None:
+    state = {
+        "cookies": [
+            {"name": "sid", "value": "v", "domain": "example.com", "path": "/", "secure": True, "expires": 9999999999, "httpOnly": True}
+        ],
+        "origins": [],
+    }
+    jar = storage_state_to_httpx(state)
+    cookie = next(iter(jar.jar))
+    assert cookie.secure is True
+    assert cookie.expires == 9999999999
+    assert cookie.has_nonstandard_attr("HttpOnly")
+
+
+def test_merge_keeps_attributes_and_localstorage_origins() -> None:
+    state = ApexSessionState(apex_domain_id=1)
+    state.merge_cookie_list([{"name": "sid", "value": "v", "domain": "x.com", "path": "/", "secure": True}])
+    assert state.cookies["cookies"][0]["secure"] is True
+    state.merge_storage_state(
+        {"cookies": [], "origins": [{"origin": "https://x.com", "localStorage": [{"name": "t", "value": "tok"}]}]}
+    )
+    assert state.cookies["origins"][0]["localStorage"][0]["value"] == "tok"
+
+
 def test_merge_cookies_collapses_by_key_and_lets_new_win() -> None:
     state = {"cookies": [{"name": "sid", "value": "old", "domain": "example.com", "path": "/"}], "origins": []}
     merged = merge_cookies(state, [{"name": "sid", "value": "new", "domain": "example.com", "path": "/"}])

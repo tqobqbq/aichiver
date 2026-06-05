@@ -18,6 +18,7 @@ from webarchiver.capture.escalation.adapters import (
     select_cloudflare_solver,
     solver_enabled,
 )
+from webarchiver.capture.escalation.captcha import apply_captcha_token
 from webarchiver.capture.escalation.credentials import LoginCredential, load_credential
 from webarchiver.capture.escalation.detect import (
     detect_captcha,
@@ -38,18 +39,21 @@ _TIERS = ("requests", "browser")
 
 
 class CaptureOrchestrator:
-    def __init__(self, *, settings: Settings | None = None, browser_transport=capture_with_playwright) -> None:
+    def __init__(
+        self,
+        *,
+        settings: Settings | None = None,
+        browser_transport=capture_with_playwright,
+        captcha_token_transport=apply_captcha_token,
+    ) -> None:
         self.settings = settings or get_settings()
         self.browser_transport = browser_transport
+        self.captcha_token_transport = captcha_token_transport
 
     def capture(self, url: str, *, requests_transport, db=None) -> CaptureResult:
         if not self.settings.escalation_enabled or not isinstance(db, Session):
             return requests_transport(url)
-        try:
-            return self._run(db, url, requests_transport)
-        except Exception:
-            # Escalation is best-effort; a failure here must never lose a capture.
-            return requests_transport(url)
+        return self._run(db, url, requests_transport)
 
     # --- ladder -----------------------------------------------------------
 
@@ -64,6 +68,7 @@ class CaptureOrchestrator:
         pool = ProxyPool(db, self.settings)
         cf_solver = select_cloudflare_solver(self.settings)
         captcha_solver = select_captcha_solver(self.settings)
+        user_agent = state.user_agent or self.settings.default_user_agent
 
         proxy = pool.select_for_apex(state)
         proxy_url = proxy.proxy_url if proxy else None
@@ -76,24 +81,39 @@ class CaptureOrchestrator:
         result: CaptureResult | None = None
 
         for _ in range(self.settings.escalation_max_tiers):
-            result = self._fetch(tier, url, requests_transport, state, proxy_url)
+            try:
+                result = self._fetch(tier, url, requests_transport, state, proxy_url, user_agent)
+            except Exception:
+                # Transport/proxy failure: cool down the proxy and fail over to
+                # another. With no proxy (or none left) re-raise so the capture
+                # fails normally — never silently retry unproxied (IP leak).
+                if proxy_id is not None:
+                    pool.report_failure(proxy_id)
+                    rotated = pool.rotate(state, exclude_id=proxy_id)
+                    if rotated is not None:
+                        proxy_url, proxy_id = rotated.proxy_url, rotated.id
+                        continue
+                raise
+
             self._absorb_cookies(state, result)
             cf = detect_cloudflare(result)
             captcha = detect_captcha(result)
-            login = detect_login_required(result)
             needs = detect_needs_browser(result)
+            needs_login = detect_login_required(result).required or (
+                bool(state.flags.get("requires_login")) and state.auth_state != "logged_in"
+            )
             if cf.detected:
                 state.flags["behind_cloudflare"] = True
 
-            if self._ok(result) and not (cf.detected or captcha.detected or needs.needs_browser or login.required):
+            if self._ok(result) and not (cf.detected or captcha.detected or needs.needs_browser or needs_login):
                 outcome = "success"
                 break
 
-            if login.required:
+            if needs_login:
                 if not login_attempted:
                     login_attempted = True
                     credential = load_credential(db, apex_id)
-                    if credential is not None and self._login(state, credential, proxy_url):
+                    if credential is not None and self._login(state, credential, proxy_url, user_agent):
                         continue
                 outcome, challenge_kind = "challenge", "login"
                 break
@@ -108,9 +128,8 @@ class CaptureOrchestrator:
                 break
 
             if captcha.detected:
-                if solver_enabled(captcha_solver) and self._apply_solver(
-                    state, captcha_solver.solve(url=url, kind=captcha.kind, sitekey=captcha.sitekey, proxy_url=proxy_url)
-                ):
+                state.flags["captcha_provider"] = captcha.kind
+                if solver_enabled(captcha_solver) and self._apply_captcha(state, captcha, captcha_solver, url, proxy_url, user_agent):
                     continue
                 outcome, challenge_kind = "challenge", captcha.kind
                 break
@@ -122,21 +141,25 @@ class CaptureOrchestrator:
             outcome = "blocked"
             break
 
-        self._record_learning(state, outcome)
-        final = self._finalize(db, url, apex_id, state, result, outcome, challenge_kind)
-        if proxy_id is not None:
-            (pool.report_success if final is None else pool.report_failure)(proxy_id)
-        if not state.is_default() or store.exists(apex_id):
-            store.save(state)
-        db.flush()
+        # Bookkeeping is best-effort: a failure here must not lose the capture.
+        try:
+            self._record_learning(state, outcome)
+            final = self._finalize(db, url, apex_id, state, result, outcome, challenge_kind)
+            if proxy_id is not None:
+                (pool.report_success if final is None else pool.report_failure)(proxy_id)
+            if not state.is_default() or store.exists(apex_id):
+                store.save(state)
+            db.flush()
+        except Exception:
+            pass
         return result  # type: ignore[return-value]
 
     # --- tiers & helpers --------------------------------------------------
 
-    def _fetch(self, tier: str, url: str, requests_transport, state: ApexSessionState, proxy_url: str | None) -> CaptureResult:
+    def _fetch(self, tier: str, url: str, requests_transport, state: ApexSessionState, proxy_url: str | None, user_agent: str | None) -> CaptureResult:
         cookies = state.httpx_cookies() if state.has_cookies() else None
         storage_state = state.cookies if state.has_cookies() else None
-        with use_capture_session(proxy_url=proxy_url, cookies=cookies, storage_state=storage_state):
+        with use_capture_session(proxy_url=proxy_url, cookies=cookies, storage_state=storage_state, user_agent=user_agent):
             if tier == "browser":
                 return self.browser_transport(url)
             return requests_transport(url)
@@ -158,12 +181,33 @@ class CaptureOrchestrator:
             return True
         return False
 
-    def _login(self, state: ApexSessionState, credential: LoginCredential, proxy_url: str | None) -> bool:
+    def _apply_captcha(self, state, captcha, solver, url: str, proxy_url: str | None, user_agent: str | None) -> bool:
+        outcome = solver.solve(url=url, kind=captcha.kind, sitekey=captcha.sitekey, proxy_url=proxy_url)
+        if not outcome.solved:
+            return False
+        if outcome.cookies:
+            state.merge_cookie_list(outcome.cookies)
+            return True
+        if outcome.token:
+            applied = self.captcha_token_transport(
+                url,
+                kind=captcha.kind,
+                token=outcome.token,
+                storage_state=state.cookies if state.has_cookies() else None,
+                proxy_url=proxy_url,
+                user_agent=user_agent,
+            )
+            self._absorb_cookies(state, applied)
+            return True
+        return False
+
+    def _login(self, state: ApexSessionState, credential: LoginCredential, proxy_url: str | None, user_agent: str | None) -> bool:
         result = attempt_login(
             credential,
             proxy_url=proxy_url,
             cookies=state.httpx_cookies() if state.has_cookies() else None,
             storage_state=state.cookies if state.has_cookies() else None,
+            user_agent=user_agent,
         )
         if result.success:
             state.merge_cookie_list(result.cookies)

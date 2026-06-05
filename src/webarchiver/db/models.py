@@ -513,6 +513,7 @@ class ApexSession(TimestampMixin, Base):
     auth_state: Mapped[str] = mapped_column(String(32), default="unknown", nullable=False)
     tier_floor: Mapped[str] = mapped_column(String(24), default="requests", nullable=False)
     flags_json: Mapped[dict | None] = mapped_column(JSONB, nullable=True)
+    user_agent: Mapped[str | None] = mapped_column(Text, nullable=True)
     cookies_updated_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     last_login_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
 

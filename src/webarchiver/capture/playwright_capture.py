@@ -2,7 +2,11 @@ from __future__ import annotations
 
 from webarchiver.capture.base import CaptureResult
 from webarchiver.capture.network_policy import NetworkRouteAction, decide_network_route
-from webarchiver.capture.proxy_context import current_capture_proxy, current_capture_storage_state
+from webarchiver.capture.proxy_context import (
+    current_capture_proxy,
+    current_capture_storage_state,
+    current_capture_user_agent,
+)
 from webarchiver.capture.requests_capture import fetch_url
 from webarchiver.settings import get_settings
 
@@ -12,13 +16,15 @@ def capture_with_playwright(
     *,
     storage_state: dict | None = None,
     proxy: str | None = None,
+    user_agent: str | None = None,
 ) -> CaptureResult:
     """Render ``url`` in headless Chromium.
 
     ``storage_state`` (Playwright's ``{"cookies": [...], "origins": [...]}``
-    shape) seeds the browser context so a per-apex session carries over; the
-    post-navigation state is returned in ``metadata["storage_state"]`` so the
-    caller can persist any cookies the page set.
+    shape) seeds the browser context so a per-apex session — cookies *and*
+    localStorage — carries over; the post-navigation state is returned in
+    ``metadata["storage_state"]``. ``user_agent`` pins the UA so cookies stay
+    valid across the requests/browser tiers and any human handoff.
     """
 
     try:
@@ -29,6 +35,8 @@ def capture_with_playwright(
     settings = get_settings()
     if storage_state is None:
         storage_state = current_capture_storage_state()
+    if user_agent is None:
+        user_agent = current_capture_user_agent()
     resource_urls: list[str] = []
     network_requests: list[dict[str, str]] = []
     route_discovered_urls: list[str] = []
@@ -38,7 +46,7 @@ def capture_with_playwright(
         if proxy_url:
             launch_kwargs["proxy"] = {"server": proxy_url}
         browser = playwright.chromium.launch(**launch_kwargs)
-        context = browser.new_context(storage_state=storage_state)
+        context = browser.new_context(storage_state=storage_state, user_agent=user_agent)
         page = context.new_page()
 
         def route_network_request(route, request) -> None:

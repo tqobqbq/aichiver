@@ -3,7 +3,11 @@ from __future__ import annotations
 import httpx
 
 from webarchiver.capture.base import CaptureResult
-from webarchiver.capture.proxy_context import current_capture_cookies, current_capture_proxy
+from webarchiver.capture.proxy_context import (
+    current_capture_cookies,
+    current_capture_proxy,
+    current_capture_user_agent,
+)
 from webarchiver.settings import get_settings
 
 
@@ -12,13 +16,14 @@ def fetch_url(
     *,
     cookies: httpx.Cookies | None = None,
     proxy: str | None = None,
+    user_agent: str | None = None,
 ) -> CaptureResult:
     """Fetch ``url`` with httpx.
 
-    ``cookies`` seeds the request jar (per-apex session reuse); any cookies the
-    server sets are returned as a ``[{name, value, domain, path}]`` list in
-    ``metadata["cookies"]`` so the caller can persist them. ``proxy`` overrides
-    the ambient capture proxy contextvar.
+    ``cookies`` seeds the request jar (per-apex session reuse); cookies the
+    server sets come back in ``metadata["cookies"]`` with their attributes
+    (secure/expires/httpOnly). ``proxy`` and ``user_agent`` override the ambient
+    capture-session contextvars.
     """
 
     settings = get_settings()
@@ -33,8 +38,10 @@ def fetch_url(
         cookies = current_capture_cookies()
     if cookies is not None:
         client_kwargs["cookies"] = cookies
+    agent = user_agent or current_capture_user_agent()
+    request_headers = {"User-Agent": agent} if agent else None
     with httpx.Client(**client_kwargs) as client:
-        response = client.get(url)
+        response = client.get(url, headers=request_headers)
         result_cookies = cookie_jar_to_list(client.cookies)
     content_type = response.headers.get("content-type")
     text = response.text if "text" in (content_type or "") or "html" in (content_type or "") else None
@@ -53,8 +60,19 @@ def fetch_url(
     )
 
 
-def cookie_jar_to_list(cookies: httpx.Cookies) -> list[dict[str, str]]:
-    return [
-        {"name": cookie.name, "value": cookie.value or "", "domain": cookie.domain, "path": cookie.path}
-        for cookie in cookies.jar
-    ]
+def cookie_jar_to_list(cookies: httpx.Cookies) -> list[dict[str, object]]:
+    result: list[dict[str, object]] = []
+    for cookie in cookies.jar:
+        entry: dict[str, object] = {
+            "name": cookie.name,
+            "value": cookie.value or "",
+            "domain": cookie.domain,
+            "path": cookie.path,
+            "secure": bool(cookie.secure),
+        }
+        if cookie.expires:
+            entry["expires"] = cookie.expires
+        if cookie.has_nonstandard_attr("HttpOnly") or cookie.has_nonstandard_attr("httponly"):
+            entry["httpOnly"] = True
+        result.append(entry)
+    return result

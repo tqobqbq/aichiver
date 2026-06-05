@@ -1,7 +1,8 @@
 # Fetch-Escalation / Anti-Bot Pipeline — Design
 
 - **Date:** 2026-06-05
-- **Status:** Proposed (design; not yet built)
+- **Status:** Implemented (unit-tested; gaps from the first audit closed — see
+  *Resolution* and *Honest limitations* at the end).
 - **Scope:** Six requested capabilities delivered as one apex-keyed escalation pipeline:
   (1) cookie reuse, (2) login detection + auto-login, (3) proxy pool with auto-try +
   per-apex assignment, (4) runtime "need Playwright?" detection, (5) Cloudflare
@@ -39,27 +40,32 @@ and never overridden. So we insert the pipeline there — once — and every cap
 path (single-URL `capture_url` **and** frontier `run_next`) gets it for free:
 
 ```
-script.capture_url            # baseline_script_base.py:230 (unchanged)
-  └ self.fetch(url)           # MODIFIED: delegate to orchestrator, pass own transport
-     └ CaptureOrchestrator.capture(url, requests_transport=self.capture_transport)
-        ├ own short DB session; load ApexSession (cookies, sticky proxy, learned flags)
-        ├ pick/rotate proxy → use_capture_proxy(picked)        # nested over existing ctx
+script.capture_url            # baseline_script_base.py (unchanged)
+  └ self.fetch(url, db=ctx.db)   # MODIFIED: delegate to orchestrator, pass session + transport
+     └ CaptureOrchestrator.capture(url, requests_transport=self.capture_transport, db=ctx.db)
+        ├ load ApexSession (cookies, sticky proxy, UA, learned flags) on the caller's session
+        ├ pick/rotate proxy + bind cookies/UA via use_capture_session(...)
         ├ run escalation LADDER (tiers below)
-        ├ persist learned state + cookies to ApexSession        # best-effort, separate commit
-        └ return CaptureResult (or 'blocked'/'pending_human' sentinel)
+        ├ persist learned state + cookies to ApexSession   # best-effort, wrapped
+        └ return CaptureResult (tagged 'blocked'/'pending_human' in metadata when escalated)
   └ save_data / discover_urls / record_trial                    # unchanged
 ```
 
-- Orchestrator uses its **own** short-lived session so apex-session learning never
-  rolls back the script's request-scoped transaction (mirrors today's db-free transports).
-- `escalation_enabled=False` → `fetch()` calls `self.capture_transport(url)` directly (today's behavior).
-- An explicit `proxy_url` from `archive_service` stays a hard override (sticky-proxy skipped).
+- Engages only for a real SQLAlchemy `Session` (`isinstance` gate) and when
+  `escalation_enabled`; otherwise `fetch()` calls `self.capture_transport(url)` directly.
+- Apex-session learning runs on the **caller's** session; the bookkeeping tail is wrapped
+  best-effort so it never loses a capture (it is not rollback-isolated — accepted, since
+  learning is idempotent and re-derived next capture; see *Resolution* #2).
+- A transport/proxy error cools the proxy and fails over; with none left it re-raises
+  (never an unproxied retry).
 
-## Data model (`db/models.py` + migration `0100`)
+## Data model (`db/models.py`)
 
-`create_tables()` is `Base.metadata.create_all` so tests pick these up automatically;
-add a matching handwritten `migrations/versions/0100_escalation_pipeline.py`.
-Apex count ≪ URL count, so per-apex rows are cheap; **no new per-URL tables**.
+The repo keeps a single squashed Alembic migration (`0099_final_schema` =
+`Base.metadata.create_all` from the models, enforced by a test), so new tables are
+the models themselves — `create_all`/`0099` build them; **no `0100` is added**
+(that would violate the squash convention). Apex count ≪ URL count, so per-apex
+rows are cheap; **no new per-URL tables**.
 
 - **`ApexSession`** (1/apex): `apex_domain_id` FK·unique, `cookies_json` JSONB (one
   jar per apex in **Playwright `storage_state` shape** so httpx + Playwright share it),
@@ -92,16 +98,21 @@ Pure detection fns + a driver capped at `escalation_max_tiers`. Tiers in order:
 5. **pending_human** (terminal) — park to `PendingHumanChallenge`, return sentinel.
 
 Detection (`capture/escalation/detect.py`, case-insensitive over first N KB + lowercased headers):
-- `detect_cloudflare` — `server: cloudflare`, `cf-mitigated`, `cf-ray`, `__cf_chl*`;
-  403/429/503 + body `just a moment`/`cf-chl`/`challenge-platform`/`attention required`.
+- `detect_cloudflare` — `server: cloudflare`, `cf-mitigated`, challenge **cookies**
+  (`__cf_chl*`/`cf_chl_*`); 403/429/503 + body `just a moment`/`cf-chl`/`challenge-platform`/
+  `attention required`. `cf-ray` is intentionally NOT a signal (it is on every
+  Cloudflare-fronted response, so it would false-positive on normal pages); `cf_clearance`
+  means already cleared, not a challenge.
 - `detect_captcha` — `g-recaptcha`/`recaptcha/api.js`, `h-captcha`/`hcaptcha.com`,
   `cf-turnstile`/`challenges.cloudflare.com/turnstile`; returns `{kind, sitekey}`.
-- `detect_login_required` — 401/403; `final_url` ~ `/login|/signin|?next=|?redirect=`;
-  body `type="password"`/`name="login|username"`/"sign in"; or sticky `requires_login`.
-- `detect_needs_browser` — empty 200 / JS-required marker / `<noscript>`+tiny DOM;
-  **wires the existing advisory policy into runtime**: builds the `signals` dict and
-  calls `script_runtime/capabilities.decide_browser_escalation`, treating
-  `decision=="escalate"` as "go browser".
+- `detect_login_required` — 401; login-ish `final_url`/query; a login form (password field
+  paired with a username/login/email field **or** a sign-in phrase — a lone password field,
+  e.g. change-password, does not trigger); and 403 as a last-resort signal. Sticky
+  `requires_login` is combined in the orchestrator (gated by `auth_state != logged_in`) so
+  a learned login requirement proactively drives a login attempt.
+- `detect_needs_browser` — empty 200 / JS-required marker / `<noscript>`+tiny DOM, **gated to
+  HTML responses** (a short JSON/JS 200 is not an empty shell); **wires the existing advisory
+  policy into runtime** via `script_runtime/capabilities.decide_browser_escalation`.
 
 **Sticky learning** persisted to `ApexSession` (`tier_floor`, `flags`) so the next
 crawl skips wasted tiers. **Decay**: K clean requests-tier successes reset
@@ -159,19 +170,23 @@ redirect, expected marker) → tells background; background `chrome.cookies.getA
 hold API base + token in `chrome.storage.local`. This is exactly the "auto-open, human
 solves, cookies auto-return, crawl resumes" flow requested.
 
-## Files
+## Files (as built)
 
-**New package `src/webarchiver/capture/escalation/`**: `orchestrator.py`, `ladder.py`,
-`detect.py`, `tiers.py`, `cookies.py`, `proxy_pool.py`, `apex_session.py`, `login.py`,
-`crypto.py`, `credentials.py`, `adapters/{base,noop,registry,flaresolverr,twocaptcha,capsolver}.py`.
+**Package `src/webarchiver/capture/escalation/`**: `orchestrator.py` (the ladder),
+`detect.py`, `session.py` (apex session state + cookie helpers), `proxy_pool.py`,
+`login.py`, `credentials.py` (Fernet + repo), `captcha.py` (token injection),
+`handoff.py` (queue ops), `adapters.py` (solver protocols + noop + FlareSolverr/
+2Captcha/CapSolver + registry, all in one module).
 
-**Modify**: `scripts/system/baseline_script_base.py` (`fetch()` delegation + off-switch);
-`capture/requests_capture.py` (`cookies=` param + read-back);
-`capture/playwright_capture.py` (`storage_state=` param + read-back);
-`db/models.py` (+4 tables); `db/enums.py` (+3 statuses); `settings.py` (new settings);
-`api/app.py` (register router); `pyproject.toml` (pin `cryptography`).
+**Modified**: `scripts/system/baseline_script_base.py` (`fetch()` delegation +
+capture-status mapping); `capture/requests_capture.py` (`cookies`/`proxy`/`user_agent`
+params + cookie read-back); `capture/playwright_capture.py` (`storage_state`/`proxy`/
+`user_agent` + read-back); `capture/proxy_context.py` (`use_capture_session` binds
+proxy+cookies+storage_state+UA); `db/models.py` (+4 tables, `ApexSession.user_agent`);
+`db/enums.py` (+3 statuses); `settings.py`; `application/frontier.py` (park/blocked
+outcomes); `api/app.py`; `pyproject.toml` (pin `cryptography`).
 
-**Add**: `api/routes_human_handoff.py`; `migrations/versions/0100_escalation_pipeline.py`; `extension/` (manifest v3 companion).
+**Added**: `api/routes_human_handoff.py`; `extension/` (manifest v3 companion).
 
 ## Build sequence (TDD; no commits unless asked)
 
@@ -198,11 +213,57 @@ solves, cookies auto-return, crawl resumes" flow requested.
   `human_handoff_token`, capture a JS-only page (→ browser escalation) and a captcha page
   (→ pending_human → extension solve → resume).
 
+## Resolution — 2026-06-05
+
+The first audit's open gaps were then closed (or consciously accepted). Status:
+
+1. **Migration — resolved as convention.** Not a real gap: the repo enforces a
+   single squashed migration (`test_alembic_revision_graph_is_squashed_to_final_schema_head`),
+   and `0099`'s `create_all` builds the 4 new tables + the enum with all values from
+   the models. No `0100` is added by design.
+2. **Transaction isolation — accepted tradeoff.** The orchestrator uses the caller's
+   session and the bookkeeping tail is wrapped best-effort (a learning/persist error
+   never loses the capture). Apex learning therefore shares the capture transaction; it
+   is **not** rollback-isolated. Accepted because learning is idempotent and re-derived
+   on the next capture, and sharing the session keeps the design simple and testable.
+3. **Captcha token application — implemented.** `capture/escalation/captcha.py`
+   `apply_captcha_token` injects a solver token into the standard response field and
+   submits via a browser; the orchestrator applies it and absorbs the cleared cookies.
+   Best-effort and browser-shaped (not unit-verified against live captchas).
+4. **Proxy auto-try within a capture — implemented.** A transport failure cools the
+   proxy down and rotates to the next within the bounded ladder; with no proxy left it
+   re-raises rather than silently fetching unproxied (no IP leak).
+5. **Detection coverage — implemented.** CF challenge cookies + 403 + login
+   username/email fields + sticky `requires_login` now covered; `cf-ray` intentionally
+   excluded (see above).
+6. **Atomic handoff claim — implemented.** `claim_next` uses
+   `with_for_update(skip_locked=True)` (row-locked on Postgres; a no-op on the sqlite
+   test bind).
+7. **Files section — updated** to the real module layout (above).
+
+Also added beyond the original audit: full cookie fidelity (secure/expires/httpOnly +
+localStorage origins), CSRF-aware form login (the login page is fetched and hidden
+fields scraped before POST), and a per-apex `User-Agent` (pinned from config or the
+human-handoff browser) so cleared/login cookies stay valid across tiers.
+
 ## Honest limitations (set expectations)
 
-- "Cloudflare bypass" and "captcha auto-solve" are **best-effort**: headless Playwright
-  will **not** reliably pass managed challenges / Turnstile without a paid solver. That is
-  precisely why the solver adapters and the human-handoff path exist. Default behavior
-  detects-and-escalates; it does not promise to defeat every challenge.
+- **Not verified against live targets.** All ~70 escalation tests use mocks/stubs/fakes
+  and sqlite; no real HTTP fetch, browser launch, proxy, Cloudflare site, captcha, or
+  loaded extension has been exercised. The control-flow and DB logic are tested; real-world
+  efficacy is not.
+- **Browser-dependent paths are unit-tested at the orchestration layer only.** Captcha
+  token injection (`captcha.py`), browser login, and the Playwright tier are `pragma: no
+  cover` — the orchestrator's *use* of them is tested with fakes, the browser code itself is
+  not run here.
+- **Cloudflare/captcha auto-solve is best-effort.** Headless Playwright will not reliably
+  pass managed challenges / Turnstile without a configured external solver. Even with the
+  human handoff, `cf_clearance` is bound to UA **and IP**: the UA is now pinned from the
+  solver's browser, but if the human solves on a different network than the crawler's proxy,
+  the cleared cookie may still be rejected. Login cookies transfer far more reliably.
+- **Detection is heuristic.** Marker/header/URL based; it will drift as sites and Cloudflare
+  change, and can false-positive/negative. The ladder is bounded and degrades to a human.
 - Anti-bot evasion can conflict with site ToS — this pipeline is for the operator's own
   authorized archival use; per-apex enablement keeps it deliberate, not blanket.
+
+

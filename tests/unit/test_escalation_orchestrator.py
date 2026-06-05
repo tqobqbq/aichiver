@@ -155,3 +155,113 @@ def test_fetch_delegates_through_baseline_script(monkeypatch) -> None:
     out = BaselineCrawlerScript.__new__(BaselineCrawlerScript).fetch("https://example.com/", db="sentinel")
     assert out.html == "delegated"
     assert captured == {"url": "https://example.com/", "db": "sentinel"}
+
+
+def test_proxy_failure_cools_down_and_fails_over() -> None:
+    from webarchiver.db.models import ProxyEndpoint
+
+    db, engine = _db()
+    try:
+        _apex_id(db)
+        db.add_all([ProxyEndpoint(proxy_url="http://p1", weight=100), ProxyEndpoint(proxy_url="http://p2", weight=90)])
+        db.flush()
+        calls = []
+
+        def transport(u):
+            calls.append(u)
+            if len(calls) == 1:
+                raise RuntimeError("proxy down")
+            return _result()
+
+        orch = CaptureOrchestrator(settings=Settings(proxy_pool_enabled=True))
+        out = orch.capture("https://example.com/", requests_transport=transport, db=db)
+        assert out.status_code == 200
+        assert len(calls) == 2  # failed over to the second proxy
+        degraded = [p for p in db.query(ProxyEndpoint).all() if p.health == "degraded"]
+        assert len(degraded) == 1  # the failed proxy was cooled down
+    finally:
+        db.close(); engine.dispose()
+
+
+def test_transport_error_without_proxy_reraises_no_unproxied_fallback() -> None:
+    db, engine = _db()
+    try:
+        _apex_id(db)
+
+        def transport(u):
+            raise RuntimeError("network down")
+
+        orch = CaptureOrchestrator(settings=Settings(proxy_pool_enabled=False))
+        try:
+            orch.capture("https://example.com/", requests_transport=transport, db=db)
+        except RuntimeError:
+            pass
+        else:
+            raise AssertionError("expected the transport error to propagate (no silent unproxied retry)")
+    finally:
+        db.close(); engine.dispose()
+
+
+def test_sticky_requires_login_triggers_proactive_login(monkeypatch) -> None:
+    from webarchiver.capture.escalation import credentials
+    from webarchiver.capture.escalation.login import LoginResult
+
+    db, engine = _db()
+    try:
+        apex_id = _apex_id(db)
+        credentials.store_credential(db, apex_domain_id=apex_id, login_url="https://example.com/login", username="a", secret="b")
+        store = ApexSessionStore(db)
+        seeded = store.load(apex_id)
+        seeded.flags = {"requires_login": True}
+        store.save(seeded)
+        db.flush()
+
+        monkeypatch.setattr(
+            "webarchiver.capture.escalation.orchestrator.attempt_login",
+            lambda *a, **k: LoginResult(True, cookies=[{"name": "sess", "value": "1", "domain": "example.com", "path": "/"}]),
+        )
+        orch = CaptureOrchestrator(settings=Settings())
+        orch.capture("https://example.com/", requests_transport=lambda u: _result(), db=db)
+        reloaded = ApexSessionStore(db).load(apex_id)
+        assert reloaded.auth_state == "logged_in"
+    finally:
+        db.close(); engine.dispose()
+
+
+def test_captcha_token_is_applied_via_browser(monkeypatch) -> None:
+    from webarchiver.capture.escalation.adapters import SolveOutcome
+
+    db, engine = _db()
+    try:
+        _apex_id(db)
+
+        class FakeSolver:
+            name = "fake"
+
+            def solve(self, **kwargs):
+                return SolveOutcome(solved=True, token="TK")
+
+        monkeypatch.setattr("webarchiver.capture.escalation.orchestrator.select_captcha_solver", lambda s: FakeSolver())
+        captured = {}
+
+        def token_transport(url, *, kind, token, storage_state, proxy_url, user_agent):
+            captured["token"] = token
+            cleared = _result()
+            cleared.metadata["cookies"] = [{"name": "cleared", "value": "1", "domain": "example.com", "path": "/"}]
+            return cleared
+
+        calls = []
+        recaptcha = _result(html='<div class="g-recaptcha" data-sitekey="k"></div>')
+
+        def transport(u):
+            calls.append(u)
+            return recaptcha if len(calls) == 1 else _result()
+
+        orch = CaptureOrchestrator(settings=Settings(), captcha_token_transport=token_transport)
+        out = orch.capture("https://example.com/", requests_transport=transport, db=db)
+        assert captured["token"] == "TK"
+        assert "escalation" not in out.metadata  # solved -> normal success
+        assert {c["name"] for c in ApexSessionStore(db).load(_apex_id(db)).cookies["cookies"]} == {"cleared"}
+    finally:
+        db.close(); engine.dispose()
+

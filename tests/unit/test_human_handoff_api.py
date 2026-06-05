@@ -96,6 +96,23 @@ def test_submit_solution_rejects_bad_token() -> None:
         db.close(); engine.dispose()
 
 
+def test_submit_solution_pins_user_agent() -> None:
+    db, engine = _db()
+    try:
+        challenge = handoff.park_challenge(db, url="https://example.com/x", apex_domain_id=3, challenge_kind="cloudflare")
+        claimed = handoff.claim_next(db, ttl_seconds=900)
+        handoff.submit_solution(
+            db,
+            challenge_id=challenge.id,
+            claim_token=claimed.claim_token,
+            cookies=[{"name": "cf", "value": "1", "domain": "example.com", "path": "/"}],
+            user_agent="Mozilla/5.0 (Test) Solver",
+        )
+        assert ApexSessionStore(db).load(3).user_agent == "Mozilla/5.0 (Test) Solver"
+    finally:
+        db.close(); engine.dispose()
+
+
 # --- API layer (TestClient) ---------------------------------------------------
 
 

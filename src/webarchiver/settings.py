@@ -61,6 +61,7 @@ class Settings(BaseSettings):
     escalation_enabled: bool = True
     escalation_max_tiers: int = Field(default=4, gt=0)
     escalation_tier_floor_decay_successes: int = Field(default=5, gt=0)
+    default_user_agent: str | None = None
     proxy_pool_enabled: bool = False
     proxy_cooldown_seconds: float = Field(default=300.0, ge=0)
     human_handoff_enabled: bool = True

@@ -56,6 +56,7 @@ def submit_cookies(challenge_id: int, payload: dict, _: None = Depends(require_h
         claim_token=str(payload.get("claim_token") or ""),
         cookies=cookies,
         final_url=payload.get("final_url"),
+        user_agent=payload.get("user_agent"),
     )
     status = result.get("status")
     if status == "not_found":

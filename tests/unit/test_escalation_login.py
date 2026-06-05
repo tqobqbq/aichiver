@@ -79,3 +79,23 @@ def test_extra_fields_are_submitted() -> None:
     with patch("webarchiver.capture.escalation.login.httpx.Client", return_value=client) as mock_client:
         attempt_login(cred)
     assert mock_client.return_value.post.call_args.kwargs["data"]["csrf_token"] == "tok"
+
+
+def test_form_post_login_scrapes_and_submits_csrf_token() -> None:
+    get_response = MagicMock()
+    get_response.text = (
+        '<form action="/login" method="post">'
+        '<input type="hidden" name="csrf_token" value="ABC123">'
+        '<input name="username"><input type="password" name="password">'
+        "</form>"
+    )
+    cred = LoginCredential(apex_domain_id=1, login_url="https://example.com/login", username="alice", secret="pw", success_markers=["Logout"])
+    client = _client_returning(200, "<a>Logout</a>", {"session": "x"})
+    client.get.return_value = get_response
+    with patch("webarchiver.capture.escalation.login.httpx.Client", return_value=client):
+        result = attempt_login(cred)
+    data = client.post.call_args.kwargs["data"]
+    assert data["csrf_token"] == "ABC123"
+    assert data["password"] == "pw"
+    assert result.success
+

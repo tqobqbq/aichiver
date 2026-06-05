@@ -9,7 +9,10 @@ from webarchiver.capture.escalation.detect import (
 )
 
 
-def _result(*, status=200, html="", headers=None, final_url="https://example.com/", content_type="text/html"):
+def _result(*, status=200, html="", headers=None, final_url="https://example.com/", content_type="text/html", cookies=None):
+    metadata = {"headers": headers or {"content-type": content_type}}
+    if cookies is not None:
+        metadata["cookies"] = cookies
     return CaptureResult(
         request_url="https://example.com/",
         final_url=final_url,
@@ -18,7 +21,7 @@ def _result(*, status=200, html="", headers=None, final_url="https://example.com
         html=html,
         text_content=html,
         raw_bytes=(html or "").encode("utf-8"),
-        metadata={"headers": headers or {"content-type": content_type}},
+        metadata=metadata,
     )
 
 
@@ -37,6 +40,23 @@ def test_detect_cloudflare_via_mitigated_header() -> None:
 
 def test_detect_cloudflare_negative_on_normal_page() -> None:
     assert not detect_cloudflare(_result(html="<html><body>hello</body></html>", headers={"server": "nginx"})).detected
+
+
+def test_detect_cloudflare_via_challenge_cookie() -> None:
+    sig = detect_cloudflare(
+        _result(status=403, html="blocked", headers={"server": "cloudflare"},
+                cookies=[{"name": "__cf_chl_tk", "value": "x", "domain": "example.com", "path": "/"}])
+    )
+    assert sig.detected and sig.reason == "cf_challenge_cookie"
+
+
+def test_detect_cloudflare_ignores_cf_ray_and_cf_clearance() -> None:
+    # cf-ray is on every CF response; cf_clearance means already cleared. Neither is a challenge.
+    assert not detect_cloudflare(
+        _result(html="<html><body>ok</body></html>", headers={"server": "cloudflare", "cf-ray": "abc123"},
+                cookies=[{"name": "cf_clearance", "value": "ok", "domain": "example.com", "path": "/"}])
+    ).detected
+
 
 
 def test_detect_captcha_kinds_and_sitekey() -> None:
@@ -58,9 +78,22 @@ def test_detect_login_required_variants() -> None:
     ).required
 
 
+def test_detect_login_required_username_field_form() -> None:
+    # password + username field (no sign-in phrase) still counts as a login form.
+    assert detect_login_required(
+        _result(html='<form><input name="username"><input type="password" name="pw"></form>')
+    ).required
+
+
+def test_detect_login_required_on_403() -> None:
+    sig = detect_login_required(_result(status=403, html="Forbidden"))
+    assert sig.required and sig.reason == "http_403"
+
+
 def test_detect_login_not_required_for_password_field_without_signin_context() -> None:
     # A change-password style field on an already-authed page should not trigger login.
     assert not detect_login_required(_result(html='<input type="password" name="new_pw">')).required
+
 
 
 def test_detect_needs_browser_on_empty_shell() -> None:
@@ -81,3 +114,8 @@ def test_detect_needs_browser_false_when_already_playwright() -> None:
     result = _result(status=200, html='<div id="root"></div>')
     result.metadata["transport"] = "playwright"
     assert not detect_needs_browser(result).needs_browser
+
+
+def test_detect_needs_browser_false_for_non_html_resource() -> None:
+    # A short JSON/JS 200 is not an empty HTML shell; don't waste a browser render.
+    assert not detect_needs_browser(_result(status=200, html='{"ok":true}', content_type="application/json")).needs_browser

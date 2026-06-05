@@ -38,9 +38,14 @@ _CF_INTERACTIVE_MARKERS = (
     "cf-chl",
     "turnstile",
 )
+# Cookies Cloudflare sets while issuing a challenge (cf_clearance means already
+# cleared, so it is NOT a challenge signal). `cf-ray` is deliberately excluded:
+# it is present on every Cloudflare-fronted response, challenge or not.
+_CF_CHALLENGE_COOKIE_PREFIXES = ("__cf_chl", "cf_chl_")
 _LOGIN_URL_MARKERS = ("/login", "/signin", "/sign-in", "/account/login", "/users/sign_in", "/auth/login")
 _LOGIN_QUERY_MARKERS = ("next=", "redirect=", "returnurl=", "return_to=")
 _LOGIN_PHRASES = ("sign in", "log in", "sign-in", "log-in", "please log in", "continue with")
+_LOGIN_FIELD_MARKERS = ('name="login"', 'name="username"', 'name="email"', 'name="user"', 'type="email"')
 _JS_REQUIRED_MARKERS = (
     "enable javascript",
     "please enable js",
@@ -91,20 +96,44 @@ def _headers(result: CaptureResult) -> dict[str, str]:
     return {str(k).lower(): str(v).lower() for k, v in headers.items()}
 
 
+def _cookie_names(result: CaptureResult) -> list[str]:
+    cookies = result.metadata.get("cookies") if isinstance(result.metadata, dict) else None
+    if not isinstance(cookies, list):
+        return []
+    return [str(c.get("name", "")).lower() for c in cookies if isinstance(c, dict)]
+
+
+def _is_html(result: CaptureResult) -> bool:
+    content_type = (result.content_type or "").lower()
+    return content_type == "" or "html" in content_type or "xml" in content_type
+
+
+
 def detect_cloudflare(result: CaptureResult) -> CloudflareSignal:
     headers = _headers(result)
     body = _body(result)
     server_is_cf = "cloudflare" in headers.get("server", "")
     body_markers = [marker for marker in _CF_BODY_MARKERS if marker in body]
+    challenge_cookie = any(
+        name.startswith(prefix) for name in _cookie_names(result) for prefix in _CF_CHALLENGE_COOKIE_PREFIXES
+    )
     detected = (
         "cf-mitigated" in headers
         or bool(body_markers)
+        or challenge_cookie
         or (server_is_cf and result.status_code in _CHALLENGE_STATUSES)
     )
     if not detected:
         return CloudflareSignal(False)
     interactive = any(marker in body for marker in _CF_INTERACTIVE_MARKERS)
-    reason = "cf_body_marker" if body_markers else ("cf_mitigated_header" if "cf-mitigated" in headers else "cf_challenge_status")
+    if body_markers:
+        reason = "cf_body_marker"
+    elif challenge_cookie:
+        reason = "cf_challenge_cookie"
+    elif "cf-mitigated" in headers:
+        reason = "cf_mitigated_header"
+    else:
+        reason = "cf_challenge_status"
     return CloudflareSignal(True, interactive=interactive, reason=reason)
 
 
@@ -132,13 +161,20 @@ def detect_login_required(result: CaptureResult) -> LoginSignal:
         return LoginSignal(True, reason="redirect_to_login")
     body = _body(result)
     has_password = 'type="password"' in body or 'name="password"' in body
-    if has_password and any(phrase in body for phrase in _LOGIN_PHRASES):
+    has_identity = any(marker in body for marker in _LOGIN_FIELD_MARKERS) or any(phrase in body for phrase in _LOGIN_PHRASES)
+    # A lone password field (e.g. a change-password form on an authed page) is not
+    # a login wall; pair it with an identity field or a sign-in phrase.
+    if has_password and has_identity:
         return LoginSignal(True, reason="login_form")
+    if result.status_code == 403:
+        return LoginSignal(True, reason="http_403")
     return LoginSignal(False)
 
 
 def detect_needs_browser(result: CaptureResult) -> RenderSignal:
     if isinstance(result.metadata, dict) and result.metadata.get("transport") == "playwright":
+        return RenderSignal(False)
+    if not _is_html(result):
         return RenderSignal(False)
     signals: dict[str, object] = {}
     body = _body(result)

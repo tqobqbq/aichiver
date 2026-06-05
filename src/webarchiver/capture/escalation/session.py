@@ -10,6 +10,7 @@ persists it to the ``apex_sessions`` table.
 
 from __future__ import annotations
 
+import http.cookiejar as cookiejar
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 
@@ -17,6 +18,8 @@ import httpx
 from sqlalchemy.orm import Session
 
 from webarchiver.db.models import ApexSession
+
+_COOKIE_ATTRS = ("secure", "expires", "httpOnly", "sameSite")
 
 
 def empty_storage_state() -> dict:
@@ -29,7 +32,29 @@ def storage_state_to_httpx(state: dict | None) -> httpx.Cookies:
         name = cookie.get("name")
         if not name:
             continue
-        jar.set(name, cookie.get("value") or "", domain=cookie.get("domain") or "", path=cookie.get("path") or "/")
+        domain = cookie.get("domain") or ""
+        expires = cookie.get("expires")
+        jar.jar.set_cookie(
+            cookiejar.Cookie(
+                version=0,
+                name=name,
+                value=cookie.get("value") or "",
+                port=None,
+                port_specified=False,
+                domain=domain,
+                domain_specified=bool(domain),
+                domain_initial_dot=domain.startswith("."),
+                path=cookie.get("path") or "/",
+                path_specified=True,
+                secure=bool(cookie.get("secure")),
+                expires=int(expires) if isinstance(expires, (int, float)) and expires > 0 else None,
+                discard=False,
+                comment=None,
+                comment_url=None,
+                rest={"HttpOnly": ""} if cookie.get("httpOnly") else {},
+                rfc2109=False,
+            )
+        )
     return jar
 
 
@@ -37,24 +62,41 @@ def _cookie_key(cookie: dict) -> tuple[str, str, str]:
     return (cookie.get("domain") or "", cookie.get("path") or "/", cookie["name"])
 
 
-def merge_cookies(state: dict | None, incoming: list[dict] | None) -> dict:
-    """Merge a ``[{name, value, domain, path}]`` list into a storage_state,
-    keyed by (domain, path, name) so later values win and duplicates collapse."""
+def _normalize_cookie(cookie: dict) -> dict:
+    out = {
+        "name": cookie["name"],
+        "value": cookie.get("value") or "",
+        "domain": cookie.get("domain") or "",
+        "path": cookie.get("path") or "/",
+    }
+    for attr in _COOKIE_ATTRS:
+        if cookie.get(attr) is not None:
+            out[attr] = cookie[attr]
+    return out
 
-    merged = {_cookie_key(c): c for c in (state or {}).get("cookies", []) or [] if c.get("name")}
+
+def merge_cookies(state: dict | None, incoming: list[dict] | None) -> dict:
+    """Merge a cookie list into a storage_state, keyed by (domain, path, name)
+    so later values win and duplicates collapse. Full cookie attributes
+    (secure/expires/httpOnly/sameSite) and the origins (localStorage) are kept."""
+
+    merged = {_cookie_key(c): _normalize_cookie(c) for c in (state or {}).get("cookies", []) or [] if c.get("name")}
     for cookie in incoming or []:
-        if not cookie.get("name"):
-            continue
-        merged[_cookie_key(cookie)] = {
-            "name": cookie["name"],
-            "value": cookie.get("value") or "",
-            "domain": cookie.get("domain") or "",
-            "path": cookie.get("path") or "/",
-        }
+        if cookie.get("name"):
+            merged[_cookie_key(cookie)] = _normalize_cookie(cookie)
     result = dict(state or {})
     result["cookies"] = list(merged.values())
     result.setdefault("origins", (state or {}).get("origins", []) if state else [])
     return result
+
+
+def merge_origins(existing: list | None, incoming: list | None) -> list:
+    """Merge Playwright storage_state ``origins`` (localStorage) by origin URL."""
+    by_origin = {o.get("origin"): o for o in (existing or []) if isinstance(o, dict) and o.get("origin")}
+    for origin in incoming or []:
+        if isinstance(origin, dict) and origin.get("origin"):
+            by_origin[origin["origin"]] = origin
+    return list(by_origin.values())
 
 
 @dataclass(slots=True)
@@ -65,6 +107,7 @@ class ApexSessionState:
     auth_state: str = "unknown"
     tier_floor: str = "requests"
     flags: dict = field(default_factory=dict)
+    user_agent: str | None = None
 
     def httpx_cookies(self) -> httpx.Cookies:
         return storage_state_to_httpx(self.cookies)
@@ -80,6 +123,7 @@ class ApexSessionState:
             and self.auth_state == "unknown"
             and self.sticky_proxy_id is None
             and not self.flags
+            and self.user_agent is None
         )
 
     def merge_cookie_list(self, incoming: list[dict] | None) -> None:
@@ -87,8 +131,12 @@ class ApexSessionState:
             self.cookies = merge_cookies(self.cookies, incoming)
 
     def merge_storage_state(self, state: dict | None) -> None:
-        if state and state.get("cookies"):
+        if not state:
+            return
+        if state.get("cookies"):
             self.cookies = merge_cookies(self.cookies, state.get("cookies"))
+        if state.get("origins"):
+            self.cookies["origins"] = merge_origins(self.cookies.get("origins"), state.get("origins"))
 
 
 class ApexSessionStore:
@@ -112,6 +160,7 @@ class ApexSessionStore:
             auth_state=row.auth_state,
             tier_floor=row.tier_floor,
             flags=dict(row.flags_json) if isinstance(row.flags_json, dict) else {},
+            user_agent=row.user_agent,
         )
 
     def save(self, state: ApexSessionState) -> ApexSession:
@@ -126,6 +175,7 @@ class ApexSessionStore:
         row.auth_state = state.auth_state
         row.tier_floor = state.tier_floor
         row.flags_json = state.flags or None
+        row.user_agent = state.user_agent
         if state.auth_state == "logged_in":
             row.last_login_at = datetime.now(UTC)
         self.db.flush()

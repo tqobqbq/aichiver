@@ -67,6 +67,7 @@ def claim_next(db: Session, *, ttl_seconds: float, now: datetime | None = None) 
             | ((PendingHumanChallenge.status == "claimed") & (PendingHumanChallenge.expires_at < now))
         )
         .order_by(PendingHumanChallenge.created_at.asc(), PendingHumanChallenge.id.asc())
+        .with_for_update(skip_locked=True)
         .first()
     )
     if row is None:
@@ -86,6 +87,7 @@ def submit_solution(
     claim_token: str,
     cookies: list[dict],
     final_url: str | None = None,
+    user_agent: str | None = None,
     now: datetime | None = None,
 ) -> dict:
     """Accept solved cookies from the extension, persist them to the apex
@@ -104,6 +106,9 @@ def submit_solution(
     state = store.load(row.apex_domain_id)
     state.merge_cookie_list(cookies)
     state.auth_state = "logged_in" if row.challenge_kind == "login" else state.auth_state
+    if user_agent:
+        # Pin the solver's UA so the replayed cookies (e.g. cf_clearance) stay valid.
+        state.user_agent = user_agent
     state.flags.pop("behind_cloudflare", None)
     state.flags.pop("requires_login", None)
     store.save(state)
