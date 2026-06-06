@@ -1,0 +1,199 @@
+from __future__ import annotations
+
+import json
+
+import pytest
+from pydantic import ValidationError
+
+from webarchiver.site_ai.agent_lease import (
+    ControlEnvelope,
+    FolderRequest,
+    Lease,
+    LeaseState,
+    LeaseTransitionError,
+    control_envelope_schema,
+)
+from webarchiver.site_ai.agent_run import AgentRun, AgentRunError
+from webarchiver.site_ai.agent_supervisor import (
+    AgentTurnResult,
+    ResolvedTarget,
+    SiteAiAgentSupervisor,
+    SupervisorStateError,
+    TargetValidationError,
+)
+
+
+# -- lease state machine -----------------------------------------------------------
+def test_lease_follows_allowed_transitions() -> None:
+    lease = Lease(lease_id="a", run_id="r", apex_domain_id=1, apex_hostname="h", folder_key="new", draft_root="/x")
+    assert lease.state is LeaseState.REQUESTED
+    lease.transition(LeaseState.ACTIVE)
+    assert lease.writable is True
+    lease.transition(LeaseState.FINISHED)
+    lease.transition(LeaseState.APPROVED)
+    assert lease.is_terminal is True
+
+
+def test_lease_rejects_illegal_transition() -> None:
+    lease = Lease(lease_id="a", run_id="r", apex_domain_id=1, apex_hostname="h", folder_key="new", draft_root="/x")
+    with pytest.raises(LeaseTransitionError):
+        lease.transition(LeaseState.APPROVED)
+
+
+# -- control envelope --------------------------------------------------------------
+def test_control_envelope_requires_payload_for_action() -> None:
+    with pytest.raises(ValidationError):
+        ControlEnvelope(phase="select", action="request_folder", reason="x")
+    with pytest.raises(ValidationError):
+        ControlEnvelope(phase="write", action="request_switch", reason="x")
+    ok = ControlEnvelope(phase="write", action="finish", reason="done")
+    assert ok.action == "finish"
+
+
+def test_folder_request_validates_choice_payload() -> None:
+    with pytest.raises(ValidationError):
+        FolderRequest(choice="existing")
+    with pytest.raises(ValidationError):
+        FolderRequest(choice="new")
+    assert FolderRequest(choice="existing", folder_id=5).folder_id == 5
+
+
+def test_control_envelope_schema_is_json_schema() -> None:
+    schema = control_envelope_schema()
+    assert schema["type"] == "object"
+    assert "action" in schema["properties"]
+
+
+# -- run directory + draft guard ---------------------------------------------------
+def test_agent_run_round_trips_inputs_outputs_and_sessions(tmp_path) -> None:
+    run = AgentRun(tmp_path, "wa-run-1").ensure_dirs()
+    run.write_input("prompt.md", "explore")
+    run.write_output("final.json", json.dumps({"ok": True}))
+    run.save_session("codex", "sess-9")
+    assert json.loads(run.read_output("final.json"))["ok"] is True
+    assert run.load_session("codex") == "sess-9"
+    assert run.load_session("claude") is None
+
+
+def test_create_draft_copies_source_and_discards(tmp_path) -> None:
+    source = tmp_path / "scripts" / "123"
+    source.mkdir(parents=True)
+    (source / "crawler.py").write_text("print('x')", encoding="utf-8")
+    run = AgentRun(tmp_path / "runs", "r3").ensure_dirs()
+
+    draft = run.create_draft("existing-123", source_dir=source)
+    assert (draft / "crawler.py").read_text(encoding="utf-8") == "print('x')"
+    assert run.discard_draft("existing-123") is True
+    assert run.discard_draft("existing-123") is False
+
+
+def test_draft_root_blocks_symlink_escape(tmp_path) -> None:
+    run = AgentRun(tmp_path, "r4")
+    with pytest.raises(AgentRunError):
+        run.draft_root("../escape")
+
+
+# -- supervisor orchestration ------------------------------------------------------
+class _FakeAgent:
+    def __init__(self, envelopes: list[ControlEnvelope]) -> None:
+        self.envelopes = list(envelopes)
+        self.calls: list[dict[str, object]] = []
+
+    def __call__(self, *, phase, sandbox, cwd, resume_session, prompt, output_schema) -> AgentTurnResult:
+        self.calls.append({"phase": phase, "sandbox": sandbox, "cwd": str(cwd), "resume": resume_session})
+        return AgentTurnResult(envelope=self.envelopes.pop(0), session_id="sess-1")
+
+
+def _existing_validator(request: FolderRequest) -> ResolvedTarget:
+    return ResolvedTarget(folder_key=f"existing-{request.folder_id}", source_dir=None)
+
+
+def _supervisor(tmp_path, agent, validator) -> SiteAiAgentSupervisor:
+    return SiteAiAgentSupervisor(
+        run=AgentRun(tmp_path, "wa-siteai-run"),
+        repo_root=tmp_path,
+        apex_domain_id=7,
+        apex_hostname="example.com",
+        agent_turn=agent,
+        validate_target=validator,
+    )
+
+
+def test_supervisor_select_grant_write_finish_approve(tmp_path) -> None:
+    agent = _FakeAgent(
+        [
+            ControlEnvelope(phase="select", action="request_folder", reason="pick", folder=FolderRequest(choice="existing", folder_id=123)),
+            ControlEnvelope(phase="write", action="finish", reason="done", generated_spec_path="generated_spec.json"),
+        ]
+    )
+    sup = _supervisor(tmp_path, agent, _existing_validator)
+
+    envelope = sup.select(evidence={"urls": 3}, prompt="explore")
+    assert envelope.action == "request_folder"
+    assert agent.calls[0]["sandbox"] == "read-only"
+
+    lease = sup.grant(envelope)
+    assert lease.state is LeaseState.ACTIVE
+    assert sup.run.draft_root("existing-123").exists()
+
+    write_envelope = sup.write(prompt="edit the draft")
+    assert write_envelope.action == "finish"
+    assert agent.calls[1]["sandbox"] == "workspace-write"
+    assert agent.calls[1]["cwd"] == str(sup.run.draft_root("existing-123"))
+    assert agent.calls[1]["resume"] == "sess-1"
+
+    sup.finish()
+    sup.approve()
+    assert lease.state is LeaseState.APPROVED
+    audit = (sup.run.root / "audit" / "leases.jsonl").read_text(encoding="utf-8")
+    assert "grant" in audit and "approve" in audit
+
+
+def test_supervisor_grant_is_fail_closed(tmp_path) -> None:
+    def _reject(_request: FolderRequest) -> ResolvedTarget:
+        raise TargetValidationError("folder not owned by this apex")
+
+    agent = _FakeAgent([])
+    sup = _supervisor(tmp_path, agent, _reject)
+    envelope = ControlEnvelope(phase="select", action="request_folder", reason="x", folder=FolderRequest(choice="existing", folder_id=999))
+
+    with pytest.raises(TargetValidationError):
+        sup.grant(envelope)
+    assert sup.lease is None
+    assert not sup.run.draft_root("existing-999").exists()
+
+
+def test_supervisor_discard_removes_draft(tmp_path) -> None:
+    agent = _FakeAgent(
+        [ControlEnvelope(phase="select", action="request_folder", reason="pick", folder=FolderRequest(choice="existing", folder_id=5))]
+    )
+    sup = _supervisor(tmp_path, agent, _existing_validator)
+    lease = sup.grant(sup.select(evidence={}, prompt="explore"))
+    assert sup.run.draft_root("existing-5").exists()
+
+    sup.discard()
+    assert lease.state is LeaseState.DISCARDED
+    assert not sup.run.draft_root("existing-5").exists()
+
+
+def test_supervisor_switch_revokes_old_and_grants_new(tmp_path) -> None:
+    agent = _FakeAgent(
+        [ControlEnvelope(phase="select", action="request_folder", reason="pick", folder=FolderRequest(choice="existing", folder_id=1))]
+    )
+    sup = _supervisor(tmp_path, agent, _existing_validator)
+    first = sup.grant(sup.select(evidence={}, prompt="explore"))
+
+    switch_envelope = ControlEnvelope(
+        phase="write", action="request_switch", reason="wrong family", switch_target=FolderRequest(choice="existing", folder_id=2)
+    )
+    second = sup.switch(switch_envelope)
+
+    assert first.state is LeaseState.REVOKED
+    assert second.state is LeaseState.ACTIVE
+    assert second.folder_key == "existing-2"
+
+
+def test_supervisor_write_requires_active_lease(tmp_path) -> None:
+    sup = _supervisor(tmp_path, _FakeAgent([]), _existing_validator)
+    with pytest.raises(SupervisorStateError):
+        sup.write(prompt="edit")
