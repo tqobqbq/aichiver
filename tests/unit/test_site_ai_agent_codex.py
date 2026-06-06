@@ -1,0 +1,72 @@
+from __future__ import annotations
+
+import json
+from pathlib import Path
+from types import SimpleNamespace
+
+from webarchiver.site_ai import agent_codex
+from webarchiver.site_ai.agent_codex import codex_agent_turn
+from webarchiver.site_ai.agent_lease import control_envelope_schema
+
+
+def _fake_run_factory(captured: dict, envelope: dict, session_event: str = '{"session_id": "sess-7"}\n'):
+    def fake_run(argv, *, input, text, capture_output, timeout):
+        captured.setdefault("argvs", []).append(argv)
+        out = Path(argv[argv.index("--output-last-message") + 1])
+        out.write_text(json.dumps(envelope), encoding="utf-8")
+        return SimpleNamespace(returncode=0, stdout=session_event, stderr="")
+
+    return fake_run
+
+
+def test_codex_agent_turn_select_phase_is_fresh_read_only(monkeypatch, tmp_path) -> None:
+    captured: dict = {}
+    monkeypatch.setattr(
+        agent_codex.subprocess,
+        "run",
+        _fake_run_factory(captured, {"phase": "select", "action": "no_write", "reason": "site needs no crawler"}),
+    )
+
+    result = codex_agent_turn(
+        phase="select",
+        sandbox="read-only",
+        cwd=tmp_path,
+        resume_session=None,
+        prompt="explore",
+        output_schema=control_envelope_schema(),
+    )
+
+    assert result.envelope.action == "no_write"
+    assert result.session_id == "sess-7"
+    argv = captured["argvs"][0]
+    assert argv[:2] == ["codex", "exec"]
+    assert "resume" not in argv
+    assert argv[argv.index("--sandbox") + 1] == "read-only"
+    assert argv[argv.index("--cd") + 1] == str(tmp_path)
+    assert argv[-1] == "-"
+
+
+def test_codex_agent_turn_write_phase_resumes_session(monkeypatch, tmp_path) -> None:
+    captured: dict = {}
+    monkeypatch.setattr(
+        agent_codex.subprocess,
+        "run",
+        _fake_run_factory(captured, {"phase": "write", "action": "finish", "reason": "done"}, session_event=""),
+    )
+
+    result = codex_agent_turn(
+        phase="write",
+        sandbox="workspace-write",
+        cwd=tmp_path,
+        resume_session="sess-7",
+        prompt="edit",
+        output_schema=control_envelope_schema(),
+    )
+
+    assert result.envelope.action == "finish"
+    # No session event emitted -> fall back to the resumed id.
+    assert result.session_id == "sess-7"
+    argv = captured["argvs"][0]
+    assert argv[:3] == ["codex", "exec", "resume"]
+    assert argv[3] == "sess-7"
+    assert argv[argv.index("--sandbox") + 1] == "workspace-write"
