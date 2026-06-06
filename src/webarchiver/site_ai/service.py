@@ -387,33 +387,43 @@ class SiteAiCrawlerGenerationService:
         if not samples:
             raise ValueError("no usable samples for rewrite")
         rewrite_context = _rewrite_context(package, instruction=instruction)
-        workflow = self._workflow_factory()
-        storage = self._storage_factory()
-        package_path = str(site_package_dir(apex.id))
-        tool_context = SiteAiToolContext(
-            db=db,
-            apex_domain_id=apex.id,
-            apex_hostname=apex.apex_hostname,
-            storage=storage,
-            archive_service=self._archive_service_factory(),
-            package_path=package_path,
-            script_table_names=_script_table_names(package),
-        )
-        generation_result = workflow.create_and_optionally_trial(
-            db,
-            samples=samples,
-            suggested_script_name=_suggested_script_name(apex.apex_hostname),
-            apex_domain=apex.apex_hostname,
-            trial_urls=_trial_urls_from_samples(samples, limit=self.policy.trial_url_limit),
-            summarize_samples=True,
-            use_generated_spec=True,
-            max_repair_attempts=1,
-            max_evaluation_repair_cycles=1,
-            rewrite_context=rewrite_context,
-            site_ai_context=_site_ai_generation_context(package_path),
-            site_ai_tools=site_ai_tool_definitions(),
-            site_ai_tool_executor=build_site_ai_tool_executor(tool_context),
-        )
+        if self._agent_backend():
+            generation_result = self._agent_generation_fn(
+                db,
+                apex=apex,
+                run_root=_agent_run_root(),
+                run_id=_agent_run_id(apex, self._now_fn()),
+                evidence={**_agent_evidence(apex, samples), "rewrite_context": rewrite_context},
+                repo_root=_agent_repo_root(),
+            )
+        else:
+            workflow = self._workflow_factory()
+            storage = self._storage_factory()
+            package_path = str(site_package_dir(apex.id))
+            tool_context = SiteAiToolContext(
+                db=db,
+                apex_domain_id=apex.id,
+                apex_hostname=apex.apex_hostname,
+                storage=storage,
+                archive_service=self._archive_service_factory(),
+                package_path=package_path,
+                script_table_names=_script_table_names(package),
+            )
+            generation_result = workflow.create_and_optionally_trial(
+                db,
+                samples=samples,
+                suggested_script_name=_suggested_script_name(apex.apex_hostname),
+                apex_domain=apex.apex_hostname,
+                trial_urls=_trial_urls_from_samples(samples, limit=self.policy.trial_url_limit),
+                summarize_samples=True,
+                use_generated_spec=True,
+                max_repair_attempts=1,
+                max_evaluation_repair_cycles=1,
+                rewrite_context=rewrite_context,
+                site_ai_context=_site_ai_generation_context(package_path),
+                site_ai_tools=site_ai_tool_definitions(),
+                site_ai_tool_executor=build_site_ai_tool_executor(tool_context),
+            )
         if generation_result.get("status") == "refused":
             refused = record_refused_generation(
                 db,
