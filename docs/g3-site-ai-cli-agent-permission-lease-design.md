@@ -316,7 +316,7 @@ WEBARCHIVER_CODEX_CONFIG_OVERRIDES_JSON=
 
 顺序:**先**融合两套系统、重构生命周期,**再**上 CLI agent。大幅重构,不为兼容留垃圾。
 
-**实现状态(2026-06-06)**:P1–P6 已实现并全量测试通过(含 P4/P5 租约核心:lease 状态机 / run 工作区 / supervisor / DB target validator / codex agent turn / drive_agent_session 驱动)。剩余为**集成胶水**:在 `site_ai/service.generate_for_apex` 里按 backend 调用 autonomy loop 并把 finished draft materialize 成 package;以及 P7 trial 沙箱接线、完整 CLI 生成-workflow backend(抽取 provider profile/summarize/evaluate)、`app.js` 路由包面板清理。
+**实现状态(2026-06-06)**:P1–P8 已实现并全量测试通过。`WEBARCHIVER_LLM_BACKEND=cli` 时,site-ai 的**全部 LLM 调用都走本机 agent**:初次生成与 rewrite 经 autonomy 会话(`site_ai/agent_generation.run_agent_generation` ← `generate_for_apex`/`rewrite_frozen_package`),production review 经 `ai/cli_provider.CliProvider`。agent 在 draft 内自由发挥,程序硬控制 grant/restart 与 approve/discard。剩余:P7 把 trial_staging 沙箱接进 site_ai trial(可选;现 `reviewed_at` DDL 门 + `site_ai_agent` 读/临时表已足够安全);以及需在装有 codex 的环境**端到端验证** `codex exec resume` + 改沙箱行为(§4.2 待验证点)。
 
 - **P1 trial/promote 融合**(§20)— ✅ 已实现:删除 `DomainRoutePackage`/`RoutePackageTrialRun`/registry/repository/service/routes_route_packages + 调度分支;统一 dispatch 到 `apex.route_script_id`;schema 由 `Base.metadata.create_all` 自动收敛。
 - **P2 上线生命周期**(§12.1)— ✅ 已实现:移除 `PRODUCTION_REVIEW_MILESTONES` 循环,改 `PRODUCTION_FINALIZE_THRESHOLD=10` 单次定稿 + `finalized` 终态 + 人审 `finalize` 决定。
