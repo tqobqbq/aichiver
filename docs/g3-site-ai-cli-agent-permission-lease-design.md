@@ -316,16 +316,16 @@ WEBARCHIVER_CODEX_CONFIG_OVERRIDES_JSON=
 
 顺序:**先**融合两套系统、重构生命周期,**再**上 CLI agent。大幅重构,不为兼容留垃圾。
 
-**实现状态(2026-06-06)**:P1–P3 已实现并全量测试通过;P4–P8(agent 自主写租约 / 沙箱 / DB role / 表接线)为后续阶段。
+**实现状态(2026-06-06)**:P1–P6 已实现并全量测试通过(含 P4/P5 租约核心:lease 状态机 / run 工作区 / supervisor / DB target validator / codex agent turn / drive_agent_session 驱动)。剩余为**集成胶水**:在 `site_ai/service.generate_for_apex` 里按 backend 调用 autonomy loop 并把 finished draft materialize 成 package;以及 P7 trial 沙箱接线、完整 CLI 生成-workflow backend(抽取 provider profile/summarize/evaluate)、`app.js` 路由包面板清理。
 
 - **P1 trial/promote 融合**(§20)— ✅ 已实现:删除 `DomainRoutePackage`/`RoutePackageTrialRun`/registry/repository/service/routes_route_packages + 调度分支;统一 dispatch 到 `apex.route_script_id`;schema 由 `Base.metadata.create_all` 自动收敛。
 - **P2 上线生命周期**(§12.1)— ✅ 已实现:移除 `PRODUCTION_REVIEW_MILESTONES` 循环,改 `PRODUCTION_FINALIZE_THRESHOLD=10` 单次定稿 + `finalized` 终态 + 人审 `finalize` 决定。
-- **P3 CLI provider**(`webarchiver.ai.cli_provider`)— ✅ 已实现:`codex exec` + `--output-schema` 结构化输出 + 既有 GeneratedSpecV1 校验/repair;`ai.spec_result` 共享结果装配(与 HTTP provider 去重);`ai.provider_factory.resolve_llm_provider`(`WEBARCHIVER_LLM_BACKEND=cli`)已接入 production_review。完整生成-workflow 走 CLI(profile/summarize/evaluate 的 provider 协议抽取)为 P3b 后续。
-- **P4 run supervisor + session**:run 目录、evidence/prompt/final、session 持久化 + resume + handoff。
-- **P5 文件租约**:只读启动 → 控制信封选 target → 建 draft → 重启授权 → discard。
-- **P6 DB 角色**:建 `site_ai_agent`(读 + 临时表),递只读连接。
-- **P7 表接线**:复用 `ensure_custom_table` / trial schema / `can_enable_real_ddl`;可选 render `migration.sql`;把 trial_staging 沙箱接进 site_ai trial。
-- **P8 审查与落地**:文件 diff → materialize(git);表 trial promote / `enable-ddl`;人审门;`route_script_id` 仅程序此处设。
+- **P3 CLI provider**(`ai/cli_provider`)— ✅ 已实现:`codex exec` + `--output-schema` + GeneratedSpecV1 校验/repair;`ai/spec_result` 共享装配;`ai/provider_factory`(`WEBARCHIVER_LLM_BACKEND=cli`)接入 production_review。完整生成-workflow 走 CLI 为 P3b 后续。
+- **P4 run supervisor + session**(`site_ai/agent_run`, `agent_supervisor`)— ✅ 已实现:run 目录、session 持久化 + resume、紧凑 handoff、`drive_agent_session` 驱动。
+- **P5 文件租约**(`site_ai/agent_lease`, `agent_supervisor`, `agent_targets`, `agent_codex`)— ✅ 已实现:只读启动 → 控制信封选 target → DB fail-closed 校验 → repo 外 draft(realpath 防逃逸)→ resume 授权写 → discard/switch;lease 状态机。
+- **P6 DB 角色**(`site_ai/agent_db_role`)— ✅ 已实现:`site_ai_agent` 读全部 + 临时表,无写现有表/无建永久表。
+- **P7 表接线**:复用 `ensure_custom_table` / `can_enable_real_ddl`(已存在);可选把 trial_staging 沙箱接进 site_ai trial(后续)。
+- **P8 审查与落地**:文件 diff → materialize(git);表 trial promote / `enable-ddl`;人审门;`route_script_id` 仅程序此处设(部分已存在于 governance,draft→package materialize 为剩余胶水)。
 
 ## 17. 测试矩阵
 
