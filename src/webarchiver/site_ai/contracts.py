@@ -93,7 +93,8 @@ class SiteAiPackageManifest(BaseModel):
     trial_policy: dict[str, int] = Field(default_factory=lambda: {"required_consecutive_successes": 10, "max_rewrites": 5})
     review_policy: dict[str, object] = Field(
         default_factory=lambda: {
-            "production_review_milestones": [100, 1000, 10000],
+            "production_finalize_threshold": 10,
+            "production_review_mode": "single_finalize_gate",
             "review_input": "compressed_summary_only",
             "raw_html_included": False,
         }

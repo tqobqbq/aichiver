@@ -32,7 +32,14 @@ from webarchiver.site_ai.governance import (
     reject_candidate_package,
 )
 from webarchiver.site_ai.records import PRODUCTION_STAGE, STAGING_STAGE
+from webarchiver.site_ai.production_review import run_due_production_review
 from webarchiver.site_ai.runtime_assertions import SiteAiAssertionError
+
+
+class _ProductionReviewProvider:
+    def review_site_ai_production(self, *, summary: dict[str, object]) -> dict[str, object]:
+        assert summary["raw_html_included"] is False
+        return {"decision": "continue", "reason": "stable enough for final human review", "note": "ok"}
 
 
 @pytest.fixture
@@ -247,6 +254,7 @@ def test_human_finalize_decision_is_terminal(db, tmp_path) -> None:
     for index in range(PRODUCTION_FINALIZE_THRESHOLD):
         service.execute_url(db, f"https://example.com/production-{index}")
 
+    run_due_production_review(db, package=package, provider_factory=lambda: _ProductionReviewProvider())
     record_production_review_decision(db, package_id=package.id, decision="finalize", reviewer="human")
 
     db.refresh(package)
@@ -260,6 +268,19 @@ def test_human_finalize_decision_is_terminal(db, tmp_path) -> None:
         service.execute_url(db, f"https://example.com/post-final-{index}")
     db.refresh(package)
     assert package.review_checkpoint_json is None
+
+
+def test_human_finalize_requires_llm_review(db, tmp_path) -> None:
+    package, _script, _router_path, crawler_path = _create_site_ai_package(db, tmp_path)
+    service = _service_for_package(crawler_path)
+    for index in range(10):
+        service.execute_url(db, f"https://example.com/staging-{index}")
+    approve_candidate_package(db, package_id=package.id)
+    for index in range(PRODUCTION_FINALIZE_THRESHOLD):
+        service.execute_url(db, f"https://example.com/production-{index}")
+
+    with pytest.raises(ValueError, match="completed LLM production review"):
+        record_production_review_decision(db, package_id=package.id, decision="finalize", reviewer="human")
 
 
 def test_human_instruction_freezes_package_and_records_review_history(db, tmp_path) -> None:
@@ -649,7 +670,7 @@ def _contract(*, url_patterns: list[str] | None = None) -> ExtractionContract:
 def _service_for_package(crawler_path: Path, *, fail: bool = False) -> ScriptExecutionService:
     def load_module(path: str):
         if path.endswith("router.py"):
-            return SimpleNamespace(route_url=lambda _url: str(crawler_path))
+            return SimpleNamespace(route_url=lambda _url: str(Path(path).with_name("0.py")))
 
         def capture_url(*, script_id: int, url: str):
             body = f"Body text for {url}"

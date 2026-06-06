@@ -19,6 +19,7 @@ from __future__ import annotations
 
 import json
 import shutil
+from contextlib import suppress
 from pathlib import Path
 
 _SUBDIRS = ("input", "sessions", "drafts", "output", "audit")
@@ -71,6 +72,50 @@ class AgentRun:
         with path.open("a", encoding="utf-8") as handle:
             handle.write(json.dumps(event, ensure_ascii=False) + "\n")
 
+    def latest_lease_event(self) -> dict[str, object] | None:
+        path = self.root / "audit" / "leases.jsonl"
+        if not path.exists():
+            return None
+        latest: dict[str, object] | None = None
+        for line in path.read_text(encoding="utf-8").splitlines():
+            try:
+                event = json.loads(line)
+            except json.JSONDecodeError:
+                continue
+            if isinstance(event, dict):
+                latest = event
+        return latest
+
+    # -- cross-run folder locks ----------------------------------------------------
+    def acquire_folder_lock(self, folder_key: str, *, lease_id: str) -> Path:
+        lock_dir = self.root.parent / ".locks" / _safe_segment(folder_key)
+        payload = {"run_id": self.run_id, "lease_id": lease_id, "folder_key": folder_key}
+        try:
+            lock_dir.mkdir(parents=True)
+        except FileExistsError as exc:
+            owner_path = lock_dir / "owner.json"
+            owner = owner_path.read_text(encoding="utf-8") if owner_path.exists() else "unknown"
+            raise AgentRunError(f"folder lease is already locked: {folder_key} owner={owner}") from exc
+        self._write(lock_dir / "owner.json", json.dumps(payload, ensure_ascii=False))
+        return lock_dir
+
+    def release_folder_lock(self, folder_key: str, *, lease_id: str) -> bool:
+        lock_dir = self.root.parent / ".locks" / _safe_segment(folder_key)
+        owner_path = lock_dir / "owner.json"
+        if not owner_path.exists():
+            return False
+        try:
+            owner = json.loads(owner_path.read_text(encoding="utf-8"))
+        except json.JSONDecodeError:
+            return False
+        if owner.get("run_id") != self.run_id or owner.get("lease_id") != lease_id:
+            return False
+        with suppress(FileNotFoundError):
+            owner_path.unlink()
+        with suppress(OSError):
+            lock_dir.rmdir()
+        return True
+
     # -- draft folders -------------------------------------------------------------
     def draft_root(self, folder_key: str) -> Path:
         drafts = (self.root / "drafts").resolve(strict=False)
@@ -98,6 +143,23 @@ class AgentRun:
             return False
         shutil.rmtree(draft)
         return True
+
+    def draft_size_bytes(self, folder_key: str) -> int:
+        draft = self.draft_root(folder_key)
+        if not draft.exists():
+            return 0
+        total = 0
+        for path in draft.rglob("*"):
+            if path.is_file():
+                total += path.stat().st_size
+        return total
+
+    def assert_draft_within_limit(self, folder_key: str, max_bytes: int | None) -> None:
+        if max_bytes is None:
+            return
+        size = self.draft_size_bytes(folder_key)
+        if size > max_bytes:
+            raise AgentRunError(f"draft {folder_key} exceeds size limit: {size}>{max_bytes}")
 
     def _write(self, path: Path, content: str) -> Path:
         path.parent.mkdir(parents=True, exist_ok=True)

@@ -15,11 +15,13 @@ docs g3 plan section 4.2).
 from __future__ import annotations
 
 import json
+import os
 import subprocess
 import tempfile
 from pathlib import Path
 from typing import Any
 
+from webarchiver.ai.cli_runtime import append_codex_config_flags, codex_config_overrides, site_ai_agent_env
 from webarchiver.ai.cli_provider import _session_id_from_events
 from webarchiver.site_ai.agent_lease import ControlEnvelope
 from webarchiver.site_ai.agent_supervisor import AgentTurnResult
@@ -39,9 +41,13 @@ def codex_agent_turn(
     output_schema: dict[str, Any],
     model: str | None = None,
     profile: str | None = None,
-    timeout: float = 120.0,
+    config_overrides: list[str] | None = None,
+    timeout: float | None = None,
 ) -> AgentTurnResult:
     _ = phase  # informational; sandbox/cwd already encode the phase's permissions
+    effective_model = (model if model is not None else os.environ.get("WEBARCHIVER_CODEX_MODEL", "")).strip() or None
+    effective_profile = (profile if profile is not None else os.environ.get("WEBARCHIVER_CODEX_PROFILE", "")).strip() or None
+    effective_timeout = float(timeout or os.environ.get("WEBARCHIVER_LLM_CLI_TIMEOUT_SECONDS") or 120.0)
     with tempfile.TemporaryDirectory(prefix="wa-siteai-turn-") as tmp:
         schema_path = Path(tmp) / "control_schema.json"
         out_path = Path(tmp) / "envelope.json"
@@ -56,12 +62,20 @@ def codex_agent_turn(
             "--output-last-message", str(out_path),
             "--json",
         ]
-        if model:
-            argv += ["-m", model]
-        if profile:
-            argv += ["-p", profile]
+        if effective_model:
+            argv += ["-m", effective_model]
+        if effective_profile:
+            argv += ["-p", effective_profile]
+        append_codex_config_flags(argv, config_overrides if config_overrides is not None else codex_config_overrides())
         argv += ["-"]
-        proc = subprocess.run(argv, input=prompt, text=True, capture_output=True, timeout=timeout)
+        proc = subprocess.run(
+            argv,
+            input=prompt,
+            text=True,
+            capture_output=True,
+            timeout=effective_timeout,
+            env=site_ai_agent_env(),
+        )
         final = out_path.read_text(encoding="utf-8") if out_path.exists() else ""
     if not final.strip():
         raise CodexAgentTurnError(

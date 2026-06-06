@@ -110,7 +110,8 @@ def test_materialize_site_package_writes_contract_manifest_and_render_surface(tm
     assert manifest.storage_policy.store_body is True
     assert manifest.storage_policy.store_artifacts == ["inline images"]
     assert manifest.storage_policy.use_global_capture_artifact_path is False
-    assert manifest.review_policy["production_review_milestones"] == [100, 1000, 10000]
+    assert manifest.review_policy["production_finalize_threshold"] == 10
+    assert manifest.review_policy["production_review_mode"] == "single_finalize_gate"
     assert manifest.autonomy.allowed_network_hosts == []
     assert contract.record_schema.record_type == "article"
     assert contract.routes[0].extractor == "0.py"

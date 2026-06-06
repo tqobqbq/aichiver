@@ -294,6 +294,7 @@ WEBARCHIVER_LLM_CLI_SANDBOX_PROVIDER=none     # v1 默认 none(信任);可选 co
 WEBARCHIVER_SITE_AI_RUN_ROOT=.artifacts/site-ai/runs
 WEBARCHIVER_SITE_AI_AGENT_MAX_SWITCHES=3
 WEBARCHIVER_SITE_AI_AGENT_MAX_DRAFT_BYTES=10485760
+WEBARCHIVER_SITE_AI_AGENT_DATABASE_URL=      # site_ai_agent 低权限连接;未设时 CLI 子进程拿 fail-closed DSN
 WEBARCHIVER_SITE_AI_APPLY_SCRIPT_DDL=         # 既有:生产 DDL 二次开关(默认空=不真跑)
 
 # provider 覆盖(默认全空 = 用本机 codex 配置)
@@ -316,16 +317,16 @@ WEBARCHIVER_CODEX_CONFIG_OVERRIDES_JSON=
 
 顺序:**先**融合两套系统、重构生命周期,**再**上 CLI agent。大幅重构,不为兼容留垃圾。
 
-**实现状态(2026-06-06)**:P1–P8 已实现并全量测试通过。`WEBARCHIVER_LLM_BACKEND=cli` 时,site-ai 的**全部 LLM 调用都走本机 agent**:初次生成与 rewrite 经 autonomy 会话(`site_ai/agent_generation.run_agent_generation` ← `generate_for_apex`/`rewrite_frozen_package`),production review 经 `ai/cli_provider.CliProvider`。agent 在 draft 内自由发挥,程序硬控制 grant/restart 与 approve/discard。剩余:P7 把 trial_staging 沙箱接进 site_ai trial(可选;现 `reviewed_at` DDL 门 + `site_ai_agent` 读/临时表已足够安全);以及需在装有 codex 的环境**端到端验证** `codex exec resume` + 改沙箱行为(§4.2 待验证点)。
+**实现状态(2026-06-06)**:P1–P8 已实现并全量测试通过。`WEBARCHIVER_LLM_BACKEND=cli` 时,site-ai 自动生成与 rewrite 走 supervisor 驱动的本机 agent,production review 走 `ai/cli_provider.CliProvider`。agent 生成的 spec、临时脚本和 review package 先留在 repo 外 draft;人工 approve 时程序才 promote 到 `scripts/site_packages/<apex_id>/`、提交快照并设置 `route_script_id`;reject 只清 staging 与 repo 外 review 文件。CLI 子进程强制使用 `WEBARCHIVER_SITE_AI_AGENT_DATABASE_URL` 作为 `WEBARCHIVER_DATABASE_URL`,未配置时注入不可用 DSN 以 fail closed,不继承主库 URL。staging 执行接入 `RoutePackageTrialStaging` 的 trial schema context,用于脚本运行期 DDL/临时写隔离;平台 record_view 仍作为 review staging rows 存储并在人审通过时 promote。
 
 - **P1 trial/promote 融合**(§20)— ✅ 已实现:删除 `DomainRoutePackage`/`RoutePackageTrialRun`/registry/repository/service/routes_route_packages + 调度分支;统一 dispatch 到 `apex.route_script_id`;schema 由 `Base.metadata.create_all` 自动收敛。
 - **P2 上线生命周期**(§12.1)— ✅ 已实现:移除 `PRODUCTION_REVIEW_MILESTONES` 循环,改 `PRODUCTION_FINALIZE_THRESHOLD=10` 单次定稿 + `finalized` 终态 + 人审 `finalize` 决定。
 - **P3 CLI provider**(`ai/cli_provider`)— ✅ 已实现:`codex exec` + `--output-schema` + GeneratedSpecV1 校验/repair;`ai/spec_result` 共享装配;`ai/provider_factory`(`WEBARCHIVER_LLM_BACKEND=cli`)接入 production_review。完整生成-workflow 走 CLI 为 P3b 后续。
-- **P4 run supervisor + session**(`site_ai/agent_run`, `agent_supervisor`)— ✅ 已实现:run 目录、session 持久化 + resume、紧凑 handoff、`drive_agent_session` 驱动。
-- **P5 文件租约**(`site_ai/agent_lease`, `agent_supervisor`, `agent_targets`, `agent_codex`)— ✅ 已实现:只读启动 → 控制信封选 target → DB fail-closed 校验 → repo 外 draft(realpath 防逃逸)→ resume 授权写 → discard/switch;lease 状态机。
-- **P6 DB 角色**(`site_ai/agent_db_role`)— ✅ 已实现:`site_ai_agent` 读全部 + 临时表,无写现有表/无建永久表。
-- **P7 表接线**:复用 `ensure_custom_table` / `can_enable_real_ddl`(已存在);可选把 trial_staging 沙箱接进 site_ai trial(后续)。
-- **P8 审查与落地**:文件 diff → materialize(git);表 trial promote / `enable-ddl`;人审门;`route_script_id` 仅程序此处设(部分已存在于 governance,draft→package materialize 为剩余胶水)。
+- **P4 run supervisor + session**(`site_ai/agent_run`, `agent_supervisor`)— ✅ 已实现:run 目录、session/lease audit 持久化 + resume、紧凑 handoff、`drive_agent_session` 驱动;supervisor 启动会从 run 目录读回 session 与 active/finished lease。
+- **P5 文件租约**(`site_ai/agent_lease`, `agent_supervisor`, `agent_targets`, `agent_codex`)— ✅ 已实现:只读启动 → 控制信封选 target → DB fail-closed 校验 → repo 外 draft(realpath 防逃逸)→ 跨 run folder lock → draft 字节配额 → resume 授权写 → discard/switch;lease 状态机。
+- **P6 DB 角色**(`site_ai/agent_db_role`, `ai/cli_runtime`)— ✅ 已实现:`site_ai_agent` grants + CLI 子进程低权限 DB env;未配置低权限 URL 时 fail closed,不继承主库 URL。
+- **P7 表接线**:✅ 已实现:复用 `ensure_custom_table` / `can_enable_real_ddl`;staging 脚本执行包在 `RoutePackageTrialStaging.execution_context`,trial 内 DDL 走 trial schema,生产 DDL 仍需 `reviewed_at` + 试跑阈值 + env flag。
+- **P8 审查与落地**:✅ 已实现:agent draft/review package → staging trial/review → approve 时 promote 到正式 package path + git snapshot + staging records promote + `route_script_id`;reject 清 staging、drop trial schema、删除 repo 外 review package。
 
 ## 17. 测试矩阵
 

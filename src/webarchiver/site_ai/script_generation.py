@@ -30,6 +30,7 @@ def generate_script_file(
     module_capture_transport: str,
     script_tables: list[str] | None = None,
     extra_logic: dict | None = None,
+    output_dir: str | Path | None = None,
 ) -> str:
     name = validate_generated_script_name(name)
     module_capture_transport = validate_generated_transport(module_capture_transport)
@@ -41,7 +42,7 @@ def generate_script_file(
         script_tables=script_tables,
         extra_logic=extra_logic,
     )
-    generated_dir = get_generated_scripts_dir()
+    generated_dir = Path(output_dir).expanduser().resolve(strict=False) if output_dir is not None else get_generated_scripts_dir()
     file_path = generated_dir / f"{name}.py"
     class_name = "".join(part.capitalize() for part in name.split("_")) + "Script"
     return write_script_template(

@@ -7,10 +7,10 @@ from uuid import uuid4
 from sqlalchemy.orm import Session
 
 from webarchiver.db.enums import ScriptStatus
-from webarchiver.db.models import ApexDomain, CrawlerScript, SiteAiPackage, SiteAiTrialRun
+from webarchiver.db.models import ApexDomain, CrawlerScript, SiteAiPackage, SiteAiRecordView, SiteAiTrialRun
 from webarchiver.site_ai.contracts import ExtractionContract, PRODUCTION_PACKAGE_STATUSES, SiteAiPackageManifest
 from webarchiver.site_ai.gitops import snapshot_candidate_package
-from webarchiver.site_ai.records import clear_staging_records, promote_staging_records
+from webarchiver.site_ai.records import STAGING_STAGE, clear_staging_records, promote_staging_records
 from webarchiver.site_ai.review_assets import append_review_event
 
 REQUIRED_CONSECUTIVE_SUCCESSES = 10
@@ -203,6 +203,20 @@ def approve_candidate_package(
         raise ValueError(f"site_ai package {package_id} has status {package.status!r}, expected candidate")
     if package.script_id is None:
         raise ValueError("site_ai package has no script_id")
+    staging_count = (
+        db.query(SiteAiRecordView)
+        .filter(
+            SiteAiRecordView.site_package_id == package.id,
+            SiteAiRecordView.stage == STAGING_STAGE,
+            SiteAiRecordView.is_deleted.is_(False),
+        )
+        .count()
+    )
+    if staging_count <= 0:
+        raise ValueError("site_ai package has no staging record_view rows to promote")
+    from webarchiver.site_ai.site_packages import promote_site_package_files
+
+    promote_site_package_files(db, package=package)
     script = db.query(CrawlerScript).filter(CrawlerScript.id == package.script_id).one()
     apex = db.query(ApexDomain).filter(ApexDomain.id == package.apex_domain_id).one()
     promoted_count = promote_staging_records(db, package=package)
@@ -248,6 +262,10 @@ def reject_candidate_package(db: Session, *, package_id: int, review_note: str |
     if package.status not in {"candidate", "staging", "frozen"}:
         raise ValueError(f"site_ai package {package_id} cannot be rejected from status {package.status!r}")
     clear_staging_records(db, package=package)
+    _drop_trial_schemas(db, package=package)
+    from webarchiver.site_ai.site_packages import discard_review_package_files
+
+    discard_review_package_files(package=package)
     package.status = "refused"
     package.reviewed_at = datetime.now(UTC)
     package.review_note = review_note
@@ -259,6 +277,18 @@ def reject_candidate_package(db: Session, *, package_id: int, review_note: str |
         apex.status = "active"
     db.flush()
     return package
+
+
+def _drop_trial_schemas(db: Session, *, package: SiteAiPackage) -> None:
+    bind = db.get_bind()
+    if bind is None or bind.dialect.name != "postgresql":
+        return
+    from webarchiver.route_packages.trial_staging import RoutePackageTrialStaging
+
+    staging = RoutePackageTrialStaging()
+    trials = db.query(SiteAiTrialRun).filter(SiteAiTrialRun.site_package_id == package.id).all()
+    for trial in trials:
+        staging.drop_schema(db, staging.schema_name(package.id, trial.id))
 
 
 def record_refused_generation(
@@ -310,7 +340,8 @@ def _refusal_change_plan(generated_spec: dict[str, object] | None, refusal: dict
 
 def record_production_success(db: Session, *, package: SiteAiPackage) -> SiteAiPackage:
     package.production_success_count = (package.production_success_count or 0) + 1
-    review_pending = (package.review_checkpoint_json or {}).get("action") == "llm_review_due"
+    checkpoint_action = (package.review_checkpoint_json or {}).get("action")
+    review_pending = checkpoint_action in {"llm_review_due", "human_finalize_due", "human_review_continue", "finalized"}
     if (
         package.status == "approved"
         and package.production_success_count >= PRODUCTION_FINALIZE_THRESHOLD
@@ -398,6 +429,8 @@ def record_production_review_decision(
     normalized = decision.strip().lower()
     if normalized not in {"continue", "finalize", "freeze_and_rewrite", "request_human_review", "update_notes"}:
         raise ValueError("invalid production review decision")
+    if normalized == "finalize" and (package.review_checkpoint_json or {}).get("action") != "human_finalize_due":
+        raise ValueError("finalize requires a completed LLM production review")
     payload = {
         "profile": "site-ai-production-review-decision-v1",
         "decision": normalized,
@@ -421,6 +454,9 @@ def record_production_review_decision(
         if normalized == "finalize":
             package.status = "finalized"
             package.reviewed_at = datetime.now(UTC)
+            payload["action"] = "finalized"
+        elif normalized == "continue":
+            payload["action"] = "human_review_continue"
         git_review = snapshot_candidate_package(
             package_path=package.package_path,
             apex_hostname=package.apex_hostname,

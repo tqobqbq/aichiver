@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from pathlib import Path
 from typing import Any, Callable
 
 from sqlalchemy.orm import Session
@@ -26,7 +27,7 @@ class GeneratedScriptWorkflow:
         archive_service: ArchiveService | None = None,
         analyze_domain_fn: Callable[[Any, list[dict]], dict] = analyze_domain,
         generate_script_fn: Callable[[Any, dict, list[dict]], dict] = generate_script,
-        generate_script_from_plan_fn: Callable[[dict], dict] | None = None,
+        generate_script_from_plan_fn: Callable[..., dict] | None = None,
         register_generated_script_fn: Callable[[Session, str], Any] = register_generated_script,
     ) -> None:
         self.provider = provider or ClaudeProvider()
@@ -481,12 +482,13 @@ def _runtime_capability_evidence(generation: object) -> dict[str, object]:
     return {}
 
 
-def _generate_script_from_plan(plan: dict) -> dict:
+def _generate_script_from_plan(plan: dict, *, output_dir: str | Path | None = None) -> dict:
     script_path = generate_script_file(
         name=str(plan["script_name"]),
         module_capture_transport=str(plan["transport"]),
         script_tables=[str(item) for item in plan.get("script_tables", [])],
         extra_logic=dict(plan.get("template_hints") or {}),
+        output_dir=output_dir,
     )
     return {
         "script_name": str(plan["script_name"]),

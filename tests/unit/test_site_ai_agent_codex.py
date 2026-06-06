@@ -10,8 +10,9 @@ from webarchiver.site_ai.agent_lease import control_envelope_schema
 
 
 def _fake_run_factory(captured: dict, envelope: dict, session_event: str = '{"session_id": "sess-7"}\n'):
-    def fake_run(argv, *, input, text, capture_output, timeout):
+    def fake_run(argv, *, input, text, capture_output, timeout, env):
         captured.setdefault("argvs", []).append(argv)
+        captured.setdefault("envs", []).append(env)
         out = Path(argv[argv.index("--output-last-message") + 1])
         out.write_text(json.dumps(envelope), encoding="utf-8")
         return SimpleNamespace(returncode=0, stdout=session_event, stderr="")
@@ -70,3 +71,28 @@ def test_codex_agent_turn_write_phase_resumes_session(monkeypatch, tmp_path) -> 
     assert argv[:3] == ["codex", "exec", "resume"]
     assert argv[3] == "sess-7"
     assert argv[argv.index("--sandbox") + 1] == "workspace-write"
+
+
+def test_codex_agent_turn_uses_agent_database_env(monkeypatch, tmp_path) -> None:
+    captured: dict = {}
+    monkeypatch.setenv("WEBARCHIVER_DATABASE_URL", "postgresql://owner:secret@db/webarchiver")
+    monkeypatch.setenv("WEBARCHIVER_SITE_AI_AGENT_DATABASE_URL", "postgresql://site_ai_agent:pw@db/webarchiver")
+    monkeypatch.setattr(
+        agent_codex.subprocess,
+        "run",
+        _fake_run_factory(captured, {"phase": "select", "action": "no_write", "reason": "site needs no crawler"}),
+    )
+
+    codex_agent_turn(
+        phase="select",
+        sandbox="read-only",
+        cwd=tmp_path,
+        resume_session=None,
+        prompt="explore",
+        output_schema=control_envelope_schema(),
+        config_overrides=["model_reasoning_effort=low"],
+    )
+
+    argv = captured["argvs"][0]
+    assert argv[argv.index("-c") + 1] == "model_reasoning_effort=low"
+    assert captured["envs"][0]["WEBARCHIVER_DATABASE_URL"] == "postgresql://site_ai_agent:pw@db/webarchiver"

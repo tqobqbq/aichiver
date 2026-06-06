@@ -5,6 +5,7 @@ import os
 import re
 from pathlib import Path
 from typing import Any, Callable
+from uuid import uuid4
 
 from sqlalchemy.orm import Session
 
@@ -49,7 +50,23 @@ def _agent_repo_root() -> str:
 
 def _agent_run_id(apex: ApexDomain, now: datetime) -> str:
     slug = re.sub(r"[^a-z0-9]+", "-", (apex.apex_hostname or "apex").lower()).strip("-") or "apex"
-    return f"wa-siteai-{slug}-{now.strftime('%Y%m%dT%H%M%SZ')}-{apex.id}"
+    return f"wa-siteai-{slug}-select-{now.strftime('%Y%m%dT%H%M%SZ')}-{uuid4().hex[:8]}"
+
+
+def _agent_max_switches() -> int:
+    return _positive_env_int("WEBARCHIVER_SITE_AI_AGENT_MAX_SWITCHES", default=3)
+
+
+def _agent_max_draft_bytes() -> int:
+    return _positive_env_int("WEBARCHIVER_SITE_AI_AGENT_MAX_DRAFT_BYTES", default=10_485_760)
+
+
+def _positive_env_int(name: str, *, default: int) -> int:
+    try:
+        value = int(os.environ.get(name, "") or default)
+    except ValueError:
+        return default
+    return value if value > 0 else default
 
 
 def _agent_evidence(apex: ApexDomain, samples: list[dict]) -> dict[str, object]:
@@ -59,6 +76,16 @@ def _agent_evidence(apex: ApexDomain, samples: list[dict]) -> dict[str, object]:
         "sample_count": len(samples),
         "sample_urls": [sample.get("url") for sample in samples[:20] if isinstance(sample, dict)],
     }
+
+
+def _agent_review_package_root(generation_result: dict[str, object]) -> Path | None:
+    lease = generation_result.get("lease")
+    if not isinstance(lease, dict):
+        return None
+    draft_root = lease.get("draft_root")
+    if not isinstance(draft_root, str) or not draft_root.strip():
+        return None
+    return Path(draft_root) / "site_package"
 
 
 class SiteAiCrawlerGenerationService:
@@ -240,7 +267,8 @@ class SiteAiCrawlerGenerationService:
             }
 
         try:
-            if self._agent_backend():
+            using_agent_backend = self._agent_backend()
+            if using_agent_backend:
                 generation_result = self._agent_generation_fn(
                     db,
                     apex=apex,
@@ -248,6 +276,8 @@ class SiteAiCrawlerGenerationService:
                     run_id=_agent_run_id(apex, self._now_fn()),
                     evidence=_agent_evidence(apex, samples),
                     repo_root=_agent_repo_root(),
+                    max_switches=_agent_max_switches(),
+                    max_draft_bytes=_agent_max_draft_bytes(),
                 )
             else:
                 workflow = self._workflow_factory()
@@ -316,6 +346,7 @@ class SiteAiCrawlerGenerationService:
                 apex_domain_id=apex.id,
                 generated_spec=generation_result.get("generated_spec"),
                 template_structure=_template_structure_from_result(generation_result),
+                root=_agent_review_package_root(generation_result),
             )
             self._write_generation_note(
                 apex,
@@ -387,15 +418,18 @@ class SiteAiCrawlerGenerationService:
         if not samples:
             raise ValueError("no usable samples for rewrite")
         rewrite_context = _rewrite_context(package, instruction=instruction)
-        if self._agent_backend():
+        using_agent_backend = self._agent_backend()
+        if using_agent_backend:
             generation_result = self._agent_generation_fn(
                 db,
                 apex=apex,
                 run_root=_agent_run_root(),
                 run_id=_agent_run_id(apex, self._now_fn()),
-                evidence={**_agent_evidence(apex, samples), "rewrite_context": rewrite_context},
-                repo_root=_agent_repo_root(),
-            )
+                    evidence={**_agent_evidence(apex, samples), "rewrite_context": rewrite_context},
+                    repo_root=_agent_repo_root(),
+                    max_switches=_agent_max_switches(),
+                    max_draft_bytes=_agent_max_draft_bytes(),
+                )
         else:
             workflow = self._workflow_factory()
             storage = self._storage_factory()
@@ -448,6 +482,7 @@ class SiteAiCrawlerGenerationService:
             apex_domain_id=apex.id,
             generated_spec=generation_result.get("generated_spec"),
             template_structure=_template_structure_from_result(generation_result),
+            root=_agent_review_package_root(generation_result),
         )
         new_package = db.query(SiteAiPackage).filter(SiteAiPackage.id == folder.get("site_package_id")).one()
         new_package.rewrite_failures = package.rewrite_failures

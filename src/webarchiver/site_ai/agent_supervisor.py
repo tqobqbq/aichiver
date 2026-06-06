@@ -64,16 +64,18 @@ class SiteAiAgentSupervisor:
         agent_turn: AgentTurn,
         validate_target: TargetValidator,
         provider: str = "codex",
+        max_draft_bytes: int | None = None,
     ) -> None:
         self.run = run
         self.repo_root = Path(repo_root)
         self.apex_domain_id = apex_domain_id
         self.apex_hostname = apex_hostname
         self.provider = provider
+        self.max_draft_bytes = max_draft_bytes
         self._agent_turn = agent_turn
         self._validate_target = validate_target
-        self._lease: Lease | None = None
-        self._session_id: str | None = None
+        self._lease: Lease | None = self._restore_lease()
+        self._session_id: str | None = self.run.load_session(provider)
 
     @property
     def lease(self) -> Lease | None:
@@ -95,16 +97,24 @@ class SiteAiAgentSupervisor:
         if self._lease is not None and not self._lease.is_terminal:
             raise SupervisorStateError("an active lease already exists; switch or finish it first")
         target = self._validate_target(envelope.folder)  # fail-closed: raises to refuse
-        draft = self.run.create_draft(target.folder_key, source_dir=target.source_dir)
+        lease_id = uuid4().hex
+        self.run.acquire_folder_lock(target.folder_key, lease_id=lease_id)
         lease = Lease(
-            lease_id=uuid4().hex,
+            lease_id=lease_id,
             run_id=self.run.run_id,
             apex_domain_id=self.apex_domain_id,
             apex_hostname=self.apex_hostname,
             folder_key=target.folder_key,
-            draft_root=str(draft),
+            draft_root="",
             agent_provider=self.provider,
         )
+        try:
+            draft = self.run.create_draft(target.folder_key, source_dir=target.source_dir)
+            self.run.assert_draft_within_limit(target.folder_key, self.max_draft_bytes)
+            lease.draft_root = str(draft)
+        except Exception:
+            self.run.release_folder_lock(target.folder_key, lease_id=lease_id)
+            raise
         lease.transition(LeaseState.ACTIVE)
         self._lease = lease
         self._audit("grant", lease)
@@ -115,6 +125,7 @@ class SiteAiAgentSupervisor:
         result = self._turn(
             phase="write", sandbox="workspace-write", cwd=Path(lease.draft_root), prompt=prompt, resume=True
         )
+        self.run.assert_draft_within_limit(lease.folder_key, self.max_draft_bytes)
         return result.envelope
 
     def switch(self, envelope: ControlEnvelope) -> Lease:
@@ -122,6 +133,7 @@ class SiteAiAgentSupervisor:
             raise SupervisorStateError("switch requires a request_switch envelope")
         old = self._require_active("switch")
         old.transition(LeaseState.REVOKED)
+        self.run.release_folder_lock(old.folder_key, lease_id=old.lease_id)
         self._audit("revoke", old)
         # Reuse the grant path for the new target (a folder request carries the same shape).
         return self.grant(ControlEnvelope(phase="select", action="request_folder", reason="switch", folder=envelope.switch_target))
@@ -137,6 +149,7 @@ class SiteAiAgentSupervisor:
         if lease is None or lease.state is not LeaseState.FINISHED:
             raise SupervisorStateError("approve requires a finished lease")
         lease.transition(LeaseState.APPROVED)
+        self.run.release_folder_lock(lease.folder_key, lease_id=lease.lease_id)
         self._audit("approve", lease)
         return lease
 
@@ -146,6 +159,7 @@ class SiteAiAgentSupervisor:
             raise SupervisorStateError("discard requires a non-terminal lease")
         self.run.discard_draft(lease.folder_key)
         lease.transition(LeaseState.DISCARDED)
+        self.run.release_folder_lock(lease.folder_key, lease_id=lease.lease_id)
         self._audit("discard", lease)
         return lease
 
@@ -167,6 +181,29 @@ class SiteAiAgentSupervisor:
         if self._lease is None or self._lease.state is not LeaseState.ACTIVE:
             raise SupervisorStateError(f"{action} requires an active lease")
         return self._lease
+
+    def _restore_lease(self) -> Lease | None:
+        event = self.run.latest_lease_event()
+        if not isinstance(event, dict):
+            return None
+        state_value = event.get("state")
+        if state_value not in {LeaseState.ACTIVE.value, LeaseState.FINISHED.value}:
+            return None
+        folder_key = event.get("folder_key")
+        lease_id = event.get("lease_id")
+        if not isinstance(folder_key, str) or not isinstance(lease_id, str):
+            return None
+        lease = Lease(
+            lease_id=lease_id,
+            run_id=self.run.run_id,
+            apex_domain_id=self.apex_domain_id,
+            apex_hostname=self.apex_hostname,
+            folder_key=folder_key,
+            draft_root=str(self.run.draft_root(folder_key)),
+            agent_provider=self.provider,
+        )
+        lease.state = LeaseState(state_value)
+        return lease
 
     def _audit(self, event: str, lease: Lease) -> None:
         self.run.append_audit(

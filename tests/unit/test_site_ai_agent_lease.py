@@ -88,6 +88,27 @@ def test_create_draft_copies_source_and_discards(tmp_path) -> None:
     assert run.discard_draft("existing-123") is False
 
 
+def test_folder_lock_is_cross_run_and_owner_checked(tmp_path) -> None:
+    first = AgentRun(tmp_path / "runs", "r1").ensure_dirs()
+    second = AgentRun(tmp_path / "runs", "r2").ensure_dirs()
+    first.acquire_folder_lock("existing-5", lease_id="lease-1")
+
+    with pytest.raises(AgentRunError, match="already locked"):
+        second.acquire_folder_lock("existing-5", lease_id="lease-2")
+    assert second.release_folder_lock("existing-5", lease_id="lease-2") is False
+    assert first.release_folder_lock("existing-5", lease_id="lease-1") is True
+    second.acquire_folder_lock("existing-5", lease_id="lease-2")
+
+
+def test_draft_size_limit_fails_closed(tmp_path) -> None:
+    run = AgentRun(tmp_path, "r-size").ensure_dirs()
+    draft = run.create_draft("new")
+    (draft / "big.txt").write_text("abcd", encoding="utf-8")
+
+    with pytest.raises(AgentRunError, match="exceeds size limit"):
+        run.assert_draft_within_limit("new", 3)
+
+
 def test_draft_root_blocks_symlink_escape(tmp_path) -> None:
     run = AgentRun(tmp_path, "r4")
     with pytest.raises(AgentRunError):
@@ -146,8 +167,30 @@ def test_supervisor_select_grant_write_finish_approve(tmp_path) -> None:
     sup.finish()
     sup.approve()
     assert lease.state is LeaseState.APPROVED
+    assert sup.run.acquire_folder_lock("existing-123", lease_id="after-approve")
     audit = (sup.run.root / "audit" / "leases.jsonl").read_text(encoding="utf-8")
     assert "grant" in audit and "approve" in audit
+
+
+def test_supervisor_restores_session_from_run_dir(tmp_path) -> None:
+    run = AgentRun(tmp_path, "wa-siteai-run").ensure_dirs()
+    run.save_session("codex", "persisted-session")
+    draft = run.create_draft("new")
+    run.append_audit({"event": "grant", "lease_id": "lease", "folder_key": "new", "state": "active"})
+    agent = _FakeAgent([ControlEnvelope(phase="write", action="finish", reason="done")])
+    sup = SiteAiAgentSupervisor(
+        run=run,
+        repo_root=tmp_path,
+        apex_domain_id=7,
+        apex_hostname="example.com",
+        agent_turn=agent,
+        validate_target=_existing_validator,
+    )
+
+    sup.write(prompt="resume")
+
+    assert sup.lease is not None and sup.lease.draft_root == str(draft)
+    assert agent.calls[0]["resume"] == "persisted-session"
 
 
 def test_supervisor_grant_is_fail_closed(tmp_path) -> None:

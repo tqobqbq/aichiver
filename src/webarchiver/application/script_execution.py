@@ -1,10 +1,11 @@
 from __future__ import annotations
 
+from contextlib import nullcontext
 from dataclasses import dataclass, field
-from pathlib import Path
 from fnmatch import fnmatch
-from urllib.parse import urlparse
+from pathlib import Path
 from typing import Any, Callable
+from urllib.parse import urlparse
 
 from sqlalchemy.orm import Session
 
@@ -45,6 +46,7 @@ from webarchiver.site_ai.runtime_assertions import (
 )
 from webarchiver.site_ai.site_packages import load_extraction_contract
 from webarchiver.site_ai.production_review import run_due_production_review
+from webarchiver.route_packages.trial_staging import RoutePackageTrialStaging
 from webarchiver.worker.contracts import CaptureRequest
 from webarchiver.worker.service import WorkerExecutionService
 
@@ -211,14 +213,20 @@ class ScriptExecutionService:
         try:
             selection = self._route_site_ai_package_script(db, package=package, contract=contract, url=url)
             script = selection.script
-            result = self.execute_with_script(
-                db,
-                url=url,
-                script_id=script.id,
-                script_path=script.script_path,
-                is_trial=stage == STAGING_STAGE,
-                trial_run_id=trial.id if trial is not None else None,
+            trial_context = (
+                self._site_ai_trial_context(db, package=package, trial=trial)
+                if stage == STAGING_STAGE and trial is not None
+                else nullcontext()
             )
+            with trial_context:
+                result = self.execute_with_script(
+                    db,
+                    url=url,
+                    script_id=script.id,
+                    script_path=script.script_path,
+                    is_trial=stage == STAGING_STAGE,
+                    trial_run_id=trial.id if trial is not None else None,
+                )
             records = self._store_site_ai_result(
                 db,
                 url=url,
@@ -259,6 +267,15 @@ class ScriptExecutionService:
                 ) from exc
             freeze_package_for_failure(db, package=package, failure=exc)
             raise
+
+    def _site_ai_trial_context(self, db: Session, *, package: SiteAiPackage, trial: Any):
+        bind = db.get_bind()
+        if bind is None or bind.dialect.name != "postgresql":
+            return nullcontext()
+        staging = RoutePackageTrialStaging()
+        schema = staging.schema_name(package.id, trial.id)
+        staging.create_trial_schema(db, schema)
+        return staging.execution_context(db, schema)
 
     def _route_site_ai_package_script(self, db: Session, *, package: SiteAiPackage, contract: Any, url: str) -> SiteAiRouteSelection:
         route = _contract_route_for_url(contract, url)

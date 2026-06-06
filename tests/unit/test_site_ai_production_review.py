@@ -14,7 +14,7 @@ from webarchiver.site_ai.production_review import run_due_production_review
 from webarchiver.site_ai.records import PRODUCTION_STAGE
 
 
-def test_llm_production_review_update_notes_refreshes_approved_commit(tmp_path, monkeypatch) -> None:
+def test_llm_production_review_opens_human_finalize_gate_without_mutating_files(tmp_path, monkeypatch) -> None:
     db = _db_session()
     try:
         repo = tmp_path / "repo"
@@ -75,14 +75,14 @@ def test_llm_production_review_update_notes_refreshes_approved_commit(tmp_path, 
         db.refresh(package)
         assert checkpoint is not None
         assert package.status == "approved"
-        assert package.review_checkpoint_json["decision"] == "update_notes"
+        assert package.review_checkpoint_json["action"] == "human_finalize_due"
+        assert package.review_checkpoint_json["llm_recommendation"] == "update_notes"
         assert package.review_checkpoint_json["llm_review_status"] == "completed"
-        assert package.review_checkpoint_json["llm_note_updates"][0]["key"] == "local_notes"
-        assert "Use article.body" in (package_dir / "notes" / "local_notes.md").read_text(encoding="utf-8")
-        assert "stable article selectors" in (repo / "site_packages" / "global_notes.md").read_text(encoding="utf-8")
+        assert (package_dir / "notes" / "local_notes.md").read_text(encoding="utf-8") == "# Local notes\n"
+        assert (repo / "site_packages" / "global_notes.md").read_text(encoding="utf-8") == "# Global notes\n"
         history = (package_dir / "reviews" / "review_history.jsonl").read_text(encoding="utf-8")
-        assert "production_review_note_update" in history
-        assert package.approved_git_commit != approved["commit"]
+        assert "production_review_note_update" not in history
+        assert package.approved_git_commit == approved["commit"]
     finally:
         db.close()
 

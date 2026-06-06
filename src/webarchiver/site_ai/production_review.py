@@ -6,12 +6,8 @@ from typing import Any, Callable
 from sqlalchemy.orm import Session
 
 from webarchiver.db.models import SiteAiPackage, SiteAiRecordView
-from webarchiver.site_ai.governance import record_production_review_decision
 from webarchiver.site_ai.records import PRODUCTION_STAGE
-from webarchiver.site_ai.review_assets import append_review_event, read_global_assets, read_package_assets, write_global_asset, write_package_asset
-
-
-LOCAL_NOTE_KEYS = {"local_notes", "route_notes", "known_failures"}
+from webarchiver.site_ai.review_assets import read_global_assets, read_package_assets
 
 
 def run_due_production_review(
@@ -47,50 +43,18 @@ def run_due_production_review(
         package.review_checkpoint_json = checkpoint
         db.flush()
         return checkpoint
-    note_updates = _apply_note_updates(package, decision) if decision_text == "update_notes" and isinstance(decision, dict) else []
     note = str(decision.get("note") or decision.get("reason") or "LLM production review")[:1000]
-    record_production_review_decision(
-        db,
-        package_id=package.id,
-        decision=decision_text,
-        reviewer="llm_production_reviewer",
-        note=note,
-    )
     package.review_checkpoint_json = {
-        **(package.review_checkpoint_json or {}),
+        **checkpoint,
+        "action": "human_finalize_due",
         "llm_review_status": "completed",
         "llm_review_summary": summary,
         "llm_review_decision": decision,
-        "llm_note_updates": note_updates,
+        "llm_recommendation": decision_text,
+        "llm_note": note,
     }
     db.flush()
     return package.review_checkpoint_json
-
-
-def _apply_note_updates(package: SiteAiPackage, decision: dict[str, object]) -> list[dict[str, object]]:
-    updates = decision.get("note_updates")
-    if not isinstance(updates, list):
-        return []
-    applied: list[dict[str, object]] = []
-    for raw in updates[:20]:
-        if not isinstance(raw, dict):
-            continue
-        scope = str(raw.get("scope") or "").strip().lower()
-        key = str(raw.get("key") or "").strip()
-        content = str(raw.get("content") or "")
-        if scope == "global":
-            if key and key != "global_notes":
-                continue
-            path = write_global_asset("global_notes", content)
-            event = {"profile": "site-ai-production-review-note-update-v1", "scope": "global", "key": "global_notes", "path": path}
-        elif scope == "local" and key in LOCAL_NOTE_KEYS:
-            path = write_package_asset(package.package_path, key, content)
-            event = {"profile": "site-ai-production-review-note-update-v1", "scope": "local", "key": key, "path": path}
-        else:
-            continue
-        append_review_event(package.package_path, event="production_review_note_update", payload=event)
-        applied.append(event)
-    return applied
 
 
 def production_review_summary(db: Session, *, package: SiteAiPackage, checkpoint: dict[str, object]) -> dict[str, object]:

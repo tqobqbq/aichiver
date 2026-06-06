@@ -39,9 +39,29 @@ class _FakeRunner:
         self.results = list(results)
         self.calls: list[dict[str, object]] = []
 
-    def __call__(self, *, prompt, output_schema, model, profile, repo_root, sandbox, timeout) -> CliResult:
+    def __call__(
+        self,
+        *,
+        prompt,
+        output_schema,
+        model,
+        profile,
+        config_overrides,
+        repo_root,
+        sandbox,
+        env,
+        timeout,
+    ) -> CliResult:
         self.calls.append(
-            {"prompt": prompt, "output_schema": output_schema, "model": model, "profile": profile, "sandbox": sandbox}
+            {
+                "prompt": prompt,
+                "output_schema": output_schema,
+                "model": model,
+                "profile": profile,
+                "config_overrides": config_overrides,
+                "sandbox": sandbox,
+                "env": env,
+            }
         )
         item = self.results.pop(0)
         if isinstance(item, CliResult):
@@ -126,9 +146,10 @@ def test_cli_provider_review_site_ai_production_rejects_invalid_decision() -> No
 def test_run_codex_exec_builds_expected_argv(monkeypatch, tmp_path) -> None:
     captured: dict[str, object] = {}
 
-    def fake_run(argv, *, input, text, capture_output, timeout):
+    def fake_run(argv, *, input, text, capture_output, timeout, env):
         captured["argv"] = argv
         captured["input"] = input
+        captured["env"] = env
         out_path = Path(argv[argv.index("--output-last-message") + 1])
         out_path.write_text(json.dumps({"decision": "continue", "reason": "r", "note": "n"}), encoding="utf-8")
         return SimpleNamespace(returncode=0, stdout='{"session_id": "abc-123"}\n', stderr="")
@@ -140,8 +161,10 @@ def test_run_codex_exec_builds_expected_argv(monkeypatch, tmp_path) -> None:
         output_schema={"type": "object"},
         model="m1",
         profile="p1",
+        config_overrides=["model_reasoning_effort=low"],
         repo_root=tmp_path,
         sandbox="read-only",
+        env={"WEBARCHIVER_DATABASE_URL": "postgresql://site_ai_agent@db/webarchiver"},
         timeout=5,
     )
 
@@ -152,9 +175,44 @@ def test_run_codex_exec_builds_expected_argv(monkeypatch, tmp_path) -> None:
     assert "--output-schema" in argv
     assert argv[argv.index("-m") + 1] == "m1"
     assert argv[argv.index("-p") + 1] == "p1"
+    assert argv[argv.index("-c") + 1] == "model_reasoning_effort=low"
     assert argv[-1] == "-"
+    assert captured["env"]["WEBARCHIVER_DATABASE_URL"] == "postgresql://site_ai_agent@db/webarchiver"
     assert result.session_id == "abc-123"
     assert json.loads(result.final_message)["decision"] == "continue"
+
+
+def test_cli_provider_agent_env_uses_low_privilege_database_url(monkeypatch) -> None:
+    monkeypatch.setenv("WEBARCHIVER_DATABASE_URL", "postgresql://owner:secret@db/webarchiver")
+    monkeypatch.setenv("WEBARCHIVER_SITE_AI_AGENT_DATABASE_URL", "postgresql://site_ai_agent:pw@db/webarchiver")
+    runner = _FakeRunner([{"decision": "continue", "reason": "stable", "note": "ok"}])
+    provider = CliProvider(runner=runner)
+
+    provider.review_site_ai_production(summary={"package": {"id": 1}})
+
+    assert runner.calls[0]["env"]["WEBARCHIVER_DATABASE_URL"] == "postgresql://site_ai_agent:pw@db/webarchiver"
+
+
+def test_cli_provider_agent_env_fails_closed_without_agent_database_url(monkeypatch) -> None:
+    monkeypatch.setenv("WEBARCHIVER_DATABASE_URL", "postgresql://owner:secret@db/webarchiver")
+    monkeypatch.delenv("WEBARCHIVER_SITE_AI_AGENT_DATABASE_URL", raising=False)
+    runner = _FakeRunner([{"decision": "continue", "reason": "stable", "note": "ok"}])
+    provider = CliProvider(runner=runner)
+
+    provider.review_site_ai_production(summary={"package": {"id": 1}})
+
+    assert "owner:secret" not in runner.calls[0]["env"]["WEBARCHIVER_DATABASE_URL"]
+    assert runner.calls[0]["env"]["WEBARCHIVER_SITE_AI_AGENT_DB_ENV"] == "disabled"
+
+
+def test_cli_provider_reads_codex_config_overrides(monkeypatch) -> None:
+    monkeypatch.setenv("WEBARCHIVER_CODEX_CONFIG_OVERRIDES_JSON", '{"model_reasoning_effort":"low","sandbox_mode":"read-only"}')
+    runner = _FakeRunner([{"decision": "continue", "reason": "stable", "note": "ok"}])
+    provider = CliProvider(runner=runner)
+
+    provider.review_site_ai_production(summary={"package": {"id": 1}})
+
+    assert runner.calls[0]["config_overrides"] == ["model_reasoning_effort=low", "sandbox_mode=read-only"]
 
 
 def test_resolve_llm_provider_selects_cli_backend(monkeypatch) -> None:

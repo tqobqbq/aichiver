@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 import re
+import shutil
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
@@ -186,6 +187,36 @@ def materialize_site_package(
         "contract_path": str(package_dir / CONTRACT_PATH),
         "change_plan_path": str(package_dir / "change_plan.json"),
     }
+
+
+def promote_site_package_files(db: Session, *, package: Any) -> Path:
+    source_dir = Path(package.package_path).expanduser().resolve(strict=False)
+    target_dir = site_package_dir(int(package.apex_domain_id)).resolve(strict=False)
+    if source_dir == target_dir:
+        return target_dir
+    if not source_dir.is_dir():
+        raise SitePackageError(f"site package source does not exist: {source_dir}")
+    target_parent = target_dir.parent
+    target_parent.mkdir(parents=True, exist_ok=True)
+    temp_dir = target_parent / f".{target_dir.name}.promote.tmp"
+    if temp_dir.exists():
+        shutil.rmtree(temp_dir)
+    shutil.copytree(source_dir, temp_dir, symlinks=False)
+    if target_dir.exists():
+        shutil.rmtree(target_dir)
+    temp_dir.replace(target_dir)
+    _rewrite_script_paths_under(db, source_dir=source_dir, target_dir=target_dir)
+    package.package_path = str(target_dir)
+    return target_dir
+
+
+def discard_review_package_files(*, package: Any) -> bool:
+    path = Path(package.package_path).expanduser().resolve(strict=False)
+    production_root = site_packages_root().resolve(strict=False)
+    if not path.exists() or _path_is_under(path, production_root):
+        return False
+    shutil.rmtree(path)
+    return True
 
 
 def load_package_manifest(package_dir: Path) -> SiteAiPackageManifest:
@@ -447,6 +478,24 @@ def _script_for_path(db: Session, script_path: str) -> CrawlerScript:
     db.add(row)
     db.flush()
     return row
+
+
+def _rewrite_script_paths_under(db: Session, *, source_dir: Path, target_dir: Path) -> None:
+    rows = db.query(CrawlerScript).all()
+    for row in rows:
+        old_path = Path(row.script_path).expanduser().resolve(strict=False)
+        if not _path_is_under(old_path, source_dir):
+            continue
+        relative = old_path.relative_to(source_dir)
+        row.script_path = str(target_dir / relative)
+
+
+def _path_is_under(path: Path, root: Path) -> bool:
+    try:
+        path.relative_to(root)
+    except ValueError:
+        return False
+    return True
 
 
 def _route_extractor_path(route: dict[str, Any], *, fallback_script_path: str) -> str:

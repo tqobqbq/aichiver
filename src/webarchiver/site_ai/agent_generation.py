@@ -13,6 +13,7 @@ without spawning a real agent or writing real script files.
 
 from __future__ import annotations
 
+import inspect
 import json
 from pathlib import Path
 from typing import Any, Callable
@@ -57,6 +58,8 @@ def run_agent_generation(
     agent_turn: AgentTurn = codex_agent_turn,
     select_prompt: str = DEFAULT_SELECT_PROMPT,
     write_prompt: str = DEFAULT_WRITE_PROMPT,
+    max_switches: int = 3,
+    max_draft_bytes: int | None = 10_485_760,
     generate_script_from_plan: Callable[[dict], dict] | None = None,
     register_script: Callable[[Session, str], Any] = register_generated_script,
 ) -> dict[str, object]:
@@ -75,8 +78,15 @@ def run_agent_generation(
         apex_hostname=apex.apex_hostname,
         agent_turn=agent_turn,
         validate_target=validator,
+        max_draft_bytes=max_draft_bytes,
     )
-    outcome = drive_agent_session(supervisor, evidence=evidence, select_prompt=select_prompt, write_prompt=write_prompt)
+    outcome = drive_agent_session(
+        supervisor,
+        evidence=evidence,
+        select_prompt=select_prompt,
+        write_prompt=write_prompt,
+        max_switches=max_switches,
+    )
     if outcome.decision == "no_write":
         return _refusal(outcome.envelope.reason or "agent chose not to write a crawler", generated_spec=None)
 
@@ -92,7 +102,14 @@ def run_agent_generation(
     if result["status"] == "refused":
         return {"status": "refused", "generated_spec": result["generated_spec"], "refusal": result["refusal"]}
 
-    materialized = generate_script_from_plan(result["compiled_script_plan"])
+    lease = supervisor.lease
+    if lease is None:
+        raise AgentGenerationError("no lease available for materialization")
+    materialized = _generate_in_draft(
+        generate_script_from_plan,
+        result["compiled_script_plan"],
+        output_dir=Path(lease.draft_root) / "generated",
+    )
     script = register_script(db, materialized["script_path"])
     return {
         "status": "generated_spec",
@@ -101,8 +118,18 @@ def run_agent_generation(
         "generated_spec": result["generated_spec"],
         "compiled_script_plan": result["compiled_script_plan"],
         "review_summary": result["review_summary"],
-        "lease": {"folder_key": supervisor.lease.folder_key, "draft_root": supervisor.lease.draft_root},
+        "lease": {"folder_key": lease.folder_key, "draft_root": lease.draft_root},
     }
+
+
+def _generate_in_draft(generate_script_from_plan: Callable[..., dict], plan: dict, *, output_dir: Path) -> dict:
+    try:
+        parameters = inspect.signature(generate_script_from_plan).parameters
+    except (TypeError, ValueError):
+        parameters = {}
+    if "output_dir" in parameters:
+        return generate_script_from_plan(plan, output_dir=output_dir)
+    return generate_script_from_plan(plan)
 
 
 def _load_draft_spec(supervisor: SiteAiAgentSupervisor, envelope: Any) -> GeneratedSpecV1:

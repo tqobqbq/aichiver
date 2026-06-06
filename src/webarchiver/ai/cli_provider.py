@@ -28,6 +28,7 @@ from webarchiver.ai.errors import LLMProviderOutputError
 from webarchiver.ai.generated_spec import GeneratedSpecV1, generated_spec_validation_feedback
 from webarchiver.ai.prompts import GENERATED_SPEC_PROMPT, SITE_AI_PRODUCTION_REVIEW_PROMPT, PromptVersion
 from webarchiver.ai.spec_result import build_generated_spec_result
+from webarchiver.ai.cli_runtime import append_codex_config_flags, codex_config_overrides, site_ai_agent_env
 
 DEFAULT_TIMEOUT_SECONDS = 120.0
 _PRODUCTION_REVIEW_DECISIONS = {"continue", "freeze_and_rewrite", "request_human_review", "update_notes"}
@@ -54,8 +55,10 @@ class CliRunner(Protocol):
         output_schema: dict[str, Any],
         model: str | None,
         profile: str | None,
+        config_overrides: list[str],
         repo_root: Path,
         sandbox: str,
+        env: dict[str, str],
         timeout: float,
     ) -> CliResult: ...
 
@@ -72,8 +75,10 @@ def run_codex_exec(
     output_schema: dict[str, Any],
     model: str | None,
     profile: str | None,
+    config_overrides: list[str],
     repo_root: Path,
     sandbox: str,
+    env: dict[str, str],
     timeout: float,
 ) -> CliResult:
     """Default runner: ``codex exec`` with a JSON-Schema-constrained final message."""
@@ -93,8 +98,9 @@ def run_codex_exec(
             argv += ["-m", model]
         if profile:
             argv += ["-p", profile]
+        append_codex_config_flags(argv, config_overrides)
         argv += ["-"]
-        proc = subprocess.run(argv, input=prompt, text=True, capture_output=True, timeout=timeout)
+        proc = subprocess.run(argv, input=prompt, text=True, capture_output=True, timeout=timeout, env=env)
         final = out_path.read_text(encoding="utf-8") if out_path.exists() else ""
     if not final.strip():
         raise CliProviderError(
@@ -138,6 +144,7 @@ class CliProvider:
         self.codex_profile = (
             codex_profile if codex_profile is not None else os.environ.get("WEBARCHIVER_CODEX_PROFILE", "")
         ).strip() or None
+        self.codex_config_overrides = codex_config_overrides()
         self.repo_root = Path(repo_root or os.environ.get("WEBARCHIVER_LLM_CLI_ROOT") or Path.cwd())
         self.sandbox = sandbox
         self.timeout = float(timeout or os.environ.get("WEBARCHIVER_LLM_CLI_TIMEOUT_SECONDS") or DEFAULT_TIMEOUT_SECONDS)
@@ -243,8 +250,10 @@ class CliProvider:
             output_schema=prompt.response_schema,
             model=self.model,
             profile=self.codex_profile,
+            config_overrides=self.codex_config_overrides,
             repo_root=self.repo_root,
             sandbox=self.sandbox,
+            env=site_ai_agent_env(),
             timeout=self.timeout,
         )
         try:
