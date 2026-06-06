@@ -20,7 +20,7 @@ from __future__ import annotations
 import json
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Callable
+from typing import Callable
 from uuid import uuid4
 
 from webarchiver.site_ai.agent_lease import ControlEnvelope, FolderRequest, Lease, LeaseState, control_envelope_schema
@@ -178,3 +178,47 @@ class SiteAiAgentSupervisor:
                 "apex_hostname": lease.apex_hostname,
             }
         )
+
+
+@dataclass(frozen=True, slots=True)
+class SessionOutcome:
+    decision: str  # "no_write" | "finished"
+    envelope: ControlEnvelope
+    lease: Lease | None
+
+
+def drive_agent_session(
+    supervisor: SiteAiAgentSupervisor,
+    *,
+    evidence: dict[str, object],
+    select_prompt: str,
+    write_prompt: str,
+    max_switches: int = 3,
+) -> SessionOutcome:
+    """Run the standard supervised flow to a finished (review-ready) lease.
+
+    select -> (no_write | request_folder) -> grant -> write* -> finish, honouring
+    up to ``max_switches`` mid-run scope switches. The finished draft + lease are
+    returned for the program's diff/trial/human-review gate; nothing is promoted
+    here.
+    """
+    envelope = supervisor.select(evidence=evidence, prompt=select_prompt)
+    if envelope.action == "no_write":
+        return SessionOutcome(decision="no_write", envelope=envelope, lease=None)
+    if envelope.action != "request_folder":
+        raise SupervisorStateError(f"select returned unexpected action: {envelope.action}")
+
+    supervisor.grant(envelope)
+    switches = 0
+    while True:
+        result = supervisor.write(prompt=write_prompt)
+        if result.action == "finish":
+            lease = supervisor.finish()
+            return SessionOutcome(decision="finished", envelope=result, lease=lease)
+        if result.action == "request_switch":
+            if switches >= max_switches:
+                raise SupervisorStateError(f"exceeded max scope switches ({max_switches})")
+            switches += 1
+            supervisor.switch(result)
+            continue
+        raise SupervisorStateError(f"write returned unexpected action: {result.action}")

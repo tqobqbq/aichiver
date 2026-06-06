@@ -20,6 +20,7 @@ from webarchiver.site_ai.agent_supervisor import (
     SiteAiAgentSupervisor,
     SupervisorStateError,
     TargetValidationError,
+    drive_agent_session,
 )
 
 
@@ -197,3 +198,52 @@ def test_supervisor_write_requires_active_lease(tmp_path) -> None:
     sup = _supervisor(tmp_path, _FakeAgent([]), _existing_validator)
     with pytest.raises(SupervisorStateError):
         sup.write(prompt="edit")
+
+
+def test_drive_session_no_write(tmp_path) -> None:
+    agent = _FakeAgent([ControlEnvelope(phase="select", action="no_write", reason="site needs no crawler")])
+    sup = _supervisor(tmp_path, agent, _existing_validator)
+    outcome = drive_agent_session(sup, evidence={}, select_prompt="explore", write_prompt="edit")
+    assert outcome.decision == "no_write"
+    assert outcome.lease is None
+
+
+def test_drive_session_finishes_after_grant(tmp_path) -> None:
+    agent = _FakeAgent(
+        [
+            ControlEnvelope(phase="select", action="request_folder", reason="pick", folder=FolderRequest(choice="new", new_folder_name="example_com")),
+            ControlEnvelope(phase="write", action="finish", reason="done", generated_spec_path="generated_spec.json"),
+        ]
+    )
+    sup = _supervisor(tmp_path, agent, lambda req: ResolvedTarget(folder_key="new", source_dir=None))
+    outcome = drive_agent_session(sup, evidence={}, select_prompt="explore", write_prompt="edit")
+    assert outcome.decision == "finished"
+    assert outcome.lease is not None and outcome.lease.state is LeaseState.FINISHED
+
+
+def test_drive_session_handles_one_switch_then_finish(tmp_path) -> None:
+    agent = _FakeAgent(
+        [
+            ControlEnvelope(phase="select", action="request_folder", reason="pick", folder=FolderRequest(choice="existing", folder_id=1)),
+            ControlEnvelope(phase="write", action="request_switch", reason="wrong family", switch_target=FolderRequest(choice="existing", folder_id=2)),
+            ControlEnvelope(phase="write", action="finish", reason="done"),
+        ]
+    )
+    sup = _supervisor(tmp_path, agent, _existing_validator)
+    outcome = drive_agent_session(sup, evidence={}, select_prompt="explore", write_prompt="edit")
+    assert outcome.decision == "finished"
+    assert outcome.lease.folder_key == "existing-2"
+
+
+def test_drive_session_enforces_max_switches(tmp_path) -> None:
+    switch = ControlEnvelope(phase="write", action="request_switch", reason="again", switch_target=FolderRequest(choice="existing", folder_id=2))
+    agent = _FakeAgent(
+        [
+            ControlEnvelope(phase="select", action="request_folder", reason="pick", folder=FolderRequest(choice="existing", folder_id=1)),
+            switch,
+            switch,
+        ]
+    )
+    sup = _supervisor(tmp_path, agent, _existing_validator)
+    with pytest.raises(SupervisorStateError, match="max scope switches"):
+        drive_agent_session(sup, evidence={}, select_prompt="explore", write_prompt="edit", max_switches=1)
