@@ -30,6 +30,7 @@ from webarchiver.site_ai.site_packages import materialize_site_package, site_pac
 from webarchiver.site_ai.tools import SiteAiToolContext, build_site_ai_tool_executor, site_ai_tool_definitions
 from webarchiver.site_ai.agent_generation import run_agent_generation
 from webarchiver.site_ai.governance import mark_package_rewrite_started, record_refused_generation
+from webarchiver.site_ai.path_safety import PathSafetyError, resolve_under
 from webarchiver.storage.factory import build_artifact_storage
 
 
@@ -41,7 +42,11 @@ def _cli_autonomy_enabled() -> bool:
 
 
 def _agent_run_root() -> str:
-    return os.environ.get("WEBARCHIVER_SITE_AI_RUN_ROOT", ".artifacts/site-ai/runs")
+    configured = os.environ.get("WEBARCHIVER_SITE_AI_RUN_ROOT", "").strip()
+    if configured:
+        return configured
+    repo = Path(_agent_repo_root()).expanduser().resolve(strict=False)
+    return str(repo.parent / ".webarchiver-site-ai" / "runs")
 
 
 def _agent_repo_root() -> str:
@@ -85,7 +90,10 @@ def _agent_review_package_root(generation_result: dict[str, object]) -> Path | N
     draft_root = lease.get("draft_root")
     if not isinstance(draft_root, str) or not draft_root.strip():
         return None
-    return Path(draft_root) / "site_package"
+    try:
+        return resolve_under(draft_root, "site_package", label="agent review package root")
+    except PathSafetyError as exc:
+        raise RuntimeError(str(exc)) from exc
 
 
 class SiteAiCrawlerGenerationService:

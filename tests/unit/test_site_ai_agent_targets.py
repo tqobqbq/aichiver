@@ -61,6 +61,40 @@ def test_existing_folder_owned_via_package_link(tmp_path) -> None:
     assert target.source_dir is None  # no on-disk folder -> None, still a valid (new-on-disk) target
 
 
+def test_package_folder_owned_by_apex(tmp_path) -> None:
+    package_dir = tmp_path / "review" / "1"
+    package_dir.mkdir(parents=True)
+    db = _FakeDb(package=SimpleNamespace(id=1, apex_domain_id=7, package_path=str(package_dir)))
+
+    target = _validator(db, tmp_path)(FolderRequest(choice="package", package_id=1))
+
+    assert target.folder_key == "package-1"
+    assert target.source_dir == package_dir
+
+
+def test_package_folder_not_owned_by_apex_is_refused(tmp_path) -> None:
+    db = _FakeDb(package=SimpleNamespace(id=1, apex_domain_id=8, package_path="/tmp/review/1"))
+    with pytest.raises(TargetValidationError, match="not owned by apex"):
+        _validator(db, tmp_path)(FolderRequest(choice="package", package_id=1))
+
+
+def test_apex_folder_owned_by_current_apex(tmp_path) -> None:
+    source = tmp_path / "site_packages" / "7"
+    source.mkdir(parents=True)
+    db = _FakeDb(apex=SimpleNamespace(id=7, route_script_id=0))
+
+    target = _validator(db, tmp_path)(FolderRequest(choice="apex", apex_domain_id=7))
+
+    assert target.folder_key == "apex-7"
+    assert target.source_dir == source
+
+
+def test_apex_folder_must_match_current_apex(tmp_path) -> None:
+    db = _FakeDb(apex=SimpleNamespace(id=7, route_script_id=0))
+    with pytest.raises(TargetValidationError, match="does not match"):
+        _validator(db, tmp_path)(FolderRequest(choice="apex", apex_domain_id=8))
+
+
 def test_existing_folder_without_script_is_refused(tmp_path) -> None:
     db = _FakeDb(apex=SimpleNamespace(id=7, route_script_id=0), script=None)
     with pytest.raises(TargetValidationError, match="no registered script"):

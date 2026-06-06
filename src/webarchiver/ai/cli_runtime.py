@@ -2,7 +2,10 @@ from __future__ import annotations
 
 import json
 import os
+import signal
+import subprocess
 from collections.abc import Mapping
+from contextlib import suppress
 from typing import Any
 
 
@@ -41,6 +44,37 @@ def append_codex_config_flags(argv: list[str], overrides: list[str] | None = Non
     return argv
 
 
+def run_process_tree(
+    argv: list[str],
+    *,
+    input: str,
+    timeout: float,
+    env: Mapping[str, str],
+) -> subprocess.CompletedProcess[str]:
+    proc = subprocess.Popen(
+        argv,
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        env=dict(env),
+        start_new_session=True,
+    )
+    try:
+        stdout, stderr = proc.communicate(input=input, timeout=timeout)
+    except subprocess.TimeoutExpired as exc:
+        _kill_process_group(proc.pid, signal.SIGTERM)
+        try:
+            stdout, stderr = proc.communicate(timeout=2.0)
+        except subprocess.TimeoutExpired:
+            _kill_process_group(proc.pid, signal.SIGKILL)
+            stdout, stderr = proc.communicate()
+        raise subprocess.TimeoutExpired(argv, timeout, output=stdout, stderr=stderr) from exc
+    finally:
+        _kill_process_group(proc.pid, signal.SIGTERM)
+    return subprocess.CompletedProcess(argv, proc.returncode, stdout, stderr)
+
+
 def site_ai_agent_env(
     *,
     base_env: Mapping[str, str] | None = None,
@@ -52,6 +86,11 @@ def site_ai_agent_env(
     env.pop("WEBARCHIVER_TRIAL_DATABASE_URL", None)
     env["WEBARCHIVER_SITE_AI_AGENT_DB_ENV"] = "enabled" if low_privilege_url else "disabled"
     return env
+
+
+def _kill_process_group(pid: int, sig: int) -> None:
+    with suppress(ProcessLookupError, PermissionError):
+        os.killpg(pid, sig)
 
 
 def _codex_config_value(value: Any) -> str:

@@ -1,6 +1,6 @@
 """Per-run on-disk workspace + realpath-guarded draft folders for the agent.
 
-Layout (``WEBARCHIVER_SITE_AI_RUN_ROOT``, default ``.artifacts/site-ai/runs``)::
+Layout (``WEBARCHIVER_SITE_AI_RUN_ROOT``, default ``<repo-parent>/.webarchiver-site-ai/runs``)::
 
     runs/<run_id>/
       input/     evidence.json  prompt.md  control_schema.json
@@ -22,19 +22,33 @@ import shutil
 from contextlib import suppress
 from pathlib import Path
 
+from webarchiver.site_ai.path_safety import (
+    PathSafetyError,
+    assert_no_symlinks,
+    copytree_no_symlinks,
+    require_outside,
+    resolve_under,
+    tree_size_bytes,
+)
+
 _SUBDIRS = ("input", "sessions", "drafts", "output", "audit")
 
 
-class AgentRunError(RuntimeError):
+class AgentRunError(PathSafetyError):
     pass
 
 
 class AgentRun:
-    def __init__(self, run_root: str | Path, run_id: str) -> None:
+    def __init__(self, run_root: str | Path, run_id: str, *, repo_root: str | Path | None = None) -> None:
         if "/" in run_id or run_id in {"", ".", ".."}:
             raise AgentRunError(f"unsafe run_id: {run_id!r}")
         self.run_id = run_id
         self.root = (Path(run_root) / run_id).resolve(strict=False)
+        if repo_root is not None:
+            try:
+                require_outside(self.root, repo_root, label="site-ai run root")
+            except PathSafetyError as exc:
+                raise AgentRunError(str(exc)) from exc
 
     def ensure_dirs(self) -> "AgentRun":
         for name in _SUBDIRS:
@@ -119,10 +133,10 @@ class AgentRun:
     # -- draft folders -------------------------------------------------------------
     def draft_root(self, folder_key: str) -> Path:
         drafts = (self.root / "drafts").resolve(strict=False)
-        candidate = (drafts / _safe_segment(folder_key)).resolve(strict=False)
-        if drafts not in candidate.parents and candidate != drafts:
-            raise AgentRunError(f"draft path escapes run drafts dir: {candidate}")
-        return candidate
+        try:
+            return resolve_under(drafts, _safe_segment(folder_key), label="draft path")
+        except PathSafetyError as exc:
+            raise AgentRunError(str(exc)) from exc
 
     def create_draft(self, folder_key: str, *, source_dir: str | Path | None = None) -> Path:
         draft = self.draft_root(folder_key)
@@ -134,7 +148,10 @@ class AgentRun:
         source = Path(source_dir).resolve(strict=False)
         if not source.is_dir():
             raise AgentRunError(f"draft source is not a directory: {source}")
-        shutil.copytree(source, draft, symlinks=False)
+        try:
+            copytree_no_symlinks(source, draft)
+        except PathSafetyError as exc:
+            raise AgentRunError(str(exc)) from exc
         return draft
 
     def discard_draft(self, folder_key: str) -> bool:
@@ -145,16 +162,19 @@ class AgentRun:
         return True
 
     def draft_size_bytes(self, folder_key: str) -> int:
-        draft = self.draft_root(folder_key)
-        if not draft.exists():
-            return 0
-        total = 0
-        for path in draft.rglob("*"):
-            if path.is_file():
-                total += path.stat().st_size
-        return total
+        try:
+            return tree_size_bytes(self.draft_root(folder_key))
+        except PathSafetyError as exc:
+            raise AgentRunError(str(exc)) from exc
+
+    def assert_draft_tree_safe(self, folder_key: str) -> None:
+        try:
+            assert_no_symlinks(self.draft_root(folder_key), label="draft")
+        except PathSafetyError as exc:
+            raise AgentRunError(str(exc)) from exc
 
     def assert_draft_within_limit(self, folder_key: str, max_bytes: int | None) -> None:
+        self.assert_draft_tree_safe(folder_key)
         if max_bytes is None:
             return
         size = self.draft_size_bytes(folder_key)

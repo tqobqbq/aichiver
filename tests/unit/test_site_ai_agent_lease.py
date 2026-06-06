@@ -56,7 +56,13 @@ def test_folder_request_validates_choice_payload() -> None:
         FolderRequest(choice="existing")
     with pytest.raises(ValidationError):
         FolderRequest(choice="new")
+    with pytest.raises(ValidationError):
+        FolderRequest(choice="package")
+    with pytest.raises(ValidationError):
+        FolderRequest(choice="apex")
     assert FolderRequest(choice="existing", folder_id=5).folder_id == 5
+    assert FolderRequest(choice="package", package_id=7).package_id == 7
+    assert FolderRequest(choice="apex", apex_domain_id=9).apex_domain_id == 9
 
 
 def test_control_envelope_schema_is_json_schema() -> None:
@@ -115,6 +121,24 @@ def test_draft_root_blocks_symlink_escape(tmp_path) -> None:
         run.draft_root("../escape")
 
 
+def test_agent_run_rejects_repo_inside_run_root(tmp_path) -> None:
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    with pytest.raises(AgentRunError, match="outside repository root"):
+        AgentRun(repo / ".artifacts" / "site-ai" / "runs", "r5", repo_root=repo)
+
+
+def test_agent_run_rejects_symlink_inside_draft(tmp_path) -> None:
+    run = AgentRun(tmp_path, "r6").ensure_dirs()
+    draft = run.create_draft("new")
+    outside = tmp_path / "outside.txt"
+    outside.write_text("secret", encoding="utf-8")
+    (draft / "link.txt").symlink_to(outside)
+
+    with pytest.raises(AgentRunError, match="symlink"):
+        run.assert_draft_within_limit("new", None)
+
+
 # -- supervisor orchestration ------------------------------------------------------
 class _FakeAgent:
     def __init__(self, envelopes: list[ControlEnvelope]) -> None:
@@ -131,9 +155,11 @@ def _existing_validator(request: FolderRequest) -> ResolvedTarget:
 
 
 def _supervisor(tmp_path, agent, validator) -> SiteAiAgentSupervisor:
+    repo = tmp_path / "repo"
+    repo.mkdir(exist_ok=True)
     return SiteAiAgentSupervisor(
-        run=AgentRun(tmp_path, "wa-siteai-run"),
-        repo_root=tmp_path,
+        run=AgentRun(tmp_path / "runs", "wa-siteai-run"),
+        repo_root=repo,
         apex_domain_id=7,
         apex_hostname="example.com",
         agent_turn=agent,
@@ -172,15 +198,31 @@ def test_supervisor_select_grant_write_finish_approve(tmp_path) -> None:
     assert "grant" in audit and "approve" in audit
 
 
+def test_supervisor_rejects_run_root_inside_repo(tmp_path) -> None:
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    with pytest.raises(SupervisorStateError, match="outside repository root"):
+        SiteAiAgentSupervisor(
+            run=AgentRun(repo / ".artifacts" / "site-ai" / "runs", "wa-siteai-run"),
+            repo_root=repo,
+            apex_domain_id=7,
+            apex_hostname="example.com",
+            agent_turn=_FakeAgent([]),
+            validate_target=_existing_validator,
+        )
+
+
 def test_supervisor_restores_session_from_run_dir(tmp_path) -> None:
-    run = AgentRun(tmp_path, "wa-siteai-run").ensure_dirs()
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    run = AgentRun(tmp_path / "runs", "wa-siteai-run").ensure_dirs()
     run.save_session("codex", "persisted-session")
     draft = run.create_draft("new")
     run.append_audit({"event": "grant", "lease_id": "lease", "folder_key": "new", "state": "active"})
     agent = _FakeAgent([ControlEnvelope(phase="write", action="finish", reason="done")])
     sup = SiteAiAgentSupervisor(
         run=run,
-        repo_root=tmp_path,
+        repo_root=repo,
         apex_domain_id=7,
         apex_hostname="example.com",
         agent_turn=agent,

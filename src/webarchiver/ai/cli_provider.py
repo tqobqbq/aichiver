@@ -15,7 +15,6 @@ from __future__ import annotations
 
 import json
 import os
-import subprocess
 import tempfile
 import time
 from dataclasses import dataclass
@@ -28,7 +27,7 @@ from webarchiver.ai.errors import LLMProviderOutputError
 from webarchiver.ai.generated_spec import GeneratedSpecV1, generated_spec_validation_feedback
 from webarchiver.ai.prompts import GENERATED_SPEC_PROMPT, SITE_AI_PRODUCTION_REVIEW_PROMPT, PromptVersion
 from webarchiver.ai.spec_result import build_generated_spec_result
-from webarchiver.ai.cli_runtime import append_codex_config_flags, codex_config_overrides, site_ai_agent_env
+from webarchiver.ai.cli_runtime import append_codex_config_flags, codex_config_overrides, run_process_tree, site_ai_agent_env
 
 DEFAULT_TIMEOUT_SECONDS = 120.0
 _PRODUCTION_REVIEW_DECISIONS = {"continue", "freeze_and_rewrite", "request_human_review", "update_notes"}
@@ -100,7 +99,7 @@ def run_codex_exec(
             argv += ["-p", profile]
         append_codex_config_flags(argv, config_overrides)
         argv += ["-"]
-        proc = subprocess.run(argv, input=prompt, text=True, capture_output=True, timeout=timeout, env=env)
+        proc = run_process_tree(argv, input=prompt, timeout=timeout, env=env)
         final = out_path.read_text(encoding="utf-8") if out_path.exists() else ""
     if not final.strip():
         raise CliProviderError(

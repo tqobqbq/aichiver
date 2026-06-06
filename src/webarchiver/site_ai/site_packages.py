@@ -25,6 +25,7 @@ from webarchiver.site_ai.contracts import (
     SiteAiPackageManifest,
 )
 from webarchiver.site_ai.governance import create_staging_package
+from webarchiver.site_ai.path_safety import PathSafetyError, assert_no_symlinks, copytree_no_symlinks, resolve_under
 from webarchiver.site_ai.review_assets import GLOBAL_ASSETS
 from webarchiver.site_ai.template_tree.tool import page_required_selectors as template_tree_page_required_selectors
 
@@ -98,7 +99,18 @@ def materialize_site_package(
     if apex_domain_id is None:
         raise SitePackageError("apex_domain_id is required for site package materialization")
 
-    package_dir = site_package_dir(apex_domain_id, root=root)
+    if root is not None:
+        try:
+            assert_no_symlinks(root, label="site package root")
+            package_dir = resolve_under(root, str(_positive_apex_domain_id(apex_domain_id)), label="site package dir")
+        except PathSafetyError as exc:
+            raise SitePackageError(str(exc)) from exc
+    else:
+        package_dir = site_package_dir(apex_domain_id).resolve(strict=False)
+    try:
+        assert_no_symlinks(package_dir, label="site package")
+    except PathSafetyError as exc:
+        raise SitePackageError(str(exc)) from exc
     _ensure_package_dirs(package_dir)
 
     spec_payload = _normalize_generated_spec_payload(generated_spec)
@@ -192,16 +204,23 @@ def materialize_site_package(
 def promote_site_package_files(db: Session, *, package: Any) -> Path:
     source_dir = Path(package.package_path).expanduser().resolve(strict=False)
     target_dir = site_package_dir(int(package.apex_domain_id)).resolve(strict=False)
-    if source_dir == target_dir:
-        return target_dir
     if not source_dir.is_dir():
         raise SitePackageError(f"site package source does not exist: {source_dir}")
+    try:
+        assert_no_symlinks(source_dir, label="site package")
+    except PathSafetyError as exc:
+        raise SitePackageError(str(exc)) from exc
+    if source_dir == target_dir:
+        return target_dir
     target_parent = target_dir.parent
     target_parent.mkdir(parents=True, exist_ok=True)
     temp_dir = target_parent / f".{target_dir.name}.promote.tmp"
     if temp_dir.exists():
         shutil.rmtree(temp_dir)
-    shutil.copytree(source_dir, temp_dir, symlinks=False)
+    try:
+        copytree_no_symlinks(source_dir, temp_dir)
+    except PathSafetyError as exc:
+        raise SitePackageError(str(exc)) from exc
     if target_dir.exists():
         shutil.rmtree(target_dir)
     temp_dir.replace(target_dir)

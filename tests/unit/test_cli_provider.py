@@ -146,7 +146,7 @@ def test_cli_provider_review_site_ai_production_rejects_invalid_decision() -> No
 def test_run_codex_exec_builds_expected_argv(monkeypatch, tmp_path) -> None:
     captured: dict[str, object] = {}
 
-    def fake_run(argv, *, input, text, capture_output, timeout, env):
+    def fake_run(argv, *, input, timeout, env):
         captured["argv"] = argv
         captured["input"] = input
         captured["env"] = env
@@ -154,7 +154,7 @@ def test_run_codex_exec_builds_expected_argv(monkeypatch, tmp_path) -> None:
         out_path.write_text(json.dumps({"decision": "continue", "reason": "r", "note": "n"}), encoding="utf-8")
         return SimpleNamespace(returncode=0, stdout='{"session_id": "abc-123"}\n', stderr="")
 
-    monkeypatch.setattr("webarchiver.ai.cli_provider.subprocess.run", fake_run)
+    monkeypatch.setattr("webarchiver.ai.cli_provider.run_process_tree", fake_run)
 
     result = run_codex_exec(
         prompt="hello",

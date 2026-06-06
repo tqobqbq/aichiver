@@ -25,6 +25,7 @@ from uuid import uuid4
 
 from webarchiver.site_ai.agent_lease import ControlEnvelope, FolderRequest, Lease, LeaseState, control_envelope_schema
 from webarchiver.site_ai.agent_run import AgentRun
+from webarchiver.site_ai.path_safety import path_is_under
 
 
 class TargetValidationError(RuntimeError):
@@ -68,6 +69,8 @@ class SiteAiAgentSupervisor:
     ) -> None:
         self.run = run
         self.repo_root = Path(repo_root)
+        if path_is_under(self.run.root, self.repo_root):
+            raise SupervisorStateError(f"site-ai run root must be outside repository root: {self.run.root}")
         self.apex_domain_id = apex_domain_id
         self.apex_hostname = apex_hostname
         self.provider = provider

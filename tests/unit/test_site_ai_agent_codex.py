@@ -10,7 +10,7 @@ from webarchiver.site_ai.agent_lease import control_envelope_schema
 
 
 def _fake_run_factory(captured: dict, envelope: dict, session_event: str = '{"session_id": "sess-7"}\n'):
-    def fake_run(argv, *, input, text, capture_output, timeout, env):
+    def fake_run(argv, *, input, timeout, env):
         captured.setdefault("argvs", []).append(argv)
         captured.setdefault("envs", []).append(env)
         out = Path(argv[argv.index("--output-last-message") + 1])
@@ -23,8 +23,8 @@ def _fake_run_factory(captured: dict, envelope: dict, session_event: str = '{"se
 def test_codex_agent_turn_select_phase_is_fresh_read_only(monkeypatch, tmp_path) -> None:
     captured: dict = {}
     monkeypatch.setattr(
-        agent_codex.subprocess,
-        "run",
+        agent_codex,
+        "run_process_tree",
         _fake_run_factory(captured, {"phase": "select", "action": "no_write", "reason": "site needs no crawler"}),
     )
 
@@ -50,8 +50,8 @@ def test_codex_agent_turn_select_phase_is_fresh_read_only(monkeypatch, tmp_path)
 def test_codex_agent_turn_write_phase_resumes_session(monkeypatch, tmp_path) -> None:
     captured: dict = {}
     monkeypatch.setattr(
-        agent_codex.subprocess,
-        "run",
+        agent_codex,
+        "run_process_tree",
         _fake_run_factory(captured, {"phase": "write", "action": "finish", "reason": "done"}, session_event=""),
     )
 
@@ -77,13 +77,42 @@ def test_codex_agent_turn_write_phase_resumes_session(monkeypatch, tmp_path) -> 
     assert argv.index("--cd") < resume_index
 
 
+def test_codex_agent_turn_falls_back_to_fresh_when_resume_produces_no_envelope(monkeypatch, tmp_path) -> None:
+    captured: dict[str, list[list[str]]] = {"argvs": []}
+
+    def fake_run(argv, *, input, timeout, env):
+        captured["argvs"].append(argv)
+        if "resume" not in argv:
+            out = Path(argv[argv.index("--output-last-message") + 1])
+            out.write_text(json.dumps({"phase": "write", "action": "finish", "reason": "fresh"}), encoding="utf-8")
+        return SimpleNamespace(returncode=0, stdout="", stderr="resume unsupported")
+
+    monkeypatch.setattr(agent_codex, "run_process_tree", fake_run)
+
+    result = codex_agent_turn(
+        phase="write",
+        sandbox="workspace-write",
+        cwd=tmp_path,
+        resume_session="sess-7",
+        prompt="edit",
+        output_schema=control_envelope_schema(),
+    )
+
+    first, second = captured["argvs"]
+    assert result.envelope.reason == "fresh"
+    assert "resume" in first
+    assert "resume" not in second
+    assert second[second.index("--sandbox") + 1] == "workspace-write"
+    assert second[second.index("--cd") + 1] == str(tmp_path)
+
+
 def test_codex_agent_turn_uses_agent_database_env(monkeypatch, tmp_path) -> None:
     captured: dict = {}
     monkeypatch.setenv("WEBARCHIVER_DATABASE_URL", "postgresql://owner:secret@db/webarchiver")
     monkeypatch.setenv("WEBARCHIVER_SITE_AI_AGENT_DATABASE_URL", "postgresql://site_ai_agent:pw@db/webarchiver")
     monkeypatch.setattr(
-        agent_codex.subprocess,
-        "run",
+        agent_codex,
+        "run_process_tree",
         _fake_run_factory(captured, {"phase": "select", "action": "no_write", "reason": "site needs no crawler"}),
     )
 

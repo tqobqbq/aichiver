@@ -9,7 +9,7 @@ from sqlalchemy.orm import Session
 from webarchiver.db.enums import ScriptStatus
 from webarchiver.db.models import ApexDomain, CrawlerScript, SiteAiPackage, SiteAiRecordView, SiteAiTrialRun
 from webarchiver.site_ai.contracts import ExtractionContract, PRODUCTION_PACKAGE_STATUSES, SiteAiPackageManifest
-from webarchiver.site_ai.gitops import snapshot_candidate_package
+from webarchiver.site_ai.gitops import package_git_baseline, snapshot_candidate_package
 from webarchiver.site_ai.records import STAGING_STAGE, clear_staging_records, promote_staging_records
 from webarchiver.site_ai.review_assets import append_review_event
 
@@ -44,12 +44,7 @@ def create_staging_package(
     )
     db.add(package)
     db.flush()
-    git_snapshot = snapshot_candidate_package(
-        package_path=str(package_dir),
-        apex_hostname=apex_hostname,
-        package_id=package.id,
-    )
-    package.candidate_git_ref = _git_ref(git_snapshot)
+    package.candidate_git_ref = _git_ref(package_git_baseline(package_path=str(package_dir)))
     trial = _create_trial_run(db, package=package)
     db.flush()
     return package, trial

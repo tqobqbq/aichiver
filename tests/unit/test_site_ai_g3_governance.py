@@ -55,6 +55,13 @@ def db():
         engine.dispose()
 
 
+@pytest.fixture(autouse=True)
+def isolated_site_package_root(monkeypatch, tmp_path) -> None:
+    scripts_root = tmp_path / "scripts_root"
+    monkeypatch.setattr("webarchiver.site_ai.site_packages.get_script_root", lambda: scripts_root)
+    monkeypatch.setattr("webarchiver.site_ai.review_assets.get_script_root", lambda: scripts_root)
+
+
 def test_staging_package_runs_naturally_and_stores_record_view(db, tmp_path) -> None:
     package, _script, _router_path, crawler_path = _create_site_ai_package(db, tmp_path)
     service = _service_for_package(crawler_path)

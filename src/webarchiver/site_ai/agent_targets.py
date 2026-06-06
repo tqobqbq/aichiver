@@ -1,12 +1,4 @@
-"""Production target validator: the program's fail-closed folder-ownership check.
-
-The supervisor calls this before granting a draft. A folder may be granted only
-when it is a *new* folder, or an *existing* folder that is genuinely owned by the
-current apex (its route script, or a site-ai package linked to it) and is not
-locked by another run. Anything else raises :class:`TargetValidationError`, so an
-agent that hallucinates or over-reaches a folder id is refused — it never gets
-write access it shouldn't have.
-"""
+"""Production target validator: the program's fail-closed folder-ownership check."""
 
 from __future__ import annotations
 
@@ -33,6 +25,21 @@ def build_db_target_validator(
             if "new" in locked_folder_keys:
                 raise TargetValidationError("a new-folder lease is already active for this run")
             return ResolvedTarget(folder_key="new", source_dir=None)
+        if request.choice == "package":
+            return _package_target(
+                db,
+                apex_domain_id=apex_domain_id,
+                package_id=int(request.package_id or 0),
+                locked=locked_folder_keys,
+            )
+        if request.choice == "apex":
+            return _apex_target(
+                db,
+                apex_domain_id=apex_domain_id,
+                requested_apex_id=int(request.apex_domain_id or 0),
+                script_root=root,
+                locked=locked_folder_keys,
+            )
 
         folder_id = request.folder_id
         folder_key = f"existing-{folder_id}"
@@ -47,6 +54,45 @@ def build_db_target_validator(
         return ResolvedTarget(folder_key=folder_key, source_dir=source if source.is_dir() else None)
 
     return validate
+
+
+def _package_target(
+    db: Session,
+    *,
+    apex_domain_id: int,
+    package_id: int,
+    locked: frozenset[str],
+) -> ResolvedTarget:
+    folder_key = f"package-{package_id}"
+    if folder_key in locked:
+        raise TargetValidationError(f"{folder_key} is locked by another run")
+    package = db.query(SiteAiPackage).filter(SiteAiPackage.id == package_id).one_or_none()
+    if package is None:
+        raise TargetValidationError(f"package {package_id} does not exist")
+    if int(package.apex_domain_id) != int(apex_domain_id):
+        raise TargetValidationError(f"package {package_id} is not owned by apex {apex_domain_id}")
+    source = Path(str(package.package_path)) if getattr(package, "package_path", None) else None
+    return ResolvedTarget(folder_key=folder_key, source_dir=source if source is not None and source.is_dir() else None)
+
+
+def _apex_target(
+    db: Session,
+    *,
+    apex_domain_id: int,
+    requested_apex_id: int,
+    script_root: Path,
+    locked: frozenset[str],
+) -> ResolvedTarget:
+    folder_key = f"apex-{requested_apex_id}"
+    if folder_key in locked:
+        raise TargetValidationError(f"{folder_key} is locked by another run")
+    if int(requested_apex_id) != int(apex_domain_id):
+        raise TargetValidationError(f"apex target {requested_apex_id} does not match current apex {apex_domain_id}")
+    apex = db.query(ApexDomain).filter(ApexDomain.id == apex_domain_id).one_or_none()
+    if apex is None:
+        raise TargetValidationError(f"apex {apex_domain_id} does not exist")
+    source = script_root / "site_packages" / str(apex_domain_id)
+    return ResolvedTarget(folder_key=folder_key, source_dir=source if source.is_dir() else None)
 
 
 def _folder_belongs_to_apex(db: Session, *, apex_domain_id: int, folder_id: int) -> bool:

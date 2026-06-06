@@ -6,22 +6,21 @@ the control envelope as ``--output-schema`` so the agent's final message is the
 schema-validated :class:`ControlEnvelope`. The sandbox + writable cwd are chosen by
 the supervisor per phase; this adapter only spawns and parses.
 
-Behaviour can't be unit-tested without a real agent, so the subprocess is reached
-through ``subprocess.run`` (argv construction is tested) and the live
-``resume + --sandbox/--cd`` behaviour is verified against the installed CLI (see
-docs g3 plan section 4.2).
+The process is launched through ``run_process_tree`` so child processes are in a
+separate process group and can be cleaned up after each hard permission boundary.
+Argv construction is unit-tested; top-level ``--cd``/``--sandbox`` flags are placed
+before ``resume`` so the CLI applies them to the resumed process.
 """
 
 from __future__ import annotations
 
 import json
 import os
-import subprocess
 import tempfile
 from pathlib import Path
 from typing import Any
 
-from webarchiver.ai.cli_runtime import append_codex_config_flags, codex_config_overrides, site_ai_agent_env
+from webarchiver.ai.cli_runtime import append_codex_config_flags, codex_config_overrides, run_process_tree, site_ai_agent_env
 from webarchiver.ai.cli_provider import _session_id_from_events
 from webarchiver.site_ai.agent_lease import ControlEnvelope
 from webarchiver.site_ai.agent_supervisor import AgentTurnResult
@@ -70,15 +69,25 @@ def codex_agent_turn(
             argv += ["resume", resume_session, "-"]
         else:
             argv += ["-"]
-        proc = subprocess.run(
+        proc = run_process_tree(
             argv,
             input=prompt,
-            text=True,
-            capture_output=True,
             timeout=effective_timeout,
             env=site_ai_agent_env(),
         )
         final = out_path.read_text(encoding="utf-8") if out_path.exists() else ""
+        if not final.strip() and resume_session:
+            out_path.unlink(missing_ok=True)
+            fresh_argv = [item for item in argv[:]]
+            resume_index = fresh_argv.index("resume")
+            fresh_argv = fresh_argv[:resume_index] + ["-"]
+            proc = run_process_tree(
+                fresh_argv,
+                input=prompt,
+                timeout=effective_timeout,
+                env=site_ai_agent_env(),
+            )
+            final = out_path.read_text(encoding="utf-8") if out_path.exists() else ""
     if not final.strip():
         raise CodexAgentTurnError(
             f"codex agent turn produced no envelope (rc={proc.returncode}): {proc.stderr.strip()[:500]}"

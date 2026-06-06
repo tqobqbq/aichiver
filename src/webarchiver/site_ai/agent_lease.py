@@ -46,9 +46,11 @@ class LeaseTransitionError(RuntimeError):
 class FolderRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
-    choice: Literal["existing", "new"]
+    choice: Literal["existing", "new", "package", "apex"]
     folder_id: int | None = None
     new_folder_name: str | None = None
+    package_id: int | None = None
+    apex_domain_id: int | None = None
 
     @model_validator(mode="after")
     def _check(self) -> "FolderRequest":
@@ -56,6 +58,10 @@ class FolderRequest(BaseModel):
             raise ValueError("existing folder choice requires a positive folder_id")
         if self.choice == "new" and not (self.new_folder_name or "").strip():
             raise ValueError("new folder choice requires new_folder_name")
+        if self.choice == "package" and not (isinstance(self.package_id, int) and self.package_id > 0):
+            raise ValueError("package folder choice requires a positive package_id")
+        if self.choice == "apex" and not (isinstance(self.apex_domain_id, int) and self.apex_domain_id > 0):
+            raise ValueError("apex folder choice requires a positive apex_domain_id")
         return self
 
 

@@ -45,6 +45,22 @@ def snapshot_candidate_package(
     }
 
 
+def package_git_baseline(*, package_path: str) -> dict[str, object]:
+    context = _git_context(package_path)
+    if context is None:
+        return {"managed": False, "reason": "not_in_git_worktree"}
+    root, relative = context
+    relatives = _managed_relatives(root, relative)
+    status = _git(root, "status", "--porcelain", "--", *relatives).stdout.strip().splitlines()
+    return {
+        "managed": True,
+        "commit": _head_commit(root),
+        "path": relative,
+        "managed_paths": relatives,
+        "status": status,
+    }
+
+
 def package_diff_summary(*, package_path: str, base_ref: str | None) -> dict[str, object]:
     context = _git_context(package_path)
     if context is None:

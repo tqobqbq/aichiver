@@ -28,6 +28,7 @@ from webarchiver.site_ai.agent_codex import codex_agent_turn
 from webarchiver.site_ai.agent_run import AgentRun
 from webarchiver.site_ai.agent_supervisor import AgentTurn, SiteAiAgentSupervisor, drive_agent_session
 from webarchiver.site_ai.agent_targets import build_db_target_validator
+from webarchiver.site_ai.path_safety import PathSafetyError, resolve_under
 from webarchiver.site_ai.script_generation import register_generated_script
 
 DEFAULT_SELECT_PROMPT = (
@@ -69,7 +70,7 @@ def run_agent_generation(
 
         generate_script_from_plan = _generate_script_from_plan
     resolved_script_root = Path(script_root) if script_root is not None else get_script_root()
-    run = AgentRun(run_root, run_id).ensure_dirs()
+    run = AgentRun(run_root, run_id, repo_root=repo_root).ensure_dirs()
     validator = build_db_target_validator(db, apex_domain_id=apex.id, script_root=resolved_script_root)
     supervisor = SiteAiAgentSupervisor(
         run=run,
@@ -105,10 +106,11 @@ def run_agent_generation(
     lease = supervisor.lease
     if lease is None:
         raise AgentGenerationError("no lease available for materialization")
+    output_dir = _draft_path(lease.draft_root, "generated")
     materialized = _generate_in_draft(
         generate_script_from_plan,
         result["compiled_script_plan"],
-        output_dir=Path(lease.draft_root) / "generated",
+        output_dir=output_dir,
     )
     script = register_script(db, materialized["script_path"])
     return {
@@ -127,21 +129,31 @@ def _generate_in_draft(generate_script_from_plan: Callable[..., dict], plan: dic
         parameters = inspect.signature(generate_script_from_plan).parameters
     except (TypeError, ValueError):
         parameters = {}
-    if "output_dir" in parameters:
-        return generate_script_from_plan(plan, output_dir=output_dir)
-    return generate_script_from_plan(plan)
+    if "output_dir" not in parameters:
+        raise AgentGenerationError("script generator must accept output_dir so generated files stay inside the draft")
+    result = generate_script_from_plan(plan, output_dir=output_dir)
+    if not isinstance(result, dict) or not isinstance(result.get("script_path"), str):
+        raise AgentGenerationError("script generator did not return a script_path")
+    _draft_path(output_dir, str(result["script_path"]))
+    return result
 
 
 def _load_draft_spec(supervisor: SiteAiAgentSupervisor, envelope: Any) -> GeneratedSpecV1:
     lease = supervisor.lease
     if lease is None:
         raise AgentGenerationError("no active lease after the agent finished")
-    spec_name = envelope.generated_spec_path or "generated_spec.json"
-    spec_file = Path(lease.draft_root) / spec_name
+    spec_file = _draft_path(lease.draft_root, envelope.generated_spec_path or "generated_spec.json")
     if not spec_file.is_file():
-        raise AgentGenerationError(f"agent finished without writing {spec_name} to its draft")
+        raise AgentGenerationError(f"agent finished without writing {spec_file.name} to its draft")
     payload = json.loads(spec_file.read_text(encoding="utf-8"))
     return GeneratedSpecV1.model_validate(payload)
+
+
+def _draft_path(root: str | Path, child: str | Path) -> Path:
+    try:
+        return resolve_under(root, child, label="agent draft path")
+    except PathSafetyError as exc:
+        raise AgentGenerationError(str(exc)) from exc
 
 
 def _refusal(reason: str, *, generated_spec: dict[str, object] | None) -> dict[str, object]:

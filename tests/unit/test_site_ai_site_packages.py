@@ -1,10 +1,14 @@
 from types import SimpleNamespace
 from unittest.mock import MagicMock
 
+import pytest
+
 from webarchiver.site_ai.site_packages import (
+    SitePackageError,
     load_extraction_contract,
     load_package_manifest,
     materialize_site_package,
+    promote_site_package_files,
     safe_apex_folder,
 )
 
@@ -173,3 +177,16 @@ def test_materialize_site_package_respects_llm_body_storage_decision(tmp_path) -
     manifest = load_package_manifest(tmp_path / "site_packages" / "8")
     assert manifest.storage_policy.store_record_view is True
     assert manifest.storage_policy.store_body is False
+
+
+def test_promote_site_package_rejects_symlink_source(monkeypatch, tmp_path) -> None:
+    source = tmp_path / "review" / "7"
+    source.mkdir(parents=True)
+    outside = tmp_path / "outside.txt"
+    outside.write_text("secret", encoding="utf-8")
+    (source / "leak.txt").symlink_to(outside)
+    package = SimpleNamespace(package_path=str(source), apex_domain_id=7)
+    monkeypatch.setattr("webarchiver.site_ai.site_packages.get_script_root", lambda: tmp_path / "scripts_root")
+
+    with pytest.raises(SitePackageError, match="symlink"):
+        promote_site_package_files(MagicMock(), package=package)
