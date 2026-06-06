@@ -52,10 +52,9 @@ def codex_agent_turn(
         schema_path = Path(tmp) / "control_schema.json"
         out_path = Path(tmp) / "envelope.json"
         schema_path.write_text(json.dumps(output_schema, ensure_ascii=False), encoding="utf-8")
-        argv = ["codex", "exec"]
-        if resume_session:
-            argv += ["resume", resume_session]
-        argv += [
+        argv = [
+            "codex",
+            "exec",
             "--cd", str(cwd),
             "--sandbox", sandbox,
             "--output-schema", str(schema_path),
@@ -67,7 +66,10 @@ def codex_agent_turn(
         if effective_profile:
             argv += ["-p", effective_profile]
         append_codex_config_flags(argv, config_overrides if config_overrides is not None else codex_config_overrides())
-        argv += ["-"]
+        if resume_session:
+            argv += ["resume", resume_session, "-"]
+        else:
+            argv += ["-"]
         proc = subprocess.run(
             argv,
             input=prompt,

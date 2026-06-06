@@ -68,9 +68,13 @@ def test_codex_agent_turn_write_phase_resumes_session(monkeypatch, tmp_path) -> 
     # No session event emitted -> fall back to the resumed id.
     assert result.session_id == "sess-7"
     argv = captured["argvs"][0]
-    assert argv[:3] == ["codex", "exec", "resume"]
-    assert argv[3] == "sess-7"
+    resume_index = argv.index("resume")
+    assert argv[:2] == ["codex", "exec"]
+    assert argv[resume_index + 1] == "sess-7"
+    assert argv[resume_index + 2] == "-"
     assert argv[argv.index("--sandbox") + 1] == "workspace-write"
+    assert argv.index("--sandbox") < resume_index
+    assert argv.index("--cd") < resume_index
 
 
 def test_codex_agent_turn_uses_agent_database_env(monkeypatch, tmp_path) -> None:
