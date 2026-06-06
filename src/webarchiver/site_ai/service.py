@@ -1,7 +1,9 @@
 from __future__ import annotations
 
 from datetime import UTC, datetime
+import os
 import re
+from pathlib import Path
 from typing import Any, Callable
 
 from sqlalchemy.orm import Session
@@ -25,11 +27,38 @@ from webarchiver.site_ai.review_assets import read_global_assets, read_package_a
 from webarchiver.site_ai.routing import route_script_id_for_apex
 from webarchiver.site_ai.site_packages import materialize_site_package, site_package_dir
 from webarchiver.site_ai.tools import SiteAiToolContext, build_site_ai_tool_executor, site_ai_tool_definitions
+from webarchiver.site_ai.agent_generation import run_agent_generation
 from webarchiver.site_ai.governance import mark_package_rewrite_started, record_refused_generation
 from webarchiver.storage.factory import build_artifact_storage
 
 
 WorkflowFactory = Callable[[], Any]
+
+
+def _cli_autonomy_enabled() -> bool:
+    return os.environ.get("WEBARCHIVER_LLM_BACKEND", "").strip().lower() == "cli"
+
+
+def _agent_run_root() -> str:
+    return os.environ.get("WEBARCHIVER_SITE_AI_RUN_ROOT", ".artifacts/site-ai/runs")
+
+
+def _agent_repo_root() -> str:
+    return os.environ.get("WEBARCHIVER_LLM_CLI_ROOT", ".")
+
+
+def _agent_run_id(apex: ApexDomain, now: datetime) -> str:
+    slug = re.sub(r"[^a-z0-9]+", "-", (apex.apex_hostname or "apex").lower()).strip("-") or "apex"
+    return f"wa-siteai-{slug}-{now.strftime('%Y%m%dT%H%M%SZ')}-{apex.id}"
+
+
+def _agent_evidence(apex: ApexDomain, samples: list[dict]) -> dict[str, object]:
+    return {
+        "apex_hostname": apex.apex_hostname,
+        "apex_domain_id": apex.id,
+        "sample_count": len(samples),
+        "sample_urls": [sample.get("url") for sample in samples[:20] if isinstance(sample, dict)],
+    }
 
 
 class SiteAiCrawlerGenerationService:
@@ -49,12 +78,16 @@ class SiteAiCrawlerGenerationService:
         storage_factory: Callable[[], Any] = build_artifact_storage,
         archive_service_factory: Callable[[], Any] | None = None,
         now_fn: Callable[[], datetime] | None = None,
+        agent_generation_fn: Callable[..., dict[str, object]] | None = None,
+        agent_backend: Callable[[], bool] | None = None,
     ) -> None:
         self.policy = policy or GenerationTriggerPolicy()
         self._workflow_factory = workflow_factory or _default_workflow_factory
         self._storage_factory = storage_factory
         self._archive_service_factory = archive_service_factory or _default_archive_service_factory
         self._now_fn = now_fn or (lambda: datetime.now(UTC))
+        self._agent_generation_fn = agent_generation_fn or run_agent_generation
+        self._agent_backend = agent_backend or _cli_autonomy_enabled
 
     def maybe_generate_after_capture_result(
         self,
@@ -207,32 +240,42 @@ class SiteAiCrawlerGenerationService:
             }
 
         try:
-            workflow = self._workflow_factory()
-            storage = self._storage_factory()
-            package_path = str(site_package_dir(apex.id))
-            tool_context = SiteAiToolContext(
-                db=db,
-                apex_domain_id=apex.id,
-                apex_hostname=apex.apex_hostname,
-                storage=storage,
-                archive_service=self._archive_service_factory(),
-                package_path=package_path,
-                script_table_names=(),
-            )
-            generation_result = workflow.create_and_optionally_trial(
-                db,
-                samples=samples,
-                suggested_script_name=_suggested_script_name(apex.apex_hostname),
-                apex_domain=apex.apex_hostname,
-                trial_urls=_trial_urls_from_samples(samples, limit=self.policy.trial_url_limit),
-                summarize_samples=True,
-                use_generated_spec=True,
-                max_repair_attempts=1,
-                max_evaluation_repair_cycles=1,
-                site_ai_context=_site_ai_generation_context(package_path),
-                site_ai_tools=site_ai_tool_definitions(),
-                site_ai_tool_executor=build_site_ai_tool_executor(tool_context),
-            )
+            if self._agent_backend():
+                generation_result = self._agent_generation_fn(
+                    db,
+                    apex=apex,
+                    run_root=_agent_run_root(),
+                    run_id=_agent_run_id(apex, self._now_fn()),
+                    evidence=_agent_evidence(apex, samples),
+                    repo_root=_agent_repo_root(),
+                )
+            else:
+                workflow = self._workflow_factory()
+                storage = self._storage_factory()
+                package_path = str(site_package_dir(apex.id))
+                tool_context = SiteAiToolContext(
+                    db=db,
+                    apex_domain_id=apex.id,
+                    apex_hostname=apex.apex_hostname,
+                    storage=storage,
+                    archive_service=self._archive_service_factory(),
+                    package_path=package_path,
+                    script_table_names=(),
+                )
+                generation_result = workflow.create_and_optionally_trial(
+                    db,
+                    samples=samples,
+                    suggested_script_name=_suggested_script_name(apex.apex_hostname),
+                    apex_domain=apex.apex_hostname,
+                    trial_urls=_trial_urls_from_samples(samples, limit=self.policy.trial_url_limit),
+                    summarize_samples=True,
+                    use_generated_spec=True,
+                    max_repair_attempts=1,
+                    max_evaluation_repair_cycles=1,
+                    site_ai_context=_site_ai_generation_context(package_path),
+                    site_ai_tools=site_ai_tool_definitions(),
+                    site_ai_tool_executor=build_site_ai_tool_executor(tool_context),
+                )
             if generation_result.get("status") == "refused":
                 package = record_refused_generation(
                     db,

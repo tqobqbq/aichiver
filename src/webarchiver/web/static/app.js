@@ -200,13 +200,13 @@ const renderReadiness = (payload) => {
   );
 
   const governance = payload.governance || {};
-  const activeRoutePackages = governance.active_route_package_count ?? 0;
-  const routePackages = governance.route_package_count ?? 0;
-  const routePackageStatuses = governance.route_package_status_counts || {};
-  const trialRoutePackages = routePackageStatuses.trial ?? 0;
-  text('route-package-status', `${activeRoutePackages} active`);
-  setStatusClass('route-package-status', activeRoutePackages > 0 ? 'ready' : routePackages > 0 ? 'needs_review' : 'info');
-  text('route-package-detail', `${routePackages} total / ${trialRoutePackages} trial`);
+  const activeScripts = governance.active_script_count ?? 0;
+  const statusCounts = governance.status_counts || {};
+  const trialScripts = statusCounts.trial ?? 0;
+  const validatedScripts = statusCounts.validated ?? 0;
+  text('site-crawler-status', `${activeScripts} active`);
+  setStatusClass('site-crawler-status', activeScripts > 0 ? 'ready' : validatedScripts > 0 ? 'needs_review' : 'info');
+  text('site-crawler-detail', `${validatedScripts} validated / ${trialScripts} trial`);
 };
 
 const renderCaptures = (payload) => {
@@ -233,13 +233,8 @@ const renderCaptures = (payload) => {
 
 const renderOverview = (payload) => {
   const recent = payload.recent || {};
-  const routePackageTrials = recent.route_package_trial_runs || [];
-  const scriptTrials = recent.trials || [];
-  const reviewRows = routePackageTrials.length ? routePackageTrials : scriptTrials;
-  const formatRow = routePackageTrials.length ? (row) => [
-    `Package ${row.package_id} trial ${row.id}`,
-    `${row.status || 'unknown'} / ${row.acceptance_status || 'not evaluated'} / ${row.successful_url_count ?? 0}/${row.executed_url_count ?? 0} ok`,
-  ] : (row) => [
+  const reviewRows = recent.trials || [];
+  const formatRow = (row) => [
     `Script ${row.script_id}`,
     row.self_validation_passed ? 'validated' : row.success ? 'captured' : 'needs review',
   ];
@@ -495,7 +490,7 @@ const boot = async () => {
     renderError('readiness', readiness.reason);
     renderError('ai-provider', readiness.reason);
     renderError('search-metadata', readiness.reason);
-    renderError('route-package', readiness.reason);
+    renderError('site-crawler', readiness.reason);
   }
 
   if (overview.status === 'fulfilled') {
