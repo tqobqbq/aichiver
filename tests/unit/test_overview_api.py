@@ -88,8 +88,6 @@ def test_system_overview_uses_runtime_frontier_projection_counts_and_recent_item
             "frontier_items": 1,
             "get_captures": 5,
             "post_captures": 6,
-            "route_packages": 0,
-            "route_package_trial_runs": 0,
         },
         "recent": {
             "scripts": [
@@ -127,8 +125,6 @@ def test_system_overview_uses_runtime_frontier_projection_counts_and_recent_item
                     "created_at": None,
                 }
             ],
-            "route_packages": [],
-            "route_package_trial_runs": [],
         },
         "governance": {
             "active_script_count": 1,
@@ -136,21 +132,6 @@ def test_system_overview_uses_runtime_frontier_projection_counts_and_recent_item
                 "trial": 0,
                 "validated": 1,
                 "active": 0,
-            },
-            "active_route_package_count": 0,
-            "route_package_status_counts": {
-                "draft": 0,
-                "validated": 0,
-                "trial": 0,
-                "active": 0,
-                "disabled": 0,
-                "rejected": 0,
-                "rolled_back": 0,
-            },
-            "route_package_trial_status_counts": {
-                "running": 0,
-                "promoted": 0,
-                "rejected": 0,
             },
         },
     }
@@ -226,21 +207,6 @@ def test_system_overview_limits_recent_scripts_but_summarizes_all_scripts_for_go
             "validated": 6,
             "active": 5,
         },
-        "active_route_package_count": 0,
-        "route_package_status_counts": {
-            "draft": 0,
-            "validated": 0,
-            "trial": 0,
-            "active": 0,
-            "disabled": 0,
-            "rejected": 0,
-            "rolled_back": 0,
-        },
-        "route_package_trial_status_counts": {
-            "running": 0,
-            "promoted": 0,
-            "rejected": 0,
-        },
     }
 
 
@@ -299,200 +265,4 @@ def test_system_overview_includes_script_status_summary() -> None:
             "validated": 1,
             "active": 1,
         },
-        "active_route_package_count": 0,
-        "route_package_status_counts": {
-            "draft": 0,
-            "validated": 0,
-            "trial": 0,
-            "active": 0,
-            "disabled": 0,
-            "rejected": 0,
-            "rolled_back": 0,
-        },
-        "route_package_trial_status_counts": {
-            "running": 0,
-            "promoted": 0,
-            "rejected": 0,
-        },
-    }
-
-
-def test_system_overview_includes_route_package_governance_and_recent_trial_runs() -> None:
-    route_package_rows = [
-        SimpleNamespace(
-            id=11,
-            apex_domain_id=7,
-            folder_id=3,
-            status="active",
-            version=2,
-            reviewed_at=None,
-            review_note="accepted",
-            enabled_at=None,
-            disabled_at=None,
-            created_at=None,
-        ),
-        SimpleNamespace(
-            id=10,
-            apex_domain_id=7,
-            folder_id=2,
-            status="trial",
-            version=1,
-            reviewed_at=None,
-            review_note=None,
-            enabled_at=None,
-            disabled_at=None,
-            created_at=None,
-        ),
-    ]
-    trial_run_rows = [
-        SimpleNamespace(
-            id=21,
-            package_id=11,
-            status=SimpleNamespace(value="promoted"),
-            executed_url_count=8,
-            successful_url_count=8,
-            failed_url_count=0,
-            acceptance_status="accepted",
-            acceptance_reason="all_trials_succeeded",
-            review_note="accepted",
-            promoted_at=None,
-            rejected_at=None,
-            created_at=None,
-            updated_at=None,
-        ),
-        SimpleNamespace(
-            id=20,
-            package_id=10,
-            status=SimpleNamespace(value="running"),
-            executed_url_count=2,
-            successful_url_count=1,
-            failed_url_count=1,
-            acceptance_status="needs_review",
-            acceptance_reason="mixed_trial_results",
-            review_note=None,
-            promoted_at=None,
-            rejected_at=None,
-            created_at=None,
-            updated_at=None,
-        ),
-    ]
-    counts = {
-        "CrawlerScript": 0,
-        "ApexDomain": 0,
-        "GetCapture": 0,
-        "PostCapture": 0,
-        "DomainRoutePackage": 2,
-        "RoutePackageTrialRun": 2,
-    }
-    recents = {
-        "CrawlerScript": [],
-        "ApexDomain": [],
-        "ScriptTrial": [],
-        "DomainRoutePackage": route_package_rows,
-        "RoutePackageTrialRun": trial_run_rows,
-    }
-
-    class QueryStub:
-        def __init__(self, model_name: str):
-            self.model_name = model_name
-
-        def order_by(self, *_args, **_kwargs):
-            return self
-
-        def limit(self, _value: int):
-            return self
-
-        def all(self):
-            return recents.get(self.model_name, [])
-
-        def count(self):
-            return counts[self.model_name]
-
-    db = MagicMock()
-    db.query.side_effect = lambda model: QueryStub(model.__name__)
-
-    with patch(
-        "webarchiver.api.routes_overview.service.frontier_runner.project_frontier",
-        return_value=[],
-    ):
-        result = system_overview(db=db)
-
-    assert result["counts"]["route_packages"] == 2
-    assert result["counts"]["route_package_trial_runs"] == 2
-    assert result["recent"]["route_packages"] == [
-        {
-            "id": 11,
-            "apex_domain_id": 7,
-            "folder_id": 3,
-            "status": "active",
-            "version": 2,
-            "reviewed_at": None,
-            "review_note": "accepted",
-            "enabled_at": None,
-            "disabled_at": None,
-            "created_at": None,
-        },
-        {
-            "id": 10,
-            "apex_domain_id": 7,
-            "folder_id": 2,
-            "status": "trial",
-            "version": 1,
-            "reviewed_at": None,
-            "review_note": None,
-            "enabled_at": None,
-            "disabled_at": None,
-            "created_at": None,
-        },
-    ]
-    assert result["recent"]["route_package_trial_runs"] == [
-        {
-            "id": 21,
-            "package_id": 11,
-            "status": "promoted",
-            "schema_name": "trial_pkg_11_run_21",
-            "artifact_namespace": "trial-artifacts/11/21",
-            "executed_url_count": 8,
-            "successful_url_count": 8,
-            "failed_url_count": 0,
-            "acceptance_status": "accepted",
-            "acceptance_reason": "all_trials_succeeded",
-            "review_note": "accepted",
-            "promoted_at": None,
-            "rejected_at": None,
-            "created_at": None,
-            "updated_at": None,
-        },
-        {
-            "id": 20,
-            "package_id": 10,
-            "status": "running",
-            "schema_name": "trial_pkg_10_run_20",
-            "artifact_namespace": "trial-artifacts/10/20",
-            "executed_url_count": 2,
-            "successful_url_count": 1,
-            "failed_url_count": 1,
-            "acceptance_status": "needs_review",
-            "acceptance_reason": "mixed_trial_results",
-            "review_note": None,
-            "promoted_at": None,
-            "rejected_at": None,
-            "created_at": None,
-            "updated_at": None,
-        },
-    ]
-    assert result["governance"]["active_route_package_count"] == 1
-    assert result["governance"]["route_package_status_counts"] == {
-        "draft": 0,
-        "validated": 0,
-        "trial": 1,
-        "active": 1,
-        "disabled": 0,
-        "rejected": 0,
-        "rolled_back": 0,
-    }
-    assert result["governance"]["route_package_trial_status_counts"] == {
-        "running": 1,
-        "promoted": 1,
-        "rejected": 0,
     }

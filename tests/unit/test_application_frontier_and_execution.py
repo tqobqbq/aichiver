@@ -10,17 +10,14 @@ from webarchiver.application.script_execution import ScriptExecutionService
 def test_application_script_execution_service_supports_dependency_injection() -> None:
     db = MagicMock()
     apex_query = MagicMock()
-    apex_query.filter.return_value.one_or_none.return_value = SimpleNamespace(id=7, apex_hostname="example.com")
+    apex_query.filter.return_value.one_or_none.return_value = SimpleNamespace(
+        id=7, apex_hostname="example.com", route_script_id=42
+    )
     script_query = MagicMock()
     script_query.filter.return_value.one_or_none.return_value = SimpleNamespace(id=42, script_path="/tmp/package/capture.py")
     db.query.side_effect = [apex_query, script_query]
 
-    registry = MagicMock()
-    registry.resolve.return_value = SimpleNamespace(package_id=5, folder_id=10, status="active")
     service = ScriptExecutionService(
-        route_package_service=MagicMock(),
-        trial_staging=MagicMock(),
-        registry_getter=lambda: registry,
         extract_apex_domain_fn=lambda url: "example.com",
         load_script_module_fn=MagicMock(return_value=SimpleNamespace(route_url=lambda url: "/tmp/package/capture.py")),
         get_script_root_fn=lambda: Path("/tmp/package-root"),

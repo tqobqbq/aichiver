@@ -10,9 +10,6 @@ from sqlalchemy.orm import Session
 
 from webarchiver.db.models import ApexDomain, Artifact, CrawlerScript, GetCapture, PostCapture, SiteAiPackage
 from webarchiver.scheduler.domain_identity import extract_apex_domain
-from webarchiver.route_packages import _get_registry
-from webarchiver.route_packages.service import RoutePackageService
-from webarchiver.route_packages.trial_staging import RoutePackageTrialStaging
 from webarchiver.script_runtime.loader import ScriptNotFoundError, get_script_root, load_script_module
 from webarchiver.settings import get_settings
 from webarchiver.site_ai.package_runtime import (
@@ -20,7 +17,7 @@ from webarchiver.site_ai.package_runtime import (
     render_url as render_site_package_url,
 )
 from webarchiver.site_ai.routing import route_script_id_for_apex
-from webarchiver.site_ai.contracts import RenderResult
+from webarchiver.site_ai.contracts import PRODUCTION_PACKAGE_STATUSES, RenderResult
 from webarchiver.site_ai.governance import (
     candidate_package_for_apex,
     current_trial_run,
@@ -48,7 +45,7 @@ from webarchiver.site_ai.runtime_assertions import (
 )
 from webarchiver.site_ai.site_packages import load_extraction_contract
 from webarchiver.site_ai.production_review import run_due_production_review
-from webarchiver.worker.contracts import CaptureRequest, TrialCaptureRequest
+from webarchiver.worker.contracts import CaptureRequest
 from webarchiver.worker.service import WorkerExecutionService
 
 
@@ -77,16 +74,6 @@ class TrialCapturedResult:
     package_id: int
     trial_run_id: int
     status: str = "trial_captured"
-
-
-class TrialClaimContractError(RuntimeError):
-    pass
-
-
-class TrialWorkerExecutionFailed(RuntimeError):
-    def __init__(self, error_kind: str) -> None:
-        super().__init__(error_kind)
-        self.error_kind = error_kind
 
 
 class TrialExecutionError(RuntimeError):
@@ -133,9 +120,6 @@ class ScriptExecutionService:
         self,
         *,
         worker_execution: WorkerExecutionService | None = None,
-        route_package_service: RoutePackageService | None = None,
-        trial_staging: RoutePackageTrialStaging | None = None,
-        registry_getter: Callable[[], Any] = _get_registry,
         extract_apex_domain_fn: Callable[[str], str] = extract_apex_domain,
         load_script_module_fn: Callable[[str], Any] = load_script_module,
         get_script_root_fn: Callable[[], Path] = get_script_root,
@@ -143,10 +127,7 @@ class ScriptExecutionService:
         worker_execution_factory: Callable[[], WorkerExecutionService] = WorkerExecutionService,
         production_review_runner: Callable[[Session, SiteAiPackage], Any] | None = None,
     ) -> None:
-        self.route_package_service = route_package_service or RoutePackageService()
-        self.trial_staging = trial_staging or RoutePackageTrialStaging()
         self.worker_execution = worker_execution
-        self._registry_getter = registry_getter
         self._extract_apex_domain = extract_apex_domain_fn
         self._load_script_module = load_script_module_fn
         self._get_script_root = get_script_root_fn
@@ -173,65 +154,9 @@ class ScriptExecutionService:
                 if script is None:
                     raise ScriptNotFoundError(f"Apex route script not registered: {route_script_id}")
                 package = package_for_script(db, script.id) if isinstance(db, Session) else None
-                if package is not None and package.status in {"approved", "autonomous"}:
+                if package is not None and package.status in PRODUCTION_PACKAGE_STATUSES:
                     return self._execute_site_ai_package(db, url=url, package=package, stage=PRODUCTION_STAGE)
                 return self.execute_with_script(db, url=url, script_id=script.id)
-            selection = self._registry_getter().resolve(apex_row.id)
-            if selection is not None:
-                if selection.status == "trial":
-                    claim = self.route_package_service.claim_trial_execution(
-                        db,
-                        package_id=selection.package_id,
-                        url=url,
-                        url_id=url_id,
-                    )
-                    if not claim.allowed:
-                        if claim.trial_run is None:
-                            raise TrialClaimContractError("Trial claim missing blocked execution metadata")
-                        return TrialBlockedResult(
-                            package_id=selection.package_id,
-                            trial_run_id=claim.trial_run.id,
-                            url=claim.blocked_url or url,
-                        )
-                    if claim.trial_run is None:
-                        raise TrialClaimContractError("Trial claim missing trial run metadata")
-                    try:
-                        result = self._execute_route_package_selection(
-                            db,
-                            url=url,
-                            selection=selection,
-                            is_trial=True,
-                            trial_run_id=claim.trial_run.id,
-                            trial_schema_name=self.route_package_service.trial_schema_name(claim.trial_run),
-                        )
-                    except TrialClaimContractError:
-                        raise
-                    except Exception as exc:
-                        error_kind = str(getattr(exc, "error_kind", type(exc).__name__))
-                        self.route_package_service.record_trial_execution_result(
-                            db,
-                            package_id=selection.package_id,
-                            trial_run_id=claim.trial_run.id,
-                            success=False,
-                            error_kind=error_kind,
-                        )
-                        raise TrialExecutionError(
-                            package_id=selection.package_id,
-                            trial_run_id=claim.trial_run.id,
-                            url=url,
-                            error_kind=error_kind,
-                        ) from exc
-                    self.route_package_service.record_trial_execution_result(
-                        db,
-                        package_id=selection.package_id,
-                        trial_run_id=claim.trial_run.id,
-                        success=True,
-                    )
-                    return result
-                if selection.status != "active":
-                    raise ValueError(f"Unsupported route package selection status: {selection.status}")
-
-                return self._execute_route_package_selection(db, url=url, selection=selection)
         script_path = str(self._get_script_root() / "domain" / "requests_baseline.py")
         script = db.query(CrawlerScript).filter(CrawlerScript.script_path == script_path).one_or_none()
         if script is None:
@@ -442,95 +367,6 @@ class ScriptExecutionService:
         }
         return public
 
-    def _execute_route_package_selection(
-        self,
-        db: Session,
-        *,
-        url: str,
-        selection: Any,
-        is_trial: bool = False,
-        trial_run_id: int | None = None,
-        trial_schema_name: str | None = None,
-    ) -> ScriptExecutionResult | TrialCapturedResult:
-        if is_trial:
-            if trial_run_id is None or trial_schema_name is None:
-                raise TrialClaimContractError("Trial claim missing trial run metadata")
-            settings = self._settings_provider()
-            if settings.enable_trial_db_role_isolation:
-                trial_database_url = settings.trial_database_url
-                if not trial_database_url:
-                    raise RuntimeError("trial_database_url is required when enable_trial_db_role_isolation is true")
-                return self._execute_trial_capture_with_worker(
-                    db,
-                    url=url,
-                    package_id=selection.package_id,
-                    package_folder_id=selection.folder_id,
-                    trial_run_id=trial_run_id,
-                    trial_schema_name=trial_schema_name,
-                    trial_database_url=trial_database_url,
-                )
-        router_path = str(self._get_script_root() / str(selection.folder_id) / "router.py")
-        router_mod = self._load_script_module(router_path)
-        script_path = router_mod.route_url(url)
-        script = db.query(CrawlerScript).filter(CrawlerScript.script_path == script_path).one_or_none()
-        if script is None:
-            raise ScriptNotFoundError(f"Script not registered for path: {script_path}")
-        if is_trial:
-            with self.trial_staging.execution_context(db, schema_name=trial_schema_name):
-                return self.execute_with_script(
-                    db,
-                    url=url,
-                    script_id=script.id,
-                    script_path=script.script_path,
-                    is_trial=True,
-                    trial_run_id=trial_run_id,
-                )
-        return self.execute_with_script(db, url=url, script_id=script.id)
-
-    def _execute_trial_capture_with_worker(
-        self,
-        db: Session,
-        *,
-        url: str,
-        package_id: int,
-        package_folder_id: int,
-        trial_run_id: int,
-        trial_schema_name: str,
-        trial_database_url: str,
-    ) -> TrialCapturedResult:
-        script_id_by_path = self._script_ids_for_package_folder(db, package_folder_id=package_folder_id)
-        request = TrialCaptureRequest(
-            url=url,
-            package_folder_id=package_folder_id,
-            script_id_by_path=script_id_by_path,
-            trial_schema_name=trial_schema_name,
-            trial_database_url=trial_database_url,
-        )
-        if self.worker_execution is not None:
-            worker_result = self.worker_execution.execute_trial_capture(request)
-        else:
-            with self._worker_execution_factory() as worker:
-                worker_result = worker.execute_trial_capture(request)
-        if not worker_result.ok:
-            raise TrialWorkerExecutionFailed("trial_worker_failed")
-        return TrialCapturedResult(
-            package_id=package_id,
-            trial_run_id=trial_run_id,
-        )
-
-    def _script_ids_for_package_folder(self, db: Session, *, package_folder_id: int) -> dict[str, int]:
-        package_root = (self._get_script_root() / str(package_folder_id)).resolve(strict=False)
-        rows = db.query(CrawlerScript).filter(CrawlerScript.script_path.like(f"{package_root}/%")).all()
-        script_id_by_path: dict[str, int] = {}
-        for row in rows:
-            canonical_path = str(Path(row.script_path).resolve(strict=False))
-            try:
-                Path(canonical_path).relative_to(package_root)
-            except ValueError:
-                continue
-            script_id_by_path[canonical_path] = row.id
-        return script_id_by_path
-
     def execute_with_script(
         self,
         db: Session,
@@ -645,7 +481,7 @@ class ScriptExecutionService:
         if script is None:
             raise ScriptNotFoundError(f"Apex route script not registered: {route_script_id}")
         package = package_for_script(db, script.id) if isinstance(db, Session) else None
-        if package is not None and package.status not in {"approved", "autonomous"}:
+        if package is not None and package.status not in PRODUCTION_PACKAGE_STATUSES:
             raise ScriptNotFoundError(f"Apex domain has no approved site AI package: {apex}")
         if package is not None:
             return self._render_site_ai_package(db, package=package, url=url)
@@ -671,7 +507,7 @@ class ScriptExecutionService:
         if script is None:
             return None
         package = package_for_script(db, script.id)
-        if package is not None and package.status in {"approved", "autonomous"}:
+        if package is not None and package.status in PRODUCTION_PACKAGE_STATUSES:
             return package
         return None
 

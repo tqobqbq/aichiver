@@ -172,6 +172,6 @@ def _preview(value: object) -> object:
 
 
 def _default_provider_factory() -> Any:
-    from webarchiver.ai.providers.claude import ClaudeProvider
+    from webarchiver.ai.provider_factory import resolve_llm_provider
 
-    return ClaudeProvider()
+    return resolve_llm_provider()

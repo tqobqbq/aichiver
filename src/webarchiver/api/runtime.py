@@ -13,7 +13,6 @@ from webarchiver.application.frontier import FrontierRunner
 from webarchiver.application.topic_learning import TopicLearningService
 from webarchiver.application.topic_review import TopicReviewService
 from webarchiver.db.models import CrawlerScript, SiteAiPackage, SiteAiRecordView, SiteAiTrialRun
-from webarchiver.route_packages.service import RoutePackageService
 from webarchiver.search.service import search_captures, summarize_search_facets
 from webarchiver.site_ai.generated_workflow import GeneratedScriptWorkflow
 from webarchiver.site_ai.gitops import package_diff_summary
@@ -365,7 +364,6 @@ class SiteAiReviewService:
             "candidate_git_ref": package.candidate_git_ref,
             "approved_git_commit": package.approved_git_commit,
             "production_success_count": package.production_success_count,
-            "next_review_milestone": package.next_review_milestone,
             "review_checkpoint": package.review_checkpoint_json or {},
             "trial": self._latest_trial_payload(db, package),
         }
@@ -443,7 +441,7 @@ class SiteAiReviewService:
             db.query(SiteAiPackage)
             .filter(
                 SiteAiPackage.apex_domain_id == package.apex_domain_id,
-                SiteAiPackage.status.in_(("approved", "autonomous", "frozen")),
+                SiteAiPackage.status.in_(("approved", "autonomous", "finalized", "frozen")),
                 SiteAiPackage.approved_git_commit.isnot(None),
                 SiteAiPackage.id != package.id,
             )
@@ -486,7 +484,7 @@ def _refusal_payload(package: SiteAiPackage) -> dict[str, object] | None:
 
 
 def _review_stage(package: SiteAiPackage) -> str:
-    return PRODUCTION_STAGE if package.status in {"approved", "autonomous"} else STAGING_STAGE
+    return PRODUCTION_STAGE if package.status in {"approved", "autonomous", "finalized"} else STAGING_STAGE
 
 
 def _script_behavior_summary(package: SiteAiPackage) -> dict[str, object]:
@@ -543,7 +541,6 @@ generated_script_file_service = GeneratedScriptFileService()
 generated_script_workflow = GeneratedScriptWorkflow(
     archive_service=archive_service,
 )
-route_package_service = RoutePackageService()
 review_dashboard_service = ReviewDashboardService()
 search_service = SearchService()
 script_governance_service = ScriptGovernanceService()
@@ -558,7 +555,6 @@ __all__ = [
     "generated_script_file_service",
     "generated_script_workflow",
     "review_dashboard_service",
-    "route_package_service",
     "search_service",
     "ScriptGovernanceError",
     "script_governance_service",

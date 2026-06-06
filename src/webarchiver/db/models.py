@@ -22,7 +22,6 @@ from sqlalchemy.orm import Mapped, mapped_column
 from webarchiver.db.enums import (
     CaptureStatus,
     DdlMode,
-    RoutePackageTrialStatus,
     ScriptStatus,
     TopicPageLabel,
     TopicTermStatus,
@@ -349,47 +348,6 @@ class TopicScorerVersion(TimestampMixin, Base):
     metadata_json: Mapped[dict | None] = mapped_column(JSONB, nullable=True)
 
 
-class DomainRoutePackage(CreatedOnlyMixin, Base):
-    __tablename__ = "domain_route_packages"
-    __table_args__ = (Index("ix_dr_packages_domain_status", "apex_domain_id", "status"),)
-
-    id: Mapped[int] = mapped_column(primary_key=True)
-    apex_domain_id: Mapped[int] = mapped_column(ForeignKey("apex_domains.id"), nullable=False)
-    folder_id: Mapped[int] = mapped_column(Integer, nullable=False)
-    status: Mapped[str] = mapped_column(String(32), default="draft", nullable=False)
-    version: Mapped[int] = mapped_column(Integer, default=1, nullable=False)
-    reviewed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
-    review_note: Mapped[str | None] = mapped_column(Text, nullable=True)
-    enabled_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
-    disabled_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
-
-
-class RoutePackageTrialRun(TimestampMixin, Base):
-    __tablename__ = "route_package_trial_runs"
-    __table_args__ = (Index("ix_rp_trial_runs_package_status", "package_id", "status"),)
-
-    id: Mapped[int] = mapped_column(primary_key=True)
-    package_id: Mapped[int] = mapped_column(ForeignKey("domain_route_packages.id"), nullable=False, index=True)
-    status: Mapped[RoutePackageTrialStatus] = mapped_column(
-        Enum(
-            RoutePackageTrialStatus,
-            name="route_package_trial_status",
-            values_callable=_enum_values,
-            validate_strings=True,
-        ),
-        default=RoutePackageTrialStatus.RUNNING,
-        nullable=False,
-    )
-    executed_url_count: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
-    successful_url_count: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
-    failed_url_count: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
-    acceptance_status: Mapped[str] = mapped_column(String(64), default="not_evaluated", nullable=False)
-    acceptance_reason: Mapped[str] = mapped_column(String(120), default="no_trial_urls_executed", nullable=False)
-    review_note: Mapped[str | None] = mapped_column(Text, nullable=True)
-    promoted_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
-    rejected_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
-
-
 class SiteAiPackage(TimestampMixin, Base):
     __tablename__ = "site_ai_packages"
     __table_args__ = (
@@ -414,7 +372,6 @@ class SiteAiPackage(TimestampMixin, Base):
     candidate_git_ref: Mapped[str | None] = mapped_column(String(120), nullable=True)
     approved_git_commit: Mapped[str | None] = mapped_column(String(64), nullable=True)
     production_success_count: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
-    next_review_milestone: Mapped[int] = mapped_column(Integer, default=100, nullable=False)
     review_checkpoint_json: Mapped[dict | None] = mapped_column(JSONB, nullable=True)
     reviewed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     approved_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)

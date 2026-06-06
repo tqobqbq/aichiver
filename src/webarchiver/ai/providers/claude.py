@@ -16,7 +16,6 @@ from pydantic import ValidationError
 from webarchiver.ai.codex_config import CodexAIConfig, resolve_codex_ai_config
 from webarchiver.ai.generated_spec import (
     GeneratedSpecV1,
-    compile_generated_spec_to_script_plan,
     generated_spec_validation_feedback,
 )
 from webarchiver.ai.prompts import (
@@ -30,16 +29,8 @@ from webarchiver.ai.prompts import (
 from webarchiver.extract.runtime import ScriptValidationRuntime
 from webarchiver.extract.schemas import ExtractionSchema, ScriptContract
 from webarchiver.ai.generated_policy import build_generated_capability_policy
-
-
-class LLMProviderError(RuntimeError):
-    pass
-
-
-class LLMProviderOutputError(LLMProviderError):
-    def __init__(self, message: str, *, feedback: dict[str, object] | None = None) -> None:
-        super().__init__(message)
-        self.feedback = feedback
+from webarchiver.ai.errors import LLMProviderError, LLMProviderOutputError
+from webarchiver.ai.spec_result import build_generated_spec_result
 
 
 PROFILE_REQUIRED_FIELDS = (
@@ -364,44 +355,14 @@ class ClaudeProvider:
                 )
                 continue
 
-            generated_spec = spec.model_dump(mode="json", exclude_none=True)
-            if spec.decision == "refuse_generation":
-                result = {
-                    "provider": "claude",
-                    "stage": "generate_spec",
-                    "model": config.model,
-                    "status": "refused",
-                    "profile": profile,
-                    "generated_spec": generated_spec,
-                    "review_summary": spec.review_summary(),
-                    "comparable_spec": spec.comparable_dict(),
-                    "refusal": {
-                        "reason": spec.refusal_reason,
-                        "recommended_action": spec.recommended_action,
-                    },
-                    "ai_call": ai_call,
-                    "lineage": config.public_lineage(),
-                    "prompt": GENERATED_SPEC_PROMPT.metadata(),
-                }
-                if repair_attempts:
-                    result["repair_attempts"] = repair_attempts
-                    result["repair_attempts_used"] = attempt_index
-                return result
-            compiled_plan = compile_generated_spec_to_script_plan(spec)
-            result: dict[str, object] = {
-                "provider": "claude",
-                "stage": "generate_spec",
-                "model": config.model,
-                "status": "generated_spec",
-                "profile": profile,
-                "generated_spec": generated_spec,
-                "review_summary": spec.review_summary(),
-                "comparable_spec": spec.comparable_dict(),
-                "compiled_script_plan": compiled_plan,
-                "ai_call": ai_call,
-                "lineage": config.public_lineage(),
-                "prompt": GENERATED_SPEC_PROMPT.metadata(),
-            }
+            result = build_generated_spec_result(
+                spec,
+                provider="claude",
+                model=config.model,
+                profile=profile,
+                lineage=config.public_lineage(),
+                ai_call=ai_call,
+            )
             if repair_attempts:
                 result["repair_attempts"] = repair_attempts
                 result["repair_attempts_used"] = attempt_index

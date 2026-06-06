@@ -14,7 +14,6 @@ EXPECTED_TABLES = {
     "artifacts",
     "content_type_codes",
     "crawler_scripts",
-    "domain_route_packages",
     "frontier_attempts",
     "full_domains",
     "get_captures",
@@ -23,7 +22,6 @@ EXPECTED_TABLES = {
     "proxy_endpoints",
     "replay_urlkey_capture_index",
     "request_method_codes",
-    "route_package_trial_runs",
     "scheme_codes",
     "script_trials",
     "site_ai_packages",
@@ -124,24 +122,6 @@ def test_direct_frontier_attempts_keep_only_execution_fact_columns() -> None:
     }.issubset(table.c.keys())
 
 
-def test_route_package_trial_runs_keep_only_trial_facts() -> None:
-    assert set(Base.metadata.tables["route_package_trial_runs"].c.keys()) == {
-        "id",
-        "package_id",
-        "status",
-        "executed_url_count",
-        "successful_url_count",
-        "failed_url_count",
-        "acceptance_status",
-        "acceptance_reason",
-        "review_note",
-        "promoted_at",
-        "rejected_at",
-        "created_at",
-        "updated_at",
-    }
-
-
 def test_site_ai_final_g3_tables_exist() -> None:
     assert set(Base.metadata.tables["site_ai_packages"].c.keys()) == {
         "id",
@@ -161,7 +141,6 @@ def test_site_ai_final_g3_tables_exist() -> None:
         "candidate_git_ref",
         "approved_git_commit",
         "production_success_count",
-        "next_review_milestone",
         "review_checkpoint_json",
         "reviewed_at",
         "approved_at",

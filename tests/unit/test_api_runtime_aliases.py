@@ -6,7 +6,6 @@ from webarchiver.api import (
     routes_generated_scripts,
     routes_overview,
     routes_review_dashboard,
-    routes_route_packages,
     routes_script_templates,
     routes_scripts,
     routes_search,
@@ -41,10 +40,6 @@ def test_search_route_shares_api_runtime_search_service() -> None:
 
 def test_script_templates_route_shares_api_runtime_script_template_service() -> None:
     assert routes_script_templates.service is runtime.script_template_service
-
-
-def test_route_packages_route_shares_api_runtime_route_package_service() -> None:
-    assert routes_route_packages.service is runtime.route_package_service
 
 
 def test_review_dashboard_route_shares_api_runtime_review_dashboard_service() -> None:

@@ -9,14 +9,14 @@ from sqlalchemy.orm import Session
 
 from webarchiver.db.enums import ScriptStatus
 from webarchiver.db.models import ApexDomain, CrawlerScript, SiteAiPackage, SiteAiTrialRun
-from webarchiver.site_ai.contracts import ExtractionContract, SiteAiPackageManifest
+from webarchiver.site_ai.contracts import ExtractionContract, PRODUCTION_PACKAGE_STATUSES, SiteAiPackageManifest
 from webarchiver.site_ai.gitops import snapshot_candidate_package
 from webarchiver.site_ai.records import clear_staging_records, promote_staging_records
 from webarchiver.site_ai.review_assets import append_review_event
 
 REQUIRED_CONSECUTIVE_SUCCESSES = 10
 MAX_REWRITE_FAILURES = 5
-PRODUCTION_REVIEW_MILESTONES = (100, 1000, 10000)
+PRODUCTION_FINALIZE_THRESHOLD = 10
 
 
 def create_staging_package(
@@ -221,7 +221,7 @@ def approve_candidate_package(
         db.query(SiteAiPackage)
         .filter(
             SiteAiPackage.apex_domain_id == package.apex_domain_id,
-            SiteAiPackage.status.in_(("approved", "autonomous")),
+            SiteAiPackage.status.in_(PRODUCTION_PACKAGE_STATUSES),
             SiteAiPackage.id != package.id,
         )
         .update({"status": "frozen"}, synchronize_session=False)
@@ -311,17 +311,20 @@ def _refusal_change_plan(generated_spec: dict[str, object] | None, refusal: dict
 
 def record_production_success(db: Session, *, package: SiteAiPackage) -> SiteAiPackage:
     package.production_success_count = (package.production_success_count or 0) + 1
-    next_milestone = package.next_review_milestone or PRODUCTION_REVIEW_MILESTONES[0]
-    if package.production_success_count >= next_milestone:
+    review_pending = (package.review_checkpoint_json or {}).get("action") == "llm_review_due"
+    if (
+        package.status == "approved"
+        and package.production_success_count >= PRODUCTION_FINALIZE_THRESHOLD
+        and not review_pending
+    ):
         package.review_checkpoint_json = {
-            "profile": "site-ai-production-review-checkpoint-v1",
-            "milestone": next_milestone,
+            "profile": "site-ai-final-review-checkpoint-v1",
+            "threshold": PRODUCTION_FINALIZE_THRESHOLD,
             "production_success_count": package.production_success_count,
             "action": "llm_review_due",
             "raw_html_included": False,
             "created_at": datetime.now(UTC).isoformat(),
         }
-        package.next_review_milestone = _next_milestone(next_milestone)
     db.flush()
     return package
 
@@ -394,7 +397,7 @@ def record_production_review_decision(
     if package is None:
         raise LookupError("site AI package not found")
     normalized = decision.strip().lower()
-    if normalized not in {"continue", "freeze_and_rewrite", "request_human_review", "update_notes"}:
+    if normalized not in {"continue", "finalize", "freeze_and_rewrite", "request_human_review", "update_notes"}:
         raise ValueError("invalid production review decision")
     payload = {
         "profile": "site-ai-production-review-decision-v1",
@@ -415,7 +418,10 @@ def record_production_review_decision(
             apex_hostname=package.apex_hostname,
             package_id=package.id,
         )
-    elif package.status in {"approved", "autonomous"}:
+    elif package.status in PRODUCTION_PACKAGE_STATUSES:
+        if normalized == "finalize":
+            package.status = "finalized"
+            package.reviewed_at = datetime.now(UTC)
         git_review = snapshot_candidate_package(
             package_path=package.package_path,
             apex_hostname=package.apex_hostname,
@@ -502,13 +508,6 @@ def _required_successes(package: SiteAiPackage) -> int:
 
 def _new_staging_run_id() -> str:
     return f"staging-{uuid4().hex[:16]}"
-
-
-def _next_milestone(current: int) -> int:
-    for milestone in PRODUCTION_REVIEW_MILESTONES:
-        if milestone > current:
-            return milestone
-    return current * 10
 
 
 def _git_ref(payload: dict[str, object]) -> str | None:

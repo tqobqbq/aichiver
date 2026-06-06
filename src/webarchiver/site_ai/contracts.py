@@ -5,8 +5,11 @@ from typing import Any, Literal
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
 
-PackageStatus = Literal["draft", "staging", "candidate", "approved", "frozen", "autonomous", "refused"]
+PackageStatus = Literal["draft", "staging", "candidate", "approved", "finalized", "frozen", "autonomous", "refused"]
 Decision = Literal["generate", "rewrite", "refuse", "refuse_generation", "migrate", "hold_for_human"]
+
+# Package statuses whose script serves live production traffic (vs trial/staging).
+PRODUCTION_PACKAGE_STATUSES = ("approved", "autonomous", "finalized")
 
 
 class StoragePolicy(BaseModel):

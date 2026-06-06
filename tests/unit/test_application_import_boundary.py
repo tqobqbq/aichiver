@@ -13,7 +13,6 @@ PRIMARY_ORCHESTRATION_TESTS = {
     "tests/unit/test_frontier_runner.py": "from webarchiver.application.frontier import FrontierRunner",
     "tests/unit/test_generated_workflow.py": "from webarchiver.site_ai.generated_workflow import GeneratedScriptWorkflow",
     "tests/unit/test_generated_workflow_metadata.py": "from webarchiver.site_ai.generated_workflow import GeneratedScriptWorkflow",
-    "tests/unit/test_route_package_e2e.py": "from webarchiver.application.script_execution import ScriptExecutionService",
 }
 
 FORBIDDEN_PRIMARY_TEST_IMPORTS = (
@@ -54,9 +53,6 @@ def test_api_route_modules_prefer_shared_api_runtime_and_readiness_uses_applicat
     )
     assert "from webarchiver.api.runtime import script_template_service" in _read(
         "src/webarchiver/api/routes_script_templates.py"
-    )
-    assert "from webarchiver.api.runtime import route_package_service" in _read(
-        "src/webarchiver/api/routes_route_packages.py"
     )
     generated_scripts_route = _read("src/webarchiver/api/routes_generated_scripts.py")
     assert "from webarchiver.api.runtime import" in generated_scripts_route

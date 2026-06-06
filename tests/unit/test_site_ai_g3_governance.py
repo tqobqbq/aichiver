@@ -24,7 +24,13 @@ from webarchiver.site_ai.contracts import (
     SemanticPolicyContract,
     SiteAiPackageManifest,
 )
-from webarchiver.site_ai.governance import approve_candidate_package, record_human_instruction, reject_candidate_package
+from webarchiver.site_ai.governance import (
+    PRODUCTION_FINALIZE_THRESHOLD,
+    approve_candidate_package,
+    record_human_instruction,
+    record_production_review_decision,
+    reject_candidate_package,
+)
 from webarchiver.site_ai.records import PRODUCTION_STAGE, STAGING_STAGE
 from webarchiver.site_ai.runtime_assertions import SiteAiAssertionError
 
@@ -216,20 +222,44 @@ def test_render_dispatcher_routes_approved_apex_to_package_render(db, tmp_path) 
     assert "Body text for https://example.com/a-0" in via_render.html
 
 
-def test_production_execution_marks_review_milestone(db, tmp_path) -> None:
+def test_production_execution_marks_finalize_review_at_threshold(db, tmp_path) -> None:
     package, _script, _router_path, crawler_path = _create_site_ai_package(db, tmp_path)
     service = _service_for_package(crawler_path)
     for index in range(10):
         service.execute_url(db, f"https://example.com/staging-{index}")
     approve_candidate_package(db, package_id=package.id)
-    package.next_review_milestone = 1
 
-    service.execute_url(db, "https://example.com/production")
+    for index in range(PRODUCTION_FINALIZE_THRESHOLD):
+        service.execute_url(db, f"https://example.com/production-{index}")
 
     db.refresh(package)
-    assert package.production_success_count == 1
+    assert package.production_success_count == PRODUCTION_FINALIZE_THRESHOLD
     assert package.review_checkpoint_json["action"] == "llm_review_due"
-    assert package.next_review_milestone == 100
+    assert package.review_checkpoint_json["threshold"] == PRODUCTION_FINALIZE_THRESHOLD
+
+
+def test_human_finalize_decision_is_terminal(db, tmp_path) -> None:
+    package, _script, _router_path, crawler_path = _create_site_ai_package(db, tmp_path)
+    service = _service_for_package(crawler_path)
+    for index in range(10):
+        service.execute_url(db, f"https://example.com/staging-{index}")
+    approve_candidate_package(db, package_id=package.id)
+    for index in range(PRODUCTION_FINALIZE_THRESHOLD):
+        service.execute_url(db, f"https://example.com/production-{index}")
+
+    record_production_review_decision(db, package_id=package.id, decision="finalize", reviewer="human")
+
+    db.refresh(package)
+    assert package.status == "finalized"
+    assert package.reviewed_at is not None
+
+    # finalized is terminal: further production captures never re-open review.
+    package.review_checkpoint_json = None
+    db.flush()
+    for index in range(PRODUCTION_FINALIZE_THRESHOLD):
+        service.execute_url(db, f"https://example.com/post-final-{index}")
+    db.refresh(package)
+    assert package.review_checkpoint_json is None
 
 
 def test_human_instruction_freezes_package_and_records_review_history(db, tmp_path) -> None:

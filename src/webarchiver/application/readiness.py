@@ -10,7 +10,6 @@ from webarchiver.ai.codex_config import CodexAIConfig, CodexAIConfigError, resol
 from webarchiver.application.frontier import FrontierRunner
 from webarchiver.db.models import (
     CrawlerScript,
-    DomainRoutePackage,
     GetCapture,
     PostCapture,
     ScriptTrial,
@@ -20,7 +19,6 @@ from webarchiver.settings import DEFAULT_SECRET_KEY, Settings, get_settings
 
 _SCHEDULER_STATUSES = ("queued", "blocked", "retry", "revisit")
 _GOVERNANCE_STATUSES = ("trial", "validated", "active")
-_ROUTE_PACKAGE_STATUSES = ("draft", "validated", "trial", "active", "disabled", "rejected", "rolled_back")
 _SUPPRESSION_HINTS = (
     "failure-backoff",
     "search-results",
@@ -49,7 +47,6 @@ def _compute_readiness_summary(
         "scheduler_projection_available",
         "governance_trial_surface_available",
         "governance_active_selection_visible",
-        "route_package_selection_visible",
         "metadata_search_visible",
         "ai_provider_configured",
         "production_secret_configured",
@@ -62,7 +59,6 @@ def _compute_readiness_summary(
         "scheduler_projection_available": "frontier projection is unavailable",
         "governance_trial_surface_available": "trial evidence is not visible",
         "governance_active_selection_visible": "active script selection is not visible",
-        "route_package_selection_visible": "route package selection is not visible",
         "metadata_search_visible": "metadata search visibility is unavailable",
         "ai_provider_configured": "AI provider configuration is unavailable",
         "production_secret_configured": "production secret key is not configured",
@@ -191,7 +187,6 @@ def build_readiness_snapshot(db: Session, *, settings: Settings | None = None) -
     }
 
     script_rows = db.query(CrawlerScript).order_by(CrawlerScript.id.asc()).all()
-    route_package_rows = db.query(DomainRoutePackage).order_by(DomainRoutePackage.id.asc()).all()
     recent_trial_rows = db.query(ScriptTrial).order_by(ScriptTrial.id.desc()).limit(20).all()
     successful_validated_trial_counts = {
         script_id: successful_validated_trial_count
@@ -210,9 +205,7 @@ def build_readiness_snapshot(db: Session, *, settings: Settings | None = None) -
     }
 
     governance_status_counts = {status: 0 for status in _GOVERNANCE_STATUSES}
-    route_package_status_counts = {status: 0 for status in _ROUTE_PACKAGE_STATUSES}
     active_script_count = 0
-    active_route_package_count = 0
     ddl_ready_script_count = 0
     gray_zone_count = 0
 
@@ -233,13 +226,6 @@ def build_readiness_snapshot(db: Session, *, settings: Settings | None = None) -
         if script.is_active and script.reviewed_at is None:
             gray_zone_count += 1
 
-    for route_package in route_package_rows:
-        status_value = getattr(route_package.status, "value", route_package.status)
-        if status_value in route_package_status_counts:
-            route_package_status_counts[status_value] += 1
-        if status_value == "active":
-            active_route_package_count += 1
-
     recent_trial_summary = {
         "total": len(recent_trial_rows),
         "successful": sum(1 for trial in recent_trial_rows if trial.success),
@@ -252,12 +238,8 @@ def build_readiness_snapshot(db: Session, *, settings: Settings | None = None) -
         "status_counts": governance_status_counts,
         "recent_trial_summary": recent_trial_summary,
         "ddl_ready_script_count": ddl_ready_script_count,
-        "route_package_count": len(route_package_rows),
-        "active_route_package_count": active_route_package_count,
-        "route_package_status_counts": route_package_status_counts,
         "trial_surface_available": True,
         "active_selection_visible": True,
-        "route_package_selection_visible": True,
         "gray_zone_count": gray_zone_count,
     }
     search = _build_search_readiness(db)
@@ -265,7 +247,6 @@ def build_readiness_snapshot(db: Session, *, settings: Settings | None = None) -
         "scheduler_projection_available": scheduler["projection_available"],
         "governance_trial_surface_available": governance["trial_surface_available"],
         "governance_active_selection_visible": governance["active_selection_visible"],
-        "route_package_selection_visible": governance["route_package_selection_visible"],
         "metadata_search_visible": search["metadata_search_visible"],
         "ai_provider_configured": ai_provider["status"] == "configured"
         and bool(ai_provider["api_key_configured"]),

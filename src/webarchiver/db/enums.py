@@ -28,12 +28,6 @@ class ScriptStatus(str, Enum):
     DISABLED = "disabled"
 
 
-class RoutePackageTrialStatus(str, Enum):
-    RUNNING = "running"
-    PROMOTED = "promoted"
-    REJECTED = "rejected"
-
-
 class DdlMode(str, Enum):
     SIMULATE = "simulate"
     ENABLED = "enabled"

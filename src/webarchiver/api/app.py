@@ -22,7 +22,6 @@ from webarchiver.api.routes_human_handoff import router as human_handoff_router
 from webarchiver.api.routes_overview import router as overview_router
 from webarchiver.api.routes_plugin import router as plugin_router
 from webarchiver.api.routes_replay import router as replay_router
-from webarchiver.api.routes_route_packages import router as route_packages_router
 from webarchiver.api.routes_readiness import router as readiness_router
 from webarchiver.api.routes_review_dashboard import router as review_dashboard_router
 from webarchiver.api.routes_scripts import router as scripts_router
@@ -91,7 +90,6 @@ def create_app(
     app.include_router(replay_router)
     app.include_router(plugin_router)
     app.include_router(readiness_router)
-    app.include_router(route_packages_router)
     app.include_router(human_handoff_router)
     return app
 
