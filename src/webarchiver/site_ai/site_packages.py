@@ -31,6 +31,7 @@ from webarchiver.site_ai.template_tree.tool import page_required_selectors as te
 
 
 SITE_PACKAGES_DIRNAME = "site_packages"
+SITE_AI_STAGING_DIRNAME = ".site_ai_staging"
 CONTRACT_PATH = Path("contracts") / "extraction_contract.json"
 CHANGE_LOG_PATH = "change_log.jsonl"
 QUALITY_CASES_PATH = "quality_cases.jsonl"
@@ -45,6 +46,18 @@ class SitePackageError(RuntimeError):
 
 def site_packages_root() -> Path:
     return get_script_root() / SITE_PACKAGES_DIRNAME
+
+
+def staging_packages_root() -> Path:
+    """Non-production root for not-yet-approved packages.
+
+    A sibling of ``site_packages`` (never under it). Every backend materializes a
+    candidate here first; production ``site_packages/<apex_id>/`` is written only by
+    :func:`promote_site_package_files` at human approval, so a rejected/discarded
+    package is fully removable by :func:`discard_review_package_files` and production
+    is never touched before approval.
+    """
+    return get_script_root() / SITE_AI_STAGING_DIRNAME
 
 
 def site_package_dir(apex_domain_id: int, *, root: Path | None = None) -> Path:
@@ -226,6 +239,7 @@ def promote_site_package_files(db: Session, *, package: Any) -> Path:
     temp_dir.replace(target_dir)
     _rewrite_script_paths_under(db, source_dir=source_dir, target_dir=target_dir)
     package.package_path = str(target_dir)
+    _ensure_global_assets(site_packages_root())
     return target_dir
 
 

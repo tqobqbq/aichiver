@@ -12,6 +12,7 @@ This module is pure: no filesystem, subprocess, or DB. The supervisor composes i
 from __future__ import annotations
 
 from dataclasses import dataclass, field
+from datetime import UTC, datetime
 from enum import Enum
 from typing import Literal
 
@@ -106,14 +107,16 @@ class Lease:
     draft_root: str
     agent_provider: str = "codex"
     state: LeaseState = LeaseState.REQUESTED
-    history: list[LeaseState] = field(default_factory=list)
+    created_at: datetime = field(default_factory=lambda: datetime.now(UTC))
+    revoked_at: datetime | None = None
 
     def transition(self, target: LeaseState) -> None:
         allowed = _ALLOWED_TRANSITIONS[self.state]
         if target not in allowed:
             raise LeaseTransitionError(f"cannot move lease from {self.state.value} to {target.value}")
-        self.history.append(self.state)
         self.state = target
+        if target in {LeaseState.REVOKED, LeaseState.DISCARDED}:
+            self.revoked_at = datetime.now(UTC)
 
     @property
     def is_terminal(self) -> bool:

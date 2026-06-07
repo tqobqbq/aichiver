@@ -72,6 +72,10 @@ def build_parser() -> argparse.ArgumentParser:
         "bootstrap",
         help="Create tables, seed codebooks, and register baseline scripts",
     )
+    subparsers.add_parser(
+        "provision-site-ai-role",
+        help="Apply the idempotent site_ai_agent low-privilege DB grants (read-all + temp tables)",
+    )
     archive_url_parser = subparsers.add_parser(
         "archive-url",
         help="Archive a single URL end-to-end (capture + persist + render readiness)",
@@ -341,6 +345,37 @@ def main() -> None:
         db = SessionLocal()
         try:
             result = archive_service.bootstrap(db)
+        finally:
+            db.close()
+        print(json.dumps(result, indent=2, sort_keys=True))
+        return
+
+    if args.command == "provision-site-ai-role":
+        from sqlalchemy.engine import make_url
+
+        from webarchiver.site_ai.agent_db_role import (
+            DEFAULT_AGENT_ROLE_NAME,
+            create_login_role_statement,
+            ensure_site_ai_agent_grants,
+        )
+
+        database = make_url(get_settings().database_url).database or "webarchiver"
+        # Step 1 (printed first): the operator must CREATE the login role once, as a
+        # privileged role with a chosen password. Step 2 applies the idempotent grants,
+        # which require the role to already exist — so we never crash before emitting step 1.
+        result: dict[str, object] = {
+            "step_1_admin_create_login_role_sql": create_login_role_statement(
+                role_name=DEFAULT_AGENT_ROLE_NAME, password="<choose-a-strong-password>"
+            ),
+            "note": "Run step 1 once as a privileged role, THEN re-run this command to apply step 2 grants.",
+        }
+        db = SessionLocal()
+        try:
+            result["step_2_grants"] = ensure_site_ai_agent_grants(db, database=database)
+            db.commit()
+        except Exception as exc:  # role missing / insufficient privilege — report, don't crash
+            db.rollback()
+            result["step_2_grants"] = {"status": "error", "error_kind": type(exc).__name__, "error": str(exc)[:300]}
         finally:
             db.close()
         print(json.dumps(result, indent=2, sort_keys=True))

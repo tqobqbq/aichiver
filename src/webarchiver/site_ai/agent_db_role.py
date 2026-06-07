@@ -22,15 +22,21 @@ from webarchiver.db.identifiers import safe_sql_identifier
 
 DEFAULT_AGENT_ROLE_NAME = "site_ai_agent"
 DEFAULT_STATEMENT_TIMEOUT_MS = 30_000
+DEFAULT_CONNECTION_LIMIT = 4
 
 
-def create_login_role_statement(*, role_name: str, password: str) -> str:
+def create_login_role_statement(
+    *,
+    role_name: str,
+    password: str,
+    connection_limit: int = DEFAULT_CONNECTION_LIMIT,
+) -> str:
     """Admin-only: create the login role itself (run once, by a privileged role)."""
     role = safe_sql_identifier(role_name)
     escaped = password.replace("'", "''")
     return (
         f"CREATE ROLE {role} LOGIN PASSWORD '{escaped}' "
-        "NOSUPERUSER NOCREATEDB NOCREATEROLE NOINHERIT"
+        f"NOSUPERUSER NOCREATEDB NOCREATEROLE NOINHERIT CONNECTION LIMIT {int(connection_limit)}"
     )
 
 
@@ -40,6 +46,7 @@ def agent_role_grant_statements(
     database: str,
     schema: str = "public",
     statement_timeout_ms: int = DEFAULT_STATEMENT_TIMEOUT_MS,
+    connection_limit: int = DEFAULT_CONNECTION_LIMIT,
 ) -> list[str]:
     """Idempotent grants that define the role's read-all + temp-only capability."""
     role = safe_sql_identifier(role_name)
@@ -53,7 +60,9 @@ def agent_role_grant_statements(
         # Hard denials: no permanent objects, and (paired with never granting
         # INSERT/UPDATE/DELETE) no writes to any existing table.
         f"REVOKE CREATE ON SCHEMA {schema_name} FROM {role}",
+        # Hardening (§6): statement timeout + connection limit.
         f"ALTER ROLE {role} SET statement_timeout = {int(statement_timeout_ms)}",
+        f"ALTER ROLE {role} CONNECTION LIMIT {int(connection_limit)}",
     ]
 
 
@@ -64,16 +73,18 @@ def ensure_site_ai_agent_grants(
     database: str,
     schema: str = "public",
     statement_timeout_ms: int = DEFAULT_STATEMENT_TIMEOUT_MS,
+    connection_limit: int = DEFAULT_CONNECTION_LIMIT,
 ) -> dict[str, object]:
     payload: dict[str, object] = {"profile": "site-ai-agent-db-role-v1", "role": role_name, "database": database}
+    if not _is_postgres(db):
+        return {**payload, "status": "skipped", "reason": "postgresql_required"}
     statements = agent_role_grant_statements(
         role_name=role_name,
         database=database,
         schema=schema,
         statement_timeout_ms=statement_timeout_ms,
+        connection_limit=connection_limit,
     )
-    if not _is_postgres(db):
-        return {**payload, "status": "skipped", "reason": "postgresql_required"}
     _execute(db, statements)
     return {**payload, "status": "granted", "statement_count": len(statements)}
 

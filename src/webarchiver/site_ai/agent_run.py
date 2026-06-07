@@ -81,7 +81,13 @@ class AgentRun:
         return session_id if isinstance(session_id, str) and session_id else None
 
     def append_audit(self, event: dict[str, object]) -> None:
-        path = self.root / "audit" / "leases.jsonl"
+        self._append_jsonl("leases.jsonl", event)
+
+    def append_supervisor_event(self, event: dict[str, object]) -> None:
+        self._append_jsonl("supervisor_events.jsonl", event)
+
+    def _append_jsonl(self, name: str, event: dict[str, object]) -> None:
+        path = self.root / "audit" / _safe_segment(name)
         path.parent.mkdir(parents=True, exist_ok=True)
         with path.open("a", encoding="utf-8") as handle:
             handle.write(json.dumps(event, ensure_ascii=False) + "\n")
@@ -112,6 +118,13 @@ class AgentRun:
             raise AgentRunError(f"folder lease is already locked: {folder_key} owner={owner}") from exc
         self._write(lock_dir / "owner.json", json.dumps(payload, ensure_ascii=False))
         return lock_dir
+
+    def active_folder_locks(self) -> frozenset[str]:
+        """Folder keys currently locked by any run sharing this run root."""
+        locks_dir = self.root.parent / ".locks"
+        if not locks_dir.is_dir():
+            return frozenset()
+        return frozenset(entry.name for entry in locks_dir.iterdir() if entry.is_dir())
 
     def release_folder_lock(self, folder_key: str, *, lease_id: str) -> bool:
         lock_dir = self.root.parent / ".locks" / _safe_segment(folder_key)

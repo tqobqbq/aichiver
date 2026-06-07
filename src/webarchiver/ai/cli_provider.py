@@ -27,7 +27,15 @@ from webarchiver.ai.errors import LLMProviderOutputError
 from webarchiver.ai.generated_spec import GeneratedSpecV1, generated_spec_validation_feedback
 from webarchiver.ai.prompts import GENERATED_SPEC_PROMPT, SITE_AI_PRODUCTION_REVIEW_PROMPT, PromptVersion
 from webarchiver.ai.spec_result import build_generated_spec_result
-from webarchiver.ai.cli_runtime import append_codex_config_flags, codex_config_overrides, run_process_tree, site_ai_agent_env
+from webarchiver.ai.cli_runtime import (
+    append_codex_config_flags,
+    build_claude_argv,
+    claude_permission_mode,
+    codex_config_overrides,
+    parse_claude_result,
+    run_process_tree,
+    site_ai_agent_env,
+)
 
 DEFAULT_TIMEOUT_SECONDS = 120.0
 _PRODUCTION_REVIEW_DECISIONS = {"continue", "freeze_and_rewrite", "request_human_review", "update_notes"}
@@ -108,6 +116,41 @@ def run_codex_exec(
     return CliResult(final_message=final, session_id=_session_id_from_events(proc.stdout), returncode=proc.returncode)
 
 
+def run_claude_exec(
+    *,
+    prompt: str,
+    output_schema: dict[str, Any],
+    model: str | None,
+    profile: str | None,
+    config_overrides: list[str],
+    repo_root: Path,
+    sandbox: str,
+    env: dict[str, str],
+    timeout: float,
+) -> CliResult:
+    """Claude Code one-shot runner (peer of :func:`run_codex_exec`) for structured calls."""
+    _ = (profile, config_overrides)  # codex-specific; Claude is configured by its own CLI
+    with tempfile.TemporaryDirectory(prefix="wa-siteai-claude-") as tmp:
+        schema_path = Path(tmp) / "schema.json"
+        schema_path.write_text(json.dumps(output_schema, ensure_ascii=False), encoding="utf-8")
+        argv = build_claude_argv(
+            schema_path=str(schema_path),
+            permission_mode=claude_permission_mode(sandbox),
+            model=model,
+        )
+        proc = run_process_tree(argv, input=prompt, timeout=timeout, env=env, cwd=str(repo_root))
+        final, session_id = parse_claude_result(proc.stdout)
+    if final is None:
+        raise CliProviderError(
+            f"claude exec produced no final message (rc={proc.returncode}): {proc.stderr.strip()[:500]}"
+        )
+    return CliResult(final_message=final, session_id=session_id, returncode=proc.returncode)
+
+
+def _default_runner(provider: str | None) -> CliRunner:
+    return run_claude_exec if (provider or "").strip().lower() == "claude" else run_codex_exec
+
+
 def _session_id_from_events(stdout: str) -> str | None:
     for line in stdout.splitlines():
         line = line.strip()
@@ -147,7 +190,7 @@ class CliProvider:
         self.repo_root = Path(repo_root or os.environ.get("WEBARCHIVER_LLM_CLI_ROOT") or Path.cwd())
         self.sandbox = sandbox
         self.timeout = float(timeout or os.environ.get("WEBARCHIVER_LLM_CLI_TIMEOUT_SECONDS") or DEFAULT_TIMEOUT_SECONDS)
-        self._runner: CliRunner = runner or run_codex_exec
+        self._runner: CliRunner = runner or _default_runner(self.provider)
 
     def generate_spec(
         self,

@@ -21,6 +21,7 @@ def test_grant_statements_allow_read_and_temp_but_no_writes() -> None:
     assert "GRANT TEMPORARY ON DATABASE webarchiver" in joined
     assert "REVOKE CREATE ON SCHEMA public" in joined
     assert "statement_timeout" in joined
+    assert f"ALTER ROLE {DEFAULT_AGENT_ROLE_NAME} CONNECTION LIMIT" in joined
     # The whole point: the role can never write or alter existing tables.
     for forbidden in ("INSERT", "UPDATE", "DELETE", "GRANT CREATE", "GRANT ALL"):
         assert forbidden not in joined
@@ -30,6 +31,7 @@ def test_create_login_role_statement_is_least_privilege() -> None:
     statement = create_login_role_statement(role_name="site_ai_agent", password="s3cret")
     assert statement.startswith("CREATE ROLE site_ai_agent LOGIN PASSWORD 's3cret'")
     assert "NOSUPERUSER" in statement and "NOCREATEDB" in statement and "NOCREATEROLE" in statement
+    assert "CONNECTION LIMIT" in statement
 
 
 def test_grant_statements_reject_unsafe_identifiers() -> None:

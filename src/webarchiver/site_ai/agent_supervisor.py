@@ -19,12 +19,13 @@ from __future__ import annotations
 
 import json
 from dataclasses import dataclass
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Callable
 from uuid import uuid4
 
 from webarchiver.site_ai.agent_lease import ControlEnvelope, FolderRequest, Lease, LeaseState, control_envelope_schema
-from webarchiver.site_ai.agent_run import AgentRun
+from webarchiver.site_ai.agent_run import AgentRun, AgentRunError
 from webarchiver.site_ai.path_safety import path_is_under
 
 
@@ -86,10 +87,17 @@ class SiteAiAgentSupervisor:
 
     def select(self, *, evidence: dict[str, object], prompt: str) -> ControlEnvelope:
         self.run.ensure_dirs()
-        self.run.write_input("evidence.json", json.dumps(evidence, ensure_ascii=False))
+        evidence_path = self.run.write_input("evidence.json", json.dumps(evidence, ensure_ascii=False))
         self.run.write_input("control_schema.json", json.dumps(control_envelope_schema(), ensure_ascii=False))
-        self.run.write_input("prompt.md", prompt)
-        result = self._turn(phase="select", sandbox="read-only", cwd=self.repo_root, prompt=prompt)
+        select_prompt = f"{prompt}\n\nRead-only evidence for this apex is at: {evidence_path}"
+        self.run.write_input("prompt.md", select_prompt)
+        result = self._turn(
+            phase="select",
+            sandbox="read-only",
+            cwd=self.repo_root,
+            prompt=select_prompt,
+            add_dirs=[str(self._evidence_dir())],
+        )
         if result.envelope.phase != "select":
             raise SupervisorStateError("select turn must return a select-phase envelope")
         return result.envelope
@@ -125,11 +133,30 @@ class SiteAiAgentSupervisor:
 
     def write(self, *, prompt: str) -> ControlEnvelope:
         lease = self._require_active("write")
+        # No add_dirs on the write turn: under workspace-write/acceptEdits an --add-dir is
+        # WRITABLE, so granting the evidence/input dir here would break the read-only-evidence
+        # invariant. The agent read evidence on the (read-only) select turn; resume preserves it.
         result = self._turn(
-            phase="write", sandbox="workspace-write", cwd=Path(lease.draft_root), prompt=prompt, resume=True
+            phase="write",
+            sandbox="workspace-write",
+            cwd=Path(lease.draft_root),
+            prompt=f"{self._handoff(lease)}\n\n{prompt}",
+            resume=True,
         )
         self.run.assert_draft_within_limit(lease.folder_key, self.max_draft_bytes)
         return result.envelope
+
+    def _evidence_dir(self) -> Path:
+        return self.run.root / "input"
+
+    def _handoff(self, lease: Lease) -> str:
+        """Compact resume handoff: the new writable scope + current lease (§4.2/§9.2)."""
+        return (
+            "HANDOFF — your ONLY writable scope is this draft folder: "
+            f"{lease.draft_root}\n"
+            f"Lease: folder_key={lease.folder_key}, apex={lease.apex_hostname} (#{lease.apex_domain_id}), "
+            f"state={lease.state.value}. Read-only evidence remains at {self._evidence_dir() / 'evidence.json'}."
+        )
 
     def switch(self, envelope: ControlEnvelope) -> Lease:
         if envelope.action != "request_switch" or envelope.switch_target is None:
@@ -137,6 +164,8 @@ class SiteAiAgentSupervisor:
         old = self._require_active("switch")
         old.transition(LeaseState.REVOKED)
         self.run.release_folder_lock(old.folder_key, lease_id=old.lease_id)
+        self.run.discard_draft(old.folder_key)  # don't leak the abandoned draft
+        self._session_id = None  # fresh restart for the new scope (§9.4), not the old session
         self._audit("revoke", old)
         # Reuse the grant path for the new target (a folder request carries the same shape).
         return self.grant(ControlEnvelope(phase="select", action="request_folder", reason="switch", folder=envelope.switch_target))
@@ -144,6 +173,9 @@ class SiteAiAgentSupervisor:
     def finish(self) -> Lease:
         lease = self._require_active("finish")
         lease.transition(LeaseState.FINISHED)
+        # The cross-run folder lock's job ends at generation finish; the DB
+        # pending-package guard blocks re-generation while the candidate awaits review.
+        self.run.release_folder_lock(lease.folder_key, lease_id=lease.lease_id)
         self._audit("finish", lease)
         return lease
 
@@ -166,7 +198,7 @@ class SiteAiAgentSupervisor:
         self._audit("discard", lease)
         return lease
 
-    def _turn(self, *, phase: str, sandbox: str, cwd: Path, prompt: str, resume: bool = False) -> AgentTurnResult:
+    def _turn(self, *, phase: str, sandbox: str, cwd: Path, prompt: str, resume: bool = False, add_dirs: list[str] | None = None) -> AgentTurnResult:
         result = self._agent_turn(
             phase=phase,
             sandbox=sandbox,
@@ -174,10 +206,22 @@ class SiteAiAgentSupervisor:
             resume_session=self._session_id if resume else None,
             prompt=prompt,
             output_schema=control_envelope_schema(),
+            add_dirs=add_dirs,
         )
         if result.session_id:
             self._session_id = result.session_id
             self.run.save_session(self.provider, result.session_id)
+        self.run.append_supervisor_event(
+            {
+                "event": "turn",
+                "ts": datetime.now(UTC).isoformat(),
+                "run_id": self.run.run_id,
+                "phase": phase,
+                "sandbox": sandbox,
+                "action": result.envelope.action,
+                "resumed": bool(resume and self._session_id),
+            }
+        )
         return result
 
     def _require_active(self, action: str) -> Lease:
@@ -212,10 +256,14 @@ class SiteAiAgentSupervisor:
         self.run.append_audit(
             {
                 "event": event,
+                "ts": datetime.now(UTC).isoformat(),
+                "run_id": self.run.run_id,
                 "lease_id": lease.lease_id,
                 "folder_key": lease.folder_key,
                 "state": lease.state.value,
                 "apex_hostname": lease.apex_hostname,
+                "created_at": lease.created_at.isoformat(),
+                "revoked_at": lease.revoked_at.isoformat() if lease.revoked_at else None,
             }
         )
 
@@ -227,6 +275,41 @@ class SessionOutcome:
     lease: Lease | None
 
 
+def _lease_summary(lease: Lease | None) -> dict[str, object] | None:
+    if lease is None:
+        return None
+    return {
+        "lease_id": lease.lease_id,
+        "folder_key": lease.folder_key,
+        "draft_root": lease.draft_root,
+        "state": lease.state.value,
+        "apex_hostname": lease.apex_hostname,
+        "created_at": lease.created_at.isoformat(),
+        "revoked_at": lease.revoked_at.isoformat() if lease.revoked_at else None,
+    }
+
+
+def _finalize_session(supervisor: "SiteAiAgentSupervisor", outcome: SessionOutcome) -> SessionOutcome:
+    """Persist the run-dir decision/outcome artifacts (design §11)."""
+    supervisor.run.write_output(
+        "decision.json", json.dumps(outcome.envelope.model_dump(mode="json"), ensure_ascii=False, indent=2)
+    )
+    supervisor.run.write_output(
+        "final.json",
+        json.dumps(
+            {"decision": outcome.decision, "lease": _lease_summary(outcome.lease)}, ensure_ascii=False, indent=2
+        ),
+    )
+    return outcome
+
+
+def _repick_prompt(select_prompt: str, reason: str) -> str:
+    return (
+        f"{select_prompt}\n\nYour previous folder request was REFUSED: {reason}. "
+        "Pick a different folder (existing/new/package/apex) or return no_write."
+    )
+
+
 def drive_agent_session(
     supervisor: SiteAiAgentSupervisor,
     *,
@@ -234,27 +317,39 @@ def drive_agent_session(
     select_prompt: str,
     write_prompt: str,
     max_switches: int = 3,
+    max_repicks: int = 2,
 ) -> SessionOutcome:
     """Run the standard supervised flow to a finished (review-ready) lease.
 
     select -> (no_write | request_folder) -> grant -> write* -> finish, honouring
-    up to ``max_switches`` mid-run scope switches. The finished draft + lease are
-    returned for the program's diff/trial/human-review gate; nothing is promoted
-    here.
+    up to ``max_switches`` mid-run scope switches and re-prompting the agent up to
+    ``max_repicks`` times when a folder request is refused (fail-closed: a refusal
+    never grants, the agent is restarted with the reason to re-pick — §9.2). The
+    finished draft + lease are returned for the program's diff/trial/human-review
+    gate; nothing is promoted here.
     """
     envelope = supervisor.select(evidence=evidence, prompt=select_prompt)
-    if envelope.action == "no_write":
-        return SessionOutcome(decision="no_write", envelope=envelope, lease=None)
-    if envelope.action != "request_folder":
-        raise SupervisorStateError(f"select returned unexpected action: {envelope.action}")
+    repicks = 0
+    while True:
+        if envelope.action == "no_write":
+            return _finalize_session(supervisor, SessionOutcome(decision="no_write", envelope=envelope, lease=None))
+        if envelope.action != "request_folder":
+            raise SupervisorStateError(f"select returned unexpected action: {envelope.action}")
+        try:
+            supervisor.grant(envelope)
+            break
+        except (TargetValidationError, AgentRunError) as exc:
+            if repicks >= max_repicks:
+                raise
+            repicks += 1
+            envelope = supervisor.select(evidence=evidence, prompt=_repick_prompt(select_prompt, str(exc)))
 
-    supervisor.grant(envelope)
     switches = 0
     while True:
         result = supervisor.write(prompt=write_prompt)
         if result.action == "finish":
             lease = supervisor.finish()
-            return SessionOutcome(decision="finished", envelope=result, lease=lease)
+            return _finalize_session(supervisor, SessionOutcome(decision="finished", envelope=result, lease=lease))
         if result.action == "request_switch":
             if switches >= max_switches:
                 raise SupervisorStateError(f"exceeded max scope switches ({max_switches})")

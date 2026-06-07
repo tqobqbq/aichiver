@@ -1,15 +1,19 @@
 from types import SimpleNamespace
+from pathlib import Path
 from unittest.mock import MagicMock
 
 import pytest
 
 from webarchiver.site_ai.site_packages import (
     SitePackageError,
+    discard_review_package_files,
     load_extraction_contract,
     load_package_manifest,
     materialize_site_package,
     promote_site_package_files,
     safe_apex_folder,
+    site_packages_root,
+    staging_packages_root,
 )
 
 
@@ -190,3 +194,59 @@ def test_promote_site_package_rejects_symlink_source(monkeypatch, tmp_path) -> N
 
     with pytest.raises(SitePackageError, match="symlink"):
         promote_site_package_files(MagicMock(), package=package)
+
+
+def _materialize_into_staging(tmp_path, *, apex_domain_id: int):
+    source = tmp_path / "generated.py"
+    source.write_text("def capture_url(**kwargs):\n    return {'record_view': {}}\n", encoding="utf-8")
+    script = SimpleNamespace(id=51, script_path=str(source))
+    query = MagicMock()
+    query.filter.return_value.one_or_none.return_value = script
+    db = MagicMock()
+    db.query.return_value = query
+    staging_root = staging_packages_root() / "run-xyz"
+    result = materialize_site_package(
+        db,
+        script_id=51,
+        source_script_path=str(source),
+        apex_hostname="example.com",
+        apex_domain_id=apex_domain_id,
+        generated_spec=_generated_spec_payload(),
+        root=staging_root,
+    )
+    return result, staging_root
+
+
+def test_staging_root_keeps_production_untouched_and_reject_is_a_true_no_op(tmp_path, monkeypatch) -> None:
+    monkeypatch.setattr("webarchiver.site_ai.site_packages.get_script_root", lambda: tmp_path / "scripts_root")
+    result, staging_root = _materialize_into_staging(tmp_path, apex_domain_id=9)
+
+    staged_dir = staging_root / "9"
+    production_dir = site_packages_root() / "9"
+    assert staged_dir.is_dir()
+    assert Path(result["folder_path"]) == staged_dir
+    # Production is never written before human approval.
+    assert not production_dir.exists()
+    assert not site_packages_root().exists()
+
+    # Reject removes the staged candidate entirely (revert is a true no-op on production).
+    package = SimpleNamespace(package_path=str(staged_dir), apex_domain_id=9)
+    assert discard_review_package_files(package=package) is True
+    assert not staged_dir.exists()
+    assert not production_dir.exists()
+
+
+def test_promote_copies_staging_into_production(tmp_path, monkeypatch) -> None:
+    monkeypatch.setattr("webarchiver.site_ai.site_packages.get_script_root", lambda: tmp_path / "scripts_root")
+    _result, staging_root = _materialize_into_staging(tmp_path, apex_domain_id=9)
+    staged_dir = staging_root / "9"
+    package = SimpleNamespace(package_path=str(staged_dir), apex_domain_id=9)
+    db = MagicMock()
+    db.query.return_value.all.return_value = []  # _rewrite_script_paths_under iterates scripts
+
+    target = promote_site_package_files(db, package=package)
+
+    assert target == site_packages_root() / "9"
+    assert target.is_dir()
+    assert (target / "manifest.json").exists()
+    assert package.package_path == str(target)

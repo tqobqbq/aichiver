@@ -223,8 +223,16 @@ def test_resolve_llm_provider_selects_cli_backend(monkeypatch) -> None:
     assert type(resolve_llm_provider()).__name__ == "CliProvider"
 
 
-def test_resolve_llm_provider_defaults_to_http(monkeypatch) -> None:
+def test_resolve_llm_provider_defaults_to_cli(monkeypatch) -> None:
     from webarchiver.ai.provider_factory import resolve_llm_provider
 
     monkeypatch.delenv("WEBARCHIVER_LLM_BACKEND", raising=False)
+    assert type(resolve_llm_provider()).__name__ == "CliProvider"
+
+
+def test_resolve_llm_provider_http_backend_uses_claude(monkeypatch) -> None:
+    from webarchiver.ai.provider_factory import resolve_llm_provider
+
+    monkeypatch.setenv("WEBARCHIVER_LLM_BACKEND", "http")
     assert type(resolve_llm_provider()).__name__ == "ClaudeProvider"
+    assert type(resolve_llm_provider("responses")).__name__ == "ClaudeProvider"

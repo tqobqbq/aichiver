@@ -1,6 +1,6 @@
 # G3 - site-ai CLI Agent 设计(精简版)
 
-最后更新:2026-06-06
+最后更新:2026-06-07(gap-closure:CLI 默认 + Claude Code 对等 + 生产不变式 + 锁/审计/复审修复)
 
 本文件取代 2026-06-05 旧版。旧版中以下设计**已废弃**(理由见对应小节):
 MCP 控制面、per-run Postgres role + scratch schema、外层容器/bubblewrap 沙箱(改为可选)、
@@ -49,21 +49,21 @@ agent 可以产候选文件、候选 spec、测试数据、change plan 和解释
 
 ## 4. LLM 执行层(CLI)
 
-### 4.1 默认 codex,本机配置可覆盖
+### 4.1 默认 CLI agent(codex 或 Claude Code),本机配置可覆盖
 
+**CLI agent backend 是默认**(`WEBARCHIVER_LLM_BACKEND` 未设即走 agent;设 `=http`/`responses` 才回退到 HTTP Responses provider,后者仍被通用 generated-scripts 路由复用)。
+`WEBARCHIVER_LLM_CLI_PROVIDER=codex|claude` 选择 transport,**两者都已实现为对等后端**(`site_ai/agent_codex.py` 与 `site_ai/agent_claude.py`),走同一 supervisor/lease/控制信封流程。
 默认用本机 `~/.codex/config.toml`(model / provider / token 全由它决定)。需要覆盖时显式传 flag/env:
-`-m/--model`、`-p/--profile`、`-c key=value`(见 §14)。Claude Code 作为后续薄适配,非 v1 重点。
+`-m/--model`、`-p/--profile`、`-c key=value`(见 §14)。
 
-已验证可用 flag(codex-cli 0.137.0):
-`codex exec [PROMPT|-]`、`--cd <dir>`、`--sandbox read-only|workspace-write`、`--add-dir <dir>`、
-`--output-schema <FILE>`、`-o/--output-last-message <FILE>`、`--json`、`-c/-m/-p`。
-`--ephemeral` 可用,但本设计不用,因为需要保留 session 并 resume。
+已验证可用 flag:codex-cli 0.137.0 —— `codex exec [PROMPT|-]`、`--cd <dir>`、`--sandbox read-only|workspace-write`、`--add-dir <dir>`、`--output-schema <FILE>`、`-o/--output-last-message <FILE>`、`--json`、`-c/-m/-p`、`resume <id>`;
+Claude Code 2.1.162 —— `claude -p`、`--output-format json`、`--json-schema <FILE>`、`--add-dir <dir>`、`--model`、`-n/--name`、`--permission-mode`、`--resume <id>`/`--session-id`。codex 用 OS `--sandbox` 锁写;claude 无该 flag,改用 cwd + `--permission-mode`(read-only→`plan`,write→`acceptEdits`)+ `--add-dir`,**draft 写边界由程序侧 per-turn symlink/字节断言 + realpath 兜底**(§13.7)。
 
 ### 4.2 保留 session,重启用 resume
 
 保留 CLI 会话:codex 用 `codex exec resume <session_id>`,claude 用 `claude --resume <session_id>`。
 权限变更仍需重启进程(沙箱/cwd 启动时锁定),但用 resume **保留 agent 的探索上下文**,不必每次从零开始。
-程序持久化 session id(§11),并在 resume 的 prompt 里附一条紧凑的"新可写范围 + 当前 lease"说明(handoff 退化为补充)。不使用 `--ephemeral`。
+程序持久化 session id(§11),并在 resume(write 回合)的 prompt 里**已实际附上**一条紧凑的 handoff:绝对 draft 路径(= 唯一可写范围)+ 当前 lease(folder_key/apex/state)+ 只读 evidence 路径。**切换(§9.4)时重置 session 走 fresh 重启**。不使用 `--ephemeral`。
 
 实现把 `--cd`/`--sandbox` 放在 `resume` 前作为 top-level exec 选项;如果 resume 回合没有产出控制信封,
 程序用同一 `cwd`/sandbox fresh 重试一次,等价于"提权重启 fresh + handoff"。
@@ -147,17 +147,16 @@ REVOKE CREATE ON SCHEMA public FROM site_ai_agent;                              
 1. **声明而非裸 SQL**:脚本调用 `script_runtime/custom_tables.py::ensure_custom_table(name, {col: 逻辑类型})` /
    `write_custom_rows(...)`。逻辑类型只能取白名单(`text/int/float/bool/json/timestamp` → 固定 PG 类型),
    平台生成固定形状 `CREATE TABLE IF NOT EXISTS "<名>"(id BIGSERIAL PRIMARY KEY, ...)`。
-   **脚本无法写裸 SQL,也无法注入任意类型文本。** GeneratedSpecV1 同时声明 `custom_tables / migration_policy /
-   rollback_plan / script_tables`(`script_tables` 经 `generated_policy.py` 安全标识符校验)。
+   **脚本无法写裸 SQL,也无法注入任意类型文本。** 相关声明在 GeneratedSpecV1 里的位置:`custom_tables`(仅描述性名字列表)在 `change_plan.data_policy` 下,`migration_policy` / `rollback_plan` 在 `change_plan` 下;真正喂受限 DDL 标识符校验的是平台在 `compile_generated_spec_to_script_plan` 派生出的 `script_tables`(经 `generated_policy.py` 安全标识符校验),**非 LLM 在 spec 里直接声明**。
 2. **两道执行授权**(`custom_tables.py::_authorize_ddl`):
    - trial sandbox 内(`current_trial_schema() ≠ None`):无条件允许 —— `db/session.py` 引擎监听器把 `search_path`
-     锁在 trial schema,写 `public.*` 直接抛错。
+     锁在 trial schema(`after_begin` 每次事务开始从 ContextVar 重 pin,**跨 trial 内 commit 不回退**),并对显式写 `public.*` 直接抛错。
    - 生产:需同时满足 env flag `WEBARCHIVER_SITE_AI_APPLY_SCRIPT_DDL` 且 `can_enable_real_ddl()`,否则模拟(skip)。
 3. **审查门**(`script_runtime/helpers.py::can_enable_real_ddl`):
    `成功验证试跑数 ≥ 阈值` **且** `script.reviewed_at 非空`(= 人工批准盖章)。即**自动阈值 + 人工审查 + env flag** 三重。
-4. **试跑沙箱与 promote/rollback**(`route_packages/service.py` + `trial_staging.py`):
-   trial schema 克隆核心表 → 脚本在其中跑 → `promote_trial_run`(`ALTER SCHEMA ... RENAME`)/ `reject_trial_run`(`DROP SCHEMA CASCADE`)。
-   site_ai 侧:`governance.approve_candidate_package`(promote staging records + git commit + 设 `reviewed_at` + `route_script_id`)/ `reject_candidate_package`。
+4. **试跑沙箱与 promote/reject**(`route_packages/trial_staging.py` + `site_ai/governance.py`):
+   trial schema 克隆核心表(`CREATE TABLE ... LIKE`)→ 脚本在其中跑 DDL/临时写 → reject 时 `DROP SCHEMA CASCADE`。
+   promote(人审通过)由 `governance.approve_candidate_package` 完成:**把 draft/staging 文件 promote 到生产 package path + promote staging records + git commit + 设 `reviewed_at` + `route_script_id`**(**不**做 `ALTER SCHEMA RENAME`;trial schema 只是 DDL/临时写沙箱,用完即弃)。`reject_candidate_package` 清 staging records + drop trial schema + 删 repo-外/staging review 文件。
 
 **为什么不用 Django/Alembic 风格的 agent 自写 .py migration**:它会复制上面 4 套机制,并把"受限声明"退化成
 "任意 Python + 任意 SQL"(`RunPython`/`op.execute`),严格更危险。**禁止 agent 自写可执行 migration。**
@@ -217,11 +216,10 @@ REVOKE CREATE ON SCHEMA public FROM site_ai_agent;                              
 编辑 draft 文件、跑测试、读只读证据、建临时表实验、产 GeneratedSpec、起草 change_plan —— 程序不逐条代理,外层硬边界兜底。
 
 ### 9.4 中途切换
-agent 输出 `request_switch`。程序:标记旧 lease revoked → 杀旧 agent 进程及子进程 → 按策略保留或 discard 旧 draft →
-建/激活新 lease → fresh 重启(带 handoff)。**不在同进程内动态改沙箱。**
+agent 输出 `request_switch`。程序:标记旧 lease revoked(记 `revoked_at`)→ 释放旧 folder 锁 → **discard 旧 draft(避免泄漏)** → **重置 session_id** → 建/激活新 lease → fresh 重启(带新 handoff)。**不在同进程内动态改沙箱。** 旧 agent 子进程无需单独 kill —— 每个回合都是一次性子进程,由 `run_process_tree` 在回合末按进程组清理(§13.4)。
 
 ### 9.5 完成
-agent 输出 `finish` + draft 内 `generated_spec_path` / `draft_summary` / `risks`。程序:
+agent 输出 `finish` + draft 内 `generated_spec_path` / `draft_summary` / `risks`。程序:**finish 即释放 folder 锁**(等待人审期间由 DB pending-package 守卫挡住重复生成,§12),
 解析 → 校验 GeneratedSpecV1 / contracts / manifest → 对 draft 跑静态与 import 检查 →
 在 trial schema 跑 trial(含脚本的 `ensure_custom_table` DDL)→ 生成文件 diff + (可选)render `migration.sql` + trial 报告
 → 进入 §12 人工审查。
@@ -237,21 +235,22 @@ requested → active → finished → approved
 active → revoked        # 切换/撤回
 ```
 
-字段(精简):`lease_id, run_id, agent_provider, apex_domain_id, apex_hostname, folder_key, draft_root, state, created_at, revoked_at`。
-`active` 同时仅一个;切换前旧 lease 必须先 revoked/finished。
+字段:`lease_id, run_id, agent_provider, apex_domain_id, apex_hostname, folder_key, draft_root, state, created_at, revoked_at`(`created_at` 构造时盖章,`revoked_at` 在 revoked/discarded 时盖章;审计事件 `leases.jsonl` 每条带 `ts`+`run_id`)。
+`active` 同时仅一个;切换前旧 lease 必须先 revoked/finished。folder 锁是跨 run 互斥(filesystem `.locks`),并受**配额**(`WEBARCHIVER_SITE_AI_AGENT_MAX_DRAFTS`)兜底;校验失败/越权/锁冲突 → 不授权,带原因重启**重选**(`WEBARCHIVER_SITE_AI_AGENT_MAX_REPICKS` 次,§9.2)。
 
 ## 11. 数据目录与 session 命名
 
 ```text
 <repo-parent>/.webarchiver-site-ai/runs/<run_id>/
   input/    evidence.json  prompt.md  control_schema.json
-  sessions/ codex_session.json   claude_session.json     # 持久化 session id,供 resume
+  sessions/ <provider>.json                              # 持久化 session id,供 resume
   drafts/<folder_key>/    files...
-  output/   final.json  events.jsonl  decision.json  migration_preview.sql(可选)
-  audit/    leases.jsonl  supervisor_events.jsonl
+  output/   decision.json  final.json                    # 最终控制信封 + 结果
+  audit/    leases.jsonl  supervisor_events.jsonl          # 带 ts 的租约转换 + 回合事件
 ```
 
-- **session 保留**:程序把 codex/claude 返回的 session id 存进 `sessions/`,重启用 resume(§4.2);`~/.codex/sessions` 正常落盘(不 `--ephemeral`)。run 目录仍是程序侧真源(lease/draft/审计)。
+- **session 保留**:程序把 codex/claude 返回的 session id 存进 `sessions/<provider>.json`,重启用 resume(§4.2);`~/.codex/sessions` 正常落盘(不 `--ephemeral`)。run 目录仍是程序侧真源(lease/draft/审计)。
+- HTTP backend(`=http`)的候选包改写到 repo 内非生产 staging(`<scripts>/.site_ai_staging/<run_id>/`,§12);CLI agent backend 用上面的 repo-外 draft。两者生产目录都只在人审 approve 时由程序 promote。
 - **命名**:`wa-siteai-<apex-slug>-<stage>-<yyyymmddThhmmssZ>-<run8>`,作为 **run 目录名 + prompt 首行 label**
   (codex 无 `--name`,会话主键用它返回的 session id;claude 可 `--name` / `--session-id`)。例:`wa-siteai-example-com-select-20260606T120000Z-a1b2c3d4`。
 
@@ -290,21 +289,27 @@ LLM 改完后是一条**线性**流程:
 ## 14. 配置项
 
 ```text
-WEBARCHIVER_LLM_BACKEND=cli
-WEBARCHIVER_LLM_CLI_PROVIDER=codex            # 后续可 claude
+WEBARCHIVER_LLM_BACKEND=               # 默认空=cli(agent);设 http/responses 才用 HTTP Responses provider
+WEBARCHIVER_LLM_CLI_PROVIDER=codex     # codex | claude —— 两者都已实现为对等 CLI agent
+WEBARCHIVER_CLAUDE_MODEL=              # 可选:claude transport 的 --model
 WEBARCHIVER_LLM_CLI_TIMEOUT_SECONDS=120
-WEBARCHIVER_LLM_CLI_SANDBOX_PROVIDER=none     # v1 默认 none(信任);可选 container/bubblewrap
+WEBARCHIVER_LLM_CLI_SANDBOX_PROVIDER=none     # v1 仅支持 none(信任,§13.7);container/bubblewrap 设了会 fail-closed 报错;未知值也报错
 WEBARCHIVER_SITE_AI_RUN_ROOT=                 # 默认 <repo-parent>/.webarchiver-site-ai/runs;显式值必须在 repo 外
 WEBARCHIVER_SITE_AI_AGENT_MAX_SWITCHES=3
+WEBARCHIVER_SITE_AI_AGENT_MAX_REPICKS=2       # 被拒 folder 请求的重选次数(§9.2)
+WEBARCHIVER_SITE_AI_AGENT_MAX_DRAFTS=32       # 全局并发 draft 配额(folder 校验兜底,§10)
 WEBARCHIVER_SITE_AI_AGENT_MAX_DRAFT_BYTES=10485760
 WEBARCHIVER_SITE_AI_AGENT_DATABASE_URL=      # site_ai_agent 低权限连接;未设时 CLI 子进程拿 fail-closed DSN
 WEBARCHIVER_SITE_AI_APPLY_SCRIPT_DDL=         # 既有:生产 DDL 二次开关(默认空=不真跑)
+WEBARCHIVER_LLM_CLI_ROOT=                     # CLI repo 根提示;边界用真实 `git rev-parse --show-toplevel`(§5)
 
 # provider 覆盖(默认全空 = 用本机 codex 配置)
 WEBARCHIVER_CODEX_PROFILE=
 WEBARCHIVER_CODEX_MODEL=
 WEBARCHIVER_CODEX_CONFIG_OVERRIDES_JSON=
 ```
+
+DB 角色装配(§6):一次性运维命令 `python3 -m webarchiver.main provision-site-ai-role`(= `make provision-site-ai-role`)下发幂等 GRANTs(含 `CONNECTION LIMIT` + `statement_timeout`),并打印 `CREATE ROLE`(操作员用自己的密码以特权连接先跑一次);非 PostgreSQL 上 no-op。
 
 ## 15. fail-closed 行为
 
@@ -320,16 +325,26 @@ WEBARCHIVER_CODEX_CONFIG_OVERRIDES_JSON=
 
 顺序:**先**融合两套系统、重构生命周期,**再**上 CLI agent。大幅重构,不为兼容留垃圾。
 
-**实现状态(2026-06-06)**:P1–P8 已实现。`WEBARCHIVER_LLM_BACKEND=cli` 时,site-ai 自动生成与 rewrite 走 supervisor 驱动的本机 agent,production review 走 `ai/cli_provider.CliProvider`。agent 生成的 spec、临时脚本和 review package 先留在 repo 外 draft;生产入口和 supervisor 都会拒绝 repo 内 run root,`generated_spec_path` / 生成脚本输出 / review package root 都必须解析在 draft 内,且 draft / review package / promote 源树禁止 symlink。staging 创建只记录 git baseline,不提交;人工 approve 时程序才 promote 到 `scripts/site_packages/<apex_id>/`、提交快照并设置 `route_script_id`;reject 只清 staging、drop trial schema 与删除 repo 外 review 文件。CLI 子进程强制使用 `WEBARCHIVER_SITE_AI_AGENT_DATABASE_URL` 作为 `WEBARCHIVER_DATABASE_URL`,未配置时注入不可用 DSN 以 fail closed,不继承主库 URL。CLI 进程用独立 process group 启动,结束/超时都会清理进程组。staging 执行接入 `RoutePackageTrialStaging` 的 trial schema context,用于脚本运行期 DDL/临时写隔离;平台 record_view 仍作为 review staging rows 存储并在人审通过时 promote。
+**实现状态(2026-06-07,gap-closure 后)**:P1–P8 已实现,并补齐了一次对抗式审计找到的缺口。CLI agent backend **现为默认**(`WEBARCHIVER_LLM_BACKEND` 未设即走 agent;`=http` 才回退 HTTP provider),且 codex 与 Claude Code **两个 CLI 都是对等后端**(`WEBARCHIVER_LLM_CLI_PROVIDER`)。两种后端的候选包**都先写非生产 staging**(agent 走 repo-外 draft;HTTP 走 `<scripts>/.site_ai_staging/<run>/`),生产 `scripts/site_packages/<apex_id>/` 只在人审 approve 时由程序 promote —— 因此"生产从未在审批前被写,reject 是真 no-op"对两种后端都成立。CLI 子进程强制低权限 DB DSN(未配置 fail-closed);进程按进程组清理。folder 锁在 **finish 即释放**(等待人审由 DB pending-package 守卫),switch 会 discard 旧 draft + 重置 session;lease 带 `created_at/revoked_at`,审计事件带 `ts`,run 目录写 `output/decision.json`+`final.json` 与 `audit/supervisor_events.jsonl`。
 
-- **P1 trial/promote 融合**(§20)— ✅ 已实现:删除 `DomainRoutePackage`/`RoutePackageTrialRun`/registry/repository/service/routes_route_packages + 调度分支;统一 dispatch 到 `apex.route_script_id`;schema 由 `Base.metadata.create_all` 自动收敛。
-- **P2 上线生命周期**(§12.1)— ✅ 已实现:移除 `PRODUCTION_REVIEW_MILESTONES` 循环,改 `PRODUCTION_FINALIZE_THRESHOLD=10` 单次定稿 + `finalized` 终态 + 人审 `finalize` 决定。
-- **P3 CLI provider**(`ai/cli_provider`)— ✅ 已实现:`codex exec` + `--output-schema` + GeneratedSpecV1 校验/repair;`ai/spec_result` 共享装配;`ai/provider_factory`(`WEBARCHIVER_LLM_BACKEND=cli`)接入 production_review;完整生成/rewrite workflow 走 supervisor CLI agent。
-- **P4 run supervisor + session**(`site_ai/agent_run`, `agent_supervisor`)— ✅ 已实现:run 目录、session/lease audit 持久化 + resume、紧凑 handoff、`drive_agent_session` 驱动;supervisor 启动会从 run 目录读回 session 与 active/finished lease。
-- **P5 文件租约**(`site_ai/agent_lease`, `agent_supervisor`, `agent_targets`, `agent_codex`)— ✅ 已实现:只读启动 → 控制信封选 target(`new`/`existing`/`package`/`apex`) → DB fail-closed 校验 → repo 外 draft(realpath + symlink 拒绝)→ 跨 run folder lock → draft 字节配额 → resume 授权写 → discard/switch;lease 状态机。
-- **P6 DB 角色**(`site_ai/agent_db_role`, `ai/cli_runtime`)— ✅ 已实现:`site_ai_agent` grants + CLI 子进程低权限 DB env;未配置低权限 URL 时 fail closed,不继承主库 URL。
-- **P7 表接线**:✅ 已实现:复用 `ensure_custom_table` / `can_enable_real_ddl`;staging 脚本执行包在 `RoutePackageTrialStaging.execution_context`,trial 内 DDL 走 trial schema,生产 DDL 仍需 `reviewed_at` + 试跑阈值 + env flag。
-- **P8 审查与落地**:✅ 已实现:agent draft/review package → staging trial/review → approve 时 promote 到正式 package path + git snapshot + staging records promote + `route_script_id`;reject 清 staging、drop trial schema、删除 repo 外 review package。
+gap-closure 增量(均带测试):
+- **后端默认 = CLI + Claude Code 对等 transport**:`provider_factory`/`service` 默认走 agent;新增 `site_ai/agent_claude.py`(`claude -p --output-format json --json-schema` + 程序侧 ControlEnvelope 校验 + fresh-retry);`cli_provider` 一次性 review 同样按 provider 选 codex/claude。
+- **生产不变式**:两种后端统一到非生产 staging root;`promote_site_package_files` 是唯一写生产的路径,并在 promote 后补齐生产全局资产。
+- **租约/审计**:finish 释放锁、switch discard 旧 draft + 重置 session、`created_at/revoked_at`、带 `ts` 的 `leases.jsonl` + `supervisor_events.jsonl`、`output/decision.json`+`final.json`。
+- **校验恢复**:folder 校验接入跨 run 锁集合 + `MAX_DRAFTS` 配额;被拒 → 带原因 `MAX_REPICKS` 次重选;handoff prompt + 绝对 evidence 路径 + `--add-dir` 让 evidence 对 agent 可达。
+- **复审单触发**:`record_production_success` 在 `== 阈值` 处仅武装一次,`update_notes`/`continue`/git-fail 不再重开自动复审。
+- **DB 角色装配**:`provision-site-ai-role` CLI/make 目标下发幂等 GRANTs(+`CONNECTION LIMIT`);非 PG no-op。
+- **trial 隔离**:`after_begin` 从 ContextVar 重 pin search_path(跨 trial 内 commit 不回退);移除死代码 `promote_schema`。
+- **边界**:repo-外校验改用真实 `git rev-parse --show-toplevel`;`SANDBOX_PROVIDER` 读取+校验(v1 仅 none,其余 fail-closed)。
+
+- **P1 trial/promote 融合**(§20)— ✅:删除 `DomainRoutePackage`/`RoutePackageTrialRun`/registry/repository/routes_route_packages + 调度分支;统一 dispatch 到 `apex.route_script_id`。
+- **P2 上线生命周期**(§12.1)— ✅:移除 `PRODUCTION_REVIEW_MILESTONES` 循环,改 `PRODUCTION_FINALIZE_THRESHOLD=10` 单次定稿(`==` 阈值单触发)+ `finalized` 终态。
+- **P3 CLI provider**(`ai/cli_provider`)— ✅:codex/claude transport + `--output-schema`/`--json-schema` + GeneratedSpecV1 校验/repair;`ai/provider_factory` 默认 CLI、`=http` 回退;接入 production_review。
+- **P4 run supervisor + session**(`site_ai/agent_run`, `agent_supervisor`)— ✅:run 目录、session/lease audit(带 ts)+ resume、handoff、`output/` 工件、`drive_agent_session`(含重选循环)。
+- **P5 文件租约**(`agent_lease`/`agent_supervisor`/`agent_targets`/`agent_codex`/`agent_claude`)— ✅:只读启动 → 控制信封选 target → DB fail-closed 校验(锁集合 + 配额)→ repo-外 draft(realpath + symlink 拒绝)→ resume 授权写(handoff)→ discard/switch(discard 旧 draft + 重置 session)→ finish 释放锁;lease 状态机 + `created_at/revoked_at`。
+- **P6 DB 角色**(`site_ai/agent_db_role`, `ai/cli_runtime`, `main.py`)— ✅:`site_ai_agent` grants(+`CONNECTION LIMIT`)+ `provision-site-ai-role` 装配命令;CLI 子进程低权限 DB env fail-closed。
+- **P7 表接线**:✅:复用 `ensure_custom_table`/`can_enable_real_ddl`;trial schema context + `after_begin` 重 pin;生产 DDL 仍需 `reviewed_at` + 阈值 + env flag。
+- **P8 审查与落地**:✅:staging(两后端)→ trial/review → approve promote 到正式 path + git snapshot + staging records promote + `route_script_id`;reject 清 staging、drop trial schema、删 staging/repo-外 review 文件。
 
 ## 17. 测试矩阵
 
@@ -405,8 +420,8 @@ prompt-only 权限约束
 
 **已完成融合**:当前保留**一个 package 模型 + 一个 trial-run 模型**,一条 trial→promote/reject 路径:
 - trial 期:在 trial schema 沙箱里跑(保留 `db/session.py` 引擎边界 + `ensure_custom_table`),记录写 staging。
-- promote(人审通过):一次完成 schema 改名 + staging records promote + git commit + **设 `route_script_id`** + apex active。
-- reject:drop trial schema + 清 staging records。
+- promote(人审通过):`approve_candidate_package` 一次完成 **文件 promote(staging/draft → 正式 package path)+ staging records promote + git commit + 设 `route_script_id`** + apex active。**不**做 `ALTER SCHEMA RENAME`(trial schema 只是 DDL/临时写沙箱,用完即弃)。
+- reject:drop trial schema + 清 staging records + 删 staging/repo-外 review 文件。
 - package 上保留生产复审字段(§12.1)与 git 快照、change_plan、rewrite。
 - 统一 status 词表(staging→candidate→approved / finalized / frozen / refused / autonomous)。
 

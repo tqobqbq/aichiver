@@ -337,9 +337,12 @@ def record_production_success(db: Session, *, package: SiteAiPackage) -> SiteAiP
     package.production_success_count = (package.production_success_count or 0) + 1
     checkpoint_action = (package.review_checkpoint_json or {}).get("action")
     review_pending = checkpoint_action in {"llm_review_due", "human_finalize_due", "human_review_continue", "finalized"}
+    # Single-fire: arm the LLM review exactly once, on the capture that crosses the
+    # threshold. The counter never resets, so a later `update_notes`/`continue`/git-fail
+    # decision that clears the checkpoint action can never re-open the auto review (§12.1).
     if (
         package.status == "approved"
-        and package.production_success_count >= PRODUCTION_FINALIZE_THRESHOLD
+        and package.production_success_count == PRODUCTION_FINALIZE_THRESHOLD
         and not review_pending
     ):
         package.review_checkpoint_json = {

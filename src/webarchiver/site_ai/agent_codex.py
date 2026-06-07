@@ -41,6 +41,7 @@ def codex_agent_turn(
     model: str | None = None,
     profile: str | None = None,
     config_overrides: list[str] | None = None,
+    add_dirs: list[str] | None = None,
     timeout: float | None = None,
 ) -> AgentTurnResult:
     _ = phase  # informational; sandbox/cwd already encode the phase's permissions
@@ -60,6 +61,8 @@ def codex_agent_turn(
             "--output-last-message", str(out_path),
             "--json",
         ]
+        for directory in add_dirs or []:
+            argv += ["--add-dir", directory]
         if effective_model:
             argv += ["-m", effective_model]
         if effective_profile:

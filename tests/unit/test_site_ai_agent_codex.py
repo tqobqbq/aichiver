@@ -129,3 +129,25 @@ def test_codex_agent_turn_uses_agent_database_env(monkeypatch, tmp_path) -> None
     argv = captured["argvs"][0]
     assert argv[argv.index("-c") + 1] == "model_reasoning_effort=low"
     assert captured["envs"][0]["WEBARCHIVER_DATABASE_URL"] == "postgresql://site_ai_agent:pw@db/webarchiver"
+
+
+def test_codex_agent_turn_passes_add_dirs(monkeypatch, tmp_path) -> None:
+    captured: dict = {}
+    monkeypatch.setattr(
+        agent_codex,
+        "run_process_tree",
+        _fake_run_factory(captured, {"phase": "select", "action": "no_write", "reason": "x"}),
+    )
+
+    codex_agent_turn(
+        phase="select",
+        sandbox="read-only",
+        cwd=tmp_path,
+        resume_session=None,
+        prompt="explore",
+        output_schema=control_envelope_schema(),
+        add_dirs=["/run/input"],
+    )
+
+    argv = captured["argvs"][0]
+    assert argv[argv.index("--add-dir") + 1] == "/run/input"

@@ -18,6 +18,33 @@ class CliRuntimeConfigError(ValueError):
     pass
 
 
+SANDBOX_PROVIDER_ENV = "WEBARCHIVER_LLM_CLI_SANDBOX_PROVIDER"
+_SUPPORTED_SANDBOX_PROVIDERS = frozenset({"none"})
+_KNOWN_SANDBOX_PROVIDERS = frozenset({"none", "container", "bubblewrap"})
+
+
+def resolve_sandbox_provider(raw: str | None = None) -> str:
+    """Validate ``WEBARCHIVER_LLM_CLI_SANDBOX_PROVIDER`` (fail-closed).
+
+    v1 supports only ``none`` (§13.7: codex's own sandbox is the write boundary;
+    the outer container/bubblewrap sandbox is deferred). A known-but-unimplemented
+    provider raises rather than silently running unsandboxed; an unknown value also
+    raises.
+    """
+    value = (raw if raw is not None else os.environ.get(SANDBOX_PROVIDER_ENV, "")).strip().lower() or "none"
+    if value in _SUPPORTED_SANDBOX_PROVIDERS:
+        return value
+    if value in _KNOWN_SANDBOX_PROVIDERS:
+        raise CliRuntimeConfigError(f"{SANDBOX_PROVIDER_ENV}={value!r} is not enabled in v1 (design §13.7); use 'none'")
+    raise CliRuntimeConfigError(f"unknown {SANDBOX_PROVIDER_ENV}: {value!r}")
+
+
+def wrap_with_sandbox(argv: list[str], *, provider: str | None = None) -> list[str]:
+    """Outer-sandbox seam. Validates the provider; v1 ('none') returns argv unchanged."""
+    resolve_sandbox_provider(provider)
+    return argv
+
+
 def codex_config_overrides(raw: str | None = None) -> list[str]:
     text = (raw if raw is not None else os.environ.get(CODEX_CONFIG_OVERRIDES_ENV, "")).strip()
     if not text:
@@ -50,7 +77,9 @@ def run_process_tree(
     input: str,
     timeout: float,
     env: Mapping[str, str],
+    cwd: str | None = None,
 ) -> subprocess.CompletedProcess[str]:
+    argv = wrap_with_sandbox(argv)  # honor + fail-closed validate the outer-sandbox config
     proc = subprocess.Popen(
         argv,
         stdin=subprocess.PIPE,
@@ -58,6 +87,7 @@ def run_process_tree(
         stderr=subprocess.PIPE,
         text=True,
         env=dict(env),
+        cwd=cwd,
         start_new_session=True,
     )
     try:
@@ -73,6 +103,79 @@ def run_process_tree(
     finally:
         _kill_process_group(proc.pid, signal.SIGTERM)
     return subprocess.CompletedProcess(argv, proc.returncode, stdout, stderr)
+
+
+# -- Claude Code CLI transport (peer of codex; see site_ai/agent_claude.py) ---------
+_CLAUDE_PERMISSION_FOR_SANDBOX = {"read-only": "plan", "workspace-write": "acceptEdits"}
+
+
+def claude_permission_mode(sandbox: str) -> str:
+    """Map the codex sandbox vocabulary onto a Claude Code ``--permission-mode``.
+
+    Claude Code has no OS write-sandbox flag; ``plan`` keeps a read-only/explore
+    posture and ``acceptEdits`` lets it edit within its cwd + ``--add-dir`` roots.
+    Draft confinement is enforced backend-agnostically by the post-turn symlink/size
+    asserts and realpath guards (see design §13.7).
+    """
+    return _CLAUDE_PERMISSION_FOR_SANDBOX.get(sandbox, "plan")
+
+
+def build_claude_argv(
+    *,
+    schema_path: str,
+    permission_mode: str,
+    add_dirs: list[str] | None = None,
+    model: str | None = None,
+    resume_session: str | None = None,
+) -> list[str]:
+    """``claude -p`` argv with structured output; prompt is fed on stdin."""
+    argv = [
+        "claude", "-p",
+        "--output-format", "json",
+        "--json-schema", schema_path,
+        "--permission-mode", permission_mode,
+    ]
+    for directory in add_dirs or []:
+        argv += ["--add-dir", directory]
+    if model:
+        argv += ["--model", model]
+    if resume_session:
+        argv += ["--resume", resume_session]
+    return argv
+
+
+def parse_claude_result(stdout: str) -> tuple[str | None, str | None]:
+    """Extract ``(result_json, session_id)`` from ``claude --output-format json`` stdout.
+
+    The result message wraps the schema-constrained output in ``result`` (a JSON
+    object or a JSON string) plus a ``session_id``. Returns ``(None, ...)`` on an
+    error envelope or unusable result so the caller can fail closed / retry fresh.
+    """
+    envelope: dict[str, Any] | None = None
+    text = (stdout or "").strip()
+    for candidate in (text, *text.splitlines()):
+        candidate = candidate.strip()
+        if not candidate.startswith("{"):
+            continue
+        try:
+            parsed = json.loads(candidate)
+        except json.JSONDecodeError:
+            continue
+        if isinstance(parsed, dict) and ("result" in parsed or "session_id" in parsed):
+            envelope = parsed
+            break
+    if envelope is None:
+        return None, None
+    session_id = envelope.get("session_id")
+    session_id = session_id if isinstance(session_id, str) and session_id else None
+    if envelope.get("is_error"):
+        return None, session_id
+    result = envelope.get("result")
+    if isinstance(result, dict):
+        return json.dumps(result, ensure_ascii=False), session_id
+    if isinstance(result, str) and result.strip():
+        return result, session_id
+    return None, session_id
 
 
 def site_ai_agent_env(

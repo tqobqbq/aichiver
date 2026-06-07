@@ -93,7 +93,7 @@ def test_generation_materializes_staging_package_without_production_route(db, tm
         }
     )
     monkeypatch.setattr("webarchiver.site_ai.site_packages.get_script_root", lambda: tmp_path / "scripts_root")
-    service = SiteAiCrawlerGenerationService(workflow_factory=lambda: workflow)
+    service = SiteAiCrawlerGenerationService(workflow_factory=lambda: workflow, agent_backend=lambda: False)
     service._build_samples = lambda *args, **kwargs: [{"url": "https://example.com/a"}]  # type: ignore[method-assign]
     signal = ApexGenerationSignal(True, "successful_html_url_threshold", "successful_html_url_threshold", 10, 10, 0, 0)
 
@@ -124,7 +124,7 @@ def test_generation_refusal_records_refused_site_ai_package(db, tmp_path, monkey
     )
     monkeypatch.setattr("webarchiver.site_ai.site_packages.get_script_root", lambda: tmp_path / "scripts_root")
     monkeypatch.setattr("webarchiver.site_ai.review_assets.get_script_root", lambda: tmp_path / "scripts_root")
-    service = SiteAiCrawlerGenerationService(workflow_factory=lambda: workflow)
+    service = SiteAiCrawlerGenerationService(workflow_factory=lambda: workflow, agent_backend=lambda: False)
     service._build_samples = lambda *args, **kwargs: [{"url": "https://example.com/a"}]  # type: ignore[method-assign]
     signal = ApexGenerationSignal(True, "successful_html_url_threshold", "successful_html_url_threshold", 10, 10, 0, 0)
 
@@ -277,6 +277,30 @@ def test_human_finalize_decision_is_terminal(db, tmp_path) -> None:
     assert package.review_checkpoint_json is None
 
 
+def test_update_notes_after_review_does_not_rearm_auto_review(db, tmp_path) -> None:
+    package, _script, _router_path, crawler_path = _create_site_ai_package(db, tmp_path)
+    service = _service_for_package(crawler_path)
+    for index in range(10):
+        service.execute_url(db, f"https://example.com/staging-{index}")
+    approve_candidate_package(db, package_id=package.id)
+    for index in range(PRODUCTION_FINALIZE_THRESHOLD):
+        service.execute_url(db, f"https://example.com/production-{index}")
+
+    run_due_production_review(db, package=package, provider_factory=lambda: _ProductionReviewProvider())
+    db.refresh(package)
+    assert package.review_checkpoint_json["action"] == "human_finalize_due"
+
+    # The human declines to finalize and merely updates notes; the auto @10 review
+    # has already fired once and must NOT re-arm on subsequent production captures.
+    record_production_review_decision(db, package_id=package.id, decision="update_notes", reviewer="human", note="tweak")
+    for index in range(PRODUCTION_FINALIZE_THRESHOLD):
+        service.execute_url(db, f"https://example.com/more-{index}")
+
+    db.refresh(package)
+    assert package.status == "approved"
+    assert (package.review_checkpoint_json or {}).get("action") != "llm_review_due"
+
+
 def test_human_finalize_requires_llm_review(db, tmp_path) -> None:
     package, _script, _router_path, crawler_path = _create_site_ai_package(db, tmp_path)
     service = _service_for_package(crawler_path)
@@ -342,7 +366,7 @@ def test_rewrite_frozen_package_materializes_new_staging_candidate(db, tmp_path,
         "generated_spec": _generated_spec_payload(decision="rewrite"),
     }
     monkeypatch.setattr("webarchiver.site_ai.site_packages.get_script_root", lambda: tmp_path / "scripts_root")
-    service = SiteAiCrawlerGenerationService(workflow_factory=lambda: workflow)
+    service = SiteAiCrawlerGenerationService(workflow_factory=lambda: workflow, agent_backend=lambda: False)
     service._build_samples = lambda *args, **kwargs: [{"url": "https://example.com/a"}]  # type: ignore[method-assign]
 
     result = service.rewrite_frozen_package(db, package_id=package.id, instruction="skip recommendations")
@@ -472,7 +496,7 @@ def test_failure_evidence_is_temporary_and_cleared_after_rewrite(db, tmp_path, m
         }
     )
     monkeypatch.setattr("webarchiver.site_ai.site_packages.get_script_root", lambda: tmp_path / "scripts_root")
-    rewrite_service = SiteAiCrawlerGenerationService(workflow_factory=lambda: workflow)
+    rewrite_service = SiteAiCrawlerGenerationService(workflow_factory=lambda: workflow, agent_backend=lambda: False)
     rewrite_service._build_samples = lambda *args, **kwargs: [{"url": "https://example.com/a"}]  # type: ignore[method-assign]
 
     rewrite_service.rewrite_frozen_package(db, package_id=package.id, instruction="fix body selector")

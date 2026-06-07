@@ -63,9 +63,6 @@ class RoutePackageTrialStaging:
     def schema_name(self, package_id: int, trial_run_id: int) -> str:
         return safe_sql_identifier(f"trial_pkg_{package_id}_run_{trial_run_id}")
 
-    def promoted_schema_name(self, package_id: int, version: int) -> str:
-        return safe_sql_identifier(f"pkg_{package_id}_v{version}")
-
     def artifact_namespace(self, package_id: int, trial_run_id: int) -> str:
         return f"trial-artifacts/{package_id}/{trial_run_id}"
 
@@ -103,11 +100,6 @@ class RoutePackageTrialStaging:
 
     def execution_context(self, db: Any, schema_name: str) -> TrialExecutionContext:
         return TrialExecutionContext(db, schema_name=schema_name)
-
-    def promote_schema(self, db: Any, source_schema: str, target_schema: str) -> None:
-        source = safe_sql_identifier(source_schema)
-        target = safe_sql_identifier(target_schema)
-        db.execute(text(f"ALTER SCHEMA {source} RENAME TO {target}"))
 
     def drop_schema(self, db: Any, schema_name: str) -> None:
         schema = safe_sql_identifier(schema_name)

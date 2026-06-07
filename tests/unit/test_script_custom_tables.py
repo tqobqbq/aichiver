@@ -85,3 +85,40 @@ def test_authorize_production_blocked_when_review_gate_not_met(db, monkeypatch) 
     auth = _authorize_ddl(db, script.id)
     assert auth["allowed"] is False
     assert auth["reason"] == "ddl_gate_not_met"
+
+
+# -- WS8: trial search_path is re-pinned from the ContextVar (survives intra-trial commit) --
+def test_after_begin_repins_search_path_from_contextvar() -> None:
+    from types import SimpleNamespace
+
+    from webarchiver.db import session as session_mod
+
+    executed: list[str] = []
+
+    class _FakeConn:
+        def execute(self, statement) -> None:
+            executed.append(str(statement))
+
+    fake_session = SimpleNamespace(info={})  # info unset -> must fall back to the ContextVar
+    token = bind_trial_schema("trial_pkg_1_run_2")
+    try:
+        session_mod._apply_trial_schema_after_transaction_begin(fake_session, None, _FakeConn())
+    finally:
+        reset_trial_schema(token)
+
+    assert any("trial_pkg_1_run_2" in sql and "search_path" in sql for sql in executed)
+
+
+def test_after_begin_is_noop_without_trial_context() -> None:
+    from types import SimpleNamespace
+
+    from webarchiver.db import session as session_mod
+
+    executed: list[str] = []
+
+    class _FakeConn:
+        def execute(self, statement) -> None:
+            executed.append(str(statement))
+
+    session_mod._apply_trial_schema_after_transaction_begin(SimpleNamespace(info={}), None, _FakeConn())
+    assert executed == []

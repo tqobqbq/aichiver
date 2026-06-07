@@ -4,6 +4,7 @@ import json
 
 import pytest
 from pydantic import ValidationError
+from unittest.mock import MagicMock
 
 from webarchiver.site_ai.agent_lease import (
     ControlEnvelope,
@@ -22,6 +23,7 @@ from webarchiver.site_ai.agent_supervisor import (
     TargetValidationError,
     drive_agent_session,
 )
+from webarchiver.site_ai.agent_targets import build_db_target_validator
 
 
 # -- lease state machine -----------------------------------------------------------
@@ -145,8 +147,10 @@ class _FakeAgent:
         self.envelopes = list(envelopes)
         self.calls: list[dict[str, object]] = []
 
-    def __call__(self, *, phase, sandbox, cwd, resume_session, prompt, output_schema) -> AgentTurnResult:
-        self.calls.append({"phase": phase, "sandbox": sandbox, "cwd": str(cwd), "resume": resume_session})
+    def __call__(self, *, phase, sandbox, cwd, resume_session, prompt, output_schema, add_dirs=None) -> AgentTurnResult:
+        self.calls.append(
+            {"phase": phase, "sandbox": sandbox, "cwd": str(cwd), "resume": resume_session, "prompt": prompt, "add_dirs": add_dirs}
+        )
         return AgentTurnResult(envelope=self.envelopes.pop(0), session_id="sess-1")
 
 
@@ -279,6 +283,71 @@ def test_supervisor_switch_revokes_old_and_grants_new(tmp_path) -> None:
     assert second.folder_key == "existing-2"
 
 
+def test_supervisor_finish_releases_folder_lock(tmp_path) -> None:
+    agent = _FakeAgent(
+        [
+            ControlEnvelope(phase="select", action="request_folder", reason="pick", folder=FolderRequest(choice="existing", folder_id=123)),
+            ControlEnvelope(phase="write", action="finish", reason="done"),
+        ]
+    )
+    sup = _supervisor(tmp_path, agent, _existing_validator)
+    sup.grant(sup.select(evidence={}, prompt="explore"))
+    sup.write(prompt="edit")
+    lease = sup.finish()
+
+    assert lease.state is LeaseState.FINISHED
+    assert lease.created_at is not None
+    # The folder lock is released at finish; the awaiting-review window is guarded by the DB pending-package check.
+    assert sup.run.acquire_folder_lock("existing-123", lease_id="after-finish")
+
+
+def test_supervisor_switch_discards_old_draft_and_resets_session(tmp_path) -> None:
+    agent = _FakeAgent(
+        [ControlEnvelope(phase="select", action="request_folder", reason="pick", folder=FolderRequest(choice="existing", folder_id=1))]
+    )
+    sup = _supervisor(tmp_path, agent, _existing_validator)
+    first = sup.grant(sup.select(evidence={}, prompt="explore"))
+    sup._session_id = "sess-old"
+    assert sup.run.draft_root("existing-1").exists()
+
+    second = sup.switch(
+        ControlEnvelope(
+            phase="write", action="request_switch", reason="x", switch_target=FolderRequest(choice="existing", folder_id=2)
+        )
+    )
+
+    assert first.state is LeaseState.REVOKED
+    assert first.revoked_at is not None
+    assert not sup.run.draft_root("existing-1").exists()  # abandoned draft discarded, no leak
+    assert sup._session_id is None  # fresh restart for the new scope
+    assert second.folder_key == "existing-2"
+
+
+def test_drive_session_writes_timestamped_audit_and_run_outputs(tmp_path) -> None:
+    agent = _FakeAgent(
+        [
+            ControlEnvelope(phase="select", action="request_folder", reason="pick", folder=FolderRequest(choice="existing", folder_id=7)),
+            ControlEnvelope(phase="write", action="finish", reason="done"),
+        ]
+    )
+    sup = _supervisor(tmp_path, agent, _existing_validator)
+
+    outcome = drive_agent_session(sup, evidence={}, select_prompt="explore", write_prompt="edit")
+
+    assert outcome.decision == "finished"
+    lease_events = [json.loads(line) for line in (sup.run.root / "audit" / "leases.jsonl").read_text(encoding="utf-8").splitlines() if line.strip()]
+    assert {e["event"] for e in lease_events} >= {"grant", "finish"}
+    assert all("ts" in e and "run_id" in e for e in lease_events)
+    turns = [json.loads(line) for line in (sup.run.root / "audit" / "supervisor_events.jsonl").read_text(encoding="utf-8").splitlines() if line.strip()]
+    assert len([e for e in turns if e.get("event") == "turn"]) >= 2  # select + write
+    decision = json.loads(sup.run.read_output("decision.json"))
+    assert decision["action"] == "finish"
+    final = json.loads(sup.run.read_output("final.json"))
+    assert final["decision"] == "finished"
+    assert final["lease"]["folder_key"] == "existing-7"
+    assert final["lease"]["created_at"]
+
+
 def test_supervisor_write_requires_active_lease(tmp_path) -> None:
     sup = _supervisor(tmp_path, _FakeAgent([]), _existing_validator)
     with pytest.raises(SupervisorStateError):
@@ -332,3 +401,104 @@ def test_drive_session_enforces_max_switches(tmp_path) -> None:
     sup = _supervisor(tmp_path, agent, _existing_validator)
     with pytest.raises(SupervisorStateError, match="max scope switches"):
         drive_agent_session(sup, evidence={}, select_prompt="explore", write_prompt="edit", max_switches=1)
+
+
+# -- WS4: re-pick loop + quota + live lock validation ------------------------------
+def test_active_folder_locks_lists_locked_keys(tmp_path) -> None:
+    run = AgentRun(tmp_path / "runs", "r-locks").ensure_dirs()
+    run.acquire_folder_lock("existing-9", lease_id="l1")
+    run.acquire_folder_lock("new", lease_id="l2")
+    assert run.active_folder_locks() == frozenset({"existing-9", "new"})
+
+
+def test_validator_rejects_folder_locked_by_another_run() -> None:
+    validator = build_db_target_validator(
+        MagicMock(), apex_domain_id=1, script_root="/x", locked_folder_keys=frozenset({"existing-5"})
+    )
+    with pytest.raises(TargetValidationError, match="locked by another run"):
+        validator(FolderRequest(choice="existing", folder_id=5))
+
+
+def test_validator_quota_rejects_when_at_capacity() -> None:
+    validator = build_db_target_validator(
+        MagicMock(), apex_domain_id=1, script_root="/x", locked_folder_keys=frozenset({"a", "b"}), quota=2
+    )
+    with pytest.raises(TargetValidationError, match="quota exhausted"):
+        validator(FolderRequest(choice="new", new_folder_name="n"))
+
+
+def test_drive_session_repicks_after_refused_folder(tmp_path) -> None:
+    def validator(request: FolderRequest) -> ResolvedTarget:
+        if request.folder_id == 1:
+            raise TargetValidationError("folder 1 is not owned by this apex")
+        return ResolvedTarget(folder_key=f"existing-{request.folder_id}", source_dir=None)
+
+    agent = _FakeAgent(
+        [
+            ControlEnvelope(phase="select", action="request_folder", reason="first", folder=FolderRequest(choice="existing", folder_id=1)),
+            ControlEnvelope(phase="select", action="request_folder", reason="second", folder=FolderRequest(choice="existing", folder_id=2)),
+            ControlEnvelope(phase="write", action="finish", reason="done"),
+        ]
+    )
+    sup = _supervisor(tmp_path, agent, validator)
+
+    outcome = drive_agent_session(sup, evidence={}, select_prompt="explore", write_prompt="edit", max_repicks=2)
+
+    assert outcome.decision == "finished"
+    assert sup.lease is not None and sup.lease.folder_key == "existing-2"
+    # The re-pick select carried the refusal reason back to the agent.
+    assert any("REFUSED" in str(call["prompt"]) for call in agent.calls)
+
+
+def test_drive_session_fails_after_exhausting_repicks(tmp_path) -> None:
+    def validator(_request: FolderRequest) -> ResolvedTarget:
+        raise TargetValidationError("always refused")
+
+    agent = _FakeAgent(
+        [
+            ControlEnvelope(phase="select", action="request_folder", reason=str(i), folder=FolderRequest(choice="existing", folder_id=i))
+            for i in (1, 2, 3)
+        ]
+    )
+    sup = _supervisor(tmp_path, agent, validator)
+
+    with pytest.raises(TargetValidationError, match="always refused"):
+        drive_agent_session(sup, evidence={}, select_prompt="explore", write_prompt="edit", max_repicks=2)
+
+
+# -- WS5: resume handoff + evidence reachability -----------------------------------
+def test_select_and_write_carry_evidence_path_and_handoff(tmp_path) -> None:
+    agent = _FakeAgent(
+        [
+            ControlEnvelope(phase="select", action="request_folder", reason="pick", folder=FolderRequest(choice="existing", folder_id=5)),
+            ControlEnvelope(phase="write", action="finish", reason="done"),
+        ]
+    )
+    sup = _supervisor(tmp_path, agent, _existing_validator)
+    sup.grant(sup.select(evidence={"k": 1}, prompt="explore"))
+    sup.write(prompt="author the spec")
+
+    select_call, write_call = agent.calls[0], agent.calls[1]
+    # select: the absolute evidence path is in the prompt and the run input dir is readable
+    assert "evidence.json" in str(select_call["prompt"])
+    assert any("input" in directory for directory in (select_call["add_dirs"] or []))
+    # write: NO add_dirs — under workspace-write/acceptEdits an --add-dir is writable, which must
+    # never apply to the read-only evidence/input dir.
+    assert not write_call["add_dirs"]
+    # write: the handoff names the (only) writable draft scope + the lease
+    assert "HANDOFF" in str(write_call["prompt"])
+    assert str(sup.run.draft_root("existing-5")) in str(write_call["prompt"])
+    assert "folder_key=existing-5" in str(write_call["prompt"])
+
+
+def test_validator_quota_reads_live_locks() -> None:
+    live: set[str] = {"a"}
+    validator = build_db_target_validator(
+        MagicMock(), apex_domain_id=1, script_root="/x", locked_keys_provider=lambda: frozenset(live), quota=2
+    )
+    # Under quota -> granted.
+    assert validator(FolderRequest(choice="new", new_folder_name="n")).folder_key == "new"
+    # A concurrently-acquired lock pushes us to the cap; the live read (not a stale snapshot) sees it.
+    live.add("b")
+    with pytest.raises(TargetValidationError, match="quota exhausted"):
+        validator(FolderRequest(choice="new", new_folder_name="n"))

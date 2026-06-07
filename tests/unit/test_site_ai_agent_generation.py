@@ -32,7 +32,7 @@ class _SpecWritingAgent:
         self.spec_payload = spec_payload
         self.write_spec = write_spec
 
-    def __call__(self, *, phase, sandbox, cwd, resume_session, prompt, output_schema) -> AgentTurnResult:
+    def __call__(self, *, phase, sandbox, cwd, resume_session, prompt, output_schema, add_dirs=None) -> AgentTurnResult:
         if phase == "select":
             envelope = ControlEnvelope(
                 phase="select", action="request_folder", reason="build a crawler",
@@ -47,7 +47,7 @@ class _SpecWritingAgent:
         )
 
 
-def _no_write_agent(*, phase, sandbox, cwd, resume_session, prompt, output_schema) -> AgentTurnResult:
+def _no_write_agent(*, phase, sandbox, cwd, resume_session, prompt, output_schema, add_dirs=None) -> AgentTurnResult:
     return AgentTurnResult(envelope=ControlEnvelope(phase="select", action="no_write", reason="not worthwhile"), session_id="s1")
 
 
@@ -109,7 +109,7 @@ def test_run_agent_generation_rejects_spec_path_outside_draft(tmp_path) -> None:
     outside.write_text(json.dumps(_VALID_GENERATED_SPEC_PAYLOAD), encoding="utf-8")
 
     class EscapingSpecAgent(_SpecWritingAgent):
-        def __call__(self, *, phase, sandbox, cwd, resume_session, prompt, output_schema) -> AgentTurnResult:
+        def __call__(self, *, phase, sandbox, cwd, resume_session, prompt, output_schema, add_dirs=None) -> AgentTurnResult:
             if phase == "select":
                 return super().__call__(
                     phase=phase,
@@ -146,10 +146,13 @@ def test_run_agent_generation_rejects_generator_output_outside_draft(tmp_path) -
 def test_cli_autonomy_enabled_reads_env(monkeypatch) -> None:
     from webarchiver.site_ai.service import _cli_autonomy_enabled
 
+    # The CLI agent backend is the default; only an explicit HTTP backend opts out.
     monkeypatch.delenv("WEBARCHIVER_LLM_BACKEND", raising=False)
-    assert _cli_autonomy_enabled() is False
+    assert _cli_autonomy_enabled() is True
     monkeypatch.setenv("WEBARCHIVER_LLM_BACKEND", "cli")
     assert _cli_autonomy_enabled() is True
+    monkeypatch.setenv("WEBARCHIVER_LLM_BACKEND", "http")
+    assert _cli_autonomy_enabled() is False
 
 
 def test_agent_run_root_defaults_outside_repo(monkeypatch, tmp_path) -> None:
@@ -170,3 +173,39 @@ def test_service_uses_injected_agent_backend() -> None:
     service = SiteAiCrawlerGenerationService(agent_backend=lambda: True, agent_generation_fn=lambda *a, **k: sentinel)
     assert service._agent_backend() is True
     assert service._agent_generation_fn() is sentinel
+
+
+# -- WS9: the draft-outside-repo boundary uses the REAL git toplevel ---------------
+def test_agent_repo_root_resolves_real_git_toplevel(monkeypatch, tmp_path) -> None:
+    import subprocess
+
+    from webarchiver.site_ai.service import _agent_repo_root
+
+    repo = tmp_path / "repo"
+    (repo / "src").mkdir(parents=True)
+    subprocess.run(["git", "init", "-q", str(repo)], check=True)
+    # Point the configured CLI root at a SUBDIR of the real repo.
+    monkeypatch.setenv("WEBARCHIVER_LLM_CLI_ROOT", str(repo / "src"))
+
+    # The boundary resolves to the real toplevel, not the misconfigured subdir.
+    assert Path(_agent_repo_root()).resolve() == repo.resolve()
+
+
+def test_agent_repo_root_falls_back_outside_git(monkeypatch, tmp_path) -> None:
+    from webarchiver.site_ai.service import _agent_repo_root
+
+    plain = tmp_path / "plain"
+    plain.mkdir()
+    monkeypatch.setenv("WEBARCHIVER_LLM_CLI_ROOT", str(plain))
+
+    assert _agent_repo_root() == str(plain)
+
+
+def test_run_agent_generation_labels_claude_provider(monkeypatch, tmp_path) -> None:
+    monkeypatch.setenv("WEBARCHIVER_LLM_CLI_PROVIDER", "claude")
+    result = _run(_SpecWritingAgent(_VALID_GENERATED_SPEC_PAYLOAD), tmp_path)
+    assert result["status"] == "generated_spec"
+    # Provenance follows the resolved provider: session persisted under claude, not codex.
+    sessions = tmp_path / "runs" / "r1" / "sessions"
+    assert (sessions / "claude.json").exists()
+    assert not (sessions / "codex.json").exists()

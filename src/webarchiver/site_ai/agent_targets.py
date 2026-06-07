@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from pathlib import Path
+from typing import Callable
 
 from sqlalchemy.orm import Session
 
@@ -17,12 +18,22 @@ def build_db_target_validator(
     apex_domain_id: int,
     script_root: str | Path,
     locked_folder_keys: frozenset[str] = frozenset(),
+    locked_keys_provider: Callable[[], frozenset[str]] | None = None,
+    quota: int | None = None,
 ) -> TargetValidator:
     root = Path(script_root)
 
+    def _locked() -> frozenset[str]:
+        # Read locks LIVE per validation (closes the snapshot TOCTOU on the quota +
+        # cross-run lock checks); fall back to the static set when no provider is given.
+        return locked_keys_provider() if locked_keys_provider is not None else locked_folder_keys
+
     def validate(request: FolderRequest) -> ResolvedTarget:
+        locked = _locked()
+        if quota is not None and len(locked) >= quota:
+            raise TargetValidationError(f"site-ai draft quota exhausted ({len(locked)}/{quota} active)")
         if request.choice == "new":
-            if "new" in locked_folder_keys:
+            if "new" in locked:
                 raise TargetValidationError("a new-folder lease is already active for this run")
             return ResolvedTarget(folder_key="new", source_dir=None)
         if request.choice == "package":
@@ -30,7 +41,7 @@ def build_db_target_validator(
                 db,
                 apex_domain_id=apex_domain_id,
                 package_id=int(request.package_id or 0),
-                locked=locked_folder_keys,
+                locked=locked,
             )
         if request.choice == "apex":
             return _apex_target(
@@ -38,12 +49,12 @@ def build_db_target_validator(
                 apex_domain_id=apex_domain_id,
                 requested_apex_id=int(request.apex_domain_id or 0),
                 script_root=root,
-                locked=locked_folder_keys,
+                locked=locked,
             )
 
         folder_id = request.folder_id
         folder_key = f"existing-{folder_id}"
-        if folder_key in locked_folder_keys:
+        if folder_key in locked:
             raise TargetValidationError(f"{folder_key} is locked by another run")
         script = db.query(CrawlerScript).filter(CrawlerScript.id == folder_id).one_or_none()
         if script is None:

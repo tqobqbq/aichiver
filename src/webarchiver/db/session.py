@@ -81,7 +81,13 @@ def _apply_trial_schema_after_transaction_begin(
     _transaction: Any,
     connection: Any,
 ) -> None:
-    schema_name = session.info.get(_TRIAL_SCHEMA_INFO_KEY)
+    # Re-pin the trial search_path on every transaction begin. ``SET LOCAL`` is
+    # transaction-scoped, so without this re-pin an intra-trial commit would revert
+    # search_path to ``public`` and let an *unqualified* write escape the trial schema
+    # (the lexical guard only catches explicit ``public.`` writes). Fall back to the
+    # ContextVar because the trial binds it *after* the session is created, so
+    # ``session.info`` is often unset on the real trial path.
+    schema_name = session.info.get(_TRIAL_SCHEMA_INFO_KEY) or _trial_schema_context.get()
     if schema_name is not None:
         connection.execute(_trial_search_path_sql(str(schema_name)))
 
