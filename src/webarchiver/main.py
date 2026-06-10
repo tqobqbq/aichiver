@@ -10,6 +10,8 @@ import json
 from pathlib import Path
 import re
 import secrets
+import shutil
+import subprocess
 import sys
 import time
 from urllib.parse import ParseResult, urlparse
@@ -17,7 +19,7 @@ from urllib.parse import ParseResult, urlparse
 from sqlalchemy import text as sa_text  # alias for new G2 CLI subcommands
 import uvicorn
 
-from webarchiver.ai.providers.claude import ClaudeProvider, ai_response_cache_maintenance_profile
+from webarchiver.ai.response_cache import ai_response_cache_maintenance_profile
 from webarchiver.api.app import app
 from webarchiver.api.runtime import archive_service
 from webarchiver.application.storage_lifecycle import (
@@ -147,47 +149,6 @@ def build_parser() -> argparse.ArgumentParser:
     subparsers.add_parser(
         "topic-summary",
         help="Print frontier topology and topic score distribution for the active topic profile",
-    )
-    generate_extractor_parser = subparsers.add_parser(
-        "generate-extractor",
-        help="Use the configured AI provider to analyze sample captures and generate a site-specific extractor script",
-    )
-    generate_extractor_parser.add_argument(
-        "--apex",
-        dest="apex_domain",
-        default=None,
-        help="Apex hostname this extractor targets (e.g. baka-tsuki.org). Used for router registration.",
-    )
-    generate_extractor_parser.add_argument(
-        "--capture-id",
-        dest="capture_ids",
-        type=int,
-        action="append",
-        required=True,
-        help="get_captures.id to feed as a sample. Repeat to pass multiple samples.",
-    )
-    generate_extractor_parser.add_argument(
-        "--trial-url",
-        dest="trial_urls",
-        action="append",
-        default=None,
-        help="URL the generated extractor should be trial-evaluated against. Repeat for multiple.",
-    )
-    generate_extractor_parser.add_argument(
-        "--script-name",
-        dest="suggested_script_name",
-        default=None,
-        help="Optional snake_case suggested name for the generated script module.",
-    )
-    generate_extractor_parser.add_argument(
-        "--use-generated-spec",
-        action="store_true",
-        help="Use the Generated Spec v1 pipeline with typed schema and repair attempts.",
-    )
-    generate_extractor_parser.add_argument(
-        "--summarize-samples",
-        action="store_true",
-        help="Have the AI provider summarize each sample first (extra LLM calls, more grounded prompt).",
     )
     run_topic_parser = subparsers.add_parser(
         "run-topic",
@@ -552,83 +513,7 @@ def main() -> None:
         print(json.dumps(summary, indent=2, sort_keys=True, default=str))
         return
 
-    if args.command == "generate-extractor":
-        from webarchiver.site_ai.generated_workflow import GeneratedScriptWorkflow
-        from webarchiver.db.models import ContentTypeCode, Artifact, GetCapture
-        from webarchiver.storage.factory import build_artifact_storage
-
-        workflow = GeneratedScriptWorkflow(archive_service=archive_service)
-        samples: list[dict[str, object]] = []
-        with SessionLocal() as db:
-            storage = build_artifact_storage()
-            for capture_id in args.capture_ids:
-                capture = (
-                    db.query(GetCapture)
-                    .filter(GetCapture.id == capture_id, GetCapture.is_deleted.is_(False))
-                    .one_or_none()
-                )
-                if capture is None:
-                    parser.error(f"capture {capture_id} not found in get_captures")
-                artifact = None
-                if capture.artifact_id is not None:
-                    artifact = (
-                        db.query(Artifact)
-                        .filter(Artifact.id == capture.artifact_id, Artifact.is_deleted.is_(False))
-                        .one_or_none()
-                    )
-                if artifact is None:
-                    parser.error(f"capture {capture_id} has no usable artifact")
-                raw = storage.get_bytes(artifact.storage_path)
-                # Reuse render_interpretation's encoding logic so Japanese pages decode.
-                from webarchiver.replay.render_interpretation import _decode_with_charset_detection
-
-                content_type = "text/html"
-                if capture.content_type_code is not None:
-                    row = db.query(ContentTypeCode).filter(ContentTypeCode.id == capture.content_type_code).one_or_none()
-                    if row is not None and getattr(row, "name", None):
-                        content_type = str(row.name)
-                decoded, decoded_ok, _ = _decode_with_charset_detection(raw, content_type=content_type)
-                if not decoded_ok or decoded is None:
-                    parser.error(f"capture {capture_id} payload could not be decoded as text")
-                samples.append(
-                    {
-                        "url": capture.final_url or "",
-                        "html": decoded,
-                        "content_type": content_type.split(";", 1)[0].strip().lower(),
-                        "http_status": capture.http_status,
-                        "source_capture_id": capture.id,
-                    }
-                )
-            result = workflow.create_and_optionally_trial(
-                db,
-                samples=samples,
-                suggested_script_name=args.suggested_script_name,
-                apex_domain=args.apex_domain,
-                trial_urls=args.trial_urls,
-                summarize_samples=args.summarize_samples,
-                use_generated_spec=args.use_generated_spec,
-            )
-            db.commit()
-        # Trim noisy fields that often crowd the terminal:
-        compact = {
-            "script_id": result.get("script_id"),
-            "script_name": result.get("script_name"),
-            "script_path": result.get("script_path"),
-            "status": result.get("status"),
-            "provider": result.get("provider"),
-            "acceptance": result.get("acceptance"),
-            "registration": result.get("registration"),
-            "evaluation_status": (result.get("evaluation") or {}).get("status")
-            if isinstance(result.get("evaluation"), dict) else None,
-            "trial_count": len((result.get("evaluation") or {}).get("trial_results", []))
-            if isinstance(result.get("evaluation"), dict) else 0,
-            "lineage": result.get("lineage"),
-        }
-        print(json.dumps(compact, indent=2, sort_keys=True, default=str))
-        return
-
     if args.command == "run-topic":
-        from webarchiver.site_ai.generated_workflow import GeneratedScriptWorkflow
         from webarchiver.scoring.topic_profile import load_topic_profile
         from webarchiver.site_ai.service import SiteAiCrawlerGenerationService
 
@@ -701,18 +586,8 @@ def main() -> None:
 
         # ---- Phase 3: AI extractor generation for top apex domains ---------
         extractor_results: list[dict[str, object]] = []
-        codex_available = False
         if not args.no_extractor:
-            try:
-                from webarchiver.ai.codex_config import resolve_codex_ai_config
-                resolve_codex_ai_config()
-                codex_available = True
-            except Exception:
-                codex_available = False
-        if not args.no_extractor and codex_available:
-            site_ai_generation = SiteAiCrawlerGenerationService(
-                workflow_factory=lambda: GeneratedScriptWorkflow(archive_service=archive_service),
-            )
+            site_ai_generation = SiteAiCrawlerGenerationService()
             with SessionLocal() as db:
                 apex_rows = db.execute(
                     sa_text(
@@ -747,10 +622,8 @@ def main() -> None:
                 "count": len(extractor_results),
                 "results": extractor_results,
             }
-        elif args.no_extractor:
-            phases["extractor_generation"] = {"skipped": True, "reason": "no_extractor_flag"}
         else:
-            phases["extractor_generation"] = {"skipped": True, "reason": "codex_unavailable"}
+            phases["extractor_generation"] = {"skipped": True, "reason": "no_extractor_flag"}
 
         # ---- Final summary -------------------------------------------------
         with SessionLocal() as db:
@@ -833,52 +706,50 @@ def main() -> None:
     parser.error(f"Unknown command: {args.command}")
 
 
-def build_ai_provider_smoke(*, provider: object | None = None) -> dict[str, object]:
-    provider = provider or ClaudeProvider()
-    provider_status = _provider_status_for_smoke(provider)
+def build_ai_provider_smoke(*, runner: Callable[[], object] | None = None) -> dict[str, object]:
+    """Smoke-check the local CLI agent (codex/claude) — the sole LLM transport — via a version probe."""
+    provider_name = (os.environ.get("WEBARCHIVER_LLM_CLI_PROVIDER") or "codex").strip().lower() or "codex"
+    binary = "claude" if provider_name == "claude" else "codex"
+    binary_path = shutil.which(binary)
+    provider_status = {"transport": "cli", "provider_name": provider_name, "binary": binary, "binary_path": binary_path}
+    if binary_path is None:
+        return {
+            "status": "error",
+            "stage": "which",
+            "error_kind": "BinaryNotFound",
+            "message": f"{binary} not found on PATH",
+            "summary_present": False,
+            "provider_status": provider_status,
+        }
+    probe = runner or (lambda: subprocess.run([binary, "--version"], capture_output=True, text=True, timeout=30))
     try:
-        result = provider.summarize_page(dict(_AI_PROVIDER_SMOKE_SNAPSHOT))
+        proc = probe()
     except Exception as exc:
         return {
             "status": "error",
-            "stage": "summarize_page",
+            "stage": "version",
             "error_kind": type(exc).__name__,
             "message": _redact_secret_values(str(exc)),
+            "summary_present": False,
             "provider_status": provider_status,
         }
-    summary = str(result.get("summary") or "").strip() if isinstance(result, dict) else ""
-    prompt = result.get("prompt") if isinstance(result, dict) else {}
-    lineage = result.get("lineage") if isinstance(result, dict) else {}
-    public_lineage = _public_mapping(lineage if isinstance(lineage, dict) else {})
-    public_prompt = {
-        "key": prompt.get("key") if isinstance(prompt, dict) else None,
-        "version": prompt.get("version") if isinstance(prompt, dict) else None,
-        "schema_name": prompt.get("schema_name") if isinstance(prompt, dict) else None,
-    }
-    if not summary:
+    version = (getattr(proc, "stdout", "") or "").strip() or (getattr(proc, "stderr", "") or "").strip()
+    if getattr(proc, "returncode", 1) != 0 or not version:
         return {
             "status": "error",
-            "stage": result.get("stage") if isinstance(result, dict) else "summarize_page",
-            "error_kind": "InvalidProviderOutput",
-            "message": "AI provider smoke response did not include a non-empty summary",
-            "provider": result.get("provider") if isinstance(result, dict) else None,
-            "model": result.get("model") if isinstance(result, dict) else None,
+            "stage": "version",
+            "error_kind": "ProbeFailed",
+            "message": _redact_secret_values(version)[:300],
             "summary_present": False,
-            "summary_length": 0,
-            "lineage": public_lineage,
-            "prompt": public_prompt,
             "provider_status": provider_status,
         }
     return {
-        "status": result.get("status") if isinstance(result, dict) else "unknown",
-        "stage": result.get("stage") if isinstance(result, dict) else "summarize_page",
-        "provider": result.get("provider") if isinstance(result, dict) else None,
-        "model": result.get("model") if isinstance(result, dict) else None,
+        "status": "ok",
+        "stage": "version",
+        "transport": "cli",
+        "provider_name": provider_name,
+        "version": version[:200],
         "summary_present": True,
-        "summary_length": len(summary),
-        "confidence": result.get("confidence") if isinstance(result, dict) else None,
-        "lineage": public_lineage,
-        "prompt": public_prompt,
         "provider_status": provider_status,
     }
 

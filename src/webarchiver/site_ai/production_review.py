@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 import hashlib
-from typing import Any, Callable
+from typing import Callable
 
 from sqlalchemy.orm import Session
 
@@ -14,19 +14,12 @@ def run_due_production_review(
     db: Session,
     *,
     package: SiteAiPackage,
-    provider_factory: Callable[[], Any] | None = None,
+    review_runner: Callable[[dict[str, object]], dict[str, object]] | None = None,
 ) -> dict[str, object] | None:
     checkpoint = package.review_checkpoint_json if isinstance(package.review_checkpoint_json, dict) else {}
     if checkpoint.get("action") != "llm_review_due":
         return None
-    provider = (provider_factory or _default_provider_factory)()
-    review = getattr(provider, "review_site_ai_production", None)
-    if not callable(review):
-        checkpoint["llm_review_status"] = "unavailable"
-        checkpoint["llm_review_error"] = "provider_missing_review_site_ai_production"
-        package.review_checkpoint_json = checkpoint
-        db.flush()
-        return checkpoint
+    review = review_runner or _default_review_runner
     summary = production_review_summary(db, package=package, checkpoint=checkpoint)
     try:
         decision = review(summary=summary)
@@ -135,7 +128,35 @@ def _preview(value: object) -> object:
     return str(value)[:500]
 
 
-def _default_provider_factory() -> Any:
-    from webarchiver.ai.provider_factory import resolve_llm_provider
+def _default_review_runner(*, summary: dict[str, object]) -> dict[str, object]:
+    """Direct one-shot CLI structured call (codex/claude) for production review."""
+    import json
+    import os
+    from pathlib import Path
 
-    return resolve_llm_provider()
+    from webarchiver.ai.cli_runtime import run_structured_cli, site_ai_agent_env
+    from webarchiver.ai.prompts import SITE_AI_PRODUCTION_REVIEW_PROMPT
+
+    prompt = SITE_AI_PRODUCTION_REVIEW_PROMPT
+    full_prompt = (
+        f"{prompt.instructions}\n\n"
+        f"INPUT (JSON):\n{json.dumps(summary, ensure_ascii=False)}\n\n"
+        "Return only the final JSON object that conforms to the required output schema."
+    )
+    provider = (os.environ.get("WEBARCHIVER_LLM_CLI_PROVIDER") or "codex").strip().lower()
+    repo_root = Path(os.environ.get("WEBARCHIVER_LLM_CLI_ROOT") or Path.cwd())
+    timeout = float(os.environ.get("WEBARCHIVER_LLM_CLI_TIMEOUT_SECONDS") or 120.0)
+    final, _session_id, _rc = run_structured_cli(
+        prompt=full_prompt,
+        output_schema=prompt.response_schema,
+        provider=provider,
+        model=(os.environ.get("WEBARCHIVER_CODEX_MODEL", "").strip() or None),
+        env=site_ai_agent_env(),
+        repo_root=repo_root,
+        sandbox="read-only",
+        timeout=timeout,
+    )
+    payload = json.loads(final)
+    if not isinstance(payload, dict):
+        raise ValueError("production review CLI returned a non-object result")
+    return payload

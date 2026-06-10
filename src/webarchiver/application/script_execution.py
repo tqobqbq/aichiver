@@ -39,12 +39,12 @@ from webarchiver.site_ai.records import (
 )
 from webarchiver.site_ai.runtime_assertions import (
     SiteAiAssertionError,
-    assert_known_route,
+    assert_route_resolved,
     assert_artifact_refs,
     assert_html_structure,
     assert_render_contains_record,
 )
-from webarchiver.site_ai.site_packages import load_extraction_contract
+from webarchiver.site_ai.site_packages import load_template_contract
 from webarchiver.site_ai.production_review import run_due_production_review
 from webarchiver.route_packages.trial_staging import RoutePackageTrialStaging
 from webarchiver.worker.contracts import CaptureRequest
@@ -208,10 +208,10 @@ class ScriptExecutionService:
         package: SiteAiPackage,
         stage: str,
     ) -> ScriptExecutionResult:
-        contract = load_extraction_contract(Path(package.package_path))
+        contract = load_template_contract(Path(package.package_path))
         trial = current_trial_run(db, package) if stage == STAGING_STAGE else None
         try:
-            selection = self._route_site_ai_package_script(db, package=package, contract=contract, url=url)
+            selection = self._route_site_ai_package_script(db, package=package, url=url)
             script = selection.script
             trial_context = (
                 self._site_ai_trial_context(db, package=package, trial=trial)
@@ -277,29 +277,26 @@ class ScriptExecutionService:
         staging.create_trial_schema(db, schema)
         return staging.execution_context(db, schema)
 
-    def _route_site_ai_package_script(self, db: Session, *, package: SiteAiPackage, contract: Any, url: str) -> SiteAiRouteSelection:
-        route = _contract_route_for_url(contract, url)
-        assert_known_route(url, route.name if route is not None else None, contract)
+    def _route_site_ai_package_script(self, db: Session, *, package: SiteAiPackage, url: str) -> SiteAiRouteSelection:
         router_path = str(Path(package.package_path) / "router.py")
         router_mod = self._load_script_module(router_path)
         route_url = getattr(router_mod, "route_url", None)
         if not callable(route_url):
             raise ScriptNotFoundError("site AI package router.py must define route_url")
         script_path = route_url(url)
-        if not isinstance(script_path, str) or not script_path.strip():
-            raise ScriptNotFoundError("site AI package router returned an empty script path")
+        assert_route_resolved(url, script_path)  # the router owns routing; empty -> UnknownRoute
+        resolved = str(Path(str(script_path)).resolve(strict=False))
+        package_root = str(Path(package.package_path).resolve(strict=False))
+        if not resolved.startswith(package_root + "/") or Path(resolved).suffix != ".py":
+            raise SiteAiAssertionError(
+                "site AI router selected a script outside the package",
+                failure_kind="unknown_route",
+                evidence={"url": url, "script_path": str(script_path)},
+            )
         script = db.query(CrawlerScript).filter(CrawlerScript.script_path == script_path).one_or_none()
         if script is None:
             raise ScriptNotFoundError(f"Script not registered for path: {script_path}")
-        expected_path = str((Path(package.package_path) / route.extractor).resolve(strict=False)) if route is not None else None
-        actual_path = str(Path(script.script_path).resolve(strict=False))
-        if expected_path is not None and actual_path != expected_path:
-            raise SiteAiAssertionError(
-                "site AI router selected a script outside the contract route",
-                failure_kind="unknown_route",
-                evidence={"url": url, "route_name": route.name, "expected_script_path": expected_path, "actual_script_path": actual_path},
-            )
-        return SiteAiRouteSelection(route_name=route.name if route is not None else "", script=script)
+        return SiteAiRouteSelection(route_name=Path(resolved).stem, script=script)
 
     def _store_site_ai_result(
         self,
@@ -334,7 +331,6 @@ class ScriptExecutionService:
             )
         for record in records:
             if isinstance(assert_html, str) and assert_html.strip():
-                _assert_route_shape(assert_html, route_name=route_name, contract=contract)
                 assert_html_structure(assert_html, record, contract)
             assert_artifact_refs(record, contract, artifact_exists=lambda ref: self._site_ai_artifact_exists(db, ref))
         store_record_views(
@@ -529,9 +525,6 @@ class ScriptExecutionService:
         return None
 
     def _render_site_ai_package(self, db: Session, *, package: SiteAiPackage, url: str) -> RenderResult:
-        contract = load_extraction_contract(Path(package.package_path))
-        route = _contract_route_for_url(contract, url)
-        assert_known_route(url, route.name if route is not None else None, contract)
         render_db = db if isinstance(db, Session) else None
         return render_site_package_url(Path(package.package_path), url, db=render_db, stage=PRODUCTION_STAGE)
 
@@ -545,42 +538,3 @@ class ScriptExecutionService:
         result = render_fn(url, db=render_db, stage=PRODUCTION_STAGE)
         return result if isinstance(result, RenderResult) else RenderResult.model_validate(result)
 
-
-def _contract_route_for_url(contract: Any, url: str) -> Any | None:
-    parsed = urlparse(url)
-    candidates = [url, parsed.path or "/"]
-    for route in contract.routes:
-        patterns = route.url_patterns or ["*"]
-        if any(_pattern_matches(candidate, pattern) for pattern in patterns for candidate in candidates):
-            return route
-    return None
-
-
-def _pattern_matches(value: str, pattern: str) -> bool:
-    text = str(pattern or "").strip()
-    if not text:
-        return False
-    if text == "*":
-        return True
-    if fnmatch(value, text):
-        return True
-    if text.startswith("/") and fnmatch(urlparse(value).path or "/", text):
-        return True
-    return False
-
-
-def _assert_route_shape(html: str, *, route_name: str, contract: Any) -> None:
-    route = next((item for item in contract.routes if item.name == route_name), None)
-    selectors = getattr(route, "required_selectors", []) if route is not None else []
-    if not selectors:
-        return
-    from webarchiver.parsing.html import parse_html
-
-    tree = parse_html(html)
-    missing = [selector for selector in selectors if tree.css_first(selector) is None]
-    if missing:
-        raise SiteAiAssertionError(
-            "route required selectors are missing",
-            failure_kind="structure_assert_fail",
-            evidence={"route_name": route_name, "missing_selectors": missing},
-        )

@@ -7,7 +7,7 @@ from typing import Any
 from sqlalchemy.orm import Session
 
 from webarchiver.db.models import SiteAiPackage, SiteAiRecordView
-from webarchiver.site_ai.contracts import ExtractionContract
+from webarchiver.site_ai.contracts import TemplateContract
 from webarchiver.site_ai.runtime_assertions import assert_record_view
 
 
@@ -31,7 +31,7 @@ def store_record_views(
     db: Session,
     *,
     package: SiteAiPackage,
-    contract: ExtractionContract,
+    contract: TemplateContract,
     records: list[dict[str, Any]],
     stage: str,
     staging_run_id: str,
@@ -183,7 +183,7 @@ def render_records(
     }
 
 
-def _record_key(record: dict[str, Any], contract: ExtractionContract) -> str:
+def _record_key(record: dict[str, Any], contract: TemplateContract) -> str:
     values = [str(record.get(field) or "").strip() for field in contract.record_schema.key_fields]
     key = " | ".join(value for value in values if value)
     return key or str(record.get("source_url") or record.get("url") or "").strip()

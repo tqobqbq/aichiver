@@ -62,9 +62,7 @@ class ArchiveService:
         self._create_tables = create_tables_fn
         self._ensure_codebooks = ensure_codebooks_fn
         self._ensure_seed_script_registration = ensure_seed_script_registration_fn
-        self.site_ai_generation = site_ai_generation or SiteAiCrawlerGenerationService(
-            workflow_factory=self._site_ai_workflow,
-        )
+        self.site_ai_generation = site_ai_generation or SiteAiCrawlerGenerationService()
 
     def bootstrap(self, db: Session) -> dict[str, int]:
         self._create_tables()
@@ -153,11 +151,6 @@ class ArchiveService:
         if isinstance(result, dict):
             self._attach_site_ai_generation(db, result)
         return result
-
-    def _site_ai_workflow(self):
-        from webarchiver.site_ai.generated_workflow import GeneratedScriptWorkflow
-
-        return GeneratedScriptWorkflow(archive_service=self)
 
     def _attach_site_ai_generation(
         self,

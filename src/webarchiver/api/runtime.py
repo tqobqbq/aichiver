@@ -14,7 +14,6 @@ from webarchiver.application.topic_learning import TopicLearningService
 from webarchiver.application.topic_review import TopicReviewService
 from webarchiver.db.models import CrawlerScript, SiteAiPackage, SiteAiRecordView, SiteAiTrialRun
 from webarchiver.search.service import search_captures, summarize_search_facets
-from webarchiver.site_ai.generated_workflow import GeneratedScriptWorkflow
 from webarchiver.site_ai.gitops import package_diff_summary
 from webarchiver.site_ai.autonomy import autonomy_resource_plan, apply_autonomy_resources, enforce_autonomy_storage_limit, run_autonomous_once
 from webarchiver.site_ai.governance import (
@@ -538,9 +537,6 @@ def _frontier_runner_from_env() -> FrontierRunner:
 
 archive_service = ArchiveService(frontier_runner=_frontier_runner_from_env())
 generated_script_file_service = GeneratedScriptFileService()
-generated_script_workflow = GeneratedScriptWorkflow(
-    archive_service=archive_service,
-)
 review_dashboard_service = ReviewDashboardService()
 search_service = SearchService()
 script_governance_service = ScriptGovernanceService()
@@ -553,7 +549,6 @@ ScriptGovernanceError = ScriptHelperError
 __all__ = [
     "archive_service",
     "generated_script_file_service",
-    "generated_script_workflow",
     "review_dashboard_service",
     "search_service",
     "ScriptGovernanceError",

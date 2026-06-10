@@ -24,6 +24,7 @@ class Hole:
     derived_from: tuple[str, ...] = ()           # §9: if set, value computed not stored
     derive_fn: str | None = None
     embedded: str | None = None                  # §8: handler name if this hole is script-embedded data
+    field_assert: dict | None = None             # the per-field source assert (FieldSourceAssert shape)
 
     @property
     def stored(self) -> bool:
@@ -37,6 +38,7 @@ class Template:
     sample_count: int = 0
     confidence: float = 0.0
     url_patterns: tuple[str, ...] = ()
+    meta: dict = field(default_factory=dict)     # the dissolved extraction contract (record_schema, asserts, ...)
 
     # --- traversal -------------------------------------------------------
     def holes(self):
@@ -55,6 +57,11 @@ class Template:
     @property
     def fields(self) -> dict[str, Hole]:
         return {h.field: h for h in self.holes()}
+
+    @property
+    def field_asserts(self) -> dict:
+        """field_name -> FieldSourceAssert-shaped dict, for every hole carrying an assert (all depths)."""
+        return {h.field: h.field_assert for h in self.walk_holes() if h.field_assert}
 
     def prune(self, drop: set[str]) -> "Template":
         """Hard-delete noise fields (§10.2): drop their holes, coalesce literals."""
@@ -107,6 +114,7 @@ class Template:
             "sample_count": self.sample_count,
             "confidence": round(self.confidence, 3),
             "url_patterns": list(self.url_patterns),
+            "meta": self.meta,
             "parts": [p if isinstance(p, str) else _hole_to_dict(p) for p in self.parts],
         }
 
@@ -118,6 +126,7 @@ class Template:
             sample_count=int(d.get("sample_count", 0)),
             confidence=float(d.get("confidence", 0.0)),
             url_patterns=tuple(d.get("url_patterns", ())),
+            meta=dict(d.get("meta") or {}),
         )
 
 
@@ -130,6 +139,8 @@ def _hole_to_dict(h: Hole) -> dict:
         inner["derive_fn"] = h.derive_fn
     if h.embedded:
         inner["embedded"] = h.embedded
+    if h.field_assert:
+        inner["field_assert"] = h.field_assert
     if h.count is not None:
         inner["count"] = list(h.count)
     if h.item is not None:
@@ -146,6 +157,7 @@ def _hole_from_dict(d: dict) -> Hole:
         presence=float(h.get("presence", 1.0)),
         derived_from=tuple(h.get("derived_from", ())), derive_fn=h.get("derive_fn"),
         embedded=h.get("embedded"),
+        field_assert=h.get("field_assert"),
         count=tuple(h["count"]) if h.get("count") else None,
         item=Template.from_dict(h["item"]) if h.get("item") else None,
         body=Template.from_dict(h["body"]) if h.get("body") else None,

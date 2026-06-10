@@ -1,5 +1,6 @@
-from types import SimpleNamespace
+import json
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import MagicMock
 
 import pytest
@@ -7,8 +8,8 @@ import pytest
 from webarchiver.site_ai.site_packages import (
     SitePackageError,
     discard_review_package_files,
-    load_extraction_contract,
     load_package_manifest,
+    load_template_contract,
     materialize_site_package,
     promote_site_package_files,
     safe_apex_folder,
@@ -17,170 +18,111 @@ from webarchiver.site_ai.site_packages import (
 )
 
 
-def _generated_spec_payload() -> dict[str, object]:
-    return {
-        "site_profile": {
-            "site_name": "Example",
-            "domains": ["example.com"],
-            "site_type": "article_site",
-            "confidence": 0.9,
-        },
-        "route_spec": {
-            "routes": [
-                {
-                    "name": "article_detail",
-                    "url_patterns": ["/articles/*"],
-                    "page_type": "article_detail",
-                    "extraction_target": "article",
-                }
-            ]
-        },
-        "extraction_spec": {
+_TEMPLATE = {
+    "page_type": "article",
+    "url_patterns": ["/articles/*"],
+    "meta": {
+        "apex_hostname": "example.com",
+        "page_required_selectors": ["main", "article"],
+        "record_schema": {
             "record_type": "article",
-            "fields": [
-                {"name": "source_url", "field_type": "url", "required": True, "description": "Source URL"},
-                {"name": "title", "field_type": "string", "required": True, "description": "Title"},
-                {"name": "body", "field_type": "text", "required": True, "description": "Body"},
-                {"name": "hero_image", "field_type": "url", "required": False, "description": "Hero image"},
-            ],
+            "required_fields": ["source_url", "title", "body"],
+            "optional_fields": ["hero_image"],
             "key_fields": ["source_url"],
-            "selector_artifacts": [
-                {
-                    "field": "body",
-                    "primary_selector": "article .body",
-                    "dom_region": "article",
-                    "selector_fingerprint": "body-fingerprint",
-                    "confidence_threshold": 0.8,
-                }
-            ],
         },
-        "save_policy": {
-            "useful_information": ["title", "full body text", "inline images"],
-            "template_noise": ["ads", "previous/next links"],
-            "evidence_requirements": ["article body selector"],
-            "raw_capture_policy": "structured_only",
-        },
-        "change_plan": {
-            "decision": "generate",
-            "reason": "Generate an apex-level article crawler from repeated structured pages.",
-            "change_type": "initial_site_package",
-            "data_policy": {
-                "store_record_view": True,
-                "store_body": True,
-                "store_artifacts": ["inline images"],
-                "use_global_url_table": True,
-                "use_global_capture_artifact_path": False,
-                "use_custom_tables": False,
-                "custom_tables": [],
-                "url_storage_strategy": "llm_decides",
-            },
-            "migration_policy": {"production_data_action": "none", "recrawl_needed": False},
-            "assert_policy": {"new_asserts": ["route", "record", "render"], "failure_freeze_scope": "apex"},
-            "render_impact": "Render package record_view through the routed numbered script.",
-            "rollback_plan": "Reject candidate or route back to the previous numbered script.",
-        },
-    }
+        "semantic_policy": {"useful_data": ["title", "body"], "noise_even_if_variable": ["ads", "previous/next links"]},
+    },
+    "parts": [
+        "<main><article>",
+        {"hole": {"field": "title", "kind": "var", "content_kind": "atomic", "presence": 1.0,
+                  "field_assert": {"required": True, "allowed_tags": ["h1"]}}},
+        {"hole": {"field": "body", "kind": "var", "content_kind": "rich_html", "presence": 1.0,
+                  "field_assert": {"required": True, "forbidden_ancestors": ["nav", "footer", "aside", ".ad"]}}},
+        "</article></main>",
+    ],
+}
+
+
+def _author(tmp_path) -> dict[str, object]:
+    draft = tmp_path / "draft"
+    draft.mkdir(parents=True, exist_ok=True)
+    (draft / "0.py").write_text("def capture_url(**kwargs):\n    return {'capture_kind': 'get', 'capture_id': 1}\n", encoding="utf-8")
+    (draft / "router.py").write_text("def route_url(url):\n    return ''\n", encoding="utf-8")
+    (draft / "template.json").write_text(json.dumps(_TEMPLATE), encoding="utf-8")
+    return {"scripts": [str(draft / "0.py")], "router": str(draft / "router.py"), "template": str(draft / "template.json")}
+
+
+def _mock_db(script):
+    query = MagicMock()
+    query.filter.return_value.one_or_none.return_value = script
+    db = MagicMock()
+    db.query.return_value = query
+    return db
 
 
 def test_safe_apex_folder_rejects_path_like_values() -> None:
     assert safe_apex_folder("HTTPS://Example.COM:443/path?q=1") == "example.com"
 
 
-def test_materialize_site_package_writes_contract_manifest_and_render_surface(tmp_path) -> None:
-    source = tmp_path / "generated.py"
-    source.write_text("def capture_url(**kwargs):\n    return {'record_view': {}}\n", encoding="utf-8")
-    script = SimpleNamespace(id=42, script_path=str(source))
-    query = MagicMock()
-    query.filter.return_value.one_or_none.return_value = script
-    db = MagicMock()
-    db.query.return_value = query
+def test_materialize_copies_authored_files_and_dissolves_contract_into_template(tmp_path) -> None:
+    authored = _author(tmp_path)
+    script = SimpleNamespace(id=42, script_path=authored["scripts"][0])
+    db = _mock_db(script)
 
     result = materialize_site_package(
         db,
         script_id=42,
-        source_script_path=str(source),
+        scripts=authored["scripts"],
+        router_path=authored["router"],
+        template_path=authored["template"],
         apex_hostname="Example.COM",
         apex_domain_id=7,
-        generated_spec=_generated_spec_payload(),
         root=tmp_path / "site_packages",
     )
 
     package_dir = tmp_path / "site_packages" / "7"
     manifest = load_package_manifest(package_dir)
-    contract = load_extraction_contract(package_dir)
+    contract = load_template_contract(package_dir)
 
     assert result["package_kind"] == "site_ai_apex_package"
     assert result["script_path"] == str(package_dir / "0.py")
     assert script.script_path == result["script_path"]
     assert manifest.apex_hostname == "example.com"
     assert manifest.status == "staging"
-    assert manifest.storage_policy.store_record_view is True
-    assert manifest.storage_policy.store_body is True
-    assert manifest.storage_policy.store_artifacts == ["inline images"]
-    assert manifest.storage_policy.use_global_capture_artifact_path is False
-    assert manifest.review_policy["production_finalize_threshold"] == 10
-    assert manifest.review_policy["production_review_mode"] == "single_finalize_gate"
-    assert manifest.autonomy.allowed_network_hosts == []
+    assert manifest.entrypoints == {"router": "router.py"}
     assert contract.record_schema.record_type == "article"
-    assert contract.routes[0].extractor == "0.py"
-    assert result["route_scripts"] == [
-        {
-            "script_id": 42,
-            "script_path": str(package_dir / "0.py"),
-            "package_relative_path": "0.py",
-        }
-    ]
+    assert contract.html_structure_asserts.page_required_selectors == ["main", "article"]
+    assert contract.html_structure_asserts.field_asserts["body"].forbidden_ancestors == ["nav", "footer", "aside", ".ad"]
     assert contract.semantic_policy.noise_even_if_variable == ["ads", "previous/next links"]
-    assert contract.html_structure_asserts.field_asserts["body"].forbidden_ancestors == [
-        "nav",
-        "footer",
-        "aside",
-        ".ad",
-        ".recommend",
-        ".pagination",
+    assert result["route_scripts"] == [
+        {"script_id": 42, "script_path": str(package_dir / "0.py"), "package_relative_path": "0.py"}
     ]
-    assert "render" not in manifest.entrypoints
     assert (package_dir / "0.py").exists()
-    assert (package_dir / "assertions.py").exists()
+    assert (package_dir / "router.py").exists()
+    assert (package_dir / "contracts" / "template.json").exists()
+    assert not (package_dir / "contracts" / "extraction_contract.json").exists()
+    assert not (package_dir / "assertions.py").exists()
     assert (package_dir / "scripts" / "migrations.py").exists()
-    assert (package_dir / "scripts" / "autonomous_daemon.py").exists()
-    assert (package_dir / "change_plan.json").exists()
-    assert (package_dir / "change_log.jsonl").read_text(encoding="utf-8").strip()
     assert (package_dir / "notes" / "local_notes.md").exists()
     assert (tmp_path / "site_packages" / "global_prompt.md").exists()
     assert (tmp_path / "site_packages" / "global_notes.md").exists()
-    assert db.flush.call_count == 1
 
 
-def test_materialize_site_package_respects_llm_body_storage_decision(tmp_path) -> None:
-    source = tmp_path / "generated.py"
-    source.write_text("VALUE = 1\n", encoding="utf-8")
-    script = SimpleNamespace(id=43, script_path=str(source))
-    query = MagicMock()
-    query.filter.return_value.one_or_none.return_value = script
-    db = MagicMock()
-    db.query.return_value = query
-    spec = _generated_spec_payload()
-    change_plan = spec["change_plan"]
-    assert isinstance(change_plan, dict)
-    data_policy = change_plan["data_policy"]
-    assert isinstance(data_policy, dict)
-    data_policy["store_body"] = False
-    data_policy["store_artifacts"] = []
-
-    materialize_site_package(
-        db,
-        script_id=43,
-        source_script_path=str(source),
-        apex_hostname="example.org",
-        apex_domain_id=8,
-        generated_spec=spec,
-        root=tmp_path / "site_packages",
-    )
-
-    manifest = load_package_manifest(tmp_path / "site_packages" / "8")
-    assert manifest.storage_policy.store_record_view is True
-    assert manifest.storage_policy.store_body is False
+def test_materialize_rejects_missing_authored_script(tmp_path) -> None:
+    authored = _author(tmp_path)
+    script = SimpleNamespace(id=43, script_path=authored["scripts"][0])
+    db = _mock_db(script)
+    with pytest.raises(FileNotFoundError):
+        materialize_site_package(
+            db,
+            script_id=43,
+            scripts=[str(tmp_path / "missing.py")],
+            router_path=authored["router"],
+            template_path=authored["template"],
+            apex_hostname="example.org",
+            apex_domain_id=8,
+            root=tmp_path / "site_packages",
+        )
 
 
 def test_promote_site_package_rejects_symlink_source(monkeypatch, tmp_path) -> None:
@@ -197,21 +139,18 @@ def test_promote_site_package_rejects_symlink_source(monkeypatch, tmp_path) -> N
 
 
 def _materialize_into_staging(tmp_path, *, apex_domain_id: int):
-    source = tmp_path / "generated.py"
-    source.write_text("def capture_url(**kwargs):\n    return {'record_view': {}}\n", encoding="utf-8")
-    script = SimpleNamespace(id=51, script_path=str(source))
-    query = MagicMock()
-    query.filter.return_value.one_or_none.return_value = script
-    db = MagicMock()
-    db.query.return_value = query
+    authored = _author(tmp_path)
+    script = SimpleNamespace(id=51, script_path=authored["scripts"][0])
+    db = _mock_db(script)
     staging_root = staging_packages_root() / "run-xyz"
     result = materialize_site_package(
         db,
         script_id=51,
-        source_script_path=str(source),
+        scripts=authored["scripts"],
+        router_path=authored["router"],
+        template_path=authored["template"],
         apex_hostname="example.com",
         apex_domain_id=apex_domain_id,
-        generated_spec=_generated_spec_payload(),
         root=staging_root,
     )
     return result, staging_root
@@ -225,11 +164,9 @@ def test_staging_root_keeps_production_untouched_and_reject_is_a_true_no_op(tmp_
     production_dir = site_packages_root() / "9"
     assert staged_dir.is_dir()
     assert Path(result["folder_path"]) == staged_dir
-    # Production is never written before human approval.
     assert not production_dir.exists()
     assert not site_packages_root().exists()
 
-    # Reject removes the staged candidate entirely (revert is a true no-op on production).
     package = SimpleNamespace(package_path=str(staged_dir), apex_domain_id=9)
     assert discard_review_package_files(package=package) is True
     assert not staged_dir.exists()
@@ -242,11 +179,40 @@ def test_promote_copies_staging_into_production(tmp_path, monkeypatch) -> None:
     staged_dir = staging_root / "9"
     package = SimpleNamespace(package_path=str(staged_dir), apex_domain_id=9)
     db = MagicMock()
-    db.query.return_value.all.return_value = []  # _rewrite_script_paths_under iterates scripts
+    db.query.return_value.all.return_value = []
 
     target = promote_site_package_files(db, package=package)
 
     assert target == site_packages_root() / "9"
     assert target.is_dir()
     assert (target / "manifest.json").exists()
+    assert (target / "contracts" / "template.json").exists()
     assert package.package_path == str(target)
+
+
+def test_promote_is_append_only_keeps_prior_numbered_scripts(tmp_path, monkeypatch) -> None:
+    monkeypatch.setattr("webarchiver.site_ai.site_packages.get_script_root", lambda: tmp_path / "scripts_root")
+    # First version (0.py) -> staging -> production.
+    _r1, staging1 = _materialize_into_staging(tmp_path, apex_domain_id=9)
+    promote_site_package_files(MagicMock(**{"query.return_value.all.return_value": []}), package=SimpleNamespace(package_path=str(staging1 / "9"), apex_domain_id=9))
+    production = site_packages_root() / "9"
+    assert (production / "0.py").exists()
+
+    # A "change" is a NEW numbered script + a re-pointed router authored into a fresh staging area.
+    draft2 = tmp_path / "draft2"
+    draft2.mkdir(parents=True, exist_ok=True)
+    (draft2 / "1.py").write_text("def capture_url(**kwargs):\n    return {'capture_kind': 'get', 'capture_id': 2}\n", encoding="utf-8")
+    (draft2 / "router.py").write_text("def route_url(url):\n    return ''  # now points at 1.py\n", encoding="utf-8")
+    (draft2 / "template.json").write_text(json.dumps(_TEMPLATE), encoding="utf-8")
+    script2 = SimpleNamespace(id=52, script_path=str(draft2 / "1.py"))
+    staging2 = staging_packages_root() / "run-2"
+    materialize_site_package(
+        _mock_db(script2), script_id=52, scripts=[str(draft2 / "1.py")], router_path=str(draft2 / "router.py"),
+        template_path=str(draft2 / "template.json"), apex_hostname="example.com", apex_domain_id=9, root=staging2,
+    )
+    promote_site_package_files(MagicMock(**{"query.return_value.all.return_value": []}), package=SimpleNamespace(package_path=str(staging2 / "9"), apex_domain_id=9))
+
+    # Append-only: both numbered scripts survive in production; router is overwritten (re-pointed).
+    assert (production / "0.py").exists()
+    assert (production / "1.py").exists()
+    assert "points at 1.py" in (production / "router.py").read_text(encoding="utf-8")

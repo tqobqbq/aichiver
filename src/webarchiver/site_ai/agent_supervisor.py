@@ -85,19 +85,18 @@ class SiteAiAgentSupervisor:
     def lease(self) -> Lease | None:
         return self._lease
 
-    def select(self, *, evidence: dict[str, object], prompt: str) -> ControlEnvelope:
+    def select(self, *, prompt: str, context: dict[str, object] | None = None) -> ControlEnvelope:
         self.run.ensure_dirs()
-        evidence_path = self.run.write_input("evidence.json", json.dumps(evidence, ensure_ascii=False))
         self.run.write_input("control_schema.json", json.dumps(control_envelope_schema(), ensure_ascii=False))
-        select_prompt = f"{prompt}\n\nRead-only evidence for this apex is at: {evidence_path}"
-        self.run.write_input("prompt.md", select_prompt)
-        result = self._turn(
-            phase="select",
-            sandbox="read-only",
-            cwd=self.repo_root,
-            prompt=select_prompt,
-            add_dirs=[str(self._evidence_dir())],
+        select_prompt = (
+            f"{prompt}\n\nApex: {self.apex_hostname} (apex_id={self.apex_domain_id}). "
+            "Use the webarchiver MCP tools (list_tools -> describe_tool -> call_tool) to explore this apex's "
+            "URLs, captures, artifacts, and induced page template before deciding — there is no pre-baked evidence file."
         )
+        if context:
+            select_prompt += f"\n\nContext (JSON): {json.dumps(context, ensure_ascii=False)}"
+        self.run.write_input("prompt.md", select_prompt)
+        result = self._turn(phase="select", sandbox="read-only", cwd=self.repo_root, prompt=select_prompt)
         if result.envelope.phase != "select":
             raise SupervisorStateError("select turn must return a select-phase envelope")
         return result.envelope
@@ -133,9 +132,9 @@ class SiteAiAgentSupervisor:
 
     def write(self, *, prompt: str) -> ControlEnvelope:
         lease = self._require_active("write")
-        # No add_dirs on the write turn: under workspace-write/acceptEdits an --add-dir is
-        # WRITABLE, so granting the evidence/input dir here would break the read-only-evidence
-        # invariant. The agent read evidence on the (read-only) select turn; resume preserves it.
+        # No add_dirs on the write turn: under workspace-write/acceptEdits an --add-dir is WRITABLE,
+        # which must never widen the agent's scope beyond its draft. Read-only queries go through the
+        # MCP tools; resume preserves the select-phase context.
         result = self._turn(
             phase="write",
             sandbox="workspace-write",
@@ -146,16 +145,13 @@ class SiteAiAgentSupervisor:
         self.run.assert_draft_within_limit(lease.folder_key, self.max_draft_bytes)
         return result.envelope
 
-    def _evidence_dir(self) -> Path:
-        return self.run.root / "input"
-
     def _handoff(self, lease: Lease) -> str:
         """Compact resume handoff: the new writable scope + current lease (§4.2/§9.2)."""
         return (
             "HANDOFF — your ONLY writable scope is this draft folder: "
             f"{lease.draft_root}\n"
             f"Lease: folder_key={lease.folder_key}, apex={lease.apex_hostname} (#{lease.apex_domain_id}), "
-            f"state={lease.state.value}. Read-only evidence remains at {self._evidence_dir() / 'evidence.json'}."
+            f"state={lease.state.value}. Use the webarchiver MCP tools for any further read-only queries."
         )
 
     def switch(self, envelope: ControlEnvelope) -> Lease:
@@ -198,6 +194,16 @@ class SiteAiAgentSupervisor:
         self._audit("discard", lease)
         return lease
 
+    def _mcp_env(self) -> dict[str, str]:
+        """Per-run env for the agent's MCP tool server (apex scope + the low-privilege DB DSN)."""
+        from webarchiver.ai.cli_runtime import site_ai_agent_env
+
+        return {
+            "WEBARCHIVER_SITE_AI_MCP_APEX_ID": str(self.apex_domain_id),
+            "WEBARCHIVER_SITE_AI_MCP_APEX_HOSTNAME": self.apex_hostname,
+            "WEBARCHIVER_DATABASE_URL": site_ai_agent_env().get("WEBARCHIVER_DATABASE_URL", ""),
+        }
+
     def _turn(self, *, phase: str, sandbox: str, cwd: Path, prompt: str, resume: bool = False, add_dirs: list[str] | None = None) -> AgentTurnResult:
         result = self._agent_turn(
             phase=phase,
@@ -207,6 +213,7 @@ class SiteAiAgentSupervisor:
             prompt=prompt,
             output_schema=control_envelope_schema(),
             add_dirs=add_dirs,
+            mcp_env=self._mcp_env(),
         )
         if result.session_id:
             self._session_id = result.session_id
@@ -313,9 +320,9 @@ def _repick_prompt(select_prompt: str, reason: str) -> str:
 def drive_agent_session(
     supervisor: SiteAiAgentSupervisor,
     *,
-    evidence: dict[str, object],
     select_prompt: str,
     write_prompt: str,
+    context: dict[str, object] | None = None,
     max_switches: int = 3,
     max_repicks: int = 2,
 ) -> SessionOutcome:
@@ -328,7 +335,7 @@ def drive_agent_session(
     finished draft + lease are returned for the program's diff/trial/human-review
     gate; nothing is promoted here.
     """
-    envelope = supervisor.select(evidence=evidence, prompt=select_prompt)
+    envelope = supervisor.select(prompt=select_prompt, context=context)
     repicks = 0
     while True:
         if envelope.action == "no_write":
@@ -342,7 +349,7 @@ def drive_agent_session(
             if repicks >= max_repicks:
                 raise
             repicks += 1
-            envelope = supervisor.select(evidence=evidence, prompt=_repick_prompt(select_prompt, str(exc)))
+            envelope = supervisor.select(prompt=_repick_prompt(select_prompt, str(exc)), context=context)
 
     switches = 0
     while True:

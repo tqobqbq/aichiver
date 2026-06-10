@@ -56,7 +56,7 @@ def test_claude_agent_turn_write_resumes_session(monkeypatch, tmp_path) -> None:
     monkeypatch.setattr(
         agent_claude,
         "run_process_tree",
-        _fake_claude_run(captured, {"phase": "write", "action": "finish", "reason": "done"}),
+        _fake_claude_run(captured, {"phase": "write", "action": "finish", "reason": "done", "artifacts": {"scripts": ["0.py"], "router": "router.py", "template": "template.json"}}),
     )
 
     result = claude_agent_turn(
@@ -83,7 +83,7 @@ def test_claude_agent_turn_falls_back_to_fresh_when_resume_errors(monkeypatch, t
             stdout = json.dumps({"type": "result", "is_error": True, "result": "boom", "session_id": "s"})
         else:
             stdout = json.dumps(
-                {"type": "result", "is_error": False, "result": {"phase": "write", "action": "finish", "reason": "fresh"}, "session_id": "s2"}
+                {"type": "result", "is_error": False, "result": {"phase": "write", "action": "finish", "reason": "fresh", "artifacts": {"scripts": ["0.py"], "router": "router.py", "template": "template.json"}}, "session_id": "s2"}
             )
         return SimpleNamespace(returncode=0, stdout=stdout, stderr="resume unsupported")
 

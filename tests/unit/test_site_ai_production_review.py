@@ -59,7 +59,7 @@ def test_llm_production_review_opens_human_finalize_gate_without_mutating_files(
         checkpoint = run_due_production_review(
             db,
             package=package,
-            provider_factory=lambda: _Provider(
+            review_runner=_Provider(
                 {
                     "decision": "update_notes",
                     "reason": "capture a stable selector note",
@@ -92,7 +92,7 @@ class _Provider:
         self.decision = decision
         self.summary: dict[str, object] | None = None
 
-    def review_site_ai_production(self, *, summary: dict[str, object]) -> dict[str, object]:
+    def __call__(self, *, summary: dict[str, object]) -> dict[str, object]:
         self.summary = summary
         assert summary["raw_html_included"] is False
         assert "notes" in summary

@@ -1,6 +1,5 @@
 import json
 
-from webarchiver.site_ai.site_packages import _persist_render_template
 from webarchiver.site_ai.template_tree import extract, induce, render
 from webarchiver.site_ai.template_tree.model import Template
 from webarchiver.site_ai.template_tree.tool import compile_template_artifact, render_from_artifact
@@ -27,18 +26,6 @@ def test_compile_artifact_and_render_from_artifact_round_trip():
     page = '<html><body><main><h1>Item 9</h1><p class="price">$19.00</p></main></body></html>'
     rec = extract(induce(samples)[0], page)
     assert render_from_artifact(artifact, rec) == page   # stored template renders the page back
-
-
-def test_persist_render_template_writes_contract(tmp_path):
-    structure = {"status": "ok", "templates": [{"template": compile_template_artifact(_samples())}]}
-    _persist_render_template(tmp_path, structure)
-    artifact = json.loads((tmp_path / "contracts" / "template.json").read_text())
-    assert artifact["parts"]
-
-
-def test_persist_render_template_noop_without_artifact(tmp_path):
-    _persist_render_template(tmp_path, {"status": "ok", "templates": [{"fields": []}]})
-    assert not (tmp_path / "contracts" / "template.json").exists()
 
 
 def test_site_script_loads_wrapper_template_with_fallback(tmp_path):

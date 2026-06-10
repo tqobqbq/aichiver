@@ -3,12 +3,12 @@ from pydantic import ValidationError
 
 from webarchiver.site_ai.contracts import (
     ChangePlan,
-    ContractRoute,
-    ExtractionContract,
     RecordSchemaContract,
     SemanticPolicyContract,
     SiteAiPackageManifest,
     StoragePolicy,
+    TemplateContract,
+    TemplateContractMeta,
 )
 from webarchiver.site_ai.runtime_assertions import (
     SiteAiAssertionError,
@@ -18,18 +18,9 @@ from webarchiver.site_ai.runtime_assertions import (
 )
 
 
-def _contract() -> ExtractionContract:
-    return ExtractionContract(
+def _contract() -> TemplateContract:
+    meta = TemplateContractMeta(
         apex_hostname="example.com",
-        routes=[
-            ContractRoute(
-                name="article",
-                url_patterns=["/articles/*"],
-                page_shape="article_detail",
-                extractor="scripts/article.py",
-                renderer="templates/article.html",
-            )
-        ],
         record_schema=RecordSchemaContract(
             record_type="article",
             required_fields=["source_url", "title", "body"],
@@ -41,6 +32,7 @@ def _contract() -> ExtractionContract:
             noise_even_if_variable=["ads", "previous/next links", "recommendations"],
         ),
     )
+    return TemplateContract(meta=meta)
 
 
 def test_site_ai_manifest_declares_package_freedom() -> None:
@@ -58,7 +50,7 @@ def test_site_ai_manifest_declares_package_freedom() -> None:
 
     assert manifest.apex_hostname == "example.com"
     assert manifest.package_kind == "site_ai_apex_package"
-    assert manifest.entrypoints == {"router": "router.py", "assertions": "assertions.py"}
+    assert manifest.entrypoints == {"router": "router.py"}
     assert manifest.storage_policy.use_custom_tables is True
     assert manifest.storage_policy.use_global_url_table is False
 

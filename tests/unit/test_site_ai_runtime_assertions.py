@@ -3,12 +3,11 @@ from __future__ import annotations
 import pytest
 
 from webarchiver.site_ai.contracts import (
-    ContractRoute,
-    ExtractionContract,
     FieldSourceAssert,
-    HtmlStructureAsserts,
     RecordSchemaContract,
     SemanticPolicyContract,
+    TemplateContract,
+    TemplateContractMeta,
 )
 from webarchiver.site_ai.runtime_assertions import SiteAiAssertionError, assert_html_structure
 
@@ -46,10 +45,10 @@ def test_html_structure_assert_rejects_high_link_density() -> None:
         )
 
 
-def _contract(field_assert: FieldSourceAssert) -> ExtractionContract:
-    return ExtractionContract(
-        routes=[ContractRoute(name="article", url_patterns=["*"], page_shape="article", extractor="scripts/crawler.py", renderer="templates/record.html")],
+def _contract(field_assert: FieldSourceAssert) -> TemplateContract:
+    meta = TemplateContractMeta(
+        page_required_selectors=["main"],
         record_schema=RecordSchemaContract(record_type="article", required_fields=["source_url", "body"], key_fields=["source_url"]),
         semantic_policy=SemanticPolicyContract(useful_data=["body"]),
-        html_structure_asserts=HtmlStructureAsserts(page_required_selectors=["main"], field_asserts={"body": field_assert}),
     )
+    return TemplateContract(meta=meta, field_asserts={"body": field_assert.model_dump()})

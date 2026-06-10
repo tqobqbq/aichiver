@@ -76,7 +76,6 @@ class SiteAiPackageManifest(BaseModel):
     entrypoints: dict[str, str] = Field(
         default_factory=lambda: {
             "router": "router.py",
-            "assertions": "assertions.py",
         }
     )
     capabilities: list[str] = Field(
@@ -117,38 +116,11 @@ class SiteAiPackageManifest(BaseModel):
 
     @model_validator(mode="after")
     def validate_entrypoints(self) -> "SiteAiPackageManifest":
-        for key in ("router", "assertions"):
-            if not _non_empty(self.entrypoints.get(key)):
-                raise ValueError(f"entrypoints.{key} is required")
+        if not _non_empty(self.entrypoints.get("router")):
+            raise ValueError("entrypoints.router is required")
         if self.manifest_version != 1:
             raise ValueError("manifest_version must be 1")
         return self
-
-
-class ContractRoute(BaseModel):
-    model_config = ConfigDict(extra="forbid")
-
-    name: str
-    url_patterns: list[str] = Field(default_factory=list)
-    page_shape: str
-    extractor: str
-    renderer: str
-    required_selectors: list[str] = Field(default_factory=list)
-
-    @field_validator("name", "page_shape", "extractor", "renderer")
-    @classmethod
-    def _strip_required_text(cls, value: str) -> str:
-        return _required_text(value)
-
-    @field_validator("url_patterns")
-    @classmethod
-    def _normalize_patterns(cls, value: list[str]) -> list[str]:
-        return _dedupe_non_empty(value)
-
-    @field_validator("required_selectors")
-    @classmethod
-    def _normalize_required_selectors(cls, value: list[str]) -> list[str]:
-        return _dedupe_non_empty(value)
 
 
 class RecordSchemaContract(BaseModel):
@@ -268,30 +240,72 @@ class FailurePolicy(BaseModel):
     on_render_assert_fail: Literal["freeze_apex_and_request_llm_rewrite", "hold_for_human"] = "freeze_apex_and_request_llm_rewrite"
 
 
-class ExtractionContract(BaseModel):
+class TemplateContractMeta(BaseModel):
+    """The dissolved extraction contract carried inside a Template's ``meta`` block."""
+
     model_config = ConfigDict(extra="forbid")
 
-    contract_version: Literal["extraction-contract-v1"] = "extraction-contract-v1"
+    contract_version: Literal["site-ai-template-v1"] = "site-ai-template-v1"
     apex_hostname: str | None = None
-    routes: list[ContractRoute]
+    page_required_selectors: list[str] = Field(default_factory=list)
     record_schema: RecordSchemaContract
     record_identity: RecordIdentityContract = Field(default_factory=RecordIdentityContract)
     semantic_policy: SemanticPolicyContract
-    html_structure_asserts: HtmlStructureAsserts = Field(default_factory=HtmlStructureAsserts)
     record_asserts: RecordAsserts = Field(default_factory=RecordAsserts)
     failure_policy: FailurePolicy = Field(default_factory=FailurePolicy)
 
-    @model_validator(mode="after")
-    def validate_routes(self) -> "ExtractionContract":
-        if not self.routes:
-            raise ValueError("routes must not be empty")
-        route_names = [route.name for route in self.routes]
-        if len(set(route_names)) != len(route_names):
-            raise ValueError("route names must be unique")
-        for field_name in self.html_structure_asserts.field_asserts:
-            if field_name not in {*self.record_schema.required_fields, *self.record_schema.optional_fields}:
-                raise ValueError(f"html_structure_asserts.field_asserts references unknown field: {field_name}")
-        return self
+    @field_validator("page_required_selectors")
+    @classmethod
+    def _normalize_selectors(cls, value: list[str]) -> list[str]:
+        return _dedupe_non_empty(value)
+
+
+class TemplateContract:
+    """Runtime read-view bridging a Template's ``meta`` + per-hole asserts to the assert interface.
+
+    Routes are NOT part of the contract anymore — ``router.py`` owns routing. Page-shape and
+    field asserts live in the template (meta + per-hole ``field_assert``), so this is the single
+    source the runtime asserts read.
+    """
+
+    def __init__(self, *, meta: TemplateContractMeta, field_asserts: dict[str, dict] | None = None) -> None:
+        self.meta = meta
+        self._field_asserts = field_asserts or {}
+
+    @classmethod
+    def from_template(cls, template) -> "TemplateContract":
+        return cls(meta=TemplateContractMeta.model_validate(template.meta), field_asserts=template.field_asserts)
+
+    @property
+    def apex_hostname(self) -> str | None:
+        return self.meta.apex_hostname
+
+    @property
+    def record_schema(self) -> RecordSchemaContract:
+        return self.meta.record_schema
+
+    @property
+    def record_identity(self) -> RecordIdentityContract:
+        return self.meta.record_identity
+
+    @property
+    def semantic_policy(self) -> SemanticPolicyContract:
+        return self.meta.semantic_policy
+
+    @property
+    def record_asserts(self) -> RecordAsserts:
+        return self.meta.record_asserts
+
+    @property
+    def failure_policy(self) -> FailurePolicy:
+        return self.meta.failure_policy
+
+    @property
+    def html_structure_asserts(self) -> HtmlStructureAsserts:
+        return HtmlStructureAsserts(
+            page_required_selectors=self.meta.page_required_selectors,
+            field_asserts={field: FieldSourceAssert.model_validate(spec) for field, spec in self._field_asserts.items()},
+        )
 
 
 class MigrationPolicy(BaseModel):

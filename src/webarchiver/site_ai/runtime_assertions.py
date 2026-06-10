@@ -5,7 +5,7 @@ from typing import Any
 
 from webarchiver.parsing.html import parse_html
 
-from webarchiver.site_ai.contracts import ExtractionContract, RenderResult
+from webarchiver.site_ai.contracts import RenderResult, TemplateContract
 
 
 class SiteAiAssertionError(AssertionError):
@@ -38,20 +38,13 @@ def freeze_decision_for_failure(exc: Exception) -> dict[str, object]:
     }
 
 
-def assert_known_route(url: str, route_name: str | None, contract: ExtractionContract) -> None:
-    if not route_name:
-        raise UnknownRoute(url, evidence={"known_routes": [route.name for route in contract.routes]})
-    if route_name not in {route.name for route in contract.routes}:
-        raise UnknownRoute(
-            url,
-            evidence={
-                "selected_route": route_name,
-                "known_routes": [route.name for route in contract.routes],
-            },
-        )
+def assert_route_resolved(url: str, routed_path: str | None) -> None:
+    """The package router (``router.py`` ``route_url``) owns routing; an empty result is unknown."""
+    if not routed_path or not str(routed_path).strip():
+        raise UnknownRoute(url)
 
 
-def assert_record_view(record: dict[str, Any], contract: ExtractionContract) -> None:
+def assert_record_view(record: dict[str, Any], contract: TemplateContract) -> None:
     missing = [field for field in contract.record_schema.required_fields if _is_empty(record.get(field))]
     if missing:
         raise SiteAiAssertionError(
@@ -100,7 +93,7 @@ def assert_record_view(record: dict[str, Any], contract: ExtractionContract) -> 
 
 def assert_artifact_refs(
     record: dict[str, Any],
-    contract: ExtractionContract,
+    contract: TemplateContract,
     *,
     artifact_exists: Callable[[object], bool],
 ) -> None:
@@ -119,7 +112,7 @@ def assert_artifact_refs(
         )
 
 
-def assert_html_structure(html: str, record: dict[str, Any], contract: ExtractionContract) -> None:
+def assert_html_structure(html: str, record: dict[str, Any], contract: TemplateContract) -> None:
     tree = parse_html(html)
     missing_selectors = [
         selector
@@ -202,7 +195,7 @@ def assert_html_structure(html: str, record: dict[str, Any], contract: Extractio
             )
 
 
-def assert_render_result(result: object, contract: ExtractionContract | None = None) -> RenderResult:
+def assert_render_result(result: object, contract: TemplateContract | None = None) -> RenderResult:
     render = RenderResult.model_validate(result)
     if contract is None:
         return render
@@ -216,7 +209,7 @@ def assert_render_result(result: object, contract: ExtractionContract | None = N
     return render
 
 
-def assert_render_contains_record(result: object, record: dict[str, Any], contract: ExtractionContract) -> RenderResult:
+def assert_render_contains_record(result: object, record: dict[str, Any], contract: TemplateContract) -> RenderResult:
     render = assert_render_result(result, contract)
     missing_values: list[str] = []
     for field in contract.record_asserts.render_must_include:

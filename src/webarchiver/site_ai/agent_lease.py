@@ -66,6 +66,16 @@ class FolderRequest(BaseModel):
         return self
 
 
+class FinishArtifacts(BaseModel):
+    """The files the agent authored in its draft and is handing off on ``finish``."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    scripts: list[str] = Field(min_length=1)  # numbered .py files, primary (0.py) first
+    router: str  # router.py defining route_url(url) -> absolute path of the chosen <n>.py
+    template: str  # template.json — the renderable template + dissolved extraction contract (meta)
+
+
 class ControlEnvelope(BaseModel):
     """The agent's per-turn control request (its schema-constrained final message)."""
 
@@ -76,8 +86,7 @@ class ControlEnvelope(BaseModel):
     reason: str
     folder: FolderRequest | None = None
     switch_target: FolderRequest | None = None
-    generated_spec_path: str | None = None
-    migration_preview_path: str | None = None
+    artifacts: FinishArtifacts | None = None
     draft_summary: str | None = None
     risks: list[str] = Field(default_factory=list)
 
@@ -87,6 +96,8 @@ class ControlEnvelope(BaseModel):
             raise ValueError("request_folder requires a folder")
         if self.action == "request_switch" and self.switch_target is None:
             raise ValueError("request_switch requires a switch_target")
+        if self.action == "finish" and self.artifacts is None:
+            raise ValueError("finish requires artifacts")
         return self
 
 

@@ -46,6 +46,7 @@ def claude_agent_turn(
     output_schema: dict[str, Any],
     model: str | None = None,
     add_dirs: list[str] | None = None,
+    mcp_env: dict[str, str] | None = None,
     timeout: float | None = None,
 ) -> AgentTurnResult:
     _ = phase  # informational; permission mode + cwd already encode the phase
@@ -55,12 +56,28 @@ def claude_agent_turn(
     with tempfile.TemporaryDirectory(prefix="wa-siteai-claude-") as tmp:
         schema_path = Path(tmp) / "control_schema.json"
         schema_path.write_text(json.dumps(output_schema, ensure_ascii=False), encoding="utf-8")
+        mcp_config_path: str | None = None
+        allowed_tools: list[str] | None = None
+        if mcp_env:
+            import sys
+
+            mcp_path = Path(tmp) / "mcp.json"
+            mcp_path.write_text(
+                json.dumps({"mcpServers": {"webarchiver": {
+                    "command": sys.executable, "args": ["-m", "webarchiver.site_ai.mcp_server"], "env": mcp_env,
+                }}}),
+                encoding="utf-8",
+            )
+            mcp_config_path = str(mcp_path)
+            allowed_tools = [f"mcp__webarchiver__{tool}" for tool in ("list_tools", "describe_tool", "call_tool")]
         argv = build_claude_argv(
             schema_path=str(schema_path),
             permission_mode=permission_mode,
             add_dirs=add_dirs,
             model=effective_model,
             resume_session=resume_session,
+            mcp_config_path=mcp_config_path,
+            allowed_tools=allowed_tools,
         )
         proc = run_process_tree(argv, input=prompt, timeout=effective_timeout, env=site_ai_agent_env(), cwd=str(cwd))
         result_json, session_id = parse_claude_result(proc.stdout)
@@ -71,6 +88,8 @@ def claude_agent_turn(
                 add_dirs=add_dirs,
                 model=effective_model,
                 resume_session=None,
+                mcp_config_path=mcp_config_path,
+                allowed_tools=allowed_tools,
             )
             proc = run_process_tree(fresh_argv, input=prompt, timeout=effective_timeout, env=site_ai_agent_env(), cwd=str(cwd))
             result_json, session_id = parse_claude_result(proc.stdout)

@@ -25,13 +25,8 @@ def test_frontier_runner_factory_builds_runtime_frontier_runner() -> None:
     assert isinstance(runtime._frontier_runner_from_env(), runtime.FrontierRunner)
 
 
-def test_generated_scripts_route_shares_api_runtime_workflow() -> None:
-    assert routes_generated_scripts.workflow is runtime.generated_script_workflow
+def test_generated_scripts_route_shares_api_runtime_file_service() -> None:
     assert routes_generated_scripts.file_service is runtime.generated_script_file_service
-
-
-def test_generated_script_workflow_shares_api_runtime_archive_service() -> None:
-    assert runtime.generated_script_workflow.archive_service is runtime.archive_service
 
 
 def test_search_route_shares_api_runtime_search_service() -> None:

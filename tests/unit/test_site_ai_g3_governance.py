@@ -16,9 +16,6 @@ from webarchiver.db.session import Base
 from webarchiver.site_ai.policy import ApexGenerationSignal
 from webarchiver.site_ai.service import SiteAiCrawlerGenerationService
 from webarchiver.site_ai.contracts import (
-    ContractRoute,
-    ExtractionContract,
-    HtmlStructureAsserts,
     RecordAsserts,
     RecordSchemaContract,
     SemanticPolicyContract,
@@ -37,9 +34,34 @@ from webarchiver.site_ai.runtime_assertions import SiteAiAssertionError
 
 
 class _ProductionReviewProvider:
-    def review_site_ai_production(self, *, summary: dict[str, object]) -> dict[str, object]:
+    def __call__(self, *, summary: dict[str, object]) -> dict[str, object]:
         assert summary["raw_html_included"] is False
         return {"decision": "continue", "reason": "stable enough for final human review", "note": "ok"}
+
+
+def _agent_fn(result: dict[str, object], draft_root):
+    """Fake run_agent_generation: the agent authors 0.py + router.py + template.json into its draft."""
+    draft = Path(draft_root)
+    draft.mkdir(parents=True, exist_ok=True)
+
+    def fn(*args, **kwargs):
+        if result.get("status") == "refused":
+            return {"status": "refused", "generated_spec": result.get("generated_spec"), "refusal": result.get("refusal")}
+        src = Path(str(result["script_path"]))
+        zero = draft / "0.py"
+        zero.write_text(src.read_text(encoding="utf-8") if src.exists() else "def capture_url(**kwargs):\n    return {'capture_kind':'get','capture_id':1}\n", encoding="utf-8")
+        (draft / "router.py").write_text(
+            "from pathlib import Path\n\ndef route_url(url):\n    return str(Path(__file__).resolve().parent / '0.py')\n", encoding="utf-8")
+        (draft / "template.json").write_text(json.dumps(_template_dict()), encoding="utf-8")
+        return {
+            "status": "agent_authored",
+            "script_id": result["script_id"],
+            "script_path": str(zero),
+            "authored": {"scripts": [str(zero)], "router": str(draft / "router.py"), "template": str(draft / "template.json")},
+            "lease": {"folder_key": "new", "draft_root": str(draft)},
+        }
+
+    return fn
 
 
 @pytest.fixture
@@ -93,7 +115,7 @@ def test_generation_materializes_staging_package_without_production_route(db, tm
         }
     )
     monkeypatch.setattr("webarchiver.site_ai.site_packages.get_script_root", lambda: tmp_path / "scripts_root")
-    service = SiteAiCrawlerGenerationService(workflow_factory=lambda: workflow, agent_backend=lambda: False)
+    service = SiteAiCrawlerGenerationService(agent_generation_fn=_agent_fn(workflow.create_and_optionally_trial(), tmp_path / "draft"))
     service._build_samples = lambda *args, **kwargs: [{"url": "https://example.com/a"}]  # type: ignore[method-assign]
     signal = ApexGenerationSignal(True, "successful_html_url_threshold", "successful_html_url_threshold", 10, 10, 0, 0)
 
@@ -124,7 +146,7 @@ def test_generation_refusal_records_refused_site_ai_package(db, tmp_path, monkey
     )
     monkeypatch.setattr("webarchiver.site_ai.site_packages.get_script_root", lambda: tmp_path / "scripts_root")
     monkeypatch.setattr("webarchiver.site_ai.review_assets.get_script_root", lambda: tmp_path / "scripts_root")
-    service = SiteAiCrawlerGenerationService(workflow_factory=lambda: workflow, agent_backend=lambda: False)
+    service = SiteAiCrawlerGenerationService(agent_generation_fn=_agent_fn(workflow.create_and_optionally_trial(), tmp_path / "draft"))
     service._build_samples = lambda *args, **kwargs: [{"url": "https://example.com/a"}]  # type: ignore[method-assign]
     signal = ApexGenerationSignal(True, "successful_html_url_threshold", "successful_html_url_threshold", 10, 10, 0, 0)
 
@@ -261,7 +283,7 @@ def test_human_finalize_decision_is_terminal(db, tmp_path) -> None:
     for index in range(PRODUCTION_FINALIZE_THRESHOLD):
         service.execute_url(db, f"https://example.com/production-{index}")
 
-    run_due_production_review(db, package=package, provider_factory=lambda: _ProductionReviewProvider())
+    run_due_production_review(db, package=package, review_runner=_ProductionReviewProvider())
     record_production_review_decision(db, package_id=package.id, decision="finalize", reviewer="human")
 
     db.refresh(package)
@@ -286,7 +308,7 @@ def test_update_notes_after_review_does_not_rearm_auto_review(db, tmp_path) -> N
     for index in range(PRODUCTION_FINALIZE_THRESHOLD):
         service.execute_url(db, f"https://example.com/production-{index}")
 
-    run_due_production_review(db, package=package, provider_factory=lambda: _ProductionReviewProvider())
+    run_due_production_review(db, package=package, review_runner=_ProductionReviewProvider())
     db.refresh(package)
     assert package.review_checkpoint_json["action"] == "human_finalize_due"
 
@@ -366,7 +388,7 @@ def test_rewrite_frozen_package_materializes_new_staging_candidate(db, tmp_path,
         "generated_spec": _generated_spec_payload(decision="rewrite"),
     }
     monkeypatch.setattr("webarchiver.site_ai.site_packages.get_script_root", lambda: tmp_path / "scripts_root")
-    service = SiteAiCrawlerGenerationService(workflow_factory=lambda: workflow, agent_backend=lambda: False)
+    service = SiteAiCrawlerGenerationService(agent_generation_fn=_agent_fn(workflow.create_and_optionally_trial(), tmp_path / "draft"))
     service._build_samples = lambda *args, **kwargs: [{"url": "https://example.com/a"}]  # type: ignore[method-assign]
 
     result = service.rewrite_frozen_package(db, package_id=package.id, instruction="skip recommendations")
@@ -377,7 +399,6 @@ def test_rewrite_frozen_package_materializes_new_staging_candidate(db, tmp_path,
     assert result["status"] == "staging"
     assert package.status == "refused"
     assert new_package.status == "staging"
-    assert new_package.change_plan_json["decision"] == "rewrite"
     assert apex.status == "active"
 
 
@@ -411,14 +432,13 @@ def test_staging_assert_failure_freezes_apex_and_clears_staging(db, tmp_path) ->
 
 def test_unknown_route_fails_platform_route_assert(db, tmp_path) -> None:
     package, _script, _router_path, crawler_path = _create_site_ai_package(db, tmp_path)
-    contract = _contract(url_patterns=["/articles/*"])
-    Path(package.package_path, "contracts", "extraction_contract.json").write_text(
-        json.dumps(contract.model_dump(mode="json"), sort_keys=True),
-        encoding="utf-8",
-    )
-    package.contract_json = contract.model_dump(mode="json")
-    db.commit()
-    service = _service_for_package(crawler_path)
+
+    def load_module(path: str):
+        if path.endswith("router.py"):
+            return SimpleNamespace(route_url=lambda _url: "")  # the router rejects the URL -> unknown route
+        return SimpleNamespace(capture_url=lambda **_kw: {}, __file__=str(crawler_path))
+
+    service = ScriptExecutionService(load_script_module_fn=load_module, production_review_runner=lambda _db, _package: None)
 
     with pytest.raises(TrialExecutionError) as exc:
         service.execute_url(db, "https://example.com/other")
@@ -496,7 +516,7 @@ def test_failure_evidence_is_temporary_and_cleared_after_rewrite(db, tmp_path, m
         }
     )
     monkeypatch.setattr("webarchiver.site_ai.site_packages.get_script_root", lambda: tmp_path / "scripts_root")
-    rewrite_service = SiteAiCrawlerGenerationService(workflow_factory=lambda: workflow, agent_backend=lambda: False)
+    rewrite_service = SiteAiCrawlerGenerationService(agent_generation_fn=_agent_fn(workflow.create_and_optionally_trial(), tmp_path / "draft"))
     rewrite_service._build_samples = lambda *args, **kwargs: [{"url": "https://example.com/a"}]  # type: ignore[method-assign]
 
     rewrite_service.rewrite_frozen_package(db, package_id=package.id, instruction="fix body selector")
@@ -578,12 +598,8 @@ def _create_site_ai_package(db, tmp_path: Path) -> tuple[SiteAiPackage, CrawlerS
         script_id=None,
         package_version="test-v1",
     )
-    contract = _contract()
     (package_dir / "manifest.json").write_text(json.dumps(manifest.model_dump(mode="json"), sort_keys=True), encoding="utf-8")
-    (package_dir / "contracts" / "extraction_contract.json").write_text(
-        json.dumps(contract.model_dump(mode="json"), sort_keys=True),
-        encoding="utf-8",
-    )
+    (package_dir / "contracts" / "template.json").write_text(json.dumps(_template_dict(), sort_keys=True), encoding="utf-8")
     script = CrawlerScript(script_path=str(crawler_path), status=ScriptStatus.TRIAL, is_active=False)
     db.add(script)
     db.flush()
@@ -596,7 +612,7 @@ def _create_site_ai_package(db, tmp_path: Path) -> tuple[SiteAiPackage, CrawlerS
         status="staging",
         staging_run_id="staging-test",
         manifest_json=manifest.model_dump(mode="json"),
-        contract_json=contract.model_dump(mode="json"),
+        contract_json=_template_meta(),
         change_plan_json={"decision": "generate", "reason": "test"},
     )
     db.add(package)
@@ -682,20 +698,31 @@ def _git(root: Path, *args: str) -> None:
     subprocess.run(["git", "-C", str(root), *args], check=True, capture_output=True, text=True)
 
 
-def _contract(*, url_patterns: list[str] | None = None) -> ExtractionContract:
-    return ExtractionContract(
-        routes=[ContractRoute(name="article", url_patterns=url_patterns or ["*"], page_shape="article", extractor="0.py", renderer="templates/record.html")],
-        record_schema=RecordSchemaContract(record_type="article", required_fields=["source_url", "title", "body"], key_fields=["source_url"]),
-        semantic_policy=SemanticPolicyContract(useful_data=["full body text"]),
-        html_structure_asserts=HtmlStructureAsserts(
-            page_required_selectors=["main", "article"],
-            field_asserts={
-                "title": {"required": True, "allowed_tags": ["h1"], "forbidden_ancestors": ["nav", "footer", "aside"]},
-                "body": {"required": True, "allowed_ancestors": ["article"], "forbidden_ancestors": ["nav", "footer", "aside"], "min_text_length": 5},
-            },
-        ),
-        record_asserts=RecordAsserts(body_not_empty=True, body_min_chars=5, title_min_chars=3, render_must_include=["title", "body"]),
-    )
+def _template_dict(*, page_required_selectors=None):
+    return {
+        "page_type": "article",
+        "url_patterns": ["*"],
+        "meta": {
+            "apex_hostname": "example.com",
+            "page_required_selectors": page_required_selectors if page_required_selectors is not None else ["main", "article"],
+            "record_schema": {"record_type": "article", "required_fields": ["source_url", "title", "body"], "key_fields": ["source_url"]},
+            "semantic_policy": {"useful_data": ["full body text"]},
+            "record_asserts": {"body_not_empty": True, "body_min_chars": 5, "title_min_chars": 3, "render_must_include": ["title", "body"]},
+        },
+        "parts": [
+            "<main><article><h1 class=\"title\">",
+            {"hole": {"field": "title", "kind": "var", "content_kind": "atomic", "presence": 1.0,
+                      "field_assert": {"required": True, "allowed_tags": ["h1"], "forbidden_ancestors": ["nav", "footer", "aside"]}}},
+            "</h1><div class=\"body\">",
+            {"hole": {"field": "body", "kind": "var", "content_kind": "rich_html", "presence": 1.0,
+                      "field_assert": {"required": True, "allowed_ancestors": ["article"], "forbidden_ancestors": ["nav", "footer", "aside"], "min_text_length": 5}}},
+            "</div></article></main>",
+        ],
+    }
+
+
+def _template_meta(**kwargs):
+    return _template_dict(**kwargs)["meta"]
 
 
 def _service_for_package(crawler_path: Path, *, fail: bool = False) -> ScriptExecutionService:

@@ -620,199 +620,45 @@ def test_build_productization_gate_returns_structured_readiness_error() -> None:
     }
 
 
-def test_build_ai_provider_smoke_sanitizes_provider_result() -> None:
+def test_build_ai_provider_smoke_reports_cli_version(monkeypatch) -> None:
     from webarchiver.main import build_ai_provider_smoke
 
-    provider = MagicMock()
-    config = SimpleNamespace(
-        api_key="secret-value",
-        api_key_source="codex_auth_json",
-        public_lineage=lambda: {
-            "model": "gpt-5.5",
-            "provider_id": "aixj_vip1",
-            "provider_name": "aixj_vip",
-            "base_url": "https://codex-compatible.example/v1",
-            "wire_api": "responses",
-            "config_path": "/tmp/config.toml",
-        },
+    monkeypatch.setenv("WEBARCHIVER_LLM_CLI_PROVIDER", "codex")
+    monkeypatch.setattr("webarchiver.main.shutil.which", lambda binary: "/usr/bin/codex")
+    result = build_ai_provider_smoke(
+        runner=lambda: SimpleNamespace(returncode=0, stdout="codex 0.137.0\n", stderr="")
     )
-    provider._config_resolver.return_value = config
-    provider.summarize_page.return_value = {
-        "provider": "claude",
-        "stage": "summarize_page",
-        "model": "gpt-5.5",
-        "status": "summarized",
-        "summary": "A static smoke snapshot.",
-        "confidence": 0.8,
-        "lineage": {
-            "provider_id": "aixj_vip1",
-            "provider_name": "aixj_vip",
-            "api_key": "must-not-leak",
-            "session_token": "must-not-leak",
-        },
-        "prompt": {
-            "key": "webarchiver.page_summary",
-            "version": "2026-05-11.1",
-            "schema_name": "webarchiver_page_summary",
-            "response_schema": {"type": "object"},
-        },
-    }
-
-    result = build_ai_provider_smoke(provider=provider)
-
-    provider.summarize_page.assert_called_once()
-    assert result == {
-        "status": "summarized",
-        "stage": "summarize_page",
-        "provider": "claude",
-        "model": "gpt-5.5",
-        "summary_present": True,
-        "summary_length": 24,
-        "confidence": 0.8,
-        "lineage": {
-            "provider_id": "aixj_vip1",
-            "provider_name": "aixj_vip",
-        },
-        "prompt": {
-            "key": "webarchiver.page_summary",
-            "version": "2026-05-11.1",
-            "schema_name": "webarchiver_page_summary",
-        },
-        "provider_status": {
-            "status": "configured",
-            "model": "gpt-5.5",
-            "provider_id": "aixj_vip1",
-            "provider_name": "aixj_vip",
-            "base_url": "https://codex-compatible.example/v1",
-            "wire_api": "responses",
-            "config_path": "/tmp/config.toml",
-            "api_key_configured": True,
-            "api_key_source": "codex_auth_json",
-        },
-    }
-    assert "secret-value" not in str(result)
+    assert result["status"] == "ok"
+    assert result["summary_present"] is True
+    assert result["transport"] == "cli"
+    assert result["version"] == "codex 0.137.0"
+    assert result["provider_status"]["binary"] == "codex"
 
 
-def test_build_ai_provider_smoke_rejects_empty_summary_result() -> None:
+def test_build_ai_provider_smoke_reports_missing_binary(monkeypatch) -> None:
     from webarchiver.main import build_ai_provider_smoke
 
-    provider = MagicMock()
-    config = SimpleNamespace(
-        api_key="secret-value",
-        api_key_source="codex_auth_json",
-        public_lineage=lambda: {
-            "model": "gpt-5.5",
-            "provider_id": "aixj_vip1",
-            "provider_name": "aixj_vip",
-            "base_url": "https://codex-compatible.example/v1",
-            "wire_api": "responses",
-            "config_path": "/tmp/config.toml",
-        },
-    )
-    provider._config_resolver.return_value = config
-    provider.summarize_page.return_value = {
-        "provider": "claude",
-        "stage": "summarize_page",
-        "model": "gpt-5.5",
-        "status": "summarized",
-        "summary": "   ",
-        "lineage": {
-            "provider_id": "aixj_vip1",
-            "api_key": "must-not-leak",
-        },
-        "prompt": {
-            "key": "webarchiver.page_summary",
-            "version": "2026-05-11.1",
-            "schema_name": "webarchiver_page_summary",
-        },
-    }
-
-    result = build_ai_provider_smoke(provider=provider)
-
-    assert result == {
-        "status": "error",
-        "stage": "summarize_page",
-        "error_kind": "InvalidProviderOutput",
-        "message": "AI provider smoke response did not include a non-empty summary",
-        "provider": "claude",
-        "model": "gpt-5.5",
-        "summary_present": False,
-        "summary_length": 0,
-        "lineage": {
-            "provider_id": "aixj_vip1",
-        },
-        "prompt": {
-            "key": "webarchiver.page_summary",
-            "version": "2026-05-11.1",
-            "schema_name": "webarchiver_page_summary",
-        },
-        "provider_status": {
-            "status": "configured",
-            "model": "gpt-5.5",
-            "provider_id": "aixj_vip1",
-            "provider_name": "aixj_vip",
-            "base_url": "https://codex-compatible.example/v1",
-            "wire_api": "responses",
-            "config_path": "/tmp/config.toml",
-            "api_key_configured": True,
-            "api_key_source": "codex_auth_json",
-        },
-    }
-    assert "secret-value" not in str(result)
-    assert "must-not-leak" not in str(result)
+    monkeypatch.setenv("WEBARCHIVER_LLM_CLI_PROVIDER", "claude")
+    monkeypatch.setattr("webarchiver.main.shutil.which", lambda binary: None)
+    result = build_ai_provider_smoke()
+    assert result["status"] == "error"
+    assert result["stage"] == "which"
+    assert result["summary_present"] is False
+    assert result["provider_status"]["binary"] == "claude"
 
 
-def test_build_ai_provider_smoke_returns_structured_failure_payload() -> None:
+def test_build_ai_provider_smoke_redacts_secret_shaped_failure_messages(monkeypatch) -> None:
     from webarchiver.main import build_ai_provider_smoke
 
-    provider = MagicMock()
-    config = SimpleNamespace(
-        api_key="secret-value",
-        api_key_source="codex_auth_json",
-        public_lineage=lambda: {
-            "model": "gpt-5.5",
-            "provider_id": "aixj_vip1",
-            "provider_name": "aixj_vip",
-            "base_url": "https://codex-compatible.example/v1",
-            "wire_api": "responses",
-            "config_path": "/tmp/config.toml",
-        },
-    )
-    provider._config_resolver.return_value = config
-    provider.summarize_page.side_effect = RuntimeError("Invalid API key")
+    monkeypatch.setattr("webarchiver.main.shutil.which", lambda binary: "/usr/bin/codex")
+    leaked_key = "sk-" + "a" * 40
 
-    result = build_ai_provider_smoke(provider=provider)
+    def boom():
+        raise RuntimeError(f"boom {leaked_key}")
 
-    assert result == {
-        "status": "error",
-        "stage": "summarize_page",
-        "error_kind": "RuntimeError",
-        "message": "Invalid API key",
-        "provider_status": {
-            "status": "configured",
-            "model": "gpt-5.5",
-            "provider_id": "aixj_vip1",
-            "provider_name": "aixj_vip",
-            "base_url": "https://codex-compatible.example/v1",
-            "wire_api": "responses",
-            "config_path": "/tmp/config.toml",
-            "api_key_configured": True,
-            "api_key_source": "codex_auth_json",
-        },
-    }
-    assert "secret-value" not in str(result)
-
-
-def test_build_ai_provider_smoke_redacts_secret_shaped_failure_messages() -> None:
-    from webarchiver.main import build_ai_provider_smoke
-
-    leaked_key = "sk-" + ("a" * 24)
-    provider = MagicMock()
-    provider.summarize_page.side_effect = RuntimeError(f"Incorrect API key: {leaked_key}")
-
-    result = build_ai_provider_smoke(provider=provider)
-
-    assert result["message"] == "Incorrect API key: [REDACTED]"
+    result = build_ai_provider_smoke(runner=boom)
+    assert result["status"] == "error"
+    assert result["summary_present"] is False
     assert leaked_key not in str(result)
 
 

@@ -8,6 +8,7 @@ from unittest.mock import MagicMock
 
 from webarchiver.site_ai.agent_lease import (
     ControlEnvelope,
+    FinishArtifacts,
     FolderRequest,
     Lease,
     LeaseState,
@@ -24,6 +25,8 @@ from webarchiver.site_ai.agent_supervisor import (
     drive_agent_session,
 )
 from webarchiver.site_ai.agent_targets import build_db_target_validator
+
+_ARTIFACTS = FinishArtifacts(scripts=["0.py"], router="router.py", template="template.json")
 
 
 # -- lease state machine -----------------------------------------------------------
@@ -49,7 +52,9 @@ def test_control_envelope_requires_payload_for_action() -> None:
         ControlEnvelope(phase="select", action="request_folder", reason="x")
     with pytest.raises(ValidationError):
         ControlEnvelope(phase="write", action="request_switch", reason="x")
-    ok = ControlEnvelope(phase="write", action="finish", reason="done")
+    with pytest.raises(ValidationError):
+        ControlEnvelope(phase="write", action="finish", reason="x")  # finish requires artifacts
+    ok = ControlEnvelope(phase="write", action="finish", reason="done", artifacts=_ARTIFACTS)
     assert ok.action == "finish"
 
 
@@ -147,7 +152,7 @@ class _FakeAgent:
         self.envelopes = list(envelopes)
         self.calls: list[dict[str, object]] = []
 
-    def __call__(self, *, phase, sandbox, cwd, resume_session, prompt, output_schema, add_dirs=None) -> AgentTurnResult:
+    def __call__(self, *, phase, sandbox, cwd, resume_session, prompt, output_schema, add_dirs=None, mcp_env=None) -> AgentTurnResult:
         self.calls.append(
             {"phase": phase, "sandbox": sandbox, "cwd": str(cwd), "resume": resume_session, "prompt": prompt, "add_dirs": add_dirs}
         )
@@ -175,12 +180,12 @@ def test_supervisor_select_grant_write_finish_approve(tmp_path) -> None:
     agent = _FakeAgent(
         [
             ControlEnvelope(phase="select", action="request_folder", reason="pick", folder=FolderRequest(choice="existing", folder_id=123)),
-            ControlEnvelope(phase="write", action="finish", reason="done", generated_spec_path="generated_spec.json"),
+            ControlEnvelope(phase="write", action="finish", reason="done", artifacts=_ARTIFACTS),
         ]
     )
     sup = _supervisor(tmp_path, agent, _existing_validator)
 
-    envelope = sup.select(evidence={"urls": 3}, prompt="explore")
+    envelope = sup.select(prompt="explore")
     assert envelope.action == "request_folder"
     assert agent.calls[0]["sandbox"] == "read-only"
 
@@ -223,7 +228,7 @@ def test_supervisor_restores_session_from_run_dir(tmp_path) -> None:
     run.save_session("codex", "persisted-session")
     draft = run.create_draft("new")
     run.append_audit({"event": "grant", "lease_id": "lease", "folder_key": "new", "state": "active"})
-    agent = _FakeAgent([ControlEnvelope(phase="write", action="finish", reason="done")])
+    agent = _FakeAgent([ControlEnvelope(phase="write", action="finish", reason="done", artifacts=_ARTIFACTS)])
     sup = SiteAiAgentSupervisor(
         run=run,
         repo_root=repo,
@@ -258,7 +263,7 @@ def test_supervisor_discard_removes_draft(tmp_path) -> None:
         [ControlEnvelope(phase="select", action="request_folder", reason="pick", folder=FolderRequest(choice="existing", folder_id=5))]
     )
     sup = _supervisor(tmp_path, agent, _existing_validator)
-    lease = sup.grant(sup.select(evidence={}, prompt="explore"))
+    lease = sup.grant(sup.select(prompt="explore"))
     assert sup.run.draft_root("existing-5").exists()
 
     sup.discard()
@@ -271,7 +276,7 @@ def test_supervisor_switch_revokes_old_and_grants_new(tmp_path) -> None:
         [ControlEnvelope(phase="select", action="request_folder", reason="pick", folder=FolderRequest(choice="existing", folder_id=1))]
     )
     sup = _supervisor(tmp_path, agent, _existing_validator)
-    first = sup.grant(sup.select(evidence={}, prompt="explore"))
+    first = sup.grant(sup.select(prompt="explore"))
 
     switch_envelope = ControlEnvelope(
         phase="write", action="request_switch", reason="wrong family", switch_target=FolderRequest(choice="existing", folder_id=2)
@@ -287,11 +292,11 @@ def test_supervisor_finish_releases_folder_lock(tmp_path) -> None:
     agent = _FakeAgent(
         [
             ControlEnvelope(phase="select", action="request_folder", reason="pick", folder=FolderRequest(choice="existing", folder_id=123)),
-            ControlEnvelope(phase="write", action="finish", reason="done"),
+            ControlEnvelope(phase="write", action="finish", reason="done", artifacts=_ARTIFACTS),
         ]
     )
     sup = _supervisor(tmp_path, agent, _existing_validator)
-    sup.grant(sup.select(evidence={}, prompt="explore"))
+    sup.grant(sup.select(prompt="explore"))
     sup.write(prompt="edit")
     lease = sup.finish()
 
@@ -306,7 +311,7 @@ def test_supervisor_switch_discards_old_draft_and_resets_session(tmp_path) -> No
         [ControlEnvelope(phase="select", action="request_folder", reason="pick", folder=FolderRequest(choice="existing", folder_id=1))]
     )
     sup = _supervisor(tmp_path, agent, _existing_validator)
-    first = sup.grant(sup.select(evidence={}, prompt="explore"))
+    first = sup.grant(sup.select(prompt="explore"))
     sup._session_id = "sess-old"
     assert sup.run.draft_root("existing-1").exists()
 
@@ -327,12 +332,12 @@ def test_drive_session_writes_timestamped_audit_and_run_outputs(tmp_path) -> Non
     agent = _FakeAgent(
         [
             ControlEnvelope(phase="select", action="request_folder", reason="pick", folder=FolderRequest(choice="existing", folder_id=7)),
-            ControlEnvelope(phase="write", action="finish", reason="done"),
+            ControlEnvelope(phase="write", action="finish", reason="done", artifacts=_ARTIFACTS),
         ]
     )
     sup = _supervisor(tmp_path, agent, _existing_validator)
 
-    outcome = drive_agent_session(sup, evidence={}, select_prompt="explore", write_prompt="edit")
+    outcome = drive_agent_session(sup, select_prompt="explore", write_prompt="edit")
 
     assert outcome.decision == "finished"
     lease_events = [json.loads(line) for line in (sup.run.root / "audit" / "leases.jsonl").read_text(encoding="utf-8").splitlines() if line.strip()]
@@ -357,7 +362,7 @@ def test_supervisor_write_requires_active_lease(tmp_path) -> None:
 def test_drive_session_no_write(tmp_path) -> None:
     agent = _FakeAgent([ControlEnvelope(phase="select", action="no_write", reason="site needs no crawler")])
     sup = _supervisor(tmp_path, agent, _existing_validator)
-    outcome = drive_agent_session(sup, evidence={}, select_prompt="explore", write_prompt="edit")
+    outcome = drive_agent_session(sup, select_prompt="explore", write_prompt="edit")
     assert outcome.decision == "no_write"
     assert outcome.lease is None
 
@@ -366,11 +371,11 @@ def test_drive_session_finishes_after_grant(tmp_path) -> None:
     agent = _FakeAgent(
         [
             ControlEnvelope(phase="select", action="request_folder", reason="pick", folder=FolderRequest(choice="new", new_folder_name="example_com")),
-            ControlEnvelope(phase="write", action="finish", reason="done", generated_spec_path="generated_spec.json"),
+            ControlEnvelope(phase="write", action="finish", reason="done", artifacts=_ARTIFACTS),
         ]
     )
     sup = _supervisor(tmp_path, agent, lambda req: ResolvedTarget(folder_key="new", source_dir=None))
-    outcome = drive_agent_session(sup, evidence={}, select_prompt="explore", write_prompt="edit")
+    outcome = drive_agent_session(sup, select_prompt="explore", write_prompt="edit")
     assert outcome.decision == "finished"
     assert outcome.lease is not None and outcome.lease.state is LeaseState.FINISHED
 
@@ -380,11 +385,11 @@ def test_drive_session_handles_one_switch_then_finish(tmp_path) -> None:
         [
             ControlEnvelope(phase="select", action="request_folder", reason="pick", folder=FolderRequest(choice="existing", folder_id=1)),
             ControlEnvelope(phase="write", action="request_switch", reason="wrong family", switch_target=FolderRequest(choice="existing", folder_id=2)),
-            ControlEnvelope(phase="write", action="finish", reason="done"),
+            ControlEnvelope(phase="write", action="finish", reason="done", artifacts=_ARTIFACTS),
         ]
     )
     sup = _supervisor(tmp_path, agent, _existing_validator)
-    outcome = drive_agent_session(sup, evidence={}, select_prompt="explore", write_prompt="edit")
+    outcome = drive_agent_session(sup, select_prompt="explore", write_prompt="edit")
     assert outcome.decision == "finished"
     assert outcome.lease.folder_key == "existing-2"
 
@@ -400,7 +405,7 @@ def test_drive_session_enforces_max_switches(tmp_path) -> None:
     )
     sup = _supervisor(tmp_path, agent, _existing_validator)
     with pytest.raises(SupervisorStateError, match="max scope switches"):
-        drive_agent_session(sup, evidence={}, select_prompt="explore", write_prompt="edit", max_switches=1)
+        drive_agent_session(sup, select_prompt="explore", write_prompt="edit", max_switches=1)
 
 
 # -- WS4: re-pick loop + quota + live lock validation ------------------------------
@@ -437,12 +442,12 @@ def test_drive_session_repicks_after_refused_folder(tmp_path) -> None:
         [
             ControlEnvelope(phase="select", action="request_folder", reason="first", folder=FolderRequest(choice="existing", folder_id=1)),
             ControlEnvelope(phase="select", action="request_folder", reason="second", folder=FolderRequest(choice="existing", folder_id=2)),
-            ControlEnvelope(phase="write", action="finish", reason="done"),
+            ControlEnvelope(phase="write", action="finish", reason="done", artifacts=_ARTIFACTS),
         ]
     )
     sup = _supervisor(tmp_path, agent, validator)
 
-    outcome = drive_agent_session(sup, evidence={}, select_prompt="explore", write_prompt="edit", max_repicks=2)
+    outcome = drive_agent_session(sup, select_prompt="explore", write_prompt="edit", max_repicks=2)
 
     assert outcome.decision == "finished"
     assert sup.lease is not None and sup.lease.folder_key == "existing-2"
@@ -463,27 +468,28 @@ def test_drive_session_fails_after_exhausting_repicks(tmp_path) -> None:
     sup = _supervisor(tmp_path, agent, validator)
 
     with pytest.raises(TargetValidationError, match="always refused"):
-        drive_agent_session(sup, evidence={}, select_prompt="explore", write_prompt="edit", max_repicks=2)
+        drive_agent_session(sup, select_prompt="explore", write_prompt="edit", max_repicks=2)
 
 
 # -- WS5: resume handoff + evidence reachability -----------------------------------
-def test_select_and_write_carry_evidence_path_and_handoff(tmp_path) -> None:
+def test_select_gives_apex_and_mcp_and_write_carries_handoff(tmp_path) -> None:
     agent = _FakeAgent(
         [
             ControlEnvelope(phase="select", action="request_folder", reason="pick", folder=FolderRequest(choice="existing", folder_id=5)),
-            ControlEnvelope(phase="write", action="finish", reason="done"),
+            ControlEnvelope(phase="write", action="finish", reason="done", artifacts=_ARTIFACTS),
         ]
     )
     sup = _supervisor(tmp_path, agent, _existing_validator)
-    sup.grant(sup.select(evidence={"k": 1}, prompt="explore"))
+    sup.grant(sup.select(prompt="explore"))
     sup.write(prompt="author the spec")
 
     select_call, write_call = agent.calls[0], agent.calls[1]
-    # select: the absolute evidence path is in the prompt and the run input dir is readable
-    assert "evidence.json" in str(select_call["prompt"])
-    assert any("input" in directory for directory in (select_call["add_dirs"] or []))
+    # select: apex identity + MCP-tool guidance replace the old pre-baked evidence file (none written).
+    assert "apex_id=7" in str(select_call["prompt"])
+    assert "list_tools" in str(select_call["prompt"])
+    assert not select_call["add_dirs"]  # no evidence dir is granted any more
     # write: NO add_dirs — under workspace-write/acceptEdits an --add-dir is writable, which must
-    # never apply to the read-only evidence/input dir.
+    # never widen the agent's scope beyond its draft.
     assert not write_call["add_dirs"]
     # write: the handoff names the (only) writable draft scope + the lease
     assert "HANDOFF" in str(write_call["prompt"])

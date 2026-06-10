@@ -1,12 +1,12 @@
 from __future__ import annotations
 
+import os
+import shutil
 from collections import Counter
-from typing import Callable
 
 from sqlalchemy import func
 from sqlalchemy.orm import Session
 
-from webarchiver.ai.codex_config import CodexAIConfig, CodexAIConfigError, resolve_codex_ai_config
 from webarchiver.application.frontier import FrontierRunner
 from webarchiver.db.models import (
     CrawlerScript,
@@ -117,30 +117,18 @@ def _compute_readiness_summary(
     }
 
 
-def build_ai_provider_status(
-    *,
-    config_resolver: Callable[[], CodexAIConfig] = resolve_codex_ai_config,
-) -> dict[str, object]:
-    try:
-        config = config_resolver()
-    except CodexAIConfigError as exc:
-        return {
-            "status": "not_configured",
-            "error": str(exc),
-            "api_key_configured": False,
-        }
-
-    lineage = config.public_lineage()
+def build_ai_provider_status() -> dict[str, object]:
+    """Report local CLI-agent (codex/claude) availability — the sole LLM transport."""
+    provider_name = (os.environ.get("WEBARCHIVER_LLM_CLI_PROVIDER") or "codex").strip().lower() or "codex"
+    binary = "claude" if provider_name == "claude" else "codex"
+    binary_path = shutil.which(binary)
     return {
-        "status": "configured",
-        "model": lineage["model"],
-        "provider_id": lineage["provider_id"],
-        "provider_name": lineage["provider_name"],
-        "base_url": lineage["base_url"],
-        "wire_api": lineage["wire_api"],
-        "config_path": lineage["config_path"],
-        "api_key_configured": bool(config.api_key),
-        "api_key_source": config.api_key_source,
+        "status": "configured" if binary_path else "not_configured",
+        "transport": "cli",
+        "provider_name": provider_name,
+        "binary": binary,
+        "binary_path": binary_path,
+        "api_key_configured": bool(binary_path),
     }
 
 

@@ -8,7 +8,7 @@ from sqlalchemy.orm import Session
 
 from webarchiver.db.enums import ScriptStatus
 from webarchiver.db.models import ApexDomain, CrawlerScript, SiteAiPackage, SiteAiRecordView, SiteAiTrialRun
-from webarchiver.site_ai.contracts import ExtractionContract, PRODUCTION_PACKAGE_STATUSES, SiteAiPackageManifest
+from webarchiver.site_ai.contracts import PRODUCTION_PACKAGE_STATUSES, SiteAiPackageManifest
 from webarchiver.site_ai.gitops import package_git_baseline, snapshot_candidate_package
 from webarchiver.site_ai.records import STAGING_STAGE, clear_staging_records, promote_staging_records
 from webarchiver.site_ai.review_assets import append_review_event
@@ -26,7 +26,7 @@ def create_staging_package(
     script_id: int,
     package_dir: Path,
     manifest: SiteAiPackageManifest,
-    contract: ExtractionContract,
+    template_meta: dict[str, object],
     change_plan: dict[str, object],
 ) -> tuple[SiteAiPackage, SiteAiTrialRun]:
     staging_run_id = _new_staging_run_id()
@@ -39,7 +39,7 @@ def create_staging_package(
         status="staging",
         staging_run_id=staging_run_id,
         manifest_json=manifest.model_dump(mode="json", exclude_none=True),
-        contract_json=contract.model_dump(mode="json", exclude_none=True),
+        contract_json=dict(template_meta),
         change_plan_json=change_plan,
     )
     db.add(package)

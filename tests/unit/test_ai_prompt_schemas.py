@@ -1,11 +1,10 @@
 from collections.abc import Mapping
 
-from webarchiver.ai.prompts import PAGE_SUMMARY_PROMPT, SCRIPT_GENERATION_PROMPT, SITE_PROFILE_PROMPT
+from webarchiver.ai.prompts import SITE_AI_PRODUCTION_REVIEW_PROMPT
 
 
 def test_prompt_response_schemas_are_strict_json_schema_compatible() -> None:
-    for prompt in (SITE_PROFILE_PROMPT, SCRIPT_GENERATION_PROMPT, PAGE_SUMMARY_PROMPT):
-        _assert_strict_object_schema(prompt.response_schema)
+    _assert_strict_object_schema(SITE_AI_PRODUCTION_REVIEW_PROMPT.response_schema)
 
 
 def _assert_strict_object_schema(schema: Mapping[str, object]) -> None:

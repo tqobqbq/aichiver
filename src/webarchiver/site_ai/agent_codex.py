@@ -20,8 +20,7 @@ import tempfile
 from pathlib import Path
 from typing import Any
 
-from webarchiver.ai.cli_runtime import append_codex_config_flags, codex_config_overrides, run_process_tree, site_ai_agent_env
-from webarchiver.ai.cli_provider import _session_id_from_events
+from webarchiver.ai.cli_runtime import append_codex_config_flags, codex_config_overrides, codex_mcp_config_flags, run_process_tree, site_ai_agent_env, _session_id_from_events
 from webarchiver.site_ai.agent_lease import ControlEnvelope
 from webarchiver.site_ai.agent_supervisor import AgentTurnResult
 
@@ -42,6 +41,7 @@ def codex_agent_turn(
     profile: str | None = None,
     config_overrides: list[str] | None = None,
     add_dirs: list[str] | None = None,
+    mcp_env: dict[str, str] | None = None,
     timeout: float | None = None,
 ) -> AgentTurnResult:
     _ = phase  # informational; sandbox/cwd already encode the phase's permissions
@@ -68,6 +68,12 @@ def codex_agent_turn(
         if effective_profile:
             argv += ["-p", effective_profile]
         append_codex_config_flags(argv, config_overrides if config_overrides is not None else codex_config_overrides())
+        if mcp_env:
+            import sys
+
+            argv += codex_mcp_config_flags(
+                "webarchiver", command=sys.executable, args=["-m", "webarchiver.site_ai.mcp_server"], env=mcp_env
+            )
         if resume_session:
             argv += ["resume", resume_session, "-"]
         else:
