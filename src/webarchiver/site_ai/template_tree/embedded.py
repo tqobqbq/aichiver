@@ -84,12 +84,18 @@ def align(objs: list[object]) -> dict:
     return {"data_paths": varying, "constant": constant}
 
 
-def _flatten(obj, prefix: str = ""):
+def _flatten(obj, prefix: str = "", depth: int = 0):
     if isinstance(obj, dict):
         for k, v in obj.items():
-            yield from _flatten(v, f"{prefix}.{k}" if prefix else str(k))
+            yield from _flatten(v, f"{prefix}.{k}" if prefix else str(k), depth)
     elif isinstance(obj, list):
         for i, v in enumerate(obj):
-            yield from _flatten(v, f"{prefix}[{i}]")
+            yield from _flatten(v, f"{prefix}[{i}]", depth)
+    elif isinstance(obj, str) and depth < 2 and obj[:1] in "{[":   # double-encoded JSON: decode chain, ≤2 (§2)
+        inner = _json_text(obj)
+        if isinstance(inner, (dict, list)):
+            yield from _flatten(inner, f"{prefix}~", depth + 1)    # '~' marks a decode boundary in the path
+        else:
+            yield prefix, obj
     else:
         yield prefix, obj

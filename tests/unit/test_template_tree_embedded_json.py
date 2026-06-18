@@ -58,3 +58,31 @@ def test_cross_field_equality_assert():
     bad = assert_extract(t, '<span class="a">$51.00</span><span class="b">99</span>')
     assert bad.status == "drift"
     assert any(d.kind == "equal" for d in bad.drift)
+
+
+def _double_encoded(i):
+    # a JSON carrier whose "payload" leaf is itself a JSON string (double-encoded) with a varying id
+    return (
+        f'<html><body><main><h1>P{i}</h1></main>'
+        f'<script id="__NEXT_DATA__" type="application/json">'
+        f'{{"props":{{"payload":"{{\\"id\\":{i},\\"kind\\":\\"product\\"}}"}}}}'
+        f'</script></body></html>'
+    )
+
+
+def test_double_encoded_json_is_decoded_and_projected():
+    t = induce([{"html": _double_encoded(i)} for i in range(6)])[0]
+    rec = extract(t, _double_encoded(7))
+    # the inner id (varying) is reached through the decode boundary '~' and projected
+    id_key = next(k for k in rec if k.endswith("~.id"))
+    assert str(rec[id_key]) == "7"
+    # the inner constant kind is asserted, not dumped as data
+    assert not any(k.endswith("~.kind") for k in rec)
+
+
+def test_changed_inner_double_encoded_constant_is_drift():
+    t = induce([{"html": _double_encoded(i)} for i in range(6)])[0]
+    page = _double_encoded(3).replace('\\"kind\\":\\"product\\"', '\\"kind\\":\\"HACKED\\"')
+    res = assert_extract(t, page)
+    assert res.status == "drift"
+    assert any(d.kind == "json" for d in res.drift)
