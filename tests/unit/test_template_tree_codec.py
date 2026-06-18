@@ -62,7 +62,7 @@ def test_opaque_skips_nested_subtree_to_matching_close():
                '</div><h1>', Hole(field="title"), "</h1></main>"],
         confidence=1.0,
     ))
-    assert "{{@opaque}}" in codec
+    assert "{{@opaque:x}}" in codec
     t = from_codec_html(codec)
     page = ('<main><div class="ad-slot"><div><iframe>ad</iframe></div><span>buy now</span></div>'
             "<h1>Hello</h1></main>")
@@ -73,3 +73,27 @@ def test_opaque_skips_nested_subtree_to_matching_close():
     other = '<main><div class="ad-slot"><video/></div><h1>Hi</h1></main>'
     assert assert_extract(t, other).status == "ok"
 
+
+
+def test_opaque_skip_survives_unbalanced_inner_markup():
+    codec = to_codec_html(Template(
+        parts=['<main><div class="ad">', Hole(field="x", opaque=True), '</div><h1>', Hole(field="title"), "</h1></main>"],
+        confidence=1.0,
+    ))
+    t = from_codec_html(codec)
+    page = '<main><div class="ad"><p>promo<span>!</div><h1>Hi</h1></main>'   # unclosed <p>/<span> inside
+    res = assert_extract(t, page)
+    assert res.status == "ok" and res.extracted["title"] == "Hi"   # matched close found by name, not first </…>
+
+
+def test_literal_backslash_before_hole_round_trips():
+    t = Template(parts=["a\\", Hole(field="h"), "b"])              # literal ends in a backslash, then a hole
+    rt = from_codec_html(to_codec_html(t))
+    assert rt.to_dict() == t.to_dict()
+    assert rt.parts[0] == "a\\"
+
+
+def test_unsafe_field_name_is_rejected():
+    import pytest
+    with pytest.raises(ValueError):
+        to_codec_html(Template(parts=["<p>", Hole(field="a}}b"), "</p>"]))

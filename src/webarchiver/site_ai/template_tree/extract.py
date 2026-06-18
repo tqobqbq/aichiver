@@ -66,7 +66,7 @@ def extract(template: Template, html: str) -> dict:
 
 def _status(drift: list[DriftItem]) -> str:
     kinds = {d.kind for d in drift}
-    if kinds & {"anchor", "iterator", "json", "equal"}:
+    if kinds & {"anchor", "iterator", "json", "equal", "route"}:
         return "drift"                       # structure / invariant-JSON / cross-field relation changed
     if "slot" in kinds:
         return "extract_incomplete"          # structure ok, a required value is missing
@@ -79,7 +79,11 @@ def _check_relations(meta: dict, record: dict, drift: list[DriftItem]) -> None:
         if spec.get("assert") != "equal":
             continue
         fields = spec.get("fields", [])
-        vals = [str(record.get(f, "")) for f in fields]
+        missing = [f for f in fields if f not in record]
+        if missing:                          # a declared field never extracted is a failure, not a vacuous pass
+            drift.append(DriftItem("=".join(fields), "equal", "assert_field_missing", missing))
+            continue
+        vals = [str(record[f]) for f in fields]
         tol = spec.get("tol", "exact")
         if len(vals) >= 2 and not all(matches(vals[0], v, mode=tol) for v in vals[1:]):
             drift.append(DriftItem("=".join(fields), "equal", "values_differ", vals))
@@ -122,7 +126,7 @@ def _extract(parts: list, canon: Canon, pos: int, end: int, drift: list[DriftIte
             pos = idx + len(lit)
             continue
         if p.opaque:                         # §3.4/R5: skip the whole subtree to its *matching* close
-            pos = canon.close_at.get(pos) or _next_anchor(parts, i + 1, text, pos, end)
+            pos = canon.close_at[pos] if pos in canon.close_at else _next_anchor(parts, i + 1, text, pos, end)
             continue                         # asserted by its boundary literals; content ignored, not stored
         nb = _next_anchor(parts, i + 1, text, pos, end)
         name = path + p.field
@@ -168,11 +172,13 @@ def _items(item: Template, canon: Canon, start: int, end: int, drift: list[Drift
         idx = text.find(lead, pos, end)
         if idx == -1:
             break
-        rec, newpos, _ = _extract(item.parts, canon, idx, end, drift, f"{base}[{len(out)}].")
-        if newpos <= idx:
-            break
+        nxt = text.find(lead, idx + len(lead), end)   # bound this item by the NEXT item's lead, not the block end
+        item_end = nxt if nxt != -1 else end
+        rec, _, _ = _extract(item.parts, canon, idx, item_end, drift, f"{base}[{len(out)}].")
         out.append(rec)
-        pos = newpos
+        if nxt == -1:
+            break
+        pos = nxt
     return out
 
 

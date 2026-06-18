@@ -34,7 +34,7 @@ def canonicalize(html: str) -> Canon:
     off: list[int] = []
     raw = 0
     pre = 0                                  # <pre> nesting → keep its text verbatim
-    stack: list[int] = []                    # depth index: canon positions just inside each open element
+    stack: list[tuple[str, int]] = []        # depth index: (open tag name, canon pos just inside it)
     close_at: dict[int, int] = {}
     for tok in tokenize(html):
         if tok.kind == "open" and tok.name == "pre":
@@ -46,9 +46,13 @@ def canonicalize(html: str) -> Canon:
             out.append(tok.raw)
             off.extend(range(raw, raw + len(tok.raw)))
         if tok.kind == "open":
-            stack.append(len(off))           # inner start = canon pos right after this open tag
-        elif tok.kind == "close" and stack:
-            close_at[stack.pop()] = before    # this close tag begins at canon pos `before`
+            stack.append((tok.name, len(off)))   # inner start = canon pos right after this open tag
+        elif tok.kind == "close":
+            for k in range(len(stack) - 1, -1, -1):   # match by name; discard implicitly-closed inner frames
+                if stack[k][0] == tok.name:
+                    close_at[stack[k][1]] = before
+                    del stack[k:]
+                    break
         if tok.kind == "close" and tok.name == "pre" and pre:
             pre -= 1
         raw += len(tok.raw)

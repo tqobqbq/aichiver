@@ -60,29 +60,15 @@ def test_cross_field_equality_assert():
     assert any(d.kind == "equal" for d in bad.drift)
 
 
-def _double_encoded(i):
-    # a JSON carrier whose "payload" leaf is itself a JSON string (double-encoded) with a varying id
-    return (
-        f'<html><body><main><h1>P{i}</h1></main>'
-        f'<script id="__NEXT_DATA__" type="application/json">'
-        f'{{"props":{{"payload":"{{\\"id\\":{i},\\"kind\\":\\"product\\"}}"}}}}'
-        f'</script></body></html>'
-    )
+def test_align_keeps_present_in_some_paths():
+    from webarchiver.site_ai.template_tree import embedded
+    out = embedded.align([{"a": 1, "b": 2}, {"b": 2}])    # 'a' present in some samples only
+    assert "a" in out["data_paths"] and out["constant"] == {"b": 2}   # optional path kept, not dropped
 
 
-def test_double_encoded_json_is_decoded_and_projected():
-    t = induce([{"html": _double_encoded(i)} for i in range(6)])[0]
-    rec = extract(t, _double_encoded(7))
-    # the inner id (varying) is reached through the decode boundary '~' and projected
-    id_key = next(k for k in rec if k.endswith("~.id"))
-    assert str(rec[id_key]) == "7"
-    # the inner constant kind is asserted, not dumped as data
-    assert not any(k.endswith("~.kind") for k in rec)
-
-
-def test_changed_inner_double_encoded_constant_is_drift():
-    t = induce([{"html": _double_encoded(i)} for i in range(6)])[0]
-    page = _double_encoded(3).replace('\\"kind\\":\\"product\\"', '\\"kind\\":\\"HACKED\\"')
-    res = assert_extract(t, page)
+def test_equality_assert_on_missing_field_is_drift():
+    t = Template(parts=["<span>", Hole(field="a"), "</span>"], confidence=1.0,
+                 meta={"record_asserts": [{"assert": "equal", "fields": ["a", "b"], "tol": "exact"}]})
+    res = assert_extract(t, "<span>x</span>")             # 'b' is never extracted
     assert res.status == "drift"
-    assert any(d.kind == "json" for d in res.drift)
+    assert any(d.reason == "assert_field_missing" for d in res.drift)

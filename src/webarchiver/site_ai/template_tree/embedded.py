@@ -70,32 +70,35 @@ def flatten(obj) -> list[tuple[str, object]]:
     return list(_flatten(obj))
 
 
+_MISSING = object()
+
+
 def align(objs: list[object]) -> dict:
-    """JSON analog of the HTML diff: which leaf paths vary (data) vs are constant."""
+    """JSON analog of the HTML diff: which leaf paths vary (data) vs are constant.
+
+    A path present in some samples but not all is a (optional) data path, never silently
+    dropped; JSON null is distinguished from absence via a sentinel.
+    """
     leaves = [dict(_flatten(o)) for o in objs]
     paths = {p for d in leaves for p in d}
     varying, constant = [], {}
     for p in sorted(paths):
-        vals = [d.get(p) for d in leaves]
-        if len({json.dumps(v, sort_keys=True) for v in vals}) > 1:
+        vals = [d.get(p, _MISSING) for d in leaves]
+        if any(v is _MISSING for v in vals):
+            varying.append(p)                                # present in some-but-not-all → optional data path
+        elif len({json.dumps(v, sort_keys=True) for v in vals}) > 1:
             varying.append(p)
-        elif all(p in d for d in leaves):
+        else:
             constant[p] = vals[0]
     return {"data_paths": varying, "constant": constant}
 
 
-def _flatten(obj, prefix: str = "", depth: int = 0):
+def _flatten(obj, prefix: str = ""):
     if isinstance(obj, dict):
         for k, v in obj.items():
-            yield from _flatten(v, f"{prefix}.{k}" if prefix else str(k), depth)
+            yield from _flatten(v, f"{prefix}.{k}" if prefix else str(k))
     elif isinstance(obj, list):
         for i, v in enumerate(obj):
-            yield from _flatten(v, f"{prefix}[{i}]", depth)
-    elif isinstance(obj, str) and depth < 2 and obj[:1] in "{[":   # double-encoded JSON: decode chain, ≤2 (§2)
-        inner = _json_text(obj)
-        if isinstance(inner, (dict, list)):
-            yield from _flatten(inner, f"{prefix}~", depth + 1)    # '~' marks a decode boundary in the path
-        else:
-            yield prefix, obj
+            yield from _flatten(v, f"{prefix}[{i}]")
     else:
         yield prefix, obj

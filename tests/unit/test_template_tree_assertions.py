@@ -89,3 +89,13 @@ def test_nested_iterator_item_slot_absent_is_drift():
     res = assert_extract(tree, '<ul><li class="x"></li></ul>')   # the one item's text slot is empty
     assert res.status == "extract_incomplete"
     assert any(d.reason == "slot_absent" and d.field.startswith("items[") for d in res.drift)
+
+
+def test_iterator_item_ending_in_hole_splits_per_item():
+    from webarchiver.site_ai.template_tree import extract
+    from webarchiver.site_ai.template_tree.model import Hole, Template
+    item = Template(parts=["<li>", Hole(field="v")])     # item ends in a hole (no trailing literal anchor)
+    tree = Template(parts=["<ul>", Hole(field="items", kind="iter", item=item, count=(1, 1, 9)), "</ul>"],
+                    confidence=1.0)
+    rec = extract(tree, "<ul><li>A<li>B<li>C</ul>")
+    assert [it["v"] for it in rec["items"]] == ["A", "B", "C"]   # each item bounded by the next lead, not the block

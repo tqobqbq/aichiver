@@ -19,6 +19,7 @@ from webarchiver.site_ai.template_tree.model import Hole, Template
 
 _CONFIG_OPEN = '<script type="application/webarchiver+codec">'
 _CONFIG_RE = re.compile(re.escape(_CONFIG_OPEN) + r"\n(.*?)\n</script>\n", re.S)
+_SAFE_FIELD = re.compile(r"[A-Za-z0-9_.\-]+\Z")   # hole field = a frozen record key; must be marker-safe
 
 
 # --------------------------------------------------------------------------- #
@@ -44,8 +45,10 @@ def _emit(t: Template, holes: dict, path: str) -> str:
     out: list[str] = []
     for p in t.parts:
         if isinstance(p, str):
-            out.append(p.replace("{{", "\\{{"))
+            out.append(p.replace("\\", "\\\\").replace("{{", "\\{{"))   # injective: escape backslash then brace
             continue
+        if not _SAFE_FIELD.match(p.field):
+            raise ValueError(f"codec.html: unsafe hole field name {p.field!r} (must be a [A-Za-z0-9_.-] token)")
         hp = f"{path}/{p.field}" if path else p.field
         _record(holes, hp, p)
         if p.kind == "iter":
@@ -53,7 +56,7 @@ def _emit(t: Template, holes: dict, path: str) -> str:
         elif p.kind == "opt":
             out.append("{{#if %s}}%s{{/if}}" % (p.field, _emit(p.body, holes, hp)))
         elif p.opaque:
-            out.append("{{@opaque}}")
+            out.append("{{@opaque:%s}}" % p.field)
         elif p.volatile:
             out.append("{{@volatile:%s}}" % p.field)
         elif p.content_kind == "rich_html":
@@ -114,16 +117,23 @@ def _scan(body: str) -> list[tuple[str, str]]:
             buf.clear()
 
     while i < n:
-        if body.startswith("\\{{", i):
+        if body.startswith("\\\\", i):               # escaped backslash → literal backslash
+            buf.append("\\")
+            i += 2
+        elif body.startswith("\\{{", i):             # escaped braces → literal {{
             buf.append("{{")
             i += 3
         elif body.startswith("{{{", i):
-            j = body.index("}}}", i + 3)
+            j = body.find("}}}", i + 3)
+            if j == -1:
+                raise ValueError(f"codec.html: unterminated {{{{{{ marker at offset {i}")
             flush()
             toks.append(("rich", body[i + 3:j].strip()))
             i = j + 3
         elif body.startswith("{{", i):
-            j = body.index("}}", i + 2)
+            j = body.find("}}", i + 2)
+            if j == -1:
+                raise ValueError(f"codec.html: unterminated {{{{ marker at offset {i}")
             flush()
             toks.append(("mark", body[i + 2:j].strip()))
             i = j + 2
@@ -169,7 +179,8 @@ def _build(toks: list[tuple[str, str]], holes: dict, path: str) -> list:
             field = val[len("@volatile:"):].strip()
             cur.append(_hole(field, holes, hp(field), volatile=True))
         elif val == "@opaque" or val.startswith("@opaque:"):
-            cur.append(_hole("opaque", holes, hp("opaque"), opaque=True))
+            field = val[len("@opaque:"):].strip() if ":" in val else "opaque"
+            cur.append(_hole(field, holes, hp(field), opaque=True))
         else:
             cur.append(_hole(val, holes, hp(val)))
     return root
