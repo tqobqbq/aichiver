@@ -22,6 +22,7 @@ class Canon:
     text: str               # canonical (whitespace-folded) form used for anchor matching
     offmap: list[int]       # offmap[k] = original byte offset of canonical char k; offmap[len] = len(html)
     html: str               # the original page, for byte-faithful value slicing
+    close_at: dict          # canon index just after an open tag → canon index of its *matching* close (§5.0)
 
     def raw(self, c0: int, c1: int) -> str:
         """Original bytes spanning canonical ``[c0, c1)`` (values come back verbatim, §4.2)."""
@@ -33,19 +34,26 @@ def canonicalize(html: str) -> Canon:
     off: list[int] = []
     raw = 0
     pre = 0                                  # <pre> nesting → keep its text verbatim
+    stack: list[int] = []                    # depth index: canon positions just inside each open element
+    close_at: dict[int, int] = {}
     for tok in tokenize(html):
         if tok.kind == "open" and tok.name == "pre":
             pre += 1
+        before = len(off)
         if tok.kind == "text" and pre == 0:
             _fold_text(tok.raw, raw, out, off)
         else:
             out.append(tok.raw)
             off.extend(range(raw, raw + len(tok.raw)))
+        if tok.kind == "open":
+            stack.append(len(off))           # inner start = canon pos right after this open tag
+        elif tok.kind == "close" and stack:
+            close_at[stack.pop()] = before    # this close tag begins at canon pos `before`
         if tok.kind == "close" and tok.name == "pre" and pre:
             pre -= 1
         raw += len(tok.raw)
     off.append(len(html))                    # sentinel so a slice ending at len(text) maps cleanly
-    return Canon("".join(out), off, html)
+    return Canon("".join(out), off, html, close_at)
 
 
 def _fold_text(text: str, base: int, out: list[str], off: list[int]) -> None:

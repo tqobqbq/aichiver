@@ -24,6 +24,8 @@ def _render(template: Template, record: dict) -> str:
         if isinstance(p, str):
             out.append(p)
             continue
+        if p.opaque:
+            continue                       # §3.4/R5: opaque content is declared-ignored, not reproduced
         if p.kind == "iter":
             for item in record.get(p.field) or []:
                 out.append(_render(p.item, item if isinstance(item, dict) else {}))

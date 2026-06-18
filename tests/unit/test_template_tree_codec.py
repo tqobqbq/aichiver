@@ -1,4 +1,4 @@
-from webarchiver.site_ai.template_tree import induce
+from webarchiver.site_ai.template_tree import assert_extract, induce
 from webarchiver.site_ai.template_tree.codec import from_codec_html, to_codec_html
 from webarchiver.site_ai.template_tree.model import Hole, Template
 
@@ -53,3 +53,23 @@ def test_codec_html_is_the_page_skeleton_plus_config():
     assert codec.startswith('<script type="application/webarchiver+codec">')
     assert '<div class="product">' in codec               # the page's own bytes are the artifact
     assert "{{#each related_items}}" in codec
+
+
+def test_opaque_skips_nested_subtree_to_matching_close():
+    # R5: the LLM marks the ad-slot opaque — require the <div> exists, ignore its children entirely
+    codec = to_codec_html(Template(
+        parts=['<main><div class="ad-slot">', Hole(field="x", opaque=True),
+               '</div><h1>', Hole(field="title"), "</h1></main>"],
+        confidence=1.0,
+    ))
+    assert "{{@opaque}}" in codec
+    t = from_codec_html(codec)
+    page = ('<main><div class="ad-slot"><div><iframe>ad</iframe></div><span>buy now</span></div>'
+            "<h1>Hello</h1></main>")
+    res = assert_extract(t, page)
+    assert res.status == "ok"                              # arbitrary opaque content never drifts
+    assert res.extracted["title"] == "Hello"              # resumed after the OUTER </div>, not an inner one
+    # a wildly different ad still passes (content is ignored)
+    other = '<main><div class="ad-slot"><video/></div><h1>Hi</h1></main>'
+    assert assert_extract(t, other).status == "ok"
+

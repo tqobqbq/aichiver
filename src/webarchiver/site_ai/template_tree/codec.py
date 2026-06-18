@@ -52,6 +52,8 @@ def _emit(t: Template, holes: dict, path: str) -> str:
             out.append("{{#each %s}}%s{{/each}}" % (p.field, _emit(p.item, holes, hp)))
         elif p.kind == "opt":
             out.append("{{#if %s}}%s{{/if}}" % (p.field, _emit(p.body, holes, hp)))
+        elif p.opaque:
+            out.append("{{@opaque}}")
         elif p.volatile:
             out.append("{{@volatile:%s}}" % p.field)
         elif p.content_kind == "rich_html":
@@ -164,6 +166,8 @@ def _build(toks: list[tuple[str, str]], holes: dict, path: str) -> list:
         elif val.startswith("@volatile:"):
             field = val[len("@volatile:"):].strip()
             cur.append(_hole(field, holes, hp(field), volatile=True))
+        elif val == "@opaque" or val.startswith("@opaque:"):
+            cur.append(_hole("opaque", holes, hp("opaque"), opaque=True))
         else:
             cur.append(_hole(val, holes, hp(val)))
     return root

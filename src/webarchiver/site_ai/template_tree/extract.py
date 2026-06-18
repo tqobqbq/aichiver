@@ -90,6 +90,9 @@ def _extract(parts: list, canon: Canon, pos: int, end: int, drift: list[DriftIte
             miss = 0
             pos = idx + len(lit)
             continue
+        if p.opaque:                         # §3.4/R5: skip the whole subtree to its *matching* close
+            pos = canon.close_at.get(pos) or _next_anchor(parts, i + 1, text, pos, end)
+            continue                         # asserted by its boundary literals; content ignored, not stored
         nb = _next_anchor(parts, i + 1, text, pos, end)
         name = path + p.field
         if p.kind == "iter":

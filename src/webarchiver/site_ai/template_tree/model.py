@@ -25,6 +25,7 @@ class Hole:
     embedded: str | None = None                  # §8: handler name if this hole is script-embedded data
     field_assert: dict | None = None             # the per-field source assert (FieldSourceAssert shape)
     volatile: bool = False                       # §3.5: per-page-random (nonce/csrf) — induction *proposes*, never drops
+    opaque: bool = False                         # §3.4: LLM-granted — assert the boundary node, ignore its subtree (R5)
 
     @property
     def stored(self) -> bool:
@@ -150,6 +151,8 @@ def _hole_to_dict(h: Hole) -> dict:
         inner["field_assert"] = h.field_assert
     if h.volatile:
         inner["volatile"] = True
+    if h.opaque:
+        inner["opaque"] = True
     if h.count is not None:
         inner["count"] = list(h.count)
     if h.item is not None:                            # nested item/body carry only their parts
@@ -168,6 +171,7 @@ def _hole_from_dict(d: dict) -> Hole:
         embedded=h.get("embedded"),
         field_assert=h.get("field_assert"),
         volatile=bool(h.get("volatile", False)),
+        opaque=bool(h.get("opaque", False)),
         count=tuple(h["count"]) if h.get("count") else None,
         item=Template(parts=_parts_from_list(h["item"])) if h.get("item") else None,
         body=Template(parts=_parts_from_list(h["body"])) if h.get("body") else None,
