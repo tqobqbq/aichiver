@@ -5,19 +5,15 @@ from dataclasses import dataclass
 
 @dataclass(frozen=True, slots=True)
 class GenerationTriggerPolicy:
-    successful_html_url_threshold: int = 10
-    successful_url_threshold: int = 100
-    failed_only_url_threshold: int = 10
-    sample_limit: int = 10
-    trial_url_limit: int = 3
+    success_score_weight: int = 10
+    failure_score_weight: int = 1
+    generation_score_threshold: int = 100
 
     def __post_init__(self) -> None:
         for field_name in (
-            "successful_html_url_threshold",
-            "successful_url_threshold",
-            "failed_only_url_threshold",
-            "sample_limit",
-            "trial_url_limit",
+            "success_score_weight",
+            "failure_score_weight",
+            "generation_score_threshold",
         ):
             value = getattr(self, field_name)
             if isinstance(value, bool) or value < 1:
@@ -29,9 +25,11 @@ class ApexGenerationSignal:
     eligible: bool
     reason: str
     trigger: str | None
-    successful_html_url_count: int
-    successful_url_count: int
-    failed_only_url_count: int
+    success_count: int
+    failure_count: int
+    generation_score: int
+    site_ai_generation_attempt_count: int
+    next_generation_score: int
     route_script_id: int
 
     def as_dict(self) -> dict[str, object]:
@@ -39,8 +37,10 @@ class ApexGenerationSignal:
             "eligible": self.eligible,
             "reason": self.reason,
             "trigger": self.trigger,
-            "successful_html_url_count": self.successful_html_url_count,
-            "successful_url_count": self.successful_url_count,
-            "failed_only_url_count": self.failed_only_url_count,
+            "success_count": self.success_count,
+            "failure_count": self.failure_count,
+            "generation_score": self.generation_score,
+            "site_ai_generation_attempt_count": self.site_ai_generation_attempt_count,
+            "next_generation_score": self.next_generation_score,
             "route_script_id": self.route_script_id,
         }

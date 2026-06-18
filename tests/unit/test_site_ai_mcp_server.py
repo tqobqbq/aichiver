@@ -6,6 +6,7 @@ from sqlalchemy import create_engine
 from sqlalchemy.orm import sessionmaker
 
 from webarchiver.ai.cli_runtime import build_claude_argv, codex_mcp_config_flags
+from webarchiver.db.models import ApexDomain, Artifact, ArtifactFile
 from webarchiver.db.session import Base
 from webarchiver.site_ai.mcp_meta import META_TOOL_DEFINITIONS, SiteAiMetaTools, dispatch_meta_tool
 from webarchiver.site_ai.mcp_server import handle_request, serve
@@ -45,6 +46,61 @@ def test_dispatch_meta_tool_routes_by_name() -> None:
     assert "tools" in dispatch_meta_tool(meta, "list_tools", {})
     assert dispatch_meta_tool(meta, "describe_tool", {"name": "query_captures"})["name"] == "query_captures"
     assert dispatch_meta_tool(meta, "bogus", {})["error"] == "unknown_meta_tool"
+
+
+def test_query_table_supports_explicit_database_walk() -> None:
+    engine = create_engine("sqlite+pysqlite:///:memory:", future=True)
+    Base.metadata.create_all(engine)
+    session = sessionmaker(bind=engine, future=True)()
+    try:
+        session.add(ApexDomain(apex_hostname="example.com", success_count=11, failure_count=2))
+        session.commit()
+        meta = SiteAiMetaTools(SiteAiToolContext(db=session, apex_domain_id=1, apex_hostname="example.com"))
+
+        result = meta.call_tool(
+            "query_table",
+            {
+                "table": "apex_domains",
+                "columns": ["id", "apex_hostname", "success_count", "failure_count"],
+                "where": {"apex_hostname": "example.com"},
+                "order_by": "id",
+            },
+        )
+
+        assert result["status"] == "ok"
+        assert result["items"][0]["apex_hostname"] == "example.com"
+        assert result["items"][0]["success_count"] == 11
+    finally:
+        session.close()
+        engine.dispose()
+
+
+def test_fetch_artifact_content_reads_stored_payload_by_artifact_id() -> None:
+    class Storage:
+        def get_bytes(self, key: str) -> bytes:
+            assert key == "artifact-pack://1/0/31"
+            return b"<html><main>Stored page</main></html>"
+
+    engine = create_engine("sqlite+pysqlite:///:memory:", future=True)
+    Base.metadata.create_all(engine)
+    session = sessionmaker(bind=engine, future=True)()
+    try:
+        session.add(ArtifactFile(id=1, written_bytes=31))
+        session.add(Artifact(id=7, file_id=1, offset=0, size_bytes=31, content_hash="a" * 32))
+        session.commit()
+        meta = SiteAiMetaTools(
+            SiteAiToolContext(db=session, apex_domain_id=1, apex_hostname="example.com", storage=Storage())
+        )
+
+        result = meta.call_tool("fetch_artifact_content", {"artifact_id": 7, "content_type": "text/html"})
+
+        assert result["status"] == "ok"
+        assert result["artifact_id"] == 7
+        assert result["decode_ok"] is True
+        assert "Stored page" in result["text"]
+    finally:
+        session.close()
+        engine.dispose()
 
 
 def test_handle_request_initialize_list_and_call() -> None:

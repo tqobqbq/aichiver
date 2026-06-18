@@ -6,14 +6,14 @@
 
 对照 [`g3-final-ai-site-crawler-design.md`](g3-final-ai-site-crawler-design.md) 后，`g3-implementation-gaps.md` 原先列出的 11 个缺口判断是真实的，改进方向也合理；其中缺口 10 原为生产强制 approved Git tag，现已被 `g3-render-unification-and-typed-routing.md` 的 Part B 替换为类型化 router + 编号脚本溯源模型；缺口 11（上线后里程碑 LLM 审查自动执行）已完成实现。
 
-当前代码已按 G3 设计完成主线闭环：LLM 工具箱、LLM 自撰 `change_plan`、多脚本包、平台层 route/render/assert、staging/production 双 stage、refusal 审查展示、frontier 冻结测试、类型化 router 渲染、编号脚本溯源、上线后 LLM milestone review、notes 写入与 Git 审计、自治资源计划与受控 run-once 入口均已落地。原 approved Git tag 运行时校验已被 `g3-render-unification-and-typed-routing.md` 的 Part B 替换为 router + 编号脚本 + Git commit 审查模型。
+当前代码已按 G3 设计完成主线闭环：LLM 工具箱、LLM 自撰 `change_plan`、多脚本包、平台层 route/render/assert、staging/production 双 stage、refusal 审查展示、frontier 冻结测试、类型化 router 渲染、编号脚本溯源、上线后 LLM milestone review、Git 审计、自治资源计划与受控 run-once 入口均已落地。原 approved Git tag 运行时校验已被 `g3-render-unification-and-typed-routing.md` 的 Part B 替换为 router + 编号脚本 + Git commit 审查模型。
 
 ## 落实状态
 
 | # | 原缺口 | 状态 | 关键实现 |
 |---|---|---|---|
 | 1 | §4.1 交互式 LLM 工具箱 | 已实现 | `site_ai/tools.py` 定义 apex 受限工具；`ClaudeProvider.generate_spec()` 支持 Responses tool loop；service 注入 DB/storage/archive 上下文。 |
-| 2 | §4.3 LLM 写本地/全局笔记 | 已实现 | 生成工具支持 `read_notes`、`write_local_note`、`write_global_note`；production review 的 `update_notes` 也会受控写 notes 并写审计。 |
+| 2 | §4.3 LLM 写本地/全局笔记 | 已收敛 | 生成期 MCP 工具面已收紧为只读证据查询；保留 `read_notes`，不再暴露 `write_local_note`/`write_global_note` 这类副作用工具。 |
 | 3 | §10 `change_plan` 由 LLM 自撰 | 已实现 | `GeneratedSpecV1.change_plan` 必填；生成/拒绝/rewrite 均使用 LLM plan；包物化缺失 `generated_spec.change_plan` 时失败，不再伪造默认 plan。 |
 | 4 | §6.1 平台层 Route assert | 已实现 | 平台按 contract 匹配 route，调用 `assert_known_route()`，并校验 router 返回的脚本必须等于 contract extractor。 |
 | 5 | §6.5/§8.1 Trial 用包内 renderer | 已实现 | staging 存入 `record_view` 后经 `router.py` 路由到编号脚本的 `render_url()` 做 render assert，失败冻结并清空 staging。 |

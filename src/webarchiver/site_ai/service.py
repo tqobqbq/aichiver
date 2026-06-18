@@ -10,11 +10,8 @@ from uuid import uuid4
 
 from sqlalchemy.orm import Session
 
-from webarchiver.db.enums import CaptureStatus
 from webarchiver.db.models import (
     ApexDomain,
-    Artifact,
-    ContentTypeCode,
     FrontierAttempt,
     FullDomain,
     GetCapture,
@@ -22,7 +19,6 @@ from webarchiver.db.models import (
     SiteAiPackage,
     Url,
 )
-from webarchiver.replay.render_interpretation import _decode_with_charset_detection
 from webarchiver.scheduler.domain_identity import extract_apex_domain
 from webarchiver.site_ai.policy import ApexGenerationSignal, GenerationTriggerPolicy
 from webarchiver.site_ai.routing import route_script_id_for_apex
@@ -30,7 +26,6 @@ from webarchiver.site_ai.site_packages import materialize_site_package
 from webarchiver.site_ai.agent_generation import run_agent_generation
 from webarchiver.site_ai.governance import mark_package_rewrite_started, record_refused_generation
 from webarchiver.site_ai.path_safety import PathSafetyError, resolve_under
-from webarchiver.storage.factory import build_artifact_storage
 
 
 WorkflowFactory = Callable[[], Any]
@@ -118,12 +113,12 @@ class SiteAiCrawlerGenerationService:
         self,
         *,
         policy: GenerationTriggerPolicy | None = None,
-        storage_factory: Callable[[], Any] = build_artifact_storage,
+        storage_factory: Callable[[], Any] | None = None,
         now_fn: Callable[[], datetime] | None = None,
         agent_generation_fn: Callable[..., dict[str, object]] | None = None,
     ) -> None:
         self.policy = policy or GenerationTriggerPolicy()
-        self._storage_factory = storage_factory
+        _ = storage_factory  # retained for constructor compatibility; generation now queries evidence through MCP.
         self._now_fn = now_fn or (lambda: datetime.now(UTC))
         self._agent_generation_fn = agent_generation_fn or run_agent_generation
 
@@ -173,9 +168,11 @@ class SiteAiCrawlerGenerationService:
             eligible=True,
             reason="manual_request",
             trigger="manual_request",
-            successful_html_url_count=signal.successful_html_url_count,
-            successful_url_count=signal.successful_url_count,
-            failed_only_url_count=signal.failed_only_url_count,
+            success_count=signal.success_count,
+            failure_count=signal.failure_count,
+            generation_score=signal.generation_score,
+            site_ai_generation_attempt_count=signal.site_ai_generation_attempt_count,
+            next_generation_score=signal.next_generation_score,
             route_script_id=signal.route_script_id,
         )
         return self.generate_for_apex(db, apex, manual_signal)
@@ -183,66 +180,32 @@ class SiteAiCrawlerGenerationService:
     def generation_signal(self, db: Session, apex: ApexDomain) -> ApexGenerationSignal:
         route_script_id = route_script_id_for_apex(apex)
         pending_site_ai_package = _pending_site_ai_package(db, apex_domain_id=apex.id)
-        successful_html_url_count = len(
-            _successful_url_ids(
-                db,
-                apex_domain_id=apex.id,
-                limit=self.policy.successful_html_url_threshold,
-                html_only=True,
+        success_count = int(apex.success_count or 0)
+        failure_count = int(apex.failure_count or 0)
+        attempt_count = int(getattr(apex, "site_ai_generation_attempt_count", 0) or 0)
+        generation_score = success_count * self.policy.success_score_weight + failure_count * self.policy.failure_score_weight
+        next_generation_score = (attempt_count + 1) * self.policy.generation_score_threshold
+
+        def _signal(*, eligible: bool, reason: str, trigger: str | None) -> ApexGenerationSignal:
+            return ApexGenerationSignal(
+                eligible=eligible,
+                reason=reason,
+                trigger=trigger,
+                success_count=success_count,
+                failure_count=failure_count,
+                generation_score=generation_score,
+                site_ai_generation_attempt_count=attempt_count,
+                next_generation_score=next_generation_score,
+                route_script_id=route_script_id,
             )
-        )
-        successful_url_count = len(
-            _successful_url_ids(
-                db,
-                apex_domain_id=apex.id,
-                limit=self.policy.successful_url_threshold,
-                html_only=False,
-            )
-        )
-        failed_only_url_count = len(
-            _failed_only_url_ids(
-                db,
-                apex_domain_id=apex.id,
-                limit=self.policy.failed_only_url_threshold,
-            )
-        )
+
         if route_script_id:
-            return ApexGenerationSignal(
-                eligible=False,
-                reason="already_routed",
-                trigger=None,
-                successful_html_url_count=successful_html_url_count,
-                successful_url_count=successful_url_count,
-                failed_only_url_count=failed_only_url_count,
-                route_script_id=route_script_id,
-            )
+            return _signal(eligible=False, reason="already_routed", trigger=None)
         if pending_site_ai_package is not None:
-            return ApexGenerationSignal(
-                eligible=False,
-                reason=f"site_ai_package_{pending_site_ai_package.status}",
-                trigger=None,
-                successful_html_url_count=successful_html_url_count,
-                successful_url_count=successful_url_count,
-                failed_only_url_count=failed_only_url_count,
-                route_script_id=route_script_id,
-            )
-        if successful_html_url_count >= self.policy.successful_html_url_threshold:
-            trigger = "successful_html_url_threshold"
-        elif successful_url_count >= self.policy.successful_url_threshold:
-            trigger = "successful_url_threshold"
-        elif failed_only_url_count >= self.policy.failed_only_url_threshold:
-            trigger = "failed_only_url_threshold"
-        else:
-            trigger = None
-        return ApexGenerationSignal(
-            eligible=trigger is not None,
-            reason=trigger or "thresholds_not_met",
-            trigger=trigger,
-            successful_html_url_count=successful_html_url_count,
-            successful_url_count=successful_url_count,
-            failed_only_url_count=failed_only_url_count,
-            route_script_id=route_script_id,
-        )
+            return _signal(eligible=False, reason=f"site_ai_package_{pending_site_ai_package.status}", trigger=None)
+        if generation_score > next_generation_score:
+            return _signal(eligible=True, reason="generation_score_threshold", trigger="generation_score_threshold")
+        return _signal(eligible=False, reason="generation_score_below_attempt_threshold", trigger=None)
 
     def generate_for_apex(
         self,
@@ -253,29 +216,17 @@ class SiteAiCrawlerGenerationService:
         if route_script_id_for_apex(apex):
             return {"status": "skipped", "reason": "already_routed", "apex_domain_id": apex.id}
 
+        apex.site_ai_generation_attempt_count = int(getattr(apex, "site_ai_generation_attempt_count", 0) or 0) + 1
         self._write_generation_note(
             apex,
             status="running",
             signal=signal,
-            extra={"started_at": self._now_fn().isoformat()},
+            extra={
+                "started_at": self._now_fn().isoformat(),
+                "site_ai_generation_attempt_count": apex.site_ai_generation_attempt_count,
+            },
         )
         db.commit()
-
-        samples = self._build_samples(db, apex_domain_id=apex.id, trigger=signal.trigger)
-        if not samples:
-            self._write_generation_note(
-                apex,
-                status="skipped",
-                signal=signal,
-                extra={"reason": "no_usable_samples", "finished_at": self._now_fn().isoformat()},
-            )
-            db.commit()
-            return {
-                "status": "skipped",
-                "reason": "no_usable_samples",
-                "apex_domain_id": apex.id,
-                "signal": signal.as_dict(),
-            }
 
         try:
             generation_result = self._agent_generation_fn(
@@ -399,9 +350,6 @@ class SiteAiCrawlerGenerationService:
         if package.status != "frozen":
             raise ValueError("site AI package must be frozen before rewrite")
         apex = db.query(ApexDomain).filter(ApexDomain.id == package.apex_domain_id).one()
-        samples = self._build_samples(db, apex_domain_id=apex.id, trigger="rewrite")
-        if not samples:
-            raise ValueError("no usable samples for rewrite")
         rewrite_context = _rewrite_context(package, instruction=instruction)
         generation_result = self._agent_generation_fn(
             db,
@@ -460,25 +408,6 @@ class SiteAiCrawlerGenerationService:
             "rewrite_context": rewrite_context,
         }
 
-    def _build_samples(
-        self,
-        db: Session,
-        *,
-        apex_domain_id: int,
-        trigger: str | None,
-    ) -> list[dict[str, object]]:
-        samples = _successful_capture_samples(
-            db,
-            apex_domain_id=apex_domain_id,
-            limit=self.policy.sample_limit,
-            storage=self._storage_factory(),
-        )
-        if samples:
-            return samples
-        if trigger == "failed_only_url_threshold":
-            return _failed_url_samples(db, apex_domain_id=apex_domain_id, limit=self.policy.sample_limit)
-        return _successful_url_only_samples(db, apex_domain_id=apex_domain_id, limit=self.policy.sample_limit)
-
     def _apex_id_from_result(
         self,
         db: Session,
@@ -533,206 +462,6 @@ def _is_trial_or_blocked_result(result: dict[str, object]) -> bool:
     return status in {"trial_captured", "trial_failed", "blocked_trial_quota"}
 
 
-def _successful_url_ids(
-    db: Session,
-    *,
-    apex_domain_id: int,
-    limit: int,
-    html_only: bool,
-) -> set[int]:
-    url_ids: set[int] = set()
-    _extend_limited(url_ids, _successful_get_url_ids(db, apex_domain_id, limit=limit, html_only=html_only), limit)
-    if len(url_ids) < limit:
-        _extend_limited(url_ids, _successful_post_url_ids(db, apex_domain_id, limit=limit, html_only=html_only), limit)
-    return url_ids
-
-
-def _successful_get_url_ids(
-    db: Session,
-    apex_domain_id: int,
-    *,
-    limit: int,
-    html_only: bool,
-) -> list[int]:
-    query = (
-        db.query(GetCapture.url_id)
-        .join(Url, Url.id == GetCapture.url_id)
-        .join(FullDomain, FullDomain.id == Url.full_domain_id)
-        .filter(
-            FullDomain.apex_domain_id == apex_domain_id,
-            GetCapture.is_deleted.is_(False),
-            GetCapture.status == CaptureStatus.COMPLETED,
-            GetCapture.http_status >= 200,
-            GetCapture.http_status < 300,
-        )
-    )
-    if html_only:
-        query = query.join(ContentTypeCode, ContentTypeCode.id == GetCapture.content_type_code).filter(
-            _html_content_type_filter(ContentTypeCode.name)
-        )
-    return [int(row[0]) for row in query.distinct().limit(limit).all()]
-
-
-def _successful_post_url_ids(
-    db: Session,
-    apex_domain_id: int,
-    *,
-    limit: int,
-    html_only: bool,
-) -> list[int]:
-    query = (
-        db.query(PostCapture.url_id)
-        .join(Url, Url.id == PostCapture.url_id)
-        .join(FullDomain, FullDomain.id == Url.full_domain_id)
-        .filter(
-            FullDomain.apex_domain_id == apex_domain_id,
-            PostCapture.is_deleted.is_(False),
-            PostCapture.status == CaptureStatus.COMPLETED,
-            PostCapture.http_status >= 200,
-            PostCapture.http_status < 300,
-        )
-    )
-    if html_only:
-        query = query.join(ContentTypeCode, ContentTypeCode.id == PostCapture.content_type_code).filter(
-            _html_content_type_filter(ContentTypeCode.name)
-        )
-    return [int(row[0]) for row in query.distinct().limit(limit).all()]
-
-
-def _failed_only_url_ids(db: Session, *, apex_domain_id: int, limit: int) -> set[int]:
-    rows = (
-        db.query(Url.id)
-        .join(FullDomain, FullDomain.id == Url.full_domain_id)
-        .filter(
-            FullDomain.apex_domain_id == apex_domain_id,
-            Url.is_deleted.is_(False),
-            Url.last_success_at.is_(None),
-            Url.last_error_kind.isnot(None),
-            Url.consecutive_failures > 0,
-        )
-        .distinct()
-        .limit(limit)
-        .all()
-    )
-    return {int(row[0]) for row in rows}
-
-
-def _successful_capture_samples(
-    db: Session,
-    *,
-    apex_domain_id: int,
-    limit: int,
-    storage: Any,
-) -> list[dict[str, object]]:
-    samples: list[dict[str, object]] = []
-    rows = (
-        db.query(GetCapture, Url, ContentTypeCode.name)
-        .join(Url, Url.id == GetCapture.url_id)
-        .join(FullDomain, FullDomain.id == Url.full_domain_id)
-        .outerjoin(ContentTypeCode, ContentTypeCode.id == GetCapture.content_type_code)
-        .filter(
-            FullDomain.apex_domain_id == apex_domain_id,
-            GetCapture.is_deleted.is_(False),
-            GetCapture.status == CaptureStatus.COMPLETED,
-            GetCapture.http_status >= 200,
-            GetCapture.http_status < 300,
-            GetCapture.artifact_id.isnot(None),
-        )
-        .order_by(GetCapture.id.asc())
-        .limit(max(limit * 3, limit))
-        .all()
-    )
-    rows = sorted(rows, key=lambda row: (0 if _is_html_content_type(row[2]) else 1, row[0].id))
-    for capture, url, content_type in rows:
-        sample = _sample_from_get_capture(db, capture, url, content_type=content_type, storage=storage)
-        if sample is not None:
-            samples.append(sample)
-        if len(samples) >= limit:
-            break
-    return samples
-
-
-def _sample_from_get_capture(
-    db: Session,
-    capture: GetCapture,
-    url: Url,
-    *,
-    content_type: str | None,
-    storage: Any,
-) -> dict[str, object] | None:
-    if capture.artifact_id is None:
-        return None
-    artifact = (
-        db.query(Artifact)
-        .filter(Artifact.id == capture.artifact_id, Artifact.is_deleted.is_(False))
-        .one_or_none()
-    )
-    if artifact is None:
-        return None
-    try:
-        raw = storage.get_bytes(artifact.storage_path)
-    except FileNotFoundError:
-        return None
-    normalized_content_type = (content_type or "text/html").split(";", 1)[0].strip().lower()
-    decoded, decoded_ok, _ = _decode_with_charset_detection(raw, content_type=content_type or "text/html")
-    if not decoded_ok or decoded is None:
-        return None
-    sample: dict[str, object] = {
-        "url": capture.final_url or url.original_url,
-        "content_type": normalized_content_type,
-        "http_status": capture.http_status,
-        "source_capture_id": capture.id,
-        "capture_kind": "get",
-    }
-    if _is_html_content_type(content_type):
-        sample["html"] = decoded
-    else:
-        sample["text"] = decoded
-    return sample
-
-
-def _successful_url_only_samples(db: Session, *, apex_domain_id: int, limit: int) -> list[dict[str, object]]:
-    rows = (
-        db.query(Url)
-        .join(FullDomain, FullDomain.id == Url.full_domain_id)
-        .filter(
-            FullDomain.apex_domain_id == apex_domain_id,
-            Url.is_deleted.is_(False),
-            Url.last_success_at.isnot(None),
-        )
-        .order_by(Url.id.asc())
-        .limit(limit)
-        .all()
-    )
-    return [{"url": row.original_url, "source": "successful_url_without_decodable_capture"} for row in rows]
-
-
-def _failed_url_samples(db: Session, *, apex_domain_id: int, limit: int) -> list[dict[str, object]]:
-    rows = (
-        db.query(Url)
-        .join(FullDomain, FullDomain.id == Url.full_domain_id)
-        .filter(
-            FullDomain.apex_domain_id == apex_domain_id,
-            Url.is_deleted.is_(False),
-            Url.last_success_at.is_(None),
-            Url.last_error_kind.isnot(None),
-            Url.consecutive_failures > 0,
-        )
-        .order_by(Url.id.asc())
-        .limit(limit)
-        .all()
-    )
-    return [
-        {
-            "url": row.original_url,
-            "failure": True,
-            "error_kind": row.last_error_kind,
-            "consecutive_failures": row.consecutive_failures,
-        }
-        for row in rows
-    ]
-
-
 def _apex_id_for_capture(db: Session, *, capture_kind: str, capture_id: int) -> int | None:
     capture: Any
     if capture_kind == "get":
@@ -756,23 +485,6 @@ def _apex_id_for_url_id(db: Session, url_id: int | None) -> int | None:
         .one_or_none()
     )
     return int(row[0]) if row is not None else None
-
-
-def _html_content_type_filter(column: Any) -> Any:
-    lowered = column.ilike("text/html%")
-    return lowered | column.ilike("application/xhtml+xml%")
-
-
-def _is_html_content_type(content_type: str | None) -> bool:
-    text = (content_type or "").split(";", 1)[0].strip().lower()
-    return text in {"text/html", "application/xhtml+xml"}
-
-
-def _extend_limited(target: set[int], values: list[int], limit: int) -> None:
-    for value in values:
-        target.add(int(value))
-        if len(target) >= limit:
-            return
 
 
 def _refusal_package_dir(apex_domain_id: int) -> Path:
@@ -818,7 +530,7 @@ def _pending_site_ai_package(db: Session, *, apex_domain_id: int) -> SiteAiPacka
         db.query(SiteAiPackage)
         .filter(
             SiteAiPackage.apex_domain_id == apex_domain_id,
-            SiteAiPackage.status.in_(("staging", "candidate", "frozen", "refused")),
+            SiteAiPackage.status.in_(("staging", "candidate", "frozen")),
         )
         .order_by(SiteAiPackage.id.desc())
         .first()

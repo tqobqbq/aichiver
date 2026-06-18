@@ -39,6 +39,21 @@ class _ProductionReviewProvider:
         return {"decision": "continue", "reason": "stable enough for final human review", "note": "ok"}
 
 
+def _generation_signal(*, success_count: int = 11, failure_count: int = 0, attempt_count: int = 0) -> ApexGenerationSignal:
+    score = success_count * 10 + failure_count
+    return ApexGenerationSignal(
+        True,
+        "generation_score_threshold",
+        "generation_score_threshold",
+        success_count,
+        failure_count,
+        score,
+        attempt_count,
+        (attempt_count + 1) * 100,
+        0,
+    )
+
+
 def _agent_fn(result: dict[str, object], draft_root):
     """Fake run_agent_generation: the agent authors 0.py + router.py + template.json into its draft."""
     draft = Path(draft_root)
@@ -116,8 +131,7 @@ def test_generation_materializes_staging_package_without_production_route(db, tm
     )
     monkeypatch.setattr("webarchiver.site_ai.site_packages.get_script_root", lambda: tmp_path / "scripts_root")
     service = SiteAiCrawlerGenerationService(agent_generation_fn=_agent_fn(workflow.create_and_optionally_trial(), tmp_path / "draft"))
-    service._build_samples = lambda *args, **kwargs: [{"url": "https://example.com/a"}]  # type: ignore[method-assign]
-    signal = ApexGenerationSignal(True, "successful_html_url_threshold", "successful_html_url_threshold", 10, 10, 0, 0)
+    signal = _generation_signal()
 
     result = service.generate_for_apex(db, apex, signal)
 
@@ -147,8 +161,7 @@ def test_generation_refusal_records_refused_site_ai_package(db, tmp_path, monkey
     monkeypatch.setattr("webarchiver.site_ai.site_packages.get_script_root", lambda: tmp_path / "scripts_root")
     monkeypatch.setattr("webarchiver.site_ai.review_assets.get_script_root", lambda: tmp_path / "scripts_root")
     service = SiteAiCrawlerGenerationService(agent_generation_fn=_agent_fn(workflow.create_and_optionally_trial(), tmp_path / "draft"))
-    service._build_samples = lambda *args, **kwargs: [{"url": "https://example.com/a"}]  # type: ignore[method-assign]
-    signal = ApexGenerationSignal(True, "successful_html_url_threshold", "successful_html_url_threshold", 10, 10, 0, 0)
+    signal = _generation_signal()
 
     result = service.generate_for_apex(db, apex, signal)
 
@@ -159,8 +172,15 @@ def test_generation_refusal_records_refused_site_ai_package(db, tmp_path, monkey
     assert package.change_plan_json["decision"] == "refuse_generation"
 
 
-def test_refused_generation_blocks_repeated_automatic_generation(db) -> None:
-    apex = ApexDomain(apex_hostname="example.com", status="active", route_script_id=0)
+def test_generation_attempt_count_blocks_until_next_score_threshold(db) -> None:
+    apex = ApexDomain(
+        apex_hostname="example.com",
+        status="active",
+        route_script_id=0,
+        success_count=11,
+        failure_count=0,
+        site_ai_generation_attempt_count=1,
+    )
     db.add(apex)
     db.flush()
     db.add(
@@ -178,7 +198,9 @@ def test_refused_generation_blocks_repeated_automatic_generation(db) -> None:
     signal = SiteAiCrawlerGenerationService().generation_signal(db, apex)
 
     assert signal.eligible is False
-    assert signal.reason == "site_ai_package_refused"
+    assert signal.reason == "generation_score_below_attempt_threshold"
+    assert signal.generation_score == 110
+    assert signal.next_generation_score == 200
 
 
 def test_manual_generation_request_uses_manual_signal(db) -> None:
@@ -389,7 +411,6 @@ def test_rewrite_frozen_package_materializes_new_staging_candidate(db, tmp_path,
     }
     monkeypatch.setattr("webarchiver.site_ai.site_packages.get_script_root", lambda: tmp_path / "scripts_root")
     service = SiteAiCrawlerGenerationService(agent_generation_fn=_agent_fn(workflow.create_and_optionally_trial(), tmp_path / "draft"))
-    service._build_samples = lambda *args, **kwargs: [{"url": "https://example.com/a"}]  # type: ignore[method-assign]
 
     result = service.rewrite_frozen_package(db, package_id=package.id, instruction="skip recommendations")
 
@@ -517,7 +538,6 @@ def test_failure_evidence_is_temporary_and_cleared_after_rewrite(db, tmp_path, m
     )
     monkeypatch.setattr("webarchiver.site_ai.site_packages.get_script_root", lambda: tmp_path / "scripts_root")
     rewrite_service = SiteAiCrawlerGenerationService(agent_generation_fn=_agent_fn(workflow.create_and_optionally_trial(), tmp_path / "draft"))
-    rewrite_service._build_samples = lambda *args, **kwargs: [{"url": "https://example.com/a"}]  # type: ignore[method-assign]
 
     rewrite_service.rewrite_frozen_package(db, package_id=package.id, instruction="fix body selector")
 

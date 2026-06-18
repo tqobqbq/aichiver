@@ -30,9 +30,14 @@ from webarchiver.site_ai.path_safety import PathSafetyError, resolve_under
 from webarchiver.site_ai.script_generation import register_generated_script
 
 DEFAULT_SELECT_PROMPT = (
-    "Decide whether a site-specific crawler is worthwhile for this apex. Explore the read-only repo "
-    "and the apex evidence, then return a control envelope: request_folder (existing folder_id or a "
-    "new folder) to build one, or no_write to keep default capture."
+    "Decide whether a site-specific crawler is worthwhile for this apex. Use the webarchiver MCP "
+    "tools for evidence discovery. Common flow: call list_tools, inspect query_table and "
+    "fetch_artifact_content, query apex_domains for this apex_id/hostname, query full_domains by "
+    "apex_domain_id, query urls by full_domain_id, analyze URL patterns, query get_captures and "
+    "post_captures by url_id, then query artifacts and load promising HTML/text artifacts by "
+    "artifact_id. You may compare stored artifacts with pages you fetch yourself, but do not rely "
+    "on a fresh network fetch as the only evidence. Return a control envelope: request_folder "
+    "(existing folder_id or a new folder) to build one, or no_write to keep default capture."
 )
 DEFAULT_WRITE_PROMPT = (
     "You now have write access to your draft folder only. Author the crawler directly as numbered "
@@ -41,8 +46,9 @@ DEFAULT_WRITE_PROMPT = (
     "path of the chosen <n>.py ('' for an unknown route). Write template.json: the renderable "
     "template-with-holes plus a meta block carrying record_schema, record_identity, semantic_policy, "
     "record_asserts, failure_policy and page_required_selectors (the dissolved extraction contract), "
-    "with per-hole field_assert source constraints. When done, return a control envelope with "
-    "action=finish and artifacts={scripts:[...], router:'router.py', template:'template.json'}."
+    "with per-hole field_assert source constraints. Keep using query_table and fetch_artifact_content "
+    "for read-only evidence while authoring. When done, return a control envelope with action=finish "
+    "and artifacts={scripts:[...], router:'router.py', template:'template.json'}."
 )
 
 

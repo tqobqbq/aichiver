@@ -4,18 +4,16 @@ import json
 import re
 from dataclasses import dataclass, field
 from typing import Any, Callable
-from urllib.parse import urlparse
 
 from sqlalchemy.orm import Session
-from sqlalchemy import text
+from sqlalchemy import inspect, text
 
-from webarchiver.db.models import Artifact, ContentTypeCode, FullDomain, GetCapture, Url
+from webarchiver.db.models import Artifact, ContentTypeCode, FullDomain, GetCapture, PostCapture, Url
 from webarchiver.replay.render_interpretation import _decode_with_charset_detection
-from webarchiver.site_ai.review_assets import append_review_event, read_global_assets, read_package_assets, write_global_asset, write_package_asset
+from webarchiver.site_ai.review_assets import read_global_assets, read_package_assets
 from webarchiver.site_ai.template_tree.tool import assert_page_against_template, induce_page_template
 
 
-LOCAL_NOTE_KEYS = {"local_notes", "route_notes", "known_failures"}
 SCRIPT_TABLE_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]{0,63}$")
 
 
@@ -76,6 +74,20 @@ def site_ai_tool_definitions() -> list[dict[str, object]]:
             required=["table"],
         ),
         _tool(
+            "query_table",
+            "Query any database table by table name with optional equality filters, selected columns, ordering, and pagination. "
+            "Use this for explicit evidence discovery: apex_domains -> full_domains -> urls -> get_captures/post_captures -> artifacts.",
+            {
+                "table": {"type": "string"},
+                "columns": {"type": "array", "items": {"type": "string"}},
+                "where": {"type": "object", "additionalProperties": True},
+                "order_by": {"type": "string"},
+                "limit": {"type": "integer", "minimum": 1, "maximum": 200},
+                "offset": {"type": "integer", "minimum": 0},
+            },
+            required=["table"],
+        ),
+        _tool(
             "query_script_table",
             "Query a reviewed script-owned table by name with pagination; unavailable unless the table is declared in context.",
             {
@@ -86,69 +98,26 @@ def site_ai_tool_definitions() -> list[dict[str, object]]:
             required=["table"],
         ),
         _tool(
+            "fetch_artifact_content",
+            "Load artifact bytes by artifact_id and return decoded text/content metadata, capped by max_bytes. "
+            "Use this to inspect stored HTML or text when building a template.",
+            {
+                "artifact_id": {"type": "integer", "minimum": 1},
+                "max_bytes": {"type": "integer", "minimum": 1, "maximum": 1000000},
+                "content_type": {"type": "string"},
+            },
+            required=["artifact_id"],
+        ),
+        _tool(
             "fetch_capture_summary",
             "Return a compact decoded summary for one capture in the current apex.",
             {"capture_id": {"type": "integer", "minimum": 1}},
             required=["capture_id"],
         ),
         _tool(
-            "fetch_extra_sample",
-            "Capture one extra URL through the platform pipeline and return compact result metadata.",
-            {"url": {"type": "string"}},
-            required=["url"],
-        ),
-        _tool(
             "read_notes",
             "Read current local/global notes exposed to generation.",
             {},
-        ),
-        _tool(
-            "write_local_note",
-            "Write a package-local note through the reviewed asset surface.",
-            {"key": {"type": "string"}, "content": {"type": "string"}},
-            required=["key", "content"],
-        ),
-        _tool(
-            "write_global_note",
-            "Write the global notes asset through the reviewed asset surface.",
-            {"content": {"type": "string"}},
-            required=["content"],
-        ),
-        _tool(
-            "declare_change_plan_intent",
-            "Record a write or schema intent that must later appear in the LLM authored change_plan.",
-            {"intent": {"type": "object", "additionalProperties": True}},
-            required=["intent"],
-        ),
-        _tool(
-            "declare_table_change",
-            "Declare a custom table create/alter intent for review; the tool does not execute DDL.",
-            {"table": {"type": "string"}, "operation": {"type": "string"}, "schema": {"type": "object", "additionalProperties": True}},
-            required=["table", "operation"],
-        ),
-        _tool(
-            "declare_global_url_write",
-            "Declare URLs that should be written to the global URL table after review.",
-            {"urls": {"type": "array", "items": {"type": "string"}}, "reason": {"type": "string"}},
-            required=["urls", "reason"],
-        ),
-        _tool(
-            "declare_script_file_write",
-            "Declare an additional package script/template file to be materialized after review.",
-            {"path": {"type": "string"}, "purpose": {"type": "string"}, "content_summary": {"type": "string"}},
-            required=["path", "purpose", "content_summary"],
-        ),
-        _tool(
-            "declare_artifact_write",
-            "Declare artifact bytes or references that should be stored after review; the tool records intent only.",
-            {"artifact_kind": {"type": "string"}, "reason": {"type": "string"}, "content_summary": {"type": "string"}},
-            required=["artifact_kind", "reason", "content_summary"],
-        ),
-        _tool(
-            "declare_capture_artifact_path",
-            "Declare that the package should use the platform capture-to-artifact path after review.",
-            {"reason": {"type": "string"}, "content_types": {"type": "array", "items": {"type": "string"}}},
-            required=["reason"],
         ),
         _tool(
             "induce_page_template",
@@ -186,30 +155,16 @@ def build_site_ai_tool_executor(context: SiteAiToolContext | None) -> ToolExecut
                 return _query_artifacts(context, arguments)
             if name == "query_system_table":
                 return _query_system_table(context, arguments)
+            if name == "query_table":
+                return _query_table(context, arguments)
             if name == "query_script_table":
                 return _query_script_table(context, arguments)
+            if name == "fetch_artifact_content":
+                return _fetch_artifact_content(context, arguments)
             if name == "fetch_capture_summary":
                 return _fetch_capture_summary(context, arguments)
-            if name == "fetch_extra_sample":
-                return _fetch_extra_sample(context, arguments)
             if name == "read_notes":
                 return _read_notes(context)
-            if name == "write_local_note":
-                return _write_local_note(context, arguments)
-            if name == "write_global_note":
-                return _write_global_note(context, arguments)
-            if name == "declare_change_plan_intent":
-                return _declare_change_plan_intent(context, arguments)
-            if name == "declare_table_change":
-                return _declare_change_plan_intent(context, {"intent": {"kind": "table_change", **arguments}})
-            if name == "declare_global_url_write":
-                return _declare_change_plan_intent(context, {"intent": {"kind": "global_url_write", **arguments}})
-            if name == "declare_script_file_write":
-                return _declare_change_plan_intent(context, {"intent": {"kind": "script_file_write", **arguments}})
-            if name == "declare_artifact_write":
-                return _declare_change_plan_intent(context, {"intent": {"kind": "artifact_write", **arguments}})
-            if name == "declare_capture_artifact_path":
-                return _declare_change_plan_intent(context, {"intent": {"kind": "capture_artifact_path", **arguments}})
             if name == "induce_page_template":
                 return _induce_page_template(context, arguments)
             if name == "assert_page_against_template":
@@ -386,6 +341,71 @@ def _query_system_table(context: SiteAiToolContext, arguments: dict[str, object]
     return {"status": "error", "error": "unsupported_system_table", "table": table}
 
 
+def _query_table(context: SiteAiToolContext, arguments: dict[str, object]) -> dict[str, object]:
+    table = str(arguments.get("table") or "").strip()
+    if not SCRIPT_TABLE_RE.fullmatch(table):
+        return {"status": "error", "error": "invalid_table_name", "table": table}
+    bind = context.db.get_bind()
+    if bind is None:
+        return {"status": "error", "error": "database_bind_unavailable"}
+    inspector = inspect(bind)
+    if table not in set(inspector.get_table_names()):
+        return {"status": "error", "error": "unknown_table", "table": table}
+    available_columns = {str(item["name"]) for item in inspector.get_columns(table)}
+    requested_columns = arguments.get("columns")
+    if isinstance(requested_columns, list) and requested_columns:
+        columns = [str(item) for item in requested_columns]
+    else:
+        columns = sorted(available_columns)
+    invalid_columns = [col for col in columns if col not in available_columns or not SCRIPT_TABLE_RE.fullmatch(col)]
+    if invalid_columns:
+        return {"status": "error", "error": "invalid_columns", "columns": invalid_columns[:10]}
+
+    where_payload = arguments.get("where") if isinstance(arguments.get("where"), dict) else {}
+    where = {str(key): value for key, value in dict(where_payload or {}).items()}
+    invalid_where = [col for col in where if col not in available_columns or not SCRIPT_TABLE_RE.fullmatch(col)]
+    if invalid_where:
+        return {"status": "error", "error": "invalid_where_columns", "columns": invalid_where[:10]}
+
+    order_by = str(arguments.get("order_by") or "").strip()
+    order_clause = ""
+    if order_by:
+        direction = "DESC" if order_by.startswith("-") else "ASC"
+        order_column = order_by[1:] if order_by.startswith("-") else order_by
+        if order_column not in available_columns or not SCRIPT_TABLE_RE.fullmatch(order_column):
+            return {"status": "error", "error": "invalid_order_by", "order_by": order_by}
+        order_clause = f" ORDER BY {_quote_ident(order_column)} {direction}"
+
+    clauses: list[str] = []
+    params: dict[str, object] = {}
+    for index, (column, value) in enumerate(where.items()):
+        if not _allowed_filter_value(value):
+            return {"status": "error", "error": "unsupported_filter_value", "column": column}
+        if value is None:
+            clauses.append(f"{_quote_ident(column)} IS NULL")
+            continue
+        param = f"p{index}"
+        clauses.append(f"{_quote_ident(column)} = :{param}")
+        params[param] = value
+    where_clause = f" WHERE {' AND '.join(clauses)}" if clauses else ""
+    limit = _bounded_int(arguments.get("limit"), default=50, minimum=1, maximum=200)
+    offset = _bounded_int(arguments.get("offset"), default=0, maximum=100_000)
+    params.update({"limit": limit, "offset": offset})
+    sql = (
+        f"SELECT {', '.join(_quote_ident(col) for col in columns)} FROM {_quote_ident(table)}"
+        f"{where_clause}{order_clause} LIMIT :limit OFFSET :offset"
+    )
+    rows = context.db.execute(text(sql), params).mappings().all()
+    return {
+        "status": "ok",
+        "table": table,
+        "columns": columns,
+        "items": [_json_compact(dict(row)) for row in rows],
+        "limit": limit,
+        "offset": offset,
+    }
+
+
 def _query_script_table(context: SiteAiToolContext, arguments: dict[str, object]) -> dict[str, object]:
     table = str(arguments.get("table") or "").strip()
     if table not in context.script_table_names or not SCRIPT_TABLE_RE.fullmatch(table):
@@ -394,6 +414,64 @@ def _query_script_table(context: SiteAiToolContext, arguments: dict[str, object]
     offset = _bounded_int(arguments.get("offset"), default=0, maximum=100_000)
     rows = context.db.execute(text(f'SELECT * FROM "{table}" LIMIT :limit OFFSET :offset'), {"limit": limit, "offset": offset}).mappings().all()
     return {"status": "ok", "table": table, "items": [_json_compact(dict(row)) for row in rows], "limit": limit, "offset": offset}
+
+
+def _fetch_artifact_content(context: SiteAiToolContext, arguments: dict[str, object]) -> dict[str, object]:
+    artifact_id = _required_int(arguments.get("artifact_id"), "artifact_id")
+    if context.storage is None:
+        return {"status": "unavailable", "reason": "artifact_storage_not_configured", "artifact_id": artifact_id}
+    artifact = context.db.query(Artifact).filter(Artifact.id == artifact_id, Artifact.is_deleted.is_(False)).one_or_none()
+    if artifact is None:
+        return {"status": "not_found", "artifact_id": artifact_id}
+    try:
+        raw = context.storage.get_bytes(artifact.storage_path)
+    except FileNotFoundError:
+        return {"status": "not_found", "artifact_id": artifact_id, "storage_path": artifact.storage_path}
+    max_bytes = _bounded_int(arguments.get("max_bytes"), default=200_000, minimum=1, maximum=1_000_000)
+    chunk = raw[:max_bytes]
+    content_type = str(arguments.get("content_type") or _infer_artifact_content_type(context, artifact_id) or "text/html")
+    decoded, decoded_ok, _ = _decode_with_charset_detection(chunk, content_type=content_type)
+    return {
+        "status": "ok",
+        "artifact_id": artifact_id,
+        "storage_path": artifact.storage_path,
+        "content_hash": artifact.content_hash,
+        "size_bytes": len(raw),
+        "returned_bytes": len(chunk),
+        "truncated": len(raw) > len(chunk),
+        "content_type": content_type,
+        "decode_ok": decoded_ok and decoded is not None,
+        "text": decoded if decoded_ok and decoded is not None else "",
+    }
+
+
+def _infer_artifact_content_type(context: SiteAiToolContext, artifact_id: int) -> str | None:
+    get_row = (
+        context.db.query(ContentTypeCode.name)
+        .join(GetCapture, GetCapture.content_type_code == ContentTypeCode.id)
+        .filter(GetCapture.artifact_id == artifact_id)
+        .order_by(GetCapture.id.desc())
+        .first()
+    )
+    if get_row is not None and get_row[0]:
+        return str(get_row[0])
+    post_response = (
+        context.db.query(ContentTypeCode.name)
+        .join(PostCapture, PostCapture.content_type_code == ContentTypeCode.id)
+        .filter(PostCapture.response_artifact_id == artifact_id)
+        .order_by(PostCapture.id.desc())
+        .first()
+    )
+    if post_response is not None and post_response[0]:
+        return str(post_response[0])
+    post_request = (
+        context.db.query(ContentTypeCode.name)
+        .join(PostCapture, PostCapture.request_content_type_code == ContentTypeCode.id)
+        .filter(PostCapture.request_artifact_id == artifact_id)
+        .order_by(PostCapture.id.desc())
+        .first()
+    )
+    return str(post_request[0]) if post_request is not None and post_request[0] else None
 
 
 def _fetch_capture_summary(context: SiteAiToolContext, arguments: dict[str, object]) -> dict[str, object]:
@@ -437,18 +515,6 @@ def _fetch_capture_summary(context: SiteAiToolContext, arguments: dict[str, obje
         "preview": " ".join(text.split())[:1000],
     }
     return summary
-
-
-def _fetch_extra_sample(context: SiteAiToolContext, arguments: dict[str, object]) -> dict[str, object]:
-    url = str(arguments.get("url") or "").strip()
-    if not url:
-        raise ValueError("url is required")
-    if not _same_apex(url, context.apex_hostname):
-        return {"status": "error", "error": "url_outside_current_apex", "apex_hostname": context.apex_hostname}
-    if context.archive_service is None:
-        return {"status": "unavailable", "reason": "archive_service_not_configured"}
-    result = context.archive_service.capture_url(context.db, url)
-    return {"status": "ok", "capture_result": _json_compact(result)}
 
 
 def _induce_page_template(context: SiteAiToolContext, arguments: dict[str, object]) -> dict[str, object]:
@@ -545,37 +611,6 @@ def _read_notes(context: SiteAiToolContext) -> dict[str, object]:
     return {"status": "ok", "global_assets": read_global_assets(), "local_assets": local_assets, "package_path": context.package_path}
 
 
-def _write_local_note(context: SiteAiToolContext, arguments: dict[str, object]) -> dict[str, object]:
-    if not context.package_path:
-        return {"status": "unavailable", "reason": "package_path_not_configured"}
-    key = str(arguments.get("key") or "local_notes").strip() or "local_notes"
-    if key not in LOCAL_NOTE_KEYS:
-        return {"status": "error", "error": "unsupported_local_note_key", "key": key}
-    content = str(arguments.get("content") or "")
-    path = write_package_asset(context.package_path, key, content)
-    event = {"profile": "site-ai-llm-note-write-v1", "scope": "local", "key": key, "path": path}
-    append_review_event(context.package_path, event="llm_note_write", payload=event)
-    context.review_events.append(event)
-    return {"status": "ok", "path": path}
-
-
-def _write_global_note(context: SiteAiToolContext, arguments: dict[str, object]) -> dict[str, object]:
-    content = str(arguments.get("content") or "")
-    path = write_global_asset("global_notes", content)
-    event = {"profile": "site-ai-llm-note-write-v1", "scope": "global", "path": path}
-    if context.package_path:
-        append_review_event(context.package_path, event="llm_note_write", payload=event)
-    context.review_events.append(event)
-    return {"status": "ok", "path": path}
-
-
-def _declare_change_plan_intent(context: SiteAiToolContext, arguments: dict[str, object]) -> dict[str, object]:
-    intent = arguments.get("intent") if isinstance(arguments.get("intent"), dict) else {}
-    event = {"profile": "site-ai-change-plan-intent-v1", "intent": _json_compact(intent)}
-    context.review_events.append(event)
-    return {"status": "ok", "intent_recorded": event}
-
-
 def _bounded_int(value: object, *, default: int, maximum: int, minimum: int = 0) -> int:
     if isinstance(value, bool):
         return default
@@ -602,7 +637,11 @@ def _json_compact(value: object) -> object:
     return json.loads(json.dumps(value, ensure_ascii=False, default=str))
 
 
-def _same_apex(url: str, apex_hostname: str) -> bool:
-    host = (urlparse(url).hostname or "").lower().strip(".")
-    apex = apex_hostname.lower().strip(".")
-    return host == apex or host.endswith(f".{apex}")
+def _allowed_filter_value(value: object) -> bool:
+    return value is None or isinstance(value, (str, int, float, bool))
+
+
+def _quote_ident(value: str) -> str:
+    if not SCRIPT_TABLE_RE.fullmatch(value):
+        raise ValueError(f"unsafe SQL identifier: {value!r}")
+    return f'"{value}"'
