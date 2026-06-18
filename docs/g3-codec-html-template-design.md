@@ -456,7 +456,7 @@ should-fix 全部并入正文(跨字段相等断言 §3.3、per-crawler 迁移 �
 | Phase 1 规范形匹配 + 单遍 `assert_extract` + 严格 drift + 精确状态(ok/drift/extract_incomplete/route_mismatch/unrouted) + 废置信度闸门(`canon.py`) | ✅ committed |
 | Phase 2a codec.html 无损序列化(`codec.py`,`to_codec_html`/`from_codec_html`) | ✅ committed |
 | Phase 2b 深度索引(`canon.close_at`)+ opaque 子树跳到外层闭合(R5) | ✅ committed |
-| Phase 4 JSON 结构化(`embedded.align` 接回:常量断言 + 变量投影,键序无关)+ 跨字段相等断言 + 双重编码解码链≤2(R2) | ✅ committed |
+| Phase 4 JSON 结构化(`embedded.align` 接回:常量断言 + 变量投影,键序无关)+ 跨字段相等断言(R2);解码链经评审回退(需 induce 跨样本门控,改期) | ✅ committed |
 | Phase 3 残差 byte-exact 重建(`residual.py`,D5) | ✅ committed |
 | Phase 5a/6a 加性接线:materialize 持久化 `contracts/codec.html` + `load_codec`;LLM 工具 `induce_page_codec` / `assert_codec`(吃产物自检) | ✅ committed |
 
