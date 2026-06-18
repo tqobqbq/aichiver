@@ -233,7 +233,7 @@ ok | drift | route_mismatch | extract_incomplete | unrouted | error
 - **残差分两类,只有一类是失明信号**:
   - **声明放宽残差**:档 1(extract=false)区段原文 + 掩码区(若选择存样本快照)——这是 LLM 有意为之,不进失明信号。
   - **未解释残差**:洞边缘 trim、空白抖动、volatile 值、实体形式差异——其均值/趋势进 quality;持续上涨触发修复评估(§3.2 第二信号)。
-- 渲染语义修正:重建渲染**逐字回填,不再 `html.escape`、不再 `sanitize()`**(双重转义与"render 改写 JS"两 bug 根源;值来自页面原文,本就是合法转义形态)。安全过滤是**对外服务层的可选视图**,不属于重建(与"raw capture 原样存档、服务时另行处置"同一安全模型)。
+- 渲染语义(目标态 vs 现状,诚实标注):**目标**是重建渲染**逐字回填、不 escape/不 sanitize**(值来自页面原文,本就是合法转义形态;byte-exact 由残差兜底),安全过滤改为**对外服务层的可选视图**。**现状**:`render.py` 仍 `html.escape()`/`sanitize()`——它当前同时是**生产服务**渲染路径(`site_script_base._render_rows`),去掉转义会让对外 HTML 不安全;byte-exact 目前靠残差 diff 把双重转义补回(`residual.py`,见 `test_residual_reconstructs_entity_bearing_text`)。"逐字回填 + 独立服务层 sanitize"是与生产翻转(§13)一并落地的后续项,**尚未拆分**。
 - 同模板页 raw 去重(record+残差替代 raw)是 `storage_lifecycle` 后续选项;本设计只负责把等式做成立。
 
 ### 4.3 JSON 载体:结构化匹配(审查补全)
@@ -404,7 +404,7 @@ Phase 0–1 立即可做且独立于格式决策;2–3 解锁单文件产物与�
 | `embedded.py` | `align` 接回管线(结构化匹配);投影表;解码链;`match` 保留 |
 | `derive.py` | **eval 废除**(真实调用 `eval(expr,{"__builtins__":{}},dict(env))` at :25),词汇表 S-表达式求值;容差/策略保留 |
 | `labels.py` | 退役(LLM 直接改 codec.html;`prune` 物理删除语义废除);活测试改写 |
-| `render.py` | 重建渲染逐字回填;escape/sanitize 移出(服务层视图另设) |
+| `render.py` | 重建渲染逐字回填;escape/sanitize 移出(服务层视图另设)——**目标态;现状仍 escape/sanitize(§4.2),待生产翻转拆分** |
 | `safety.py` | volatile 启发式降为"提议器";sanitize 移到服务层 |
 | `model.py` | Hole 增 assert_depth/volatile/decode/结构化 derive_spec;to_hbs/sidecar 退役 |
 | `store.py` | 退役(CAS 死代码;raw 去重归 storage_lifecycle future) |
@@ -467,4 +467,11 @@ should-fix 全部并入正文(跨字段相等断言 §3.3、per-crawler 迁移 �
 - 翻转触及**每个 apex 包 + baseline 的实时 capture 路径**,与"细致保证不被破坏"冲突,须独立评审 + 影子并行(非致命 `assert_extract` 跑实时 HTML 收集 parity)→ parity 达标后再翻 + 历史 capture 迁移(§9.1 per-crawler)。
 - 同步落地项:`runtime_assertions` 结构断言退役(保留 `UnknownRoute`/`assert_route_resolved`)、Plan 编译 + 内容哈希缓存 + §5.3 调用层去浪费(热路径)、N.codec.html per-crawler 追加生命周期 + materialize 双射门/promote 拒覆盖/manifest 血缘。
 
-即:**R1–R8 引擎能力、codec.html 产物、residual、LLM 自检工具均已就位;最后的"生产唯一提取器"翻转是一个有明确前置依赖(LLM 闭环 + 在途重构)与影子并行→parity→迁移流程的独立评审变更。**
+即:**R1/R3/R4/R6/R7 引擎能力完成,codec.html 产物、residual、LLM 自检工具均已就位**。
+
+**引擎层仍为"部分"的需求(诚实标注,审计核实)**:
+
+- **R2 部分**:JSON 常量断言 + 变量投影 + 跨字段相等断言 ✅;但**解码链已回退**(自动解码毁坏合法 JSON 形字符串,需 induce 跨样本门控才安全),且**数字 token 保真未做**(`embedded.flatten`/`align` 用 `json.loads` 的值,`1.0` vs `1`/`1e3` 不保留原 token,§4.3 未满足)。
+- **R5 部分**:opaque(self 档)✅;§3.4 四档减法阶梯**只做了 opaque 一档**——`extract=false` / `assert-depth=structure` / `none` 未建(`Hole` 无 `assert_depth` 字段,codec 无 `data-wa--*` 节点属性层)。这三档与 `data-wa--` 节点属性解析耦合,随生产层一并落地。
+- **R8 性能 = 未建**:无 Plan 编译、无内容哈希缓存;residual 是**第二趟 render+diff**(非同遍,`residual.py` docstring 自述为"hot-path optimization noted for later"),无残差代数/opaque 掩码;§5.3 调用层未清。R8 当前只有"正确性优先"的原型,性能要求随生产翻转落地。
+- **render 现状**:仍 escape/sanitize(§4.2 诚实标注),目标态"逐字回填 + 服务层 sanitize 拆分"未做。
