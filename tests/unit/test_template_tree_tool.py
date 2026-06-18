@@ -28,7 +28,7 @@ def test_induce_tool_returns_compact_data_forward_view():
     out = induce_page_template(_samples())
     assert out["status"] == "ok" and out["page_type_count"] == 1
     template = out["templates"][0]
-    assert template["shippable"] is True
+    assert template["confidence"] >= 0.9           # confidence is metadata (no hard gate)
     fields = {f["field"]: f for f in template["fields"]}
     assert "h1" in fields
     assert fields["h1"]["samples"]                 # real sample values shown to the LLM
@@ -45,14 +45,14 @@ def test_induce_tool_handles_no_parseable_samples():
     assert induce_page_template([{"url": "u", "html": "   "}])["status"] == "no_template"
 
 
-def test_assert_tool_reports_ok_and_drift():
+def test_assert_tool_reports_ok_and_incomplete():
     samples = _samples()
     clean = _article("Fresh New Title", "Zed", "Another body paragraph plenty long.", ["a", "b", "c"])
     assert assert_page_against_template(samples, clean)["status"] == "ok"
     broken = clean.replace("<h1>Fresh New Title</h1>", "<h1></h1>")
-    drift = assert_page_against_template(samples, broken)
-    assert drift["status"] == "drift"
-    assert any(d["field"] == "h1" for d in drift["drift"])
+    res = assert_page_against_template(samples, broken)
+    assert res["status"] == "extract_incomplete"           # structure holds, required value empty
+    assert any(d["field"] == "h1" for d in res["drift"])
 
 
 def test_extract_and_render_round_trip_tools():

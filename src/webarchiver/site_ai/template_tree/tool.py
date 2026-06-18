@@ -9,8 +9,7 @@ samples — DB/storage plumbing stays in site_ai.tools.
 
 from __future__ import annotations
 
-from webarchiver.site_ai.template_tree.assertions import LOW_CONFIDENCE, assert_page
-from webarchiver.site_ai.template_tree.extract import extract
+from webarchiver.site_ai.template_tree.extract import assert_extract, extract
 from webarchiver.site_ai.template_tree.induce import induce
 from webarchiver.site_ai.template_tree.lex import tokenize
 from webarchiver.site_ai.template_tree.model import Hole, Template
@@ -32,7 +31,7 @@ def assert_page_against_template(samples: list[dict], html: str) -> dict:
     templates = induce(samples)
     if not templates:
         return {"status": "no_template", "reason": "no_parseable_samples"}
-    return assert_page(templates[0], html).to_json()
+    return assert_extract(templates[0], html).to_json()
 
 
 def extract_record(samples: list[dict], html: str) -> dict:
@@ -67,7 +66,6 @@ def _compact(t: Template, *, full_tree: bool) -> dict:
         "page_type": t.page_type,
         "sample_count": t.sample_count,
         "confidence": round(t.confidence, 3),
-        "shippable": t.confidence >= LOW_CONFIDENCE,
         "url_patterns": list(t.url_patterns),
         "landmarks": _landmarks(t),
         "fields": [_field(h) for h in t.holes()],

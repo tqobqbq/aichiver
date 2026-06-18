@@ -5,13 +5,12 @@ FIXED). The same artifact renders forward, extracts backward, and is the drift
 contract + record schema. See docs/g3-template-wrapper-render-extraction-design.md.
 """
 
-from webarchiver.site_ai.template_tree.assertions import (
+from webarchiver.site_ai.template_tree.extract import (
     AssertResult,
     DriftItem,
-    LOW_CONFIDENCE,
-    assert_page,
+    assert_extract,
+    extract,
 )
-from webarchiver.site_ai.template_tree.extract import extract
 from webarchiver.site_ai.template_tree.induce import induce
 from webarchiver.site_ai.template_tree.labels import apply_labels
 from webarchiver.site_ai.template_tree.lex import Tok, tokenize
@@ -25,10 +24,9 @@ __all__ = [
     "extract",
     "render",
     "apply_labels",
-    "assert_page",
+    "assert_extract",
     "AssertResult",
     "DriftItem",
-    "LOW_CONFIDENCE",
     "Hole",
     "Template",
 ]
