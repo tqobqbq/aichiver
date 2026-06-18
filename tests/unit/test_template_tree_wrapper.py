@@ -50,7 +50,7 @@ def test_atomic_holes_escape_rich_holes_do_not():
 
 
 def test_derived_field_is_computed_not_stored():
-    h = Hole(field="url", derived_from=("pid",), derive_fn="'/p/' + pid")
+    h = Hole(field="url", derive=["concat", {"lit": "/p/"}, {"field": "pid"}])
     assert resolve(h, {"pid": "42"}) == "/p/42"
     assert validate(h, {"pid": "42"}, "/p/42") is True
     assert validate(h, {"pid": "42"}, "/p/99") is False
@@ -110,13 +110,23 @@ def test_is_volatile_flags_nonces_not_real_data():
     assert not is_volatile(["12.50", "13.00"])
 
 
-def test_volatile_attribute_is_dropped_not_a_hole():
+def test_volatile_attribute_becomes_a_flagged_hole_not_dropped():
     toks = ["a1b2c3d4e5f6g7", "z9y8x7w6v5u4t3", "qq11ww22ee33rz", "mm44nn55oo66py", "kk77ll88jj99hx", "aa00bb11cc22dy"]
     def page(i):
         return f'<html><body><form><input name="csrf" value="{toks[i]}"><h1>Item {i}</h1></form></body></html>'
     t = induce([{"html": page(i)} for i in range(6)])[0]
-    assert "value=" not in t.to_hbs()        # random per-page token dropped, not a data hole
+    # no silent drop (§3.5): the random per-page token is captured as a hole, *flagged* volatile
+    vol = [h for h in t.walk_holes() if h.volatile]
+    assert len(vol) == 1 and "value=" in t.to_hbs()
     assert "{{h1}}" in t.to_hbs()
+
+
+def test_url_shaped_varying_attr_is_data_not_volatile():
+    def page(i):
+        return f'<html><body><main><a class="buy" href="/products/item-{i}00/details">Buy</a></main></body></html>'
+    t = induce([{"html": page(i)} for i in range(6)])[0]
+    assert 'href="{{buy_href}}"' in t.to_hbs()          # URL-shaped href is a data hole
+    assert not any(h.volatile for h in t.walk_holes())  # never mis-flagged as volatile junk
 
 
 # --- §4 resync extraction -------------------------------------------------- #
@@ -137,13 +147,13 @@ def test_apply_labels_renames_prunes_and_marks_derived():
     noise = next(h.field for h in t.holes() if h.kind == "iter")
     labels = {
         "h1": {"label": "useful", "name": "title"},
-        "price": {"label": "useful", "name": "price_text", "derived_from": ["title"], "derive_fn": "title"},
+        "price": {"label": "useful", "name": "price_text", "derive": ["identity", {"field": "title"}]},
         noise: {"label": "noise"},
     }
     t2 = apply_labels(t, labels)
     assert "title" in t2.fields and "h1" not in t2.fields    # frozen-key rename
     assert noise not in t2.fields                            # noise hard-deleted
-    assert t2.fields["price_text"].derived_from == ("title",)
+    assert t2.fields["price_text"].derive == ["identity", {"field": "title"}]
 
 
 # --- §8 embedded JSON folded into the record ------------------------------- #
@@ -159,11 +169,23 @@ def test_extract_folds_embedded_json_fields():
 
 # --- §9 derived mismatch policy -------------------------------------------- #
 def test_derived_mismatch_policy_branches():
-    h = Hole(field="url", derived_from=("pid",), derive_fn="'/p/' + pid")
+    h = Hole(field="url", derive=["concat", {"lit": "/p/"}, {"field": "pid"}])
     assert enforce(h, {"pid": "7"}, "/p/7") == "ok"
     assert enforce(h, {"pid": "7"}, "/x/7", policy="fallback_store") == "fallback_store"
     assert enforce(h, {"pid": "7"}, "/x/7", policy="warn") == "warn"
     assert enforce(h, {"pid": "7"}, "/x/7") == "hard_fail"
+
+
+def test_derive_is_a_closed_vocabulary_with_no_code_execution():
+    from webarchiver.site_ai.template_tree.derive import evaluate
+    # any fn outside the vocabulary (incl. the old eval-injection vectors) is inert → ""
+    assert evaluate(["eval", {"lit": "1+1"}], {}) == ""
+    assert evaluate(["__import__", {"lit": "os"}], {}) == ""
+    assert evaluate(["concat", {"field": "x"}, {"lit": "().__class__"}], {"x": "a"}) == "a().__class__"  # treated as text, never run
+    # vocabulary + composition behaves
+    assert evaluate(["slugify", {"field": "t"}], {"t": "Hello, World!"}) == "hello-world"
+    assert evaluate(["upper", ["strip", {"field": "t"}]], {"t": "  hi "}) == "HI"
+    assert evaluate(["number_format", {"field": "p"}, {"lit": "%.2f"}], {"p": "$51"}) == "51.00"
 
 
 # --- §13 content-addressed dedup ------------------------------------------- #

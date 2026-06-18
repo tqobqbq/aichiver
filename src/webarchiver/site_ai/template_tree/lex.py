@@ -28,7 +28,7 @@ class Tok:
     kind: str                                   # open|close|void|text|comment|doctype|rawtext
     raw: str
     name: str = ""                              # tag name (lowercased) for tags
-    attrs: tuple[tuple[str, str], ...] = ()     # (name, value) for open/void
+    attrs: tuple[tuple[str, str, str], ...] = ()  # (name, value, quote) for open/void
     classes: tuple[str, ...] = field(default=())  # structural class tokens (alignment identity)
 
     @property
@@ -38,6 +38,10 @@ class Tok:
         if self.kind == "close":
             return ("close", self.name)
         return (self.kind, self.name, self.classes)
+
+    @property
+    def attr_map(self) -> dict[str, str]:
+        return {n: v for n, v, _ in self.attrs}
 
 
 def structural_classes(class_value: str) -> tuple[str, ...]:
@@ -84,7 +88,7 @@ def tokenize(html: str) -> list[Tok]:
         name, attrs = _parse_open(raw)
         self_closing = raw.rstrip().endswith("/>")
         kind = "void" if (name in _VOID or self_closing) else "open"
-        classes = structural_classes(dict(attrs).get("class", ""))
+        classes = structural_classes(next((v for n, v, _ in attrs if n == "class"), ""))
         toks.append(Tok(kind, raw, name=name, attrs=attrs, classes=classes))
         i = end
         if kind == "open" and name in _RAWTEXT:
@@ -119,18 +123,20 @@ def _close_name(raw: str) -> str:
 _ATTR = re.compile(r"""([^\s/=>]+)(?:\s*=\s*("[^"]*"|'[^']*'|[^\s"'=<>`]+))?""")
 
 
-def _parse_open(raw: str) -> tuple[str, tuple[tuple[str, str], ...]]:
+def _parse_open(raw: str) -> tuple[str, tuple[tuple[str, str, str], ...]]:
     inner = raw[1:-1] if raw.endswith(">") else raw[1:]
     inner = inner.rstrip("/").strip()
     if not inner:
         return "", ()
     m = re.match(r"[^\s/>]+", inner)
     name = m.group(0).lower()
-    attrs: list[tuple[str, str]] = []
+    attrs: list[tuple[str, str, str]] = []
     for am in _ATTR.finditer(inner[m.end():]):
         key = am.group(1)
-        val = am.group(2) or ""
-        if val[:1] in "\"'" and val[-1:] == val[:1]:
-            val = val[1:-1]
-        attrs.append((key.lower(), val))
+        rawval = am.group(2) or ""
+        if len(rawval) >= 2 and rawval[0] in "\"'" and rawval[-1] == rawval[0]:
+            quote, val = rawval[0], rawval[1:-1]   # remember the quote char for faithful re-serialisation
+        else:
+            quote, val = "", rawval                # unquoted value or valueless attr (e.g. `disabled`)
+        attrs.append((key.lower(), val, quote))
     return name, tuple(attrs)

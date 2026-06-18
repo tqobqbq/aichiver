@@ -64,7 +64,7 @@ def discover_urls(html: str, base_url: str) -> list[str]:
         attr = _LINK_ATTR.get(tok.name)
         if not attr:
             continue
-        value = dict(tok.attrs).get(attr, "").strip()
+        value = tok.attr_map.get(attr, "").strip()
         if value and not value.lower().startswith(_SKIP_PREFIX):
             out.append(urljoin(base_url, value))
     return list(dict.fromkeys(out))

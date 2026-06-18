@@ -2,8 +2,9 @@
 
 - ``sanitize``: neutralise untrusted archived HTML before it is emitted raw via a
   ``{{{rich_html}}}`` hole (§10.3) — strip script/style, event handlers, js: URIs.
-- ``is_volatile``: tell per-page *junk* (nonce/csrf/random id) from real data, so a
-  value that merely "varies every page" is dropped rather than kept as a hole (§3.6).
+- ``is_volatile``: *classify* per-page junk (nonce/csrf/random id) vs real data. It only
+  reports; the caller (``induce._is_volatile_values``) flags the hole volatile and never
+  drops it — page bytes are always kept (§3.5).
 """
 
 from __future__ import annotations

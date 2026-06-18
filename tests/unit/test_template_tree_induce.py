@@ -1,6 +1,31 @@
 from webarchiver.site_ai.template_tree import induce
 
 
+def _dp_lcs_len(a, b):
+    m, k = len(a), len(b)
+    d = [[0] * (k + 1) for _ in range(m + 1)]
+    for i in range(m):
+        for j in range(k):
+            d[i + 1][j + 1] = d[i][j] + 1 if a[i] == b[j] else max(d[i][j + 1], d[i + 1][j])
+    return d[m][k]
+
+
+def test_myers_lcs_matches_reference_and_is_a_valid_alignment():
+    from webarchiver.site_ai.template_tree.induce import _lcs
+
+    cases = [
+        ([], []), ([1], []), ([], [1]), ([1, 2, 3], [1, 2, 3]),
+        ([1, 2, 3, 4], [2, 4, 1, 3]), (list("ABCABBA"), list("CBABAC")),
+        ([1, 1, 1], [1, 1]), (list("xaybzc"), list("abc")),
+    ]
+    for a, b in cases:
+        pairs = _lcs(a, b)
+        assert all(a[i] == b[j] for i, j in pairs)                      # every pair is a real match
+        assert all(pairs[t][0] < pairs[t + 1][0] and pairs[t][1] < pairs[t + 1][1]
+                   for t in range(len(pairs) - 1))                      # strictly increasing both axes
+        assert len(pairs) == _dp_lcs_len(a, b)                          # maximal (== reference LCS length)
+
+
 def _article(title, author, date, body, tags):
     lis = "".join(f"<li>{t}</li>" for t in tags)
     return (
@@ -89,3 +114,73 @@ def test_clustering_separates_two_page_types():
     trees = induce(samples)
     assert len(trees) == 2
     assert {t.sample_count for t in trees} == {4}
+
+
+def test_attribute_present_on_some_pages_is_not_dropped():
+    from webarchiver.site_ai.template_tree import extract
+
+    def page(i):
+        extra = f' data-id="{i}"' if i else ""        # absent on page 0, present on 1..5
+        return f'<html><body><main><div class="card"{extra}><h1>Item {i}</h1></div></main></body></html>'
+    t = induce([{"html": page(i)} for i in range(6)])[0]
+    rec = extract(t, page(3))
+    assert rec["h1"] == "Item 3"                       # neighbour still extracts (no frozen-page-0 anchor)
+    assert "{{" in t.to_hbs()                          # the differing attr region became a hole, not dropped
+
+
+def test_varying_comment_becomes_hole_not_frozen_literal():
+    from webarchiver.site_ai.template_tree import extract
+
+    def page(i):
+        return f"<html><body><!-- build {i}000 --><main><h1>Item {i}</h1></main></body></html>"
+    t = induce([{"html": page(i)} for i in range(6)])[0]
+    assert "build 0000" not in t.to_hbs()              # not frozen to page-0 bytes
+    assert extract(t, page(3))["h1"] == "Item 3"       # varying comment no longer poisons the next anchor
+
+
+def test_variable_short_list_is_iterator_even_below_three():
+    from webarchiver.site_ai.template_tree import extract
+
+    def page(i):
+        items = "".join(f'<li class="t">x{r}</li>' for r in range(1 + i % 2))   # 1 or 2 items per page
+        return f'<html><body><main><ul class="tags">{items}</ul></main></body></html>'
+    t = induce([{"html": page(i)} for i in range(6)])[0]
+    it = next((h for h in t.walk_holes() if h.kind == "iter"), None)
+    assert it is not None                              # 1↔2 varying count ⇒ iterator, not a None-extracting opt
+    assert len(extract(t, page(1))[it.field]) == 2
+
+
+def test_constant_sibling_pair_stays_fixed_not_an_iterator():
+    # two nav links, always exactly two → fixed structure, NOT an iterator (count never varies)
+    t = induce(_samples())[0]
+    assert '<nav><a href="/">Home</a><a href="/about">About</a></nav>' in t.to_hbs()
+
+
+def test_valueless_attr_survives_induction_verbatim():
+    def page(i):
+        return f"<html><body><main><button disabled>Buy {i}</button></main></body></html>"
+    t = induce([{"html": page(i)} for i in range(4)])[0]
+    assert "<button disabled>" in t.to_hbs()           # constant valueless attr kept, no crash, no quotes added
+
+
+def test_mixed_quote_varying_attr_does_not_swallow_the_page():
+    from webarchiver.site_ai.template_tree import extract
+
+    def page(i):
+        q = '"' if i % 2 == 0 else "'"
+        return f"<html><body><main><a class=\"buy\" href={q}/p/{i}{q}>Buy</a></main></body></html>"
+    t = induce([{"html": page(i)} for i in range(6)])[0]
+    # href quote alternates across pages → coarse attrs hole; extraction must still bound the value
+    for i in (0, 1):
+        attrs_val = next(v for k, v in extract(t, page(i)).items() if k.endswith("_attrs"))
+        assert f"/p/{i}" in attrs_val and "<" not in attrs_val   # captured the attr region, not the whole page
+
+
+def test_void_tag_varying_attr_keeps_source_closing():
+    from webarchiver.site_ai.template_tree import extract
+
+    def page(i):
+        return f'<html><body><main><img src="/img/{i}.png"><h1>Item {i}</h1></main></body></html>'
+    t = induce([{"html": page(i)} for i in range(5)])[0]
+    assert 'src="{{img_src}}">' in t.to_hbs()          # void <img> keeps '>' (not turned into '/>')
+    assert extract(t, page(2))["img_src"] == "/img/2.png"

@@ -36,7 +36,7 @@ def _assigned_json(body: str):
 
 
 def _attr(tok: Tok, name: str) -> str:
-    return dict(tok.attrs).get(name, "")
+    return tok.attr_map.get(name, "")
 
 
 # Ordered; first match wins. Append new carriers here — nothing else changes.

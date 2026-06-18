@@ -20,7 +20,8 @@ from webarchiver.site_ai.template_tree.lex import Tok, tokenize
 from webarchiver.site_ai.template_tree.model import Hole, Template
 from webarchiver.site_ai.template_tree.safety import is_volatile
 
-_ITER_MIN = 3          # a unit repeating >= this many times (in any page) is an iterator
+_ITER_MIN = 3              # a unit repeating >= this in any one page is an iterator outright
+_ITER_MIN_VARYING = 2      # >= this, plus a per-page count that varies across pages, is also an iterator
 _CLUSTER_JACCARD = 0.7
 _MIN_SAMPLES = 5       # below this, confidence is scaled down
 
@@ -57,26 +58,50 @@ def _balanced(unit: list[Tok]) -> bool:
 
 
 def _candidate_sigs(pages: list[list[Tok]]) -> set[tuple]:
-    """Unit signatures that repeat >= _ITER_MIN times consecutively in any page."""
-    sigs: set[tuple] = set()
+    """Unit signatures that are iterators: either repeating >= _ITER_MIN consecutively in
+    some page, or repeating >= 2 with a per-page count that *varies* across pages. The
+    cross-page test is what tells a real list (1 item here, 2 there) from a fixed pair of
+    siblings (e.g. two nav links, always 2) — only the former becomes an iterator."""
+    cand: set[tuple] = set()
     for toks in pages:
         n = len(toks)
         i = 0
         while i < n:
             found = False
-            for w in range(1, (n - i) // _ITER_MIN + 1):
+            for w in range(1, (n - i) // _ITER_MIN_VARYING + 1):
                 unit = toks[i:i + w]
                 if not _balanced(unit):
                     continue
                 reps = _count_reps(toks, i, w)
-                if reps >= _ITER_MIN:
-                    sigs.add(_unit_sig(unit))
+                if reps >= _ITER_MIN_VARYING:
+                    cand.add(_unit_sig(unit))
                     i += w * reps
                     found = True
                     break
             if not found:
                 i += 1
-    return sigs
+    return {sig for sig in cand if _is_iterator(sig, pages)}
+
+
+def _is_iterator(sig: tuple, pages: list[list[Tok]]) -> bool:
+    runs = [_max_run(toks, sig) for toks in pages]
+    if any(r >= _ITER_MIN for r in runs):
+        return True
+    return len({r for r in runs if r}) > 1          # count varies across pages where present
+
+
+def _max_run(toks: list[Tok], sig: tuple) -> int:
+    """Longest consecutive repetition of ``sig``'s unit in one page (1 if it appears once)."""
+    w, n = len(sig), len(toks)
+    best = i = 0
+    while i + w <= n:
+        if tuple(t.key for t in toks[i:i + w]) == sig:
+            reps = _count_reps(toks, i, w)
+            best = max(best, reps)
+            i += w * reps
+        else:
+            i += 1
+    return best
 
 
 def _count_reps(toks: list[Tok], i: int, w: int) -> int:
@@ -157,23 +182,51 @@ def _absorb(s: _Slot, x: Tok | _Iter) -> None:
 
 
 def _lcs(a: list[tuple], b: list[tuple]) -> list[tuple[int, int]]:
-    m, k = len(a), len(b)
-    dp = [[0] * (k + 1) for _ in range(m + 1)]
-    for i in range(m - 1, -1, -1):
-        for j in range(k - 1, -1, -1):
-            dp[i][j] = dp[i + 1][j + 1] + 1 if a[i] == b[j] else max(dp[i + 1][j], dp[i][j + 1])
-    out: list[tuple[int, int]] = []
-    i = j = 0
-    while i < m and j < k:
-        if a[i] == b[j]:
-            out.append((i, j))
-            i += 1
-            j += 1
-        elif dp[i + 1][j] >= dp[i][j + 1]:
-            i += 1
-        else:
-            j += 1
-    return out
+    """Matched ``(i, j)`` index pairs of a longest common subsequence — Myers O(ND).
+
+    For same-template pages the edit distance ``D`` is small, so this is near-linear,
+    unlike a full ``(m+1)×(k+1)`` DP table (O(m·k) time *and* memory) that blows up on
+    real 10⁴–10⁵-token pages.
+    """
+    n, m = len(a), len(b)
+    if n == 0 or m == 0:
+        return []
+    off = n + m
+    v = [0] * (2 * off + 1)
+    trace: list[list[int]] = []
+    for d in range(off + 1):
+        trace.append(v.copy())
+        for k in range(-d, d + 1, 2):
+            if k == -d or (k != d and v[off + k - 1] < v[off + k + 1]):
+                x = v[off + k + 1]                  # extend the snake downward (skip b[y])
+            else:
+                x = v[off + k - 1] + 1              # extend rightward (skip a[x])
+            y = x - k
+            while x < n and y < m and a[x] == b[y]:
+                x += 1
+                y += 1
+            v[off + k] = x
+            if x >= n and y >= m:
+                return _backtrack(trace, off, n, m)
+    return []
+
+
+def _backtrack(trace: list[list[int]], off: int, n: int, m: int) -> list[tuple[int, int]]:
+    pairs: list[tuple[int, int]] = []
+    x, y = n, m
+    for d in range(len(trace) - 1, -1, -1):
+        v = trace[d]
+        k = x - y
+        prev_k = k + 1 if (k == -d or (k != d and v[off + k - 1] < v[off + k + 1])) else k - 1
+        prev_x = v[off + prev_k]
+        prev_y = prev_x - prev_k
+        while x > prev_x and y > prev_y:            # diagonal run = matched tokens
+            pairs.append((x - 1, y - 1))
+            x -= 1
+            y -= 1
+        x, y = prev_x, prev_y
+    pairs.reverse()
+    return pairs
 
 
 def _merge_page(slots: list[_Slot], page: list[Tok | _Iter]) -> list[_Slot]:
@@ -272,7 +325,7 @@ def _to_parts(slots: list[_Slot], total: int, namer: _Namer) -> list:
             parts.append(Hole(
                 field=namer.name(ctx() + "_items"), kind="iter",
                 item=_build_template(list(s.units), [], "item"),
-                count=(min(counts), int(statistics.median(counts)), max(s.counts)),
+                count=(min(counts), int(statistics.median(counts)), max(counts)),
                 presence=s.present / total,
             ))
             i += 1
@@ -287,62 +340,95 @@ def _to_parts(slots: list[_Slot], total: int, namer: _Namer) -> list:
             if stack and stack[-1].name == tok.name:
                 stack.pop()
             lit.append(tok.raw)
-        elif tok.kind in ("text", "rawtext"):
+        elif tok.kind in ("text", "rawtext", "comment", "doctype"):
             if len({r.strip() for r in s.raws}) <= 1:
-                lit.append(tok.raw)
-            else:
+                lit.append(tok.raw)              # cross-page constant → verbatim literal
+            else:                                # varying text / script body / comment / doctype → a hole
                 flush()
                 eh = embedded.match(stack[-1]) if stack and stack[-1].name == "script" else None
                 parts.append(Hole(field=namer.name(ctx()), kind="var",
                                   content_kind="rich_html" if eh else "atomic",
                                   embedded=eh.name if eh else None,
                                   samples=tuple(r.strip() for r in s.raws[:3])))
-        else:
-            lit.append(tok.raw)
         i += 1
     flush()
     return parts
 
 
 def _emit_tag(tok: Tok, attrsets: list[tuple], lit: list[str], parts: list, namer: _Namer, flush) -> None:
-    """A FIXED tag is emitted verbatim; a tag with a varying attr becomes literal
-    fragments around attr holes; a per-page-random attr (nonce/csrf) is dropped."""
+    """Re-serialise a tag faithfully across pages. Identical-on-every-page → verbatim; a
+    value that varies (with a stable name, order and quote) → an attr hole; if attribute
+    names/order *or* quote chars differ across pages the whole attribute region becomes one
+    hole (keeps ``<tag`` / ``>`` as stable anchors). Nothing is silently dropped — a
+    per-page-random value is flagged volatile, not deleted."""
+    shapes = {tuple(n for n, _, _ in a) for a in attrsets}
     disp = _attr_disposition(attrsets)
-    if not any(d in ("hole", "drop") for d in disp.values()):
-        lit.append(tok.raw)                      # byte-faithful: nothing varies
+    clean = len(shapes) == 1 and not _mixed_quotes(attrsets)   # per-attr emit needs stable name+order+quote
+    if clean and not any(d == "hole" for d in disp.values()):
+        lit.append(tok.raw)                          # byte-faithful: nothing varies
         return
     base = tok.classes[-1] if tok.classes else tok.name
+    end = "/>" if tok.raw.rstrip().endswith("/>") else ">"    # preserve the source's own closing
+    if not clean:                                    # attr set/order/quote differs → one coarse attrs hole
+        lit.append(f"<{tok.name}")
+        flush()
+        parts.append(Hole(field=namer.name(f"{base}_attrs"), kind="var",
+                          samples=tuple(_attrs_text(a) for a in attrsets[:3])))
+        lit.append(end)
+        return
     lit.append(f"<{tok.name}")
-    for name, value in tok.attrs:
-        d = disp.get(name, "fixed")
-        if d == "drop":
+    for name, value, quote in tok.attrs:             # clean → per-attr structured emit
+        if disp.get(name) != "hole":
+            lit.append(_attr_text(name, value, quote))
             continue
-        if d == "hole":
-            lit.append(f' {name}="')
-            flush()
-            vals = [dict(a).get(name) for a in attrsets if name in dict(a)]
-            parts.append(Hole(field=namer.name(f"{base}_{name}"), kind="var",
-                              samples=tuple(v for v in vals if v)[:3]))
-            lit.append('"')
-        else:
-            lit.append(f' {name}="{value}"' if value else f" {name}")
-    lit.append("/>" if tok.kind == "void" else ">")
+        vals = [v for v in (_attr_value(a, name) for a in attrsets) if v]
+        lit.append(f" {name}={quote}")               # quote is consistent across pages (else coarse)
+        flush()
+        parts.append(Hole(field=namer.name(f"{base}_{name}"), kind="var",
+                          volatile=_is_volatile_values(vals), samples=tuple(vals[:3])))
+        lit.append(quote)
+    lit.append(end)
+
+
+def _attr_text(name: str, value: str, quote: str) -> str:
+    """One attribute, byte-faithful: ``name`` / ``name=value`` / ``name="value"`` per source quoting."""
+    return f" {name}={quote}{value}{quote}" if (value or quote) else f" {name}"
+
+
+def _attr_value(attrs: tuple, name: str) -> str:
+    return next((v for n, v, _ in attrs if n == name), "")
+
+
+def _attrs_text(attrs: tuple) -> str:
+    return "".join(_attr_text(n, v, q) for n, v, q in attrs)
+
+
+def _mixed_quotes(attrsets: list[tuple]) -> bool:
+    """True if some attribute uses different quote chars across pages (no stable anchor)."""
+    names = {n for a in attrsets for n, _, _ in a}
+    return any(len({q for a in attrsets for n, _, q in a if n == k}) > 1 for k in names)
 
 
 def _attr_disposition(attrsets: list[tuple]) -> dict[str, str]:
-    """Per attribute across pages: 'fixed' (constant) | 'hole' (data) | 'drop' (volatile)."""
+    """Per attribute across pages: 'fixed' (present on all, constant) | 'hole' (else)."""
     if len(attrsets) <= 1:
         return {}
     disp: dict[str, str] = {}
-    for k in {k for a in attrsets for k, _ in a}:
-        vals = [dict(a)[k] for a in attrsets if k in dict(a)]
-        if len(set(vals)) <= 1 and len(vals) == len(attrsets):
-            disp[k] = "fixed"
-        elif is_volatile(vals):
-            disp[k] = "drop"
-        else:
-            disp[k] = "hole"
+    for k in {n for a in attrsets for n, _, _ in a}:
+        present = [a for a in attrsets if any(n == k for n, _, _ in a)]
+        vals = [_attr_value(a, k) for a in present]
+        disp[k] = "fixed" if (len(present) == len(attrsets) and len(set(vals)) <= 1) else "hole"
     return disp
+
+
+_URLISH = ("/", "http://", "https://", "#", "?", "./", "../", "mailto:", "tel:")
+
+
+def _is_volatile_values(vals: list[str]) -> bool:
+    """Propose volatile for per-page-random tokens, but never for URL-shaped data (§3.5)."""
+    if any(v.startswith(_URLISH) or "/" in v for v in vals):
+        return False
+    return is_volatile(vals)
 
 
 def _confidence(slots: list[_Slot], total: int) -> float:

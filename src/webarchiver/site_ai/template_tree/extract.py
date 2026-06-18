@@ -52,10 +52,12 @@ def _extract(parts: list, text: str, pos: int) -> tuple[dict, int]:
 
 def _items(item: Template, block: str) -> list[dict]:
     lead = _first_literal(item.parts)
+    if not lead:                                # unanchored item: cannot split safely (§4.4)
+        return []
     out: list[dict] = []
     pos = 0
     while True:
-        start = block.find(lead, pos) if lead else pos
+        start = block.find(lead, pos)
         if start == -1:
             break
         rec, newpos = _extract(item.parts, block, start)

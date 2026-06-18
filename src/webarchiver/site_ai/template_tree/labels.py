@@ -12,7 +12,7 @@ from webarchiver.site_ai.template_tree.model import Template
 
 # labels: {provisional_field: {label?: useful|noise, name?: str,
 #                              content_kind?: atomic|rich_html,
-#                              derived_from?: [str], derive_fn?: str}}
+#                              derive?: list (closed-vocabulary S-expression, §3.3)}}
 
 
 def apply_labels(template: Template, labels: dict) -> Template:
@@ -24,9 +24,8 @@ def apply_labels(template: Template, labels: dict) -> Template:
             continue
         if spec.get("content_kind"):
             h.content_kind = spec["content_kind"]
-        if "derived_from" in spec:
-            h.derived_from = tuple(spec["derived_from"])
-            h.derive_fn = spec.get("derive_fn")
+        if "derive" in spec:
+            h.derive = spec["derive"]
         if spec.get("name"):                     # rename last — provisional key resolved the spec
             h.field = spec["name"]
     return t

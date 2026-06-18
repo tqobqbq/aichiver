@@ -21,14 +21,14 @@ class Hole:
     count: tuple[int, int, int] | None = None    # iter: (min, median, max)
     presence: float = 1.0
     samples: tuple[str, ...] = ()                # provenance only — NEVER rendered as data
-    derived_from: tuple[str, ...] = ()           # §9: if set, value computed not stored
-    derive_fn: str | None = None
+    derive: list | None = None                   # §3.3: closed-vocabulary S-expression; if set, value is computed not stored
     embedded: str | None = None                  # §8: handler name if this hole is script-embedded data
     field_assert: dict | None = None             # the per-field source assert (FieldSourceAssert shape)
+    volatile: bool = False                       # §3.5: per-page-random (nonce/csrf) — induction *proposes*, never drops
 
     @property
     def stored(self) -> bool:
-        return not self.derived_from
+        return self.derive is None
 
 
 @dataclass(slots=True)
@@ -134,13 +134,14 @@ def _hole_to_dict(h: Hole) -> dict:
     out: dict = {"hole": {"field": h.field, "kind": h.kind, "content_kind": h.content_kind,
                           "presence": round(h.presence, 3)}}
     inner = out["hole"]
-    if h.derived_from:
-        inner["derived_from"] = list(h.derived_from)
-        inner["derive_fn"] = h.derive_fn
+    if h.derive is not None:
+        inner["derive"] = h.derive
     if h.embedded:
         inner["embedded"] = h.embedded
     if h.field_assert:
         inner["field_assert"] = h.field_assert
+    if h.volatile:
+        inner["volatile"] = True
     if h.count is not None:
         inner["count"] = list(h.count)
     if h.item is not None:
@@ -155,9 +156,10 @@ def _hole_from_dict(d: dict) -> Hole:
     return Hole(
         field=h["field"], kind=h.get("kind", "var"), content_kind=h.get("content_kind", "atomic"),
         presence=float(h.get("presence", 1.0)),
-        derived_from=tuple(h.get("derived_from", ())), derive_fn=h.get("derive_fn"),
+        derive=h.get("derive"),
         embedded=h.get("embedded"),
         field_assert=h.get("field_assert"),
+        volatile=bool(h.get("volatile", False)),
         count=tuple(h["count"]) if h.get("count") else None,
         item=Template.from_dict(h["item"]) if h.get("item") else None,
         body=Template.from_dict(h["body"]) if h.get("body") else None,
@@ -168,9 +170,10 @@ def _hole_schema(h: Hole) -> dict:
     out: dict[str, object] = {"field": h.field, "kind": h.kind, "presence": round(h.presence, 3)}
     if h.kind == "var":
         out["content_kind"] = h.content_kind
-    if h.derived_from:
-        out["derived_from"] = list(h.derived_from)
-        out["derive_fn"] = h.derive_fn
+    if h.derive is not None:
+        out["derive"] = h.derive
+    if h.volatile:
+        out["volatile"] = True
     if h.count is not None:
         out["count"] = {"min": h.count[0], "median": h.count[1], "max": h.count[2]}
     if h.item is not None:

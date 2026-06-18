@@ -14,9 +14,23 @@ def test_byte_faithful_roundtrip():
 def test_attr_and_structural_class_parsing():
     a = tokenize('<a href="/x" class="btn lg-1 Hash9 wayyyy_too_long_token_to_keep_here">go</a>')[0]
     assert a.kind == "open" and a.name == "a"
-    assert dict(a.attrs)["href"] == "/x"
+    assert a.attr_map["href"] == "/x"
+    assert ("href", "/x", '"') in a.attrs                  # value + original quote char preserved
     # lowercase css names kept; Title-case enum, digit-hashes, over-long dropped
     assert a.classes == ("btn", "lg-1")
+
+
+def test_single_quoted_attr_preserves_quote_char():
+    a = tokenize("<a title='say \"hi\"' data-n=3>go</a>")[0]
+    assert ("title", 'say "hi"', "'") in a.attrs          # single quote remembered (faithful re-serialise)
+    assert ("data-n", "3", "") in a.attrs                 # unquoted value → empty quote
+
+
+def test_valueless_boolean_attr_parses_without_crashing():
+    t = tokenize("<button disabled type=submit>Go</button>")[0]
+    assert ("disabled", "", "") in t.attrs               # valueless boolean attr (no crash)
+    assert ("type", "submit", "") in t.attrs             # unquoted value
+    assert "".join(x.raw for x in tokenize("<input required>")) == "<input required>"
 
 
 def test_rawtext_script_body_is_one_opaque_token():
