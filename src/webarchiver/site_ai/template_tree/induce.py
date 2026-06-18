@@ -346,13 +346,24 @@ def _to_parts(slots: list[_Slot], total: int, namer: _Namer) -> list:
             else:                                # varying text / script body / comment / doctype → a hole
                 flush()
                 eh = embedded.match(stack[-1]) if stack and stack[-1].name == "script" else None
+                align = _embedded_align(eh, s.raws) if eh else None
                 parts.append(Hole(field=namer.name(ctx()), kind="var",
                                   content_kind="rich_html" if eh else "atomic",
                                   embedded=eh.name if eh else None,
+                                  embedded_align=align,
                                   samples=tuple(r.strip() for r in s.raws[:3])))
         i += 1
     flush()
     return parts
+
+
+def _embedded_align(handler, raws: list[str]) -> dict | None:
+    """Split a varying JSON carrier across samples into constant paths (assert) vs data paths (§4.3)."""
+    objs = [o for o in (handler.parse(r) for r in raws) if o is not None]
+    if len(objs) < 2:
+        return None
+    a = embedded.align(objs)
+    return a if (a["data_paths"] or a["constant"]) else None
 
 
 def _emit_tag(tok: Tok, attrsets: list[tuple], lit: list[str], parts: list, namer: _Namer, flush) -> None:

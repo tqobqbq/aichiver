@@ -23,6 +23,7 @@ class Hole:
     samples: tuple[str, ...] = ()                # provenance only — NEVER rendered as data
     derive: list | None = None                   # §3.3: closed-vocabulary S-expression; if set, value is computed not stored
     embedded: str | None = None                  # §8: handler name if this hole is script-embedded data
+    embedded_align: dict | None = None           # §4.3: {"constant": {path: val}, "data_paths": [...]} for a JSON carrier
     field_assert: dict | None = None             # the per-field source assert (FieldSourceAssert shape)
     volatile: bool = False                       # §3.5: per-page-random (nonce/csrf) — induction *proposes*, never drops
     opaque: bool = False                         # §3.4: LLM-granted — assert the boundary node, ignore its subtree (R5)
@@ -147,6 +148,8 @@ def _hole_to_dict(h: Hole) -> dict:
         inner["derive"] = h.derive
     if h.embedded:
         inner["embedded"] = h.embedded
+    if h.embedded_align:
+        inner["embedded_align"] = h.embedded_align
     if h.field_assert:
         inner["field_assert"] = h.field_assert
     if h.volatile:
@@ -169,6 +172,7 @@ def _hole_from_dict(d: dict) -> Hole:
         presence=float(h.get("presence", 1.0)),
         derive=h.get("derive"),
         embedded=h.get("embedded"),
+        embedded_align=h.get("embedded_align"),
         field_assert=h.get("field_assert"),
         volatile=bool(h.get("volatile", False)),
         opaque=bool(h.get("opaque", False)),

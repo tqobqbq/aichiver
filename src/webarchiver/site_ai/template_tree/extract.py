@@ -15,6 +15,7 @@ from dataclasses import dataclass, field
 
 from webarchiver.site_ai.template_tree import embedded
 from webarchiver.site_ai.template_tree.canon import Canon, canon_literal, canonicalize
+from webarchiver.site_ai.template_tree.derive import matches
 from webarchiver.site_ai.template_tree.model import Template
 
 _K_MISS = 4          # K consecutive anchor misses ⇒ route_mismatch + abort (perf fuse, §3.1)
@@ -51,6 +52,8 @@ def assert_extract(template: Template, html: str) -> AssertResult:
         return AssertResult("route_mismatch", [DriftItem(template.page_type, "route", "root_anchor_absent")])
     drift: list[DriftItem] = []
     record, _, routed = _extract(template.parts, canon, 0, len(canon.text), drift)
+    if routed:
+        _check_relations(template.meta, record, drift)
     return AssertResult("route_mismatch" if not routed else _status(drift), drift, record)
 
 
@@ -63,11 +66,39 @@ def extract(template: Template, html: str) -> dict:
 
 def _status(drift: list[DriftItem]) -> str:
     kinds = {d.kind for d in drift}
-    if "anchor" in kinds or "iterator" in kinds:
-        return "drift"                       # structure changed
+    if kinds & {"anchor", "iterator", "json", "equal"}:
+        return "drift"                       # structure / invariant-JSON / cross-field relation changed
     if "slot" in kinds:
         return "extract_incomplete"          # structure ok, a required value is missing
     return "ok"
+
+
+def _check_relations(meta: dict, record: dict, drift: list[DriftItem]) -> None:
+    """Cross-field relation asserts (§3.3b): the LLM declares two extracted values must be equal."""
+    for spec in meta.get("record_asserts", []) or []:
+        if spec.get("assert") != "equal":
+            continue
+        fields = spec.get("fields", [])
+        vals = [str(record.get(f, "")) for f in fields]
+        tol = spec.get("tol", "exact")
+        if len(vals) >= 2 and not all(matches(vals[0], v, mode=tol) for v in vals[1:]):
+            drift.append(DriftItem("=".join(fields), "equal", "values_differ", vals))
+
+
+def _fold_embedded(p, obj, record: dict, drift: list[DriftItem], name: str) -> None:
+    """Assert the carrier's constant JSON paths and project only its variable paths (§4.3)."""
+    leaves = dict(embedded.flatten(obj))
+    align = p.embedded_align
+    if not align:                            # no induced split → fold everything (back-compat)
+        for path, val in leaves.items():
+            record[f"{p.field}.{path}"] = val
+        return
+    for path, expected in align.get("constant", {}).items():
+        if leaves.get(path) != expected:     # an invariant JSON value changed → drift, not silent
+            drift.append(DriftItem(f"{name}.{path}", "json", "json_path_changed", leaves.get(path), expected))
+    for path in align.get("data_paths", ()):
+        if path in leaves:                   # projection: only the variable paths enter the record
+            record[f"{p.field}.{path}"] = leaves[path]
 
 
 def _extract(parts: list, canon: Canon, pos: int, end: int, drift: list[DriftItem], path: str = ""):
@@ -111,11 +142,10 @@ def _extract(parts: list, canon: Canon, pos: int, end: int, drift: list[DriftIte
         elif p.content_kind == "rich_html":
             chunk = canon.raw(pos, nb)
             record[p.field] = chunk
-            if p.embedded:                   # §8: fold embedded JSON data into the record
+            if p.embedded:                   # §4.3/§8: structured JSON carrier
                 obj = embedded.parse_named(p.embedded, chunk)
                 if obj is not None:
-                    for jpath, val in embedded.flatten(obj):
-                        record[f"{p.field}.{jpath}"] = val
+                    _fold_embedded(p, obj, record, drift, name)
             if p.stored and not chunk.strip():
                 drift.append(DriftItem(name, "slot", "slot_absent"))
         else:

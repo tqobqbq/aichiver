@@ -74,6 +74,8 @@ def _record(holes: dict, path: str, h: Hole) -> None:
         meta["derive"] = h.derive
     if h.embedded:
         meta["embedded"] = h.embedded
+    if h.embedded_align:
+        meta["embedded_align"] = h.embedded_align
     if h.field_assert:
         meta["field_assert"] = h.field_assert
     if meta:
@@ -184,6 +186,8 @@ def _hole(field: str, holes: dict, path: str, **kw) -> Hole:
         h.derive = meta["derive"]
     if "embedded" in meta:
         h.embedded = meta["embedded"]
+    if "embedded_align" in meta:
+        h.embedded_align = meta["embedded_align"]
     if "field_assert" in meta:
         h.field_assert = meta["field_assert"]
     return h
