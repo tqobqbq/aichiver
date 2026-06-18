@@ -115,19 +115,27 @@ class Template:
             "confidence": round(self.confidence, 3),
             "url_patterns": list(self.url_patterns),
             "meta": self.meta,
-            "parts": [p if isinstance(p, str) else _hole_to_dict(p) for p in self.parts],
+            "parts": _parts_to_list(self.parts),
         }
 
     @staticmethod
     def from_dict(d: dict) -> "Template":
         return Template(
-            parts=[p if isinstance(p, str) else _hole_from_dict(p) for p in d.get("parts", [])],
+            parts=_parts_from_list(d.get("parts", [])),
             page_type=d.get("page_type", "type-0"),
             sample_count=int(d.get("sample_count", 0)),
             confidence=float(d.get("confidence", 0.0)),
             url_patterns=tuple(d.get("url_patterns", ())),
             meta=dict(d.get("meta") or {}),
         )
+
+
+def _parts_to_list(parts: list) -> list:
+    return [p if isinstance(p, str) else _hole_to_dict(p) for p in parts]
+
+
+def _parts_from_list(lst: list) -> list:
+    return [p if isinstance(p, str) else _hole_from_dict(p) for p in lst]
 
 
 def _hole_to_dict(h: Hole) -> dict:
@@ -144,10 +152,10 @@ def _hole_to_dict(h: Hole) -> dict:
         inner["volatile"] = True
     if h.count is not None:
         inner["count"] = list(h.count)
-    if h.item is not None:
-        inner["item"] = h.item.to_dict()
+    if h.item is not None:                            # nested item/body carry only their parts
+        inner["item"] = _parts_to_list(h.item.parts)
     if h.body is not None:
-        inner["body"] = h.body.to_dict()
+        inner["body"] = _parts_to_list(h.body.parts)
     return out
 
 
@@ -161,8 +169,8 @@ def _hole_from_dict(d: dict) -> Hole:
         field_assert=h.get("field_assert"),
         volatile=bool(h.get("volatile", False)),
         count=tuple(h["count"]) if h.get("count") else None,
-        item=Template.from_dict(h["item"]) if h.get("item") else None,
-        body=Template.from_dict(h["body"]) if h.get("body") else None,
+        item=Template(parts=_parts_from_list(h["item"])) if h.get("item") else None,
+        body=Template(parts=_parts_from_list(h["body"])) if h.get("body") else None,
     )
 
 

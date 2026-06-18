@@ -9,6 +9,7 @@ samples — DB/storage plumbing stays in site_ai.tools.
 
 from __future__ import annotations
 
+from webarchiver.site_ai.template_tree.codec import to_codec_html
 from webarchiver.site_ai.template_tree.extract import assert_extract, extract
 from webarchiver.site_ai.template_tree.induce import induce
 from webarchiver.site_ai.template_tree.lex import tokenize
@@ -71,6 +72,7 @@ def _compact(t: Template, *, full_tree: bool) -> dict:
         "fields": [_field(h) for h in t.holes()],
     }
     if full_tree:
+        view["codec_html"] = to_codec_html(t)    # the single annotated-HTML artifact (§1, R6)
         view["hbs"] = t.to_hbs()
         view["sidecar"] = t.sidecar()
         view["template"] = t.to_dict()       # renderable artifact for package persistence (§6)
