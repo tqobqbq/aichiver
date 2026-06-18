@@ -100,6 +100,10 @@ def test_materialize_copies_authored_files_and_dissolves_contract_into_template(
     assert (package_dir / "0.py").exists()
     assert (package_dir / "router.py").exists()
     assert (package_dir / "contracts" / "template.json").exists()
+    assert (package_dir / "contracts" / "codec.html").exists()    # §1: the codec.html artifact is persisted
+    assert (package_dir / "contracts" / "codec.html").read_text(encoding="utf-8").startswith(
+        '<script type="application/webarchiver+codec">'
+    )
     assert not (package_dir / "contracts" / "extraction_contract.json").exists()
     assert not (package_dir / "assertions.py").exists()
     assert (package_dir / "scripts" / "migrations.py").exists()
@@ -187,6 +191,7 @@ def test_promote_copies_staging_into_production(tmp_path, monkeypatch) -> None:
     assert target.is_dir()
     assert (target / "manifest.json").exists()
     assert (target / "contracts" / "template.json").exists()
+    assert (target / "contracts" / "codec.html").exists()        # codec.html promotes with the package
     assert package.package_path == str(target)
 
 

@@ -9,7 +9,7 @@ samples — DB/storage plumbing stays in site_ai.tools.
 
 from __future__ import annotations
 
-from webarchiver.site_ai.template_tree.codec import to_codec_html
+from webarchiver.site_ai.template_tree.codec import from_codec_html, to_codec_html
 from webarchiver.site_ai.template_tree.extract import assert_extract, extract
 from webarchiver.site_ai.template_tree.induce import induce
 from webarchiver.site_ai.template_tree.lex import tokenize
@@ -33,6 +33,35 @@ def assert_page_against_template(samples: list[dict], html: str) -> dict:
     if not templates:
         return {"status": "no_template", "reason": "no_parseable_samples"}
     return assert_extract(templates[0], html).to_json()
+
+
+def induce_page_codec(samples: list[dict], *, page_type: str | None = None) -> dict:
+    """Induce templates and return the codec.html artifact + a region digest the LLM edits (§7.2)."""
+    templates = induce(samples)
+    if not templates:
+        return {"status": "no_template", "reason": "no_parseable_samples", "sample_count": len(samples)}
+    chosen = next((t for t in templates if t.page_type == page_type), templates[0])
+    return {
+        "status": "ok",
+        "page_type_count": len(templates),
+        "codec_html": to_codec_html(chosen),
+        "region_digest": _region_digest(chosen),
+        "samples_used": chosen.sample_count,
+    }
+
+
+def assert_codec(codec_html: str, html: str) -> dict:
+    """Self-check a codec.html artifact against one page (§7.2): the LLM's edit→check loop.
+
+    Unlike assert_page_against_template (which re-induces from samples), this eats the
+    *artifact* — so the agent can validate the codec it just edited.
+    """
+    return assert_extract(from_codec_html(codec_html), html).to_json()
+
+
+def _region_digest(t: Template) -> list[dict]:
+    """One row per hole — address, kind, role hint, samples, count — the LLM's decision view (§7.2)."""
+    return [_field(h) for h in t.holes()]
 
 
 def extract_record(samples: list[dict], html: str) -> dict:

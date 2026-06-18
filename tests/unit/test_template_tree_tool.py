@@ -1,6 +1,8 @@
 from webarchiver.site_ai.template_tree.tool import (
+    assert_codec,
     assert_page_against_template,
     extract_record,
+    induce_page_codec,
     induce_page_template,
     render_record,
 )
@@ -67,3 +69,20 @@ def test_tools_are_registered_on_site_ai_surface():
     names = {t["name"] for t in site_ai_tool_definitions()}
     assert "induce_page_template" in names
     assert "assert_page_against_template" in names
+
+
+def test_induce_page_codec_returns_artifact_and_digest():
+    out = induce_page_codec(_samples())
+    assert out["status"] == "ok"
+    assert out["codec_html"].startswith('<script type="application/webarchiver+codec">')
+    fields = {row["field"] for row in out["region_digest"]}
+    assert "h1" in fields                                  # the digest is the LLM's per-hole decision view
+
+
+def test_assert_codec_eats_the_artifact_for_self_check():
+    # the agent's edit→self-check loop: assert a page against an edited codec.html, not re-induced samples
+    codec = induce_page_codec(_samples())["codec_html"]
+    clean = _article("Fresh New Title", "Zed", "Another body paragraph plenty long.", ["a", "b", "c"])
+    assert assert_codec(codec, clean)["status"] == "ok"
+    broken = clean.replace("<h1>Fresh New Title</h1>", "<h1></h1>")
+    assert assert_codec(codec, broken)["status"] == "extract_incomplete"

@@ -15,12 +15,14 @@ from webarchiver.site_ai.contracts import SiteAiPackageManifest, TemplateContrac
 from webarchiver.site_ai.governance import create_staging_package
 from webarchiver.site_ai.path_safety import PathSafetyError, assert_no_symlinks, resolve_under
 from webarchiver.site_ai.review_assets import GLOBAL_ASSETS
+from webarchiver.site_ai.template_tree.codec import from_codec_html, to_codec_html
 from webarchiver.site_ai.template_tree.model import Template
 
 
 SITE_PACKAGES_DIRNAME = "site_packages"
 SITE_AI_STAGING_DIRNAME = ".site_ai_staging"
 TEMPLATE_PATH = Path("contracts") / "template.json"
+CODEC_PATH = Path("contracts") / "codec.html"
 QUALITY_CASES_PATH = "quality_cases.jsonl"
 
 _SAFE_APEX_RE = re.compile(r"[^a-z0-9.-]+")
@@ -135,6 +137,7 @@ def materialize_site_package(
 
     _write_text(package_dir / "router.py", Path(router_path).read_text(encoding="utf-8"))
     _write_json(package_dir / TEMPLATE_PATH, template.to_dict())
+    _write_text(package_dir / CODEC_PATH, to_codec_html(template))   # §1: the single annotated-HTML artifact
 
     manifest = SiteAiPackageManifest(
         apex_hostname=apex_hostname,
@@ -228,6 +231,19 @@ def load_package_manifest(package_dir: Path) -> SiteAiPackageManifest:
 
 def load_template_contract(package_dir: Path) -> TemplateContract:
     return TemplateContract.from_template(Template.from_dict(_read_json(package_dir / TEMPLATE_PATH)))
+
+
+def load_codec(package_dir: Path) -> Template:
+    """Load the codec.html artifact as a Template (the §1 single source of truth).
+
+    Prefers contracts/codec.html; falls back to contracts/template.json during the
+    transition while both are written (§9.1). The same Template feeds render,
+    extract and assert — one artifact, three readings.
+    """
+    codec = package_dir / CODEC_PATH
+    if codec.is_file():
+        return from_codec_html(codec.read_text(encoding="utf-8"))
+    return Template.from_dict(_read_json(package_dir / TEMPLATE_PATH))
 
 def _ensure_package_dirs(package_dir: Path) -> None:
     for relative in (
