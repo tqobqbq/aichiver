@@ -443,3 +443,28 @@ should-fix 全部并入正文(跨字段相等断言 §3.3、per-crawler 迁移 �
 3. **可以大幅度重构**:不为向后兼容保留丑陋分支或死代码;需要时直接重写模块、改数据模型(如 `derived_from`/`derive_fn` → 单一 `derive` S-表达式),旧形态不留残影。
 4. **不留兼容垃圾**:被取代的字段/函数/分支立即移除而非旁置;退役一个面时同步改其测试(见各 Phase 退出条件)。
 5. **安全优先于便利**:不接受任意可执行表达式(`eval` 已废,改封闭词汇表 §3.3);不静默丢弃页面字节(volatile 只提议不删除 §3.5)。
+
+---
+
+## 13. 实现状态(2026-06-18,main 已落地)
+
+引擎(`site_ai/template_tree/`)已按 R1–R8 + D1–D6 实现并推送(每 Phase 全树绿):
+
+| 内容 | 状态 |
+|---|---|
+| Phase 0 引擎纠错(属性并集/注释成洞/volatile 不删/引号保真/变长迭代器/嵌套断言/Myers/eval→词汇表) | ✅ committed |
+| Phase 1 规范形匹配 + 单遍 `assert_extract` + 严格 drift + 精确状态(ok/drift/extract_incomplete/route_mismatch/unrouted) + 废置信度闸门(`canon.py`) | ✅ committed |
+| Phase 2a codec.html 无损序列化(`codec.py`,`to_codec_html`/`from_codec_html`) | ✅ committed |
+| Phase 2b 深度索引(`canon.close_at`)+ opaque 子树跳到外层闭合(R5) | ✅ committed |
+| Phase 4 JSON 结构化(`embedded.align` 接回:常量断言 + 变量投影,键序无关)+ 跨字段相等断言(R2) | ✅ committed |
+| Phase 3 残差 byte-exact 重建(`residual.py`,D5) | ✅ committed |
+| Phase 5a/6a 加性接线:materialize 持久化 `contracts/codec.html` + `load_codec`;LLM 工具 `induce_page_codec` / `assert_codec`(吃产物自检) | ✅ committed |
+
+**仍待的最后一步——引擎成为生产唯一提取器(D1 的"authoritative flip"):刻意推迟,理由如下**(经生产路径与在途 mainline-3 评估,§见提交说明):
+
+- 当前生产记录是 capture 脚本内**命令式**(readability + CSS 选择器)构建(`baseline_script_base.site_ai_record_view`),断言走选择器式 `runtime_assertions.assert_html_structure`;codec 引擎的 render 半已在产、extract 半尚无生产调用。
+- 翻转为 codec 提取**会改变记录的字段形状**(模板洞名 vs `record_schema`),因此**依赖 Phase 6 完整 LLM 闭环**先产出 schema 对齐的 codec(洞名=schema 字段),而 Phase 6 又依赖在途 MCP 重构(`query_table`/`fetch_artifact_content`,未提交)落地。
+- 翻转触及**每个 apex 包 + baseline 的实时 capture 路径**,与"细致保证不被破坏"冲突,须独立评审 + 影子并行(非致命 `assert_extract` 跑实时 HTML 收集 parity)→ parity 达标后再翻 + 历史 capture 迁移(§9.1 per-crawler)。
+- 同步落地项:`runtime_assertions` 结构断言退役(保留 `UnknownRoute`/`assert_route_resolved`)、Plan 编译 + 内容哈希缓存 + §5.3 调用层去浪费(热路径)、N.codec.html per-crawler 追加生命周期 + materialize 双射门/promote 拒覆盖/manifest 血缘。
+
+即:**R1–R8 引擎能力、codec.html 产物、residual、LLM 自检工具均已就位;最后的"生产唯一提取器"翻转是一个有明确前置依赖(LLM 闭环 + 在途重构)与影子并行→parity→迁移流程的独立评审变更。**
