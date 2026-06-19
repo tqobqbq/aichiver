@@ -114,6 +114,7 @@ def materialize_site_package(
     _ensure_package_dirs(package_dir)
 
     template = Template.from_dict(_read_json(Path(template_path)))
+    template.meta = derive_codec_meta(template, apex_hostname=apex_hostname)  # D1: the codec IS the schema
     TemplateContractMeta.model_validate(template.meta)  # fail fast on a malformed dissolved contract
 
     route_scripts: list[dict[str, object]] = []
@@ -252,14 +253,17 @@ def derive_codec_meta(template: Template, *, apex_hostname: str | None = None) -
     The record is hole-keyed; ``source_url`` is injected by the capture path. Required =
     always-present stored atomic holes + source_url; key = source_url; useful_data = every
     stored hole. This makes any induced/authored codec directly usable as the production
-    extractor without a hand-authored schema.
+    extractor without a hand-authored schema (the "template IS the schema" unification).
+
+    Authored ``semantic_policy`` (noise classification) and ``failure_policy`` are preserved;
+    ``page_required_selectors`` is dropped (codec literal anchors are the structural assert, §8).
     """
     top = list(template.holes())
     required = ["source_url"] + [h.field for h in top
                                  if h.stored and h.kind == "var" and not h.opaque and h.presence >= 1.0]
     optional = [h.field for h in top if h.field not in required and h.stored and not h.opaque]
     useful = [h.field for h in template.walk_holes() if h.stored and not h.opaque] or ["source_url"]
-    return {
+    meta: dict = {
         "contract_version": "site-ai-template-v1",
         "apex_hostname": apex_hostname,
         "record_schema": {
@@ -272,6 +276,12 @@ def derive_codec_meta(template: Template, *, apex_hostname: str | None = None) -
         "semantic_policy": {"useful_data": list(dict.fromkeys(useful))},
         "extraction_engine": "codec",
     }
+    authored = template.meta or {}
+    if isinstance(authored.get("semantic_policy"), dict) and authored["semantic_policy"].get("useful_data"):
+        meta["semantic_policy"] = authored["semantic_policy"]
+    if isinstance(authored.get("failure_policy"), dict):
+        meta["failure_policy"] = authored["failure_policy"]
+    return meta
 
 def _ensure_package_dirs(package_dir: Path) -> None:
     for relative in (

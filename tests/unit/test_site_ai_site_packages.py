@@ -91,9 +91,11 @@ def test_materialize_copies_authored_files_and_dissolves_contract_into_template(
     assert manifest.status == "staging"
     assert manifest.entrypoints == {"router": "router.py"}
     assert contract.record_schema.record_type == "article"
-    assert contract.html_structure_asserts.page_required_selectors == ["main", "article"]
+    assert contract.meta.extraction_engine == "codec"                       # D1: codec is the extractor
+    assert set(contract.record_schema.required_fields) >= {"source_url", "title", "body"}   # schema = holes
+    assert contract.html_structure_asserts.page_required_selectors == []    # codec literal anchors replace these (§8)
     assert contract.html_structure_asserts.field_asserts["body"].forbidden_ancestors == ["nav", "footer", "aside", ".ad"]
-    assert contract.semantic_policy.noise_even_if_variable == ["ads", "previous/next links"]
+    assert contract.semantic_policy.noise_even_if_variable == ["ads", "previous/next links"]   # authored policy preserved
     assert result["route_scripts"] == [
         {"script_id": 42, "script_path": str(package_dir / "0.py"), "package_relative_path": "0.py"}
     ]
