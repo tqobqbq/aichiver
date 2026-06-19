@@ -33,6 +33,40 @@ class SiteScript(BaselineCrawlerScript):
     custom_table_name: str | None = None
     custom_table_columns: dict = {}
 
+    def site_ai_record_view(self, *, script_id, url, capture_result, artifact_id):
+        """D1: when the package codec declares extraction_engine="codec", build the record by
+        running the codec engine (assert_extract) over the page; else the legacy imperative path."""
+        if self._uses_codec_engine():
+            return self._codec_record_view(
+                script_id=script_id, url=url, capture_result=capture_result, artifact_id=artifact_id,
+            )
+        return super().site_ai_record_view(
+            script_id=script_id, url=url, capture_result=capture_result, artifact_id=artifact_id,
+        )
+
+    def _uses_codec_engine(self) -> bool:
+        template = self._wrapper_template()
+        return bool(template) and str(template.meta.get("extraction_engine")) == "codec"
+
+    def _codec_record_view(self, *, script_id, url, capture_result, artifact_id):
+        if not self.save_useful_information_only:
+            return None
+        from webarchiver.site_ai.template_tree import assert_extract
+
+        template = self._wrapper_template()
+        html = capture_result.html or capture_result.text_content or (capture_result.raw_bytes or b"").decode("utf-8", errors="ignore")
+        extracted = assert_extract(template, html).extracted
+        record: dict[str, object] = {
+            "source_url": capture_result.final_url or url,
+            "artifact_refs": {
+                "useful_payload": {"artifact_id": artifact_id, "script_id": script_id, "kind": "site_ai_useful_artifact"}
+            },
+        }
+        for key, value in extracted.items():
+            if value not in (None, "", [], {}):
+                record[key] = value
+        return record
+
     def artifact_payload(self, *, script_id: int, url: str, capture_result):
         payload, content_type, processor_id = super().artifact_payload(
             script_id=script_id,
@@ -172,19 +206,16 @@ class SiteScript(BaselineCrawlerScript):
         )
 
     def _wrapper_template(self):
-        """Load the persisted wrapper template (§5/§6); None → fall back to render_records."""
+        """Load the single codec artifact (§1): prefers contracts/codec.html, falls back to
+        template.json. Drives both render and (when extraction_engine=codec) extraction."""
         if not self.package_dir:
             return None
-        import json
         from pathlib import Path
 
-        path = Path(self.package_dir) / "contracts" / "template.json"
-        if not path.exists():
-            return None
         try:
-            from webarchiver.site_ai.template_tree.model import Template
+            from webarchiver.site_ai.site_packages import load_codec
 
-            return Template.from_dict(json.loads(path.read_text(encoding="utf-8")))
+            return load_codec(Path(self.package_dir))
         except Exception:
             return None
 

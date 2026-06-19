@@ -253,6 +253,10 @@ class TemplateContractMeta(BaseModel):
     semantic_policy: SemanticPolicyContract
     record_asserts: RecordAsserts = Field(default_factory=RecordAsserts)
     failure_policy: FailurePolicy = Field(default_factory=FailurePolicy)
+    # D1: which engine builds the record. "codec" → the template_tree codec engine
+    # (assert_extract over the package codec) is the extractor + structural asserter;
+    # "imperative" → legacy readability + CSS selectors.
+    extraction_engine: Literal["imperative", "codec"] = "imperative"
 
     @field_validator("page_required_selectors")
     @classmethod

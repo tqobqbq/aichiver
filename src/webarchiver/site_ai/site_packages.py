@@ -245,6 +245,34 @@ def load_codec(package_dir: Path) -> Template:
         return from_codec_html(codec.read_text(encoding="utf-8"))
     return Template.from_dict(_read_json(package_dir / TEMPLATE_PATH))
 
+
+def derive_codec_meta(template: Template, *, apex_hostname: str | None = None) -> dict:
+    """Derive a self-describing, codec-extraction-ready contract meta from a codec's holes (D1).
+
+    The record is hole-keyed; ``source_url`` is injected by the capture path. Required =
+    always-present stored atomic holes + source_url; key = source_url; useful_data = every
+    stored hole. This makes any induced/authored codec directly usable as the production
+    extractor without a hand-authored schema.
+    """
+    top = list(template.holes())
+    required = ["source_url"] + [h.field for h in top
+                                 if h.stored and h.kind == "var" and not h.opaque and h.presence >= 1.0]
+    optional = [h.field for h in top if h.field not in required and h.stored and not h.opaque]
+    useful = [h.field for h in template.walk_holes() if h.stored and not h.opaque] or ["source_url"]
+    return {
+        "contract_version": "site-ai-template-v1",
+        "apex_hostname": apex_hostname,
+        "record_schema": {
+            "record_type": template.page_type or "record",
+            "required_fields": list(dict.fromkeys(required)),
+            "optional_fields": list(dict.fromkeys(optional)),
+            "key_fields": ["source_url"],
+        },
+        "record_identity": {"source_url_field": "source_url", "url_to_record_cardinality": "one"},
+        "semantic_policy": {"useful_data": list(dict.fromkeys(useful))},
+        "extraction_engine": "codec",
+    }
+
 def _ensure_package_dirs(package_dir: Path) -> None:
     for relative in (
         Path("contracts"),
