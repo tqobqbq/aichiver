@@ -226,6 +226,22 @@ def discard_review_package_files(*, package: Any) -> bool:
     return True
 
 
+def migrate_package_to_codec(package_dir: Path) -> dict:
+    """Migrate an existing package to codec extraction (D1): re-derive the contract from the
+    package's own codec/template holes and rewrite both artifacts with extraction_engine=codec.
+    Idempotent. Deterministic — field names come from the holes (re-author later for nicer names)."""
+    template = load_codec(package_dir)
+    template.meta = derive_codec_meta(template, apex_hostname=template.meta.get("apex_hostname"))
+    _write_text(package_dir / CODEC_PATH, to_codec_html(template))
+    _write_json(package_dir / TEMPLATE_PATH, template.to_dict())
+    return {
+        "package_dir": str(package_dir),
+        "extraction_engine": "codec",
+        "record_type": template.meta["record_schema"]["record_type"],
+        "required_fields": template.meta["record_schema"]["required_fields"],
+    }
+
+
 def load_package_manifest(package_dir: Path) -> SiteAiPackageManifest:
     return SiteAiPackageManifest.model_validate(_read_json(package_dir / "manifest.json"))
 

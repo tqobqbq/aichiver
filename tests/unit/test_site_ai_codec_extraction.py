@@ -63,3 +63,22 @@ def test_codec_structural_assert_replaces_selector_asserts(tmp_path):
     svc._assert_codec_structure(package, _shop(5), url="https://shop.example/p/5")   # clean page: no raise
     with pytest.raises(SiteAiAssertionError):                                        # foreign page: structure fail
         svc._assert_codec_structure(package, "<html><body><form><input type='password'></form></body></html>", url="x")
+
+
+def test_migrate_legacy_package_to_codec(tmp_path):
+    import json
+
+    from webarchiver.site_ai.site_packages import load_codec, migrate_package_to_codec
+
+    # a legacy package: template.json only, imperative meta, no extraction_engine
+    t = induce([{"html": _shop(i)} for i in range(6)])[0]
+    pkg = tmp_path / "legacy"
+    (pkg / "contracts").mkdir(parents=True)
+    (pkg / "contracts" / "template.json").write_text(json.dumps(t.to_dict()), encoding="utf-8")
+
+    out = migrate_package_to_codec(pkg)
+    assert out["extraction_engine"] == "codec"
+    migrated = load_codec(pkg)
+    assert migrated.meta["extraction_engine"] == "codec"          # now flips to codec extraction
+    assert (pkg / "contracts" / "codec.html").exists()            # codec artifact written
+    assert "source_url" in migrated.meta["record_schema"]["required_fields"]
