@@ -14,10 +14,10 @@ from dataclasses import dataclass, field, replace
 @dataclass(slots=True)
 class Hole:
     field: str                                   # field_name — the frozen record/render key (§10.1)
-    kind: str = "var"                            # var | iter | opt | embedded
+    kind: str = "var"                            # var | iter | opt | scope | embedded
     content_kind: str = "atomic"                 # atomic | rich_html  (§10.3)
     item: "Template | None" = None               # iter: the item subtemplate
-    body: "Template | None" = None               # opt: the optional block
+    body: "Template | None" = None               # opt / scope: the wrapped block
     count: tuple[int, int, int] | None = None    # iter: (min, median, max)
     presence: float = 1.0
     samples: tuple[str, ...] = ()                # provenance only — NEVER rendered as data
@@ -27,6 +27,8 @@ class Hole:
     field_assert: dict | None = None             # the per-field source assert (FieldSourceAssert shape)
     volatile: bool = False                       # §3.5: per-page-random (nonce/csrf) — induction *proposes*, never drops
     opaque: bool = False                         # §3.4: LLM-granted — assert the boundary node, ignore its subtree (R5)
+    assert_depth: str = "deep"                   # §3.4 scope: deep | structure | none (self == opaque); R5 subtraction ladder
+    extract: bool = True                         # §3.4 scope: data-wa--extract=false → assert but don't store the subtree's values
 
     @property
     def stored(self) -> bool:
@@ -156,6 +158,10 @@ def _hole_to_dict(h: Hole) -> dict:
         inner["volatile"] = True
     if h.opaque:
         inner["opaque"] = True
+    if h.assert_depth != "deep":
+        inner["assert_depth"] = h.assert_depth
+    if not h.extract:
+        inner["extract"] = False
     if h.count is not None:
         inner["count"] = list(h.count)
     if h.item is not None:                            # nested item/body carry only their parts
@@ -176,6 +182,8 @@ def _hole_from_dict(d: dict) -> Hole:
         field_assert=h.get("field_assert"),
         volatile=bool(h.get("volatile", False)),
         opaque=bool(h.get("opaque", False)),
+        assert_depth=h.get("assert_depth", "deep"),
+        extract=bool(h.get("extract", True)),
         count=tuple(h["count"]) if h.get("count") else None,
         item=Template(parts=_parts_from_list(h["item"])) if h.get("item") else None,
         body=Template(parts=_parts_from_list(h["body"])) if h.get("body") else None,

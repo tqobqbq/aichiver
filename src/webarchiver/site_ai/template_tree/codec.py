@@ -15,6 +15,7 @@ from __future__ import annotations
 import json
 import re
 
+from webarchiver.site_ai.template_tree.lex import tokenize
 from webarchiver.site_ai.template_tree.model import Hole, Template
 
 _CONFIG_OPEN = '<script type="application/webarchiver+codec">'
@@ -55,6 +56,8 @@ def _emit(t: Template, holes: dict, path: str) -> str:
             out.append("{{#each %s}}%s{{/each}}" % (p.field, _emit(p.item, holes, hp)))
         elif p.kind == "opt":
             out.append("{{#if %s}}%s{{/if}}" % (p.field, _emit(p.body, holes, hp)))
+        elif p.kind == "scope":
+            out.append(_inject_data_wa(_emit(p.body, holes, path), p.assert_depth, p.extract))
         elif p.opaque:
             out.append("{{@opaque:%s}}" % p.field)
         elif p.volatile:
@@ -94,7 +97,7 @@ def from_codec_html(s: str) -> Template:
         raise ValueError("codec.html: missing webarchiver+codec config block")
     config = json.loads(m.group(1).replace("<\\/", "</"))
     holes = config.get("holes", {})
-    parts = _build(_scan(s[m.end():]), holes, "")
+    parts = _build(_scan(_expand_data_wa_scopes(s[m.end():])), holes, "")
     return Template(
         parts=parts,
         page_type=config.get("page_type", "type-0"),
@@ -103,6 +106,73 @@ def from_codec_html(s: str) -> Template:
         url_patterns=tuple(config.get("url_patterns", ())),
         meta=dict(config.get("meta") or {}),
     )
+
+
+_DATA_WA_ATTR = re.compile(r'\s+data-wa--(assert-depth|extract)\s*=\s*"([^"]*)"')
+
+
+def _scope_key(open_raw: str) -> str | None:
+    """The §3.4 scope spec encoded by a tag's data-wa-- control attrs, or None if it carries none."""
+    depth, noextract = None, False
+    for m in _DATA_WA_ATTR.finditer(open_raw):
+        if m.group(1) == "assert-depth":
+            depth = m.group(2)
+        elif m.group(1) == "extract" and m.group(2) == "false":
+            noextract = True
+    if depth is None and not noextract:
+        return None
+    return (depth or "deep") + (":noextract" if noextract else "")
+
+
+def _expand_data_wa_scopes(body: str) -> str:
+    """Rewrite tags carrying data-wa-- control attrs into internal {{#scope ...}}…{{/scope}}
+    blocks (the authoring surface is the node attribute; the block marker is internal). The
+    matching close is found by a tag-name depth walk so nested same-tag children are handled."""
+    toks = tokenize(body)
+    stack: list[tuple[str, int]] = []
+    scoped: dict[int, tuple[str, int]] = {}        # open idx → (scope key, close idx)
+    pending: dict[int, str] = {}
+    for i, t in enumerate(toks):
+        if t.kind == "open":
+            stack.append((t.name, i))
+            key = _scope_key(t.raw)
+            if key is not None:
+                pending[i] = key
+        elif t.kind == "close":
+            for k in range(len(stack) - 1, -1, -1):
+                if stack[k][0] == t.name:
+                    oi = stack[k][1]
+                    if oi in pending:
+                        scoped[oi] = (pending.pop(oi), i)
+                    del stack[k:]
+                    break
+    if not scoped:
+        return body
+    close_to_open = {ci: oi for oi, (_, ci) in scoped.items()}
+    out: list[str] = []
+    for i, t in enumerate(toks):
+        if i in scoped:
+            out.append("{{#scope %s}}" % scoped[i][0])
+            out.append(_DATA_WA_ATTR.sub("", t.raw))
+        elif i in close_to_open:
+            out.append(t.raw)
+            out.append("{{/scope}}")
+        else:
+            out.append(t.raw)
+    return "".join(out)
+
+
+def _inject_data_wa(inner: str, assert_depth: str, extract: bool) -> str:
+    """Re-attach data-wa-- control attrs to a scope body's opening tag (inverse of expand)."""
+    attrs = ""
+    if assert_depth != "deep":
+        attrs += f' data-wa--assert-depth="{assert_depth}"'
+    if not extract:
+        attrs += ' data-wa--extract="false"'
+    if not attrs:
+        return inner
+    i = inner.find(">")
+    return inner[:i] + attrs + inner[i:] if i != -1 else inner
 
 
 def _scan(body: str) -> list[tuple[str, str]]:
@@ -172,7 +242,14 @@ def _build(toks: list[tuple[str, str]], holes: dict, path: str) -> list:
             cur.append(h)
             stack.append(body_parts)
             ctx.append(hp(field))
-        elif val in ("/each", "/if"):
+        elif val.startswith("#scope "):
+            depth, _, ex = val[7:].strip().partition(":")   # §3.4 ladder: structure | none | self (+ :noextract)
+            scope_parts: list = []
+            cur.append(Hole(field="scope", kind="scope", body=Template(parts=scope_parts),
+                            assert_depth=depth or "deep", extract=(ex != "noextract")))
+            stack.append(scope_parts)
+            ctx.append(ctx[-1])                             # scopes are path-transparent
+        elif val in ("/each", "/if", "/scope"):
             stack.pop()
             ctx.pop()
         elif val.startswith("@volatile:"):

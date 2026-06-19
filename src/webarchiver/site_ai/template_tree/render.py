@@ -33,6 +33,8 @@ def _render(template: Template, record: dict) -> str:
             sub = record.get(p.field)
             if sub:
                 out.append(_render(p.body, sub if isinstance(sub, dict) else record))
+        elif p.kind == "scope":
+            out.append(_render(p.body, record))   # transparent wrapper: render its body against the same record
         else:
             value = resolve(p, record)
             out.append(sanitize(value) if p.content_kind == "rich_html" else escape(str(value)))

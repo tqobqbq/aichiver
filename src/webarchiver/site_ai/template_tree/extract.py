@@ -107,8 +107,12 @@ def _fold_embedded(p, obj, record: dict, drift: list[DriftItem], name: str) -> N
             record[f"{p.field}.{path}"] = leaves[path]
 
 
-def _extract(parts: list, canon: Canon, pos: int, end: int, drift: list[DriftItem], path: str = ""):
-    """Returns (record, end_pos, routed); ``routed`` flips False once K anchors miss in a row."""
+def _extract(parts: list, canon: Canon, pos: int, end: int, drift: list[DriftItem], path: str = "", mode=None):
+    """Returns (record, end_pos, routed); ``routed`` flips False once K anchors miss in a row.
+
+    ``mode`` (set by an enclosing scope, §3.4): None = normal; "no_assert" = assert tag literals
+    but don't require values (structure tier); "no_store" = assert structure but don't keep values
+    (extract=false tier)."""
     text = canon.text
     record: dict = {}
     miss = 0
@@ -132,38 +136,56 @@ def _extract(parts: list, canon: Canon, pos: int, end: int, drift: list[DriftIte
             continue                         # asserted by its boundary literals; content ignored, not stored
         nb = _next_anchor(parts, i + 1, text, pos, end)
         name = path + p.field
-        if p.kind == "iter":
-            items = _items(p.item, canon, pos, nb, drift, name)
+        if p.kind == "scope":               # §3.4 R5 ladder: structure | none | self | extract=false
+            lead = _first_anchor(p.body.parts)
+            if p.assert_depth == "none":
+                if not lead or text.find(lead, pos, nb) == -1:
+                    pos = nb
+                    continue                 # optional & absent → fine, no drift
+            if p.assert_depth == "self":     # assert the boundary node exists; ignore everything inside
+                if lead and text.find(lead, pos, nb) == -1:
+                    drift.append(DriftItem(name, "anchor", "anchor_missing", expected=lead[:48]))
+                pos = nb
+                continue
+            submode = "no_store" if not p.extract else ("no_assert" if p.assert_depth == "structure" else mode)
+            sub, _, _ = _extract(p.body.parts, canon, pos, nb, drift, name + ".", submode)
+            if submode != "no_store":
+                record.update(sub)           # scope is transparent: inner values merge into the parent record
+        elif p.kind == "iter":
+            items = _items(p.item, canon, pos, nb, drift, name, mode)
             record[p.field] = items
             low = p.count[0] if p.count else 1
-            if len(items) < low:
+            if mode is None and len(items) < low:
                 drift.append(DriftItem(name, "iterator", "too_few_items", len(items), low))
         elif p.kind == "opt":
             lead = _first_anchor(p.body.parts)
             if lead and text.find(lead, pos, nb) != -1:
-                sub, _, _ = _extract(p.body.parts, canon, pos, nb, drift, name + ".")
-                record[p.field] = sub or None
-            else:
+                sub, _, _ = _extract(p.body.parts, canon, pos, nb, drift, name + ".", mode)
+                if mode != "no_store":
+                    record[p.field] = sub or None
+            elif mode != "no_store":
                 record[p.field] = None
         elif p.content_kind == "rich_html":
             chunk = canon.raw(pos, nb)
-            record[p.field] = chunk
-            if p.embedded:                   # §4.3/§8: structured JSON carrier
-                obj = embedded.parse_named(p.embedded, chunk)
-                if obj is not None:
-                    _fold_embedded(p, obj, record, drift, name)
-            if p.stored and not chunk.strip():
+            if mode != "no_store":
+                record[p.field] = chunk
+                if p.embedded:               # §4.3/§8: structured JSON carrier
+                    obj = embedded.parse_named(p.embedded, chunk)
+                    if obj is not None:
+                        _fold_embedded(p, obj, record, drift, name)
+            if mode is None and p.stored and not chunk.strip():
                 drift.append(DriftItem(name, "slot", "slot_absent"))
         else:
             value = canon.raw(pos, nb).strip()
-            record[p.field] = value
-            if p.stored and not value:
+            if mode != "no_store":
+                record[p.field] = value
+            if mode is None and p.stored and not value:
                 drift.append(DriftItem(name, "slot", "slot_absent"))
         pos = nb
     return record, pos, True
 
 
-def _items(item: Template, canon: Canon, start: int, end: int, drift: list[DriftItem], base: str) -> list[dict]:
+def _items(item: Template, canon: Canon, start: int, end: int, drift: list[DriftItem], base: str, mode=None) -> list[dict]:
     lead = _first_anchor(item.parts)
     if not lead:                             # unanchored item: cannot split safely (§4.4)
         return []
@@ -176,7 +198,7 @@ def _items(item: Template, canon: Canon, start: int, end: int, drift: list[Drift
             break
         nxt = text.find(lead, idx + len(lead), end)   # bound this item by the NEXT item's lead, not the block end
         item_end = nxt if nxt != -1 else end
-        rec, _, _ = _extract(item.parts, canon, idx, item_end, drift, f"{base}[{len(out)}].")
+        rec, _, _ = _extract(item.parts, canon, idx, item_end, drift, f"{base}[{len(out)}].", mode)
         out.append(rec)
         if nxt == -1:
             break
