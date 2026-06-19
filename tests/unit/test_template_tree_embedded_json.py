@@ -72,3 +72,30 @@ def test_equality_assert_on_missing_field_is_drift():
     res = assert_extract(t, "<span>x</span>")             # 'b' is never extracted
     assert res.status == "drift"
     assert any(d.reason == "assert_field_missing" for d in res.drift)
+
+
+def _double_encoded(i):
+    inner = '{{\\"id\\":{i},\\"kind\\":\\"product\\"}}'.format(i=i)
+    return (f'<html><body><main><h1>P{i}</h1></main>'
+            f'<script id="__NEXT_DATA__" type="application/json">'
+            f'{{"props":{{"payload":"{inner}"}}}}</script></body></html>')
+
+
+def test_gated_decode_chain_decodes_double_encoded_json():
+    t = induce([{"html": _double_encoded(i)} for i in range(6)])[0]
+    rec = extract(t, _double_encoded(7))
+    id_key = next(k for k in rec if k.endswith("~id"))   # inner id reached through the '~' decode boundary
+    assert str(rec[id_key]) == "7"
+    assert not any(k.endswith("~kind") for k in rec)     # inner constant kind asserted, not projected
+
+
+def test_decode_gate_does_not_fire_on_non_json_strings():
+    # a normal varying string field that is not JSON must NOT be decoded/shredded
+    def page(i):
+        return (f'<html><body><main><h1>P{i}</h1></main>'
+                f'<script id="__NEXT_DATA__" type="application/json">'
+                f'{{"props":{{"title":"Item {i}"}}}}</script></body></html>')
+    t = induce([{"html": page(i)} for i in range(6)])[0]
+    rec = extract(t, page(3))
+    title_key = next(k for k in rec if k.endswith(".title"))
+    assert rec[title_key] == "Item 3" and not any("~" in k for k in rec)

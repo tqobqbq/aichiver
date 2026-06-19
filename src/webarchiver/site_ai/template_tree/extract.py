@@ -90,9 +90,11 @@ def _check_relations(meta: dict, record: dict, drift: list[DriftItem]) -> None:
 
 
 def _fold_embedded(p, obj, record: dict, drift: list[DriftItem], name: str) -> None:
-    """Assert the carrier's constant JSON paths and project only its variable paths (§4.3)."""
-    leaves = dict(embedded.flatten(obj))
+    """Assert the carrier's constant JSON paths and project only its variable paths (§4.3).
+    Double-encoded leaves (align's ``decode`` set) are decoded one more level (§2)."""
     align = p.embedded_align
+    decode = frozenset(align.get("decode", ())) if align else frozenset()
+    leaves = dict(embedded.flatten(obj, decode))
     if not align:                            # no induced split → fold everything (back-compat)
         for path, val in leaves.items():
             record[f"{p.field}.{path}"] = val

@@ -65,32 +65,60 @@ def parse_named(name: str, body: str) -> object | None:
     return h.parse(body) if h else None
 
 
-def flatten(obj) -> list[tuple[str, object]]:
-    """Leaf (json-path, value) pairs — the embedded data fields folded into a record."""
-    return list(_flatten(obj))
+def flatten(obj, decode_paths: frozenset[str] = frozenset()) -> list[tuple[str, object]]:
+    """Leaf (json-path, value) pairs. ``decode_paths`` are string leaves known (from the
+    cross-sample align gate) to be double-encoded JSON — they are decoded one more level and
+    their inner leaves folded under a ``~`` boundary (§2 decode chain, ≤2)."""
+    return list(_flatten_decoding(obj, decode_paths))
 
 
 _MISSING = object()
+
+
+def _looks_json(v: object) -> bool:
+    return isinstance(v, str) and v[:1] in "{["
 
 
 def align(objs: list[object]) -> dict:
     """JSON analog of the HTML diff: which leaf paths vary (data) vs are constant.
 
     A path present in some samples but not all is a (optional) data path, never silently
-    dropped; JSON null is distinguished from absence via a sentinel.
+    dropped; JSON null is distinguished from absence via a sentinel. A string leaf that
+    parses as JSON in EVERY sample is a double-encoded carrier (gated cross-sample, so a
+    value that is merely *sometimes* JSON-shaped is not decoded): it is decoded one level
+    and aligned recursively, its inner paths reported under ``<path>~<inner>``.
     """
     leaves = [dict(_flatten(o)) for o in objs]
     paths = {p for d in leaves for p in d}
-    varying, constant = [], {}
+    varying, constant, decode = [], {}, []
     for p in sorted(paths):
         vals = [d.get(p, _MISSING) for d in leaves]
+        present = [v for v in vals if v is not _MISSING]
+        if len(present) == len(objs) and present and all(_looks_json(v) for v in present):
+            inner = [_json_text(v) for v in present]
+            if all(isinstance(o, (dict, list)) for o in inner):     # consistently double-encoded → decode chain
+                sub = align(inner)
+                decode.append(p)
+                varying += [f"{p}~{ip}" for ip in sub["data_paths"]]
+                constant.update({f"{p}~{ip}": v for ip, v in sub["constant"].items()})
+                continue
         if any(v is _MISSING for v in vals):
             varying.append(p)                                # present in some-but-not-all → optional data path
         elif len({json.dumps(v, sort_keys=True) for v in vals}) > 1:
             varying.append(p)
         else:
             constant[p] = vals[0]
-    return {"data_paths": varying, "constant": constant}
+    return {"data_paths": varying, "constant": constant, "decode": decode}
+
+
+def _flatten_decoding(obj, decode_paths: frozenset[str], depth: int = 0):
+    for p, v in _flatten(obj):
+        if depth < 2 and p in decode_paths and isinstance(v, str):
+            inner = _json_text(v)
+            if isinstance(inner, (dict, list)):
+                yield from ((f"{p}~{ip}", iv) for ip, iv in _flatten_decoding(inner, decode_paths, depth + 1))
+                continue
+        yield p, v
 
 
 def _flatten(obj, prefix: str = ""):
