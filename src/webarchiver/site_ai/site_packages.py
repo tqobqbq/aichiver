@@ -3,6 +3,7 @@ from __future__ import annotations
 import json
 import re
 import shutil
+from functools import lru_cache
 from pathlib import Path
 from typing import Any
 
@@ -230,7 +231,7 @@ def migrate_package_to_codec(package_dir: Path) -> dict:
     """Migrate an existing package to codec extraction (D1): re-derive the contract from the
     package's own codec/template holes and rewrite both artifacts with extraction_engine=codec.
     Idempotent. Deterministic — field names come from the holes (re-author later for nicer names)."""
-    template = load_codec(package_dir)
+    template = _read_codec_template(package_dir)   # fresh (uncached) copy: we mutate it below
     template.meta = derive_codec_meta(template, apex_hostname=template.meta.get("apex_hostname"))
     _write_text(package_dir / CODEC_PATH, to_codec_html(template))
     _write_json(package_dir / TEMPLATE_PATH, template.to_dict())
@@ -250,17 +251,32 @@ def load_template_contract(package_dir: Path) -> TemplateContract:
     return TemplateContract.from_template(Template.from_dict(_read_json(package_dir / TEMPLATE_PATH)))
 
 
-def load_codec(package_dir: Path) -> Template:
-    """Load the codec.html artifact as a Template (the §1 single source of truth).
-
-    Prefers contracts/codec.html; falls back to contracts/template.json during the
-    transition while both are written (§9.1). The same Template feeds render,
-    extract and assert — one artifact, three readings.
-    """
+def _read_codec_template(package_dir: Path) -> Template:
     codec = package_dir / CODEC_PATH
     if codec.is_file():
         return from_codec_html(codec.read_text(encoding="utf-8"))
     return Template.from_dict(_read_json(package_dir / TEMPLATE_PATH))
+
+
+@lru_cache(maxsize=256)
+def _load_codec_cached(package: str, _key: tuple) -> Template:
+    return _read_codec_template(Path(package))
+
+
+def load_codec(package_dir: Path) -> Template:
+    """Load the codec artifact as a Template (the §1 single source of truth), parsed once per
+    package version (R8 §5.3: every captured page now extracts via the codec — no per-page
+    re-parse). Prefers contracts/codec.html, falls back to template.json during migration (§9.1).
+
+    The returned Template is SHARED (cache-keyed by the source file's path+mtime+size) and must be
+    treated read-only — extract/assert/render never mutate it; ``migrate_package_to_codec`` reads
+    a fresh copy.
+    """
+    codec = package_dir / CODEC_PATH
+    src = codec if codec.is_file() else (package_dir / TEMPLATE_PATH)
+    st = src.stat() if src.exists() else None
+    key = (str(src), st.st_mtime_ns, st.st_size) if st else (str(src), 0, 0)
+    return _load_codec_cached(str(package_dir), key)
 
 
 def derive_codec_meta(template: Template, *, apex_hostname: str | None = None) -> dict:
