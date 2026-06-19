@@ -99,3 +99,16 @@ def test_decode_gate_does_not_fire_on_non_json_strings():
     rec = extract(t, page(3))
     title_key = next(k for k in rec if k.endswith(".title"))
     assert rec[title_key] == "Item 3" and not any("~" in k for k in rec)
+
+
+def test_json_number_token_is_faithful():
+    # 1.0 vs 1 vs 1e3 must survive as the original token, not collapse via float()
+    def page(i, price):
+        return (f'<html><body><main><h1>P{i}</h1></main>'
+                f'<script id="__NEXT_DATA__" type="application/json">'
+                f'{{"props":{{"price":{price}}}}}</script></body></html>')
+    samples = [page(i, f"{10+i}.00") for i in range(6)]      # prices like 10.00, 11.00, ...
+    t = induce([{"html": h} for h in samples])[0]
+    rec = extract(t, page(99, "42.50"))
+    price_key = next(k for k in rec if k.endswith(".price"))
+    assert rec[price_key] == "42.50"                          # original token, not 42.5

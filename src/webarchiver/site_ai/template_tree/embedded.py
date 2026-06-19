@@ -25,7 +25,8 @@ class Handler:
 
 def _json_text(body: str):
     try:
-        return json.loads(body.strip())
+        # numbers come back as their ORIGINAL token (1.0 vs 1 vs 1e3 preserved) — faithful projection (§4.3)
+        return json.loads(body.strip(), parse_int=str, parse_float=str)
     except Exception:
         return None
 

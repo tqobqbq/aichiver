@@ -88,7 +88,7 @@ def test_prune_hard_deletes_noise_blocks_and_coalesces_literals():
 
     tok = tokenize('<script type="application/ld+json"></script>')[0]
     name, obj = embedded.parse(tok, '{"a": 1}')
-    assert name == "ld+json" and obj == {"a": 1}
+    assert name == "ld+json" and obj == {"a": "1"}   # numbers kept as their faithful original token (§4.3)
 
 
 # --- §10.3 sanitize, §3.6 volatility -------------------------------------- #
