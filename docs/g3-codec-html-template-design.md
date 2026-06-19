@@ -446,32 +446,26 @@ should-fix 全部并入正文(跨字段相等断言 §3.3、per-crawler 迁移 �
 
 ---
 
-## 13. 实现状态(2026-06-18,main 已落地)
+## 13. 实现状态(2026-06-19 更新,main 已落地)
 
-引擎(`site_ai/template_tree/`)已按 R1–R8 + D1–D6 实现并推送(每 Phase 全树绿):
+引擎 + D1 生产翻转 + R2 已实现并推送(每步全树绿):
 
 | 内容 | 状态 |
 |---|---|
 | Phase 0 引擎纠错(属性并集/注释成洞/volatile 不删/引号保真/变长迭代器/嵌套断言/Myers/eval→词汇表) | ✅ committed |
-| Phase 1 规范形匹配 + 单遍 `assert_extract` + 严格 drift + 精确状态(ok/drift/extract_incomplete/route_mismatch/unrouted) + 废置信度闸门(`canon.py`) | ✅ committed |
-| Phase 2a codec.html 无损序列化(`codec.py`,`to_codec_html`/`from_codec_html`) | ✅ committed |
-| Phase 2b 深度索引(`canon.close_at`)+ opaque 子树跳到外层闭合(R5) | ✅ committed |
-| Phase 4 JSON 结构化(`embedded.align` 接回:常量断言 + 变量投影,键序无关)+ 跨字段相等断言(R2);解码链经评审回退(需 induce 跨样本门控,改期) | ✅ committed |
+| Phase 1 规范形匹配 + 单遍 `assert_extract` + 严格 drift + 精确状态 + 废置信度闸门(`canon.py`) | ✅ committed |
+| Phase 2a/2b codec.html 无损序列化 + 深度索引 + opaque 子树跳外层闭合 | ✅ committed |
+| Phase 4 / R2 JSON 结构化(常量断言 + 变量投影,键序无关,null≠缺失)+ 跨字段相等断言 + **induce 门控解码链** + **数字 token 保真** | ✅ committed(R2 完整) |
 | Phase 3 残差 byte-exact 重建(`residual.py`,D5) | ✅ committed |
-| Phase 5a/6a 加性接线:materialize 持久化 `contracts/codec.html` + `load_codec`;LLM 工具 `induce_page_codec` / `assert_codec`(吃产物自检) | ✅ committed |
+| 在途 mainline-3 重构(query_table/fetch_artifact_content、评分触发) | ✅ landed |
+| **D1 生产唯一提取器**:`extraction_engine` 标志;materialize 由洞派生契约并置 codec(`derive_codec_meta`,"模板即 schema");`SiteScript` codec 包用 `assert_extract` 建记录;codec drift 取代选择器式结构断言;`migrate_package_to_codec` 迁移既有包 | ✅ committed(codec 包硬翻转;既有包迁移即翻) |
 
-**仍待的最后一步——引擎成为生产唯一提取器(D1 的"authoritative flip"):刻意推迟,理由如下**(经生产路径与在途 mainline-3 评估,§见提交说明):
+**仍未完成(owner 已批准的最大化主线,逐块推进中)**:
 
-- 当前生产记录是 capture 脚本内**命令式**(readability + CSS 选择器)构建(`baseline_script_base.site_ai_record_view`),断言走选择器式 `runtime_assertions.assert_html_structure`;codec 引擎的 render 半已在产、extract 半尚无生产调用。
-- 翻转为 codec 提取**会改变记录的字段形状**(模板洞名 vs `record_schema`),因此**依赖 Phase 6 完整 LLM 闭环**先产出 schema 对齐的 codec(洞名=schema 字段),而 Phase 6 又依赖在途 MCP 重构(`query_table`/`fetch_artifact_content`,未提交)落地。
-- 翻转触及**每个 apex 包 + baseline 的实时 capture 路径**,与"细致保证不被破坏"冲突,须独立评审 + 影子并行(非致命 `assert_extract` 跑实时 HTML 收集 parity)→ parity 达标后再翻 + 历史 capture 迁移(§9.1 per-crawler)。
-- 同步落地项:`runtime_assertions` 结构断言退役(保留 `UnknownRoute`/`assert_route_resolved`)、Plan 编译 + 内容哈希缓存 + §5.3 调用层去浪费(热路径)、N.codec.html per-crawler 追加生命周期 + materialize 双射门/promote 拒覆盖/manifest 血缘。
+- **D2 完整 per-crawler 生命周期**:目前是每包单一 `contracts/codec.html`;待做 per-crawler `N.codec.html` + materialize 双射门 + promote 拒覆盖 + manifest `crawlers[]` 血缘 + 路由 N.py→其 codec(耦合 LLM 多-crawler 授权)。
+- **R5 完整 data-wa-- 阶梯**:opaque(self 档)✅;`assert-depth=structure`/`none`、`extract=false` 三档未建(需 `data-wa--` 节点属性层 + scope Hole)。
+- **Kadoa 验收门 + schema_migration + Phase 6 MCP 接线**:promote 历史重提取硬阻断门、schema_migration 逃生门、`induce_page_codec`/`assert_codec` 注册进 MCP + region_digest 稳定地址 + 移除旧工具别名,均未建。
+- **R8 性能**:Plan 编译 + 内容哈希缓存 + 同遍残差 + §5.3 调用层去浪费,未建(D1 已让 codec 解析进入热路径,缓存现在有真实价值)。
+- **render 现状**:仍 escape/sanitize(§4.2),目标态拆分待生产服务层。
 
-即:**R1/R3/R4/R6/R7 引擎能力完成,codec.html 产物、residual、LLM 自检工具均已就位**。
-
-**引擎层仍为"部分"的需求(诚实标注,审计核实)**:
-
-- **R2 部分**:JSON 常量断言 + 变量投影 + 跨字段相等断言 ✅;但**解码链已回退**(自动解码毁坏合法 JSON 形字符串,需 induce 跨样本门控才安全),且**数字 token 保真未做**(`embedded.flatten`/`align` 用 `json.loads` 的值,`1.0` vs `1`/`1e3` 不保留原 token,§4.3 未满足)。
-- **R5 部分**:opaque(self 档)✅;§3.4 四档减法阶梯**只做了 opaque 一档**——`extract=false` / `assert-depth=structure` / `none` 未建(`Hole` 无 `assert_depth` 字段,codec 无 `data-wa--*` 节点属性层)。这三档与 `data-wa--` 节点属性解析耦合,随生产层一并落地。
-- **R8 性能 = 未建**:无 Plan 编译、无内容哈希缓存;residual 是**第二趟 render+diff**(非同遍,`residual.py` docstring 自述为"hot-path optimization noted for later"),无残差代数/opaque 掩码;§5.3 调用层未清。R8 当前只有"正确性优先"的原型,性能要求随生产翻转落地。
-- **render 现状**:仍 escape/sanitize(§4.2 诚实标注),目标态"逐字回填 + 服务层 sanitize 拆分"未做。
+即:**R1–R4/R6/R7 + R2 + D1(codec 包)+ D5/D6 已完成并在产;剩 D2 完整生命周期、R5 其余三档、Kadoa+Phase6、R8 性能,正逐块推进。**
