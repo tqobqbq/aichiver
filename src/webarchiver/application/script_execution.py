@@ -329,9 +329,12 @@ class ScriptExecutionService:
                 failure_kind="record_assert_fail",
                 evidence={"url": url, "package_id": package.id},
             )
+        codec_engine = getattr(contract.meta, "extraction_engine", "imperative") == "codec"
+        if codec_engine and isinstance(assert_html, str) and assert_html.strip():
+            self._assert_codec_structure(package, assert_html, url=url)
         for record in records:
-            if isinstance(assert_html, str) and assert_html.strip():
-                assert_html_structure(assert_html, record, contract)
+            if not codec_engine and isinstance(assert_html, str) and assert_html.strip():
+                assert_html_structure(assert_html, record, contract)   # legacy selector asserts; codec drift replaces them
             assert_artifact_refs(record, contract, artifact_exists=lambda ref: self._site_ai_artifact_exists(db, ref))
         store_record_views(
             db,
@@ -350,6 +353,28 @@ class ScriptExecutionService:
         for record in records:
             assert_render_contains_record(render, record, contract)
         return records
+
+    def _assert_codec_structure(self, package: SiteAiPackage, html: str, *, url: str) -> None:
+        """D1: for codec packages the codec's own drift IS the structural assert (retires the
+        selector-based assert_html_structure). route_mismatch/drift → structure fail;
+        extract_incomplete → record fail."""
+        from webarchiver.site_ai.site_packages import load_codec
+        from webarchiver.site_ai.template_tree import assert_extract
+
+        result = assert_extract(load_codec(Path(package.package_path)), html)
+        diag = [d.to_json() for d in result.drift[:5]]
+        if result.status in ("route_mismatch", "drift"):
+            raise SiteAiAssertionError(
+                f"codec structural assert failed: {result.status}",
+                failure_kind="structure_assert_fail",
+                evidence={"url": url, "status": result.status, "drift": diag},
+            )
+        if result.status == "extract_incomplete":
+            raise SiteAiAssertionError(
+                "codec extraction incomplete: a required value is missing",
+                failure_kind="record_assert_fail",
+                evidence={"url": url, "drift": diag},
+            )
 
     def _site_ai_artifact_exists(self, db: Session, ref: object) -> bool:
         artifact_id = _artifact_id_from_ref(ref)

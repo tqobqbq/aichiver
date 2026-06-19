@@ -49,3 +49,17 @@ def test_imperative_engine_is_untouched_when_not_codec(tmp_path):
     pkg = _codec_package(tmp_path, engine="imperative")
     s = _script(pkg)
     assert s._uses_codec_engine() is False                       # gate off → legacy path, no codec extraction
+
+
+def test_codec_structural_assert_replaces_selector_asserts(tmp_path):
+    import pytest
+
+    from webarchiver.application.script_execution import ScriptExecutionService
+    from webarchiver.site_ai.runtime_assertions import SiteAiAssertionError
+
+    pkg = _codec_package(tmp_path, engine="codec")
+    svc = ScriptExecutionService.__new__(ScriptExecutionService)   # method uses only its args
+    package = SimpleNamespace(package_path=str(pkg))
+    svc._assert_codec_structure(package, _shop(5), url="https://shop.example/p/5")   # clean page: no raise
+    with pytest.raises(SiteAiAssertionError):                                        # foreign page: structure fail
+        svc._assert_codec_structure(package, "<html><body><form><input type='password'></form></body></html>", url="x")
