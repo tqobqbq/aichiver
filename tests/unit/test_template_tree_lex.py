@@ -38,6 +38,15 @@ def test_rawtext_script_body_is_one_opaque_token():
     assert kinds == [("open", "script"), ("rawtext", "script"), ("close", "script")]
 
 
+def test_pre_body_is_one_rawtext_token():
+    html = "<pre>  a < b\n  <span>not markup</span></pre>"
+    toks = tokenize(html)
+
+    assert [(t.kind, t.name) for t in toks] == [("open", "pre"), ("rawtext", "pre"), ("close", "pre")]
+    assert toks[1].raw == "  a < b\n  <span>not markup</span>"
+    assert "".join(t.raw for t in toks) == html
+
+
 def test_void_and_comment_and_doctype():
     toks = tokenize("<!doctype html><br><img src=a><!-- hi -->t")
     kinds = [t.kind for t in toks]

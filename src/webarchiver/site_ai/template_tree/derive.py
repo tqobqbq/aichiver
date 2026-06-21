@@ -14,6 +14,9 @@ a tolerant per-field match (exact → normalized → numeric → regex).
 from __future__ import annotations
 
 import re
+from datetime import datetime
+from collections.abc import Callable
+import json
 
 
 # --- closed derive vocabulary: name -> pure fn over already-evaluated string args --- #
@@ -39,7 +42,53 @@ def _url_join(base: str, rel: str) -> str:
     return base.rstrip("/") + "/" + rel.lstrip("/")
 
 
+def _eq(a: str, b: str) -> str:
+    return a if a == b else ""
+
+
+def _date_format(value: str, in_fmt: str, out_fmt: str) -> str:
+    return datetime.strptime(value, in_fmt).strftime(out_fmt)
+
+
+def _json_get(value: str, path: str) -> str:
+    obj = json.loads(value)
+    cur = obj
+    for part in _json_path_parts(path):
+        if isinstance(cur, dict):
+            cur = cur[part]
+        elif isinstance(cur, list):
+            cur = cur[int(part)]
+        else:
+            return ""
+    if isinstance(cur, (dict, list)):
+        return json.dumps(cur, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
+    return "" if cur is None else str(cur)
+
+
+def _json_path_parts(path: str) -> list[str]:
+    text = path.strip()
+    if text.startswith("$."):
+        text = text[2:]
+    elif text.startswith("$"):
+        text = text[1:].lstrip(".")
+    if not text:
+        return []
+    out: list[str] = []
+    for chunk in text.split("."):
+        while "[" in chunk:
+            head, rest = chunk.split("[", 1)
+            if head:
+                out.append(head)
+            idx, tail = rest.split("]", 1)
+            out.append(idx)
+            chunk = tail.lstrip(".")
+        if chunk:
+            out.append(chunk)
+    return out
+
+
 _VOCAB = {
+    "eq": _eq,
     "identity": lambda s: s,
     "lower": lambda s: s.lower(),
     "upper": lambda s: s.upper(),
@@ -49,8 +98,54 @@ _VOCAB = {
     "substr": _substr,
     "number": _number,
     "number_format": _number_format,
+    "date_format": _date_format,
     "url_join": _url_join,
-}  # date_format / json_get / cross-field equality land in Phase 4 with their carriers
+    "json_get": _json_get,
+}
+_ARITY = {
+    "eq": (2, 2),
+    "identity": (1, 1),
+    "lower": (1, 1),
+    "upper": (1, 1),
+    "strip": (1, 1),
+    "concat": (0, None),
+    "slugify": (1, 1),
+    "substr": (2, 3),
+    "number": (1, 1),
+    "number_format": (2, 2),
+    "date_format": (3, 3),
+    "url_join": (2, 2),
+    "json_get": (2, 2),
+}
+
+
+def validate_spec(spec) -> None:
+    """Validate a derive S-expression without evaluating it."""
+    if not isinstance(spec, list) or not spec:
+        raise ValueError("derive fn must be a non-empty S-expression list")
+    fn = spec[0]
+    if fn not in _VOCAB:
+        raise ValueError(f"unknown derive function: {fn!r}")
+    minimum, maximum = _ARITY[fn]
+    argc = len(spec) - 1
+    if argc < minimum or (maximum is not None and argc > maximum):
+        expected = str(minimum) if maximum == minimum else f"{minimum}..{maximum or '*'}"
+        raise ValueError(f"derive function {fn!r} expects {expected} argument(s), got {argc}")
+    for arg in spec[1:]:
+        _validate_arg(arg)
+
+
+def _validate_arg(arg) -> None:
+    if isinstance(arg, list):
+        validate_spec(arg)
+        return
+    if isinstance(arg, dict):
+        keys = set(arg)
+        if keys == {"field"} and str(arg.get("field") or "").strip():
+            return
+        if keys == {"lit"}:
+            return
+    raise ValueError("derive arguments must be nested calls, {'field': name}, or {'lit': value}")
 
 
 def evaluate(spec, record: dict) -> str:
@@ -64,6 +159,37 @@ def evaluate(spec, record: dict) -> str:
         return str(fn(*[_arg(a, record) for a in spec[1:]]))
     except Exception:
         return ""
+
+
+def compile_spec(spec) -> Callable[[dict], str]:
+    """Compile a derive S-expression to a pure record -> string callable."""
+    validate_spec(spec)
+    return _compile_call(spec)
+
+
+def _compile_call(spec) -> Callable[[dict], str]:
+    fn = _VOCAB[spec[0]]
+    args = [_compile_arg(arg) for arg in spec[1:]]
+
+    def call(record: dict) -> str:
+        try:
+            return str(fn(*(arg(record) for arg in args)))
+        except Exception:
+            return ""
+
+    return call
+
+
+def _compile_arg(arg) -> Callable[[dict], str]:
+    if isinstance(arg, list):
+        return _compile_call(arg)
+    if isinstance(arg, dict) and "field" in arg:
+        field = arg["field"]
+        return lambda record: str(record.get(field, ""))
+    if isinstance(arg, dict) and "lit" in arg:
+        value = str(arg["lit"])
+        return lambda _record: value
+    return lambda _record: ""
 
 
 def _arg(a, record: dict) -> str:
@@ -82,14 +208,18 @@ def resolve(hole, record: dict) -> str:
     return evaluate(hole.derive, record) if hole.derive is not None else str(record.get(hole.field, ""))
 
 
+_NUMERIC_TOL_RE = re.compile(r"\Anumeric(?:\s*(?:±|\+/-|\+-)\s*(\d+(?:\.\d+)?(?:[eE][+-]?\d+)?))?\Z")
+
+
 def matches(expected: str, observed: str, *, mode: str = "exact", eps: float = 1e-9) -> bool:
     if mode == "exact":
         return expected == observed
     if mode == "normalized":
         return _norm(expected) == _norm(observed)
-    if mode == "numeric":
+    numeric_eps = _numeric_epsilon(mode, eps)
+    if numeric_eps is not None:
         a, b = _num(expected), _num(observed)
-        return a is not None and b is not None and abs(a - b) <= eps
+        return a is not None and b is not None and abs(a - b) <= numeric_eps
     if mode == "regex":
         try:
             return re.fullmatch(expected, observed) is not None
@@ -124,3 +254,16 @@ def _norm(s: str) -> str:
 def _num(s: str):
     m = re.search(r"-?\d+(?:\.\d+)?", str(s))
     return float(m.group()) if m else None
+
+
+def _numeric_epsilon(mode: str, default: float) -> float | None:
+    match = _NUMERIC_TOL_RE.fullmatch(str(mode).strip())
+    if match is None:
+        return None
+    explicit = match.group(1)
+    if explicit is None:
+        return default
+    try:
+        return float(explicit)
+    except ValueError:
+        return None

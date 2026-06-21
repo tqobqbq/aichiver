@@ -2,9 +2,8 @@
 
 When ``WEBARCHIVER_LLM_BACKEND`` selects the CLI agent (the default and only backend), generation
 routes here. The agent explores read-only, requests a draft folder, then writes the crawler as
-numbered Python file(s) + ``router.py`` + ``template.json`` (the renderable template that also
-carries the dissolved extraction contract in its ``meta`` block). The program registers the
-authored primary script and returns a generation_result the materialize path consumes — no typed
+numbered Python file(s) + same-number ``N.codec.html`` files + ``router.py``. The program registers the
+authored primary script and returns a generation_result the materialize path consumes: no typed
 spec, no template compilation, no raw-Python-to-template indirection.
 
 The agent turn and the register seam are injected, so this is unit-tested without spawning a real
@@ -42,13 +41,16 @@ DEFAULT_SELECT_PROMPT = (
 DEFAULT_WRITE_PROMPT = (
     "You now have write access to your draft folder only. Author the crawler directly as numbered "
     "Python file(s) (the primary is 0.py) that subclass scripts.system.site_script_base.SiteScript "
-    "and bind the module-level entrypoints. Write router.py defining route_url(url) -> the absolute "
-    "path of the chosen <n>.py ('' for an unknown route). Write template.json: the renderable "
-    "template-with-holes plus a meta block carrying record_schema, record_identity, semantic_policy, "
-    "record_asserts, failure_policy and page_required_selectors (the dissolved extraction contract), "
-    "with per-hole field_assert source constraints. Keep using query_table and fetch_artifact_content "
-    "for read-only evidence while authoring. When done, return a control envelope with action=finish "
-    "and artifacts={scripts:[...], router:'router.py', template:'template.json'}."
+    "and bind the module-level entrypoints. Write router.py defining route_url(url) -> the package-relative "
+    "chosen <n>.py path ('' for an unknown route). Write same-number N.codec.html beside every "
+    "N.py: the annotated HTML artifact plus a meta block carrying record_schema, record_identity, semantic_policy, "
+    "record_asserts for codec cross-field relations, runtime_asserts for record/render gates, failure_policy, "
+    "derives, volatiles, defaults, and schema_migration. Do not add page_required_selectors; codec literal "
+    "anchors are the page-structure contract. On rewrites, include artifacts.supersedes mapping each "
+    "new/replacement N.py filename (or stem) to the previous crawler script_id it replaces; leave it "
+    "empty only for brand-new crawlers. Keep using query_table and fetch_artifact_content for read-only "
+    "evidence while authoring. When done, return a control envelope with action=finish and "
+    "artifacts={scripts:[...], codecs:[...], router:'router.py', supersedes:{...}}."
 )
 
 
@@ -146,9 +148,9 @@ def run_agent_generation(
         raise AgentGenerationError("agent finished without authored artifacts")
     draft = Path(lease.draft_root)
     scripts = [_draft_path(draft, name) for name in artifacts.scripts]
+    codecs = [_draft_path(draft, name) for name in artifacts.codecs]
     router_path = _draft_path(draft, artifacts.router)
-    template_path = _draft_path(draft, artifacts.template)
-    for path in (*scripts, router_path, template_path):
+    for path in (*scripts, *codecs, router_path):
         if not path.is_file():
             raise AgentGenerationError(f"agent finished without writing {path.name} to its draft")
 
@@ -159,8 +161,9 @@ def run_agent_generation(
         "script_path": str(scripts[0]),
         "authored": {
             "scripts": [str(path) for path in scripts],
+            "codecs": [str(path) for path in codecs],
             "router": str(router_path),
-            "template": str(template_path),
+            "supersedes": dict(artifacts.supersedes),
         },
         "lease": {"folder_key": lease.folder_key, "draft_root": lease.draft_root},
     }

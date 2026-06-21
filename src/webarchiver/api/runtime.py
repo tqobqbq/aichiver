@@ -25,6 +25,7 @@ from webarchiver.site_ai.governance import (
     reject_candidate_package,
 )
 from webarchiver.site_ai.package_runtime import render_url as render_site_package_url
+from webarchiver.site_ai.production_review import codec_contracts_summary
 from webarchiver.site_ai.records import PRODUCTION_STAGE, STAGING_STAGE, records_for_package, render_records
 from webarchiver.site_ai.review_assets import (
     read_global_assets,
@@ -216,7 +217,7 @@ class SiteAiReviewService:
             "trial": self._latest_trial_payload(db, package),
             "stage": stage,
             "manifest": package.manifest_json or {},
-            "contract": package.contract_json or {},
+            "codec_contracts": codec_contracts_summary(package),
             "change_plan": package.change_plan_json or {},
             "refusal": _refusal_payload(package),
             "failure_summary": package.failure_summary_json or {},
@@ -488,9 +489,7 @@ def _review_stage(package: SiteAiPackage) -> str:
 
 def _script_behavior_summary(package: SiteAiPackage) -> dict[str, object]:
     manifest = package.manifest_json if isinstance(package.manifest_json, dict) else {}
-    contract = package.contract_json if isinstance(package.contract_json, dict) else {}
     storage_policy = manifest.get("storage_policy") if isinstance(manifest.get("storage_policy"), dict) else {}
-    routes = contract.get("routes") if isinstance(contract.get("routes"), list) else []
     return {
         "uses_global_url_table": bool(storage_policy.get("use_global_url_table", True)),
         "uses_capture_artifact_path": bool(storage_policy.get("use_global_capture_artifact_path", False)),
@@ -502,17 +501,30 @@ def _script_behavior_summary(package: SiteAiPackage) -> dict[str, object]:
         if isinstance(storage_policy.get("store_artifacts"), list)
         else [],
         "autonomy": manifest.get("autonomy") if isinstance(manifest.get("autonomy"), dict) else {},
-        "route_names": [str(route.get("name")) for route in routes if isinstance(route, dict) and route.get("name")],
-        "route_patterns": [
-            pattern
-            for route in routes
-            if isinstance(route, dict)
-            for pattern in route.get("url_patterns", [])
-            if isinstance(pattern, str)
-        ],
+        "crawler_artifacts": _crawler_artifacts(manifest),
         "trial_required_consecutive_successes": _trial_success_requirement(manifest),
         "change_plan": package.change_plan_json or {},
     }
+
+
+def _crawler_artifacts(manifest: dict[str, object]) -> list[dict[str, object]]:
+    crawlers = manifest.get("crawlers")
+    if not isinstance(crawlers, list):
+        return []
+    out: list[dict[str, object]] = []
+    for crawler in crawlers:
+        if not isinstance(crawler, dict):
+            continue
+        row = {
+            "script_id": crawler.get("script_id"),
+            "script": crawler.get("script"),
+            "codec": crawler.get("codec"),
+            "active": crawler.get("active", True),
+        }
+        if crawler.get("supersedes") is not None:
+            row["supersedes"] = crawler.get("supersedes")
+        out.append(row)
+    return out
 
 
 def _bounded_limit(value: int) -> int:

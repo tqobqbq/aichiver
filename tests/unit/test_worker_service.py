@@ -194,6 +194,25 @@ def test_run_trial_capture_routes_and_executes_script_inside_worker(monkeypatch)
     ]
 
 
+def test_run_trial_capture_resolves_relative_router_script_against_package_root(monkeypatch) -> None:
+    from webarchiver.worker.runtime import run_trial_capture
+
+    loaded_paths: list[str] = []
+
+    def load_script_module(path: str) -> SimpleNamespace:
+        loaded_paths.append(path)
+        if path == TRIAL_ROUTER_PATH:
+            return SimpleNamespace(route_url=lambda url: "capture.py")
+        return SimpleNamespace(capture_url=lambda **kwargs: {"capture_kind": "get", "capture_id": 19})
+
+    monkeypatch.setattr("webarchiver.worker.runtime.load_script_module", load_script_module)
+
+    result = run_trial_capture(_trial_capture_request())
+
+    assert result.ok is True
+    assert loaded_paths == [TRIAL_ROUTER_PATH, TRIAL_SCRIPT_PATH]
+
+
 def test_run_trial_capture_uses_configured_script_root(monkeypatch, tmp_path) -> None:
     from webarchiver.worker.runtime import run_trial_capture
 

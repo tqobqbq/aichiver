@@ -29,7 +29,7 @@ SITE_AI_PRODUCTION_REVIEW_PROMPT = PromptVersion(
     version="2026-06-10.1",
     stage="site_ai_production_review",
     instructions=(
-        "Review a production site AI crawler from its compressed record, contract, failure, change_plan, "
+        "Review a production site AI crawler from compressed records, routed codec contracts, failure, change_plan, "
         "notes-hash and Git evidence. Return JSON only. Do not request or assume raw HTML. Choose decision "
         "continue, freeze_and_rewrite, request_human_review, or update_notes. Use freeze_and_rewrite for route, "
         "structure, record, render, or data-quality failures that can corrupt production records."

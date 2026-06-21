@@ -12,6 +12,8 @@ from sqlalchemy.orm import Session
 
 from webarchiver.db.models import (
     ApexDomain,
+    Artifact,
+    ContentTypeCode,
     FrontierAttempt,
     FullDomain,
     GetCapture,
@@ -19,16 +21,20 @@ from webarchiver.db.models import (
     SiteAiPackage,
     Url,
 )
+from webarchiver.replay.render_interpretation import _decode_with_charset_detection
+from webarchiver.script_runtime.loader import load_script_module
 from webarchiver.scheduler.domain_identity import extract_apex_domain
 from webarchiver.site_ai.policy import ApexGenerationSignal, GenerationTriggerPolicy
 from webarchiver.site_ai.routing import route_script_id_for_apex
-from webarchiver.site_ai.site_packages import materialize_site_package
+from webarchiver.site_ai.site_packages import SitePackageError, materialize_site_package
 from webarchiver.site_ai.agent_generation import run_agent_generation
 from webarchiver.site_ai.governance import mark_package_rewrite_started, record_refused_generation
 from webarchiver.site_ai.path_safety import PathSafetyError, resolve_under
+from webarchiver.storage.factory import build_artifact_storage
 
 
 WorkflowFactory = Callable[[], Any]
+ROUND_TRIP_SAMPLE_LIMIT = 10
 
 
 def _agent_run_root() -> str:
@@ -118,7 +124,7 @@ class SiteAiCrawlerGenerationService:
         agent_generation_fn: Callable[..., dict[str, object]] | None = None,
     ) -> None:
         self.policy = policy or GenerationTriggerPolicy()
-        _ = storage_factory  # retained for constructor compatibility; generation now queries evidence through MCP.
+        self._storage_factory = storage_factory or build_artifact_storage
         self._now_fn = now_fn or (lambda: datetime.now(UTC))
         self._agent_generation_fn = agent_generation_fn or run_agent_generation
 
@@ -274,15 +280,25 @@ class SiteAiCrawlerGenerationService:
             if review_root is None:
                 raise RuntimeError("no non-production staging root for materialization; refusing to write production (fail closed)")
             authored = _authored(generation_result)
+            round_trip_samples = _round_trip_samples_for_apex(
+                db,
+                apex_domain_id=apex.id,
+                scripts=authored["scripts"],
+                codecs=authored["codecs"],
+                router_path=authored["router"],
+                storage_factory=self._storage_factory,
+            )
             folder = materialize_site_package(
                 db,
                 script_id=script_id,
                 scripts=authored["scripts"],
+                codecs=authored["codecs"],
                 router_path=authored["router"],
-                template_path=authored["template"],
                 apex_hostname=apex.apex_hostname,
                 apex_domain_id=apex.id,
                 root=review_root,
+                round_trip_samples_by_codec=round_trip_samples,
+                crawler_supersedes=_crawler_supersedes(authored),
             )
             self._write_generation_note(
                 apex,
@@ -381,15 +397,25 @@ class SiteAiCrawlerGenerationService:
         if review_root is None:
             raise RuntimeError("no non-production staging root for rewrite materialization; refusing to write production (fail closed)")
         authored = _authored(generation_result)
+        round_trip_samples = _round_trip_samples_for_apex(
+            db,
+            apex_domain_id=apex.id,
+            scripts=authored["scripts"],
+            codecs=authored["codecs"],
+            router_path=authored["router"],
+            storage_factory=self._storage_factory,
+        )
         folder = materialize_site_package(
             db,
             script_id=script_id,
             scripts=authored["scripts"],
+            codecs=authored["codecs"],
             router_path=authored["router"],
-            template_path=authored["template"],
             apex_hostname=apex.apex_hostname,
             apex_domain_id=apex.id,
             root=review_root,
+            round_trip_samples_by_codec=round_trip_samples,
+            crawler_supersedes=_crawler_supersedes(authored),
         )
         new_package = db.query(SiteAiPackage).filter(SiteAiPackage.id == folder.get("site_package_id")).one()
         new_package.rewrite_failures = package.rewrite_failures
@@ -520,9 +546,162 @@ def _dict_or_empty(value: object) -> dict[str, object]:
 
 def _authored(result: dict[str, object]) -> dict[str, object]:
     authored = result.get("authored") if isinstance(result, dict) else None
-    if not isinstance(authored, dict) or not authored.get("scripts") or not authored.get("router") or not authored.get("template"):
-        raise RuntimeError("agent generation result is missing authored scripts/router/template")
+    if not isinstance(authored, dict) or not authored.get("scripts") or not authored.get("codecs") or not authored.get("router"):
+        raise RuntimeError("agent generation result is missing authored scripts/codecs/router")
     return authored
+
+
+def _crawler_supersedes(authored: dict[str, object]) -> dict[str, int]:
+    raw = authored.get("supersedes")
+    if not isinstance(raw, dict):
+        return {}
+    out: dict[str, int] = {}
+    for key, value in raw.items():
+        label = str(key or "").strip()
+        if not label:
+            raise SitePackageError("crawler supersedes keys must be non-empty script names, stems, or codec names")
+        if isinstance(value, bool):
+            raise SitePackageError("crawler supersedes values must be positive script ids")
+        try:
+            script_id = int(value)
+        except (TypeError, ValueError) as exc:
+            raise SitePackageError("crawler supersedes values must be positive script ids") from exc
+        if script_id <= 0:
+            raise SitePackageError("crawler supersedes values must be positive script ids")
+        out[label] = script_id
+    return out
+
+
+def _round_trip_samples_for_apex(
+    db: Session,
+    *,
+    apex_domain_id: int,
+    scripts: list[str],
+    codecs: list[str],
+    router_path: str,
+    storage_factory: Callable[[], Any],
+) -> dict[str, list[dict[str, str]]]:
+    samples = _historical_html_samples_for_apex(
+        db,
+        apex_domain_id=apex_domain_id,
+        storage_factory=storage_factory,
+        limit=ROUND_TRIP_SAMPLE_LIMIT,
+    )
+    if not samples:
+        raise SitePackageError("site package materialization requires at least one historical HTML round-trip sample")
+
+    script_codecs = _script_codec_names(scripts=scripts, codecs=codecs)
+    if len(script_codecs) == 1:
+        return {next(iter(script_codecs.values())): samples}
+
+    grouped = _route_samples_to_codecs(samples, script_codecs=script_codecs, router_path=router_path)
+    missing = sorted(set(script_codecs.values()) - set(grouped))
+    if missing:
+        raise SitePackageError(f"missing historical round-trip samples for authored codec(s): {missing}")
+    return grouped
+
+
+def _historical_html_samples_for_apex(
+    db: Session,
+    *,
+    apex_domain_id: int,
+    storage_factory: Callable[[], Any],
+    limit: int,
+) -> list[dict[str, str]]:
+    try:
+        storage = storage_factory()
+    except Exception as exc:
+        raise SitePackageError("artifact storage is unavailable for materialize round-trip samples") from exc
+    if storage is None:
+        raise SitePackageError("artifact storage is unavailable for materialize round-trip samples")
+
+    rows = (
+        db.query(GetCapture, Url, Artifact, ContentTypeCode.name)
+        .join(Url, Url.id == GetCapture.url_id)
+        .join(FullDomain, FullDomain.id == Url.full_domain_id)
+        .join(Artifact, Artifact.id == GetCapture.artifact_id)
+        .outerjoin(ContentTypeCode, ContentTypeCode.id == GetCapture.content_type_code)
+        .filter(
+            FullDomain.apex_domain_id == apex_domain_id,
+            GetCapture.is_deleted.is_(False),
+            GetCapture.http_status >= 200,
+            GetCapture.http_status < 300,
+            GetCapture.artifact_id.isnot(None),
+            Artifact.is_deleted.is_(False),
+        )
+        .order_by(GetCapture.id.asc())
+        .limit(max(limit * 3, limit, 1))
+        .all()
+    )
+    samples: list[dict[str, str]] = []
+    for capture, url, artifact, content_type in rows:
+        if content_type and not _is_html_content_type(str(content_type)):
+            continue
+        try:
+            raw = storage.get_bytes(artifact.storage_path)
+        except FileNotFoundError:
+            continue
+        html, ok, _error = _decode_with_charset_detection(raw, content_type=str(content_type or "text/html"))
+        if not ok or html is None or not html.strip():
+            continue
+        samples.append({"url": capture.final_url or url.original_url, "html": html})
+        if len(samples) >= limit:
+            break
+    return samples
+
+
+def _script_codec_names(*, scripts: list[str], codecs: list[str]) -> dict[str, str]:
+    codec_names = {Path(str(codec)).name for codec in codecs}
+    out: dict[str, str] = {}
+    for script in scripts:
+        path = Path(str(script))
+        if path.suffix != ".py" or not path.stem.isdigit():
+            raise SitePackageError(f"crawler script must be numbered N.py: {script}")
+        codec_name = f"{path.stem}.codec.html"
+        if codec_name not in codec_names:
+            raise SitePackageError(f"missing authored codec for numbered crawler: {codec_name}")
+        out[str(path.expanduser().resolve(strict=False))] = codec_name
+    return out
+
+
+def _route_samples_to_codecs(
+    samples: list[dict[str, str]],
+    *,
+    script_codecs: dict[str, str],
+    router_path: str,
+) -> dict[str, list[dict[str, str]]]:
+    try:
+        router = load_script_module(router_path)
+    except Exception as exc:
+        raise SitePackageError("cannot load authored router for round-trip sample assignment") from exc
+    route_url = getattr(router, "route_url", None)
+    if not callable(route_url):
+        raise SitePackageError("authored router must define route_url(url)")
+
+    grouped: dict[str, list[dict[str, str]]] = {}
+    for sample in samples:
+        url = sample.get("url")
+        if not isinstance(url, str) or not url.strip():
+            raise SitePackageError("historical round-trip sample is missing url for router assignment")
+        try:
+            routed = route_url(url)
+        except Exception as exc:
+            raise SitePackageError(f"authored router failed for historical sample url: {url}") from exc
+        if not isinstance(routed, str) or not routed.strip():
+            raise SitePackageError(f"authored router did not route historical sample url: {url}")
+        routed_path = Path(routed).expanduser()
+        router_dir = Path(router_path).expanduser().resolve(strict=False).parent
+        resolved = routed_path.resolve(strict=False) if routed_path.is_absolute() else (router_dir / routed_path).resolve(strict=False)
+        codec_name = script_codecs.get(str(resolved))
+        if codec_name is None:
+            raise SitePackageError(f"authored router selected a non-authored crawler for historical sample url: {url}")
+        grouped.setdefault(codec_name, []).append(sample)
+    return grouped
+
+
+def _is_html_content_type(content_type: str) -> bool:
+    head = content_type.split(";", 1)[0].strip().lower()
+    return head in {"text/html", "application/xhtml+xml"}
 
 
 def _pending_site_ai_package(db: Session, *, apex_domain_id: int) -> SiteAiPackage | None:

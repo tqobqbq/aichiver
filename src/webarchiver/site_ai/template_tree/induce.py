@@ -16,6 +16,7 @@ from typing import Iterable
 from urllib.parse import urlparse
 
 from webarchiver.site_ai.template_tree import embedded
+from webarchiver.site_ai.template_tree.derive import evaluate
 from webarchiver.site_ai.template_tree.lex import Tok, tokenize
 from webarchiver.site_ai.template_tree.model import Hole, Template
 from webarchiver.site_ai.template_tree.safety import is_volatile
@@ -268,6 +269,7 @@ def _build_template(pages: list[list[Tok]], urls: list[str], page_type: str) -> 
         url_patterns=tuple(_url_patterns(urls)),
     )
     tmpl.confidence = _confidence(slots, total)
+    _propose_record_relations(tmpl)
     return tmpl
 
 
@@ -326,6 +328,7 @@ def _to_parts(slots: list[_Slot], total: int, namer: _Namer) -> list:
                 field=namer.name(ctx() + "_items"), kind="iter",
                 item=_build_template(list(s.units), [], "item"),
                 count=(min(counts), int(statistics.median(counts)), max(counts)),
+                min_count=min(counts),
                 presence=s.present / total,
             ))
             i += 1
@@ -347,14 +350,41 @@ def _to_parts(slots: list[_Slot], total: int, namer: _Namer) -> list:
                 flush()
                 eh = embedded.match(stack[-1]) if stack and stack[-1].name == "script" else None
                 align = _embedded_align(eh, s.raws) if eh else None
-                parts.append(Hole(field=namer.name(ctx()), kind="var",
-                                  content_kind="rich_html" if eh else "atomic",
-                                  embedded=eh.name if eh else None,
-                                  embedded_align=align,
-                                  samples=tuple(r.strip() for r in s.raws[:3])))
+                _append_varying_hole(
+                    parts,
+                    Hole(
+                        field=namer.name(ctx()),
+                        kind="var",
+                        content_kind="rich_html" if eh else "atomic",
+                        embedded=eh.name if eh else None,
+                        embedded_align=align,
+                        samples=tuple(r.strip() for r in s.raws),
+                    ),
+                )
         i += 1
     flush()
     return parts
+
+
+def _append_varying_hole(parts: list, hole: Hole) -> None:
+    if not parts or hole.embedded or hole.content_kind != "atomic":
+        parts.append(hole)
+        return
+    prev = parts[-1]
+    if not (
+        isinstance(prev, Hole)
+        and prev.kind == "var"
+        and prev.content_kind == "atomic"
+        and prev.embedded is None
+        and prev.derive is None
+        and not prev.volatile
+        and not prev.opaque
+        and not prev.default
+        and len(prev.samples) == len(hole.samples)
+    ):
+        parts.append(hole)
+        return
+    prev.samples = tuple(a + b for a, b in zip(prev.samples, hole.samples, strict=True))
 
 
 def _embedded_align(handler, raws: list[str]) -> dict | None:
@@ -384,7 +414,7 @@ def _emit_tag(tok: Tok, attrsets: list[tuple], lit: list[str], parts: list, name
         lit.append(f"<{tok.name}")
         flush()
         parts.append(Hole(field=namer.name(f"{base}_attrs"), kind="var",
-                          samples=tuple(_attrs_text(a) for a in attrsets[:3])))
+                          samples=tuple(_attrs_text(a) for a in attrsets)))
         lit.append(end)
         return
     lit.append(f"<{tok.name}")
@@ -396,9 +426,100 @@ def _emit_tag(tok: Tok, attrsets: list[tuple], lit: list[str], parts: list, name
         lit.append(f" {name}={quote}")               # quote is consistent across pages (else coarse)
         flush()
         parts.append(Hole(field=namer.name(f"{base}_{name}"), kind="var",
-                          volatile=_is_volatile_values(vals), samples=tuple(vals[:3])))
+                          volatile=_is_volatile_values(vals), samples=tuple(vals)))
         lit.append(quote)
     lit.append(end)
+
+
+def _propose_record_relations(template: Template) -> None:
+    """Discover per-page value relations (§3.3/§6).
+
+    Induction can safely propose only relations that hold for every aligned sample.
+    Keep the first pass intentionally narrow: exact store-both equality and
+    slugify-derived duplicates. The LLM can still remove or expand these in the
+    authored codec.
+    """
+    holes = _relation_holes(template)
+    if len(holes) < 2:
+        return
+    derived = _propose_slug_derives(template, holes)
+    comparable = [hole for hole in holes if hole.field not in derived]
+    _propose_equal_asserts(template, comparable)
+
+
+def _relation_holes(template: Template) -> list[Hole]:
+    out: list[Hole] = []
+    for hole in template.holes():
+        if (
+            hole.kind == "var"
+            and hole.content_kind == "atomic"
+            and hole.stored
+            and not hole.volatile
+            and not hole.opaque
+            and len(hole.samples) >= 2
+            and all(str(value).strip() for value in hole.samples)
+            and len(set(hole.samples)) > 1
+        ):
+            out.append(hole)
+    return out
+
+
+def _propose_slug_derives(template: Template, holes: list[Hole]) -> set[str]:
+    derived: set[str] = set()
+    derives = dict(template.meta.get("derives") or {}) if isinstance(template.meta.get("derives"), dict) else {}
+    for target in holes:
+        if target.derive is not None:
+            derived.add(target.field)
+            continue
+        if not all(_slug_like(value) for value in target.samples):
+            continue
+        for source in holes:
+            if source is target or len(source.samples) != len(target.samples):
+                continue
+            if all(_slug_like(value) for value in source.samples):
+                continue
+            spec = ["slugify", {"field": source.field}]
+            records = [{source.field: value} for value in source.samples]
+            projected = tuple(evaluate(spec, record) for record in records)
+            if projected != target.samples:
+                continue
+            if all(src == dst for src, dst in zip(source.samples, target.samples, strict=True)):
+                continue
+            target.derive = spec
+            derives.setdefault(target.field, {"fn": spec, "match": "exact", "on_fail": "hard_fail"})
+            derived.add(target.field)
+            break
+    if derives:
+        template.meta["derives"] = derives
+    return derived
+
+
+def _propose_equal_asserts(template: Template, holes: list[Hole]) -> None:
+    asserts = list(template.meta.get("record_asserts") or []) if isinstance(template.meta.get("record_asserts"), list) else []
+    existing = {
+        tuple(spec.get("fields", ()))
+        for spec in asserts
+        if isinstance(spec, dict) and spec.get("assert") == "equal"
+    }
+    for i, left in enumerate(holes):
+        for right in holes[i + 1:]:
+            if len(left.samples) != len(right.samples):
+                continue
+            if left.samples != right.samples:
+                continue
+            fields = [left.field, right.field]
+            key = tuple(fields)
+            if key in existing:
+                continue
+            asserts.append({"assert": "equal", "fields": fields, "tol": "exact"})
+            existing.add(key)
+    if asserts:
+        template.meta["record_asserts"] = asserts
+
+
+def _slug_like(value: object) -> bool:
+    text = str(value).strip()
+    return bool(text) and text == text.lower() and all(c.isalnum() or c == "-" for c in text) and any(c == "-" for c in text)
 
 
 def _attr_text(name: str, value: str, quote: str) -> str:

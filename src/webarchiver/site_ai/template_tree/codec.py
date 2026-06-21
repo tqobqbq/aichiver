@@ -5,8 +5,8 @@ bytes, holes are ``{{field}}`` / ``{{{rich}}}`` / ``{{#each}}`` / ``{{#if}}`` /
 ``{{@volatile:name}}`` markers, and an inert ``<script type="application/
 webarchiver+codec">`` config block carries the dissolved contract plus the
 per-hole metadata that is not implied by the marker (count, presence, derive,
-embedded handler, field_assert). ``to_codec_html``/``from_codec_html`` round-trip
-a Template losslessly (``from_codec_html(to_codec_html(t)).to_dict() == t.to_dict()``).
+embedded handler). ``to_codec_html``/``from_codec_html`` round-trip the renderable
+artifact losslessly: ``to_codec_html(from_codec_html(codec)) == codec``.
 A literal ``{{`` in site content is escaped ``\\{{`` so it is never read as a hole.
 """
 
@@ -15,12 +15,14 @@ from __future__ import annotations
 import json
 import re
 
+from webarchiver.site_ai.template_tree import embedded
 from webarchiver.site_ai.template_tree.lex import tokenize
-from webarchiver.site_ai.template_tree.model import Hole, Template
+from webarchiver.site_ai.template_tree.model import ASSERT_DEPTH_VALUES, Hole, Template
 
 _CONFIG_OPEN = '<script type="application/webarchiver+codec">'
 _CONFIG_RE = re.compile(re.escape(_CONFIG_OPEN) + r"\n(.*?)\n</script>\n", re.S)
 _SAFE_FIELD = re.compile(r"[A-Za-z0-9_.\-]+\Z")   # hole field = a frozen record key; must be marker-safe
+_JSON_ATTR = re.compile(r"\s+data-wa--json(?:\s*=\s*(?:\"[^\"]*\"|'[^']*'|[^\s\"'=<>`]+))?")
 
 
 # --------------------------------------------------------------------------- #
@@ -31,11 +33,11 @@ def to_codec_html(t: Template) -> str:
     body = _emit(t, holes, "")
     config = {
         "codec_version": 1,
+        **dict(t.meta or {}),
         "page_type": t.page_type,
         "sample_count": t.sample_count,
         "confidence": round(t.confidence, 3),
         "url_patterns": list(t.url_patterns),
-        "meta": t.meta,
         "holes": holes,
     }
     cfg = json.dumps(config, ensure_ascii=False, indent=1).replace("</", "<\\/")   # never close the script early
@@ -46,22 +48,28 @@ def _emit(t: Template, holes: dict, path: str) -> str:
     out: list[str] = []
     for p in t.parts:
         if isinstance(p, str):
-            out.append(p.replace("\\", "\\\\").replace("{{", "\\{{"))   # injective: escape backslash then brace
+            out.append(_escape_literal(p))
             continue
         if not _SAFE_FIELD.match(p.field):
             raise ValueError(f"codec.html: unsafe hole field name {p.field!r} (must be a [A-Za-z0-9_.-] token)")
         hp = f"{path}/{p.field}" if path else p.field
         _record(holes, hp, p)
         if p.kind == "iter":
-            out.append("{{#each %s}}%s{{/each}}" % (p.field, _emit(p.item, holes, hp)))
+            out.append("{{#each %s}}%s{{/each}}" % (p.field, _inject_iter_count(_emit(p.item, holes, hp), p)))
         elif p.kind == "opt":
             out.append("{{#if %s}}%s{{/if}}" % (p.field, _emit(p.body, holes, hp)))
         elif p.kind == "scope":
             out.append(_inject_data_wa(_emit(p.body, holes, path), p.assert_depth, p.extract))
         elif p.opaque:
             out.append("{{@opaque:%s}}" % p.field)
+        elif p.default:
+            out.append("{{@default:%s}}" % p.field)
         elif p.volatile:
             out.append("{{@volatile:%s}}" % p.field)
+        elif _authored_json_hole(p):
+            if out:
+                out[-1] = _inject_data_wa_json(out[-1])
+            out.append(_emit_authored_json(p))
         elif p.content_kind == "rich_html":
             out.append("{{{%s}}}" % p.field)
         else:
@@ -82,10 +90,21 @@ def _record(holes: dict, path: str, h: Hole) -> None:
         meta["embedded"] = h.embedded
     if h.embedded_align:
         meta["embedded_align"] = h.embedded_align
-    if h.field_assert:
-        meta["field_assert"] = h.field_assert
+    if _authored_json_hole(h):
+        meta.pop("embedded_align", None)
     if meta:
         holes[path] = meta
+
+
+def _escape_literal(text: str) -> str:
+    stream = tokenize(text)
+    if not any(tok.kind == "rawtext" for tok in stream):
+        return _escape_scanned_literal(text)
+    return "".join(tok.raw if tok.kind == "rawtext" else _escape_scanned_literal(tok.raw) for tok in stream)
+
+
+def _escape_scanned_literal(text: str) -> str:
+    return text.replace("\\", "\\\\").replace("{{", "\\{{")   # injective: escape backslash then brace
 
 
 # --------------------------------------------------------------------------- #
@@ -96,35 +115,169 @@ def from_codec_html(s: str) -> Template:
     if not m:
         raise ValueError("codec.html: missing webarchiver+codec config block")
     config = json.loads(m.group(1).replace("<\\/", "</"))
-    holes = config.get("holes", {})
-    parts = _build(_scan(_expand_data_wa_scopes(s[m.end():])), holes, "")
+    _validate_config(config)
+    owned_attr_prefixes = _owned_attr_prefixes(config)
+    holes = _holes_config(config)
+    consumed: set[str] = set()
+    body = _expand_data_wa_scopes(s[m.end():], owned_attr_prefixes)
+    parts = _build(_scan_codec_body(body, owned_attr_prefixes), holes, "", consumed, owned_attr_prefixes)
+    unused = sorted(set(holes) - consumed)
+    if unused:
+        raise ValueError(f"codec.html: holes metadata references unknown hole path(s): {unused}")
     return Template(
         parts=parts,
         page_type=config.get("page_type", "type-0"),
         sample_count=int(config.get("sample_count", 0)),
         confidence=float(config.get("confidence", 0.0)),
         url_patterns=tuple(config.get("url_patterns", ())),
-        meta=dict(config.get("meta") or {}),
+        meta=_contract_meta(config),
     )
 
 
-_DATA_WA_ATTR = re.compile(r'\s+data-wa--(assert-depth|extract)\s*=\s*"([^"]*)"')
+_CONTRACT_KEYS = (
+    "contract_version",
+    "apex_hostname",
+    "record_schema",
+    "record_identity",
+    "semantic_policy",
+    "record_asserts",
+    "runtime_asserts",
+    "failure_policy",
+    "derives",
+    "volatiles",
+    "defaults",
+    "schema_migration",
+    "extraction_engine",
+)
 
 
-def _scope_key(open_raw: str) -> str | None:
+_CONFIG_KEYS = frozenset({
+    "codec_version",
+    "page_type",
+    "sample_count",
+    "confidence",
+    "url_patterns",
+    "holes",
+    "meta",
+    "change_plan",
+    "owned_attr_prefixes",
+    *_CONTRACT_KEYS,
+})
+_HOLE_META_KEYS = frozenset({"presence", "count", "derive", "embedded", "embedded_align"})
+
+
+def _validate_config(config: object) -> None:
+    if not isinstance(config, dict):
+        raise ValueError("codec.html: config block must be a JSON object")
+    unknown = sorted(set(config) - _CONFIG_KEYS)
+    if unknown:
+        raise ValueError(f"codec.html: unknown config key(s): {unknown}")
+    version = config.get("codec_version", 1)
+    if version != 1:
+        raise ValueError(f"codec.html: unsupported codec_version: {version}")
+    if "meta" in config and not isinstance(config["meta"], dict):
+        raise ValueError("codec.html: meta must be an object")
+    if "change_plan" in config and not isinstance(config["change_plan"], dict):
+        raise ValueError("codec.html: change_plan must be an object")
+    if "owned_attr_prefixes" in config:
+        prefixes = config["owned_attr_prefixes"]
+        if not isinstance(prefixes, list) or any(not isinstance(item, str) or not item for item in prefixes):
+            raise ValueError("codec.html: owned_attr_prefixes must be a list of non-empty strings")
+    holes = config.get("holes", {})
+    if not isinstance(holes, dict):
+        raise ValueError("codec.html: holes must be an object")
+    for path, meta in holes.items():
+        if not isinstance(path, str) or not path.strip():
+            raise ValueError("codec.html: holes metadata keys must be non-empty strings")
+        if not isinstance(meta, dict):
+            raise ValueError(f"codec.html: holes metadata for {path} must be an object")
+        unknown_meta = sorted(set(meta) - _HOLE_META_KEYS)
+        if unknown_meta:
+            raise ValueError(f"codec.html: unknown holes metadata key(s) for {path}: {unknown_meta}")
+
+
+def _holes_config(config: dict) -> dict[str, dict]:
+    holes = config.get("holes", {})
+    return holes if isinstance(holes, dict) else {}
+
+
+def _contract_meta(config: dict) -> dict:
+    if isinstance(config.get("meta"), dict):
+        meta = dict(config["meta"])
+        for key in _CONTRACT_KEYS:
+            if key in config:
+                meta[key] = config[key]
+        if isinstance(config.get("change_plan"), dict):
+            meta["change_plan"] = config["change_plan"]
+        if isinstance(config.get("owned_attr_prefixes"), list):
+            meta["owned_attr_prefixes"] = config["owned_attr_prefixes"]
+        return meta
+    meta = {key: config[key] for key in _CONTRACT_KEYS if key in config}
+    if isinstance(config.get("change_plan"), dict):
+        meta["change_plan"] = config["change_plan"]
+    if isinstance(config.get("owned_attr_prefixes"), list):
+        meta["owned_attr_prefixes"] = config["owned_attr_prefixes"]
+    return meta
+
+
+def _owned_attr_prefixes(config: dict) -> tuple[str, ...]:
+    prefixes = config.get("owned_attr_prefixes", ())
+    return tuple(str(item).lower() for item in prefixes) if isinstance(prefixes, list) else ()
+
+
+def _attr_is_owned(attr: str, owned_attr_prefixes: tuple[str, ...]) -> bool:
+    name = attr.lower()
+    return any(name.startswith(prefix) for prefix in owned_attr_prefixes)
+
+
+_DATA_WA_ATTR = re.compile(
+    r"""\s+data-wa--(?:assert-depth|extract|optional)(?:\s*=\s*(?:"[^"]*"|'[^']*'|[^\s"'=<>`]+))?""",
+    re.I,
+)
+_ITER_COUNT_ATTR = re.compile(
+    r"""\s+data-wa--(?:min-count|max-count)(?:\s*=\s*(?:"[^"]*"|'[^']*'|[^\s"'=<>`]+))?""",
+    re.I,
+)
+_ITER_COUNT_ATTRS = {"data-wa--min-count", "data-wa--max-count"}
+
+
+def _scope_key(open_raw: str, owned_attr_prefixes: tuple[str, ...] = ()) -> str | None:
     """The §3.4 scope spec encoded by a tag's data-wa-- control attrs, or None if it carries none."""
-    depth, noextract = None, False
-    for m in _DATA_WA_ATTR.finditer(open_raw):
-        if m.group(1) == "assert-depth":
-            depth = m.group(2)
-        elif m.group(1) == "extract" and m.group(2) == "false":
+    depth, noextract, optional = None, False, False
+    seen: set[str] = set()
+    tokens = tokenize(open_raw)
+    attrs = tokens[0].attrs if tokens else ()
+    for attr, value, _quote in attrs:
+        if _attr_is_owned(attr, owned_attr_prefixes):
+            continue
+        if attr not in {"data-wa--assert-depth", "data-wa--extract", "data-wa--optional"}:
+            continue
+        name = attr.removeprefix("data-wa--")
+        if name in seen:
+            raise ValueError(f"codec.html: duplicate data-wa--{name}")
+        seen.add(name)
+        if name == "assert-depth":
+            depth = value
+            if depth not in ASSERT_DEPTH_VALUES:
+                raise ValueError(f"codec.html: invalid data-wa--assert-depth value: {depth}")
+        elif name == "extract" and value == "false":
             noextract = True
+        elif name == "extract":
+            raise ValueError(f"codec.html: invalid data-wa--extract value: {value}")
+        elif name == "optional" and value in {"", "true"}:
+            optional = True
+        elif name == "optional":
+            raise ValueError(f"codec.html: invalid data-wa--optional value: {value}")
+    if optional:
+        if depth is not None and depth != "none":
+            raise ValueError("codec.html: data-wa--optional requires data-wa--assert-depth=\"none\"")
+        depth = "none"
     if depth is None and not noextract:
         return None
     return (depth or "deep") + (":noextract" if noextract else "")
 
 
-def _expand_data_wa_scopes(body: str) -> str:
+def _expand_data_wa_scopes(body: str, owned_attr_prefixes: tuple[str, ...] = ()) -> str:
     """Rewrite tags carrying data-wa-- control attrs into internal {{#scope ...}}…{{/scope}}
     blocks (the authoring surface is the node attribute; the block marker is internal). The
     matching close is found by a tag-name depth walk so nested same-tag children are handled."""
@@ -135,7 +288,7 @@ def _expand_data_wa_scopes(body: str) -> str:
     for i, t in enumerate(toks):
         if t.kind == "open":
             stack.append((t.name, i))
-            key = _scope_key(t.raw)
+            key = _scope_key(t.raw, owned_attr_prefixes)
             if key is not None:
                 pending[i] = key
         elif t.kind == "close":
@@ -153,7 +306,7 @@ def _expand_data_wa_scopes(body: str) -> str:
     for i, t in enumerate(toks):
         if i in scoped:
             out.append("{{#scope %s}}" % scoped[i][0])
-            out.append(_DATA_WA_ATTR.sub("", t.raw))
+            out.append(_strip_scope_attrs(t.raw, owned_attr_prefixes))
         elif i in close_to_open:
             out.append(t.raw)
             out.append("{{/scope}}")
@@ -162,8 +315,18 @@ def _expand_data_wa_scopes(body: str) -> str:
     return "".join(out)
 
 
+def _strip_scope_attrs(raw: str, owned_attr_prefixes: tuple[str, ...]) -> str:
+    return _DATA_WA_ATTR.sub(lambda match: match.group(0) if _attr_is_owned(_matched_attr_name(match), owned_attr_prefixes) else "", raw)
+
+
+def _matched_attr_name(match: re.Match) -> str:
+    return match.group(0).strip().split("=", 1)[0].strip().lower()
+
+
 def _inject_data_wa(inner: str, assert_depth: str, extract: bool) -> str:
     """Re-attach data-wa-- control attrs to a scope body's opening tag (inverse of expand)."""
+    if assert_depth not in ASSERT_DEPTH_VALUES:
+        raise ValueError(f"codec.html: invalid assert_depth value: {assert_depth}")
     attrs = ""
     if assert_depth != "deep":
         attrs += f' data-wa--assert-depth="{assert_depth}"'
@@ -171,8 +334,165 @@ def _inject_data_wa(inner: str, assert_depth: str, extract: bool) -> str:
         attrs += ' data-wa--extract="false"'
     if not attrs:
         return inner
-    i = inner.find(">")
-    return inner[:i] + attrs + inner[i:] if i != -1 else inner
+    start = len(inner) - len(inner.lstrip())
+    if not inner.startswith("<", start):
+        raise ValueError("codec.html: scoped data-wa controls require a leading element")
+    i = inner.find(">", start)
+    if i == -1:
+        raise ValueError("codec.html: scoped data-wa controls require a complete opening tag")
+    return inner[:i] + attrs + inner[i:]
+
+
+def _inject_iter_count(inner: str, hole: Hole) -> str:
+    minimum = hole.min_count if hole.min_count is not None else (hole.count[0] if hole.count is not None else None)
+    maximum = hole.max_count
+    if minimum is not None and minimum < 0:
+        raise ValueError(f"codec.html: invalid min_count for iterator {hole.field}: {minimum}")
+    if maximum is not None and maximum < 0:
+        raise ValueError(f"codec.html: invalid max_count for iterator {hole.field}: {maximum}")
+    if minimum is not None and maximum is not None and maximum < minimum:
+        raise ValueError(f"codec.html: max_count must be >= min_count for iterator {hole.field}")
+    if minimum is None and maximum is None:
+        return inner
+    attrs = ""
+    if minimum is not None:
+        attrs += f' data-wa--min-count="{minimum}"'
+    if maximum is not None:
+        attrs += f' data-wa--max-count="{maximum}"'
+    offset = 0
+    for tok in tokenize(inner):
+        if tok.kind not in {"open", "void"}:
+            offset += len(tok.raw)
+            continue
+        end = tok.raw.rfind(">")
+        if end == -1:
+            return inner
+        insert_at = offset + end
+        return inner[:insert_at] + attrs + inner[insert_at:]
+    return inner
+
+
+def _strip_iter_count(parts: list, owned_attr_prefixes: tuple[str, ...] = ()) -> tuple[int, int | None] | None:
+    for index, part in enumerate(parts):
+        if not isinstance(part, str):
+            return None
+        stream = tokenize(part)
+        offset = 0
+        for tok in stream:
+            if tok.kind != "open":
+                offset += len(tok.raw)
+                continue
+            values: dict[str, int] = {}
+            for attr, raw_value, _quote in tok.attrs:
+                if _attr_is_owned(attr, owned_attr_prefixes):
+                    continue
+                if attr not in _ITER_COUNT_ATTRS:
+                    continue
+                name = attr.removeprefix("data-wa--")
+                if name in values:
+                    raise ValueError(f"codec.html: duplicate data-wa--{name}")
+                if not re.fullmatch(r"\d+", raw_value or ""):
+                    raise ValueError(f"codec.html: invalid data-wa--{name} value: {raw_value}")
+                values[name] = int(raw_value)
+            if not values:
+                return None
+            clean = _ITER_COUNT_ATTR.sub(
+                lambda match: match.group(0) if _attr_is_owned(_matched_attr_name(match), owned_attr_prefixes) else "",
+                tok.raw,
+            )
+            parts[index] = part[:offset] + clean + part[offset + len(tok.raw):]
+            minimum = values.get("min-count", 0)
+            maximum = values.get("max-count")
+            if maximum is not None and maximum < minimum:
+                raise ValueError("codec.html: data-wa--max-count must be >= data-wa--min-count")
+            return (minimum, maximum)
+        return None
+    return None
+
+
+def _scan_codec_body(body: str, owned_attr_prefixes: tuple[str, ...] = ()) -> list[tuple[str, str]]:
+    toks: list[tuple[str, str]] = []
+    stream = tokenize(body)
+    for idx, tok in enumerate(stream):
+        json_open = _json_open(stream, idx, owned_attr_prefixes)
+        if tok.kind == "rawtext" and json_open:
+            if toks and toks[-1][0] == "lit":
+                toks[-1] = ("lit", toks[-1][1][:-len(json_open.raw)] + _strip_json_attr(json_open.raw, owned_attr_prefixes))
+            _append_scan_token(toks, ("json", tok.raw))
+        elif tok.kind == "rawtext" and not _rawtext_is_single_marker(tok.raw):
+            _append_scan_token(toks, ("lit", tok.raw))
+        else:
+            for item in _scan(tok.raw):
+                _append_scan_token(toks, item)
+    return toks
+
+
+def _json_open(toks: list, idx: int, owned_attr_prefixes: tuple[str, ...] = ()):
+    if idx <= 0:
+        return None
+    prev = toks[idx - 1]
+    if getattr(prev, "kind", "") != "open":
+        return None
+    return prev if any(attr == "data-wa--json" and not _attr_is_owned(attr, owned_attr_prefixes) for attr, _value, _quote in prev.attrs) else None
+
+
+def _strip_json_attr(raw: str, owned_attr_prefixes: tuple[str, ...] = ()) -> str:
+    return _JSON_ATTR.sub(lambda match: match.group(0) if _attr_is_owned(_matched_attr_name(match), owned_attr_prefixes) else "", raw)
+
+
+def _append_scan_token(toks: list[tuple[str, str]], item: tuple[str, str]) -> None:
+    if item[0] == "lit" and toks and toks[-1][0] == "lit":
+        toks[-1] = ("lit", toks[-1][1] + item[1])
+    elif item[0] == "lit" and item[1] == "":
+        return
+    else:
+        toks.append(item)
+
+
+def _authored_json_hole(hole: Hole) -> bool:
+    align = hole.embedded_align
+    return (
+        hole.content_kind == "rich_html"
+        and hole.embedded == "json"
+        and isinstance(align, dict)
+        and (bool(align.get("path_fields")) or bool(align.get("string_parts")))
+        and bool(hole.samples)
+    )
+
+
+def _emit_authored_json(hole: Hole) -> str:
+    return hole.samples[0]
+
+
+def _inject_data_wa_json(literal: str) -> str:
+    end = literal.rfind(">")
+    start = literal.rfind("<", 0, end + 1)
+    if start == -1 or end == -1 or "data-wa--json" in literal[start:end]:
+        return literal
+    return literal[:end] + " data-wa--json" + literal[end:]
+
+
+def _rawtext_is_single_marker(raw: str) -> bool:
+    if raw != raw.strip() or not raw.startswith("{{{") or not raw.endswith("}}}"):
+        return False
+    toks = _scan(raw)
+    return len(toks) == 1 and toks[0][0] == "rich"
+
+
+def _decode_literal(text: str) -> str:
+    out: list[str] = []
+    i, n = 0, len(text)
+    while i < n:
+        if text.startswith("\\\\", i):
+            out.append("\\")
+            i += 2
+        elif text.startswith("\\{{", i):
+            out.append("{{")
+            i += 3
+        else:
+            out.append(text[i])
+            i += 1
+    return "".join(out)
 
 
 def _scan(body: str) -> list[tuple[str, str]]:
@@ -214,10 +534,18 @@ def _scan(body: str) -> list[tuple[str, str]]:
     return toks
 
 
-def _build(toks: list[tuple[str, str]], holes: dict, path: str) -> list:
+def _build(
+    toks: list[tuple[str, str]],
+    holes: dict[str, dict],
+    path: str,
+    consumed: set[str],
+    owned_attr_prefixes: tuple[str, ...] = (),
+) -> list:
     root: list = []
     stack: list[list] = [root]                       # current parts list
     ctx: list[str] = [path]                          # current path prefix
+    block_holes: list[Hole | None] = [None]
+    block_tags: list[str] = ["root"]
 
     def hp(field: str) -> str:
         return f"{ctx[-1]}/{field}" if ctx[-1] else field
@@ -226,56 +554,321 @@ def _build(toks: list[tuple[str, str]], holes: dict, path: str) -> list:
         cur = stack[-1]
         if typ == "lit":
             cur.append(val)
+        elif typ == "json":
+            cur.append(_json_hole(val, holes, hp("__json"), consumed))
         elif typ == "rich":
-            cur.append(_hole(val, holes, hp(val), content_kind="rich_html"))
+            cur.append(_hole(val, holes, hp(val), consumed, content_kind="rich_html"))
         elif val.startswith("#each "):
             field = val[6:].strip()
             item_parts: list = []
-            h = _hole(field, holes, hp(field), kind="iter", item=Template(parts=item_parts))
+            h = _hole(field, holes, hp(field), consumed, kind="iter", item=Template(parts=item_parts))
             cur.append(h)
             stack.append(item_parts)
+            block_holes.append(h)
+            block_tags.append("each")
             ctx.append(hp(field))
         elif val.startswith("#if "):
             field = val[4:].strip()
             body_parts: list = []
-            h = _hole(field, holes, hp(field), kind="opt", body=Template(parts=body_parts))
+            h = _hole(field, holes, hp(field), consumed, kind="opt", body=Template(parts=body_parts))
             cur.append(h)
             stack.append(body_parts)
+            block_holes.append(h)
+            block_tags.append("if")
             ctx.append(hp(field))
         elif val.startswith("#scope "):
             depth, _, ex = val[7:].strip().partition(":")   # §3.4 ladder: structure | none | self (+ :noextract)
+            depth = depth or "deep"
+            if depth not in ASSERT_DEPTH_VALUES:
+                raise ValueError(f"codec.html: invalid scope assert_depth value: {depth}")
+            if ex and ex != "noextract":
+                raise ValueError(f"codec.html: invalid scope extract marker: {ex}")
             scope_parts: list = []
             cur.append(Hole(field="scope", kind="scope", body=Template(parts=scope_parts),
-                            assert_depth=depth or "deep", extract=(ex != "noextract")))
+                            assert_depth=depth, extract=(ex != "noextract")))
             stack.append(scope_parts)
+            block_holes.append(None)
+            block_tags.append("scope")
             ctx.append(ctx[-1])                             # scopes are path-transparent
         elif val in ("/each", "/if", "/scope"):
+            expected = val[1:]
+            if len(stack) == 1:
+                raise ValueError(f"codec.html: unexpected closing block {val}")
+            active = block_tags.pop()
+            if active != expected:
+                raise ValueError(f"codec.html: closing block {val} does not match open block #{active}")
+            hole = block_holes.pop()
+            if val == "/each" and hole is not None and hole.kind == "iter":
+                authored_bounds = _strip_iter_count(stack[-1], owned_attr_prefixes)
+                if authored_bounds is not None:
+                    minimum, maximum = authored_bounds
+                    hole.min_count = minimum
+                    hole.max_count = maximum
+                    if hole.count is None:
+                        observed_max = maximum if maximum is not None else minimum
+                        hole.count = (minimum, minimum, observed_max)
             stack.pop()
             ctx.pop()
         elif val.startswith("@volatile:"):
             field = val[len("@volatile:"):].strip()
-            cur.append(_hole(field, holes, hp(field), volatile=True))
+            cur.append(_hole(field, holes, hp(field), consumed, volatile=True))
+        elif val.startswith("@default:"):
+            field = val[len("@default:"):].strip()
+            cur.append(_hole(field, holes, hp(field), consumed, default=True))
         elif val == "@opaque" or val.startswith("@opaque:"):
             field = val[len("@opaque:"):].strip() if ":" in val else "opaque"
-            cur.append(_hole(field, holes, hp(field), opaque=True))
+            cur.append(_hole(field, holes, hp(field), consumed, opaque=True))
         else:
-            cur.append(_hole(val, holes, hp(val)))
+            cur.append(_hole(val, holes, hp(val), consumed))
+    if len(stack) != 1:
+        raise ValueError(f"codec.html: unclosed block #{block_tags[-1]}")
     return root
 
 
-def _hole(field: str, holes: dict, path: str, **kw) -> Hole:
+def _hole(field: str, holes: dict[str, dict], path: str, consumed: set[str], **kw) -> Hole:
     meta = holes.get(path, {})
+    if path in holes:
+        consumed.add(path)
+    _validate_hole_marker(field)
     h = Hole(field=field, **kw)
     if "presence" in meta:
-        h.presence = float(meta["presence"])
+        h.presence = _presence_value(meta["presence"], path)
     if "count" in meta:
-        h.count = tuple(meta["count"])
+        if kw.get("kind") != "iter":
+            raise ValueError(f"codec.html: count metadata is only valid for iterator hole {path}")
+        h.count = _count_value(meta["count"], path)
     if "derive" in meta:
+        if not isinstance(meta["derive"], list):
+            raise ValueError(f"codec.html: derive metadata for {path} must be a list")
         h.derive = meta["derive"]
     if "embedded" in meta:
+        if not isinstance(meta["embedded"], str) or not meta["embedded"].strip():
+            raise ValueError(f"codec.html: embedded metadata for {path} must be a non-empty string")
         h.embedded = meta["embedded"]
     if "embedded_align" in meta:
+        if not isinstance(meta["embedded_align"], dict):
+            raise ValueError(f"codec.html: embedded_align metadata for {path} must be an object")
         h.embedded_align = meta["embedded_align"]
-    if "field_assert" in meta:
-        h.field_assert = meta["field_assert"]
     return h
+
+
+def _validate_hole_marker(field: str) -> None:
+    if not _SAFE_FIELD.match(field):
+        raise ValueError(f"codec.html: unsafe hole field name {field!r} (must be a [A-Za-z0-9_.-] token)")
+
+
+def _presence_value(value: object, path: str) -> float:
+    if isinstance(value, bool):
+        raise ValueError(f"codec.html: presence metadata for {path} must be a number in [0, 1]")
+    try:
+        number = float(value)
+    except (TypeError, ValueError) as exc:
+        raise ValueError(f"codec.html: presence metadata for {path} must be a number in [0, 1]") from exc
+    if number < 0 or number > 1:
+        raise ValueError(f"codec.html: presence metadata for {path} must be a number in [0, 1]")
+    return number
+
+
+def _count_value(value: object, path: str) -> tuple[int, int, int]:
+    if not isinstance(value, list) or len(value) != 3:
+        raise ValueError(f"codec.html: count metadata for {path} must be [min, median, max]")
+    out: list[int] = []
+    for item in value:
+        if isinstance(item, bool) or not isinstance(item, int) or item < 0:
+            raise ValueError(f"codec.html: count metadata for {path} must contain non-negative integers")
+        out.append(item)
+    minimum, median, maximum = out
+    if not minimum <= median <= maximum:
+        raise ValueError(f"codec.html: count metadata for {path} must satisfy min <= median <= max")
+    return minimum, median, maximum
+
+
+def _json_hole(raw: str, holes: dict[str, dict], path: str, consumed: set[str]) -> Hole:
+    align, fields = _align_authored_json(raw)
+    field = _carrier_field(fields, path)
+    meta = dict(holes.get(path, {}))
+    if path in holes:
+        consumed.add(path)
+    if meta.get("embedded_align"):
+        if not isinstance(meta["embedded_align"], dict):
+            raise ValueError(f"codec.html: embedded_align metadata for {path} must be an object")
+        align = dict(meta["embedded_align"])
+    if "embedded" in meta and (not isinstance(meta["embedded"], str) or not meta["embedded"].strip()):
+        raise ValueError(f"codec.html: embedded metadata for {path} must be a non-empty string")
+    return Hole(
+        field=field,
+        content_kind="rich_html",
+        embedded=str(meta.get("embedded") or "json"),
+        embedded_align=align,
+        samples=(raw.strip(),),
+    )
+
+
+_SENTINEL_PREFIX = "__WEBARCHIVER_JSON_HOLE_"
+
+
+def _align_authored_json(raw: str) -> tuple[dict, dict[str, str]]:
+    """Compile explicit data-wa--json token holes into path projections.
+
+    ``{{field}}`` may occupy a whole JSON token position or part of a JSON string
+    leaf. The compiled carrier remains record-only: extraction projects paths from
+    the live carrier and maps them back to the authored field names.
+    """
+    fields: dict[str, str] = {}
+    rewritten, token_fields, string_parts = _rewrite_json_holes(raw)
+    obj = embedded.parse_named("json", rewritten)
+    if obj is None:
+        raise ValueError("codec.html: data-wa--json body is not valid JSON after hole sentinel rewrite")
+    leaves = dict(embedded.flatten(obj))
+    constants: dict[str, object] = {}
+    data_paths: list[str] = []
+    path_fields: dict[str, str] = {}
+    string_specs: dict[str, dict[str, object]] = {}
+    volatile_paths: dict[str, str] = {}
+    token_by_sentinel = {sentinel: field for field, sentinel in token_fields.items()}
+    string_by_sentinel = {sentinel: field for item in string_parts for sentinel, field in item["sentinels"].items()}
+    for json_path, value in leaves.items():
+        if isinstance(value, str) and value in token_by_sentinel:
+            field = token_by_sentinel[value]
+            volatile = _volatile_marker_name(field)
+            if volatile is not None:
+                volatile_paths[json_path] = volatile
+                continue
+            data_paths.append(json_path)
+            path_fields[json_path] = field
+            fields[json_path] = field
+        elif isinstance(value, str) and any(sentinel in value for sentinel in string_by_sentinel):
+            spec = _string_part_spec(value, string_by_sentinel)
+            data_paths.append(json_path)
+            string_specs[json_path] = spec
+            for field in spec["fields"]:
+                fields[f"{json_path}:{field}"] = field
+        else:
+            constants[json_path] = value
+    return {
+        "constant": constants,
+        "data_paths": sorted(set(data_paths)),
+        "decode": [],
+        "path_fields": path_fields,
+        "string_parts": string_specs,
+        "volatile_paths": volatile_paths,
+    }, fields
+
+
+def _volatile_marker_name(field: str) -> str | None:
+    prefix = "@volatile:"
+    name = field[len(prefix):].strip() if field.startswith(prefix) else ""
+    return name or None
+
+
+def _rewrite_json_holes(raw: str) -> tuple[str, dict[str, str], list[dict[str, object]]]:
+    out: list[str] = []
+    token_fields: dict[str, str] = {}
+    string_parts: list[dict[str, object]] = []
+    i = 0
+    n = len(raw)
+    counter = 0
+    while i < n:
+        c = raw[i]
+        if c == '"':
+            j = _json_string_end(raw, i)
+            literal = raw[i:j]
+            inner = literal[1:-1]
+            if "{{" in inner:
+                rewritten, sentinels, counter = _rewrite_markers(inner, counter, token_fields)
+                string_parts.append({"sentinels": sentinels})
+                out.append('"' + rewritten + '"')
+            else:
+                out.append(literal)
+            i = j
+            continue
+        if raw.startswith("{{", i):
+            j = raw.find("}}", i + 2)
+            if j == -1:
+                raise ValueError(f"codec.html: unterminated JSON hole at offset {i}")
+            field = raw[i + 2:j].strip()
+            sentinel = _sentinel(counter)
+            counter += 1
+            token_fields[field] = sentinel
+            out.append(json.dumps(sentinel))
+            i = j + 2
+            continue
+        out.append(c)
+        i += 1
+    return "".join(out), token_fields, string_parts
+
+
+def _rewrite_markers(text: str, counter: int, token_fields: dict[str, str]) -> tuple[str, dict[str, str], int]:
+    out: list[str] = []
+    sentinels: dict[str, str] = {}
+    i = 0
+    while i < len(text):
+        if text.startswith("{{", i):
+            j = text.find("}}", i + 2)
+            if j == -1:
+                raise ValueError(f"codec.html: unterminated JSON string hole at offset {i}")
+            field = text[i + 2:j].strip()
+            sentinel = _sentinel(counter)
+            counter += 1
+            token_fields[field] = sentinel
+            sentinels[sentinel] = field
+            out.append(sentinel)
+            i = j + 2
+        else:
+            out.append(text[i])
+            i += 1
+    return "".join(out), sentinels, counter
+
+
+def _string_part_spec(value: str, sentinel_fields: dict[str, str]) -> dict[str, object]:
+    fields: list[str] = []
+    chunks: list[dict[str, str]] = []
+    pos = 0
+    while pos < len(value):
+        next_match = min(
+            ((value.find(sentinel, pos), sentinel) for sentinel in sentinel_fields if value.find(sentinel, pos) != -1),
+            default=(-1, ""),
+        )
+        idx, sentinel = next_match
+        if idx == -1:
+            if pos < len(value):
+                chunks.append({"lit": value[pos:]})
+            break
+        if idx > pos:
+            chunks.append({"lit": value[pos:idx]})
+        field = sentinel_fields.get(sentinel, _field_for_sentinel(sentinel))
+        fields.append(field)
+        chunks.append({"field": field})
+        pos = idx + len(sentinel)
+    return {"fields": fields, "chunks": chunks}
+
+
+def _sentinel(counter: int) -> str:
+    return f"{_SENTINEL_PREFIX}{counter}__"
+
+
+def _field_for_sentinel(sentinel: str) -> str:
+    # Recovered through token_fields in normal use; this fallback keeps malformed
+    # internal specs from crashing later validation paths.
+    return sentinel.removeprefix(_SENTINEL_PREFIX).removesuffix("__")
+
+
+def _json_string_end(text: str, start: int) -> int:
+    i = start + 1
+    escaped = False
+    while i < len(text):
+        c = text[i]
+        if escaped:
+            escaped = False
+        elif c == "\\":
+            escaped = True
+        elif c == '"':
+            return i + 1
+        i += 1
+    raise ValueError(f"codec.html: unterminated JSON string at offset {start}")
+
+
+def _carrier_field(fields: dict[str, str], path: str) -> str:
+    if len(set(fields.values())) == 1:
+        return next(iter(fields.values()))
+    return path.replace("/", "_") or "__json"

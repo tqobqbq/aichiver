@@ -16,7 +16,7 @@ from datetime import UTC, datetime
 from enum import Enum
 from typing import Literal
 
-from pydantic import BaseModel, ConfigDict, Field, model_validator
+from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
 
 class LeaseState(str, Enum):
@@ -72,8 +72,22 @@ class FinishArtifacts(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     scripts: list[str] = Field(min_length=1)  # numbered .py files, primary (0.py) first
-    router: str  # router.py defining route_url(url) -> absolute path of the chosen <n>.py
-    template: str  # template.json — the renderable template + dissolved extraction contract (meta)
+    codecs: list[str] = Field(min_length=1)   # same-number N.codec.html files, paired with scripts
+    router: str  # router.py defining route_url(url) -> package-relative chosen <n>.py
+    supersedes: dict[str, int] = Field(default_factory=dict)  # new N.py/stem/codec -> previous script_id
+
+    @field_validator("supersedes")
+    @classmethod
+    def _validate_supersedes(cls, value: dict[str, int]) -> dict[str, int]:
+        out: dict[str, int] = {}
+        for key, script_id in value.items():
+            label = str(key or "").strip()
+            if not label:
+                raise ValueError("supersedes keys must be script names, stems, or codec names")
+            if isinstance(script_id, bool) or int(script_id) <= 0:
+                raise ValueError("supersedes values must be positive script ids")
+            out[label] = int(script_id)
+        return out
 
 
 class ControlEnvelope(BaseModel):

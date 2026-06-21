@@ -269,9 +269,13 @@ class BaselineCrawlerScript:
             if save.record_view is not None:
                 result["record_view"] = save.record_view
                 result["_site_ai_assert_html"] = save.assert_html or ""
+                if isinstance(save.extra.get("codec_assert"), dict):
+                    result["_site_ai_codec_assert"] = save.extra["codec_assert"]
             if save.storage_kind != "capture_artifact":
                 result["_site_ai_storage_kind"] = save.storage_kind
                 result["_site_ai_assert_html"] = save.assert_html or ""
+                if isinstance(save.extra.get("codec_assert"), dict):
+                    result["_site_ai_codec_assert"] = save.extra["codec_assert"]
             return result
         finally:
             db.close()

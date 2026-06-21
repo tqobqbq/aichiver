@@ -26,7 +26,7 @@ from webarchiver.site_ai.agent_supervisor import (
 )
 from webarchiver.site_ai.agent_targets import build_db_target_validator
 
-_ARTIFACTS = FinishArtifacts(scripts=["0.py"], router="router.py", template="template.json")
+_ARTIFACTS = FinishArtifacts(scripts=["0.py"], codecs=["0.codec.html"], router="router.py")
 
 
 # -- lease state machine -----------------------------------------------------------
@@ -56,6 +56,13 @@ def test_control_envelope_requires_payload_for_action() -> None:
         ControlEnvelope(phase="write", action="finish", reason="x")  # finish requires artifacts
     ok = ControlEnvelope(phase="write", action="finish", reason="done", artifacts=_ARTIFACTS)
     assert ok.action == "finish"
+
+
+def test_finish_artifacts_accepts_positive_supersedes_mapping() -> None:
+    artifacts = FinishArtifacts(scripts=["1.py"], codecs=["1.codec.html"], router="router.py", supersedes={"1.py": 42})
+    assert artifacts.supersedes == {"1.py": 42}
+    with pytest.raises(ValidationError):
+        FinishArtifacts(scripts=["1.py"], codecs=["1.codec.html"], router="router.py", supersedes={"1.py": 0})
 
 
 def test_folder_request_validates_choice_payload() -> None:

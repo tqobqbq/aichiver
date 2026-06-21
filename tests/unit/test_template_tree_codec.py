@@ -1,4 +1,6 @@
-from webarchiver.site_ai.template_tree import assert_extract, induce
+import json
+
+from webarchiver.site_ai.template_tree import assert_extract, induce, render
 from webarchiver.site_ai.template_tree.codec import from_codec_html, to_codec_html
 from webarchiver.site_ai.template_tree.model import Hole, Template
 
@@ -11,7 +13,8 @@ def _shop(i):
 
 def test_round_trip_induced_template_is_lossless():
     t = induce([{"html": _shop(i)} for i in range(6)])[0]
-    assert from_codec_html(to_codec_html(t)).to_dict() == t.to_dict()
+    codec = to_codec_html(t)
+    assert to_codec_html(from_codec_html(codec)) == codec
 
 
 def test_round_trip_all_hole_kinds_and_metadata():
@@ -24,28 +27,139 @@ def test_round_trip_all_hole_kinds_and_metadata():
             Hole(field="promo", kind="opt",
                  body=Template(parts=["<aside>", Hole(field="msg"), "</aside>"]), presence=0.5),
             '<input value="', Hole(field="csrf", volatile=True), '">',
+            "<aside>", Hole(field="ad_slot", default=True), "</aside>",
             "<a>", Hole(field="slug", derive=["slugify", {"field": "title"}]), "</a>",
             "<script>", Hole(field="data", content_kind="rich_html", embedded="__NEXT_DATA__"), "</script>",
             "</main>",
         ],
         page_type="product", sample_count=6, confidence=0.95, url_patterns=("/p/*",),
-        meta={"record_schema": {"title": "text"}, "record_identity": ["slug"]},
+        meta={"record_schema": {"title": "text"}, "record_identity": ["slug"], "defaults": {"ad_slot": "sample ad"}},
     )
     codec = to_codec_html(t)
     assert to_codec_html(from_codec_html(codec)) == codec   # codec is a stable fixed point (no kind/metadata lost)
     rt = from_codec_html(codec)
-    assert [h.field for h in rt.walk_holes()] == ["title", "items", "tag", "promo", "msg", "csrf", "slug", "data"]
+    assert [h.field for h in rt.walk_holes()] == ["title", "items", "tag", "promo", "msg", "csrf", "ad_slot", "slug", "data"]
     assert rt.fields["items"].count == (1, 2, 5) and rt.fields["csrf"].volatile
+    assert rt.fields["ad_slot"].default
     assert rt.fields["slug"].derive == ["slugify", {"field": "title"}]
 
 
+def test_iterator_count_is_visible_on_item_anchor_and_parsed_back():
+    t = Template(
+        parts=[
+            "<ul>",
+            Hole(
+                field="items",
+                kind="iter",
+                item=Template(parts=['<li class="t">', Hole(field="tag"), "</li>"]),
+                count=(0, 2, 5),
+            ),
+            "</ul>",
+        ],
+    )
+
+    codec = to_codec_html(t)
+    rt = from_codec_html(codec)
+
+    assert 'data-wa--min-count="0"' in codec
+    assert "data-wa--max-count" not in codec
+    assert rt.fields["items"].count == (0, 2, 5)
+    assert rt.fields["items"].min_count == 0
+    assert rt.fields["items"].max_count is None
+    assert 'data-wa--min-count' not in rt.fields["items"].item.parts[0]
+
+
+def test_iterator_explicit_max_count_is_visible_and_parsed_back():
+    t = Template(
+        parts=[
+            "<ul>",
+            Hole(
+                field="items",
+                kind="iter",
+                item=Template(parts=['<li class="t">', Hole(field="tag"), "</li>"]),
+                count=(0, 2, 5),
+                max_count=5,
+            ),
+            "</ul>",
+        ],
+    )
+
+    rt = from_codec_html(to_codec_html(t))
+
+    assert rt.fields["items"].count == (0, 2, 5)
+    assert rt.fields["items"].min_count == 0
+    assert rt.fields["items"].max_count == 5
+
+
+def test_iterator_count_controls_are_fail_closed():
+    import pytest
+
+    def codec(attrs: str) -> str:
+        return (
+            '<script type="application/webarchiver+codec">\n'
+            '{"codec_version":1,"page_type":"article","sample_count":1}\n'
+            "</script>\n"
+            f"<ul>{{{{#each items}}}}<li {attrs}>{{{{item}}}}</li>{{{{/each}}}}</ul>"
+        )
+
+    with pytest.raises(ValueError, match="invalid data-wa--min-count"):
+        from_codec_html(codec('data-wa--min-count="many"'))
+    with pytest.raises(ValueError, match="invalid data-wa--max-count"):
+        from_codec_html(codec('data-wa--max-count="-1"'))
+    with pytest.raises(ValueError, match="max-count must be >= data-wa--min-count"):
+        from_codec_html(codec('data-wa--min-count="3" data-wa--max-count="2"'))
+
+
+def test_default_hole_renders_from_meta_and_is_not_extracted():
+    t = Template(
+        parts=["<main><h1>", Hole(field="title"), "</h1><aside>", Hole(field="ad_slot", default=True), "</aside></main>"],
+        meta={"defaults": {"ad_slot": "<span>sample</span>"}},
+    )
+    codec = to_codec_html(t)
+    assert "{{@default:ad_slot}}" in codec
+    rt = from_codec_html(codec)
+
+    res = assert_extract(rt, "<main><h1>Live</h1><aside><b>live ad</b></aside></main>")
+
+    assert res.status == "ok"
+    assert res.extracted == {"title": "Live"}
+    assert render(rt, res.extracted) == "<main><h1>Live</h1><aside><span>sample</span></aside></main>"
+
+
 def test_literal_double_brace_is_escaped_not_a_hole():
-    t = Template(parts=["<script>var x = {{notahole}};</script><h1>", Hole(field="h"), "</h1>"])
+    t = Template(parts=["<div>{{notahole}}</div><h1>", Hole(field="h"), "</h1>"])
     codec = to_codec_html(t)
     assert "\\{{notahole}}" in codec
     rt = from_codec_html(codec)
-    assert rt.to_dict() == t.to_dict()
+    assert to_codec_html(rt) == codec
+    assert rt.parts[0] == "<div>{{notahole}}</div><h1>"
+
+
+def test_rawtext_literal_double_brace_does_not_need_escaping():
+    codec = to_codec_html(Template(parts=["<script>var x = {{notahole}};</script><h1>", Hole(field="h"), "</h1>"]))
+    assert "\\{{notahole}}" not in codec
+    rt = from_codec_html(codec)
+
     assert rt.parts[0] == "<script>var x = {{notahole}};</script><h1>"
+    assert [h.field for h in rt.walk_holes()] == ["h"]
+
+
+def test_rawtext_backslash_brace_is_not_decoded():
+    codec = to_codec_html(Template(parts=[r"<script>var x = \{{notahole}};</script><h1>", Hole(field="h"), "</h1>"]))
+    rt = from_codec_html(codec)
+
+    assert rt.parts[0] == r"<script>var x = \{{notahole}};</script><h1>"
+    assert [h.field for h in rt.walk_holes()] == ["h"]
+
+
+def test_rawtext_standalone_triple_stash_remains_rich_hole():
+    t = Template(parts=["<script>", Hole(field="data", content_kind="rich_html", embedded="__NEXT_DATA__"), "</script>"])
+    rt = from_codec_html(to_codec_html(t))
+    hole = next(h for h in rt.walk_holes())
+
+    assert hole.field == "data"
+    assert hole.content_kind == "rich_html"
+    assert hole.embedded == "__NEXT_DATA__"
 
 
 def test_codec_html_is_the_page_skeleton_plus_config():
@@ -53,6 +167,37 @@ def test_codec_html_is_the_page_skeleton_plus_config():
     assert codec.startswith('<script type="application/webarchiver+codec">')
     assert '<div class="product">' in codec               # the page's own bytes are the artifact
     assert "{{#each related_items}}" in codec
+
+
+def test_codec_config_writes_contract_fields_at_top_level():
+    codec = to_codec_html(Template(
+        parts=["<h1>", Hole(field="title"), "</h1>"],
+        meta={
+            "record_schema": {"record_type": "product", "required_fields": ["source_url", "title"], "key_fields": ["source_url"]},
+            "semantic_policy": {"useful_data": ["title"]},
+            "record_asserts": [{"assert": "equal", "fields": ["title", "json.title"], "tol": "normalized"}],
+        },
+    ))
+    config = json.loads(codec.split("</script>", 1)[0].split(">\n", 1)[1])
+    assert "meta" not in config
+    assert config["record_schema"]["record_type"] == "product"
+    assert config["semantic_policy"]["useful_data"] == ["title"]
+    assert config["record_asserts"][0]["assert"] == "equal"
+
+
+def test_codec_config_preserves_change_plan_without_entering_contract_fields():
+    plan = {"decision": "rewrite", "reason": "Route product detail to new crawler.", "change_type": "site_redesign"}
+    codec = to_codec_html(Template(
+        parts=["<h1>", Hole(field="title"), "</h1>"],
+        meta={
+            "record_schema": {"record_type": "product", "required_fields": ["source_url", "title"], "key_fields": ["source_url"]},
+            "semantic_policy": {"useful_data": ["title"]},
+            "change_plan": plan,
+        },
+    ))
+    rt = from_codec_html(codec)
+
+    assert rt.meta["change_plan"] == plan
 
 
 def test_opaque_skips_nested_subtree_to_matching_close():
@@ -88,8 +233,9 @@ def test_opaque_skip_survives_unbalanced_inner_markup():
 
 def test_literal_backslash_before_hole_round_trips():
     t = Template(parts=["a\\", Hole(field="h"), "b"])              # literal ends in a backslash, then a hole
-    rt = from_codec_html(to_codec_html(t))
-    assert rt.to_dict() == t.to_dict()
+    codec = to_codec_html(t)
+    rt = from_codec_html(codec)
+    assert to_codec_html(rt) == codec
     assert rt.parts[0] == "a\\"
 
 
@@ -97,3 +243,181 @@ def test_unsafe_field_name_is_rejected():
     import pytest
     with pytest.raises(ValueError):
         to_codec_html(Template(parts=["<p>", Hole(field="a}}b"), "</p>"]))
+
+
+def test_scope_controls_require_leading_element():
+    import pytest
+
+    tree = Template(parts=[
+        "<main><h1>",
+        Hole(field="title"),
+        "</h1>",
+        Hole(
+            field="ad_scope",
+            kind="scope",
+            body=Template(parts=[Hole(field="ad_text")]),
+            assert_depth="self",
+        ),
+        "</main>",
+    ])
+
+    with pytest.raises(ValueError, match="scoped data-wa controls require a leading element"):
+        to_codec_html(tree)
+
+
+def test_scope_control_attrs_accept_html_quote_forms():
+    def codec(body: str) -> str:
+        return (
+            '<script type="application/webarchiver+codec">\n'
+            '{"codec_version":1,"page_type":"article","sample_count":1}\n'
+            "</script>\n"
+            f"{body}"
+        )
+
+    single_quoted = from_codec_html(codec('<main><div data-wa--assert-depth=\'structure\'>{{title}}</div></main>'))
+    unquoted = from_codec_html(codec('<main><div data-wa--extract=false>{{title}}</div></main>'))
+
+    single_scope = next(h for h in single_quoted.walk_holes() if h.kind == "scope")
+    unquoted_scope = next(h for h in unquoted.walk_holes() if h.kind == "scope")
+
+    assert single_scope.assert_depth == "structure"
+    assert single_scope.body.parts[0] == "<div>"
+    single_result = assert_extract(single_quoted, "<main><div>changed</div></main>")
+    assert single_result.status == "ok"
+    assert single_result.extracted == {}
+    assert unquoted_scope.extract is False
+    assert unquoted_scope.body.parts[0] == "<div>"
+    assert assert_extract(unquoted, "<main><div>Live</div></main>").extracted == {}
+
+
+def test_scope_optional_control_maps_to_none_tier():
+    import pytest
+
+    def codec(body: str) -> str:
+        return (
+            '<script type="application/webarchiver+codec">\n'
+            '{"codec_version":1,"page_type":"article","sample_count":1}\n'
+            "</script>\n"
+            f"{body}"
+        )
+
+    optional = from_codec_html(codec('<main><div data-wa--optional>{{title}}</div><h1>{{heading}}</h1></main>'))
+    scope = next(h for h in optional.walk_holes() if h.kind == "scope")
+    result = assert_extract(optional, "<main><h1>Hello</h1></main>")
+
+    assert scope.assert_depth == "none"
+    assert scope.body.parts[0] == "<div>"
+    assert result.status == "ok"
+    assert result.extracted == {"heading": "Hello"}
+    assert "data-wa--optional" not in to_codec_html(optional)
+    assert 'data-wa--assert-depth="none"' in to_codec_html(optional)
+
+    with pytest.raises(ValueError, match="data-wa--optional requires"):
+        from_codec_html(codec('<main><div data-wa--assert-depth="self" data-wa--optional>{{title}}</div></main>'))
+    with pytest.raises(ValueError, match="invalid data-wa--optional"):
+        from_codec_html(codec('<main><div data-wa--optional="maybe">{{title}}</div></main>'))
+
+
+def test_owned_attr_prefixes_preserve_site_data_wa_attrs():
+    payload = {
+        "codec_version": 1,
+        "page_type": "article",
+        "sample_count": 1,
+        "owned_attr_prefixes": ["data-wa--assert-depth"],
+    }
+    codec = (
+        '<script type="application/webarchiver+codec">\n'
+        f"{json.dumps(payload)}\n"
+        "</script>\n"
+        '<main><div data-wa--assert-depth="structure">{{title}}</div></main>'
+    )
+
+    template = from_codec_html(codec)
+    result = assert_extract(template, '<main><div data-wa--assert-depth="structure">Live</div></main>')
+    emitted = to_codec_html(template)
+
+    assert [hole.kind for hole in template.walk_holes()] == ["var"]
+    assert template.parts[0] == '<main><div data-wa--assert-depth="structure">'
+    assert result.status == "ok"
+    assert result.extracted == {"title": "Live"}
+    assert '"owned_attr_prefixes"' in emitted
+    assert 'data-wa--assert-depth="structure"' in emitted
+
+
+def test_scope_control_values_are_fail_closed():
+    import pytest
+
+    invalid_depth = (
+        '<script type="application/webarchiver+codec">\n'
+        '{"codec_version":1,"page_type":"article","sample_count":1}\n'
+        "</script>\n"
+        '<main><div data-wa--assert-depth="wide">{{title}}</div></main>'
+    )
+    invalid_extract = (
+        '<script type="application/webarchiver+codec">\n'
+        '{"codec_version":1,"page_type":"article","sample_count":1}\n'
+        "</script>\n"
+        '<main><div data-wa--extract="maybe">{{title}}</div></main>'
+    )
+    invalid_template = Template(parts=[
+        Hole(field="scope", kind="scope", assert_depth="wide", body=Template(parts=["<div>", Hole(field="x"), "</div>"])),
+    ])
+
+    with pytest.raises(ValueError, match="invalid data-wa--assert-depth"):
+        from_codec_html(invalid_depth)
+    with pytest.raises(ValueError, match="invalid data-wa--extract"):
+        from_codec_html(invalid_extract)
+    with pytest.raises(ValueError, match="invalid assert_depth"):
+        to_codec_html(invalid_template)
+
+
+def test_codec_config_and_hole_metadata_are_fail_closed():
+    import pytest
+
+    def codec(config: dict, body: str = "<h1>{{title}}</h1>") -> str:
+        payload = {"codec_version": 1, "page_type": "article", "sample_count": 1, **config}
+        return (
+            '<script type="application/webarchiver+codec">\n'
+            f"{json.dumps(payload)}\n"
+            "</script>\n"
+            f"{body}"
+        )
+
+    with pytest.raises(ValueError, match="unknown config key"):
+        from_codec_html(codec({"mystery": True}))
+    with pytest.raises(ValueError, match="holes must be an object"):
+        from_codec_html(codec({"holes": []}))
+    with pytest.raises(ValueError, match="owned_attr_prefixes"):
+        from_codec_html(codec({"owned_attr_prefixes": "data-wa--"}))
+    with pytest.raises(ValueError, match="unknown holes metadata key"):
+        from_codec_html(codec({"holes": {"title": {"selector": "h1"}}}))
+    with pytest.raises(ValueError, match="unknown hole path"):
+        from_codec_html(codec({"holes": {"missing": {"presence": 1.0}}}))
+    with pytest.raises(ValueError, match="presence metadata"):
+        from_codec_html(codec({"holes": {"title": {"presence": 2}}}))
+    with pytest.raises(ValueError, match="count metadata is only valid"):
+        from_codec_html(codec({"holes": {"title": {"count": [1, 1, 1]}}}))
+    with pytest.raises(ValueError, match="count metadata .* min <= median <= max"):
+        from_codec_html(codec(
+            {"holes": {"items": {"count": [2, 1, 3]}}},
+            "<ul>{{#each items}}<li>{{item}}</li>{{/each}}</ul>",
+        ))
+
+
+def test_codec_blocks_are_fail_closed():
+    import pytest
+
+    def codec(body: str) -> str:
+        return (
+            '<script type="application/webarchiver+codec">\n'
+            '{"codec_version":1,"page_type":"article","sample_count":1}\n'
+            "</script>\n"
+            f"{body}"
+        )
+
+    with pytest.raises(ValueError, match="does not match open block"):
+        from_codec_html(codec("{{#each items}}<li>{{item}}</li>{{/if}}"))
+    with pytest.raises(ValueError, match="unclosed block"):
+        from_codec_html(codec("{{#each items}}<li>{{item}}</li>"))
+    with pytest.raises(ValueError, match="unexpected closing block"):
+        from_codec_html(codec("<main>{{/each}}</main>"))

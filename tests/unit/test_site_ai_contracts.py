@@ -12,6 +12,7 @@ from webarchiver.site_ai.contracts import (
 )
 from webarchiver.site_ai.runtime_assertions import (
     SiteAiAssertionError,
+    UnknownRoute,
     assert_record_view,
     assert_render_result,
     freeze_decision_for_failure,
@@ -86,9 +87,16 @@ def test_record_and_render_assertions_freeze_on_bad_output() -> None:
     }
 
 
+def test_unknown_route_carries_unrouted_status() -> None:
+    decision = freeze_decision_for_failure(UnknownRoute("https://example.com/missing"))
+
+    assert decision["failure_kind"] == "unknown_route"
+    assert decision["evidence"]["status"] == "unrouted"
+
+
 def test_render_assertion_validates_stable_render_interface() -> None:
     contract = _contract()
-    contract.record_asserts.render_must_include = ["Article body"]
+    contract.runtime_asserts.render_must_include = ["Article body"]
 
     result = assert_render_result(
         {
@@ -101,6 +109,89 @@ def test_render_assertion_validates_stable_render_interface() -> None:
 
     assert result.record_keys == ["https://example.com/a"]
     assert result.record_type == "article"
+
+
+def test_template_contract_meta_carries_codec_contract_fields() -> None:
+    meta = TemplateContractMeta(
+        apex_hostname="example.com",
+        extraction_engine="codec",
+        record_schema=RecordSchemaContract(
+            record_type="product",
+            required_fields=["source_url", "title", "price"],
+            optional_fields=["csrf"],
+            key_fields=["source_url"],
+        ),
+        semantic_policy=SemanticPolicyContract(useful_data=["title", "price"]),
+        record_asserts=[{"assert": "equal", "fields": ["price_dom", "price_json"], "tol": "numeric±0.05"}],
+        runtime_asserts={"body_not_empty": False, "render_must_include": ["title"]},
+        derives={"url_slug": {"fn": ["slugify", {"field": "title"}], "match": "numeric+/-0.1", "on_fail": "fallback_store"}},
+        volatiles={"csrf": {"type": "string", "charset": "token", "min_len": 16}},
+        defaults={"ad_slot": ""},
+        schema_migration={"renamed": {"amount": "price"}, "removed": ["old_price"], "added": ["currency"]},
+    )
+
+    dumped = meta.model_dump(mode="json", by_alias=True, exclude_none=True)
+    assert dumped["record_asserts"] == [{"assert": "equal", "fields": ["price_dom", "price_json"], "tol": "numeric±0.05"}]
+    assert dumped["runtime_asserts"]["render_must_include"] == ["title"]
+    assert dumped["derives"]["url_slug"]["match"] == "numeric+/-0.1"
+    assert dumped["volatiles"]["csrf"]["min_len"] == 16
+    assert dumped["schema_migration"]["renamed"] == {"amount": "price"}
+
+
+def test_template_contract_meta_rejects_invalid_numeric_epsilon() -> None:
+    with pytest.raises(ValidationError, match="numeric epsilon"):
+        TemplateContractMeta(
+            apex_hostname="example.com",
+            extraction_engine="codec",
+            record_schema=RecordSchemaContract(
+                record_type="product",
+                required_fields=["source_url", "price"],
+                key_fields=["source_url"],
+            ),
+            semantic_policy=SemanticPolicyContract(useful_data=["price"]),
+            record_asserts=[{"assert": "equal", "fields": ["a", "b"], "tol": "numeric±many"}],
+        )
+
+
+def test_template_contract_meta_rejects_invalid_derive_fn() -> None:
+    with pytest.raises(ValidationError, match="invalid derive fn"):
+        TemplateContractMeta(
+            apex_hostname="example.com",
+            extraction_engine="codec",
+            record_schema=RecordSchemaContract(
+                record_type="product",
+                required_fields=["source_url", "title"],
+                key_fields=["source_url"],
+            ),
+            semantic_policy=SemanticPolicyContract(useful_data=["title"]),
+            derives={"slug": {"fn": ["eval", {"field": "title"}]}},
+        )
+    with pytest.raises(ValidationError, match="expects 1 argument"):
+        TemplateContractMeta(
+            apex_hostname="example.com",
+            extraction_engine="codec",
+            record_schema=RecordSchemaContract(
+                record_type="product",
+                required_fields=["source_url", "title"],
+                key_fields=["source_url"],
+            ),
+            semantic_policy=SemanticPolicyContract(useful_data=["title"]),
+            derives={"slug": {"fn": ["slugify"]}},
+        )
+
+
+def test_template_contract_meta_rejects_imperative_extraction_engine() -> None:
+    with pytest.raises(ValidationError):
+        TemplateContractMeta(
+            apex_hostname="example.com",
+            extraction_engine="imperative",
+            record_schema=RecordSchemaContract(
+                record_type="product",
+                required_fields=["source_url", "title"],
+                key_fields=["source_url"],
+            ),
+            semantic_policy=SemanticPolicyContract(useful_data=["title"]),
+        )
 
 
 def test_change_plan_allows_llm_to_choose_storage_and_migration_policy() -> None:

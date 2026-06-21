@@ -97,6 +97,33 @@ def test_parser_includes_background_maintenance_daemon_command() -> None:
     assert args.respect_enabled_env is False
 
 
+def test_parser_includes_codec_hot_path_profile_command() -> None:
+    parser = build_parser()
+
+    args = parser.parse_args([
+        "codec-hot-path-profile",
+        "--package-dir",
+        "/tmp/pkg",
+        "--script-path",
+        "/tmp/pkg/0.py",
+        "--html-file",
+        "/tmp/page.html",
+        "--iterations",
+        "3",
+        "--warmup",
+        "2",
+        "--verify-round-trip",
+    ])
+
+    assert args.command == "codec-hot-path-profile"
+    assert args.package_dir == "/tmp/pkg"
+    assert args.script_path == "/tmp/pkg/0.py"
+    assert args.html_file == "/tmp/page.html"
+    assert args.iterations == 3
+    assert args.warmup == 2
+    assert args.verify_round_trip is True
+
+
 def test_parser_includes_storage_audit_command() -> None:
     parser = build_parser()
 
@@ -1148,7 +1175,6 @@ def test_main_background_maintenance_daemon_prints_summary(capsys) -> None:
 
     daemon.assert_called_once_with(max_run_seconds=0.0, force_enabled=True)
     assert json.loads(capsys.readouterr().out) == payload
-
 
 
 

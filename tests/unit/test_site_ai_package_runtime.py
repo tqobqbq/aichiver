@@ -31,9 +31,8 @@ def _write_package(tmp_path):
         encoding="utf-8",
     )
     (package_dir / "router.py").write_text(
-        "from pathlib import Path\n\n"
         "def route_url(url):\n"
-        "    return str(Path(__file__).resolve().parent / '0.py')\n",
+        "    return '0.py'\n",
         encoding="utf-8",
     )
     (package_dir / "0.py").write_text(
@@ -88,9 +87,8 @@ def test_package_runtime_renders_via_site_script_extractor_entrypoint(tmp_path) 
         encoding="utf-8",
     )
     (package_dir / "router.py").write_text(
-        "from pathlib import Path\n\n"
         "def route_url(url):\n"
-        "    return str(Path(__file__).resolve().parent / '0.py')\n",
+        "    return '0.py'\n",
         encoding="utf-8",
     )
     (package_dir / "0.py").write_text(

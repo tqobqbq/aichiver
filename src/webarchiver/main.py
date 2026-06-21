@@ -208,6 +208,16 @@ def build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="Do not force-enable maintenance when WEBARCHIVER_BACKGROUND_MAINTENANCE_ENABLED is unset",
     )
+    codec_profile_parser = subparsers.add_parser(
+        "codec-hot-path-profile",
+        help="Profile routed codec assert_extract wall-clock behavior for a supplied HTML file",
+    )
+    codec_profile_parser.add_argument("--package-dir", required=True)
+    codec_profile_parser.add_argument("--script-path", required=True)
+    codec_profile_parser.add_argument("--html-file", required=True)
+    codec_profile_parser.add_argument("--iterations", type=int, default=5)
+    codec_profile_parser.add_argument("--warmup", type=int, default=1)
+    codec_profile_parser.add_argument("--verify-round-trip", action="store_true")
     storage_audit_parser = subparsers.add_parser(
         "storage-audit",
         help="Audit artifact storage references and optionally delete orphaned objects",
@@ -656,6 +666,24 @@ def main() -> None:
             result = run_background_maintenance_daemon(
                 max_run_seconds=args.max_run_seconds,
                 force_enabled=not args.respect_enabled_env,
+            )
+        except ValueError as exc:
+            parser.error(str(exc))
+        print(json.dumps(result, indent=2, sort_keys=True))
+        return
+
+    if args.command == "codec-hot-path-profile":
+        from webarchiver.site_ai.template_tree.hot_path_profile import codec_hot_path_profile
+
+        try:
+            html = Path(args.html_file).read_text(encoding="utf-8")
+            result = codec_hot_path_profile(
+                package_dir=args.package_dir,
+                script_path=args.script_path,
+                html=html,
+                iterations=args.iterations,
+                warmup=args.warmup,
+                verify_round_trip=args.verify_round_trip,
             )
         except ValueError as exc:
             parser.error(str(exc))

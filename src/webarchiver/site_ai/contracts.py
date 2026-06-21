@@ -7,6 +7,7 @@ from pydantic import BaseModel, ConfigDict, Field, field_validator, model_valida
 
 PackageStatus = Literal["draft", "staging", "candidate", "approved", "finalized", "frozen", "autonomous", "refused"]
 Decision = Literal["generate", "rewrite", "refuse", "refuse_generation", "migrate", "hold_for_human"]
+_MATCH_MODES = {"exact", "normalized", "numeric", "regex"}
 
 # Package statuses whose script serves live production traffic (vs trial/staging).
 PRODUCTION_PACKAGE_STATUSES = ("approved", "autonomous", "finalized")
@@ -63,6 +64,16 @@ class AutonomyPolicy(BaseModel):
         return self
 
 
+class CrawlerArtifactManifest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    script_id: int
+    script: str
+    codec: str
+    supersedes: int | None = None
+    active: bool = True
+
+
 class SiteAiPackageManifest(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
@@ -71,6 +82,7 @@ class SiteAiPackageManifest(BaseModel):
     apex_hostname: str
     apex_domain_id: int | None = None
     script_id: int | None = None
+    crawlers: list[CrawlerArtifactManifest] = Field(default_factory=list)
     package_version: str = "draft"
     status: PackageStatus = "staging"
     entrypoints: dict[str, str] = Field(
@@ -187,36 +199,7 @@ class SemanticPolicyContract(BaseModel):
         return self
 
 
-class FieldSourceAssert(BaseModel):
-    model_config = ConfigDict(extra="forbid")
-
-    required: bool = True
-    allowed_tags: list[str] = Field(default_factory=list)
-    allowed_ancestors: list[str] = Field(default_factory=list)
-    forbidden_ancestors: list[str] = Field(default_factory=list)
-    min_text_length: int | None = Field(default=None, ge=0)
-    max_link_density: float | None = Field(default=None, ge=0.0, le=1.0)
-    required_nearby_context: list[str] = Field(default_factory=list)
-
-    @field_validator("allowed_tags", "allowed_ancestors", "forbidden_ancestors", "required_nearby_context")
-    @classmethod
-    def _normalize_items(cls, value: list[str]) -> list[str]:
-        return _dedupe_non_empty(value)
-
-
-class HtmlStructureAsserts(BaseModel):
-    model_config = ConfigDict(extra="forbid")
-
-    page_required_selectors: list[str] = Field(default_factory=list)
-    field_asserts: dict[str, FieldSourceAssert] = Field(default_factory=dict)
-
-    @field_validator("page_required_selectors")
-    @classmethod
-    def _normalize_selectors(cls, value: list[str]) -> list[str]:
-        return _dedupe_non_empty(value)
-
-
-class RecordAsserts(BaseModel):
+class RuntimeRecordAsserts(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     body_not_empty: bool = True
@@ -228,6 +211,84 @@ class RecordAsserts(BaseModel):
     @field_validator("render_must_include")
     @classmethod
     def _normalize_render_fields(cls, value: list[str]) -> list[str]:
+        return _dedupe_non_empty(value)
+
+
+class RecordRelationAssert(BaseModel):
+    model_config = ConfigDict(extra="forbid", populate_by_name=True)
+
+    assertion: Literal["equal"] = Field(default="equal", alias="assert")
+    fields: list[str]
+    tol: str = "exact"
+
+    @field_validator("fields")
+    @classmethod
+    def _normalize_relation_fields(cls, value: list[str]) -> list[str]:
+        fields = _dedupe_non_empty(value)
+        if len(fields) < 2:
+            raise ValueError("record_asserts.equal requires at least two fields")
+        return fields
+
+    @field_validator("tol")
+    @classmethod
+    def _validate_tol(cls, value: str) -> str:
+        return _match_mode(value, field="record_asserts.tol")
+
+
+class DeriveRule(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    fn: list[Any]
+    match: str = "exact"
+    on_fail: Literal["hard_fail", "fallback_store", "warn", "re_derive"] = "hard_fail"
+
+    @field_validator("fn")
+    @classmethod
+    def _validate_fn(cls, value: list[Any]) -> list[Any]:
+        from webarchiver.site_ai.template_tree.derive import validate_spec
+
+        try:
+            validate_spec(value)
+        except ValueError as exc:
+            raise ValueError(f"invalid derive fn: {exc}") from exc
+        return value
+
+    @field_validator("match")
+    @classmethod
+    def _validate_match(cls, value: str) -> str:
+        return _match_mode(value, field="derives.match")
+
+
+class VolatileSpec(BaseModel):
+    model_config = ConfigDict(extra="forbid", populate_by_name=True)
+
+    type: Literal["string", "number"] = "string"
+    charset: str | None = None
+    min_len: int | None = Field(default=None, ge=0)
+    max_len: int | None = Field(default=None, ge=0)
+    digits: int | None = Field(default=None, ge=0)
+    value_range: list[float] | None = Field(default=None, alias="range")
+
+    @model_validator(mode="after")
+    def validate_lengths(self) -> "VolatileSpec":
+        if self.min_len is not None and self.max_len is not None and self.min_len > self.max_len:
+            raise ValueError("volatile min_len must be <= max_len")
+        if self.value_range is not None and len(self.value_range) != 2:
+            raise ValueError("volatile range must contain [min, max]")
+        return self
+
+
+class SchemaMigration(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    renamed: dict[str, str] = Field(default_factory=dict)
+    removed: list[str] = Field(default_factory=list)
+    added: list[str] = Field(default_factory=list)
+    key_migration: dict[str, Any] = Field(default_factory=dict)
+
+    @field_validator("removed", "added")
+    @classmethod
+    def _normalize_schema_fields(cls, value: list[str]) -> list[str]:
         return _dedupe_non_empty(value)
 
 
@@ -247,38 +308,34 @@ class TemplateContractMeta(BaseModel):
 
     contract_version: Literal["site-ai-template-v1"] = "site-ai-template-v1"
     apex_hostname: str | None = None
-    page_required_selectors: list[str] = Field(default_factory=list)
     record_schema: RecordSchemaContract
     record_identity: RecordIdentityContract = Field(default_factory=RecordIdentityContract)
     semantic_policy: SemanticPolicyContract
-    record_asserts: RecordAsserts = Field(default_factory=RecordAsserts)
+    record_asserts: list[RecordRelationAssert] = Field(default_factory=list)
+    runtime_asserts: RuntimeRecordAsserts = Field(default_factory=RuntimeRecordAsserts)
     failure_policy: FailurePolicy = Field(default_factory=FailurePolicy)
-    # D1: which engine builds the record. "codec" → the template_tree codec engine
-    # (assert_extract over the package codec) is the extractor + structural asserter;
-    # "imperative" → legacy readability + CSS selectors.
-    extraction_engine: Literal["imperative", "codec"] = "imperative"
-
-    @field_validator("page_required_selectors")
-    @classmethod
-    def _normalize_selectors(cls, value: list[str]) -> list[str]:
-        return _dedupe_non_empty(value)
+    derives: dict[str, DeriveRule] = Field(default_factory=dict)
+    volatiles: dict[str, VolatileSpec] = Field(default_factory=dict)
+    defaults: dict[str, Any] = Field(default_factory=dict)
+    schema_migration: SchemaMigration | None = None
+    # D1: the template_tree codec engine (assert_extract over the routed package
+    # codec) is the extractor + structural asserter.
+    extraction_engine: Literal["codec"] = "codec"
 
 
 class TemplateContract:
     """Runtime read-view bridging a Template's ``meta`` + per-hole asserts to the assert interface.
 
-    Routes are NOT part of the contract anymore — ``router.py`` owns routing. Page-shape and
-    field asserts live in the template (meta + per-hole ``field_assert``), so this is the single
-    source the runtime asserts read.
+    Routes are NOT part of the contract anymore — ``router.py`` owns routing. Page-shape
+    assertions are the codec's literal anchors and are executed by ``assert_extract``.
     """
 
-    def __init__(self, *, meta: TemplateContractMeta, field_asserts: dict[str, dict] | None = None) -> None:
+    def __init__(self, *, meta: TemplateContractMeta) -> None:
         self.meta = meta
-        self._field_asserts = field_asserts or {}
 
     @classmethod
     def from_template(cls, template) -> "TemplateContract":
-        return cls(meta=TemplateContractMeta.model_validate(template.meta), field_asserts=template.field_asserts)
+        return cls(meta=TemplateContractMeta.model_validate(contract_meta_payload(template.meta)))
 
     @property
     def apex_hostname(self) -> str | None:
@@ -297,19 +354,28 @@ class TemplateContract:
         return self.meta.semantic_policy
 
     @property
-    def record_asserts(self) -> RecordAsserts:
+    def record_asserts(self) -> list[RecordRelationAssert]:
         return self.meta.record_asserts
+
+    @property
+    def runtime_asserts(self) -> RuntimeRecordAsserts:
+        return self.meta.runtime_asserts
 
     @property
     def failure_policy(self) -> FailurePolicy:
         return self.meta.failure_policy
 
-    @property
-    def html_structure_asserts(self) -> HtmlStructureAsserts:
-        return HtmlStructureAsserts(
-            page_required_selectors=self.meta.page_required_selectors,
-            field_asserts={field: FieldSourceAssert.model_validate(spec) for field, spec in self._field_asserts.items()},
-        )
+
+def contract_meta_payload(meta: dict[str, Any]) -> dict[str, Any]:
+    """Return only fields that belong to TemplateContractMeta.
+
+    Codec files may also carry governance-only metadata such as ``change_plan``.
+    The contract model stays strict; callers validate only the extraction contract
+    slice and keep governance fields in their owning package layer.
+    """
+    if not isinstance(meta, dict):
+        return {}
+    return {key: meta[key] for key in TemplateContractMeta.model_fields if key in meta}
 
 
 class MigrationPolicy(BaseModel):
@@ -407,3 +473,20 @@ def _dedupe_non_empty(values: list[str]) -> list[str]:
         if text and text not in normalized:
             normalized.append(text)
     return normalized
+
+
+def _match_mode(value: str, *, field: str) -> str:
+    text = str(value or "").strip()
+    if text in _MATCH_MODES:
+        return text
+    for prefix in ("numeric±", "numeric+/-", "numeric+-"):
+        if text.startswith(prefix):
+            raw_eps = text[len(prefix):].strip()
+            try:
+                eps = float(raw_eps)
+            except ValueError as exc:
+                raise ValueError(f"{field} numeric epsilon must be a number") from exc
+            if eps < 0:
+                raise ValueError(f"{field} numeric epsilon must be >= 0")
+            return text
+    raise ValueError(f"{field} must be exact, normalized, numeric, numeric±epsilon, or regex")

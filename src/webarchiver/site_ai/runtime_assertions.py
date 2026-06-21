@@ -3,8 +3,6 @@ from __future__ import annotations
 from collections.abc import Callable
 from typing import Any
 
-from webarchiver.parsing.html import parse_html
-
 from webarchiver.site_ai.contracts import RenderResult, TemplateContract
 
 
@@ -20,7 +18,7 @@ class UnknownRoute(SiteAiAssertionError):
         super().__init__(
             f"unknown route for URL: {url}",
             failure_kind="unknown_route",
-            evidence={"url": url, **(evidence or {})},
+            evidence={"url": url, "status": "unrouted", **(evidence or {})},
         )
 
 
@@ -59,7 +57,7 @@ def assert_record_view(record: dict[str, Any], contract: TemplateContract) -> No
                 failure_kind="record_assert_fail",
                 evidence={"key_field": key_field, "record_type": contract.record_schema.record_type},
             )
-    asserts = contract.record_asserts
+    asserts = contract.runtime_asserts
     if asserts.body_not_empty:
         body = _first_string(record, ("body", "content", "text"))
         if not body.strip():
@@ -97,7 +95,7 @@ def assert_artifact_refs(
     *,
     artifact_exists: Callable[[object], bool],
 ) -> None:
-    if not contract.record_asserts.artifact_refs_must_exist:
+    if not contract.runtime_asserts.artifact_refs_must_exist:
         return
     refs = record.get("artifact_refs")
     if refs is None:
@@ -112,94 +110,11 @@ def assert_artifact_refs(
         )
 
 
-def assert_html_structure(html: str, record: dict[str, Any], contract: TemplateContract) -> None:
-    tree = parse_html(html)
-    missing_selectors = [
-        selector
-        for selector in contract.html_structure_asserts.page_required_selectors
-        if tree.css_first(selector) is None
-    ]
-    if missing_selectors:
-        raise SiteAiAssertionError(
-            "page required selectors are missing",
-            failure_kind="structure_assert_fail",
-            evidence={"missing_selectors": missing_selectors},
-        )
-
-    field_sources = record.get("_field_sources")
-    source_map = field_sources if isinstance(field_sources, dict) else {}
-    for field_name, field_assert in contract.html_structure_asserts.field_asserts.items():
-        value = record.get(field_name)
-        if field_assert.required and _is_empty(value):
-            raise SiteAiAssertionError(
-                "field required by html structure contract is empty",
-                failure_kind="structure_assert_fail",
-                evidence={"field": field_name},
-            )
-        if _is_empty(value):
-            continue
-        selector = source_map.get(field_name)
-        node = tree.css_first(str(selector)) if isinstance(selector, str) and selector.strip() else None
-        if node is None:
-            node = _find_text_node(tree, str(value), preferred_tags=field_assert.allowed_tags)
-        if node is None:
-            raise SiteAiAssertionError(
-                "field source node could not be found in HTML",
-                failure_kind="structure_assert_fail",
-                evidence={"field": field_name},
-            )
-        if field_assert.allowed_tags and node.tag not in {tag.lower() for tag in field_assert.allowed_tags}:
-            raise SiteAiAssertionError(
-                "field source tag is not allowed",
-                failure_kind="structure_assert_fail",
-                evidence={"field": field_name, "tag": node.tag, "allowed_tags": field_assert.allowed_tags},
-            )
-        forbidden = _matching_ancestors(node, field_assert.forbidden_ancestors)
-        if forbidden:
-            raise SiteAiAssertionError(
-                "field source is inside forbidden ancestor",
-                failure_kind="structure_assert_fail",
-                evidence={"field": field_name, "forbidden_ancestors": forbidden},
-            )
-        if field_assert.allowed_ancestors and not _matching_ancestors(node, field_assert.allowed_ancestors):
-            raise SiteAiAssertionError(
-                "field source is outside allowed ancestors",
-                failure_kind="structure_assert_fail",
-                evidence={"field": field_name, "allowed_ancestors": field_assert.allowed_ancestors},
-            )
-        text = node.text(separator=" ", strip=True)
-        if field_assert.min_text_length is not None and len(text) < field_assert.min_text_length:
-            raise SiteAiAssertionError(
-                "field source text is shorter than contract",
-                failure_kind="structure_assert_fail",
-                evidence={"field": field_name, "min_chars": field_assert.min_text_length, "actual_chars": len(text)},
-            )
-        if field_assert.max_link_density is not None:
-            density = _link_density(node)
-            if density > field_assert.max_link_density:
-                raise SiteAiAssertionError(
-                    "field source link density exceeds contract",
-                    failure_kind="structure_assert_fail",
-                    evidence={"field": field_name, "max_link_density": field_assert.max_link_density, "actual_link_density": density},
-                )
-        missing_context = [
-            selector
-            for selector in field_assert.required_nearby_context
-            if node.parent is None or node.parent.css_first(selector) is None
-        ]
-        if missing_context:
-            raise SiteAiAssertionError(
-                "field source nearby context is missing",
-                failure_kind="structure_assert_fail",
-                evidence={"field": field_name, "missing_nearby_context": missing_context},
-            )
-
-
 def assert_render_result(result: object, contract: TemplateContract | None = None) -> RenderResult:
     render = RenderResult.model_validate(result)
     if contract is None:
         return render
-    missing = [field for field in contract.record_asserts.render_must_include if str(field) not in render.html]
+    missing = [field for field in contract.runtime_asserts.render_must_include if str(field) not in render.html]
     if missing:
         raise SiteAiAssertionError(
             "render output is missing required fields",
@@ -212,7 +127,7 @@ def assert_render_result(result: object, contract: TemplateContract | None = Non
 def assert_render_contains_record(result: object, record: dict[str, Any], contract: TemplateContract) -> RenderResult:
     render = assert_render_result(result, contract)
     missing_values: list[str] = []
-    for field in contract.record_asserts.render_must_include:
+    for field in contract.runtime_asserts.render_must_include:
         value = record.get(field)
         if isinstance(value, str) and value.strip() and value.strip() not in render.html:
             missing_values.append(field)
@@ -241,49 +156,3 @@ def _first_string(record: dict[str, Any], keys: tuple[str, ...]) -> str:
         if isinstance(value, str):
             return value
     return ""
-
-
-def _find_text_node(tree: Any, value: str, *, preferred_tags: list[str]) -> Any:
-    needle = " ".join(value.split())
-    if not needle:
-        return None
-    tags = [tag.lower() for tag in preferred_tags] or ["h1", "article", "main", "p", "div", "section"]
-    for tag in tags:
-        for node in tree.css(tag):
-            if needle in " ".join(node.text(separator=" ", strip=True).split()):
-                return node
-    for node in tree.css("*"):
-        if needle in " ".join(node.text(separator=" ", strip=True).split()):
-            return node
-    return None
-
-
-def _matching_ancestors(node: Any, selectors: list[str]) -> list[str]:
-    matches: list[str] = []
-    current = node
-    while current is not None:
-        for selector in selectors:
-            if _node_matches(current, selector) and selector not in matches:
-                matches.append(selector)
-        current = current.parent
-    return matches
-
-
-def _node_matches(node: Any, selector: str) -> bool:
-    text = selector.strip()
-    if not text:
-        return False
-    if text.startswith("."):
-        classes = str(node.attributes.get("class") or "").split()
-        return text[1:] in classes
-    if text.startswith("#"):
-        return str(node.attributes.get("id") or "") == text[1:]
-    return node.tag == text.lower()
-
-
-def _link_density(node: Any) -> float:
-    text_len = len(node.text(separator=" ", strip=True))
-    if text_len <= 0:
-        return 0.0
-    link_len = sum(len(link.text(separator=" ", strip=True)) for link in node.css("a"))
-    return min(1.0, link_len / text_len)

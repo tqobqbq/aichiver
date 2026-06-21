@@ -1,10 +1,13 @@
 from __future__ import annotations
 
 import hashlib
+import json
+from pathlib import Path
 from typing import Callable
 
 from sqlalchemy.orm import Session
 
+from webarchiver.site_ai.contracts import SiteAiPackageManifest
 from webarchiver.db.models import SiteAiPackage, SiteAiRecordView
 from webarchiver.site_ai.records import PRODUCTION_STAGE
 from webarchiver.site_ai.review_assets import read_global_assets, read_package_assets
@@ -74,7 +77,7 @@ def production_review_summary(db: Session, *, package: SiteAiPackage, checkpoint
         },
         "checkpoint": checkpoint,
         "change_plan": package.change_plan_json or {},
-        "contract": _compact_contract(package.contract_json),
+        "codec_contracts": codec_contracts_summary(package),
         "failure_summary": package.failure_summary_json or {},
         "notes": _notes_summary(package),
         "recent_records": [_compact_record(row) for row in rows],
@@ -100,12 +103,60 @@ def _text_digest(value: str) -> dict[str, object]:
     }
 
 
-def _compact_contract(contract: object) -> dict[str, object]:
-    payload = contract if isinstance(contract, dict) else {}
+def codec_contracts_summary(package: SiteAiPackage) -> list[dict[str, object]]:
+    manifest = _read_manifest(package)
+    if manifest is None or not manifest.crawlers:
+        return []
+    from webarchiver.site_ai.site_packages import load_codec
+
+    package_dir = Path(package.package_path)
+    out: list[dict[str, object]] = []
+    for crawler in manifest.crawlers:
+        row: dict[str, object] = {
+            "script_id": crawler.script_id,
+            "script": crawler.script,
+            "codec": crawler.codec,
+            "active": crawler.active,
+        }
+        if crawler.supersedes is not None:
+            row["supersedes"] = crawler.supersedes
+        try:
+            plan = load_codec(package_dir, script_path=package_dir / crawler.script)
+        except Exception as exc:
+            row["load_error"] = type(exc).__name__
+        else:
+            row.update(_compact_codec_meta(plan.meta))
+        out.append(row)
+    return out
+
+
+def _read_manifest(package: SiteAiPackage) -> SiteAiPackageManifest | None:
+    manifest_path = Path(package.package_path) / "manifest.json"
+    if manifest_path.is_file():
+        try:
+            return SiteAiPackageManifest.model_validate(json.loads(manifest_path.read_text(encoding="utf-8")))
+        except Exception:
+            return None
+    if isinstance(package.manifest_json, dict):
+        try:
+            return SiteAiPackageManifest.model_validate(package.manifest_json)
+        except Exception:
+            return None
+    return None
+
+
+def _compact_codec_meta(meta: object) -> dict[str, object]:
+    payload = meta if isinstance(meta, dict) else {}
+    schema_migration = payload.get("schema_migration")
     return {
-        "routes": payload.get("routes") if isinstance(payload.get("routes"), list) else [],
         "record_schema": payload.get("record_schema") if isinstance(payload.get("record_schema"), dict) else {},
+        "record_identity": payload.get("record_identity") if isinstance(payload.get("record_identity"), dict) else {},
+        "semantic_policy": payload.get("semantic_policy") if isinstance(payload.get("semantic_policy"), dict) else {},
+        "record_asserts": payload.get("record_asserts") if isinstance(payload.get("record_asserts"), list) else [],
         "failure_policy": payload.get("failure_policy") if isinstance(payload.get("failure_policy"), dict) else {},
+        "derives": sorted(payload.get("derives", {}).keys()) if isinstance(payload.get("derives"), dict) else [],
+        "volatiles": sorted(payload.get("volatiles", {}).keys()) if isinstance(payload.get("volatiles"), dict) else [],
+        "schema_migration": schema_migration if isinstance(schema_migration, dict) else None,
     }
 
 

@@ -59,12 +59,19 @@ def _load_routed_module(package_dir: str | Path, url: str) -> Any:
     script_path = route_url(url)
     if not isinstance(script_path, str) or not script_path.strip():
         raise SitePackageRuntimeError("site package router did not select a script")
-    routed_path = Path(script_path).expanduser().resolve(strict=False)
+    routed_path = _resolve_routed_script_path(root, script_path)
     try:
         routed_path.relative_to(root)
     except ValueError as exc:
         raise SitePackageRuntimeError("site package router selected a script outside the package root") from exc
+    if routed_path.suffix != ".py":
+        raise SitePackageRuntimeError("site package router selected a non-Python script")
     return load_script_module(str(routed_path))
+
+
+def _resolve_routed_script_path(root: Path, script_path: str) -> Path:
+    raw = Path(script_path).expanduser()
+    return raw.resolve(strict=False) if raw.is_absolute() else (root / raw).resolve(strict=False)
 
 
 def _call_entrypoint(fn: Any, value: str, *, db: Any | None, stage: str | None) -> Any:

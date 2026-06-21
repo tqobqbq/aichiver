@@ -5,7 +5,7 @@ normalisation. ``"".join(t.raw for t in tokenize(html)) == html`` always holds,
 so any FIXED (cross-page-constant) run reproduced from these tokens is the
 original HTML verbatim. Diffing this stream is how §3 finds same vs changed.
 
-Raw-text elements (``script``/``style``/``textarea``/``title``) keep their body
+Raw-text elements (``script``/``style``/``textarea``/``title``/``pre``) keep their body
 as one opaque ``rawtext`` token — their content is not HTML.
 """
 
@@ -17,7 +17,7 @@ from dataclasses import dataclass, field
 _VOID = frozenset(
     "area base br col embed hr img input link meta param source track wbr".split()
 )
-_RAWTEXT = frozenset(("script", "style", "textarea", "title"))
+_RAWTEXT = frozenset(("script", "style", "textarea", "title", "pre"))
 _CLASS_TOKEN = re.compile(r"[A-Za-z][\w-]*\Z")
 
 

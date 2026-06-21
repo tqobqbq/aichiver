@@ -28,44 +28,68 @@ class SiteScript(BaselineCrawlerScript):
     # Storage strategy a subclass opts into:
     #   "capture_artifact" (default) -> GetCapture + Artifact + platform record_view
     #   "artifact_only"              -> GetCapture + Artifact, no record_view row
-    #   "custom_table"               -> capture anchor + rows in a script-owned table
+    #   "custom_table"               -> capture anchor + codec-derived rows in a script-owned table
     storage_kind: str = "capture_artifact"
     custom_table_name: str | None = None
     custom_table_columns: dict = {}
+    _last_codec_assert: dict | None = None
 
     def site_ai_record_view(self, *, script_id, url, capture_result, artifact_id):
-        """D1: when the package codec declares extraction_engine="codec", build the record by
-        running the codec engine (assert_extract) over the page; else the legacy imperative path."""
-        if self._uses_codec_engine():
-            return self._codec_record_view(
-                script_id=script_id, url=url, capture_result=capture_result, artifact_id=artifact_id,
-            )
-        return super().site_ai_record_view(
+        """D1: package record extraction is the routed crawler's same-number codec."""
+        return self._codec_record_view(
             script_id=script_id, url=url, capture_result=capture_result, artifact_id=artifact_id,
         )
-
-    def _uses_codec_engine(self) -> bool:
-        template = self._wrapper_template()
-        return bool(template) and str(template.meta.get("extraction_engine")) == "codec"
 
     def _codec_record_view(self, *, script_id, url, capture_result, artifact_id):
         if not self.save_useful_information_only:
             return None
+        self._last_codec_assert = None
         from webarchiver.site_ai.template_tree import assert_extract
+        from webarchiver.site_ai.runtime_assertions import SiteAiAssertionError
 
-        template = self._wrapper_template()
-        html = capture_result.html or capture_result.text_content or (capture_result.raw_bytes or b"").decode("utf-8", errors="ignore")
-        extracted = assert_extract(template, html).extracted
+        plan = self._routed_codec_plan()
+        if plan is None:
+            raise SiteAiAssertionError(
+                "site AI package is missing a routed codec",
+                failure_kind="structure_assert_fail",
+                evidence={"url": url, "status": "codec_missing"},
+            )
+        html = capture_result.html or capture_result.text_content or (capture_result.raw_bytes or b"").decode("utf-8", errors="surrogateescape")
+        result = assert_extract(plan, html)
+        self._last_codec_assert = result.to_json()
+        if result.status in ("route_mismatch", "drift"):
+            raise SiteAiAssertionError(
+                f"codec structural assert failed: {result.status}",
+                failure_kind="structure_assert_fail",
+                evidence=self._codec_assert_evidence(url, result.to_json()),
+            )
+        if result.status == "extract_incomplete":
+            raise SiteAiAssertionError(
+                "codec extraction incomplete: a required value is missing",
+                failure_kind="record_assert_fail",
+                evidence=self._codec_assert_evidence(url, result.to_json()),
+            )
+        extracted = result.extracted
         record: dict[str, object] = {
             "source_url": capture_result.final_url or url,
             "artifact_refs": {
                 "useful_payload": {"artifact_id": artifact_id, "script_id": script_id, "kind": "site_ai_useful_artifact"}
             },
+            "_codec_quality": _codec_quality(result.to_json()),
         }
         for key, value in extracted.items():
-            if value not in (None, "", [], {}):
+            if value is not None and value != "":
                 record[key] = value
         return record
+
+    def _codec_assert_evidence(self, url: str, payload: dict) -> dict:
+        return {
+            "url": url,
+            "status": payload.get("status"),
+            "drift": (payload.get("drift") or [])[:5],
+            "residual_breakdown": payload.get("residual_breakdown") or {},
+            "quality": payload.get("quality") or {},
+        }
 
     def artifact_payload(self, *, script_id: int, url: str, capture_result):
         payload, content_type, processor_id = super().artifact_payload(
@@ -82,10 +106,13 @@ class SiteScript(BaselineCrawlerScript):
         return site_script_id_from_path(path)
 
     def save_data(self, ctx, url, capture_result):
+        self._last_codec_assert = None
         result = super().save_data(ctx, url, capture_result)
+        if self._last_codec_assert is not None:
+            result.extra = {**result.extra, "codec_assert": self._last_codec_assert}
         if self.storage_kind == "custom_table" and self.custom_table_name:
             ensure = ctx.ensure_custom_table(self.custom_table_name, self.custom_table_columns)
-            rows = list(self.extract_rows(url, capture_result))
+            rows = list(self.custom_table_rows(url, capture_result, result.record_view or {}))
             write = ctx.write_custom_rows(self.custom_table_name, rows)
             result.storage_kind = "custom_table"
             result.saved_records = rows
@@ -103,9 +130,12 @@ class SiteScript(BaselineCrawlerScript):
             result.record_view = None
         return result
 
-    def extract_rows(self, url, capture_result) -> list[dict]:
-        """Rows to write to the script-owned custom table. Override per site."""
-        return []
+    def custom_table_rows(self, url, capture_result, codec_record: dict) -> list[dict]:
+        """Rows to write to a script-owned table, derived from the routed codec record."""
+        _ = url, capture_result
+        columns = _custom_table_column_names(self.custom_table_columns)
+        row = {field: codec_record[field] for field in columns if field in codec_record}
+        return [row] if row else []
 
     def render(self, url: str, *, db=None, stage: str = "production") -> "object":
         from webarchiver.site_ai.contracts import RenderResult
@@ -187,16 +217,18 @@ class SiteScript(BaselineCrawlerScript):
         manifest = self._manifest()
         records = [dict(row.record_json or {}) for row in rows]
         record_type = rows[0].record_type if rows else None
-        template = self._wrapper_template()
-        if template is not None and records:
+        plan = self._routed_codec_plan()
+        if plan is not None and records:
             from webarchiver.site_ai.template_tree.render import render
+            from webarchiver.site_ai.template_tree.safety import sanitize
 
+            html = sanitize("".join(render(plan, rec) for rec in records))
             return {
-                "html": "".join(render(template, rec) for rec in records),
+                "html": html,
                 "record_keys": [str(r.get("record_key") or r.get("source_url") or "") for r in records],
                 "record_type": record_type,
                 "script_version": getattr(manifest, "package_version", None),
-                "template_version": "template.hbs",
+                "template_version": "codec.html",
                 "warnings": [],
             }
         return render_records(
@@ -205,18 +237,28 @@ class SiteScript(BaselineCrawlerScript):
             script_version=getattr(manifest, "package_version", None),
         )
 
-    def _wrapper_template(self):
-        """Load the single codec artifact (§1): prefers contracts/codec.html, falls back to
-        template.json. Drives both render and (when extraction_engine=codec) extraction."""
+    def _routed_codec_plan(self):
+        """Load this routed crawler's compiled codec plan.
+
+        Real generated scripts set ``script_provenance_path`` to their package-root
+        ``N.py``; that selects the same-number ``N.codec.html``. The returned object
+        is content-hash cached by the codec bytes.
+        """
         if not self.package_dir:
             return None
         from pathlib import Path
 
-        try:
-            from webarchiver.site_ai.site_packages import load_codec
+        from webarchiver.site_ai.site_packages import SitePackageError, load_codec
 
-            return load_codec(Path(self.package_dir))
-        except Exception:
+        package_dir = Path(self.package_dir)
+        script_path = getattr(self, "script_provenance_path", None)
+        if not script_path:
+            return None
+        try:
+            return load_codec(package_dir, script_path=script_path)
+        except SitePackageError as exc:
+            if "crawler codec not found" not in str(exc):
+                raise
             return None
 
     def _record_summary(self, row) -> dict:
@@ -240,3 +282,17 @@ class SiteScript(BaselineCrawlerScript):
             return fn(session)
         finally:
             session.close()
+
+
+def _codec_quality(payload: dict) -> dict[str, object]:
+    quality = payload.get("quality") if isinstance(payload.get("quality"), dict) else {}
+    residual_breakdown = payload.get("residual_breakdown") if isinstance(payload.get("residual_breakdown"), dict) else {}
+    return {**quality, **residual_breakdown}
+
+
+def _custom_table_column_names(columns: object) -> list[str]:
+    if isinstance(columns, dict):
+        return [str(name) for name in columns]
+    if isinstance(columns, (list, tuple)):
+        return [str(item[0]) for item in columns if isinstance(item, (list, tuple)) and item]
+    return []

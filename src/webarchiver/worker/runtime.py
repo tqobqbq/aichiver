@@ -45,11 +45,13 @@ def run_trial_capture(request: TrialCaptureRequest) -> WorkerResult:
         router_path = str(package_root / "router.py")
         router = load_script_module(router_path)
         routed_script_path = router.route_url(request.url)
-        script_path = str(Path(routed_script_path).resolve(strict=False)) if routed_script_path else ""
+        script_path = str(_resolve_routed_script_path(package_root, routed_script_path)) if routed_script_path else ""
         try:
             Path(script_path).relative_to(package_root)
         except ValueError:
             raise ScriptNotFoundError("Trial router selected script outside package")
+        if Path(script_path).suffix != ".py":
+            raise ScriptNotFoundError("Trial router selected non-Python script")
         if not script_path or script_path not in request.script_id_by_path:
             raise ScriptNotFoundError("Trial router selected unregistered package script")
         script_id = request.script_id_by_path[script_path]
@@ -67,6 +69,11 @@ def run_trial_capture(request: TrialCaptureRequest) -> WorkerResult:
     finally:
         if token is not None:
             reset_trial_schema(token)
+
+
+def _resolve_routed_script_path(package_root: Path, script_path: object) -> Path:
+    raw = Path(str(script_path)).expanduser()
+    return raw.resolve(strict=False) if raw.is_absolute() else (package_root / raw).resolve(strict=False)
 
 
 def run_apply_schema(db: Session, request: ApplySchemaRequest) -> WorkerResult:

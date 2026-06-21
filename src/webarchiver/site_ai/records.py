@@ -212,7 +212,11 @@ def _jsonable(value: object) -> dict[str, Any]:
 
 
 def _record_json(record: dict[str, Any]) -> dict[str, Any]:
-    return _jsonable({key: value for key, value in record.items() if not str(key).startswith("_")})
+    return _jsonable({
+        key: value
+        for key, value in record.items()
+        if not str(key).startswith("_") or key == "_codec_quality"
+    })
 
 
 def _render_record_html(record: dict[str, Any]) -> str:

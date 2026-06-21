@@ -233,7 +233,7 @@ ok | drift | route_mismatch | extract_incomplete | unrouted | error
 - **残差分两类,只有一类是失明信号**:
   - **声明放宽残差**:档 1(extract=false)区段原文 + 掩码区(若选择存样本快照)——这是 LLM 有意为之,不进失明信号。
   - **未解释残差**:洞边缘 trim、空白抖动、volatile 值、实体形式差异——其均值/趋势进 quality;持续上涨触发修复评估(§3.2 第二信号)。
-- 渲染语义(目标态 vs 现状,诚实标注):**目标**是重建渲染**逐字回填、不 escape/不 sanitize**(值来自页面原文,本就是合法转义形态;byte-exact 由残差兜底),安全过滤改为**对外服务层的可选视图**。**现状**:`render.py` 仍 `html.escape()`/`sanitize()`——它当前同时是**生产服务**渲染路径(`site_script_base._render_rows`),去掉转义会让对外 HTML 不安全;byte-exact 目前靠残差 diff 把双重转义补回(`residual.py`,见 `test_residual_reconstructs_entity_bearing_text`)。"逐字回填 + 独立服务层 sanitize"是与生产翻转(§13)一并落地的后续项,**尚未拆分**。
+- 渲染语义(已翻转):重建渲染**逐字回填、不 escape/不 sanitize**(值来自页面原文,本就是合法转义形态;byte-exact 由残差兜底);安全过滤属于对外服务层/预览层,不属于 `template_tree.render`。生产 codec 路径已按该模型运行,`render.py` 不再承担 HTML sanitizer 职责。
 - 同模板页 raw 去重(record+残差替代 raw)是 `storage_lifecycle` 后续选项;本设计只负责把等式做成立。
 
 ### 4.3 JSON 载体:结构化匹配(审查补全)
@@ -291,11 +291,11 @@ match + assert_extract(plan, page, idx) ->   # 第二遍前向锚点切分:
 
 ### 5.3 必须一并消灭的调用层浪费(审计实测)
 
-- `script_execution.py:211` 每 URL 重读+pydantic 重验 template.json → §5.1 Plan 缓存(按内容哈希)命中;
+- 旧 `script_execution` template.json 路径每 URL 重读+pydantic 重验 → §5.1 Plan 缓存(按内容哈希)命中;
 - 每条 record 重新 selectolax parse_html(调用在 `script_execution.py:334`,循环体 :337-339;parse 在 `runtime_assertions.py:116`)→ 整体被引擎单遍取代(§8);
 - `script_runtime/loader.py:21-32`(exec 在 :31)每次渲染 importlib 重 exec 脚本模块、`package_runtime.py:36-40` 重派发 router → 按 (path, mtime) 缓存模块(N.py 模块用 mtime 可;**codec/Plan 必须内容哈希,§5.5**);
 - `scripts/system/site_script_base.py:174`(`_render_rows:156` 调用)每次渲染重读 JSON → 同 Plan 缓存(注意:这是 `scripts/system/` 运行时基类资产,不在 `template_tree/` 内,改造须触达该资产);
-- 工具面 `assert_page_against_template` 每次重拉 10 样本重归纳 → 改为吃产物的 `assert_extract`(§7.2)。
+- 旧工具面 `assert_page_against_template` 每次重拉 10 样本重归纳 → 已改为吃产物的 `assert_codec`/`assert_extract`(§7.2)。
 
 ### 5.4 大 JSON 载体(审查补强,R8)
 
@@ -328,27 +328,27 @@ match + assert_extract(plan, page, idx) ->   # 第二遍前向锚点切分:
 
 ## 7. LLM 接口:agent 直接改写 codec.html(workflow-use 范式)
 
-落在在途 mainline-3 CLI-agent 重构之上。**注意:该重构(read-only MCP 工具 `query_table`/`fetch_artifact_content`、写工具移除、prompt 改写)目前在未提交工作树中**(`site_ai/tools.py`/`agent_generation.py`/`service.py`/`policy.py` 的 uncommitted diff,HEAD 尚无这些工具),Phase 5/6 与 §7.1 依赖它先落地。
+已落在 mainline-3 CLI-agent 工具面之上:agent 通过 read-only 证据工具(`query_table`/`fetch_artifact_content` 等)取样,再在授权草稿目录直接写 `N.py` + 同号 `N.codec.html` + `router.py`。
 
 ### 7.1 生成流
 
-1. agent 经 `query_table`/`fetch_artifact_content`(未提交,见上)走证据,调 `induce_page_codec` 得初稿 codec.html + 区域摘要;
+1. agent 经 `query_table`/`fetch_artifact_content` 走证据,调 `induce_page_codec` 得初稿 codec.html + 区域摘要;
 2. agent 在草稿区**直接编辑 codec.html**:改名、标 volatile、降档 assert-depth、声明 derives/decode、调 min-count——所有"赋能/减法/放宽"都是对这一个文件的可 diff 编辑;
-3. 每轮编辑后调 `assert_extract` 自检(§7.2),直到样本页全 ok;
+3. 每轮编辑后调 `assert_codec` 自检(底层执行 `assert_extract`,§7.2),直到样本页全 ok;
 4. 返回 ControlEnvelope,artifacts 含 `N.codec.html`(与同号 `N.py` 配对)+ N.py + router.py;materialize 编译校验(§7.3)。
 
 ### 7.2 工具面(MCP,read-only + 草稿自检)
 
 - `induce_page_codec(apex, page_type?, limit)` → `{codec_html, region_digest, samples_used}`。**region_digest 是 D3"易于判断"的核心**:每区域/洞一行——**稳定节点地址**、角色猜测、kind、presence/count 包络、2~3 真实样本值、当前 assert-depth、(若 JSON)路径树摘要。
   - **稳定地址 grammar**:结构路径 `(tag, 结构类元组, 同键兄弟序数)` 段(复用 `lex.py` structural_classes 作身份,hash 类不破稳定性),JSON 载体节点附 json-path 后缀;迭代器**寻址容器而非项**(N 变化不破地址)。地址由 induce 重算;首次编辑后,**文件内位置**(LLM 在被寻址节点插 `data-wa--*`)成为后续 durable 锚。
-- `assert_extract(codec, capture_id)` —— **吃产物**(草稿路径或内容),对指定 capture 跑完整 §5 流程,返回 `{status, record, drift, residual_breakdown, quality}`。这是现在断掉的一环:现行 `assert_page_against_template` 每次从样本重归纳,LLM 改完模板无法自检;没有它,"编辑→自检→收敛"闭环不存在。
+- `assert_codec(codec, capture_id)` —— **吃产物**(草稿内容),对指定 capture 跑完整 §5 流程,返回 `{status, record, drift, residual_breakdown, quality}`。这是 agent 的"编辑→自检→收敛"闭环,不再从样本重归纳。
 - `render_codec_preview(codec, record?)` → strip 视图 / 回填样本值的可读 HTML(人与 LLM 复核)。
-- 迁移期保留 `induce_page_template`/`assert_page_against_template` 别名(二者是 HEAD 现存唯二模板工具;HEAD 行号 `tools.py:154,164`,未提交工作树因新增 query_table/fetch_artifact_content 上移到 :123,133),Phase 6 移除。
+- 旧工具别名 `induce_page_template`/`assert_page_against_template` 已移除;工具注册面只暴露 codec-era 名称。
 
 ### 7.3 materialize / promote 治理门
 
-- 解析与 schema 校验:codec 词法合法、配置块过扩展后的 `TemplateContractMeta` schema、derive 词汇表 arity/类型、`record_asserts` 相等断言字段闭合、volatile 形状、解码链长合法、**洞名与 record_schema 闭合**、迭代器有前导锚(§4.4);
-- **不可变追加门(审查 blocker 修订)**:① **双射**——枚举包内编号脚本与 codec,断言 `N.py ↔ N.codec.html` 一一对应(无孤儿、无错号),否则 fail-closed(现行 materialize 仅按文件名拷脚本 `site_packages.py:118-133`、写单一 template.json,从不校验配对);② **promote 拒覆盖**——promote 遇已存在编号产物非逐字节相同即拒(§1.1);③ **血缘**——materialize 写 manifest `crawlers:[{script_id, codec, supersedes}]`,供 Kadoa 门定位上一版。
+- 解析与 schema 校验:codec 词法合法、配置块过扩展后的 `TemplateContractMeta` schema、derive 词汇表 arity/类型且 target 必须绑定真实派生洞、`record_asserts` 相等断言字段闭合、`record_identity` 字段闭合、volatile 形状(含 JSON `volatile_paths`)、解码链长合法、**真实 record 字段与 record_schema 闭合**(普通洞 + JSON `data_paths/path_fields/string_parts` 投影字段;完整 authored schema 字段无效则大声失败,不静默替换)、迭代器有前导锚(§4.4);
+- **不可变追加门(审查 blocker 修订)**:① **双射**——枚举包内编号脚本与 codec,断言 `N.py ↔ N.codec.html` 一一对应(无孤儿、无错号),否则 fail-closed(旧 materialize 仅按文件名拷脚本、写单一 template.json,从不校验配对);② **promote 拒覆盖**——promote 遇已存在编号产物非逐字节相同即拒(§1.1);③ **血缘**——materialize 写 manifest `crawlers:[{script_id, codec, supersedes}]`,供 Kadoa 门定位上一版。
 - **样本 round-trip 自检(掩码版)**:对归纳样本逐页 `assert_extract` 全 ok 且 `apply_residual(render)==page` **在声明放宽区之外**成立(opaque/structure/none 区段掩码后比较,§4.2);并断言**残差跨度不相交且有序**(§4.2 残差代数)——物理删除内容、覆盖不全、错误转义、残差重叠在此被拒,**失败死在 materialize,不死在生产**;
 - **Kadoa 验收门(repair/regenerate 路径)**:新 codec 对该页型最近 M 个历史 capture 重提取,与既存 record diff;字段覆盖率不降、身份键稳定、未解释残差不升才允许 promote。
   - **有意 schema 变更的逃生门**:codec 配置 `schema_migration`(或 ControlEnvelope)声明 `{renamed:{price:amount}, removed:[x], added:[y]}`,验收门据此先变换历史 record 再 diff(renamed→按新名比、removed→豁免覆盖降、added→不罚);身份键变更须声明 key 迁移。未声明的下降仍然失败(防误删)。
@@ -379,15 +379,15 @@ match + assert_extract(plan, page, idx) ->   # 第二遍前向锚点切分:
 | 5 | 生产接线(D1):引擎为唯一提取路径、`runtime_assertions` 结构断言退役(保留 UnknownRoute)、N.py 消费接口、治理信号接入;**per-crawler 迁移(§9.1)+ codec 磁盘保留/GC(§5.5)** | books.toscrape 全流程:capture→assert_extract→N.py 存表→render 回放;多 crawler 包迁移测试;保留策略测试 |
 | 6 | LLM 闭环:`induce_page_codec` + region_digest(稳定地址)、吃产物的 `assert_extract`、preview、prompt 改写、减法阶梯端到端、Kadoa 验收门 + schema_migration;移除旧工具别名 | agent 在草稿区完成"归纳→编辑(含 opaque/volatile/derive)→自检→materialize"全程 |
 
-Phase 0–1 立即可做且独立于格式决策;2–3 解锁单文件产物与性能承诺;4 兑现 R2;5–6 兑现 D1 与 R5。**Phase 5/6 依赖在途 mainline-3 重构(未提交的 MCP 工具面)先落地**;其余与该重构收尾互不阻塞。
+Phase 0–6 已按当前主线整体推进;§13 记录当前工作树状态。后续不再按 MCP 工具面落地作为阻塞条件推进,而是按 R/D/治理门逐项审计剩余风险。
 
 ### 9.1 既有包迁移(共享 template.json → 同号 N.codec.html)
 
-现有已 promote 包持单一**共享** `contracts/template.json`(`to_dict` 格式,promote 时被覆盖)、无 codec.html;迁移方向是**正向**,且要落到不可变追加模型:
+现有已 promote 包持单一**共享** `contracts/template.json`(旧 JSON 模板格式,promote 时被覆盖)、无 codec.html;迁移方向是**正向**,且要落到不可变追加模型:
 
-- **一次性 backfill,per-crawler(审查修订)**:对每个 promoted 包,枚举 **router 可达的全部 N.py**(不是位置上的 primary `scripts[0]`/`site_packages.py:134`——多页型包有多个 crawler,只 backfill primary 会让其余 crawler 无 codec、§8 生产路径对那些路由失败),逐个**用新归纳重跑该路由的历史 capture** 生成同号 `N.codec.html`(**非**机械 `from_dict`——旧格式无规范形/残差/volatile 形状/derive 词汇表数据),各过 §7.3 掩码 round-trip + 双射门后落盘;此后该包遵循追加纪律(再修复 = 新号)。
+- **一次性 backfill,per-crawler(审查修订)**:对每个 promoted 包,枚举 **router 可达的全部 N.py**(不是位置上的 primary `scripts[0]`/`site_packages.py:134`——多页型包有多个 crawler,只 backfill primary 会让其余 crawler 无 codec、§8 生产路径对那些路由失败),逐个**用新归纳重跑该路由的历史 capture** 生成同号 `N.codec.html`(**非**机械 `from_dict`——旧格式无规范形/残差/volatile 形状/derive 词汇表数据),各过 §7.3 掩码 round-trip + 双射门后落盘,并补齐 `manifest.crawlers[]` 指向每个同号脚本/codec;此后该包遵循追加纪律(再修复 = 新号)。
 - **包级治理 meta(审查补全)**:现行 governance 绑定**单一** `template_meta`(`create_staging_package(template_meta=...)`、`change_plan` 读自 `template.meta`,`site_packages.py:159`)。多 codec 后,governance 改为读**被 promote 的那个 crawler 的 codec 配置块**作为该次变更的 meta(每次 promote 只动一个 crawler),`change_plan`/`semantic_policy` 取自该 codec;不再合成包级单一 meta。
-- **生产读序(过渡)**:优先同号 `N.codec.html`,缺则回退共享 `template.json`(`load_template_contract` 经 `from_codec_html` 兼容);**全部 crawler 都有 codec 后**才在 Phase 6 删回退与共享 `template.json`(顺序约束:删 template.json ⟸ 包内每个 crawler 都已 backfill)。
+- **生产读序(当前)**:生产/试运行加载 routed `N.py` 的同号 `N.codec.html`;缺 codec 即 fail-closed。共享 `contracts/template.json` 只是退休遗留产物,迁移时不机械翻译它;`migrate_package_to_codec` 必须用按 routed crawler 分组的历史 capture 重新归纳。
 - **不可翻译的 eval derive**:backfill **大声失败**、要求 LLM 重写,不静默丢弃;
 - 迁移测试以现存 books.toscrape 包为基准。
 
@@ -404,7 +404,7 @@ Phase 0–1 立即可做且独立于格式决策;2–3 解锁单文件产物与�
 | `embedded.py` | `align` 接回管线(结构化匹配);投影表;解码链;`match` 保留 |
 | `derive.py` | **eval 废除**(真实调用 `eval(expr,{"__builtins__":{}},dict(env))` at :25),词汇表 S-表达式求值;容差/策略保留 |
 | `labels.py` | 退役(LLM 直接改 codec.html;`prune` 物理删除语义废除);活测试改写 |
-| `render.py` | 重建渲染逐字回填;escape/sanitize 移出(服务层视图另设)——**目标态;现状仍 escape/sanitize(§4.2),待生产翻转拆分** |
+| `render.py` | 重建渲染逐字回填;escape/sanitize 已移出该层(服务层视图另设) |
 | `safety.py` | volatile 启发式降为"提议器";sanitize 移到服务层 |
 | `model.py` | Hole 增 assert_depth/volatile/decode/结构化 derive_spec;to_hbs/sidecar 退役 |
 | `store.py` | 退役(CAS 死代码;raw 去重归 storage_lifecycle future) |
@@ -446,26 +446,42 @@ should-fix 全部并入正文(跨字段相等断言 §3.3、per-crawler 迁移 �
 
 ---
 
-## 13. 实现状态(2026-06-19 更新,main 已落地)
+## 13. 实现状态(2026-06-21 更新,当前工作树)
 
-引擎 + D1 生产翻转 + R2 已实现并推送(每步全树绿):
+当前实现已从"每包共享 codec/contract"推进到 per-crawler codec 生命周期;本节记录已由代码、测试与本机 profile 覆盖的事实。
 
-| 内容 | 状态 |
+| 内容 | 当前状态 |
 |---|---|
-| Phase 0 引擎纠错(属性并集/注释成洞/volatile 不删/引号保真/变长迭代器/嵌套断言/Myers/eval→词汇表) | ✅ committed |
-| Phase 1 规范形匹配 + 单遍 `assert_extract` + 严格 drift + 精确状态 + 废置信度闸门(`canon.py`) | ✅ committed |
-| Phase 2a/2b codec.html 无损序列化 + 深度索引 + opaque 子树跳外层闭合 | ✅ committed |
-| Phase 4 / R2 JSON 结构化(常量断言 + 变量投影,键序无关,null≠缺失)+ 跨字段相等断言 + **induce 门控解码链** + **数字 token 保真** | ✅ committed(R2 完整) |
-| Phase 3 残差 byte-exact 重建(`residual.py`,D5) | ✅ committed |
-| 在途 mainline-3 重构(query_table/fetch_artifact_content、评分触发) | ✅ landed |
-| **D1 生产唯一提取器**:`extraction_engine` 标志;materialize 由洞派生契约并置 codec(`derive_codec_meta`,"模板即 schema");`SiteScript` codec 包用 `assert_extract` 建记录;codec drift 取代选择器式结构断言;`migrate_package_to_codec` 迁移既有包 | ✅ committed(codec 包硬翻转;既有包迁移即翻) |
+| Phase 0 引擎纠错(属性并集/注释成洞/volatile 不删/URL 保护/引号保真/变长迭代器/嵌套断言/Myers/eval→词汇表) | ✅ 已落地 |
+| Phase 1 规范形匹配 + 单遍 `assert_extract` + 首缺即 drift + `route_mismatch`/`extract_incomplete` + 废置信度闸门 | ✅ 已落地 |
+| Phase 2 codec.html 无损序列化 + `data-wa--` scope + 深度/偏移索引 + opaque/structure/self/none/extract=false 阶梯 | ✅ 已落地 |
+| D2 per-crawler 生命周期 | ✅ `N.py` ↔ `N.codec.html` 同号并列;materialize 双射 + 样本 round-trip;promote 拒覆盖编号产物;manifest `crawlers[]`/`supersedes`;router→N.py→同号 codec;router 返回包内相对 `N.py` 或包内绝对路径均按 package root 规范化 |
+| D1 生产唯一提取器 | ✅ codec 包使用 routed codec `assert_extract`;结构断言由 codec drift 承担;custom table 自管存储也从 codec record 投影;production/staging/package runtime/worker trial 均按 routed same-number script 选择 codec;`runtime_assertions` 只保留 route/record/artifact/render guard |
+| D5 残差与 round-trip | ✅ `assert_extract` 同遍产 residual/masks/quality;materialize 验证掩码版 byte-exact;残差有序不相交校验;codec raw-bytes fallback 使用 `surrogateescape` 且 residual 插入/替换字节统计按可逆 UTF-8 计数,避免非 UTF-8 字节被静默吞掉或多字节文本被低估 |
+| R2 JSON 结构化 | ✅ 常量路径断言、变量投影、键序无关、数字 token 保真、双重 decode、JSON token/string holes、JSON 内 volatile path;`embedded_align` 的 `data_paths`/`path_fields`/`string_parts`/`volatile_paths` 类型与闭合关系已纳入 materialize fail-closed 校验 |
+| R3/R5 边界与 authoring fail-closed | ✅ 嵌套迭代器按同层级 item lead 切分,内层同前导锚不截断外层 item,同时保留 HTML 隐式 `<li>` 兄弟切分;codec config/`holes` 元数据、block 配对、`data-wa--assert-depth`/`extract`/`min-count`/`max-count` 非法值均 fail-closed;`count` 的 observed max 不限制生产页,仅显式 `data-wa--max-count` 触发运行期 `too_many_items` drift |
+| D6 派生/跨字段关系 | ✅ eval 已废;封闭词汇表 S-表达式;`record_asserts` store-both equal;numeric/normalized/regex 容差 |
+| Phase 6 工具面 | ✅ `induce_page_codec`/`assert_codec`/`render_codec_preview` 注册;region_digest 稳定结构地址;旧 `induce_page_template`/`assert_page_against_template` 别名移除;工具描述要求同号 `N.codec.html` |
+| Kadoa 验收门 | ✅ repair/regenerate approval 前按 manifest lineage 找 superseded 历史记录,用 candidate routed codec 重提取历史 artifact,逐记录 diff;`schema_migration`/key migration 逃生门已接入 |
+| 既有包迁移 | ✅ `migrate_package_to_codec` 按 routed crawler 的历史 capture 重新归纳并 backfill 同号 codec;单/多 crawler 均要求 per-crawler 历史 capture,迁移后补 `manifest.crawlers[]` 并清理退休 shared artifacts,生产读取不再隐式回退 template.json |
+| §9.1 包级治理 meta | ✅ `change_plan` 作为 codec governance 元数据保留并写入 `SiteAiPackage.change_plan_json`;非 primary crawler 修复时按唯一 `supersedes` 选择该 crawler 的 codec meta;真实 DB materialize 对多个 superseded crawler fail-closed,避免一个 package scalar meta 代表多次变更;`TemplateContractMeta` 验证只接收契约字段,不被 governance-only 字段放宽 |
+| R8 机制 | ✅ Plan 内容哈希 LRU、codec source 缓存、script module path/mtime/size 缓存、作用域内锚点 prefix 唯一性预算 + 全字面复核、预编译 JSON path 投影扫描、同遍残差、wrapper plan 缓存已落地; routed `N.py`→`N.codec.html` 的 >1MB JSON 热路径测试证明 Plan 复用、不走 full JSON parse、不走 render+diff;真实 artifact profile 已覆盖多 MB 全页与大 JSON 载体(见下方 R8 证据) |
+| §5.5 codec 保留/GC | ✅ `prune_superseded_crawler_artifacts` 已接入 background maintenance 的 `site_ai_crawler_artifact_gc` 任务;按 manifest lineage 保留最近 K 个 superseded 祖先,`WEBARCHIVER_SITE_AI_CRAWLER_ARTIFACT_GC_KEEP` 可配置 |
+| review/API 治理面 | ✅ production review 与人工 review API 输出 `codec_contracts`/`crawler_artifacts`,不再暴露旧 package-level `contract.routes` |
 
-**仍未完成(owner 已批准的最大化主线,逐块推进中)**:
+**最终完成审计(2026-06-21,当前工作树)**:
 
-- **D2 完整 per-crawler 生命周期**:目前是每包单一 `contracts/codec.html`;待做 per-crawler `N.codec.html` + materialize 双射门 + promote 拒覆盖 + manifest `crawlers[]` 血缘 + 路由 N.py→其 codec(耦合 LLM 多-crawler 授权)。
-- **R5 完整 data-wa-- 阶梯**:opaque(self 档)✅;`assert-depth=structure`/`none`、`extract=false` 三档未建(需 `data-wa--` 节点属性层 + scope Hole)。
-- **Kadoa 验收门 + schema_migration + Phase 6 MCP 接线**:promote 历史重提取硬阻断门、schema_migration 逃生门、`induce_page_codec`/`assert_codec` 注册进 MCP + region_digest 稳定地址 + 移除旧工具别名,均未建。
-- **R8 性能**:Plan 编译 + 内容哈希缓存 + 同遍残差 + §5.3 调用层去浪费,未建(D1 已让 codec 解析进入热路径,缓存现在有真实价值)。
-- **render 现状**:仍 escape/sanitize(§4.2),目标态拆分待生产服务层。
-
-即:**R1–R4/R6/R7 + R2 + D1(codec 包)+ D5/D6 已完成并在产;剩 D2 完整生命周期、R5 其余三档、Kadoa+Phase6、R8 性能,正逐块推进。**
+- **R1 页面全量覆盖 / D5 byte-exact**:变化文本、属性、注释、doctype、PI、raw script、meta 属性与部分存在属性均由 `induce` 产洞并由 `assert_extract + render + residual` 重建;`test_residual_reconstructs_varying_non_dom_tokens_and_attrs`、`test_residual_reconstructs_a_prettified_page_byte_exact`、`test_residual_algebra_rejects_overlapping_or_out_of_range_spans` 覆盖无静默丢失、掩码外 byte-exact 和残差代数。
+- **R2 JSON/str 结构化 / D6 decode**:JSON 载体常量路径 drift、变量投影、键序无关、number token 保真、JSON token/string holes、volatile path、两层 decode chain 与第三层停止均有测试覆盖;大 JSON hot path 由投影扫描证明不走 full parse。
+- **R3 不定个数标签**:iterator 运行期覆盖 0 项、too_few、显式 max、observed max 不封顶、嵌套同 lead;authoring 端 unanchored iterator/optional/scope fail-closed。
+- **R4/D4 严格断言**:首个缺失锚即 drift,K miss route_mismatch,2 样本仍 assert,篡改固定 script/footer drift,foreign page route_mismatch,required slot absent extract_incomplete;旧 confidence 只保留为元数据。
+- **R5/D3/D6 LLM 局部能力**:opaque、assert-depth structure/self/none、extract=false、volatile/default/derive/record_asserts 均经 codec 语法、Plan 编译、materialize governance 与运行期测试覆盖;非法 scope 控制、非法 record_asserts/derive/volatile/schema 字段 fail-closed。
+- **R6/D2 单文件同号产物**:`N.py` ↔ `N.codec.html` 同号并列;materialize 双射、promote 拒覆盖编号产物、manifest `crawlers[]/supersedes`、迁移和 review/API 输出均按 per-crawler codec。
+- **R7/R8 执行模型**:`assert_extract` 同遍断言+提取+残差;Plan 内容哈希 LRU、codec source cache、script module cache、锚点 prefix 预算、JSON path 投影预编译均有回归测试;生产 capture 不走 render+diff。
+- **D1/§8 生产接线**:production/staging/custom_table/package runtime/worker trial 均按 router 选出的 same-number `N.py` 加载同号 codec;平台在真实 `Session` 下从 capture artifact 重跑 codec 并用 codec `extracted` 覆盖脚本 payload;`runtime_assertions` 只保留 route/record/artifact/render guard,结构断言由 codec drift 承担。
+- **§7.3 治理门 / Kadoa**:materialize schema/round-trip/残差/双射 fail-closed;Kadoa approval 通过 manifest lineage 和 candidate routed codec 重提历史 artifact,支持 schema/key migration,拒绝缺 artifact、coverage down、candidate drift 和错误 baseline。
+- **§9.1 迁移 / 旧语义清理**:迁移必须按 routed crawler 的历史 capture 重新归纳同号 codec,不机械翻译 `template.json`;生产缺同号 codec fail-closed。`rg` 审计确认旧 `template.json` 只剩退休 artifact 清理/迁移测试,旧 `induce_page_template`/`assert_page_against_template` 只剩负向测试,`page_required_selectors` 只剩文档/prompt 禁止项。
+- **R8 真实 profile 证据(2026-06-21,本机 artifact 复跑)**:
+  - 大 JSON 载体: `.artifacts/get-artifacts/05/05b245ee7170a20ef667d132b3c665a18a9604dd6c3ffedd07184bf0dc2fe330.html` 派生的 routed package,`page_bytes=772040`,`status_counts={"ok":7}`,`round_trip_ok=true`,`extract_mean_seconds=0.4124353482787098`,`extract_p95_seconds=0.43284076801501215`,`tracemalloc_peak_bytes=9374999`,`residual_bytes_mean=511108.0`。
+  - 4.36 MB 全页字面量: `.artifacts/storage/get-artifacts/d6/d6221912909ed636a7690d8cbec824c46ffa262cbb9bec998a7d26c8936dfb01.html` 派生的 routed package,`page_bytes=4360924`,`status_counts={"ok":7}`,`round_trip_ok=true`,`extract_mean_seconds=2.424264830998644`,`extract_p95_seconds=2.4583745319978334`,`tracemalloc_peak_bytes=80108398`,`residual_bytes_mean=0.0`。该用例曾暴露 root 大字面锚扫描退化;当前实现以 raw `startswith` fast path 修正,并由 `test_large_exact_root_literal_does_not_scan_canonical_anchor` 防回归。
+  - 复跑命令形态:`python3 -m webarchiver.main codec-hot-path-profile --package-dir /tmp/webarchiver-r8-profile/<case>-package --script-path /tmp/webarchiver-r8-profile/<case>-package/0.py --html-file /tmp/webarchiver-r8-profile/<case>.html --iterations 7 --warmup 2 --verify-round-trip`。注意:profile 的 `load_seconds` 是冷启动读/编译成本,非每页 capture 热路径;4.36 MB 全页用例当前冷加载约 22.92s,若未来把超大单字面 codec 作为常见形态,可继续优化编译/加载路径,但不影响每页 capture 热路径承诺。

@@ -10,10 +10,15 @@ from __future__ import annotations
 
 import json
 import re
+from html import unescape as html_unescape
 from dataclasses import dataclass
+from json.decoder import JSONDecoder, scanstring
 from typing import Callable
 
 from webarchiver.site_ai.template_tree.lex import Tok
+
+ProjectionTarget = tuple[tuple[object, ...], str]
+DecodedProjectionTarget = tuple[str, tuple[ProjectionTarget, ...]]
 
 
 @dataclass(frozen=True)
@@ -24,11 +29,21 @@ class Handler:
 
 
 def _json_text(body: str):
+    return _json_loads_maybe_unescape(body.strip())
+
+
+def _json_loads_maybe_unescape(text: str):
     try:
         # numbers come back as their ORIGINAL token (1.0 vs 1 vs 1e3 preserved) — faithful projection (§4.3)
-        return json.loads(body.strip(), parse_int=str, parse_float=str)
+        return json.loads(text, parse_int=str, parse_float=str)
     except Exception:
-        return None
+        unescaped = html_unescape(text)
+        if unescaped == text:
+            return None
+        try:
+            return json.loads(unescaped, parse_int=str, parse_float=str)
+        except Exception:
+            return None
 
 
 def _assigned_json(body: str):
@@ -42,6 +57,7 @@ def _attr(tok: Tok, name: str) -> str:
 
 # Ordered; first match wins. Append new carriers here — nothing else changes.
 HANDLERS: list[Handler] = [
+    Handler("json", lambda t: False, _json_text),  # explicit data-wa--json authoring surface
     Handler("ld+json", lambda t: t.name == "script" and "ld+json" in _attr(t, "type"), _json_text),
     Handler("__NEXT_DATA__", lambda t: t.name == "script" and _attr(t, "id") == "__NEXT_DATA__", _json_text),
     Handler("init-state", lambda t: t.name == "script" and "application/json" in _attr(t, "type"), _json_text),
@@ -66,6 +82,124 @@ def parse_named(name: str, body: str) -> object | None:
     return h.parse(body) if h else None
 
 
+def project_named(
+    name: str,
+    body: str,
+    align: dict,
+    *,
+    projection_targets: tuple[ProjectionTarget, ...] | None = None,
+    decoded_projection_targets: tuple[DecodedProjectionTarget, ...] | None = None,
+) -> dict[str, object] | None:
+    """Project only declared JSON paths from a carrier body.
+
+    This is the hot-path reader for aligned JSON carriers (§5.1/§5.4): it walks the
+    JSON text once, skips irrelevant subtrees without materialising them, preserves
+    number tokens as source text, and then recursively projects declared
+    double-encoded leaves under the ``~`` boundary.
+    """
+    source = _json_source(name, body)
+    if source is None:
+        return None
+    targets = projection_targets if projection_targets is not None else compile_projection_targets(align)
+    if not targets:
+        return {}
+    try:
+        projected = _JsonProjector(source, targets=targets).project()
+    except ValueError:
+        return None
+    decoded = _project_decoded_paths(projected, align, decoded_projection_targets=decoded_projection_targets)
+    projected.update(decoded)
+    return projected
+
+
+def compile_projection_targets(align: dict) -> tuple[ProjectionTarget, ...]:
+    return tuple((_parse_path(path), path) for path in sorted(_projection_paths(align)))
+
+
+def compile_decoded_projection_targets(align: dict) -> tuple[DecodedProjectionTarget, ...]:
+    decode_paths = sorted(
+        {str(path) for path in align.get("decode", ()) or () if str(path).count("~") < 2},
+        key=lambda path: (path.count("~"), path),
+    )
+    if not decode_paths:
+        return ()
+    requested = set(_aligned_paths(align))
+    out: list[DecodedProjectionTarget] = []
+    for base in decode_paths:
+        suffixes = {
+            path.removeprefix(base + "~")
+            for path in requested
+            if path.startswith(base + "~")
+        }
+        suffixes.update(
+            path.removeprefix(base + "~")
+            for path in decode_paths
+            if path.startswith(base + "~")
+        )
+        inner_paths = sorted({suffix.split("~", 1)[0] for suffix in suffixes if suffix})
+        if inner_paths:
+            out.append((base, tuple((_parse_path(path), path) for path in inner_paths)))
+    return tuple(out)
+
+
+def _json_source(name: str, body: str) -> str | None:
+    text = body.strip()
+    if name == "generic-json":
+        m = re.search(r"=\s*(\{.*\}|\[.*\])\s*;?\s*$", text, re.S)
+        return m.group(1) if m else None
+    return text
+
+
+def _projection_paths(align: dict) -> set[str]:
+    constant = align.get("constant") if isinstance(align.get("constant"), dict) else {}
+    paths = {str(path) for path in constant}
+    paths.update(str(path) for path in align.get("data_paths", ()) or ())
+    paths.update(str(path).split("~", 1)[0] for path in align.get("decode", ()) or ())
+    path_fields = align.get("path_fields") if isinstance(align.get("path_fields"), dict) else {}
+    string_parts = align.get("string_parts") if isinstance(align.get("string_parts"), dict) else {}
+    volatile_paths = align.get("volatile_paths") if isinstance(align.get("volatile_paths"), dict) else {}
+    paths.update(str(path) for path in path_fields)
+    paths.update(str(path) for path in string_parts)
+    paths.update(str(path) for path in volatile_paths)
+    paths.update([str(path).split("~", 1)[0] for path in paths if "~" in path])
+    return {path for path in paths if path}
+
+
+def _project_decoded_paths(
+    projected: dict[str, object],
+    align: dict,
+    *,
+    decoded_projection_targets: tuple[DecodedProjectionTarget, ...] | None = None,
+) -> dict[str, object]:
+    compiled = decoded_projection_targets if decoded_projection_targets is not None else compile_decoded_projection_targets(align)
+    if not compiled:
+        return {}
+    out: dict[str, object] = {}
+    for base, inner_targets in compiled:
+        value = projected.get(base) if "~" not in base else out.get(base)
+        source = _decoded_json_source(value)
+        if source is None:
+            continue
+        try:
+            inner = _JsonProjector(source, targets=inner_targets).project()
+        except ValueError:
+            continue
+        out.update({f"{base}~{path}": val for path, val in inner.items()})
+    return out
+
+
+def _aligned_paths(align: dict) -> list[str]:
+    paths: list[str] = []
+    constant = align.get("constant") if isinstance(align.get("constant"), dict) else {}
+    paths.extend(str(path) for path in constant)
+    paths.extend(str(path) for path in align.get("data_paths", ()) or ())
+    for key in ("path_fields", "string_parts", "volatile_paths"):
+        value = align.get(key)
+        if isinstance(value, dict):
+            paths.extend(str(path) for path in value)
+    return paths
+
+
 def flatten(obj, decode_paths: frozenset[str] = frozenset()) -> list[tuple[str, object]]:
     """Leaf (json-path, value) pairs. ``decode_paths`` are string leaves known (from the
     cross-sample align gate) to be double-encoded JSON — they are decoded one more level and
@@ -77,7 +211,18 @@ _MISSING = object()
 
 
 def _looks_json(v: object) -> bool:
-    return isinstance(v, str) and v[:1] in "{["
+    return _decoded_json_source(v) is not None
+
+
+def _decoded_json_source(value: object) -> str | None:
+    if not isinstance(value, str):
+        return None
+    text = value.strip()
+    if text[:1] in "{[":
+        unescaped = html_unescape(text)
+        return unescaped if unescaped != text and unescaped[:1] in "{[" else text
+    unescaped = html_unescape(text)
+    return unescaped if unescaped[:1] in "{[" else None
 
 
 def align(objs: list[object]) -> dict:
@@ -89,17 +234,22 @@ def align(objs: list[object]) -> dict:
     value that is merely *sometimes* JSON-shaped is not decoded): it is decoded one level
     and aligned recursively, its inner paths reported under ``<path>~<inner>``.
     """
+    return _align(objs, depth=0)
+
+
+def _align(objs: list[object], *, depth: int) -> dict:
     leaves = [dict(_flatten(o)) for o in objs]
     paths = {p for d in leaves for p in d}
     varying, constant, decode = [], {}, []
     for p in sorted(paths):
         vals = [d.get(p, _MISSING) for d in leaves]
         present = [v for v in vals if v is not _MISSING]
-        if len(present) == len(objs) and present and all(_looks_json(v) for v in present):
+        if depth < 2 and len(present) == len(objs) and present and all(_looks_json(v) for v in present):
             inner = [_json_text(v) for v in present]
             if all(isinstance(o, (dict, list)) for o in inner):     # consistently double-encoded → decode chain
-                sub = align(inner)
+                sub = _align(inner, depth=depth + 1)
                 decode.append(p)
+                decode += [f"{p}~{ip}" for ip in sub["decode"]]
                 varying += [f"{p}~{ip}" for ip in sub["data_paths"]]
                 constant.update({f"{p}~{ip}": v for ip, v in sub["constant"].items()})
                 continue
@@ -112,14 +262,15 @@ def align(objs: list[object]) -> dict:
     return {"data_paths": varying, "constant": constant, "decode": decode}
 
 
-def _flatten_decoding(obj, decode_paths: frozenset[str], depth: int = 0):
+def _flatten_decoding(obj, decode_paths: frozenset[str], depth: int = 0, prefix: str = ""):
     for p, v in _flatten(obj):
-        if depth < 2 and p in decode_paths and isinstance(v, str):
+        full_path = f"{prefix}{p}" if prefix else p
+        if depth < 2 and full_path in decode_paths and isinstance(v, str):
             inner = _json_text(v)
             if isinstance(inner, (dict, list)):
-                yield from ((f"{p}~{ip}", iv) for ip, iv in _flatten_decoding(inner, decode_paths, depth + 1))
+                yield from _flatten_decoding(inner, decode_paths, depth + 1, prefix=f"{full_path}~")
                 continue
-        yield p, v
+        yield full_path, v
 
 
 def _flatten(obj, prefix: str = ""):
@@ -131,3 +282,237 @@ def _flatten(obj, prefix: str = ""):
             yield from _flatten(v, f"{prefix}[{i}]")
     else:
         yield prefix, obj
+
+
+_NUMBER_RE = re.compile(r"-?(?:0|[1-9]\d*)(?:\.\d+)?(?:[eE][+-]?\d+)?")
+_PROJECT_DECODER = JSONDecoder(parse_int=str, parse_float=str)
+
+
+class _JsonProjector:
+    def __init__(
+        self,
+        source: str,
+        paths: set[str] | None = None,
+        *,
+        targets: tuple[ProjectionTarget, ...] | None = None,
+    ) -> None:
+        self.source = source
+        self.length = len(source)
+        self.targets = dict(targets) if targets is not None else {_parse_path(path): path for path in paths or set()}
+        self.target_prefixes = _target_prefixes(self.targets)
+        self.out: dict[str, object] = {}
+
+    def project(self) -> dict[str, object]:
+        pos = self._value(self._ws(0), ())
+        pos = self._ws(pos)
+        if pos != self.length:
+            raise ValueError("trailing JSON data")
+        return self.out
+
+    def _value(self, pos: int, path: tuple) -> int:
+        pos = self._ws(pos)
+        if pos >= self.length:
+            raise ValueError("unexpected end of JSON")
+        if path in self.targets:
+            value, end = self._capture(pos)
+            self.out[self.targets[path]] = value
+            return end
+        c = self.source[pos]
+        if c == "{":
+            return self._object(pos, path)
+        if c == "[":
+            return self._array(pos, path)
+        return self._skip_scalar(pos)
+
+    def _capture(self, pos: int) -> tuple[object, int]:
+        try:
+            value, end = _PROJECT_DECODER.raw_decode(self.source, pos)
+        except json.JSONDecodeError as exc:
+            raise ValueError("invalid JSON value") from exc
+        return value, end
+
+    def _object(self, pos: int, path: tuple) -> int:
+        pos = self._ws(pos + 1)
+        if self._peek(pos) == "}":
+            return pos + 1
+        while True:
+            key, pos = self._string(pos)
+            pos = self._ws(pos)
+            if self._peek(pos) != ":":
+                raise ValueError("expected object colon")
+            child = (*path, key)
+            pos = self._ws(pos + 1)
+            if self._relevant(child):
+                pos = self._value(pos, child)
+            else:
+                pos = self._skip(pos)
+            pos = self._ws(pos)
+            c = self._peek(pos)
+            if c == "}":
+                return pos + 1
+            if c != ",":
+                raise ValueError("expected object comma")
+            pos = self._ws(pos + 1)
+
+    def _array(self, pos: int, path: tuple) -> int:
+        pos = self._ws(pos + 1)
+        if self._peek(pos) == "]":
+            return pos + 1
+        index = 0
+        while True:
+            child = (*path, index)
+            if self._relevant(child):
+                pos = self._value(pos, child)
+            else:
+                pos = self._skip(pos)
+            pos = self._ws(pos)
+            c = self._peek(pos)
+            if c == "]":
+                return pos + 1
+            if c != ",":
+                raise ValueError("expected array comma")
+            index += 1
+            pos = self._ws(pos + 1)
+
+    def _skip(self, pos: int) -> int:
+        pos = self._ws(pos)
+        c = self._peek(pos)
+        if c == "{":
+            pos = self._ws(pos + 1)
+            if self._peek(pos) == "}":
+                return pos + 1
+            while True:
+                pos = self._skip_string(pos)
+                pos = self._ws(pos)
+                if self._peek(pos) != ":":
+                    raise ValueError("expected object colon")
+                pos = self._skip(pos + 1)
+                pos = self._ws(pos)
+                c = self._peek(pos)
+                if c == "}":
+                    return pos + 1
+                if c != ",":
+                    raise ValueError("expected object comma")
+                pos = self._ws(pos + 1)
+        if c == "[":
+            pos = self._ws(pos + 1)
+            if self._peek(pos) == "]":
+                return pos + 1
+            while True:
+                pos = self._skip(pos)
+                pos = self._ws(pos)
+                c = self._peek(pos)
+                if c == "]":
+                    return pos + 1
+                if c != ",":
+                    raise ValueError("expected array comma")
+                pos = self._ws(pos + 1)
+        return self._skip_scalar(pos)
+
+    def _scalar(self, pos: int) -> tuple[object, int]:
+        c = self._peek(pos)
+        if c == '"':
+            return self._string(pos)
+        if self.source.startswith("true", pos):
+            return True, pos + 4
+        if self.source.startswith("false", pos):
+            return False, pos + 5
+        if self.source.startswith("null", pos):
+            return None, pos + 4
+        m = _NUMBER_RE.match(self.source, pos)
+        if m:
+            return m.group(0), m.end()
+        raise ValueError("invalid JSON scalar")
+
+    def _skip_scalar(self, pos: int) -> int:
+        c = self._peek(pos)
+        if c == '"':
+            return self._skip_string(pos)
+        if self.source.startswith("true", pos):
+            return pos + 4
+        if self.source.startswith("false", pos):
+            return pos + 5
+        if self.source.startswith("null", pos):
+            return pos + 4
+        m = _NUMBER_RE.match(self.source, pos)
+        if m:
+            return m.end()
+        raise ValueError("invalid JSON scalar")
+
+    def _string(self, pos: int) -> tuple[str, int]:
+        if self._peek(pos) != '"':
+            raise ValueError("expected JSON string")
+        return scanstring(self.source, pos + 1)
+
+    def _skip_string(self, pos: int) -> int:
+        if self._peek(pos) != '"':
+            raise ValueError("expected JSON string")
+        pos += 1
+        while pos < self.length:
+            c = self.source[pos]
+            if c == '"':
+                return pos + 1
+            if c == "\\":
+                pos = self._skip_escape(pos)
+                continue
+            if ord(c) < 0x20:
+                raise ValueError("invalid JSON string control character")
+            pos += 1
+        raise ValueError("unterminated JSON string")
+
+    def _skip_escape(self, pos: int) -> int:
+        pos += 1
+        if pos >= self.length:
+            raise ValueError("unterminated JSON escape")
+        c = self.source[pos]
+        if c in '"\\/bfnrt':
+            return pos + 1
+        if c != "u" or pos + 4 >= self.length:
+            raise ValueError("invalid JSON escape")
+        for ch in self.source[pos + 1:pos + 5]:
+            if ch not in "0123456789abcdefABCDEF":
+                raise ValueError("invalid JSON unicode escape")
+        return pos + 5
+
+    def _relevant(self, path: tuple) -> bool:
+        return path in self.target_prefixes
+
+    def _ws(self, pos: int) -> int:
+        while pos < self.length and self.source[pos] in " \t\r\n":
+            pos += 1
+        return pos
+
+    def _peek(self, pos: int) -> str:
+        if pos >= self.length:
+            raise ValueError("unexpected end of JSON")
+        return self.source[pos]
+
+
+def _parse_path(path: str) -> tuple:
+    out: list[object] = []
+    text = path.strip()
+    if text.startswith("$."):
+        text = text[2:]
+    elif text.startswith("$"):
+        text = text[1:].lstrip(".")
+    if not text:
+        return ()
+    for chunk in text.split("."):
+        while "[" in chunk:
+            head, rest = chunk.split("[", 1)
+            if head:
+                out.append(head)
+            idx, tail = rest.split("]", 1)
+            out.append(int(idx))
+            chunk = tail.lstrip(".")
+        if chunk:
+            out.append(chunk)
+    return tuple(out)
+
+
+def _target_prefixes(targets: dict[tuple, str]) -> frozenset[tuple]:
+    prefixes: set[tuple] = set()
+    for target in targets:
+        for size in range(1, len(target) + 1):
+            prefixes.add(target[:size])
+    return frozenset(prefixes)

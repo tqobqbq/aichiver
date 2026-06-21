@@ -1,4 +1,5 @@
-from webarchiver.site_ai.template_tree import induce
+from webarchiver.site_ai.template_tree import assert_extract, induce
+from webarchiver.site_ai.template_tree.codec import to_codec_html
 
 
 def _dp_lcs_len(a, b):
@@ -55,10 +56,11 @@ def test_varying_fields_become_holes_chrome_stays_fixed_literal():
     fields = {h.field: h for h in t.holes()}
     assert {"h1", "author", "time", "p", "tags_items"} <= set(fields)
     # invariant chrome is FIXED → reproduced verbatim in the template literal
-    hbs = t.to_hbs()
-    assert '<nav><a href="/">Home</a><a href="/about">About</a></nav>' in hbs
-    assert "<footer>(c) 2026 Example Inc</footer>" in hbs
-    assert "{{" not in hbs.split("<main>")[0]  # nothing before main is a hole
+    codec = to_codec_html(t)
+    body = codec.split("</script>\n", 1)[1]
+    assert '<nav><a href="/">Home</a><a href="/about">About</a></nav>' in body
+    assert "<footer>(c) 2026 Example Inc</footer>" in body
+    assert "{{" not in body.split("<main>")[0]  # nothing before main is a hole
 
 
 def test_iterator_with_count_envelope_and_item_hole():
@@ -73,8 +75,46 @@ def test_attribute_value_variation_is_a_hole():
     def page(i):
         return f'<html><body><main><a class="buy" href="/p/{i}">Buy {i}</a></main></body></html>'
     t = induce([{"html": page(i)} for i in range(5)])[0]
-    assert 'href="{{buy_href}}"' in t.to_hbs()  # href varies → attr hole; class constant
-    assert 'class="buy"' in t.to_hbs()
+    codec = to_codec_html(t)
+    assert 'href="{{buy_href}}"' in codec  # href varies → attr hole; class constant
+    assert 'class="buy"' in codec
+
+
+def test_induction_proposes_cross_field_equal_assert():
+    def page(i):
+        return (
+            f'<html><body><main><span class="price">${10 + i}.00</span>'
+            f'<span class="mirror">${10 + i}.00</span></main></body></html>'
+        )
+
+    t = induce([{"html": page(i)} for i in range(6)])[0]
+    assert {"price", "mirror"} <= set(t.fields)
+    assert t.meta["record_asserts"] == [{"assert": "equal", "fields": ["price", "mirror"], "tol": "exact"}]
+
+    bad = assert_extract(t, page(3).replace('<span class="mirror">$13.00</span>', '<span class="mirror">$99.00</span>'))
+    assert bad.status == "drift"
+    assert any(d.kind == "equal" for d in bad.drift)
+
+
+def test_induction_proposes_slug_derive_and_drops_duplicate_storage():
+    def page(i):
+        return (
+            f"<html><body><main><h1>Product {i} Deluxe</h1>"
+            f'<span class="slug">product-{i}-deluxe</span></main></body></html>'
+        )
+
+    t = induce([{"html": page(i)} for i in range(6)])[0]
+    slug = t.fields["slug"]
+    assert slug.derive == ["slugify", {"field": "h1"}]
+    assert t.meta["derives"]["slug"]["fn"] == ["slugify", {"field": "h1"}]
+
+    ok = assert_extract(t, page(7))
+    assert ok.status == "ok"
+    assert ok.extracted == {"h1": "Product 7 Deluxe"}
+
+    bad = assert_extract(t, page(7).replace("product-7-deluxe", "wrong-slug"))
+    assert bad.status == "drift"
+    assert any(d.kind == "derive" for d in bad.drift)
 
 
 def test_optional_block_present_in_some_pages():
@@ -82,7 +122,8 @@ def test_optional_block_present_in_some_pages():
         p = '<aside class="promo"><p>Sale!</p></aside>' if promo else ""
         return f'<html><body><main><div class="product"><h1>Item {i}</h1>{p}</div></main></body></html>'
     t = induce([{"html": page(i, i % 2 == 0)} for i in range(6)])[0]
-    assert "{{#if" in t.to_hbs() and "promo" in t.to_hbs()
+    codec = to_codec_html(t)
+    assert "{{#if" in codec and "promo" in codec
 
 
 def test_script_is_kept_not_dropped_and_embedded_is_rich():
@@ -90,9 +131,9 @@ def test_script_is_kept_not_dropped_and_embedded_is_rich():
         return (f'<html><body><main><h1>P{i}</h1></main>'
                 f'<script type="application/ld+json">{{"sku":"S{i}"}}</script></body></html>')
     t = induce([{"html": page(i)} for i in range(4)])[0]
-    hbs = t.to_hbs()
-    assert "<script" in hbs                 # not dropped (no _DROP_TAGS)
-    assert "{{{" in hbs                      # embedded JSON rendered raw (rich_html)
+    codec = to_codec_html(t)
+    assert "<script" in codec                # not dropped (no _DROP_TAGS)
+    assert "{{{" in codec                    # embedded JSON rendered raw (rich_html)
 
 
 def test_low_confidence_for_single_sample():
@@ -125,7 +166,7 @@ def test_attribute_present_on_some_pages_is_not_dropped():
     t = induce([{"html": page(i)} for i in range(6)])[0]
     rec = extract(t, page(3))
     assert rec["h1"] == "Item 3"                       # neighbour still extracts (no frozen-page-0 anchor)
-    assert "{{" in t.to_hbs()                          # the differing attr region became a hole, not dropped
+    assert "{{" in to_codec_html(t).split("</script>\n", 1)[1]   # differing attr region became a hole, not dropped
 
 
 def test_varying_comment_becomes_hole_not_frozen_literal():
@@ -134,8 +175,20 @@ def test_varying_comment_becomes_hole_not_frozen_literal():
     def page(i):
         return f"<html><body><!-- build {i}000 --><main><h1>Item {i}</h1></main></body></html>"
     t = induce([{"html": page(i)} for i in range(6)])[0]
-    assert "build 0000" not in t.to_hbs()              # not frozen to page-0 bytes
+    assert "build 0000" not in to_codec_html(t)        # not frozen to page-0 bytes
     assert extract(t, page(3))["h1"] == "Item 3"       # varying comment no longer poisons the next anchor
+
+
+def test_varying_doctype_becomes_hole_not_frozen_literal():
+    from webarchiver.site_ai.template_tree import extract
+
+    def page(i):
+        return f"<!doctype html build-{i}><html><body><main><h1>Item {i}</h1></main></body></html>"
+
+    t = induce([{"html": page(i)} for i in range(6)])[0]
+
+    assert "build-0" not in to_codec_html(t)
+    assert extract(t, page(4))["h1"] == "Item 4"
 
 
 def test_variable_short_list_is_iterator_even_below_three():
@@ -153,14 +206,14 @@ def test_variable_short_list_is_iterator_even_below_three():
 def test_constant_sibling_pair_stays_fixed_not_an_iterator():
     # two nav links, always exactly two → fixed structure, NOT an iterator (count never varies)
     t = induce(_samples())[0]
-    assert '<nav><a href="/">Home</a><a href="/about">About</a></nav>' in t.to_hbs()
+    assert '<nav><a href="/">Home</a><a href="/about">About</a></nav>' in to_codec_html(t)
 
 
 def test_valueless_attr_survives_induction_verbatim():
     def page(i):
         return f"<html><body><main><button disabled>Buy {i}</button></main></body></html>"
     t = induce([{"html": page(i)} for i in range(4)])[0]
-    assert "<button disabled>" in t.to_hbs()           # constant valueless attr kept, no crash, no quotes added
+    assert "<button disabled>" in to_codec_html(t)     # constant valueless attr kept, no crash, no quotes added
 
 
 def test_mixed_quote_varying_attr_does_not_swallow_the_page():
@@ -182,5 +235,5 @@ def test_void_tag_varying_attr_keeps_source_closing():
     def page(i):
         return f'<html><body><main><img src="/img/{i}.png"><h1>Item {i}</h1></main></body></html>'
     t = induce([{"html": page(i)} for i in range(5)])[0]
-    assert 'src="{{img_src}}">' in t.to_hbs()          # void <img> keeps '>' (not turned into '/>')
+    assert 'src="{{img_src}}">' in to_codec_html(t)    # void <img> keeps '>' (not turned into '/>')
     assert extract(t, page(2))["img_src"] == "/img/2.png"

@@ -1,12 +1,8 @@
-from webarchiver.site_ai.template_tree.tool import (
-    assert_codec,
-    assert_page_against_template,
-    extract_record,
-    induce_page_codec,
-    induce_page_template,
-    render_record,
-)
-from webarchiver.site_ai.tools import site_ai_tool_definitions
+from types import SimpleNamespace
+
+from webarchiver.site_ai import tools as tool_surface
+from webarchiver.site_ai.template_tree.model import Hole, Template
+from webarchiver.site_ai.template_tree.tool import _region_digest, assert_codec, induce_page_codec, render_codec_preview
 
 
 def _article(title, author, body, tags):
@@ -21,68 +17,142 @@ def _article(title, author, body, tags):
 
 def _samples(n=6):
     return [
-        {"url": f"https://x.com/p/{i}", "html": _article(f"Title {i} unique", f"Auth{i}", f"Body {i} long enough text here now.", [f"t{j}" for j in range(3)])}
+        {
+            "url": f"https://x.com/p/{i}",
+            "html": _article(
+                f"Title {i} unique",
+                f"Auth{i}",
+                f"Body {i} long enough text here now.",
+                [f"t{j}" for j in range(3)],
+            ),
+        }
         for i in range(n)
     ]
 
 
-def test_induce_tool_returns_compact_data_forward_view():
-    out = induce_page_template(_samples())
-    assert out["status"] == "ok" and out["page_type_count"] == 1
-    template = out["templates"][0]
-    assert template["confidence"] >= 0.9           # confidence is metadata (no hard gate)
-    fields = {f["field"]: f for f in template["fields"]}
-    assert "h1" in fields
-    assert fields["h1"]["samples"]                 # real sample values shown to the LLM
-    assert "hbs" not in template                   # compact view omits raw template unless asked
-
-
-def test_induce_tool_full_tree_opt_in_exposes_hbs_and_sidecar():
-    template = induce_page_template(_samples(), full_tree=True)["templates"][0]
-    assert "{{h1}}" in template["hbs"]
-    assert template["sidecar"]["schema"] == "g3-wrapper-v1"
-
-
-def test_induce_tool_handles_no_parseable_samples():
-    assert induce_page_template([{"url": "u", "html": "   "}])["status"] == "no_template"
-
-
-def test_assert_tool_reports_ok_and_incomplete():
-    samples = _samples()
-    clean = _article("Fresh New Title", "Zed", "Another body paragraph plenty long.", ["a", "b", "c"])
-    assert assert_page_against_template(samples, clean)["status"] == "ok"
-    broken = clean.replace("<h1>Fresh New Title</h1>", "<h1></h1>")
-    res = assert_page_against_template(samples, broken)
-    assert res["status"] == "extract_incomplete"           # structure holds, required value empty
-    assert any(d["field"] == "h1" for d in res["drift"])
-
-
-def test_extract_and_render_round_trip_tools():
-    samples = _samples()
-    page = _article("Round Trip Title", "Zed", "Another body paragraph plenty long.", ["a", "b", "c"])
-    rec = extract_record(samples, page)["record"]
-    assert rec["h1"] == "Round Trip Title"
-    assert render_record(samples, page)["html"] == page
-
-
-def test_tools_are_registered_on_site_ai_surface():
-    names = {t["name"] for t in site_ai_tool_definitions()}
-    assert "induce_page_template" in names
-    assert "assert_page_against_template" in names
-
-
 def test_induce_page_codec_returns_artifact_and_digest():
     out = induce_page_codec(_samples())
+
     assert out["status"] == "ok"
+    assert out["page_type_count"] == 1
     assert out["codec_html"].startswith('<script type="application/webarchiver+codec">')
-    fields = {row["field"] for row in out["region_digest"]}
-    assert "h1" in fields                                  # the digest is the LLM's per-hole decision view
+    fields = {row["field"]: row for row in out["region_digest"]}
+    assert fields["h1"]["samples"]
+    assert fields["h1"]["address"].endswith("#var:h1")
+    assert "main:1/h1:1" in fields["h1"]["address"]
+    assert fields["h1"]["role"] == "title"
+    assert fields["h1"]["address_parts"][-1] == {"tag": "h1", "classes": [], "sibling_index": 1, "key": "h1"}
+    assert fields["h1"]["field_path"] == "h1"
+    assert fields["h1"]["assert_depth"] == "deep"
+    assert out["samples_used"] == 6
+
+
+def test_region_digest_address_is_structural_not_item_count_indexed():
+    base = induce_page_codec(_samples())["region_digest"]
+    more_tags = [
+        {
+            "url": f"https://x.com/p/{i}",
+            "html": _article(
+                f"Title {i} unique",
+                f"Auth{i}",
+                f"Body {i} long enough text here now.",
+                [f"t{j}" for j in range(2 + i % 4)],
+            ),
+        }
+        for i in range(6)
+    ]
+    varied = induce_page_codec(more_tags)["region_digest"]
+
+    base_h1 = next(row for row in base if row["field"] == "h1")
+    varied_h1 = next(row for row in varied if row["field"] == "h1")
+    assert base_h1["address"] == varied_h1["address"]
+    assert "#var:h1" in base_h1["address"]
+
+
+def test_region_digest_summarizes_json_path_tree():
+    t = Template(parts=[
+        "<script>",
+        Hole(
+            field="data",
+            content_kind="rich_html",
+            embedded="json",
+            embedded_align={
+                "data_paths": ["props.title", "items[0].sku", "payload~sku"],
+                "constant": {"props.type": "product"},
+                "decode": ["payload"],
+            },
+        ),
+        "</script>",
+    ])
+
+    row = _region_digest(t)[0]
+
+    assert row["role"] == "json_carrier"
+    tree = row["json_paths"]["tree"]
+    assert tree["props"]["title"]["_roles"] == ["data"]
+    assert tree["props"]["type"]["_roles"] == ["constant"]
+    assert tree["items"]["[0]"]["sku"]["_roles"] == ["data"]
+    assert tree["payload"]["_roles"] == ["decode"]
+    assert tree["payload"]["~"]["sku"]["_roles"] == ["data"]
+
+
+def test_induce_page_codec_handles_no_parseable_samples():
+    assert induce_page_codec([{"url": "u", "html": "   "}])["status"] == "no_template"
 
 
 def test_assert_codec_eats_the_artifact_for_self_check():
-    # the agent's edit→self-check loop: assert a page against an edited codec.html, not re-induced samples
     codec = induce_page_codec(_samples())["codec_html"]
     clean = _article("Fresh New Title", "Zed", "Another body paragraph plenty long.", ["a", "b", "c"])
+
     assert assert_codec(codec, clean)["status"] == "ok"
     broken = clean.replace("<h1>Fresh New Title</h1>", "<h1></h1>")
-    assert assert_codec(codec, broken)["status"] == "extract_incomplete"
+    res = assert_codec(codec, broken)
+    assert res["status"] == "extract_incomplete"
+    assert any(d["field"] == "h1" for d in res["drift"])
+
+
+def test_render_codec_preview_renders_with_supplied_or_sample_record():
+    codec = induce_page_codec(_samples())["codec_html"]
+    supplied = render_codec_preview(codec, {"h1": "Manual", "author": "Ada", "p": "Body", "ul_items": [{"li": "x"}]})
+    assert supplied["status"] == "ok"
+    assert "Manual" in supplied["html"]
+    assert supplied["template_digest"]
+    sample = render_codec_preview(codec)
+    assert sample["status"] == "ok"
+    assert sample["html"].strip()
+
+
+def test_codec_tools_are_registered_without_old_template_aliases():
+    definitions = tool_surface.site_ai_tool_definitions()
+    names = {t["name"] for t in definitions}
+    assert "induce_page_codec" in names
+    assert "assert_codec" in names
+    assert "render_codec_preview" in names
+    assert "induce_page_template" not in names
+    assert "assert_page_against_template" not in names
+    induce_desc = next(t["description"] for t in definitions if t["name"] == "induce_page_codec")
+    assert "same-number N.codec.html" in induce_desc
+    assert "package codec" not in induce_desc
+
+
+def test_executor_dispatches_codec_tools(monkeypatch):
+    monkeypatch.setattr(tool_surface, "_apex_html_samples", lambda _context, _limit: _samples(2))
+    monkeypatch.setattr(
+        tool_surface,
+        "_capture_html",
+        lambda _context, _capture_id: _article(
+            "Fresh New Title",
+            "Zed",
+            "Another body paragraph plenty long.",
+            ["a", "b", "c"],
+        ),
+    )
+    execute = tool_surface.build_site_ai_tool_executor(SimpleNamespace())
+
+    induced = execute("induce_page_codec", {"limit": 2})
+    assert induced["status"] == "ok"
+    checked = execute("assert_codec", {"capture_id": 1, "codec_html": induced["codec_html"]})
+    assert checked["status"] == "ok"
+    preview = execute("render_codec_preview", {"codec_html": induced["codec_html"], "record": {"h1": "Preview"}})
+    assert preview["status"] == "ok" and "Preview" in preview["html"]
+    assert execute("induce_page_template", {})["error"] == "unknown_tool"

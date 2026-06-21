@@ -21,6 +21,8 @@ logger = logging.getLogger(__name__)
 
 _DEFAULT_RUNTIME_FRONTIER_QUEUE_REFILL_INTERVAL_SECONDS = 5.0
 _DEFAULT_RUNTIME_FRONTIER_QUEUE_REFILL_SIZE = 500
+_DEFAULT_SITE_AI_CRAWLER_ARTIFACT_GC_INTERVAL_SECONDS = 3600.0
+_DEFAULT_SITE_AI_CRAWLER_ARTIFACT_GC_KEEP = 1
 
 
 @dataclass
@@ -30,6 +32,9 @@ class BackgroundMaintenanceConfig:
     enabled: bool = False
     runtime_frontier_queue_refill_interval_seconds: float = _DEFAULT_RUNTIME_FRONTIER_QUEUE_REFILL_INTERVAL_SECONDS
     runtime_frontier_queue_refill_size: int = _DEFAULT_RUNTIME_FRONTIER_QUEUE_REFILL_SIZE
+    site_ai_crawler_artifact_gc_enabled: bool = False
+    site_ai_crawler_artifact_gc_interval_seconds: float = _DEFAULT_SITE_AI_CRAWLER_ARTIFACT_GC_INTERVAL_SECONDS
+    site_ai_crawler_artifact_gc_keep: int = _DEFAULT_SITE_AI_CRAWLER_ARTIFACT_GC_KEEP
     advisory_locks_enabled: bool = False
 
     def __post_init__(self) -> None:
@@ -40,6 +45,13 @@ class BackgroundMaintenanceConfig:
             or self.runtime_frontier_queue_refill_size < 1
         ):
             raise ValueError("runtime_frontier_queue_refill_size must be >= 1")
+        if self.site_ai_crawler_artifact_gc_interval_seconds <= 0:
+            raise ValueError("site_ai_crawler_artifact_gc_interval_seconds must be > 0")
+        if (
+            isinstance(self.site_ai_crawler_artifact_gc_keep, bool)
+            or self.site_ai_crawler_artifact_gc_keep < 0
+        ):
+            raise ValueError("site_ai_crawler_artifact_gc_keep must be >= 0")
 
 
 @dataclass
@@ -51,6 +63,7 @@ class _TaskStatus:
     advisory_lock_skipped_count: int = 0
     advisory_lock_last_key: str | None = None
     advisory_lock_last_acquired: bool | None = None
+    last_result: Any = None
 
     def snapshot(self, *, enabled: bool, advisory_locks_enabled: bool = False) -> dict[str, Any]:
         return {
@@ -59,6 +72,7 @@ class _TaskStatus:
             "tick_count": self.tick_count,
             "error_count": self.error_count,
             "last_error": self.last_error,
+            "last_result": self.last_result,
             "advisory_lock": {
                 "enabled": advisory_locks_enabled,
                 "skipped_count": self.advisory_lock_skipped_count,
@@ -84,6 +98,7 @@ class BackgroundMaintenanceService:
         self._stop_event: asyncio.Event | None = None
         self._tasks: list[asyncio.Task[Any]] = []
         self._runtime_frontier_queue_status = _TaskStatus(name="runtime_frontier_queue")
+        self._site_ai_crawler_artifact_gc_status = _TaskStatus(name="site_ai_crawler_artifact_gc")
 
     @property
     def config(self) -> BackgroundMaintenanceConfig:
@@ -94,6 +109,10 @@ class BackgroundMaintenanceService:
             "enabled": self._config.enabled,
             "runtime_frontier_queue": self._runtime_frontier_queue_status.snapshot(
                 enabled=self._config.enabled,
+                advisory_locks_enabled=self._config.advisory_locks_enabled,
+            ),
+            "site_ai_crawler_artifact_gc": self._site_ai_crawler_artifact_gc_status.snapshot(
+                enabled=self._config.enabled and self._config.site_ai_crawler_artifact_gc_enabled,
                 advisory_locks_enabled=self._config.advisory_locks_enabled,
             ),
         }
@@ -114,16 +133,48 @@ class BackgroundMaintenanceService:
             log_label="runtime frontier queue",
         )
 
+    def tick_site_ai_crawler_artifact_gc(self) -> None:
+        """Run one Site-AI package artifact GC pass (§5.5 codec retention)."""
+
+        def prune(_session: Any) -> dict[str, Any]:
+            from webarchiver.site_ai.site_packages import prune_superseded_crawler_artifacts, site_packages_root
+
+            root = site_packages_root()
+            packages = 0
+            pruned_files = 0
+            pruned_stems: list[str] = []
+            if not root.is_dir():
+                return {"packages": packages, "pruned_files": pruned_files, "pruned": pruned_stems}
+            for package_dir in sorted(path for path in root.iterdir() if path.is_dir()):
+                if not (package_dir / "manifest.json").is_file():
+                    continue
+                packages += 1
+                result = prune_superseded_crawler_artifacts(
+                    package_dir,
+                    keep=self._config.site_ai_crawler_artifact_gc_keep,
+                    dry_run=False,
+                )
+                pruned_files += len(result.get("files", []))
+                pruned_stems.extend(str(item) for item in result.get("pruned", []))
+            return {"packages": packages, "pruned_files": pruned_files, "pruned": sorted(pruned_stems)}
+
+        self._tick(
+            status=self._site_ai_crawler_artifact_gc_status,
+            lock_key="background-maintenance:site-ai-crawler-artifact-gc",
+            work=prune,
+            log_label="site AI crawler artifact GC",
+        )
+
     def _tick(
         self,
         *,
         status: _TaskStatus,
         lock_key: str,
-        work: Callable[[Any], None],
+        work: Callable[[Any], Any],
         log_label: str,
     ) -> None:
         try:
-            self._run_with_optional_advisory_lock(status=status, lock_key=lock_key, work=work)
+            status.last_result = self._run_with_optional_advisory_lock(status=status, lock_key=lock_key, work=work)
         except Exception as exc:  # pragma: no cover - logged for ops visibility
             status.error_count += 1
             status.last_error = f"{type(exc).__name__}: {exc}"
@@ -138,21 +189,20 @@ class BackgroundMaintenanceService:
         *,
         status: _TaskStatus,
         lock_key: str,
-        work: Callable[[Any], None],
-    ) -> None:
+        work: Callable[[Any], Any],
+    ) -> Any:
         status.advisory_lock_last_key = lock_key
         if not self._config.advisory_locks_enabled:
             status.advisory_lock_last_acquired = None
             work_session: Any | None = None
             try:
                 work_session = self._session_factory()
-                work(work_session)
+                return work(work_session)
             except Exception:
                 self._rollback_session(work_session)
                 raise
             finally:
                 self._close_session(work_session)
-            return
 
         lock_session: Any | None = None
         work_session: Any | None = None
@@ -160,10 +210,10 @@ class BackgroundMaintenanceService:
             lock_session = self._session_factory()
             acquired = self._acquire_advisory_lock(lock_session, status, lock_key)
             if not acquired:
-                return
+                return None
             try:
                 work_session = self._session_factory()
-                work(work_session)
+                return work(work_session)
             except Exception:
                 self._rollback_session(work_session)
                 raise
@@ -218,6 +268,8 @@ class BackgroundMaintenanceService:
             return
         self._stop_event = asyncio.Event()
         self._tasks.append(asyncio.create_task(self._runtime_frontier_queue_loop()))
+        if self._config.site_ai_crawler_artifact_gc_enabled:
+            self._tasks.append(asyncio.create_task(self._site_ai_crawler_artifact_gc_loop()))
 
     async def stop(self) -> None:
         if self._stop_event is not None:
@@ -236,6 +288,18 @@ class BackgroundMaintenanceService:
         interval = self._config.runtime_frontier_queue_refill_interval_seconds
         while not self._stop_event.is_set():
             await asyncio.to_thread(self.tick_runtime_frontier_queue)
+            try:
+                await asyncio.wait_for(self._stop_event.wait(), timeout=interval)
+            except asyncio.TimeoutError:
+                continue
+            except asyncio.CancelledError:  # pragma: no cover - task cancellation
+                break
+
+    async def _site_ai_crawler_artifact_gc_loop(self) -> None:
+        assert self._stop_event is not None
+        interval = self._config.site_ai_crawler_artifact_gc_interval_seconds
+        while not self._stop_event.is_set():
+            await asyncio.to_thread(self.tick_site_ai_crawler_artifact_gc)
             try:
                 await asyncio.wait_for(self._stop_event.wait(), timeout=interval)
             except asyncio.TimeoutError:
@@ -273,6 +337,16 @@ def build_default_background_maintenance_service() -> BackgroundMaintenanceServi
                 "WEBARCHIVER_RUNTIME_FRONTIER_QUEUE_REFILL_SIZE",
                 default=_DEFAULT_RUNTIME_FRONTIER_QUEUE_REFILL_SIZE,
             ),
+            site_ai_crawler_artifact_gc_enabled=_env_bool("WEBARCHIVER_SITE_AI_CRAWLER_ARTIFACT_GC_ENABLED"),
+            site_ai_crawler_artifact_gc_interval_seconds=_env_float(
+                "WEBARCHIVER_SITE_AI_CRAWLER_ARTIFACT_GC_INTERVAL_SECONDS",
+                default=_DEFAULT_SITE_AI_CRAWLER_ARTIFACT_GC_INTERVAL_SECONDS,
+            ),
+            site_ai_crawler_artifact_gc_keep=_env_int(
+                "WEBARCHIVER_SITE_AI_CRAWLER_ARTIFACT_GC_KEEP",
+                default=_DEFAULT_SITE_AI_CRAWLER_ARTIFACT_GC_KEEP,
+                allow_zero=True,
+            ),
             advisory_locks_enabled=_env_bool("WEBARCHIVER_BACKGROUND_MAINTENANCE_ADVISORY_LOCKS_ENABLED"),
         ),
     )
@@ -293,7 +367,7 @@ def _env_float(name: str, *, default: float) -> float:
     return value if value > 0 else default
 
 
-def _env_int(name: str, *, default: int) -> int:
+def _env_int(name: str, *, default: int, allow_zero: bool = False) -> int:
     raw = os.getenv(name, "").strip()
     if not raw:
         return default
@@ -301,4 +375,4 @@ def _env_int(name: str, *, default: int) -> int:
         value = int(raw)
     except ValueError:
         return default
-    return value if value > 0 else default
+    return value if value > 0 or (allow_zero and value == 0) else default

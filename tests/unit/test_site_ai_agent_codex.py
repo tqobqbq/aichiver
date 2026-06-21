@@ -52,7 +52,7 @@ def test_codex_agent_turn_write_phase_resumes_session(monkeypatch, tmp_path) -> 
     monkeypatch.setattr(
         agent_codex,
         "run_process_tree",
-        _fake_run_factory(captured, {"phase": "write", "action": "finish", "reason": "done", "artifacts": {"scripts": ["0.py"], "router": "router.py", "template": "template.json"}}, session_event=""),
+        _fake_run_factory(captured, {"phase": "write", "action": "finish", "reason": "done", "artifacts": {"scripts": ["0.py"], "codecs": ["0.codec.html"], "router": "router.py"}}, session_event=""),
     )
 
     result = codex_agent_turn(
@@ -84,7 +84,7 @@ def test_codex_agent_turn_falls_back_to_fresh_when_resume_produces_no_envelope(m
         captured["argvs"].append(argv)
         if "resume" not in argv:
             out = Path(argv[argv.index("--output-last-message") + 1])
-            out.write_text(json.dumps({"phase": "write", "action": "finish", "reason": "fresh", "artifacts": {"scripts": ["0.py"], "router": "router.py", "template": "template.json"}}), encoding="utf-8")
+            out.write_text(json.dumps({"phase": "write", "action": "finish", "reason": "fresh", "artifacts": {"scripts": ["0.py"], "codecs": ["0.codec.html"], "router": "router.py"}}), encoding="utf-8")
         return SimpleNamespace(returncode=0, stdout="", stderr="resume unsupported")
 
     monkeypatch.setattr(agent_codex, "run_process_tree", fake_run)

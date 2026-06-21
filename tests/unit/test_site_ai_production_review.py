@@ -10,8 +10,10 @@ from webarchiver.db.enums import ScriptStatus
 from webarchiver.db.models import ApexDomain, CrawlerScript, SiteAiPackage, SiteAiRecordView
 from webarchiver.db.session import Base
 from webarchiver.site_ai.gitops import snapshot_candidate_package
-from webarchiver.site_ai.production_review import run_due_production_review
+from webarchiver.site_ai.production_review import production_review_summary, run_due_production_review
 from webarchiver.site_ai.records import PRODUCTION_STAGE
+from webarchiver.site_ai.template_tree.codec import to_codec_html
+from webarchiver.site_ai.template_tree.model import Hole, Template
 
 
 def test_llm_production_review_opens_human_finalize_gate_without_mutating_files(tmp_path, monkeypatch) -> None:
@@ -38,7 +40,7 @@ def test_llm_production_review_opens_human_finalize_gate_without_mutating_files(
             production_success_count=100,
             review_checkpoint_json={"action": "llm_review_due", "milestone": 100, "raw_html_included": False},
             change_plan_json={"decision": "generate", "reason": "test"},
-            contract_json={"routes": [], "record_schema": {}, "failure_policy": {}},
+            contract_json={},
         )
         db.add(package)
         db.add(
@@ -87,6 +89,49 @@ def test_llm_production_review_opens_human_finalize_gate_without_mutating_files(
         db.close()
 
 
+def test_production_review_summary_reads_each_manifest_codec_contract(tmp_path) -> None:
+    db = _db_session()
+    try:
+        package_dir = tmp_path / "site_packages" / "7"
+        _write_package_files(tmp_path, package_dir)
+        (package_dir / "1.py").write_text("VALUE = 2\n", encoding="utf-8")
+        (package_dir / "1.codec.html").write_text(to_codec_html(_listing_template()), encoding="utf-8")
+        (package_dir / "manifest.json").write_text(
+            (
+                '{"apex_hostname":"example.com","apex_domain_id":7,"status":"approved",'
+                '"crawlers":['
+                '{"script_id":1,"script":"0.py","codec":"0.codec.html","active":false},'
+                '{"script_id":2,"script":"1.py","codec":"1.codec.html","supersedes":1}'
+                ']}\n'
+            ),
+            encoding="utf-8",
+        )
+        package = SiteAiPackage(
+            id=7,
+            apex_domain_id=1,
+            script_id=2,
+            apex_hostname="example.com",
+            package_path=str(package_dir),
+            package_version="test-v2",
+            status="approved",
+            contract_json={"routes": ["retired"]},
+        )
+        db.add(package)
+        db.flush()
+
+        summary = production_review_summary(db, package=package, checkpoint={"action": "llm_review_due"})
+
+        assert "contract" not in summary
+        contracts = summary["codec_contracts"]
+        assert [row["script"] for row in contracts] == ["0.py", "1.py"]
+        assert [row["record_schema"]["record_type"] for row in contracts] == ["article", "listing"]
+        assert contracts[0]["active"] is False
+        assert contracts[1]["supersedes"] == 1
+        assert all("routes" not in row for row in contracts)
+    finally:
+        db.close()
+
+
 class _Provider:
     def __init__(self, decision: dict[str, object]) -> None:
         self.decision = decision
@@ -96,6 +141,13 @@ class _Provider:
         self.summary = summary
         assert summary["raw_html_included"] is False
         assert "notes" in summary
+        assert "contract" not in summary
+        contracts = summary["codec_contracts"]
+        assert isinstance(contracts, list)
+        assert contracts[0]["script"] == "0.py"
+        assert contracts[0]["codec"] == "0.codec.html"
+        assert contracts[0]["record_schema"]["record_type"] == "article"
+        assert "routes" not in contracts[0]
         return self.decision
 
 
@@ -107,16 +159,66 @@ def _db_session():
 
 
 def _write_package_files(repo: Path, package_dir: Path) -> None:
-    for relative in ("contracts", "notes", "reviews"):
+    for relative in ("notes", "reviews"):
         (package_dir / relative).mkdir(parents=True, exist_ok=True)
     (repo / "site_packages").mkdir(parents=True, exist_ok=True)
     (repo / "site_packages" / "global_prompt.md").write_text("# Global prompt\n", encoding="utf-8")
     (repo / "site_packages" / "global_notes.md").write_text("# Global notes\n", encoding="utf-8")
-    (package_dir / "manifest.json").write_text('{"status":"approved"}\n', encoding="utf-8")
-    (package_dir / "contracts" / "extraction_contract.json").write_text("{}\n", encoding="utf-8")
+    (package_dir / "manifest.json").write_text(
+        (
+            '{"apex_hostname":"example.com","apex_domain_id":7,"status":"approved",'
+            '"crawlers":[{"script_id":1,"script":"0.py","codec":"0.codec.html"}]}\n'
+        ),
+        encoding="utf-8",
+    )
     (package_dir / "notes" / "local_notes.md").write_text("# Local notes\n", encoding="utf-8")
     (package_dir / "reviews" / "review_history.jsonl").write_text("", encoding="utf-8")
     (package_dir / "0.py").write_text("VALUE = 1\n", encoding="utf-8")
+    (package_dir / "0.codec.html").write_text(to_codec_html(_article_template()), encoding="utf-8")
+
+
+def _article_template() -> Template:
+    return Template(
+        page_type="article",
+        sample_count=2,
+        meta={
+            "record_schema": {
+                "record_type": "article",
+                "required_fields": ["source_url", "title", "body"],
+                "optional_fields": [],
+                "key_fields": ["source_url"],
+            },
+            "semantic_policy": {"useful_data": ["title", "body"]},
+        },
+        parts=[
+            "<main><h1>",
+            Hole(field="title"),
+            "</h1><article>",
+            Hole(field="body", content_kind="rich_html"),
+            "</article></main>",
+        ],
+    )
+
+
+def _listing_template() -> Template:
+    return Template(
+        page_type="listing",
+        sample_count=2,
+        meta={
+            "record_schema": {
+                "record_type": "listing",
+                "required_fields": ["source_url", "name"],
+                "optional_fields": [],
+                "key_fields": ["source_url"],
+            },
+            "semantic_policy": {"useful_data": ["name"]},
+        },
+        parts=[
+            "<main><a>",
+            Hole(field="name"),
+            "</a></main>",
+        ],
+    )
 
 
 def _init_git_repo(root: Path) -> None:
