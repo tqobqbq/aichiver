@@ -7,6 +7,7 @@ import pytest
 from webarchiver.ai.cli_runtime import (
     CliRuntimeConfigError,
     build_claude_argv,
+    build_sandbox_provider_status,
     claude_permission_mode,
     parse_claude_result,
     resolve_sandbox_provider,
@@ -36,6 +37,24 @@ def test_resolve_sandbox_provider_rejects_unknown() -> None:
 def test_wrap_with_sandbox_is_identity_for_none() -> None:
     argv = ["codex", "exec", "-"]
     assert wrap_with_sandbox(argv, provider="none") == argv
+
+
+def test_build_sandbox_provider_status_reports_supported_none() -> None:
+    assert build_sandbox_provider_status("none") == {
+        "status": "configured",
+        "provider": "none",
+        "supported_providers": ["none"],
+        "known_providers": ["bubblewrap", "container", "none"],
+        "limitations": ["outer_sandbox_provider_none_only"],
+    }
+
+
+def test_build_sandbox_provider_status_reports_known_unsupported_provider() -> None:
+    status = build_sandbox_provider_status("container")
+
+    assert status["status"] == "unsupported"
+    assert status["provider"] == "container"
+    assert status["error_kind"] == "CliRuntimeConfigError"
 
 
 # -- Claude CLI argv + result parsing ----------------------------------------------

@@ -13,6 +13,7 @@ def test_search_calls_service() -> None:
 
     assert result == {
         "query": "example",
+        "search_mode": "metadata_only",
         "filters": {},
         "topic": None,
         "deduplicate": False,
@@ -44,6 +45,7 @@ def test_search_route_forwards_metadata_filters_topic_and_deduplicate() -> None:
 
     assert result == {
         "query": "solar",
+        "search_mode": "metadata_only",
         "filters": {
             "capture_kind": "get",
             "url_contains": "example.com",
@@ -78,6 +80,7 @@ def test_search_route_can_include_archive_search_facets() -> None:
 
     assert result == {
         "query": "example",
+        "search_mode": "metadata_only",
         "filters": {},
         "topic": None,
         "deduplicate": False,
@@ -104,3 +107,14 @@ def test_search_route_can_include_archive_search_facets() -> None:
         },
     }
     mock_search.assert_called_once()
+
+
+def test_search_route_plan_states_metadata_only_search() -> None:
+    db = MagicMock()
+
+    with patch("webarchiver.api.routes_search.service.search_captures", return_value=[]):
+        result = search("thread", include_plan=True, db=db)
+
+    assert result["search_mode"] == "metadata_only"
+    assert result["search_plan"]["query"]["mode"] == "metadata_terms"
+    assert "content_body_search_disabled" in result["search_plan"]["limitations"]

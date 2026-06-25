@@ -17,7 +17,7 @@
 4. 本文
 5. `docs/implementation-plan.md`
 6. `docs/current-state-and-architecture-debt.md`
-7. 领域文档，例如 `docs/security.md`、`docs/rollout.md`、`docs/script-authoring.md`、`docs/setup-local.md`、`docs/g3-external-ai-crawler-research.md`
+7. 领域文档，例如 `docs/security.md`、`docs/rollout.md`、`docs/graph-boundary.md`、`docs/script-authoring.md`、`docs/script-runtime-capabilities.md`、`docs/setup-local.md`、`docs/g3-external-ai-crawler-research.md`、`docs/template-tree-codec-contract-reference.md`、`docs/worker-isolation-matrix.md`
 8. `docs/2026-05-28-three-mainline-simplification-log.md`（三主线简化决策与执行历史）
 
 如果代码与前几项主文档冲突，优先视为实现债务。
@@ -40,11 +40,37 @@ WebArchiver 当前目标不是“把所有抓取逻辑收进平台”，而是�
 它当前已经承接：
 
 - `archive_service.py`
+- `capture_manifest.py`
+- `capture_replay_interpretation.py`
+- `capture_revisit_profile.py`
 - `script_execution.py`
+- `script_execution_types.py`
 - `frontier.py`
+- `frontier_types.py`
+- `frontier_projection_builder.py`
+- `frontier_projection_service.py`
+- `frontier_repository.py`
+- `frontier_runtime_queue.py`
+- `frontier_run_payloads.py`
+- `frontier_run_state.py`
+- `frontier_attempt_audit.py`
+- `frontier_feedback.py`
 - `readiness.py`
+- `artifact_storage_inventory.py`
+- `artifact_storage_health.py`
+- `artifact_storage_cleanup.py`
+- `artifact_storage_repair.py`
 - `storage_lifecycle.py`
+- `topic_active_learning.py`
+- `topic_frontier_learning.py`
+- `topic_frontier_learning_payloads.py`
 - `topic_learning.py`
+- `generated_benchmark_payloads.py`
+- `generated_benchmark_examples.py`
+- `generated_benchmark_quality.py`
+- `generated_benchmarks.py` — historical facade for benchmark case scoring
+- `topic_review_payloads.py`
+- `topic_scorer_training.py`
 - `topic_review.py`
 
 ### `src/webarchiver/api/`
@@ -56,32 +82,41 @@ FastAPI 的 HTTP 边界。这里负责：
 - 调用 application 或治理层
 - 响应整形
 
-这里不应该吸收领域抓取策略或数据库治理规则。
+这里不应该吸收领域抓取策略或数据库治理规则。`api/runtime.py` 只作为组合根，具体 HTTP-facing service adapter 按领域拆在 `runtime_search.py`、`runtime_scripts.py`、`runtime_review.py`、`runtime_site_ai.py`；site-ai review payload 组装放在 `review_dossier.py`，避免 adapter 继续膨胀。
+
+### `src/webarchiver/cli/`
+
+CLI 边界，只承载 parser、输出脱敏、gate/smoke 与通知 webhook 配置检查等命令行适配；`main.py` 保留为薄 dispatcher，不再继续吸收命令实现。
+
+- `parser.py` — argparse 命令结构
+- `gate.py` — productization gate、AI provider smoke、secret key 生成
+- `background.py` — background maintenance daemon CLI adapter
+- `output.py` — JSON 输出脱敏和 session close/commit/rollback helpers
+- `notifications.py` — webhook readiness/profile helpers
 
 ### `src/webarchiver/db/`
 
-数据库边界，负责：
+数据库边界，负责 ORM metadata、枚举、session、schema status 和 seed/bootstrap：
 
-- ORM 模型
-- 枚举
-- codebook lookup helper
-- session
-- bootstrap
+- `model_base.py` — 唯一 SQLAlchemy `Base` / `TrialAwareSession` 和共享 mixin
+- `models.py` — ORM 聚合入口，确保所有领域模型一次性注册进 `Base.metadata`
+- `model_codes.py` — codebook、crawler script 和 script trial 表
+- `model_captures.py` — artifact、GET/POST capture 和 replay URL key index 表
+- `model_frontier.py` — URL/domain、frontier attempt、topic review/scorer 表
+- `model_site_ai.py` — apex、site-ai package/record、proxy/session/credential/handoff 表
+- `enums.py`、`codebooks.py`、`session.py`、`schema_status.py`、`bootstrap.py`
 
-这里目前同时承载“已映射 ORM 事实”和“未完全覆盖迁移事实”，相关偏差见债务文档。
+这里不承载业务编排；schema reset/drift 检查属于 `schema_status.py`，迁移真相仍由当前 final schema 与 ORM metadata 共同约束。
 
 ### `src/webarchiver/route_packages/`
 
-受治理 route package control plane，负责：
+受治理 route package 的通用原语层，负责：
 
-- package review / activation / rollback
-- 轻量 package manifest 读写与校验
-- trial run 生命周期
-- registry-backed selection
-- blocked URL 释放
-- trial schema staging 与 promotion
+- `manifest.py`：轻量 package manifest 读写与校验
+- `trial_staging.py`：trial schema staging 原语
+- `lifecycle.py`：package / trial 状态转移规则、生产 review checkpoint 规则
 
-新治理相关工作优先落在这里，不要继续把逻辑扩散到旧 router-admin 路径。
+站点 AI 特有的 codec、record view、review dossier、生成策略仍留在 `site_ai/`；新治理规则若能脱离站点 AI 语义，应优先落在这里。
 
 ### `src/webarchiver/worker/`
 
@@ -155,14 +190,32 @@ Topic frontier 的候选发现、过滤、评分和在线学习接入热路径�
 
 这些目录应保持为可复用构件层，而不是新编排层。
 
+### `src/webarchiver/replay/`
+
+Replay 与 Memento/TimeGate 相关的可复用构件层：
+
+- `capture_lookup.py` — capture/resource/artifact lookup 和 fallback TimeMap capture scan
+- `dependency_index.py` — capture debug package 的 replay dependency index / rewrite decision helper
+- `memento.py` — Memento header、TimeMap entry、CDXJ urlkey/timestamp 语义
+- `memento_formats.py` — TimeMap format negotiation、link-format、CDXJ、NDJSON 和 cursor formatting
+- `memento_http.py` — TimeMap/TimeGate HTTP payload、媒体类型与游标解析
+- `memento_profiles.py` — TimeGate selection、lookup profile 和 temporal coverage profile 组装
+- `memento_service.py` — persisted URL key index 与 fallback capture scan 的 TimeMap/TimeGate 编排
+- `readiness_profiles.py` — replay readiness profile、rewrite/dependency/memento 摘要
+- `render_context.py`、`render_interpretation.py` — render/replay 解释与上下文摘要
+- `rewriter.py` — replay HTML/CSS URL rewriting
+- `urlkey_index.py` — persisted replay URL key index profile / lookup / timemap entry materialization
+
+HTTP 参数校验和数据库查询留在 `api/routes_replay.py`；可测试、无 FastAPI 依赖的 replay 规则应优先放在这里。
+
 ### `src/webarchiver/site_ai/`
 
 主线三的站点级 AI 爬虫生命周期目录：
 
-- `generated_workflow.py` — 分析样本、生成、注册、试跑和修复闭环
+- `generation_workflow.py` — 分析样本、生成/重写、注册、试跑、写回与 note 记录
 - `script_generation.py` — 生成脚本文件与注册 helper
-- `service.py`、`policy.py`、`routing.py`、`script_folders.py` — apex 触发、路由和脚本目录物化
-- `contracts.py`、`site_packages.py`、`package_runtime.py`、`runtime_assertions.py` — apex 包契约、物化、渲染入口和运行时断言
+- `service.py`、`policy.py`、`routing.py`、`script_folders.py` — apex 触发、路由和脚本目录物化，service 只保留轻量编排
+- `contracts.py`、`site_packages.py`、`generation_inputs.py`、`generation_payloads.py`、`generation_workflow.py`、`package_governance.py`、`review_governance.py`、`autonomy.py`、`package_paths.py`、`package_lineage.py`、`package_io.py`、`package_materialization.py`、`round_trip_samples.py`、`agent_run_config.py`、`package_promotion.py`、`package_crawlers.py`、`package_migration.py`、`trial_governance.py`、`codec_governance.py`、`codec_governance_meta.py`、`codec_governance_validation.py`、`codec_loader.py`、`codec_source_cache.py`、`historical_acceptance.py`、`execution.py`、`package_runtime.py`、`runtime_assertions.py`、`execution_assertions.py`、`tool_catalog.py`、`tool_queries_support.py`、`tool_queries_apex.py`、`tool_queries_sql.py`、`tool_queries.py`、`tool_codec.py`、`tools.py` — apex 包契约、薄 API 汇总、生成输入解析/生成 payload 原语、生成/重写闭环、生成拒绝与 package 级治理、review 与 autonomy 规则、路径/lineage/io/物化/历史样本分配/agent 运行边界/promote/crawler/migration 原语、trial package 查询/运行状态、codec governance 门面、codec meta 推导、codec 合约校验、codec 加载与热路径缓存、历史 record 重放验收、站点 AI 执行编排、渲染入口、运行时断言、执行期 codec/artifact 断言和 MCP 工具面
 
 `site_ai` 可以调用 `src/webarchiver/ai/` 的 LLM/ML 接口，但 `ai` 不应反向依赖 `site_ai`。
 
@@ -182,7 +235,7 @@ Topic frontier 的候选发现、过滤、评分和在线学习接入热路径�
 
 ### `src/webarchiver/auth/`
 
-认证包当前只保留包边界。历史认证辅助模块已经删除：
+认证包已删除，不再保留空包边界。历史认证辅助模块已经删除：
 
 - `password_auth.py`
 - `permissions.py`
@@ -192,9 +245,9 @@ Topic frontier 的候选发现、过滤、评分和在线学习接入热路径�
 
 ### `src/webarchiver/ingest/`
 
-浏览器扩展 ingest：
+浏览器扩展 ingest 尚未落地，空包边界已删除。当前浏览器扩展只承载 human handoff；不要把它描述为完整单页采集/离线队列 ingest。
 
-- `extension_ingest.py`
+- `extension_ingest.py` 仍未实现
 
 ### `src/webarchiver/script_runtime/`
 
@@ -237,6 +290,15 @@ Topic frontier 的候选发现、过滤、评分和在线学习接入热路径�
 
 ## 规范入口
 
+### CLI 入口
+
+- `src/webarchiver/main.py`
+- `src/webarchiver/cli/parser.py`
+- `src/webarchiver/cli/gate.py`
+- `src/webarchiver/cli/background.py`
+- `src/webarchiver/cli/output.py`
+- `src/webarchiver/cli/notifications.py`
+
 ### HTTP 启动与 API 组合
 
 - `src/webarchiver/api/app.py`
@@ -248,17 +310,19 @@ Topic frontier 的候选发现、过滤、评分和在线学习接入热路径�
 - `src/webarchiver/application/archive_service.py`
 - `src/webarchiver/application/script_execution.py`
 - `src/webarchiver/application/frontier.py`
-- `src/webarchiver/site_ai/generated_workflow.py`
+- `src/webarchiver/application/frontier_runtime_queue.py`
+- `src/webarchiver/application/frontier_run_state.py`
+- `src/webarchiver/site_ai/generation_workflow.py`
 - `src/webarchiver/site_ai/script_generation.py`
 - `src/webarchiver/application/storage_lifecycle.py`
 
 ### route package 治理入口
 
-- `src/webarchiver/route_packages/service.py`
 - `src/webarchiver/route_packages/manifest.py`
-- `src/webarchiver/route_packages/repository.py`
-- `src/webarchiver/route_packages/registry.py`
 - `src/webarchiver/route_packages/trial_staging.py`
+- `src/webarchiver/route_packages/lifecycle.py`
+
+通用治理只保留已经落地的 manifest、trial staging 与 lifecycle 原语；站点 AI 审核、codec、record view 和 agent 生成仍以 `site_ai/` 为入口。
 
 ### worker 与信任边界入口
 

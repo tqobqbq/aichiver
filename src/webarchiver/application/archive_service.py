@@ -6,8 +6,8 @@ from typing import Any, Callable
 from sqlalchemy.orm import Session
 
 from webarchiver.application.frontier import FrontierRunner
-from webarchiver.application.script_execution import (
-    ScriptExecutionService,
+from webarchiver.application.script_execution import ScriptExecutionService
+from webarchiver.application.script_execution_types import (
     TrialBlockedResult,
     TrialCapturedResult,
     TrialExecutionError,
@@ -23,6 +23,11 @@ from webarchiver.storage.factory import build_artifact_storage
 
 
 _READABILITY_PREVIEW_BYTES = 65536
+SiteAiGenerationPolicy = Callable[[dict[str, object], str | None], bool]
+
+
+def default_site_ai_generation_policy(payload: dict[str, object], url: str | None) -> bool:
+    return True
 
 
 def _capture_result_payload(url: str, result: Any) -> dict[str, object]:
@@ -55,6 +60,7 @@ class ArchiveService:
         ensure_codebooks_fn: Callable[[Session], None] = ensure_codebooks,
         ensure_seed_script_registration_fn: Callable[[Session, str], Any] = ensure_seed_script_registration,
         site_ai_generation: SiteAiCrawlerGenerationService | None = None,
+        site_ai_generation_policy: SiteAiGenerationPolicy = default_site_ai_generation_policy,
     ) -> None:
         self.script_execution = script_execution or ScriptExecutionService()
         self.frontier_runner = frontier_runner or FrontierRunner()
@@ -63,6 +69,7 @@ class ArchiveService:
         self._ensure_codebooks = ensure_codebooks_fn
         self._ensure_seed_script_registration = ensure_seed_script_registration_fn
         self.site_ai_generation = site_ai_generation or SiteAiCrawlerGenerationService()
+        self._site_ai_generation_policy = site_ai_generation_policy
 
     def bootstrap(self, db: Session) -> dict[str, int]:
         self._create_tables()
@@ -162,6 +169,8 @@ class ArchiveService:
         if self.site_ai_generation is None:
             return
         try:
+            if not self._site_ai_generation_policy(payload, url):
+                return
             generation = self.site_ai_generation.maybe_generate_after_capture_result(db, payload, url=url)
         except Exception as exc:
             generation = {

@@ -11,6 +11,10 @@ from webarchiver.route_packages.trial_staging import (
 )
 
 
+def _postgres_string_literal(value: str) -> str:
+    return "'" + value.replace("'", "''") + "'"
+
+
 class FakeDb:
     def __init__(
         self,
@@ -259,6 +263,7 @@ def test_trial_sql_guard_allows_public_writes_outside_trial_context() -> None:
     )
 
 
+@pytest.mark.integration
 def test_trial_role_can_write_trial_schema_but_not_public_schema_in_postgres() -> None:
     from uuid import uuid4
 
@@ -280,7 +285,7 @@ def test_trial_role_can_write_trial_schema_but_not_public_schema_in_postgres() -
     try:
         with admin_engine.begin() as db:
             try:
-                db.execute(text(f"CREATE ROLE {role_name} LOGIN PASSWORD :password"), {"password": password})
+                db.execute(text(f"CREATE ROLE {role_name} LOGIN PASSWORD {_postgres_string_literal(password)}"))
                 role_created = True
             except SQLAlchemyError as exc:
                 pytest.skip(f"WEBARCHIVER_TEST_POSTGRES_URL cannot create roles: {exc}")
@@ -345,6 +350,7 @@ def test_trial_execution_context_raises_cleanup_error_after_successful_body() ->
     ]
 
 
+@pytest.mark.integration
 def test_trial_execution_context_restores_search_path_in_postgres_transaction() -> None:
     postgres_url = os.environ.get("WEBARCHIVER_TEST_POSTGRES_URL")
     if not postgres_url:

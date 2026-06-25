@@ -1,16 +1,17 @@
 from __future__ import annotations
 
+import os
 import re
 from dataclasses import dataclass
+from pathlib import Path
 
 from sqlalchemy import text
 from sqlalchemy.orm import Session
-import os
-from pathlib import Path
 
 from webarchiver.db.models import ApexDomain, SiteAiPackage
-from webarchiver.site_ai.governance import record_production_review_decision
 from webarchiver.script_runtime.loader import load_script_module
+from webarchiver.site_ai.review_assets import append_review_event
+from webarchiver.site_ai.review_governance import record_production_review_decision
 
 
 @dataclass(frozen=True, slots=True)
@@ -157,6 +158,33 @@ def run_autonomous_once(db: Session, *, package: SiteAiPackage) -> dict[str, obj
         "entrypoint": entrypoint,
         "result": result if isinstance(result, dict) else {"value": str(result)},
     }
+
+
+def approve_autonomy(
+    db: Session,
+    *,
+    package_id: int,
+    review_note: str | None = None,
+    resource_apply: dict[str, object] | None = None,
+) -> SiteAiPackage:
+    package = db.query(SiteAiPackage).filter(SiteAiPackage.id == package_id).one_or_none()
+    if package is None:
+        raise LookupError("site AI package not found")
+    if package.status != "approved":
+        raise ValueError("site_ai autonomy requires an approved package")
+    manifest = dict(package.manifest_json or {})
+    autonomy = dict(manifest.get("autonomy") or {})
+    if autonomy.get("enabled") is not True:
+        raise ValueError("site_ai package manifest does not enable autonomy")
+    package.status = "autonomous"
+    package.review_note = review_note
+    append_review_event(
+        package.package_path,
+        event="autonomy_approved",
+        payload={"profile": "site-ai-autonomy-approval-v1", "review_note": review_note, "resource_apply": resource_apply or {}},
+    )
+    db.flush()
+    return package
 
 
 def _identifier(value: str) -> str:

@@ -104,7 +104,7 @@ def test_site_script_routed_codec_plan_delegates_to_load_codec(tmp_path, monkeyp
         calls.append((package_dir, script_path))
         return plan
 
-    monkeypatch.setattr("webarchiver.site_ai.site_packages.load_codec", load_codec)
+    monkeypatch.setattr("webarchiver.site_ai.codec_loader.load_codec", load_codec)
 
     class _S(SiteScript):
         package_dir = str(tmp_path)

@@ -4,7 +4,7 @@ from types import SimpleNamespace
 
 import pytest
 
-from webarchiver.site_ai.site_packages import derive_codec_meta
+from webarchiver.site_ai.codec_governance import derive_codec_meta
 from webarchiver.site_ai.template_tree import induce
 from webarchiver.site_ai.template_tree.codec import to_codec_html
 from webarchiver.site_ai.template_tree.model import Hole, Template
@@ -146,7 +146,7 @@ def test_codec_engine_raw_bytes_fallback_does_not_ignore_invalid_utf8(tmp_path):
 
 
 def test_site_script_reloads_routed_codec_after_draft_edit(tmp_path):
-    from webarchiver.site_ai.site_packages import clear_codec_source_cache
+    from webarchiver.site_ai.codec_loader import clear_codec_source_cache
     from webarchiver.site_ai.template_tree.plan import clear_plan_cache
 
     pkg = tmp_path / "pkg"
@@ -199,22 +199,26 @@ def test_codec_engine_record_view_rejects_drift_before_storing_record(tmp_path):
 
 
 def test_platform_fake_db_fallback_reuses_script_codec_assert_without_rerunning(monkeypatch):
-    from webarchiver.application import script_execution as exec_mod
-    from webarchiver.application.script_execution import ScriptExecutionResult, ScriptExecutionService
+    from webarchiver.application.script_execution_types import ScriptExecutionResult
+    from webarchiver.site_ai import execution_assertions
+    from webarchiver.site_ai import execution as execution_mod
 
     stored: dict[str, object] = {}
 
     def fake_store(_db, **kwargs):
         stored["records"] = kwargs["records"]
 
-    monkeypatch.setattr(exec_mod, "store_record_views", fake_store)
-    monkeypatch.setattr(exec_mod, "render_site_package_url", lambda *_args, **_kwargs: object())
-    monkeypatch.setattr(exec_mod, "assert_render_contains_record", lambda *_args, **_kwargs: None)
-    monkeypatch.setattr(exec_mod, "assert_artifact_refs", lambda *_args, **_kwargs: None)
+    monkeypatch.setattr(execution_mod, "store_record_views", fake_store)
+    monkeypatch.setattr(execution_mod, "render_site_package_url", lambda *_args, **_kwargs: object())
+    monkeypatch.setattr(execution_mod, "assert_render_contains_record", lambda *_args, **_kwargs: None)
+    monkeypatch.setattr(execution_mod, "assert_artifact_refs", lambda *_args, **_kwargs: None)
+    monkeypatch.setattr(execution_assertions, "artifact_exists", lambda *_args, **_kwargs: True)
+    monkeypatch.setattr(
+        execution_assertions,
+        "assert_codec_structure",
+        lambda *_args, **_kwargs: (_ for _ in ()).throw(AssertionError("codec reran")),
+    )
 
-    svc = ScriptExecutionService.__new__(ScriptExecutionService)
-    svc._site_ai_artifact_exists = lambda *_args, **_kwargs: True
-    svc._assert_codec_structure = lambda *_args, **_kwargs: (_ for _ in ()).throw(AssertionError("codec reran"))
     package = SimpleNamespace(id=11, package_path="/tmp/pkg")
     contract = SimpleNamespace(
         meta=SimpleNamespace(extraction_engine="codec"),
@@ -237,7 +241,7 @@ def test_platform_fake_db_fallback_reuses_script_codec_assert_without_rerunning(
         },
     )
 
-    records = svc._store_site_ai_result(
+    records = execution_mod.store_site_ai_result(
         SimpleNamespace(),
         url="https://shop.example/p/1",
         package=package,
@@ -248,6 +252,7 @@ def test_platform_fake_db_fallback_reuses_script_codec_assert_without_rerunning(
         route_name="0",
         script_id=5,
         script_path="/tmp/pkg/0.py",
+        artifact_storage_factory=lambda: None,
     )
 
     assert records == [{
@@ -365,7 +370,7 @@ def test_derive_codec_meta_preserves_codec_contract_fields():
 
 
 def test_prepare_codec_template_preserves_owned_attr_prefixes():
-    from webarchiver.site_ai.site_packages import _prepare_codec_template
+    from webarchiver.site_ai.codec_governance import prepare_codec_template
     from webarchiver.site_ai.template_tree.codec import from_codec_html
 
     codec = (
@@ -375,7 +380,7 @@ def test_prepare_codec_template_preserves_owned_attr_prefixes():
         "</script>\n"
         '<main><div data-wa--assert-depth="structure">{{title}}</div></main>'
     )
-    template = _prepare_codec_template(from_codec_html(codec), apex_hostname="shop.example")
+    template = prepare_codec_template(from_codec_html(codec), apex_hostname="shop.example")
     emitted = to_codec_html(template)
 
     assert template.meta["owned_attr_prefixes"] == ["data-wa--assert-depth"]
@@ -473,7 +478,7 @@ def test_derive_codec_meta_keeps_iterator_item_fields_nested():
 
 
 def test_nested_iterator_derive_validates_against_item_record_scope():
-    from webarchiver.site_ai.site_packages import _prepare_codec_template
+    from webarchiver.site_ai.codec_governance import prepare_codec_template
     from webarchiver.site_ai.template_tree import assert_extract
 
     item = Template(parts=[
@@ -486,7 +491,7 @@ def test_nested_iterator_derive_validates_against_item_record_scope():
     t = Template(parts=["<ul>", Hole(field="items", kind="iter", item=item), "</ul>"])
     t.meta = derive_codec_meta(t, apex_hostname="shop.example")
 
-    _prepare_codec_template(t, apex_hostname="shop.example")
+    prepare_codec_template(t, apex_hostname="shop.example")
     result = assert_extract(t, '<ul><li><span>Hello World</span><a href="/p/hello-world">open</a></li></ul>')
 
     assert result.status == "ok"
@@ -494,7 +499,8 @@ def test_nested_iterator_derive_validates_against_item_record_scope():
 
 
 def test_nested_iterator_derive_rejects_unknown_item_scope_field():
-    from webarchiver.site_ai.site_packages import SitePackageError, _prepare_codec_template
+    from webarchiver.site_ai.errors import SitePackageError
+    from webarchiver.site_ai.codec_governance import prepare_codec_template
 
     item = Template(parts=[
         "<li><span>",
@@ -507,11 +513,11 @@ def test_nested_iterator_derive_rejects_unknown_item_scope_field():
     t.meta = derive_codec_meta(t, apex_hostname="shop.example")
 
     with pytest.raises(SitePackageError, match="derive for slug references fields"):
-        _prepare_codec_template(t, apex_hostname="shop.example")
+        prepare_codec_template(t, apex_hostname="shop.example")
 
 
 def test_masked_scope_derive_metadata_is_not_executable_contract():
-    from webarchiver.site_ai.site_packages import _prepare_codec_template
+    from webarchiver.site_ai.codec_governance import prepare_codec_template
     from webarchiver.site_ai.template_tree.plan import compile_codec_html
 
     inner = Template(parts=[
@@ -524,7 +530,7 @@ def test_masked_scope_derive_metadata_is_not_executable_contract():
     t = Template(parts=["<main>", Hole(field="scope", kind="scope", body=inner, assert_depth="structure"), "</main>"])
     t.meta = derive_codec_meta(t, apex_hostname="shop.example")
 
-    _prepare_codec_template(t, apex_hostname="shop.example")
+    prepare_codec_template(t, apex_hostname="shop.example")
     plan = compile_codec_html(to_codec_html(t))
 
     assert "derives" not in t.meta
@@ -532,7 +538,8 @@ def test_masked_scope_derive_metadata_is_not_executable_contract():
 
 
 def test_extract_false_scope_derive_metadata_remains_executable_contract():
-    from webarchiver.site_ai.site_packages import SitePackageError, _prepare_codec_template
+    from webarchiver.site_ai.errors import SitePackageError
+    from webarchiver.site_ai.codec_governance import prepare_codec_template
 
     inner = Template(parts=[
         "<div>",
@@ -545,18 +552,18 @@ def test_extract_false_scope_derive_metadata_remains_executable_contract():
     t.meta = derive_codec_meta(t, apex_hostname="shop.example")
 
     with pytest.raises(SitePackageError, match="derive for slug references fields"):
-        _prepare_codec_template(t, apex_hostname="shop.example")
+        prepare_codec_template(t, apex_hostname="shop.example")
 
 
 def test_masked_scope_volatile_metadata_is_not_executable_contract():
-    from webarchiver.site_ai.site_packages import _prepare_codec_template
+    from webarchiver.site_ai.codec_governance import prepare_codec_template
     from webarchiver.site_ai.template_tree.plan import compile_codec_html
 
     inner = Template(parts=["<div>", Hole(field="csrf", volatile=True), "</div>"])
     t = Template(parts=["<main>", Hole(field="scope", kind="scope", body=inner, assert_depth="structure"), "</main>"])
     t.meta = derive_codec_meta(t, apex_hostname="shop.example")
 
-    _prepare_codec_template(t, apex_hostname="shop.example")
+    prepare_codec_template(t, apex_hostname="shop.example")
     plan = compile_codec_html(to_codec_html(t))
 
     assert "volatiles" not in t.meta
@@ -564,7 +571,7 @@ def test_masked_scope_volatile_metadata_is_not_executable_contract():
 
 
 def test_masked_scope_authored_volatile_metadata_is_dropped():
-    from webarchiver.site_ai.site_packages import _prepare_codec_template
+    from webarchiver.site_ai.codec_governance import prepare_codec_template
     from webarchiver.site_ai.template_tree.plan import compile_codec_html
 
     inner = Template(parts=["<div>", Hole(field="csrf", volatile=True), "</div>"])
@@ -573,7 +580,7 @@ def test_masked_scope_authored_volatile_metadata_is_dropped():
         meta={"volatiles": {"csrf": {"type": "string", "min_len": 99}}},
     )
 
-    _prepare_codec_template(t, apex_hostname="shop.example")
+    prepare_codec_template(t, apex_hostname="shop.example")
     plan = compile_codec_html(to_codec_html(t))
 
     assert "volatiles" not in t.meta
@@ -581,14 +588,14 @@ def test_masked_scope_authored_volatile_metadata_is_dropped():
 
 
 def test_extract_false_scope_volatile_metadata_remains_executable_contract():
-    from webarchiver.site_ai.site_packages import _prepare_codec_template
+    from webarchiver.site_ai.codec_governance import prepare_codec_template
     from webarchiver.site_ai.template_tree.plan import compile_codec_html
 
     inner = Template(parts=["<div>", Hole(field="csrf", volatile=True), "</div>"])
     t = Template(parts=["<main>", Hole(field="scope", kind="scope", body=inner, extract=False), "</main>"])
     t.meta = derive_codec_meta(t, apex_hostname="shop.example")
 
-    _prepare_codec_template(t, apex_hostname="shop.example")
+    prepare_codec_template(t, apex_hostname="shop.example")
     plan = compile_codec_html(to_codec_html(t))
 
     assert t.meta["volatiles"] == {"csrf": {"type": "string"}}
@@ -596,16 +603,18 @@ def test_extract_false_scope_volatile_metadata_remains_executable_contract():
 
 
 def test_authored_volatile_metadata_without_hole_fails_closed():
-    from webarchiver.site_ai.site_packages import SitePackageError, _prepare_codec_template
+    from webarchiver.site_ai.errors import SitePackageError
+    from webarchiver.site_ai.codec_governance import prepare_codec_template
 
     t = Template(parts=["<main>", Hole(field="title"), "</main>"], meta={"volatiles": {"ghost": {"type": "string"}}})
 
     with pytest.raises(SitePackageError, match="volatiles reference fields"):
-        _prepare_codec_template(t, apex_hostname="shop.example")
+        prepare_codec_template(t, apex_hostname="shop.example")
 
 
 def test_codec_governance_rejects_iterator_without_leading_anchor():
-    from webarchiver.site_ai.site_packages import SitePackageError, _prepare_codec_template
+    from webarchiver.site_ai.errors import SitePackageError
+    from webarchiver.site_ai.codec_governance import prepare_codec_template
 
     t = Template(parts=[
         "<ul>",
@@ -614,11 +623,11 @@ def test_codec_governance_rejects_iterator_without_leading_anchor():
     ])
 
     with pytest.raises(SitePackageError, match="iterator_unanchored"):
-        _prepare_codec_template(t, apex_hostname="shop.example")
+        prepare_codec_template(t, apex_hostname="shop.example")
 
 
 def test_masked_scope_embedded_align_is_not_executable_contract():
-    from webarchiver.site_ai.site_packages import _prepare_codec_template
+    from webarchiver.site_ai.codec_governance import prepare_codec_template
     from webarchiver.site_ai.template_tree.plan import compile_codec_html
 
     inner = Template(parts=[
@@ -634,14 +643,14 @@ def test_masked_scope_embedded_align_is_not_executable_contract():
     t = Template(parts=["<main>", Hole(field="scope", kind="scope", body=inner, assert_depth="structure"), "</main>"])
     t.meta = derive_codec_meta(t, apex_hostname="shop.example")
 
-    _prepare_codec_template(t, apex_hostname="shop.example")
+    prepare_codec_template(t, apex_hostname="shop.example")
     plan = compile_codec_html(to_codec_html(t))
 
     assert plan.json_carriers == {}
 
 
 def test_masked_scope_authored_json_volatile_metadata_is_dropped():
-    from webarchiver.site_ai.site_packages import _prepare_codec_template
+    from webarchiver.site_ai.codec_governance import prepare_codec_template
     from webarchiver.site_ai.template_tree.plan import compile_codec_html
 
     inner = Template(parts=[
@@ -659,7 +668,7 @@ def test_masked_scope_authored_json_volatile_metadata_is_dropped():
         meta={"volatiles": {"build_id": {"type": "string", "min_len": 8}}},
     )
 
-    _prepare_codec_template(t, apex_hostname="shop.example")
+    prepare_codec_template(t, apex_hostname="shop.example")
     plan = compile_codec_html(to_codec_html(t))
 
     assert "volatiles" not in t.meta
@@ -668,7 +677,7 @@ def test_masked_scope_authored_json_volatile_metadata_is_dropped():
 
 
 def test_masked_scope_authored_derive_metadata_is_dropped():
-    from webarchiver.site_ai.site_packages import _prepare_codec_template
+    from webarchiver.site_ai.codec_governance import prepare_codec_template
     from webarchiver.site_ai.template_tree.plan import compile_codec_html
 
     inner = Template(parts=[
@@ -683,7 +692,7 @@ def test_masked_scope_authored_derive_metadata_is_dropped():
         meta={"derives": {"slug": {"fn": ["slugify", {"field": "missing"}], "match": "exact"}}},
     )
 
-    _prepare_codec_template(t, apex_hostname="shop.example")
+    prepare_codec_template(t, apex_hostname="shop.example")
     plan = compile_codec_html(to_codec_html(t))
 
     assert "derives" not in t.meta
@@ -691,7 +700,8 @@ def test_masked_scope_authored_derive_metadata_is_dropped():
 
 
 def test_authored_derive_metadata_without_hole_fails_closed():
-    from webarchiver.site_ai.site_packages import SitePackageError, _prepare_codec_template
+    from webarchiver.site_ai.errors import SitePackageError
+    from webarchiver.site_ai.codec_governance import prepare_codec_template
 
     t = Template(
         parts=["<main>", Hole(field="title"), "</main>"],
@@ -699,11 +709,12 @@ def test_authored_derive_metadata_without_hole_fails_closed():
     )
 
     with pytest.raises(SitePackageError, match="derive target is not a derived codec hole"):
-        _prepare_codec_template(t, apex_hostname="shop.example")
+        prepare_codec_template(t, apex_hostname="shop.example")
 
 
 def test_codec_governance_rejects_derived_fields_in_record_schema():
-    from webarchiver.site_ai.site_packages import SitePackageError, _prepare_codec_template
+    from webarchiver.site_ai.errors import SitePackageError
+    from webarchiver.site_ai.codec_governance import prepare_codec_template
 
     t = Template(
         parts=["<h1>", Hole(field="title"), '</h1><a href="/p/', Hole(field="slug", derive=["slugify", {"field": "title"}]), '">open</a>'],
@@ -714,11 +725,12 @@ def test_codec_governance_rejects_derived_fields_in_record_schema():
     )
 
     with pytest.raises(SitePackageError, match="record_schema references unknown codec fields"):
-        _prepare_codec_template(t, apex_hostname="shop.example")
+        prepare_codec_template(t, apex_hostname="shop.example")
 
 
 def test_codec_governance_rejects_derived_fields_in_record_asserts():
-    from webarchiver.site_ai.site_packages import SitePackageError, _prepare_codec_template
+    from webarchiver.site_ai.errors import SitePackageError
+    from webarchiver.site_ai.codec_governance import prepare_codec_template
 
     t = Template(
         parts=["<h1>", Hole(field="title"), '</h1><a href="/p/', Hole(field="slug", derive=["slugify", {"field": "title"}]), '">open</a>'],
@@ -726,21 +738,20 @@ def test_codec_governance_rejects_derived_fields_in_record_asserts():
     )
 
     with pytest.raises(SitePackageError, match="record_asserts reference unknown fields"):
-        _prepare_codec_template(t, apex_hostname="shop.example")
+        prepare_codec_template(t, apex_hostname="shop.example")
 
 
 def test_codec_structural_assert_replaces_selector_asserts(tmp_path):
     import pytest
 
-    from webarchiver.application.script_execution import ScriptExecutionService
+    from webarchiver.site_ai.execution_assertions import assert_codec_structure
     from webarchiver.site_ai.runtime_assertions import SiteAiAssertionError
 
     pkg = _codec_package(tmp_path)
-    svc = ScriptExecutionService.__new__(ScriptExecutionService)   # method uses only its args
     package = SimpleNamespace(package_path=str(pkg))
-    svc._assert_codec_structure(package, _shop(5), url="https://shop.example/p/5", script_path=str(pkg / "0.py"))   # clean page: no raise
+    assert_codec_structure(package, _shop(5), url="https://shop.example/p/5", script_path=str(pkg / "0.py"))   # clean page: no raise
     with pytest.raises(SiteAiAssertionError):                                        # foreign page: structure fail
-        svc._assert_codec_structure(
+        assert_codec_structure(
             package,
             "<html><body><form><input type='password'></form></body></html>",
             url="x",
@@ -749,7 +760,9 @@ def test_codec_structural_assert_replaces_selector_asserts(tmp_path):
 
 
 def test_migrate_legacy_package_to_codec(tmp_path):
-    from webarchiver.site_ai.site_packages import load_codec, load_package_manifest, migrate_package_to_codec
+    from webarchiver.site_ai.codec_loader import load_codec
+    from webarchiver.site_ai.package_lineage import load_package_manifest
+    from webarchiver.site_ai.package_migration import migrate_package_to_codec
 
     # A legacy package has no per-crawler codec yet; migration re-induces from
     # historical captures instead of mechanically translating template.json.
@@ -774,7 +787,8 @@ def test_migrate_package_requires_per_crawler_history(tmp_path):
 
     import pytest
 
-    from webarchiver.site_ai.site_packages import SitePackageError, migrate_package_to_codec
+    from webarchiver.site_ai.errors import SitePackageError
+    from webarchiver.site_ai.package_migration import migrate_package_to_codec
 
     pkg = tmp_path / "legacy"
     pkg.mkdir()
@@ -787,7 +801,9 @@ def test_migrate_package_requires_per_crawler_history(tmp_path):
 
 
 def test_migrate_multi_crawler_package_reinduces_each_crawler_from_history(tmp_path):
-    from webarchiver.site_ai.site_packages import load_codec, load_package_manifest, migrate_package_to_codec
+    from webarchiver.site_ai.codec_loader import load_codec
+    from webarchiver.site_ai.package_lineage import load_package_manifest
+    from webarchiver.site_ai.package_migration import migrate_package_to_codec
     from webarchiver.site_ai.template_tree import assert_extract
 
     def product(i: int) -> str:
@@ -822,7 +838,8 @@ def test_migrate_multi_crawler_package_reinduces_each_crawler_from_history(tmp_p
 
 
 def test_migrate_legacy_package_preserves_manifest_script_id(tmp_path):
-    from webarchiver.site_ai.site_packages import load_package_manifest, migrate_package_to_codec
+    from webarchiver.site_ai.package_lineage import load_package_manifest
+    from webarchiver.site_ai.package_migration import migrate_package_to_codec
 
     pkg = tmp_path / "42"
     pkg.mkdir()
@@ -849,7 +866,7 @@ def test_migrate_legacy_package_preserves_manifest_script_id(tmp_path):
 
 
 def test_load_codec_uses_content_hash_plan_cache(tmp_path):
-    from webarchiver.site_ai.site_packages import clear_codec_source_cache, load_codec
+    from webarchiver.site_ai.codec_loader import clear_codec_source_cache, load_codec
     from webarchiver.site_ai.template_tree.plan import clear_plan_cache, plan_cache_info
 
     clear_codec_source_cache()
@@ -888,7 +905,7 @@ def test_plan_digest_accepts_surrogateescape_text():
 def test_routed_codec_large_json_hot_path_profile(tmp_path, monkeypatch):
     import webarchiver.site_ai.template_tree.plan as plan_mod
     import webarchiver.site_ai.template_tree.residual as residual_mod
-    from webarchiver.site_ai.site_packages import clear_codec_source_cache, load_codec
+    from webarchiver.site_ai.codec_loader import clear_codec_source_cache, load_codec
     from webarchiver.site_ai.template_tree import assert_extract, render
     from webarchiver.site_ai.template_tree import embedded
     from webarchiver.site_ai.template_tree.plan import clear_plan_cache, plan_cache_info
@@ -1008,7 +1025,7 @@ def test_codec_hot_path_profile_reports_wall_clock_and_round_trip(tmp_path):
 
 
 def test_load_codec_uses_bounded_source_cache(tmp_path, monkeypatch):
-    from webarchiver.site_ai.site_packages import clear_codec_source_cache, codec_source_cache_info, load_codec
+    from webarchiver.site_ai.codec_loader import clear_codec_source_cache, codec_source_cache_info, load_codec
     from webarchiver.site_ai.template_tree.plan import clear_plan_cache
 
     clear_codec_source_cache()
@@ -1051,7 +1068,7 @@ def test_load_codec_uses_bounded_source_cache(tmp_path, monkeypatch):
 
 
 def test_codec_source_cache_honors_configured_capacity(tmp_path, monkeypatch):
-    from webarchiver.site_ai.site_packages import clear_codec_source_cache, codec_source_cache_info, load_codec
+    from webarchiver.site_ai.codec_loader import clear_codec_source_cache, codec_source_cache_info, load_codec
     from webarchiver.site_ai.template_tree.plan import clear_plan_cache
 
     monkeypatch.setenv("WEBARCHIVER_CODEC_SOURCE_CACHE_SIZE", "1")
@@ -1078,7 +1095,8 @@ def test_codec_source_cache_honors_configured_capacity(tmp_path, monkeypatch):
 
 
 def test_load_codec_rejects_script_paths_outside_package(tmp_path):
-    from webarchiver.site_ai.site_packages import SitePackageError, load_codec
+    from webarchiver.site_ai.errors import SitePackageError
+    from webarchiver.site_ai.codec_loader import load_codec
 
     pkg = tmp_path / "pkg"
     outside = tmp_path / "outside"

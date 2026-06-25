@@ -1,4 +1,4 @@
-from webarchiver.replay.export import build_dependency_index, decide_replay_rewrite
+from webarchiver.replay.dependency_index import build_dependency_index, decide_replay_rewrite
 
 
 def test_decide_replay_rewrite_is_content_type_aware() -> None:

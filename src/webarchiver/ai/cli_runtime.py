@@ -41,6 +41,28 @@ def resolve_sandbox_provider(raw: str | None = None) -> str:
     raise CliRuntimeConfigError(f"unknown {SANDBOX_PROVIDER_ENV}: {value!r}")
 
 
+def build_sandbox_provider_status(raw: str | None = None) -> dict[str, object]:
+    value = (raw if raw is not None else os.environ.get(SANDBOX_PROVIDER_ENV, "")).strip().lower() or "none"
+    try:
+        resolved = resolve_sandbox_provider(value)
+    except CliRuntimeConfigError as exc:
+        return {
+            "status": "unsupported",
+            "provider": value,
+            "supported_providers": sorted(_SUPPORTED_SANDBOX_PROVIDERS),
+            "known_providers": sorted(_KNOWN_SANDBOX_PROVIDERS),
+            "error_kind": type(exc).__name__,
+            "message": str(exc),
+        }
+    return {
+        "status": "configured",
+        "provider": resolved,
+        "supported_providers": sorted(_SUPPORTED_SANDBOX_PROVIDERS),
+        "known_providers": sorted(_KNOWN_SANDBOX_PROVIDERS),
+        "limitations": ["outer_sandbox_provider_none_only"],
+    }
+
+
 def wrap_with_sandbox(argv: list[str], *, provider: str | None = None) -> list[str]:
     """Outer-sandbox seam. Validates the provider; v1 ('none') returns argv unchanged."""
     resolve_sandbox_provider(provider)

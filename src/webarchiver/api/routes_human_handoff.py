@@ -63,6 +63,8 @@ def submit_cookies(challenge_id: int, payload: dict, _: None = Depends(require_h
         raise HTTPException(status_code=404, detail="challenge not found")
     if status == "invalid_token":
         raise HTTPException(status_code=403, detail="invalid claim token")
+    if status == "expired_token":
+        raise HTTPException(status_code=403, detail="expired claim token")
     db.commit()
     return result
 

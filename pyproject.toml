@@ -48,4 +48,7 @@ where = ["src"]
 [tool.pytest.ini_options]
 testpaths = ["tests"]
 pythonpath = ["src", "."]
-addopts = "-q"
+addopts = "-q -m 'not integration'"
+markers = [
+  "integration: tests that require external services or credentials",
+]

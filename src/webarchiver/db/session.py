@@ -6,18 +6,11 @@ from typing import Any
 
 from sqlalchemy import create_engine, event, text
 from sqlalchemy.engine import Engine
-from sqlalchemy.orm import DeclarativeBase, Session, sessionmaker
+from sqlalchemy.orm import sessionmaker
 
+from webarchiver.db.model_base import Base, TrialAwareSession
 from webarchiver.db.identifiers import safe_sql_identifier
 from webarchiver.settings import get_settings
-
-
-class Base(DeclarativeBase):
-    pass
-
-
-class TrialAwareSession(Session):
-    pass
 
 
 _TRIAL_SCHEMA_INFO_KEY = "webarchiver_trial_schema"

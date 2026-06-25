@@ -18,6 +18,15 @@ def test_readiness_snapshot_reports_runtime_projection_without_durable_queue() -
     with patch("webarchiver.application.readiness.FrontierRunner") as runner_cls, patch(
         "webarchiver.application.readiness.build_ai_provider_status",
         return_value={"status": "not_configured", "api_key_configured": False},
+    ), patch(
+        "webarchiver.application.readiness.build_sandbox_provider_status",
+        return_value={"status": "configured", "provider": "none"},
+    ), patch(
+        "webarchiver.application.readiness.build_artifact_storage_health",
+        return_value={"profile": "webarchiver-artifact-storage-health-v1", "status": "healthy"},
+    ), patch(
+        "webarchiver.application.readiness.build_worker_preflight",
+        return_value={"profile": "webarchiver-worker-preflight-v1", "status": "disabled"},
     ):
         runner_cls.return_value.project_frontier.return_value = projected
         result = build_readiness_snapshot(db, settings=settings)
@@ -27,6 +36,10 @@ def test_readiness_snapshot_reports_runtime_projection_without_durable_queue() -
     assert result["scheduler"]["durable_queue_enabled"] is False
     assert result["search"]["content_search_enabled"] is False
     assert "no_persisted_search_document_index" in result["search"]["limitations"]
+    assert result["storage"]["status"] == "healthy"
+    assert result["worker"]["profile"] == "webarchiver-worker-preflight-v1"
+    assert result["operator_surfaces"]["route_inventory"]["source"] == "app.routes"
+    assert result["operator_surfaces"]["ai_provider_smoke"]["gate_mode"] == "version"
 
 
 class _Query:

@@ -149,4 +149,4 @@ def test_ai_package_does_not_import_site_ai_mainline() -> None:
 def test_mainline_two_online_model_lives_in_ai_package() -> None:
     assert (ROOT / "src/webarchiver/ai/online_model.py").exists()
     assert not (ROOT / "src/webarchiver/candidate_discovery/online_model.py").exists()
-    assert "from webarchiver.ai.online_model import" in _read("src/webarchiver/application/frontier.py")
+    assert "from webarchiver.ai.online_model import" in _read("src/webarchiver/application/frontier_run_state.py")

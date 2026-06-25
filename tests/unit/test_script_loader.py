@@ -8,6 +8,122 @@ def test_can_load_domain_script_module() -> None:
     module = load_script_module(str(path))
     assert hasattr(module, 'capture_url')
     assert hasattr(module, 'render_view')
+    report = module.__webarchiver_contract_report__
+    assert report["status"] == "valid"
+    assert report["contract_kind"] == "crawler_script"
+    assert report["hooks"]["capture_url"] is True
+    assert report["hooks"]["render_view"] is True
+    assert "capture_url" in report["callable_hooks"]
+    assert report["missing_required_hooks"] == []
+    assert report["entrypoints"]["schema"] == {"simulate_schema": True, "apply_schema": True}
+    assert report["entrypoints"]["capture"] == {"capture_url": True, "analyze_html": True}
+    assert report["render"]["primary_hook"] == "render_view"
+    assert report["ddl"] == {
+        "declared_tables": ["example_com_records"],
+        "simulate_schema_hook": True,
+        "apply_schema_hook": True,
+        "intent": "review_gated_custom_schema",
+    }
+
+
+def test_load_script_module_attaches_invalid_contract_report_for_non_script(tmp_path) -> None:
+    script = tmp_path / "not_a_script.py"
+    script.write_text("VALUE = 1\n", encoding="utf-8")
+
+    module = load_script_module(str(script))
+
+    assert module.__webarchiver_contract_report__ == {
+        "profile": "webarchiver-script-contract-report-v1",
+        "status": "invalid",
+        "contract_kind": "unknown",
+        "path": str(script.resolve(strict=False)),
+        "hooks": {
+            "simulate_schema": False,
+            "apply_schema": False,
+            "capture_url": False,
+            "analyze_html": False,
+            "render_view": False,
+            "render": False,
+            "render_url": False,
+            "get_record_by_url": False,
+            "discover_urls": False,
+            "receive_url": False,
+            "route_url": False,
+        },
+        "callable_hooks": [],
+        "required_hooks": [],
+        "missing_required_hooks": [],
+        "entrypoints": {
+            "schema": {"simulate_schema": False, "apply_schema": False},
+            "capture": {"capture_url": False, "analyze_html": False},
+            "render": {
+                "render_view": False,
+                "render": False,
+                "render_url": False,
+                "get_record_by_url": False,
+            },
+            "discovery": {"discover_urls": False, "receive_url": False},
+            "router": {"route_url": False},
+        },
+        "capabilities": {
+            "policy_present": False,
+            "policy_status": None,
+            "requested": [],
+            "runtime_mode": None,
+            "runtime_decision": None,
+            "failures": [],
+        },
+        "capability_policy_present": False,
+        "requested_capabilities": [],
+        "transport": {
+            "capture_transport_present": False,
+            "script_class": None,
+        },
+        "ddl": {
+            "declared_tables": [],
+            "simulate_schema_hook": False,
+            "apply_schema_hook": False,
+            "intent": "none_declared",
+        },
+        "render": {
+            "primary_hook": None,
+            "available_hooks": [],
+            "storage_backed_required": False,
+        },
+        "issues": ["no known WebArchiver hooks are callable"],
+    }
+
+
+def test_script_contract_report_accepts_route_package_router(tmp_path) -> None:
+    script = tmp_path / "router.py"
+    script.write_text("def route_url(url):\n    return '0.py'\n", encoding="utf-8")
+
+    module = load_script_module(str(script))
+    report = module.__webarchiver_contract_report__
+
+    assert report["status"] == "valid"
+    assert report["contract_kind"] == "route_package_router"
+    assert report["required_hooks"] == ["route_url"]
+    assert report["missing_required_hooks"] == []
+    assert report["entrypoints"]["router"] == {"route_url": True}
+
+
+def test_script_contract_report_rejects_partial_crawler_contract(tmp_path) -> None:
+    script = tmp_path / "partial.py"
+    script.write_text("def capture_url(script_id, url):\n    return {}\n", encoding="utf-8")
+
+    module = load_script_module(str(script))
+    report = module.__webarchiver_contract_report__
+
+    assert report["status"] == "invalid"
+    assert report["contract_kind"] == "crawler_script"
+    assert report["missing_required_hooks"] == [
+        "simulate_schema",
+        "apply_schema",
+        "analyze_html",
+        "render_view",
+    ]
+    assert "missing required crawler_script hooks: simulate_schema, apply_schema, analyze_html, render_view" in report["issues"]
 
 
 def test_load_script_module_caches_by_path_mtime_and_size(tmp_path) -> None:

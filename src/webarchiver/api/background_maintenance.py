@@ -137,7 +137,8 @@ class BackgroundMaintenanceService:
         """Run one Site-AI package artifact GC pass (§5.5 codec retention)."""
 
         def prune(_session: Any) -> dict[str, Any]:
-            from webarchiver.site_ai.site_packages import prune_superseded_crawler_artifacts, site_packages_root
+            from webarchiver.site_ai.package_lineage import prune_superseded_crawler_artifacts
+            from webarchiver.site_ai.package_paths import site_packages_root
 
             root = site_packages_root()
             packages = 0

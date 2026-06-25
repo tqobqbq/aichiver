@@ -5,18 +5,12 @@ from unittest.mock import MagicMock
 
 import pytest
 
-from webarchiver.site_ai.site_packages import (
-    SitePackageError,
-    discard_review_package_files,
-    load_package_manifest,
-    load_template_contract,
-    materialize_site_package,
-    prune_superseded_crawler_artifacts,
-    promote_site_package_files,
-    safe_apex_folder,
-    site_packages_root,
-    staging_packages_root,
-)
+from webarchiver.site_ai.codec_loader import load_template_contract
+from webarchiver.site_ai.errors import SitePackageError
+from webarchiver.site_ai.package_lineage import load_package_manifest, prune_superseded_crawler_artifacts
+from webarchiver.site_ai.package_materialization import materialize_site_package
+from webarchiver.site_ai.package_paths import safe_apex_folder, site_packages_root, staging_packages_root
+from webarchiver.site_ai.package_promotion import discard_review_package_files, promote_site_package_files
 from webarchiver.site_ai.template_tree.codec import to_codec_html
 from webarchiver.site_ai.template_tree.model import Hole, Template
 
@@ -920,7 +914,7 @@ def test_materialize_rejects_unanchored_scope(tmp_path) -> None:
 
 
 def test_codec_governance_rejects_invalid_scope_controls() -> None:
-    from webarchiver.site_ai.site_packages import _prepare_codec_template
+    from webarchiver.site_ai.codec_governance import prepare_codec_template
 
     template = Template(parts=[
         "<main>",
@@ -934,7 +928,7 @@ def test_codec_governance_rejects_invalid_scope_controls() -> None:
     ])
 
     with pytest.raises(SitePackageError, match="invalid scope assert_depth"):
-        _prepare_codec_template(template, apex_hostname="example.org")
+        prepare_codec_template(template, apex_hostname="example.org")
 
 
 def test_materialize_rejects_anchorless_codec(tmp_path) -> None:
@@ -967,7 +961,7 @@ def test_promote_site_package_rejects_symlink_source(monkeypatch, tmp_path) -> N
     outside.write_text("secret", encoding="utf-8")
     (source / "leak.txt").symlink_to(outside)
     package = SimpleNamespace(package_path=str(source), apex_domain_id=7)
-    monkeypatch.setattr("webarchiver.site_ai.site_packages.get_script_root", lambda: tmp_path / "scripts_root")
+    monkeypatch.setattr("webarchiver.site_ai.package_paths.get_script_root", lambda: tmp_path / "scripts_root")
 
     with pytest.raises(SitePackageError, match="symlink"):
         promote_site_package_files(MagicMock(), package=package)
@@ -993,7 +987,7 @@ def _materialize_into_staging(tmp_path, *, apex_domain_id: int):
 
 
 def test_staging_root_keeps_production_untouched_and_reject_is_a_true_no_op(tmp_path, monkeypatch) -> None:
-    monkeypatch.setattr("webarchiver.site_ai.site_packages.get_script_root", lambda: tmp_path / "scripts_root")
+    monkeypatch.setattr("webarchiver.site_ai.package_paths.get_script_root", lambda: tmp_path / "scripts_root")
     result, staging_root = _materialize_into_staging(tmp_path, apex_domain_id=9)
 
     staged_dir = staging_root / "9"
@@ -1010,7 +1004,7 @@ def test_staging_root_keeps_production_untouched_and_reject_is_a_true_no_op(tmp_
 
 
 def test_promote_copies_staging_into_production(tmp_path, monkeypatch) -> None:
-    monkeypatch.setattr("webarchiver.site_ai.site_packages.get_script_root", lambda: tmp_path / "scripts_root")
+    monkeypatch.setattr("webarchiver.site_ai.package_paths.get_script_root", lambda: tmp_path / "scripts_root")
     _result, staging_root = _materialize_into_staging(tmp_path, apex_domain_id=9)
     staged_dir = staging_root / "9"
     package = SimpleNamespace(package_path=str(staged_dir), apex_domain_id=9)
@@ -1030,7 +1024,7 @@ def test_promote_copies_staging_into_production(tmp_path, monkeypatch) -> None:
 
 
 def test_promote_removes_retired_shared_contract_artifacts_from_existing_production(tmp_path, monkeypatch) -> None:
-    monkeypatch.setattr("webarchiver.site_ai.site_packages.get_script_root", lambda: tmp_path / "scripts_root")
+    monkeypatch.setattr("webarchiver.site_ai.package_paths.get_script_root", lambda: tmp_path / "scripts_root")
     _result, staging_root = _materialize_into_staging(tmp_path, apex_domain_id=9)
     target = site_packages_root() / "9"
     (target / "contracts").mkdir(parents=True)
@@ -1046,7 +1040,7 @@ def test_promote_removes_retired_shared_contract_artifacts_from_existing_product
 
 
 def test_promote_is_append_only_keeps_prior_numbered_scripts(tmp_path, monkeypatch) -> None:
-    monkeypatch.setattr("webarchiver.site_ai.site_packages.get_script_root", lambda: tmp_path / "scripts_root")
+    monkeypatch.setattr("webarchiver.site_ai.package_paths.get_script_root", lambda: tmp_path / "scripts_root")
     # First version (0.py) -> staging -> production.
     _r1, staging1 = _materialize_into_staging(tmp_path, apex_domain_id=9)
     promote_site_package_files(MagicMock(**{"query.return_value.all.return_value": []}), package=SimpleNamespace(package_path=str(staging1 / "9"), apex_domain_id=9))
@@ -1084,7 +1078,7 @@ def test_promote_is_append_only_keeps_prior_numbered_scripts(tmp_path, monkeypat
 
 
 def test_promote_rejects_mutating_existing_numbered_artifacts(tmp_path, monkeypatch) -> None:
-    monkeypatch.setattr("webarchiver.site_ai.site_packages.get_script_root", lambda: tmp_path / "scripts_root")
+    monkeypatch.setattr("webarchiver.site_ai.package_paths.get_script_root", lambda: tmp_path / "scripts_root")
     _r1, staging1 = _materialize_into_staging(tmp_path, apex_domain_id=9)
     promote_site_package_files(
         MagicMock(**{"query.return_value.all.return_value": []}),

@@ -38,10 +38,10 @@ def test_package_review_exposes_codec_contracts_not_retired_route_contract(tmp_p
         )
         db.add(package)
         db.flush()
-        monkeypatch.setattr("webarchiver.api.runtime.records_for_package", lambda *args, **kwargs: [])
-        monkeypatch.setattr("webarchiver.api.runtime.read_package_assets", lambda _path: {})
-        monkeypatch.setattr("webarchiver.api.runtime.read_global_assets", lambda: {})
-        monkeypatch.setattr("webarchiver.api.runtime.package_diff_summary", lambda **kwargs: {})
+        monkeypatch.setattr("webarchiver.api.review_dossier.records_for_package", lambda *args, **kwargs: [])
+        monkeypatch.setattr("webarchiver.api.review_dossier.read_package_assets", lambda _path: {})
+        monkeypatch.setattr("webarchiver.api.review_dossier.read_global_assets", lambda: {})
+        monkeypatch.setattr("webarchiver.api.review_dossier.package_diff_summary", lambda **kwargs: {})
 
         review = SiteAiReviewService(generation_service=MagicMock()).package_review(db, package_id=7)
 

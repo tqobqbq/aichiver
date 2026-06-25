@@ -33,6 +33,26 @@ def test_select_topic_active_learning_candidates_uses_frontier_states_and_labels
     assert db.queries == [(TopicScorerVersion,), (TopicFrontierState, Url), (TopicPageLabelRecord,)]
 
 
+def test_build_frontier_learning_profile_delegates_to_frontier_learning_service(monkeypatch) -> None:
+    calls: list[tuple[object, int]] = []
+
+    class _FrontierLearningService:
+        def build_profile(self, db, *, limit: int):
+            calls.append((db, limit))
+            return {"profile": "topic-frontier-learning-profile-v1"}
+
+    monkeypatch.setattr(
+        "webarchiver.application.topic_learning.TopicFrontierLearningService",
+        _FrontierLearningService,
+    )
+    db = object()
+
+    result = TopicLearningService().build_frontier_learning_profile(db, limit=25)
+
+    assert result == {"profile": "topic-frontier-learning-profile-v1"}
+    assert calls == [(db, 25)]
+
+
 def _state(url_id: int, *, topic_score: int, uncertainty_score: int, novelty_score: int = 0) -> TopicFrontierState:
     return TopicFrontierState(
         id=url_id,

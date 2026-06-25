@@ -9,7 +9,7 @@ from sqlalchemy import create_engine, text
 from sqlalchemy.orm import sessionmaker
 import pytest
 
-from webarchiver.application.capture_manifest import build_capture_dependency_index, build_capture_export_package, build_capture_manifest, capture_revisit_candidate_profile
+from webarchiver.application.capture_manifest import build_capture_debug_package, build_capture_dependency_index, build_capture_manifest, capture_revisit_candidate_profile
 from webarchiver.db.models import Artifact, GetCapture, PostCapture
 
 
@@ -639,7 +639,7 @@ def test_build_capture_manifest_includes_topic_relevance_metadata() -> None:
     }
 
 
-def test_build_capture_export_package_wraps_manifest_with_file_inventory() -> None:
+def test_build_capture_debug_package_wraps_manifest_with_file_inventory() -> None:
     finished_at = datetime(2026, 5, 11, 9, 30, tzinfo=UTC)
     capture = SimpleNamespace(
         id=7,
@@ -676,11 +676,13 @@ def test_build_capture_export_package_wraps_manifest_with_file_inventory() -> No
         _query_returning(None),
     ]
 
-    result = build_capture_export_package(db, capture_kind="get", capture_id=7)
+    result = build_capture_debug_package(db, capture_kind="get", capture_id=7)
 
     assert result is not None
-    assert result["package_kind"] == "capture_export"
+    assert result["package_kind"] == "capture_debug_package"
     assert result["package_version"] == "2026-05-12.2"
+    assert result["scope"] == "internal_debug_only"
+    assert result["portable_formats"] == []
     assert result["entrypoints"] == {
         "manifest_url": "/api/captures/get/7/manifest",
         "render_url": "/api/captures/get/7/render",
@@ -698,10 +700,9 @@ def test_build_capture_export_package_wraps_manifest_with_file_inventory() -> No
             "size_bytes": 1234,
         }
     ]
-    assert "portable_formats" not in result
 
 
-def test_build_capture_export_package_includes_response_dependency_index_for_html_artifact() -> None:
+def test_build_capture_debug_package_includes_response_dependency_index_for_html_artifact() -> None:
     from webarchiver.db.models import ContentTypeCode, Artifact, GetCapture, PostCapture, Url
 
     capture = SimpleNamespace(
@@ -740,8 +741,8 @@ def test_build_capture_export_package_includes_response_dependency_index_for_htm
     storage = MagicMock()
     storage.get_bytes.return_value = b'<html><head><link href="/app.css"></head><body><img src="img/logo.png"></body></html>'
 
-    with patch("webarchiver.application.capture_manifest.build_artifact_storage", return_value=storage):
-        result = build_capture_export_package(db, capture_kind="get", capture_id=7)
+    with patch("webarchiver.application.capture_replay_interpretation.build_artifact_storage", return_value=storage):
+        result = build_capture_debug_package(db, capture_kind="get", capture_id=7)
 
     assert result is not None
     assert result["replay_interpretation"]["dependency_indexes"] == [
@@ -777,7 +778,7 @@ def test_build_capture_export_package_includes_response_dependency_index_for_htm
     storage.get_bytes.assert_called_once_with("get-artifacts/aa/page.html")
 
 
-def test_build_capture_export_package_uses_content_type_code_before_storage_path_suffix() -> None:
+def test_build_capture_debug_package_uses_content_type_code_before_storage_path_suffix() -> None:
     from webarchiver.db.models import ContentTypeCode, Artifact, GetCapture, PostCapture, Url
 
     capture = SimpleNamespace(
@@ -817,8 +818,8 @@ def test_build_capture_export_package_uses_content_type_code_before_storage_path
     storage = MagicMock()
     storage.get_bytes.return_value = b'<html><body><script src="/app.js"></script></body></html>'
 
-    with patch("webarchiver.application.capture_manifest.build_artifact_storage", return_value=storage):
-        result = build_capture_export_package(db, capture_kind="get", capture_id=7)
+    with patch("webarchiver.application.capture_replay_interpretation.build_artifact_storage", return_value=storage):
+        result = build_capture_debug_package(db, capture_kind="get", capture_id=7)
 
     assert result is not None
     index = result["replay_interpretation"]["dependency_indexes"][0]["index"]
@@ -833,7 +834,7 @@ def test_build_capture_export_package_uses_content_type_code_before_storage_path
     ]
 
 
-def test_build_capture_export_package_reports_missing_dependency_qa() -> None:
+def test_build_capture_debug_package_reports_missing_dependency_qa() -> None:
     from webarchiver.db.models import ContentTypeCode, Artifact, GetCapture, PostCapture, Url
 
     capture = SimpleNamespace(
@@ -879,8 +880,8 @@ def test_build_capture_export_package_reports_missing_dependency_qa() -> None:
     storage = MagicMock()
     storage.get_bytes.return_value = b'<html><head><link href="/app.css"><script src="/missing.js"></script></head></html>'
 
-    with patch("webarchiver.application.capture_manifest.build_artifact_storage", return_value=storage):
-        result = build_capture_export_package(db, capture_kind="get", capture_id=7)
+    with patch("webarchiver.application.capture_replay_interpretation.build_artifact_storage", return_value=storage):
+        result = build_capture_debug_package(db, capture_kind="get", capture_id=7)
 
     assert result is not None
     dependency_qa = result["replay_interpretation"]["dependency_qa"]
@@ -940,7 +941,7 @@ def test_build_capture_dependency_index_returns_replay_interpretation_only() -> 
     storage = MagicMock()
     storage.get_bytes.return_value = b'<html><body><img src="/logo.png"></body></html>'
 
-    with patch("webarchiver.application.capture_manifest.build_artifact_storage", return_value=storage):
+    with patch("webarchiver.application.capture_replay_interpretation.build_artifact_storage", return_value=storage):
         result = build_capture_dependency_index(db, capture_kind="get", capture_id=7)
 
     assert result is not None

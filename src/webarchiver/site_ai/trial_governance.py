@@ -1,0 +1,254 @@
+from __future__ import annotations
+
+from pathlib import Path
+from uuid import uuid4
+
+from sqlalchemy.orm import Session
+
+from webarchiver.db.models import ApexDomain, SiteAiPackage, SiteAiTrialRun
+from webarchiver.route_packages.lifecycle import (
+    freeze_package,
+    trial_failure_decision,
+    trial_success_decision,
+)
+from webarchiver.site_ai.contracts import SiteAiPackageManifest
+from webarchiver.site_ai.gitops import package_git_baseline
+from webarchiver.site_ai.records import clear_staging_records
+
+REQUIRED_CONSECUTIVE_SUCCESSES = 10
+MAX_REWRITE_FAILURES = 5
+
+
+def create_staging_package(
+    db: Session,
+    *,
+    apex_domain_id: int,
+    apex_hostname: str,
+    script_id: int,
+    package_dir: Path,
+    manifest: SiteAiPackageManifest,
+    template_meta: dict[str, object],
+    change_plan: dict[str, object],
+) -> tuple[SiteAiPackage, SiteAiTrialRun]:
+    staging_run_id = _new_staging_run_id()
+    package = SiteAiPackage(
+        apex_domain_id=apex_domain_id,
+        apex_hostname=apex_hostname,
+        script_id=script_id,
+        package_path=str(package_dir),
+        package_version=manifest.package_version,
+        status="staging",
+        staging_run_id=staging_run_id,
+        manifest_json=manifest.model_dump(mode="json", exclude_none=True),
+        contract_json=dict(template_meta),
+        change_plan_json=change_plan,
+    )
+    db.add(package)
+    db.flush()
+    package.candidate_git_ref = _git_ref(package_git_baseline(package_path=str(package_dir)))
+    trial = _create_trial_run(db, package=package)
+    db.flush()
+    return package, trial
+
+
+def staging_package_for_apex(db: Session, apex_domain_id: int) -> SiteAiPackage | None:
+    return _latest_package_for_apex(db, apex_domain_id, status="staging")
+
+
+def candidate_package_for_apex(db: Session, apex_domain_id: int) -> SiteAiPackage | None:
+    return _latest_package_for_apex(db, apex_domain_id, status="candidate")
+
+
+def frozen_package_for_apex(db: Session, apex_domain_id: int) -> SiteAiPackage | None:
+    return _latest_package_for_apex(db, apex_domain_id, status="frozen")
+
+
+def latest_trial_run(db: Session, package: SiteAiPackage) -> SiteAiTrialRun:
+    trial = (
+        db.query(SiteAiTrialRun)
+        .filter(SiteAiTrialRun.site_package_id == package.id)
+        .order_by(SiteAiTrialRun.id.desc())
+        .first()
+    )
+    if trial is not None:
+        return trial
+    trial = _create_trial_run(db, package=package)
+    db.flush()
+    return trial
+
+
+def package_for_script(db: Session, script_id: int) -> SiteAiPackage | None:
+    return (
+        db.query(SiteAiPackage)
+        .filter(SiteAiPackage.script_id == script_id)
+        .order_by(SiteAiPackage.id.desc())
+        .first()
+    )
+
+
+def current_trial_run(db: Session, package: SiteAiPackage) -> SiteAiTrialRun:
+    trial = (
+        db.query(SiteAiTrialRun)
+        .filter(
+            SiteAiTrialRun.site_package_id == package.id,
+            SiteAiTrialRun.status == "running",
+        )
+        .order_by(SiteAiTrialRun.id.desc())
+        .first()
+    )
+    if trial is not None:
+        return trial
+    trial = _create_trial_run(db, package=package)
+    db.flush()
+    return trial
+
+
+def record_trial_success(db: Session, *, package: SiteAiPackage, trial: SiteAiTrialRun) -> SiteAiTrialRun:
+    decision = trial_success_decision(
+        current_consecutive_successes=trial.consecutive_successes,
+        required_successes=_required_successes(package),
+    )
+    trial.executed_url_count += 1
+    trial.successful_url_count += 1
+    trial.consecutive_successes = decision.consecutive_successes
+    trial.acceptance_status = decision.acceptance_status
+    trial.acceptance_reason = decision.acceptance_reason
+    if decision.trial_status is not None:
+        trial.status = decision.trial_status
+    package.consecutive_successes = decision.consecutive_successes
+    if decision.package_status is not None:
+        package.status = decision.package_status
+    db.flush()
+    return trial
+
+
+def record_trial_failure(
+    db: Session,
+    *,
+    package: SiteAiPackage,
+    trial: SiteAiTrialRun,
+    failure: Exception,
+) -> SiteAiTrialRun:
+    decision = trial_failure_decision()
+    trial.executed_url_count += 1
+    trial.failed_url_count += 1
+    trial.consecutive_successes = decision.consecutive_successes
+    trial.status = decision.trial_status
+    trial.acceptance_status = decision.acceptance_status
+    trial.acceptance_reason = decision.acceptance_reason
+    package.consecutive_successes = decision.consecutive_successes
+    package.rewrite_failures += 1
+    package.status = decision.package_status
+    package.failure_summary_json = compact_failure_evidence(failure, rewrite_failures=package.rewrite_failures)
+    clear_staging_records(db, package=package)
+    _pause_apex(db, apex_domain_id=package.apex_domain_id)
+    db.flush()
+    return trial
+
+
+def freeze_package_for_failure(
+    db: Session,
+    *,
+    package: SiteAiPackage,
+    failure: Exception,
+) -> SiteAiPackage:
+    freeze_package(package, failure_summary=compact_failure_evidence(failure, rewrite_failures=package.rewrite_failures))
+    _pause_apex(db, apex_domain_id=package.apex_domain_id)
+    db.flush()
+    return package
+
+
+def compact_failure_evidence(failure: Exception, *, rewrite_failures: int) -> dict[str, object]:
+    evidence = getattr(failure, "evidence", None)
+    payload = {
+        "profile": "site-ai-compact-failure-evidence-v1",
+        "failure_kind": str(getattr(failure, "failure_kind", type(failure).__name__)),
+        "message": str(failure)[:300],
+        "rewrite_failures": rewrite_failures,
+        "raw_html_included": False,
+    }
+    payload["action"] = "hold_for_human" if rewrite_failures >= MAX_REWRITE_FAILURES else "freeze_apex_and_request_llm_rewrite"
+    if isinstance(evidence, dict):
+        payload["evidence"] = _compact_mapping(evidence)
+    return payload
+
+
+def _latest_package_for_apex(db: Session, apex_domain_id: int, *, status: str) -> SiteAiPackage | None:
+    return (
+        db.query(SiteAiPackage)
+        .filter(
+            SiteAiPackage.apex_domain_id == apex_domain_id,
+            SiteAiPackage.status == status,
+        )
+        .order_by(SiteAiPackage.id.desc())
+        .first()
+    )
+
+
+def _create_trial_run(db: Session, *, package: SiteAiPackage) -> SiteAiTrialRun:
+    staging_run_id = package.staging_run_id or _new_staging_run_id()
+    package.staging_run_id = staging_run_id
+    trial = SiteAiTrialRun(
+        site_package_id=package.id,
+        apex_domain_id=package.apex_domain_id,
+        script_id=package.script_id,
+        staging_run_id=staging_run_id,
+        rewrite_attempt=package.rewrite_failures,
+    )
+    db.add(trial)
+    return trial
+
+
+def _required_successes(package: SiteAiPackage) -> int:
+    manifest = package.manifest_json if isinstance(package.manifest_json, dict) else {}
+    policy = manifest.get("trial_policy") if isinstance(manifest, dict) else None
+    value = policy.get("required_consecutive_successes") if isinstance(policy, dict) else None
+    if isinstance(value, bool) or not isinstance(value, int) or value < 1:
+        return REQUIRED_CONSECUTIVE_SUCCESSES
+    return value
+
+
+def _pause_apex(db: Session, *, apex_domain_id: int) -> None:
+    apex = db.query(ApexDomain).filter(ApexDomain.id == apex_domain_id).one_or_none()
+    if apex is not None:
+        apex.status = "paused"
+
+
+def _new_staging_run_id() -> str:
+    return f"staging-{uuid4().hex[:16]}"
+
+
+def _git_ref(payload: dict[str, object]) -> str | None:
+    value = payload.get("commit")
+    return str(value) if isinstance(value, str) and value else None
+
+
+def _compact_mapping(value: dict[str, object]) -> dict[str, object]:
+    compact: dict[str, object] = {}
+    for key, item in value.items():
+        if isinstance(item, str):
+            compact[key] = item[:300]
+        elif isinstance(item, (int, float, bool)) or item is None:
+            compact[key] = item
+        elif isinstance(item, list):
+            compact[key] = [str(part)[:120] for part in item[:10]]
+        elif isinstance(item, dict):
+            compact[key] = _compact_mapping(item)
+    return compact
+
+
+__all__ = [
+    "MAX_REWRITE_FAILURES",
+    "REQUIRED_CONSECUTIVE_SUCCESSES",
+    "candidate_package_for_apex",
+    "compact_failure_evidence",
+    "create_staging_package",
+    "current_trial_run",
+    "freeze_package_for_failure",
+    "frozen_package_for_apex",
+    "latest_trial_run",
+    "package_for_script",
+    "record_trial_failure",
+    "record_trial_success",
+    "staging_package_for_apex",
+]

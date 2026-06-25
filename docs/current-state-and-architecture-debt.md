@@ -21,7 +21,7 @@
 - `src/webarchiver/application/archive_service.py`
 - `src/webarchiver/application/script_execution.py`
 - `src/webarchiver/application/frontier.py`
-- `src/webarchiver/site_ai/generated_workflow.py`
+- `src/webarchiver/site_ai/generation_workflow.py`
 - `src/webarchiver/site_ai/script_generation.py`
 
 根级同名 orchestration facade 不再保留；新增编排代码直接进入 `application/` 或具体领域模块。

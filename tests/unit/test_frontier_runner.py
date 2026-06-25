@@ -5,8 +5,10 @@ from collections.abc import Iterable
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
-from webarchiver.application.frontier import FrontierRunner, RuntimeFrontierItem
-from webarchiver.application.script_execution import ScriptExecutionResult, TrialBlockedResult
+from webarchiver.application import frontier_projection_service
+from webarchiver.application.frontier import FrontierRunner
+from webarchiver.application.frontier_types import RuntimeFrontierItem
+from webarchiver.application.script_execution_types import ScriptExecutionResult, TrialBlockedResult
 from webarchiver.candidate_discovery.pending import PENDING_PROBES
 from webarchiver.db.models import ApexDomain, FullDomain, TopicFrontierState, Url
 from webarchiver.scheduler.path_heuristics import PathHeuristicHints
@@ -16,11 +18,9 @@ def test_project_frontier_page_is_runtime_projection_only() -> None:
     runner = FrontierRunner()
     item = _runtime_item()
     runner._candidate_rows_paginated = MagicMock(return_value=[])  # type: ignore[method-assign]
-    runner._refresh_runtime_frontier_strategy = MagicMock()  # type: ignore[method-assign]
-    runner._active_topic_scorer_version = MagicMock(return_value="topic-link-rule-v1")  # type: ignore[method-assign]
-    runner._dedupe_projected_items = MagicMock(return_value=[item])  # type: ignore[method-assign]
 
-    result = runner.project_frontier_page(MagicMock(), limit=10)
+    with patch.object(frontier_projection_service, "project_frontier_rows", return_value=[item]):
+        result = runner.project_frontier_page(MagicMock(), limit=10)
 
     assert result["source"] == "runtime_frontier_projection"
     assert result["items"][0]["url_id"] == 1
@@ -67,7 +67,6 @@ def test_run_next_executes_selected_runtime_queue_item_and_indexes_replay_captur
     runner = FrontierRunner(script_execution=MagicMock())
     queue_report = {"profile": "runtime-frontier-queue-selection-v1", "durable": False}
     runner.next_runtime_frontier_item = MagicMock(return_value=(item, [item], queue_report))  # type: ignore[method-assign]
-    runner._ensure_runtime_frontier_state = MagicMock(return_value=item.frontier_state)  # type: ignore[method-assign]
     runner.script_execution.execute_url.return_value = ScriptExecutionResult(
         script_path="/tmp/script.py",
         capture_id=55,
@@ -96,7 +95,6 @@ def test_run_next_trains_pending_probe_and_removes_feature_snapshot() -> None:
     runner.next_runtime_frontier_item = MagicMock(  # type: ignore[method-assign]
         return_value=(item, [item], {"profile": "runtime-frontier-queue-selection-v1", "durable": False})
     )
-    runner._ensure_runtime_frontier_state = MagicMock(return_value=item.frontier_state)  # type: ignore[method-assign]
     runner.script_execution.execute_url.return_value = ScriptExecutionResult(
         script_path="/tmp/script.py",
         capture_id=56,
@@ -124,7 +122,6 @@ def test_run_next_trial_blocked_stays_in_memory_without_blocked_url_row() -> Non
     runner.next_runtime_frontier_item = MagicMock(  # type: ignore[method-assign]
         return_value=(item, [item], {"profile": "runtime-frontier-queue-selection-v1", "durable": False})
     )
-    runner._ensure_runtime_frontier_state = MagicMock(return_value=item.frontier_state)  # type: ignore[method-assign]
     runner.script_execution.execute_url.return_value = TrialBlockedResult(
         package_id=5,
         trial_run_id=9,

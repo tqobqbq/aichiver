@@ -1,7 +1,7 @@
 from unittest.mock import MagicMock, patch
 
 from webarchiver.application.archive_service import ArchiveService
-from webarchiver.application.script_execution import (
+from webarchiver.application.script_execution_types import (
     TrialBlockedResult,
     TrialCapturedResult,
     TrialExecutionError,
@@ -61,6 +61,31 @@ def test_capture_url_uses_script_execution() -> None:
         "capture_kind": "get",
         "result": {"ok": True},
     }
+
+
+def test_capture_url_respects_site_ai_generation_policy() -> None:
+    db = MagicMock()
+    execution_result = type(
+        "ExecutionResult",
+        (),
+        {
+            "script_path": "/tmp/script.py",
+            "script_id": 4,
+            "capture_id": 12,
+            "capture_kind": "get",
+            "result": {"ok": True},
+        },
+    )()
+    generation = MagicMock()
+    service = ArchiveService(site_ai_generation=generation, site_ai_generation_policy=lambda payload, url: False)
+    service.script_execution = MagicMock()
+    service.script_execution.execute_url.return_value = execution_result
+
+    with patch("webarchiver.application.archive_service.upsert_replay_urlkey_capture_index"):
+        result = service.capture_url(db, url="https://example.com")
+
+    generation.maybe_generate_after_capture_result.assert_not_called()
+    assert "site_ai_generation" not in result
 
 
 def test_capture_url_sets_selected_proxy_context() -> None:

@@ -76,6 +76,10 @@ def test_submit_solution_merges_cookies_and_requeues_frontier() -> None:
         )
         assert result["status"] == "solved" and result["resumed"] is True
         assert db.query(PendingHumanChallenge).one().status == "solved"
+        audit = db.query(PendingHumanChallenge).one().detail_json["handoff_audit"]
+        assert [event["event"] for event in audit] == ["parked", "claimed", "submit_cookies"]
+        assert audit[-1]["cookie_count"] == 1
+        assert "session" not in str(audit)
         assert db.query(TopicFrontierState).one().crawl_status == "retry"
         state = ApexSessionStore(db).load(1)
         assert state.auth_state == "logged_in"
@@ -92,6 +96,27 @@ def test_submit_solution_rejects_bad_token() -> None:
         result = handoff.submit_solution(db, challenge_id=challenge.id, claim_token="wrong", cookies=[])
         assert result["status"] == "invalid_token"
         assert db.query(PendingHumanChallenge).one().status == "claimed"
+        assert db.query(PendingHumanChallenge).one().detail_json["handoff_audit"][-1]["event"] == "invalid_token"
+    finally:
+        db.close(); engine.dispose()
+
+
+def test_submit_solution_rejects_expired_claim_token() -> None:
+    db, engine = _db()
+    try:
+        challenge = handoff.park_challenge(db, url="https://example.com/x", apex_domain_id=1, challenge_kind="cloudflare")
+        t0 = datetime(2026, 1, 1, tzinfo=UTC)
+        claimed = handoff.claim_next(db, ttl_seconds=60, now=t0)
+        result = handoff.submit_solution(
+            db,
+            challenge_id=challenge.id,
+            claim_token=claimed.claim_token,
+            cookies=[],
+            now=t0 + timedelta(seconds=120),
+        )
+        assert result["status"] == "expired_token"
+        assert db.query(PendingHumanChallenge).one().status == "claimed"
+        assert db.query(PendingHumanChallenge).one().detail_json["handoff_audit"][-1]["event"] == "expired_token"
     finally:
         db.close(); engine.dispose()
 

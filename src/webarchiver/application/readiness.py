@@ -7,13 +7,17 @@ from collections import Counter
 from sqlalchemy import func
 from sqlalchemy.orm import Session
 
+from webarchiver.ai.cli_runtime import build_sandbox_provider_status
 from webarchiver.application.frontier import FrontierRunner
+from webarchiver.application.storage_lifecycle import build_artifact_storage_health
+from webarchiver.application.worker_preflight import build_worker_preflight
 from webarchiver.db.models import (
     CrawlerScript,
     GetCapture,
     PostCapture,
     ScriptTrial,
 )
+from webarchiver.db.schema_status import build_schema_status
 from webarchiver.script_runtime.helpers import meets_trial_gate
 from webarchiver.settings import DEFAULT_SECRET_KEY, Settings, get_settings
 
@@ -50,6 +54,7 @@ def _compute_readiness_summary(
         "metadata_search_visible",
         "ai_provider_configured",
         "production_secret_configured",
+        "sandbox_provider_supported",
         "phase2_attachment_points_documented",
     )
     for check_name in required_check_names:
@@ -62,6 +67,7 @@ def _compute_readiness_summary(
         "metadata_search_visible": "metadata search visibility is unavailable",
         "ai_provider_configured": "AI provider configuration is unavailable",
         "production_secret_configured": "production secret key is not configured",
+        "sandbox_provider_supported": "configured outer sandbox provider is unsupported",
     }
     ignored_local_checks = {"ai_provider_configured", "production_secret_configured"}
     missing_reasons = []
@@ -103,6 +109,8 @@ def _compute_readiness_summary(
         ready_reasons.append("AI provider configuration is available")
     if checks["production_secret_configured"]:
         ready_reasons.append("production secret key is configured")
+    if checks["sandbox_provider_supported"]:
+        ready_reasons.append("outer sandbox provider configuration is supported")
     ready_reasons.append("phase 2 attachment points are documented")
     if local_readiness_mode and (
         not checks["ai_provider_configured"]
@@ -152,8 +160,23 @@ def _build_search_readiness(db: Session) -> dict[str, object]:
 
 def build_readiness_snapshot(db: Session, *, settings: Settings | None = None) -> dict[str, object]:
     settings = settings or get_settings()
+    db_schema = _build_db_schema_status(db)
+    if db_schema is not None and db_schema.get("status") != "ready":
+        return {
+            "db_schema": db_schema,
+            "readiness_summary": {
+                "status": "not_ready",
+                "reasons": list(db_schema.get("reasons") or ["database schema is not current"]),
+                "checks": {"db_schema_ready": False},
+            },
+        }
+
     projected_items = FrontierRunner().project_frontier(db, limit=500, include_suppressed=True)
     ai_provider = build_ai_provider_status()
+    sandbox_provider = build_sandbox_provider_status()
+    storage = _safe_storage_health(db)
+    worker = build_worker_preflight(settings=settings, check_db=False)
+    operator_surfaces = _operator_surfaces()
 
     scheduler_status_counts = {status: 0 for status in _SCHEDULER_STATUSES}
     suppression_counts: Counter[str] = Counter({hint: 0 for hint in _SUPPRESSION_HINTS})
@@ -239,13 +262,23 @@ def build_readiness_snapshot(db: Session, *, settings: Settings | None = None) -
         "ai_provider_configured": ai_provider["status"] == "configured"
         and bool(ai_provider["api_key_configured"]),
         "production_secret_configured": _is_production_secret_configured(settings),
+        "sandbox_provider_supported": sandbox_provider.get("status") == "configured",
         "phase2_attachment_points_documented": True,
+        "route_inventory_available": True,
+        "artifact_health_visible": storage.get("status") != "error",
+        "worker_preflight_visible": True,
+        "ai_provider_smoke_available": True,
     }
     if settings.local_readiness_mode:
         checks["local_readiness_mode"] = True
 
     return {
+        "db_schema": db_schema,
         "ai_provider": ai_provider,
+        "sandbox_provider": sandbox_provider,
+        "storage": storage,
+        "worker": worker,
+        "operator_surfaces": operator_surfaces,
         "scheduler": scheduler,
         "governance": governance,
         "search": search,
@@ -254,4 +287,41 @@ def build_readiness_snapshot(db: Session, *, settings: Settings | None = None) -
             gray_zone_count=governance["gray_zone_count"],
             local_readiness_mode=settings.local_readiness_mode,
         ),
+    }
+
+
+def _build_db_schema_status(db: Session) -> dict[str, object] | None:
+    get_bind = getattr(db, "get_bind", None)
+    if not callable(get_bind):
+        return None
+    return build_schema_status(get_bind())
+
+
+def _safe_storage_health(db: Session) -> dict[str, object]:
+    try:
+        return build_artifact_storage_health(db)
+    except Exception as exc:  # noqa: BLE001 - readiness must stay diagnostic.
+        return {
+            "profile": "webarchiver-artifact-storage-health-v1",
+            "status": "error",
+            "error_kind": type(exc).__name__,
+            "message": str(exc)[:300],
+        }
+
+
+def _operator_surfaces() -> dict[str, object]:
+    return {
+        "route_inventory": {
+            "available": True,
+            "source": "app.routes",
+            "cli": "webarchiver route-inventory",
+            "markdown_output": "docs/api-route-inventory.md",
+            "readiness_levels": ["stable", "operator", "experimental", "internal"],
+        },
+        "ai_provider_smoke": {
+            "available": True,
+            "cli": "webarchiver ai-provider-smoke",
+            "modes": ["version", "small-prompt", "site-ai-agent-preflight"],
+            "gate_mode": "version",
+        },
     }

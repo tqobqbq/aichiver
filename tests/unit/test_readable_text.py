@@ -309,3 +309,6 @@ def test_readable_text_extraction_descriptor_is_versioned() -> None:
     assert READABLE_TEXT_EXTRACTION_DESCRIPTOR["template_noise_policy"] == (
         "skip_script_style_title_nav_header_footer_and_common_boilerplate_attributes_record_basic_meta_language_hash_and_simhash_readable_text"
     )
+    assert READABLE_TEXT_EXTRACTION_DESCRIPTOR["retention_policy"] == "diagnostic_response_only"
+    assert READABLE_TEXT_EXTRACTION_DESCRIPTOR["content_indexing"] == "disabled"
+    assert READABLE_TEXT_EXTRACTION_DESCRIPTOR["search_surface"] == "metadata_only_not_body_index"

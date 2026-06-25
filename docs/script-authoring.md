@@ -25,6 +25,8 @@ trial route package 在信任边界上是例外：worker 会在受限 trial 数�
 
 当前运行时仍然主要依赖 hook 名称约定，因此新增 hook 时必须同步修改文档、模板、helper 和测试。
 
+`load_script_module()` 会在导入后附加 `__webarchiver_contract_report__`，`webarchiver script-doctor <script.py>` 会直接输出同一份契约报告。报告按 `schema`、`capture`、`render`、`discovery`、`router` 分组列出入口点，并包含 capabilities、transport、DDL intent、render hook 和缺失必需 hook。普通 crawler script 必须满足上面的五个最小 hook；route package 的 `router.py` 只要求 `route_url(url)`。
+
 ## 轻量 route package manifest
 
 受治理 route package 目录必须包含轻量 `manifest.json`。它只描述 package 元数据和最小入口，不承载完整 route rule、frontier policy 或 extraction 规则。

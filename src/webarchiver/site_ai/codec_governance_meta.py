@@ -1,0 +1,193 @@
+from __future__ import annotations
+
+from webarchiver.site_ai.template_tree.model import Template
+
+
+def derive_codec_meta(template: Template, *, apex_hostname: str | None = None) -> dict:
+    """Derive a self-describing, codec-extraction-ready contract meta from a codec's holes (D1)."""
+    required = ["source_url"]
+    optional: list[str] = []
+    for field, is_required in _record_field_items(template):
+        if is_required:
+            required.append(field)
+        else:
+            optional.append(field)
+    useful = sorted(_codec_record_fields(template)) or ["source_url"]
+    authored = template.meta or {}
+    meta: dict = {
+        "contract_version": "site-ai-template-v1",
+        "apex_hostname": apex_hostname,
+        "record_schema": {
+            "record_type": template.page_type or "record",
+            "required_fields": list(dict.fromkeys(required)),
+            "optional_fields": list(dict.fromkeys(optional)),
+            "key_fields": ["source_url"],
+        },
+        "record_identity": {"source_url_field": "source_url", "url_to_record_cardinality": "one"},
+        "semantic_policy": {"useful_data": list(dict.fromkeys(useful))},
+        "extraction_engine": "codec",
+    }
+    if isinstance(authored.get("record_identity"), dict):
+        meta["record_identity"] = authored["record_identity"]
+    if _complete_record_schema(authored.get("record_schema")):
+        meta["record_schema"] = authored["record_schema"]
+    if isinstance(authored.get("semantic_policy"), dict) and authored["semantic_policy"].get("useful_data"):
+        meta["semantic_policy"] = authored["semantic_policy"]
+    if isinstance(authored.get("record_asserts"), list):
+        meta["record_asserts"] = authored["record_asserts"]
+    if isinstance(authored.get("runtime_asserts"), dict):
+        meta["runtime_asserts"] = authored["runtime_asserts"]
+    elif isinstance(authored.get("record_asserts"), dict):
+        meta["runtime_asserts"] = authored["record_asserts"]
+    if isinstance(authored.get("failure_policy"), dict):
+        meta["failure_policy"] = authored["failure_policy"]
+    derives = _derive_meta(template, authored.get("derives") if isinstance(authored.get("derives"), dict) else {})
+    if derives:
+        meta["derives"] = derives
+    volatiles = _volatile_meta(template, authored.get("volatiles") if isinstance(authored.get("volatiles"), dict) else {})
+    if volatiles:
+        meta["volatiles"] = volatiles
+    if isinstance(authored.get("defaults"), dict):
+        meta["defaults"] = authored["defaults"]
+    if "schema_migration" in authored:
+        meta["schema_migration"] = authored["schema_migration"]
+    if isinstance(authored.get("change_plan"), dict):
+        meta["change_plan"] = authored["change_plan"]
+    if isinstance(authored.get("owned_attr_prefixes"), list):
+        meta["owned_attr_prefixes"] = authored["owned_attr_prefixes"]
+    return meta
+
+
+def _codec_record_fields(template: Template) -> set[str]:
+    return {field for field, _required in _record_field_items(template)}
+
+
+def _record_field_items(template: Template) -> list[tuple[str, bool]]:
+    """Top-level record fields emitted by assert_extract for this template."""
+    out: list[tuple[str, bool]] = []
+    for hole in template.holes():
+        if hole.kind == "scope":
+            if hole.body is not None and hole.extract and hole.assert_depth == "deep":
+                out.extend(_record_field_items(hole.body))
+            continue
+        fields = _stored_record_fields_for_hole(hole)
+        if fields:
+            required = hole.kind == "var" and hole.presence >= 1.0
+            out.extend((field, required) for field in fields)
+    return out
+
+
+def _stored_record_fields_for_hole(hole: object) -> list[str]:
+    if hole.kind == "scope" or not hole.stored or hole.opaque or hole.volatile:
+        return []
+    if hole.embedded and isinstance(hole.embedded_align, dict):
+        return sorted(_embedded_record_fields(hole))
+    return [hole.field]
+
+
+def _embedded_record_fields(hole: object) -> set[str]:
+    align = hole.embedded_align if isinstance(hole.embedded_align, dict) else {}
+    fields: set[str] = set()
+    path_fields = align.get("path_fields") if isinstance(align.get("path_fields"), dict) else {}
+    string_parts = align.get("string_parts") if isinstance(align.get("string_parts"), dict) else {}
+    for path in align.get("data_paths", ()) or ():
+        text = str(path)
+        spec = string_parts.get(text)
+        if isinstance(spec, dict):
+            fields.update(_json_string_part_fields(spec))
+        else:
+            fields.add(str(path_fields.get(text) or f"{hole.field}.{text}"))
+    return fields
+
+
+def _json_string_part_fields(spec: dict) -> set[str]:
+    fields: set[str] = set()
+    chunks = spec.get("chunks")
+    if not isinstance(chunks, list):
+        return fields
+    for chunk in chunks:
+        if isinstance(chunk, dict) and chunk.get("field"):
+            fields.add(str(chunk["field"]))
+    return fields
+
+
+def _derive_field_refs(spec) -> set[str]:
+    refs: set[str] = set()
+    if isinstance(spec, list):
+        for item in spec[1:]:
+            refs.update(_derive_field_refs(item))
+    elif isinstance(spec, dict) and "field" in spec:
+        refs.add(str(spec["field"]))
+    return refs
+
+
+def _active_derive_holes(template: Template):
+    for hole in _active_holes(template):
+        if hole.derive is not None:
+            yield hole
+
+
+def _active_holes(template: Template):
+    for hole in template.holes():
+        yield hole
+        child = hole.item or hole.body
+        if child is not None and _derives_are_active_inside(hole):
+            yield from _active_holes(child)
+
+
+def _derives_are_active_inside(hole: object) -> bool:
+    return hole.kind != "scope" or hole.assert_depth == "deep"
+
+
+def _json_volatile_fields(template: Template) -> set[str]:
+    return _json_volatile_fields_from_holes(_active_holes(template))
+
+
+def _json_volatile_fields_all(template: Template) -> set[str]:
+    return _json_volatile_fields_from_holes(template.walk_holes())
+
+
+def _json_volatile_fields_from_holes(holes) -> set[str]:
+    fields: set[str] = set()
+    for hole in holes:
+        align = hole.embedded_align if isinstance(hole.embedded_align, dict) else {}
+        volatile_paths = align.get("volatile_paths") if isinstance(align.get("volatile_paths"), dict) else {}
+        fields.update(str(field) for field in volatile_paths.values() if str(field))
+    return fields
+
+
+def _complete_record_schema(value: object) -> bool:
+    if not isinstance(value, dict):
+        return False
+    return all(key in value for key in ("record_type", "required_fields", "key_fields"))
+
+
+def _derive_meta(template: Template, authored: dict) -> dict[str, dict[str, object]]:
+    active = list(_active_derive_holes(template))
+    inactive_only = {h.field for h in template.walk_holes() if h.derive is not None} - {h.field for h in active}
+    out = {str(k): dict(v) for k, v in authored.items() if isinstance(v, dict) and str(k) not in inactive_only}
+    for hole in active:
+        spec = dict(out.get(hole.field) or {})
+        spec["fn"] = hole.derive
+        spec.setdefault("match", "exact")
+        spec.setdefault("on_fail", "hard_fail")
+        out[hole.field] = spec
+    return out
+
+
+def _volatile_meta(template: Template, authored: dict) -> dict[str, dict[str, object]]:
+    active_fields = {h.field for h in _active_holes(template) if h.volatile}
+    active_fields.update(_json_volatile_fields(template))
+    all_fields = {h.field for h in template.walk_holes() if h.volatile}
+    all_fields.update(_json_volatile_fields_all(template))
+    inactive_only = all_fields - active_fields
+    out = {str(k): dict(v) for k, v in authored.items() if isinstance(v, dict) and str(k) not in inactive_only}
+    for hole in _active_holes(template):
+        if hole.volatile:
+            out.setdefault(hole.field, {"type": "string"})
+    for field in _json_volatile_fields(template):
+        out.setdefault(field, {"type": "string"})
+    return out
+
+
+__all__ = ["derive_codec_meta"]

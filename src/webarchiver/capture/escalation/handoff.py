@@ -34,6 +34,7 @@ def park_challenge(
     """Queue a challenge for a human. Idempotent per URL: an already-open entry
     is returned rather than duplicated."""
 
+    now = now or datetime.now(UTC)
     url_row = get_or_create_url(db, url)
     existing = (
         db.query(PendingHumanChallenge)
@@ -51,6 +52,7 @@ def park_challenge(
         final_url=final_url or url,
         detail_json=detail,
     )
+    _append_audit(row, event="parked", now=now)
     db.add(row)
     db.flush()
     return row
@@ -72,10 +74,13 @@ def claim_next(db: Session, *, ttl_seconds: float, now: datetime | None = None) 
     )
     if row is None:
         return None
+    if row.status == "claimed" and _is_expired(row.expires_at, now):
+        _append_audit(row, event="claim_expired_reclaimed", now=now)
     row.status = "claimed"
     row.claim_token = secrets.token_urlsafe(24)
     row.claimed_at = now
     row.expires_at = now + timedelta(seconds=ttl_seconds)
+    _append_audit(row, event="claimed", now=now, ttl_seconds=ttl_seconds)
     db.flush()
     return row
 
@@ -100,7 +105,13 @@ def submit_solution(
     if row.status == "solved":
         return {"status": "already_solved"}
     if not row.claim_token or not secrets.compare_digest(row.claim_token, claim_token):
+        _append_audit(row, event="invalid_token", now=now)
+        db.flush()
         return {"status": "invalid_token"}
+    if _is_expired(row.expires_at, now):
+        _append_audit(row, event="expired_token", now=now)
+        db.flush()
+        return {"status": "expired_token"}
 
     store = ApexSessionStore(db)
     state = store.load(row.apex_domain_id)
@@ -118,6 +129,15 @@ def submit_solution(
     if final_url:
         row.final_url = final_url
     resumed = _requeue_url(db, row.url_id)
+    _append_audit(
+        row,
+        event="submit_cookies",
+        now=now,
+        cookie_count=len(cookies),
+        resumed=resumed,
+        final_url_updated=bool(final_url),
+        user_agent_pinned=bool(user_agent),
+    )
     db.flush()
     return {"status": "solved", "resumed": resumed, "url_id": row.url_id, "apex_domain_id": row.apex_domain_id}
 
@@ -151,3 +171,32 @@ def _requeue_url(db: Session, url_id: int) -> bool:
     state.crawl_status = "retry"
     state.suppression_reason = None
     return True
+
+
+def _append_audit(row: PendingHumanChallenge, *, event: str, now: datetime, **fields: object) -> None:
+    detail = dict(row.detail_json or {})
+    events = detail.get("handoff_audit")
+    if not isinstance(events, list):
+        events = []
+    item = {
+        "event": event,
+        "at": now.isoformat(),
+        **{
+            key: value
+            for key, value in fields.items()
+            if isinstance(value, (str, int, float, bool)) or value is None
+        },
+    }
+    events.append(item)
+    detail["handoff_audit"] = events[-20:]
+    row.detail_json = detail
+
+
+def _is_expired(expires_at: datetime | None, now: datetime) -> bool:
+    if expires_at is None:
+        return False
+    return _as_utc(expires_at) < _as_utc(now)
+
+
+def _as_utc(value: datetime) -> datetime:
+    return value.replace(tzinfo=UTC) if value.tzinfo is None else value.astimezone(UTC)

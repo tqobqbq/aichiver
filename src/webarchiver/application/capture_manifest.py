@@ -1,255 +1,18 @@
 from __future__ import annotations
 
-from datetime import UTC, datetime
-from typing import cast
-from urllib.parse import urlsplit
-
 from sqlalchemy.orm import Session
 
+from webarchiver.application.capture_replay_interpretation import (
+    build_capture_replay_interpretation,
+    normalize_content_type_header,
+)
+from webarchiver.application.capture_revisit_profile import capture_revisit_candidate_profile
 from webarchiver.db.models import Artifact, ContentTypeCode, GetCapture, PostCapture, TopicFrontierState, Url
-from webarchiver.replay.export import build_dependency_index
 from webarchiver.replay.memento import memento_descriptor_for_capture
-from webarchiver.storage.factory import build_artifact_storage
 
 MANIFEST_VERSION = "2026-05-11.1"
-EXPORT_PACKAGE_VERSION = "2026-05-12.2"
+DEBUG_PACKAGE_VERSION = "2026-05-12.2"
 REPLAY_QA_VERSION = "2026-05-12.1"
-PAYLOAD_REUSE_TOP_DUPLICATE_LIMIT = 10
-
-
-def capture_revisit_candidate_profile(
-    db: Session,
-    *,
-    capture_kind: str,
-    capture_id: int,
-    limit: int = 5,
-) -> dict[str, object] | None:
-    if isinstance(limit, bool):
-        raise ValueError("limit must be >= 1")
-    try:
-        parsed_limit = int(limit)
-    except (TypeError, ValueError) as exc:
-        raise ValueError("limit must be >= 1") from exc
-    if parsed_limit < 1:
-        raise ValueError("limit must be >= 1")
-    bounded_limit = min(parsed_limit, 25)
-    capture, artifact = _capture_response_artifact(db, capture_kind=capture_kind, capture_id=capture_id)
-    if capture is None:
-        return None
-    if artifact is None:
-        return _capture_revisit_profile_payload(
-            status="insufficient_evidence",
-            capture=_capture_revisit_subject(capture_kind, capture, None),
-            references=[],
-            limitations=_capture_revisit_limitations(),
-        )
-
-    current_capture_time = _datetime_or_none(getattr(capture, "finished_at", None) or getattr(capture, "started_at", None))
-    source = "capture_response_artifact_digest"
-    limitations = _capture_revisit_limitations()
-    references: list[dict[str, object]] = []
-    if current_capture_time is not None:
-        references = _capture_revisit_reference_matches(
-            db,
-            capture_kind=capture_kind,
-            capture_id=capture_id,
-            artifact=artifact,
-            limit=bounded_limit,
-            require_earlier_than=current_capture_time,
-        )
-    status = "revisit_candidate" if references else "unique_payload"
-    return _capture_revisit_profile_payload(
-        status=status,
-        source=source,
-        capture=_capture_revisit_subject(capture_kind, capture, artifact),
-        references=references,
-        limitations=limitations,
-    )
-
-
-def _capture_response_artifact(
-    db: Session,
-    *,
-    capture_kind: str,
-    capture_id: int,
-) -> tuple[object | None, object | None]:
-    if capture_kind == "get":
-        capture = _capture_row(db, GetCapture, capture_id)
-        if capture is None:
-            return (None, None)
-        return (capture, _artifact_row(db, Artifact, getattr(capture, "artifact_id", None)))
-    if capture_kind == "post":
-        capture = _capture_row(db, PostCapture, capture_id)
-        if capture is None:
-            return (None, None)
-        return (capture, _artifact_row(db, Artifact, getattr(capture, "response_artifact_id", None)))
-    return (None, None)
-
-
-def _capture_revisit_reference_matches(
-    db: Session,
-    *,
-    capture_kind: str,
-    capture_id: int,
-    artifact: object,
-    limit: int,
-    require_earlier_than: object | None = None,
-) -> list[dict[str, object]]:
-    return [
-        _capture_revisit_reference(kind, capture, matched_artifact)
-        for kind, capture, matched_artifact in _capture_revisit_reference_match_rows(
-            db,
-            capture_kind=capture_kind,
-            capture_id=capture_id,
-            artifact=artifact,
-            limit=limit,
-            require_earlier_than=require_earlier_than,
-        )
-    ]
-
-
-def _capture_revisit_reference_match_rows(
-    db: Session,
-    *,
-    capture_kind: str,
-    capture_id: int,
-    artifact: object,
-    limit: int,
-    require_earlier_than: object | None = None,
-) -> list[tuple[str, object, object]]:
-    content_hash = str(getattr(artifact, "content_hash", "") or "").lower()
-    size_bytes = int(getattr(artifact, "size_bytes", 0) or 0)
-    if not content_hash or size_bytes < 0:
-        return []
-    current_time = _datetime_or_none(require_earlier_than)
-    if require_earlier_than is not None and current_time is None:
-        return []
-    matches: list[tuple[str, object, object]] = []
-    get_rows = (
-        db.query(GetCapture, Artifact)
-        .join(Artifact, Artifact.id == GetCapture.artifact_id)
-        .filter(
-            Artifact.content_hash == content_hash,
-            Artifact.size_bytes == size_bytes,
-            Artifact.is_deleted.is_(False),
-            GetCapture.is_deleted.is_(False),
-        )
-        .order_by(GetCapture.finished_at.asc().nullslast(), GetCapture.id.asc())
-        .limit(limit + 1)
-        .all()
-    )
-    post_rows = (
-        db.query(PostCapture, Artifact)
-        .join(Artifact, Artifact.id == PostCapture.response_artifact_id)
-        .filter(
-            Artifact.content_hash == content_hash,
-            Artifact.size_bytes == size_bytes,
-            Artifact.is_deleted.is_(False),
-            PostCapture.is_deleted.is_(False),
-        )
-        .order_by(PostCapture.finished_at.asc().nullslast(), PostCapture.id.asc())
-        .limit(limit + 1)
-        .all()
-    )
-    for kind, rows in (("get", get_rows), ("post", post_rows)):
-        for capture, matched_artifact in rows:
-            if kind == capture_kind and int(getattr(capture, "id", 0) or 0) == capture_id:
-                continue
-            reference_time = _datetime_or_none(
-                getattr(capture, "finished_at", None) or getattr(capture, "started_at", None)
-            )
-            if current_time is not None and (reference_time is None or reference_time >= current_time):
-                continue
-            matches.append((kind, capture, matched_artifact))
-    matches.sort(
-        key=lambda item: (
-            str(_isoformat_or_none(getattr(item[1], "finished_at", None)) or ""),
-            item[0],
-            int(getattr(item[1], "id", 0) or 0),
-        )
-    )
-    return matches[:limit]
-
-
-def _capture_revisit_profile_payload(
-    *,
-    status: str,
-    source: str = "capture_response_artifact_digest",
-    capture: dict[str, object],
-    references: list[dict[str, object]],
-    limitations: list[str],
-) -> dict[str, object]:
-    first_reference = references[0] if references else None
-    return {
-        "profile": "capture-payload-reuse-candidate-profile-v1",
-        "source": source,
-        "status": status,
-        "capture": capture,
-        "matching_payload_count": len(references),
-        "reference_captures": references,
-        "payload_reuse_candidate": {
-            "eligible": bool(first_reference),
-            "payload_persisted": False,
-            "refers_to_capture": (
-                {"kind": first_reference["kind"], "id": first_reference["id"]} if first_reference else None
-            ),
-            "match_fields": ["payload_digest", "content_length"],
-        },
-        "limitations": limitations,
-    }
-
-
-def _capture_revisit_subject(capture_kind: str, capture: object, artifact: object | None) -> dict[str, object]:
-    payload = {
-        "kind": capture_kind,
-        "id": int(getattr(capture, "id", 0) or 0),
-        "artifact_id": _artifact_id_for_revisit_capture(capture_kind, capture),
-        "payload_digest": _artifact_payload_digest(artifact),
-        "content_length": int(getattr(artifact, "size_bytes", 0) or 0) if artifact is not None else None,
-        "content_type_code": getattr(capture, "content_type_code", None),
-        "finished_at": _isoformat_or_none(getattr(capture, "finished_at", None)),
-    }
-    return payload
-
-
-def _capture_revisit_reference(capture_kind: str, capture: object, artifact: object) -> dict[str, object]:
-    return {
-        **_capture_revisit_subject(capture_kind, capture, artifact),
-        "http_status": getattr(capture, "http_status", None),
-    }
-
-
-def _artifact_id_for_revisit_capture(capture_kind: str, capture: object) -> int | None:
-    if capture_kind == "post":
-        artifact_id = getattr(capture, "response_artifact_id", None)
-    else:
-        artifact_id = getattr(capture, "artifact_id", None)
-    return int(artifact_id) if isinstance(artifact_id, int) and not isinstance(artifact_id, bool) else None
-
-
-def _artifact_payload_digest(artifact: object | None) -> str | None:
-    if artifact is None:
-        return None
-    content_hash = str(getattr(artifact, "content_hash", "") or "").strip().lower()
-    if len(content_hash) not in {32, 64} or any(char not in "0123456789abcdef" for char in content_hash):
-        return None
-    algorithm = "xxh3-128" if len(content_hash) == 32 else "sha256"
-    return f"{algorithm}:{content_hash}"
-
-
-def _capture_revisit_limitations() -> list[str]:
-    return [
-        "digest_match_only",
-        "not_payload_byte_compare",
-        "not_runtime_deduplication_decision",
-        "not_runtime_deduplication_store",
-        "raw_url_not_returned",
-        "payload_bytes_not_returned",
-    ]
-
-
-def _isoformat_or_none(value: object) -> str | None:
-    return value.isoformat() if hasattr(value, "isoformat") else None
 
 
 def build_capture_manifest(db: Session, *, capture_kind: str, capture_id: int) -> dict[str, object] | None:
@@ -326,16 +89,18 @@ def build_capture_manifest(db: Session, *, capture_kind: str, capture_id: int) -
     }
 
 
-def build_capture_export_package(db: Session, *, capture_kind: str, capture_id: int) -> dict[str, object] | None:
+def build_capture_debug_package(db: Session, *, capture_kind: str, capture_id: int) -> dict[str, object] | None:
     manifest = build_capture_manifest(db, capture_kind=capture_kind, capture_id=capture_id)
     if manifest is None:
         return None
-    replay_interpretation = _replay_interpretation(db, manifest)
+    replay_interpretation = build_capture_replay_interpretation(db, manifest)
     return {
-        "package_kind": "capture_export",
-        "package_version": EXPORT_PACKAGE_VERSION,
+        "package_kind": "capture_debug_package",
+        "package_version": DEBUG_PACKAGE_VERSION,
+        "scope": "internal_debug_only",
+        "portable_formats": [],
         "manifest": manifest,
-        "files": [_export_file_entry(artifact) for artifact in manifest["artifacts"]],
+        "files": [_debug_file_entry(artifact) for artifact in manifest["artifacts"]],
         "entrypoints": {
             "manifest_url": f"/api/captures/{capture_kind}/{capture_id}/manifest",
             "render_url": manifest["replay"]["render_url"],
@@ -350,8 +115,10 @@ def build_capture_dependency_index(db: Session, *, capture_kind: str, capture_id
     manifest = build_capture_manifest(db, capture_kind=capture_kind, capture_id=capture_id)
     if manifest is None:
         return None
-    capture = cast(dict[str, object], manifest["capture"])
-    replay_interpretation = _replay_interpretation(db, manifest)
+    capture = manifest["capture"]
+    if not isinstance(capture, dict):
+        return None
+    replay_interpretation = build_capture_replay_interpretation(db, manifest)
     return {
         "capture": {
             "kind": capture["kind"],
@@ -425,7 +192,7 @@ def _artifact_manifest(
     }
 
 
-def _export_file_entry(artifact: dict[str, object]) -> dict[str, object]:
+def _debug_file_entry(artifact: dict[str, object]) -> dict[str, object]:
     return {
         "role": artifact["role"],
         "table": artifact["table"],
@@ -434,152 +201,6 @@ def _export_file_entry(artifact: dict[str, object]) -> dict[str, object]:
         "content_hash": artifact["content_hash"],
         "size_bytes": artifact["size_bytes"],
     }
-
-
-def _replay_interpretation(db: Session, manifest: dict[str, object]) -> dict[str, object]:
-    dependency_indexes: list[dict[str, object]] = []
-    failures: list[dict[str, object]] = []
-    storage = None
-    capture = cast(dict[str, object], manifest["capture"])
-    base_url = capture.get("final_url") or capture.get("original_url")
-    for artifact in cast(list[dict[str, object]], manifest["artifacts"]):
-        if artifact.get("role") != "response":
-            continue
-        content_type = _resolve_export_content_type(
-            artifact=artifact,
-            capture=capture,
-        )
-        if content_type is None:
-            continue
-        if storage is None:
-            storage = build_artifact_storage()
-        try:
-            payload = storage.get_bytes(str(artifact["storage_path"]))
-        except Exception as exc:  # pragma: no cover - exact storage backend exceptions vary.
-            failures.append(
-                {
-                    "artifact_role": artifact["role"],
-                    "artifact_table": artifact["table"],
-                    "artifact_id": artifact["id"],
-                    "storage_path": artifact["storage_path"],
-                    "reason": "artifact_read_failed",
-                    "error": type(exc).__name__,
-                }
-            )
-            continue
-        dependency_indexes.append(
-            {
-                "artifact_role": artifact["role"],
-                "artifact_table": artifact["table"],
-                "artifact_id": artifact["id"],
-                "storage_path": artifact["storage_path"],
-                "index": build_dependency_index(
-                    payload.decode("utf-8", errors="ignore"),
-                    content_type=content_type,
-                    base_url=str(base_url) if base_url else None,
-                ),
-            }
-        )
-    return {
-        "dependency_indexes": dependency_indexes,
-        "dependency_index_failures": failures,
-        "dependency_qa": _dependency_qa(db, dependency_indexes),
-    }
-
-
-def _dependency_qa(db: Session, dependency_indexes: list[dict[str, object]]) -> dict[str, object]:
-    dependencies: list[dict[str, object]] = []
-    for entry in dependency_indexes:
-        index = entry.get("index")
-        if not isinstance(index, dict):
-            continue
-        artifact_id = entry.get("artifact_id")
-        for dependency in index.get("dependencies", []):
-            if not isinstance(dependency, dict):
-                continue
-            resolved_url = dependency.get("resolved_url")
-            if not isinstance(resolved_url, str) or not resolved_url:
-                continue
-            dependencies.append(
-                {
-                    "resolved_url": resolved_url,
-                    "source": dependency.get("source"),
-                    "artifact_id": artifact_id,
-                }
-            )
-
-    archived_urls = _archived_final_urls(db) if dependencies else set()
-    missing_dependencies = [
-        dependency for dependency in dependencies if dependency["resolved_url"] not in archived_urls
-    ]
-    archived_dependency_count = len(dependencies) - len(missing_dependencies)
-    return {
-        "status": "passed" if not missing_dependencies else "failed",
-        "checked_dependency_count": len(dependencies),
-        "archived_dependency_count": archived_dependency_count,
-        "missing_dependency_count": len(missing_dependencies),
-        "missing_dependencies": missing_dependencies,
-        "missing_by_host": _missing_dependencies_by_host(missing_dependencies),
-        "missing_by_source": _missing_dependencies_by_source(missing_dependencies),
-    }
-
-
-def _missing_dependencies_by_host(missing_dependencies: list[dict[str, object]]) -> list[dict[str, object]]:
-    counts: dict[str, int] = {}
-    for dependency in missing_dependencies:
-        resolved_url = dependency.get("resolved_url")
-        if not isinstance(resolved_url, str):
-            continue
-        host = urlsplit(resolved_url).netloc
-        if not host:
-            continue
-        counts[host] = counts.get(host, 0) + 1
-    return [
-        {"host": host, "count": count}
-        for host, count in sorted(counts.items(), key=lambda item: (-item[1], item[0]))
-    ]
-
-
-def _missing_dependencies_by_source(missing_dependencies: list[dict[str, object]]) -> list[dict[str, object]]:
-    counts: dict[str, int] = {}
-    for dependency in missing_dependencies:
-        source = dependency.get("source")
-        if not isinstance(source, str) or not source:
-            source = "unknown"
-        counts[source] = counts.get(source, 0) + 1
-    return [
-        {"source": source, "count": count}
-        for source, count in sorted(counts.items(), key=lambda item: (-item[1], item[0]))
-    ]
-
-
-def _archived_final_urls(db: Session) -> set[str]:
-    urls: set[str] = set()
-    for model in (GetCapture, PostCapture):
-        for row in db.query(model).filter(model.is_deleted.is_(False)).all():
-            final_url = getattr(row, "final_url", None)
-            if isinstance(final_url, str) and final_url:
-                urls.add(final_url)
-    return urls
-
-
-def _content_type_from_storage_path(storage_path: str) -> str | None:
-    normalized = storage_path.split("?", 1)[0].split("#", 1)[0].lower()
-    if normalized.endswith((".html", ".htm")):
-        return "text/html"
-    if normalized.endswith(".css"):
-        return "text/css"
-    return None
-
-
-def _resolve_export_content_type(*, artifact: dict[str, object], capture: dict[str, object]) -> str | None:
-    content_type = _normalize_content_type_name(
-        artifact.get("content_type")
-        or capture.get("request_content_type" if artifact.get("role") == "request" else "content_type")
-    )
-    if content_type is not None:
-        return content_type
-    return _content_type_from_storage_path(str(artifact.get("storage_path", "")))
 
 
 def _lookup_content_type_name(db: Session, code_id: object) -> str | None:
@@ -593,20 +214,6 @@ def _lookup_content_type_name(db: Session, code_id: object) -> str | None:
         return None
     value = getattr(row, "name", None)
     return value.strip().lower() if isinstance(value, str) and value.strip() else None
-
-
-def _normalize_content_type_name(value: object) -> str | None:
-    if not isinstance(value, str):
-        return None
-    normalized = value.split(";", 1)[0].strip().lower()
-    return normalized or None
-
-
-def _normalize_content_type_header(value: object) -> str | None:
-    if not isinstance(value, str):
-        return None
-    normalized = value.strip().lower()
-    return normalized or None
 
 
 def _capture_manifest(capture: object, *, capture_kind: str, url: object | None) -> dict[str, object]:
@@ -637,7 +244,7 @@ def _legacy_response_header_content_type(capture: object) -> str | None:
         return None
     for key, value in headers.items():
         if isinstance(key, str) and key.lower() == "content-type":
-            return _normalize_content_type_header(value)
+            return normalize_content_type_header(value)
     return None
 
 
@@ -696,18 +303,3 @@ def _artifacts_have_sizes(artifacts: list[dict[str, object]]) -> bool:
 
 def _public_value(value: object) -> object:
     return getattr(value, "value", value)
-
-
-def _datetime_or_none(value: object) -> datetime | None:
-    if isinstance(value, datetime):
-        parsed = value
-    elif isinstance(value, str) and value:
-        try:
-            parsed = datetime.fromisoformat(value)
-        except ValueError:
-            return None
-    else:
-        return None
-    if parsed.tzinfo is None:
-        parsed = parsed.replace(tzinfo=UTC)
-    return parsed.astimezone(UTC)

@@ -10,7 +10,19 @@ WebArchiver 已经不是简单爬虫脚本集合，而是一个以 **归档证�
 
 当前代码层面的单元测试状态较好：`pytest --collect-only -q` 收集到 **138 个测试文件 / 1242 个测试**；`pytest -q` 运行到 100%，输出中出现 2 个 skipped 标记。`python3 -m webarchiver.main print-config` 能正常输出脱敏配置。
 
-但当前本机产品化状态没有通过：`python3 -m webarchiver.main productization-gate` 返回 `status: not_ready`，核心原因是本机 PostgreSQL schema 与当前 ORM/迁移不一致，`readiness_snapshot_ready=false`，报错指向 `apex_domains.site_ai_generation_attempt_count` 列缺失。进一步执行 `alembic current` 失败，提示本机数据库仍记录旧 revision：`0099_add_capture_search_document_search_vector`，而当前仓库迁移已经收敛为 `0099_final_schema`。因此结论是：**代码单元契约完成度高，但本机数据库/迁移状态需要先修复，才能称为产品化 ready。**
+原始检查时本机产品化状态没有通过：`python3 -m webarchiver.main productization-gate` 返回 `status: not_ready`，核心原因是本机 PostgreSQL schema 与当前 ORM/迁移不一致，`readiness_snapshot_ready=false`，报错指向 `apex_domains.site_ai_generation_attempt_count` 列缺失。进一步执行 `alembic current` 失败，提示本机数据库仍记录旧 revision：`0099_add_capture_search_document_search_vector`，而当前仓库迁移已经收敛为 `0099_final_schema`。
+
+本轮修正后已增加 `schema-drift-check`、`reset-local-schema --i-understand-data-loss`、gate 前置 schema 检查和 readiness schema 摘要；当前本机 `schema-drift-check` 返回 `status: ready` / `current_revision: 0099_final_schema`。`productization-gate` 仍是 `not_ready`，但剩余原因已经变成 `production secret key is not configured`，属于本机环境配置项。
+
+## 0.1 处方修订说明（按简化主线对齐）
+
+> 下文标注 `[已对齐]` 的改进建议,经过一次"第二实现/消费者"复核(rule of three):凡当前没有第二个实现或第二个消费者逼迫引入抽象层的处方,一律降档为更轻的切法,以免顶撞 2026-05 简化授权(routes 445→178、tables 45→41、src −45%)。复核结论:
+>
+> - **route package 通用治理(§2.17/§4/§6)**:唯一消费者是 `site_ai/*`(`package_governance`、`trial_governance`、`review_governance`、`execution` 等),无第二消费者。→ 不建 `service.py`/`repository.py`/`registry.py` 三件套;改用工作树已落地的 `route_packages/lifecycle.py`(纯 dataclass 决策函数 + 状态集合),`governance.py` 随之 815→22 行。
+> - **storage interface contract(§2.13)**:`storage/factory.py` 只构造 `LocalArtifactStorage`,无第二后端。→ 推迟到真实第二后端出现再立接口。
+> - **config schema 注册(§2.2)**:无多 profile 加载器,单 profile 是产品边界。→ 不建 schema 目录;最多一个轻量 `validate-config`,保持单文件。
+> - **subprocess result 协议版本化(§2.16)**:单进程内单一生产者-消费者,两端同 repo 同步演进。→ 推迟,不预置版本协商。
+> - **大文件拆包(§2.7/§2.8/§2.9)**:`api/runtime.py` 已收敛为 49 行、`frontier_*.py` 已按前缀平铺拆分、`models.py` 已 re-export `model_*.py`、`site_ai/execution.py` 已存在。→ 多为已完成的"按内聚分箱",非新增抽象层;`registry` 等更重选项删去。
 
 ## 1. 检查方法与证据
 
@@ -109,10 +121,10 @@ webarchiver/
 
 **改进建议：**
 
-1. 把 `src/webarchiver/main.py` 拆为 `cli/parser.py`、`cli/commands/*.py`、`cli/output.py`，保留 `main.py` 只做入口转发。
-2. 在 `productization-gate` 中增加 schema drift 前置检测：先检查 `alembic_version` 是否属于当前仓库 revision，再运行 readiness snapshot。
-3. 为“允许删除旧数据”的场景提供明确的本地修复命令，例如 `make local-reset-schema` 或 `webarchiver reset-local-schema --i-understand-data-loss`。
-4. 在 README 的本机修复章节加入当前 final-schema 模式下的旧库处理方式，避免 operator 卡在 Alembic 旧 revision。
+1. **[已对齐]** `src/webarchiver/main.py` 已拆为 `cli/parser.py`、`cli/operator_commands.py`、`cli/workflow_commands.py`、`cli/output.py` 等，`main.py` 只做薄 dispatcher。
+2. **[已对齐]** `productization-gate` 已增加 schema drift 前置检测：先检查 revision / ORM structure，再运行 readiness snapshot。
+3. **[已对齐]** 已提供 `make local-reset-schema I_UNDERSTAND_DATA_LOSS=true` 与 `webarchiver reset-local-schema --i-understand-data-loss`。
+4. **[已对齐]** `docs/setup-local.md` 已加入 final-schema 模式下旧库处理方式，避免 operator 卡在 Alembic 旧 revision。
 
 ### 2.2 `config/`
 
@@ -136,10 +148,10 @@ config/
 
 **改进建议：**
 
-1. 增加 `config/schemas/topic-profile.schema.json` 和 `url-filter-policy.schema.json`，或提供 CLI `validate-config`。schema 应明确只接受一个 active topic profile，而不是 profile 列表。
-2. 保留单文件、单 profile、单 topic 的配置模型；如需版本信息，只加入 `profile_version` / `updated_at` 这类审计字段，不引入多 profile registry。
+1. **[已对齐]** 不引入 `config/schemas/*.schema.json` 注册(已确认无多 profile 加载器,单 profile 是产品边界);已提供轻量 CLI `validate-config`,只校验唯一 active profile 的必填字段,保持单文件。
+2. **[已对齐]** 保留单文件、单 profile、单 topic 的配置模型；`validate-config` 明确拒绝多 profile registry。
 3. 把 seed URL 的来源、优先级、语言、站点类型作为可选字段，为当前唯一 topic 的学习与审查提供更清楚的证据。
-4. 在文档和测试中加入约束：`topic-profile.json` 是唯一 active profile，frontier 默认只服务这个 topic。
+4. **[已对齐]** 测试和 `validate-config` 已加入约束：`topic-profile.json` 是唯一 active profile，拒绝 `profiles/topics` registry。
 
 ### 2.3 `docs/`
 
@@ -164,15 +176,15 @@ docs/
 **问题与风险：**
 
 - 部分文档仍描述了目标或曾规划的文件，但当前代码不存在。例如 `repository-structure.md` 提到 `route_packages/service.py`、`repository.py`、`registry.py`，当前 `route_packages/` 实际只有 `manifest.py`、`trial_staging.py`；大量治理实现实际在 `site_ai/governance.py`。
-- `repository-structure.md` 提到 `ingest/extension_ingest.py`，当前 `ingest/` 只有 `__init__.py`。
+- `repository-structure.md` 已明确浏览器 ingest 尚未落地，当前扩展只承载 human handoff。
 - 前端搜索 placeholder 提到 page text，但 `search/service.py` 目前是 metadata-only，与主文档“只查 URL、状态和 capture 元数据”一致；前端文案需要同步。
 
 **改进建议：**
 
-1. 增加一个自动化文档一致性测试：扫描文档中的 `src/webarchiver/...py` 路径，验证文件是否存在，若是目标态路径则必须标注“目标/待建”。
-2. 把 `route package` 的现实治理边界重新整理：要么把通用治理迁到 `route_packages/`，要么文档明确当前是 `site_ai` 专用治理。
+1. **[已对齐]** 已增加自动化文档一致性测试：扫描主文档中的 `src/webarchiver/...py` 当前入口路径并验证文件存在。
+2. **[已对齐]** `route package` 的现实治理边界已重新整理：通用 lifecycle 原语在 `route_packages/`，site-ai 专用治理仍在 `site_ai/`。
 3. 给每个主文档加入“目标态 / 当前已落地 / 未落地”三列摘要。
-4. 修正 frontend/search 文案，避免对外声称已支持正文索引。
+4. **[已对齐]** frontend/search 文案已修正，避免对外声称已支持正文索引。
 
 ### 2.4 `extension/`
 
@@ -195,14 +207,14 @@ extension/
 
 - 扩展属于浏览器侧代码，目前测试主力集中在 Python 单元测试，缺少 JS/扩展端的自动化测试。
 - `host_permissions: <all_urls>` 与 `cookies` 权限很大，虽然功能上合理，但产品化时需要更清楚的权限解释、审计日志和最小化选项。
-- `src/webarchiver/ingest/` 目前没有实际 ingest 实现，浏览器扩展“单页采集/时间窗口采集”的目标尚未完全闭环。
+- `src/webarchiver/ingest/` 已不再保留 Python 包边界，浏览器扩展“单页采集/时间窗口采集”已从当前承诺中移出。
 
 **改进建议：**
 
 1. 为扩展增加最小 JS 单元测试或 Playwright extension smoke test。
-2. 在服务端增加 handoff 审计记录，包括 claim、submit、invalid token、expired token、cookie merge 结果。
-3. 把 handoff 扩展与“主动单页归档扩展”拆成两个能力：当前扩展偏 anti-bot handoff，不要误读为完整浏览器采集插件。
-4. 若继续支持浏览器 ingest，补齐 `ingest/extension_ingest.py` 或修改文档，把 ingest 从一期范围移出。
+2. **[已对齐]** 服务端已增加 handoff 审计记录，包括 parked、claim、submit、invalid token、expired token、cookie merge 数量等。
+3. **[已对齐]** 已把 handoff 扩展与“主动单页归档扩展”拆成两个能力：当前扩展偏 anti-bot handoff，不再误读为完整浏览器采集插件。
+4. **[已对齐]** 浏览器 ingest 已从一期范围移出，`repository-structure.md` 与 plugin status 均明确当前不支持 browser ingest / offline queue。
 
 ### 2.5 `migrations/`
 
@@ -214,23 +226,23 @@ migrations/
     └── 0099_final_schema.py
 ```
 
-**完成情况：环境阻塞。**
+**完成情况：原始检查为环境阻塞，本轮已收敛 schema drift 检测与重建路径。**
 
 - 当前迁移策略已极简化：`0099_final_schema.py` 直接用 `Base.metadata.create_all()` / `drop_all()` 作为最终 schema 真相。
 - 这与文档中“ORM 模型即 schema 真相”的方向一致。
 
 **问题与风险：**
 
-- 当前本机数据库仍记录旧 revision，`alembic current` 找不到 `0099_add_capture_search_document_search_vector`。
-- `productization-gate` 因数据库缺列失败，说明当前环境并非 final schema。
+- 原始检查时本机数据库仍记录旧 revision，`alembic current` 找不到 `0099_add_capture_search_document_search_vector`。
+- 原始检查时 `productization-gate` 因数据库缺列失败，说明当时环境并非 final schema；本轮后 `schema-drift-check` 已返回 `0099_final_schema` ready。
 - `Base.metadata.create_all()` 不会修复已存在旧表的缺列、删列或索引差异；对已经存在旧库的场景不够友好。
 
 **改进建议：**
 
-1. 既然项目已明确“不追求旧数据兼容”，就提供一个安全显式的 destructive reset 工具。
-2. 增加 `schema-drift-check`：对比 `Base.metadata` 与当前 DB，输出缺列、多列、缺索引、旧 revision。
-3. 在 `productization-gate` 中把 Alembic revision 不匹配作为单独 reason，而不是等 readiness SQL 报错。
-4. 如果未来要支持非破坏升级，再恢复增量 migration；否则文档中明确“final schema 模式需要重建旧库”。
+1. **[已对齐]** 已提供安全显式的 destructive reset 工具，必须传 `--i-understand-data-loss`。
+2. **[已对齐]** 已增加 `schema-drift-check`：对比 `Base.metadata` 与当前 DB，输出缺列、多列、缺索引、旧 revision。
+3. **[已对齐]** `productization-gate` 已把 Alembic revision 不匹配作为 schema reason，而不是等 readiness SQL 报错。
+4. **[已对齐]** 文档已明确 final schema 模式下旧库需要备份后重建；未来若支持非破坏升级，再恢复增量 migration。
 
 ### 2.6 `scripts/`
 
@@ -264,9 +276,9 @@ scripts/
 
 **改进建议：**
 
-1. 增加一个 `docs/examples/route-package-tree.md`，展示非入库的真实运行目录结构。
-2. 为脚本契约生成机器可读 manifest，例如 required hooks、capabilities、transport、DDL intent、render hook。
-3. 在脚本加载时统一输出 contract validation report，减少运行时才发现 hook 缺失。
+1. **[已对齐]** 已增加 `docs/examples/route-package-tree.md`，展示非入库的真实运行目录结构。
+2. **[已对齐]** 脚本加载器已生成机器可读 contract report，包括 required hooks、capabilities、transport、DDL intent、render hook。
+3. **[已对齐]** 脚本加载时已统一输出 contract validation report，`script-doctor` 可直接读取同一份报告。
 
 ### 2.7 `src/webarchiver/api/`
 
@@ -289,14 +301,14 @@ api/
 
 - API surface 已经比较大，容易出现“文件存在”和“已挂载接口”混淆。文档已提醒这一点，但需要持续测试保护。
 - `api/runtime.py` 聚合过多职责：search、script template、script governance、review dashboard、site-ai review、autonomy 等都在一个文件中，长期会成为 service locator 巨石。
-- `routes_plugin.py` 目前只返回 `plugin: ready` 和 `offline_queue_supported: true`，但对应 ingest 能力未完整落地，容易给集成方造成过度承诺。
+- `routes_plugin.py` 已降低承诺：只把 `human_handoff` 标为 stable capability，`offline_queue_supported` 和 `browser_ingest_supported` 均为 false。
 
 **改进建议：**
 
-1. 按领域拆分 `api/runtime.py`：`runtime/search.py`、`runtime/scripts.py`、`runtime/site_ai.py`、`runtime/review.py`。
-2. 自动生成 mounted route inventory 文档，以 `app.routes` 为真相，写入 docs。
-3. 给每个 API route 增加 readiness 标记：`stable`、`operator`、`experimental`、`internal`。
-4. 对 plugin status 降低承诺或补齐 ingest/offline queue 的服务端实现。
+1. **[已对齐]** `api/runtime.py` 工作树已收敛为 49 行装配壳,无需再拆成 `runtime/` 子包;保持单文件装配即可。
+2. **[已对齐]** 已增加 `route-inventory --output docs/api-route-inventory.md`，以 `app.routes` 为真相生成 mounted route inventory 文档。
+3. **[已对齐]** route inventory 已为每个 API route 输出 readiness 标记：`stable`、`operator`、`experimental`、`internal`。
+4. **[已对齐]** plugin status 已降低承诺，不再声称 ingest/offline queue 服务端实现。
 
 ### 2.8 `src/webarchiver/application/`
 
@@ -328,10 +340,10 @@ application/
 
 **改进建议：**
 
-1. 把 `application/frontier.py` 拆成包：`frontier/runner.py`、`frontier/projection.py`、`frontier/queue.py`、`frontier/attempts.py`、`frontier/feedback.py`。
-2. 把 `ScriptExecutionService` 的 site-ai 专用逻辑下沉到 `site_ai/execution.py`，让 application 只调用抽象接口。
+1. **[已对齐]** `frontier` 已按前缀平铺拆分(`frontier_projection_service.py`、`frontier_runtime_queue.py`、`frontier_feedback.py`、`frontier_repository.py` 等),`frontier.py` 收敛到 478 行;沿用平铺前缀即可,不必再造 `frontier/` 子包。
+2. **[已对齐]** site-ai 专用逻辑已下沉到 `site_ai/execution.py`;application 直接调用即可,不必额外引入抽象接口层。
 3. 对核心编排增加“状态机图 + 失败转移表”，并让测试覆盖每个状态转移。
-4. 在 `ArchiveService` 中把自动 site-ai 生成变成明确 policy hook，降低 archive 主路径的隐式副作用。
+4. **[已对齐]** `ArchiveService` 已增加 `site_ai_generation_policy` 显式 hook，可关闭或替换自动 site-ai 生成触发，降低 archive 主路径的隐式副作用。
 
 ### 2.9 `src/webarchiver/db/`
 
@@ -360,10 +372,10 @@ db/
 
 **改进建议：**
 
-1. 增加 schema drift 检查与 reset 工具，这是当前最高优先级。
-2. 把 ORM 模型按领域拆成 `models_core.py`、`models_frontier.py`、`models_site_ai.py`、`models_escalation.py`，再在 `models.py` re-export，或用 SQLAlchemy registry 聚合。
-3. 在 readiness snapshot 中输出 DB revision、schema fingerprint、缺失列摘要。
-4. 避免 bootstrap 被误用为 migration；文档中明确 bootstrap 只做 seed，不负责 schema 升级。
+1. **[已对齐]** 已增加 schema drift 检查与 reset 工具，这是当前最高优先级。
+2. **[已对齐]** 已按领域拆成 `model_captures.py`/`model_codes.py`/`model_frontier.py`/`model_site_ai.py` 并在 `models.py` re-export;保持 re-export 壳即可,不引入 SQLAlchemy registry 聚合层。
+3. **[已对齐]** readiness snapshot 已输出 DB revision、schema fingerprint、缺表/缺列/缺索引摘要。
+4. **[已对齐]** setup 文档已把 migrate / drift check / reset / bootstrap 分开，避免 bootstrap 被误用为 migration。
 
 ### 2.10 `src/webarchiver/capture/` 与 `capture/escalation/`
 
@@ -401,7 +413,7 @@ capture/
 **改进建议：**
 
 1. 增加 opt-in live smoke tests：requests、Playwright、本机静态站点、模拟 Cloudflare/captcha/login。
-2. 对 Playwright fallback 增加 metadata 标记：`transport_fallback_reason`。
+2. **[已对齐]** Playwright fallback 已增加 metadata 标记：`requested_transport`、`transport_fallback_reason`、`transport_fallback_error_kind`。
 3. 把 solver adapter 做成 plugin registry，明确每个 solver 的 enabled/configured/unavailable 状态。
 4. 为 proxy pool 与 credential encryption 增加运维检查，避免配置缺失时行为不透明。
 
@@ -435,9 +447,9 @@ candidate_discovery/
 
 **改进建议：**
 
-1. 明确禁止把当前配置扩展成多 `topic_id/profile_id` registry；如需标识，只使用固定的单 profile 标识或版本字段服务审计。
-2. 如果确实需要图能力，明确 `graph/` 的目标：链接图、模板图、站点结构图三者不要混在一起。
-3. 为当前唯一 topic 的 scorer version 增加 offline evaluation report 和 activation gate，避免 scorer 自动演进不可解释。
+1. **[已对齐]** 已明确禁止把当前配置扩展成多 `topic_id/profile_id` registry；`validate-config` 拒绝 `profiles/topics` registry。
+2. **[已对齐]** 已新增 `docs/graph-boundary.md`，明确链接图、模板图、站点结构图三者不要混在一起。
+3. **[已对齐]** 当前唯一 topic 的 scorer version 已增加 offline evaluation report、deterministic holdout 和 activation gate，避免 scorer 自动演进不可解释。
 4. 将 discovery pipeline 的每一步输出诊断化，方便 operator 判断 URL 为什么被过滤或接受。
 
 ### 2.12 `src/webarchiver/replay/`、`search/`、`extract/`
@@ -449,7 +461,13 @@ replay/
 ├── rewriter.py
 ├── urlkey_index.py
 ├── memento.py
-└── export.py
+├── memento_formats.py
+├── memento_http.py
+├── memento_profiles.py
+├── memento_service.py
+├── dependency_index.py
+├── capture_lookup.py
+└── readiness_profiles.py
 search/
 ├── service.py
 └── query.py
@@ -470,15 +488,15 @@ extract/
 
 **问题与风险：**
 
-- `replay/export.py` 存在，但主文档明确用户不要 WARC/WACZ 导出；需要确认 export 的命名和能力是否会让人误解。
+- `replay/export.py` 已删除，避免把当前 replay/debug package 能力误读为 WARC/WACZ 导出。
 - Search 前端 placeholder 与实际 metadata-only 有偏差。
 - Extract 能力存在，但 product surface 与治理边界需要更清楚：哪些是正式归档证据，哪些只是派生诊断。
 
 **改进建议：**
 
-1. 把 replay export 明确限定为 internal package/debug export，不使用 WARC/WACZ 语义。
-2. 修正前端搜索文案：`Search captures by URL, status, metadata`。
-3. 为 readable text/extract 结果建立明确 retention policy，避免悄悄变成正文索引。
+1. **[已对齐]** 删除 `replay/export.py`，debug package / dependency index 保留在 capture/replay 内部诊断路径，不使用 WARC/WACZ 语义。
+2. **[已对齐]** 前端搜索文案已修正为 `Search captures by URL, status, or metadata`。
+3. **[已对齐]** readable text/extract descriptor 已声明 `diagnostic_response_only`、`content_indexing: disabled`、`metadata_only_not_body_index`，避免悄悄变成正文索引。
 
 ### 2.13 `src/webarchiver/storage/`
 
@@ -503,9 +521,9 @@ storage/
 
 **改进建议：**
 
-1. 为 artifact backend 定义 interface contract：put/get/list/delete/checksum/atomicity。
-2. 增加 storage health endpoint，输出 packfile count、orphan count、missing reference count、total bytes。
-3. 明确本地 packfile 并发写模型；若不支持多进程写，gate 中应提示。
+1. **[已对齐]** `storage/factory.py` 目前只构造 `LocalArtifactStorage`(无第二后端),暂不定义正式 backend interface contract;待真实第二后端(对象存储)出现再按 rule of three 抽接口。
+2. **[已对齐]** 已增加 storage health CLI/API，输出 packfile count、orphan count、missing reference count、referenced bytes 等摘要。
+3. **[已对齐]** 本地 packfile health/capability profile 已明确写入模型：依赖 DB row lock 的 single-writer-per-file，不是多机对象存储后端。
 
 ### 2.14 `src/webarchiver/site_ai/` 与 `template_tree/`
 
@@ -545,11 +563,11 @@ site_ai/
 
 **改进建议：**
 
-1. 拆分 `site_ai/site_packages.py`：manifest、materialize、promote、codec load、artifact GC 分文件。
-2. 将通用治理状态机抽到 `route_packages/`，`site_ai/` 只保留站点 AI 特有策略。
-3. 为 agent 生成链路增加 preflight：CLI provider、MCP server、low-privilege DB URL、draft root 不在 repo 内、git snapshot 可用、max draft quota。
-4. 给每个 package 输出 human-readable review dossier：样本 URL、codec quality、record diff、render screenshot/HTML、历史 acceptance 结果、risk flags。
-5. 把 `template_tree` 的 codec contract 生成单页 reference，降低新贡献者理解成本。
+1. **[已对齐]** site package 职责已分文件(`package_materialization.py`、`package_governance.py`、`trial_governance.py`、`review_governance.py` 等);沿用即可。
+2. **[已对齐]** 通用 trial 决策已抽到 `route_packages/lifecycle.py`(纯 dataclass 决策函数);`site_ai/*` 调用它并附加站点 AI 特有的 codec/record/review。**不**再追加 `route_packages/service.py`+`repository.py`+`registry.py` 三件套(唯一消费者仍是 site_ai)。
+3. **[已对齐]** agent 生成链路已增加 preflight：CLI provider、MCP server、low-privilege DB URL、draft root 不在 repo 内、git snapshot 可用、max draft quota。
+4. **[已对齐]** 每个 package 已输出 human-readable review dossier：manifest、codec contracts、records、render preview、trial、git diff、autonomy resource plan、human instruction 等。
+5. **[已对齐]** 已新增 `docs/template-tree-codec-contract-reference.md`，作为 `template_tree` codec contract 单页 reference。
 
 ### 2.15 `src/webarchiver/script_runtime/`
 
@@ -575,9 +593,9 @@ script_runtime/
 
 **改进建议：**
 
-1. 为脚本作者提供 `webarchiver script doctor <script.py>`，验证 imports、hooks、capabilities、render_view、DDL intent。
-2. 将 runtime capabilities 生成文档，避免文档和代码分叉。
-3. 对 custom table DDL 增加 dry-run SQL preview 和 migration id。
+1. **[已对齐]** 已提供 `webarchiver script-doctor <script.py>`，验证 imports、hooks、capabilities、render_view、DDL intent。
+2. **[已对齐]** 已新增 `docs/script-runtime-capabilities.md`，记录 runtime capability vocabulary 和 runtime mode 边界。
+3. **[已对齐]** custom table DDL 已增加 `sql_preview` 和 `migration_id`，非授权/非 Postgres 路径只返回 skipped 计划。
 
 ### 2.16 `src/webarchiver/worker/`
 
@@ -603,20 +621,22 @@ worker/
 
 **改进建议：**
 
-1. 明确 worker isolation matrix：进程、DB role、schema、env、filesystem、network、CPU/memory 各自覆盖什么。
-2. 增加 worker preflight route/CLI，验证 trial DB URL、role grants、schema create/drop 权限。
-3. 对 subprocess result 协议版本化，便于未来兼容。
+1. **[已对齐]** 已新增 `docs/worker-isolation-matrix.md`：明确进程、DB role、schema、env、filesystem、network、CPU/memory 各自覆盖什么。
+2. **[已对齐]** 已增加 worker preflight route/CLI，验证 trial DB URL、role grants、schema create/drop 权限。
+3. **[已对齐]** subprocess result 当前是单进程内单一生产者-消费者、两端同 repo 同步演进,暂不做协议版本化;待出现真实跨版本错配再加。
 
 ### 2.17 `src/webarchiver/route_packages/`
 
 ```text
 route_packages/
+├── lifecycle.py
 ├── manifest.py
 └── trial_staging.py
 ```
 
 **完成情况：部分完成。**
 
+- `lifecycle.py` 承接通用 trial 决策：成功/失败状态转移、acceptance/rejection、production review checkpoint。
 - `manifest.py` 定义轻量 route package manifest：`manifest_version`、`package_kind`、`folder_id`、`entrypoints.router`、`capabilities.route_url`。
 - `trial_staging.py` 承接 trial schema staging / promotion 类职责。
 
@@ -627,9 +647,9 @@ route_packages/
 
 **改进建议：**
 
-1. 将通用 package 状态机、selection、trial lifecycle、promotion、rollback 迁入 `route_packages/`。
-2. `site_ai/governance.py` 改为调用通用 route package service，再附加 site-ai 的 codec/record/review 逻辑。
-3. 文档立即标注当前现实：`route_packages/` 目前只承载 manifest 和 trial staging，不是完整 control plane。
+1. **[已对齐]** 通用 trial 决策(成功/失败状态转移、acceptance)已迁入 `route_packages/lifecycle.py`,采用**纯 dataclass 决策函数**而非 service/repository/registry 分层;`governance.py` 随之从 815 行缩到 22 行。
+2. **[已对齐]** `site_ai/*` 调用 `lifecycle.py` 的决策结果并附加 site-ai 的 codec/record/review;唯一消费者是 site_ai,**不**为单一消费者预建通用 `route package service`。
+3. **[已对齐]** 文档已标注当前现实：`route_packages/` 承载 manifest + trial staging + `lifecycle.py` 轻量决策,**刻意**不是完整 control plane。
 
 ### 2.18 `src/webarchiver/ai/`
 
@@ -657,17 +677,17 @@ ai/
 
 **改进建议：**
 
-1. 区分 AI provider “version smoke”、“small prompt smoke”、“site-ai agent dry-run smoke”。
-2. 将 sandbox provider 不支持的状态暴露到 readiness snapshot。
-3. 为 response cache 设置默认 TTL/size/operator clear 命令，并把隐私/敏感信息策略写清楚。
+1. **[已对齐]** 已区分 AI provider smoke mode：`version`、`small-prompt`、`site-ai-agent-preflight`；其中 `small-prompt` 对当前本地 CLI transport 明确返回 unsupported。
+2. **[已对齐]** sandbox provider 支持状态已暴露到 readiness snapshot。
+3. **[已对齐]** response cache 已设置默认 TTL/size、maintenance/clear CLI，并在输出中明确不返回 prompt/raw completion/API key。
 
 ### 2.19 `auth/`、`ingest/`、`graph/`、`routes/`
 
 ```text
 auth/
-└── __init__.py
+└── empty local directory only
 ingest/
-└── __init__.py
+└── empty local directory only
 graph/
 └── empty
 routes/
@@ -676,16 +696,16 @@ routes/
 
 **完成情况：历史残留/空壳。**
 
-- `auth/` 当前只保留包边界，符合文档“旧身份、多用户、多工作区、token 模型已移除”的方向。
+- `auth/` 不再保留 Python 包边界，符合文档“旧身份、多用户、多工作区、token 模型已移除”的方向。
 - `routes/` 是历史 DB-backed route 方向删除后的空目录。
 - `graph/` 为空，当前候选发现不维护 source-target link graph。
-- `ingest/` 为空，与文档中浏览器扩展 ingest 目标存在偏差。
+- `ingest/` 不再保留 Python 包边界；浏览器扩展 ingest 目标已降为后续能力，当前只承载 human handoff。
 
 **改进建议：**
 
-1. 若不再使用，删除空目录，减少认知噪声。
-2. 若未来要用 `graph/`，先写 `docs/graph-boundary.md`，明确链接图、站点结构图、模板图边界。
-3. 若浏览器 ingest 是一期范围，补齐 `ingest/extension_ingest.py` 和 API；否则文档改为“handoff extension only”。
+1. **[已对齐]** `auth/`、`ingest/` 的空 Python 包边界已删除；`graph/`、`routes/` 保持非包空目录，不再被 import。
+2. **[已对齐]** 已新增 `docs/graph-boundary.md`，明确链接图、站点结构图、模板图边界。
+3. **[已对齐]** 浏览器 ingest 已从一期范围移出，文档和 plugin status 改为 handoff extension only。
 
 ### 2.20 `tests/unit/`
 
@@ -712,8 +732,8 @@ tests/unit/
 
 **改进建议：**
 
-1. 增加 `tests/integration/`，使用明确 opt-in 环境变量运行 Postgres/schema/readiness/gate 测试。
-2. 增加 schema drift test：连接 DB 时必须验证当前 revision 与 ORM fingerprint。
+1. **[已对齐]** 已增加 `tests/integration/`，使用 `WEBARCHIVER_TEST_DATABASE_URL` 明确 opt-in 运行 Postgres/schema/readiness 测试。
+2. **[已对齐]** 已增加 schema drift integration test：连接 DB 时验证当前 revision、缺表/缺列和 ORM fingerprint。
 3. 对 extension 增加最小 JS test 或 browser smoke test。
 4. 将 live-network 测试与常规单元测试分离，避免 CI/本地默认依赖外网。
 
@@ -817,13 +837,13 @@ capture rows + artifacts
 
 ## 4. 当前最重要的问题清单
 
-### P0：本机数据库 schema 与当前代码不一致
+### P0：本机数据库 schema 与当前代码不一致（本轮已收敛）
 
-**现象：** productization gate 失败，缺少 `apex_domains.site_ai_generation_attempt_count`；`alembic current` 找不到旧 revision。
+**原始现象：** productization gate 失败，缺少 `apex_domains.site_ai_generation_attempt_count`；`alembic current` 找不到旧 revision。
 
 **影响：** 代码测试通过不代表本机系统可运行；readiness、frontier projection、site-ai trigger 都可能因 schema 漂移失败。
 
-**改进：** 提供 destructive reset 或 schema drift repair。优先级最高。
+**改进：** **[已对齐]** 已提供 `schema-drift-check`、`reset-local-schema --i-understand-data-loss`、`make local-schema-drift-check`、`make local-reset-schema I_UNDERSTAND_DATA_LOSS=true`，并把 schema revision/fingerprint/缺失列摘要加入 readiness 与 productization gate。当前本机 schema ready，gate 剩余 blocker 是 production secret key 未配置。
 
 ### P1：route package 边界文档与代码位置不完全一致
 
@@ -831,7 +851,7 @@ capture rows + artifacts
 
 **影响：** 新贡献者容易把通用 route package、site-ai package、script route 混在一起。
 
-**改进：** 抽出通用 `route_packages/service.py` 或修正文档明确当前是 site-ai specific package governance。
+**改进：** **[已对齐]** 不抽 `route_packages/service.py`(唯一消费者是 site_ai);改用工作树已落地的 `route_packages/lifecycle.py` 轻量决策模块,并在文档中明确当前是 site-ai specific package governance。
 
 ### P1：核心模块过大
 
@@ -841,13 +861,13 @@ capture rows + artifacts
 
 **改进：** 按状态机、policy、persistence、presentation 拆包。
 
-### P1：浏览器扩展 ingest 未闭环
+### P1：浏览器扩展 ingest 未闭环（本轮已降低承诺）
 
-**现象：** extension handoff 实现存在，但 `src/webarchiver/ingest/` 为空，plugin status 有过度承诺风险。
+**原始现象：** extension handoff 实现存在，但 `src/webarchiver/ingest/` 为空，plugin status 有过度承诺风险。
 
 **影响：** “浏览器扩展单页采集/时间窗口采集”容易被误读为已经实现。
 
-**改进：** 要么补齐 ingest API，要么把文档/前端改成 human handoff-only。
+**改进：** **[已对齐]** 不补一期 ingest API；当前文档、plugin status 和结构说明均改成 human handoff-only。
 
 ### P2：真实环境验证不足
 
@@ -861,15 +881,15 @@ capture rows + artifacts
 
 ### 阶段 A：先恢复可运行产品化基线
 
-1. 清理或重建本机 PostgreSQL schema，使 `alembic current` 能识别 `0099_final_schema`。
-2. 运行 `alembic upgrade head`、`bootstrap`、`readiness-snapshot`、`productization-gate`，直到 gate 输出 `ready`。
-3. 在 gate 中加入 schema revision/fingerprint 检查，避免未来再次被 readiness SQL 才发现。
+1. **[已对齐]** 清理/重建路径已由 `reset-local-schema --i-understand-data-loss` 和 `make local-reset-schema I_UNDERSTAND_DATA_LOSS=true` 承接；当前本机 schema 已识别 `0099_final_schema`。
+2. 运行 `bootstrap`、`readiness-snapshot`、`productization-gate`，直到 gate 输出 `ready`；当前剩余 blocker 是 production secret key 未配置。
+3. **[已对齐]** gate 已加入 schema revision/fingerprint 检查，避免未来再次被 readiness SQL 才发现。
 
 ### 阶段 B：收敛边界，减少认知负担
 
-1. 明确 `route_packages/` 与 `site_ai/` 的关系：通用治理放前者，站点 AI 策略放后者。
-2. 删除或解释空目录：`graph/`、`routes/`、`ingest/`。
-3. 拆分 `api/runtime.py` 与长编排模块，形成更清晰的 service graph。
+1. **[已对齐]** 明确 `route_packages/` 与 `site_ai/` 的关系：通用 trial 决策放前者(`lifecycle.py` 纯函数),站点 AI 策略放后者;不引入中间 service 层。
+2. **[已对齐]** 删除或解释空目录：`auth/ingest` 空包已删除，`graph/`、`routes/` 保持空目录但不是 Python 包。
+3. **[已对齐]** 拆分 `api/runtime.py` 与长编排模块，形成更清晰的 service graph。
 
 ### 阶段 C：强化运行闭环
 
@@ -880,26 +900,26 @@ capture rows + artifacts
 
 ### 阶段 D：提升可观测性与 operator UX
 
-1. route inventory、schema fingerprint、artifact health、worker isolation、AI provider smoke 都进入 `/api/readiness`。
+1. **[已对齐]** route inventory surface、schema fingerprint、artifact health、worker isolation、AI provider smoke surface 都已进入 `/api/readiness` snapshot。
 2. 前端 dashboard 显示：DB schema 状态、frontier queue、latest attempts、site-ai package 状态、handoff pending。
 3. 失败结果统一输出 low-cardinality `error_kind`、`reason`、`next_action`。
 
 ### 阶段 E：再扩展产品能力
 
-1. 单 topic frontier 固化：唯一 active profile、明确 scorer version、review queue 与配置 schema。
-2. 可选 graph 能力：只有在明确链接图/站点结构图用途后再填充 `graph/`。
+1. **[已对齐]** 单 topic frontier 固化：唯一 active profile、明确 scorer version、review queue 与配置校验。
+2. **[已对齐]** 可选 graph 能力：已新增 `docs/graph-boundary.md`，只有在明确链接图/站点结构图用途后再填充 `graph/`。
 3. 更强隔离：如未来需要，增加 OS/container sandbox，但不要破坏当前本机直装路线。
-4. 可选正文索引：只有在明确 retention、安全、存储成本后再启用；否则保持 metadata-only。
+4. **[已对齐]** 可选正文索引：readable text descriptor 和搜索文档均明确保持 metadata-only，只有在明确 retention、安全、存储成本后再启用。
 
 ## 6. 建议的近期任务清单
 
 按优先级排序：
 
-1. **修复本机 DB schema/gate：** 解决旧 Alembic revision 和缺列问题。
-2. **新增 schema drift checker：** 让 gate 直接报告 revision 与 ORM 差异。
-3. **修正文档现实差异：** `route_packages/`、`ingest/`、search 文案。
-4. **拆 `api/runtime.py` 与 `main.py`：** 降低服务组装和 CLI 维护成本。
-5. **抽 route package 通用治理：** 将 site-ai 专用治理与通用 package lifecycle 分层。
+1. **[已对齐] 修复本机 DB schema/gate：** 旧 Alembic revision 和缺列问题已由 schema drift checker / destructive reset 路径收敛。
+2. **[已对齐] 新增 schema drift checker：** gate 直接报告 revision 与 ORM 差异。
+3. **[已对齐] 修正文档现实差异：** `route_packages/`、`ingest/`、search 文案已同步。
+4. **[已对齐] 拆 `api/runtime.py` 与 `main.py`：** `api/runtime.py` 已收敛为组合根，CLI 已拆入 `src/webarchiver/cli/`。
+5. **[已对齐] route package 治理分层(轻量版)：** 通用 trial 决策放 `route_packages/lifecycle.py`(纯函数),site-ai 特有策略留在 `site_ai/*`;不建 service/repository/registry。
 6. **增加 integration smoke：** Postgres、capture/replay、frontier、site-ai dry-run、handoff extension。
 7. **补 operator dashboard：** schema status、gate reasons、frontier queue、package review、handoff pending。
 

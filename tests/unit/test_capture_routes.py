@@ -3,14 +3,23 @@ from unittest.mock import ANY, MagicMock, patch
 from fastapi.testclient import TestClient
 
 from webarchiver.api.app import create_app
-from webarchiver.api.routes_captures import capture_dependency_index, capture_manifest, execute_capture, export_capture_package, export_capture_revisit_candidate_profile, get_capture, list_captures, render_capture
+from webarchiver.api.routes_captures import (
+    capture_debug_package,
+    capture_dependency_index,
+    capture_manifest,
+    capture_revisit_candidate_profile_route,
+    execute_capture,
+    get_capture,
+    list_captures,
+    render_capture,
+)
 
 def test_revisit_candidate_profile_route_returns_compact_capture_profile() -> None:
     db = MagicMock()
     expected = {"profile": "capture-payload-reuse-candidate-profile-v1"}
 
     with patch("webarchiver.api.routes_captures.capture_revisit_candidate_profile", return_value=expected) as mock_profile:
-        result = export_capture_revisit_candidate_profile("get", 7, db=db)
+        result = capture_revisit_candidate_profile_route("get", 7, db=db)
 
     assert result == expected
     mock_profile.assert_called_once_with(db, capture_kind="get", capture_id=7, limit=5)
@@ -21,7 +30,7 @@ def test_revisit_candidate_profile_route_forwards_limit() -> None:
     expected = {"profile": "capture-payload-reuse-candidate-profile-v1"}
 
     with patch("webarchiver.api.routes_captures.capture_revisit_candidate_profile", return_value=expected) as mock_profile:
-        result = export_capture_revisit_candidate_profile("get", 7, limit=11, db=db)
+        result = capture_revisit_candidate_profile_route("get", 7, limit=11, db=db)
 
     assert result == expected
     mock_profile.assert_called_once_with(db, capture_kind="get", capture_id=7, limit=11)
@@ -35,7 +44,7 @@ def test_revisit_candidate_profile_route_returns_400_for_invalid_limit() -> None
         side_effect=ValueError("limit must be >= 1"),
     ):
         try:
-            export_capture_revisit_candidate_profile("get", 7, limit=0, db=db)
+            capture_revisit_candidate_profile_route("get", 7, limit=0, db=db)
         except Exception as exc:
             assert getattr(exc, "status_code") == 400
             assert getattr(exc, "detail") == "limit must be >= 1"
@@ -48,7 +57,7 @@ def test_revisit_candidate_profile_route_returns_404_when_capture_is_missing() -
 
     with patch("webarchiver.api.routes_captures.capture_revisit_candidate_profile", return_value=None):
         try:
-            export_capture_revisit_candidate_profile("get", 404, db=db)
+            capture_revisit_candidate_profile_route("get", 404, db=db)
         except Exception as exc:
             assert getattr(exc, "status_code") == 404
         else:
@@ -226,15 +235,19 @@ def test_capture_dependency_index_returns_replay_interpretation_without_full_exp
     mock_index.assert_called_once_with(db, capture_kind="get", capture_id=7)
 
 
-def test_export_capture_package_returns_manifest_package() -> None:
+def test_debug_capture_package_returns_internal_debug_package() -> None:
     db = MagicMock()
-    expected = {"package_kind": "capture_export", "manifest": {"capture": {"id": 7}}}
+    expected = {
+        "package_kind": "capture_debug_package",
+        "scope": "internal_debug_only",
+        "manifest": {"capture": {"id": 7}},
+    }
 
-    with patch("webarchiver.api.routes_captures.build_capture_export_package", return_value=expected) as mock_export:
-        result = export_capture_package("get", 7, db=db)
+    with patch("webarchiver.api.routes_captures.build_capture_debug_package", return_value=expected) as mock_package:
+        result = capture_debug_package("get", 7, db=db)
 
     assert result == expected
-    mock_export.assert_called_once_with(db, capture_kind="get", capture_id=7)
+    mock_package.assert_called_once_with(db, capture_kind="get", capture_id=7)
 
 
 def test_capture_manifest_returns_404_for_missing_capture() -> None:

@@ -110,19 +110,19 @@ def test_run_agent_generation_labels_claude_provider(monkeypatch, tmp_path) -> N
 
 
 def test_agent_run_root_defaults_outside_repo(monkeypatch, tmp_path) -> None:
-    from webarchiver.site_ai.service import _agent_run_root
+    from webarchiver.site_ai.agent_run_config import agent_run_root
 
     repo = tmp_path / "repo"
     repo.mkdir()
     monkeypatch.delenv("WEBARCHIVER_SITE_AI_RUN_ROOT", raising=False)
     monkeypatch.setenv("WEBARCHIVER_LLM_CLI_ROOT", str(repo))
 
-    assert Path(_agent_run_root()) == tmp_path / ".webarchiver-site-ai" / "runs"
+    assert Path(agent_run_root()) == tmp_path / ".webarchiver-site-ai" / "runs"
 
 
 def test_round_trip_sample_routing_rejects_outside_same_number_script(tmp_path) -> None:
-    from webarchiver.site_ai.service import _route_samples_to_codecs, _script_codec_names
-    from webarchiver.site_ai.site_packages import SitePackageError
+    from webarchiver.site_ai.errors import SitePackageError
+    from webarchiver.site_ai.round_trip_samples import route_samples_to_codecs, script_codec_names
 
     draft = tmp_path / "draft"
     outside = tmp_path / "outside"
@@ -136,10 +136,10 @@ def test_round_trip_sample_routing_rejects_outside_same_number_script(tmp_path) 
     outside_script.write_text("# not authored\n", encoding="utf-8")
     router = draft / "router.py"
     router.write_text(f"def route_url(url):\n    return {str(outside_script)!r}\n", encoding="utf-8")
-    script_codecs = _script_codec_names(scripts=[str(script)], codecs=[str(codec)])
+    script_codecs = script_codec_names(scripts=[str(script)], codecs=[str(codec)])
 
     with pytest.raises(SitePackageError, match="non-authored crawler"):
-        _route_samples_to_codecs(
+        route_samples_to_codecs(
             [{"url": "https://example.com/a", "html": "<main></main>"}],
             script_codecs=script_codecs,
             router_path=str(router),
@@ -150,21 +150,21 @@ def test_round_trip_sample_routing_rejects_outside_same_number_script(tmp_path) 
 def test_agent_repo_root_resolves_real_git_toplevel(monkeypatch, tmp_path) -> None:
     import subprocess
 
-    from webarchiver.site_ai.service import _agent_repo_root
+    from webarchiver.site_ai.agent_run_config import agent_repo_root
 
     repo = tmp_path / "repo"
     (repo / "src").mkdir(parents=True)
     subprocess.run(["git", "init", "-q", str(repo)], check=True)
     monkeypatch.setenv("WEBARCHIVER_LLM_CLI_ROOT", str(repo / "src"))
 
-    assert Path(_agent_repo_root()).resolve() == repo.resolve()
+    assert Path(agent_repo_root()).resolve() == repo.resolve()
 
 
 def test_agent_repo_root_falls_back_outside_git(monkeypatch, tmp_path) -> None:
-    from webarchiver.site_ai.service import _agent_repo_root
+    from webarchiver.site_ai.agent_run_config import agent_repo_root
 
     plain = tmp_path / "plain"
     plain.mkdir()
     monkeypatch.setenv("WEBARCHIVER_LLM_CLI_ROOT", str(plain))
 
-    assert _agent_repo_root() == str(plain)
+    assert agent_repo_root() == str(plain)

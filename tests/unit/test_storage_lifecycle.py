@@ -5,7 +5,12 @@ import hashlib
 from types import SimpleNamespace
 from unittest.mock import MagicMock
 
-from webarchiver.application.storage_lifecycle import audit_artifact_storage, cleanup_orphan_artifacts, repair_missing_artifact_storage_references
+from webarchiver.application.storage_lifecycle import (
+    audit_artifact_storage,
+    build_artifact_storage_health,
+    cleanup_orphan_artifacts,
+    repair_missing_artifact_storage_references,
+)
 from webarchiver.db.models import Artifact
 
 
@@ -134,6 +139,38 @@ def test_audit_artifact_storage_applies_prefix_and_output_limit() -> None:
     assert result["orphan_key_truncated"] is True
     assert result["orphan_keys"] == ["get-artifacts/orphan-a.html"]
     assert result["truncated"] is True
+
+
+def test_build_artifact_storage_health_reports_counts_without_payload_reads() -> None:
+    db = _db_with_artifact_rows(
+        get_rows=[
+            SimpleNamespace(
+                storage_path="get-artifacts/kept.html",
+                size_bytes=10,
+                is_deleted=False,
+            ),
+            SimpleNamespace(
+                storage_path="get-artifacts/missing.html",
+                size_bytes=20,
+                is_deleted=False,
+            ),
+        ],
+        post_rows=[],
+    )
+    storage = FakeStorage(["get-artifacts/kept.html", "get-artifacts/orphan.html"])
+
+    result = build_artifact_storage_health(db, storage=storage, prefix="get-artifacts/")
+
+    assert result["profile"] == "webarchiver-artifact-storage-health-v1"
+    assert result["status"] == "needs_attention"
+    assert result["active_artifact_count"] == 2
+    assert result["referenced_key_count"] == 2
+    assert result["stored_key_count"] == 2
+    assert result["orphan_count"] == 1
+    assert result["missing_reference_count"] == 1
+    assert result["referenced_bytes"] == 30
+    assert "local_packfile_writes_rely_on_database_row_locks" in result["limitations"]
+    assert "not_multi_host_object_storage" in result["limitations"]
 
 
 def test_repair_missing_artifact_storage_references_copies_verified_duplicate_payload() -> None:

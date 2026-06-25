@@ -6,7 +6,7 @@ from sqlalchemy.orm import Session
 
 from webarchiver.api.deps import db_session
 from webarchiver.api.runtime import archive_service
-from webarchiver.application.capture_manifest import build_capture_dependency_index, build_capture_export_package, build_capture_manifest, capture_revisit_candidate_profile
+from webarchiver.application.capture_manifest import build_capture_debug_package, build_capture_dependency_index, build_capture_manifest, capture_revisit_candidate_profile
 from webarchiver.db.models import CrawlerScript, GetCapture, PostCapture
 
 router = APIRouter(prefix="/api/captures", tags=["captures"])
@@ -125,16 +125,16 @@ def capture_dependency_index(capture_kind: str, capture_id: int, db: Session = D
     return dependency_index
 
 
-@router.get("/{capture_kind}/{capture_id}/export-package")
-def export_capture_package(capture_kind: str, capture_id: int, db: Session = Depends(db_session)) -> dict[str, object]:
-    package = build_capture_export_package(db, capture_kind=capture_kind, capture_id=capture_id)
+@router.get("/{capture_kind}/{capture_id}/debug-package")
+def capture_debug_package(capture_kind: str, capture_id: int, db: Session = Depends(db_session)) -> dict[str, object]:
+    package = build_capture_debug_package(db, capture_kind=capture_kind, capture_id=capture_id)
     if package is None:
         raise HTTPException(status_code=404, detail="capture not found")
     return package
 
 
 @router.get("/{capture_kind}/{capture_id}/revisit-candidate-profile")
-def export_capture_revisit_candidate_profile(
+def capture_revisit_candidate_profile_route(
     capture_kind: str,
     capture_id: int,
     limit: int = 5,

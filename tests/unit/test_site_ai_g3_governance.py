@@ -10,7 +10,8 @@ import pytest
 from sqlalchemy import create_engine
 from sqlalchemy.orm import sessionmaker
 
-from webarchiver.application.script_execution import ScriptExecutionResult, ScriptExecutionService, TrialBlockedResult, TrialExecutionError
+from webarchiver.application.script_execution import ScriptExecutionService
+from webarchiver.application.script_execution_types import ScriptExecutionResult, TrialBlockedResult, TrialExecutionError
 from webarchiver.db.enums import ScriptStatus
 from webarchiver.db.models import (
     ApexDomain,
@@ -32,17 +33,20 @@ from webarchiver.site_ai.contracts import (
     SemanticPolicyContract,
     SiteAiPackageManifest,
 )
-from webarchiver.site_ai.governance import (
+from webarchiver.site_ai.package_governance import (
     PRODUCTION_FINALIZE_THRESHOLD,
     approve_candidate_package,
-    record_human_instruction,
-    record_production_review_decision,
     reject_candidate_package,
 )
+from webarchiver.site_ai.review_governance import record_human_instruction, record_production_review_decision
+from webarchiver.site_ai.trial_governance import compact_failure_evidence
 from webarchiver.site_ai.records import PRODUCTION_STAGE, STAGING_STAGE
 from webarchiver.site_ai.production_review import run_due_production_review
 from webarchiver.site_ai.runtime_assertions import SiteAiAssertionError
-from webarchiver.site_ai.site_packages import SitePackageError, load_template_contract, materialize_site_package
+from webarchiver.site_ai.codec_loader import load_template_contract
+from webarchiver.site_ai.errors import SitePackageError
+from webarchiver.site_ai.execution import store_site_ai_result
+from webarchiver.site_ai.package_materialization import materialize_site_package
 from webarchiver.site_ai.template_tree.codec import to_codec_html
 from webarchiver.site_ai.template_tree.model import Hole, Template
 
@@ -110,7 +114,7 @@ def db():
 @pytest.fixture(autouse=True)
 def isolated_site_package_root(monkeypatch, tmp_path) -> None:
     scripts_root = tmp_path / "scripts_root"
-    monkeypatch.setattr("webarchiver.site_ai.site_packages.get_script_root", lambda: scripts_root)
+    monkeypatch.setattr("webarchiver.site_ai.package_paths.get_script_root", lambda: scripts_root)
     monkeypatch.setattr("webarchiver.site_ai.review_assets.get_script_root", lambda: scripts_root)
 
 
@@ -160,7 +164,7 @@ def test_generation_materializes_staging_package_without_production_route(db, tm
             "generated_spec": _generated_spec_payload(),
         }
     )
-    monkeypatch.setattr("webarchiver.site_ai.site_packages.get_script_root", lambda: tmp_path / "scripts_root")
+    monkeypatch.setattr("webarchiver.site_ai.package_paths.get_script_root", lambda: tmp_path / "scripts_root")
     service = SiteAiCrawlerGenerationService(
         agent_generation_fn=_agent_fn(workflow.create_and_optionally_trial(), tmp_path / "draft"),
         storage_factory=_artifact_storage_factory({artifact.storage_path: sample_html.encode("utf-8")}),
@@ -367,7 +371,7 @@ def test_generation_fails_when_materialize_round_trip_sample_does_not_match_code
             "generated_spec": _generated_spec_payload(),
         }
     )
-    monkeypatch.setattr("webarchiver.site_ai.site_packages.get_script_root", lambda: tmp_path / "scripts_root")
+    monkeypatch.setattr("webarchiver.site_ai.package_paths.get_script_root", lambda: tmp_path / "scripts_root")
     service = SiteAiCrawlerGenerationService(
         agent_generation_fn=_agent_fn(workflow.create_and_optionally_trial(), tmp_path / "draft"),
         storage_factory=_artifact_storage_factory({artifact.storage_path: sample_html.encode("utf-8")}),
@@ -391,7 +395,7 @@ def test_generation_refusal_records_refused_site_ai_package(db, tmp_path, monkey
             "refusal": {"reason": "low template repetition", "recommended_action": "keep_default_capture"},
         }
     )
-    monkeypatch.setattr("webarchiver.site_ai.site_packages.get_script_root", lambda: tmp_path / "scripts_root")
+    monkeypatch.setattr("webarchiver.site_ai.package_paths.get_script_root", lambda: tmp_path / "scripts_root")
     monkeypatch.setattr("webarchiver.site_ai.review_assets.get_script_root", lambda: tmp_path / "scripts_root")
     service = SiteAiCrawlerGenerationService(agent_generation_fn=_agent_fn(workflow.create_and_optionally_trial(), tmp_path / "draft"))
     signal = _generation_signal()
@@ -406,9 +410,9 @@ def test_generation_refusal_records_refused_site_ai_package(db, tmp_path, monkey
 
 
 def test_kadoa_record_key_fields_read_authored_codec_record_schema() -> None:
-    from webarchiver.site_ai.governance import _record_key_fields
+    from webarchiver.site_ai.historical_acceptance import record_key_fields
 
-    assert _record_key_fields({
+    assert record_key_fields({
         "record_schema": {
             "record_type": "product",
             "required_fields": ["source_url", "sku"],
@@ -418,7 +422,7 @@ def test_kadoa_record_key_fields_read_authored_codec_record_schema() -> None:
 
 
 def test_kadoa_uses_routed_candidate_codec_schema_not_package_scalar(db, tmp_path, monkeypatch) -> None:
-    from webarchiver.site_ai.governance import _assert_historical_acceptance
+    from webarchiver.site_ai.historical_acceptance import assert_historical_acceptance
 
     apex = ApexDomain(apex_hostname="example.com", status="active", route_script_id=0)
     old_script = CrawlerScript(script_path=str(tmp_path / "old" / "0.py"), status=ScriptStatus.ACTIVE, is_active=True)
@@ -493,7 +497,7 @@ def test_kadoa_uses_routed_candidate_codec_schema_not_package_scalar(db, tmp_pat
     db.commit()
     _patch_artifact_storage(monkeypatch, {artifact.storage_path: b"<main><h1>Title</h1><article>Body</article></main>"})
 
-    _assert_historical_acceptance(db, package=candidate)
+    assert_historical_acceptance(db, package=candidate)
 
 
 def test_generation_attempt_count_blocks_until_next_score_threshold(db) -> None:
@@ -902,7 +906,7 @@ def test_approve_candidate_allows_declared_schema_migration(db, tmp_path, monkey
     _patch_artifact_storage(monkeypatch, {
         artifact.storage_path: b"<main><h1>Title</h1><article>Body</article><aside>Short</aside></main>",
     })
-    monkeypatch.setattr("webarchiver.site_ai.site_packages.get_script_root", lambda: tmp_path / "site_packages_root")
+    monkeypatch.setattr("webarchiver.site_ai.package_paths.get_script_root", lambda: tmp_path / "site_packages_root")
 
     approved = approve_candidate_package(db, package_id=candidate.id, require_git_commit=False)
 
@@ -1012,8 +1016,8 @@ def test_approve_candidate_reextracts_historical_artifact_with_candidate_codec(d
             assert key == artifact.storage_path
             return b"<main><h1>Title</h1><article>Historical Body</article></main>"
 
-    monkeypatch.setattr("webarchiver.site_ai.governance.build_artifact_storage", lambda: Storage())
-    monkeypatch.setattr("webarchiver.site_ai.site_packages.get_script_root", lambda: tmp_path / "site_packages_root")
+    monkeypatch.setattr("webarchiver.site_ai.historical_acceptance.build_artifact_storage", lambda: Storage())
+    monkeypatch.setattr("webarchiver.site_ai.package_paths.get_script_root", lambda: tmp_path / "site_packages_root")
 
     approved = approve_candidate_package(db, package_id=candidate.id, require_git_commit=False)
 
@@ -1110,7 +1114,7 @@ def test_approve_candidate_scopes_historical_acceptance_to_superseded_crawler(db
     ])
     db.commit()
     _patch_artifact_storage(monkeypatch, {artifact.storage_path: b"<main><h1>Title</h1><article>Body</article></main>"})
-    monkeypatch.setattr("webarchiver.site_ai.site_packages.get_script_root", lambda: tmp_path / "site_packages_root")
+    monkeypatch.setattr("webarchiver.site_ai.package_paths.get_script_root", lambda: tmp_path / "site_packages_root")
 
     approved = approve_candidate_package(db, package_id=candidate.id, require_git_commit=False)
 
@@ -1197,7 +1201,7 @@ def test_approve_candidate_rejects_candidate_codec_drift_on_historical_artifact(
             assert key == artifact.storage_path
             return b"<main><h1>Title</h1><article>Historical Body</article></main>"
 
-    monkeypatch.setattr("webarchiver.site_ai.governance.build_artifact_storage", lambda: Storage())
+    monkeypatch.setattr("webarchiver.site_ai.historical_acceptance.build_artifact_storage", lambda: Storage())
 
     with pytest.raises(SiteAiAssertionError) as exc:
         approve_candidate_package(db, package_id=candidate.id, require_git_commit=False)
@@ -1353,7 +1357,7 @@ def test_rewrite_frozen_package_materializes_new_staging_candidate(db, tmp_path,
         "script_path": str(source),
         "generated_spec": _generated_spec_payload(decision="rewrite"),
     }
-    monkeypatch.setattr("webarchiver.site_ai.site_packages.get_script_root", lambda: tmp_path / "scripts_root")
+    monkeypatch.setattr("webarchiver.site_ai.package_paths.get_script_root", lambda: tmp_path / "scripts_root")
     service = SiteAiCrawlerGenerationService(
         agent_generation_fn=_agent_fn(workflow.create_and_optionally_trial(), tmp_path / "draft"),
         storage_factory=_artifact_storage_factory({artifact.storage_path: sample_html.encode("utf-8")}),
@@ -1461,7 +1465,6 @@ def test_codec_assert_requires_capture_artifact_even_with_script_payload(db, tmp
     package, script, _router_path, crawler_path = _create_site_ai_package(db, tmp_path)
     package.status = "approved" if stage == PRODUCTION_STAGE else "staging"
     db.flush()
-    service = ScriptExecutionService(production_review_runner=lambda _db, _package: None)
     url = "https://example.com/no-artifact"
     result = ScriptExecutionResult(
         script_path=str(crawler_path),
@@ -1476,7 +1479,7 @@ def test_codec_assert_requires_capture_artifact_even_with_script_payload(db, tmp
     )
 
     with pytest.raises(SiteAiAssertionError) as exc:
-        service._store_site_ai_result(
+        store_site_ai_result(
             db,
             url=url,
             package=package,
@@ -1500,10 +1503,6 @@ def test_platform_record_view_uses_capture_codec_extraction_over_script_payload(
     apex = db.query(ApexDomain).filter(ApexDomain.id == package.apex_domain_id).one()
     artifact = _add_html_capture_for_apex(db, apex, html, url=url, content_hash="script-lies")
     capture_id = db.query(GetCapture).filter(GetCapture.artifact_id == artifact.id).one().id
-    service = ScriptExecutionService(
-        production_review_runner=lambda _db, _package: None,
-        artifact_storage_factory=_artifact_storage_factory({artifact.storage_path: html.encode("utf-8")}),
-    )
     result = ScriptExecutionResult(
         script_path=str(crawler_path),
         capture_id=capture_id,
@@ -1523,7 +1522,7 @@ def test_platform_record_view_uses_capture_codec_extraction_over_script_payload(
         },
     )
 
-    records = service._store_site_ai_result(
+    records = store_site_ai_result(
         db,
         url=url,
         package=package,
@@ -1534,6 +1533,7 @@ def test_platform_record_view_uses_capture_codec_extraction_over_script_payload(
         route_name="0",
         script_id=script.id,
         script_path=str(crawler_path),
+        artifact_storage_factory=_artifact_storage_factory({artifact.storage_path: html.encode("utf-8")}),
     )
 
     row = db.query(SiteAiRecordView).filter(SiteAiRecordView.source_url == url).one()
@@ -1551,10 +1551,6 @@ def test_platform_rejects_script_multiple_record_rows_for_single_codec_record(db
     apex = db.query(ApexDomain).filter(ApexDomain.id == package.apex_domain_id).one()
     artifact = _add_html_capture_for_apex(db, apex, html, url=url, content_hash="script-many")
     capture_id = db.query(GetCapture).filter(GetCapture.artifact_id == artifact.id).one().id
-    service = ScriptExecutionService(
-        production_review_runner=lambda _db, _package: None,
-        artifact_storage_factory=_artifact_storage_factory({artifact.storage_path: html.encode("utf-8")}),
-    )
     result = ScriptExecutionResult(
         script_path=str(crawler_path),
         capture_id=capture_id,
@@ -1570,7 +1566,7 @@ def test_platform_rejects_script_multiple_record_rows_for_single_codec_record(db
     )
 
     with pytest.raises(SiteAiAssertionError) as exc:
-        service._store_site_ai_result(
+        store_site_ai_result(
             db,
             url=url,
             package=package,
@@ -1581,6 +1577,7 @@ def test_platform_rejects_script_multiple_record_rows_for_single_codec_record(db
             route_name="0",
             script_id=script.id,
             script_path=str(crawler_path),
+            artifact_storage_factory=_artifact_storage_factory({artifact.storage_path: html.encode("utf-8")}),
         )
 
     assert exc.value.failure_kind == "record_assert_fail"
@@ -1619,7 +1616,7 @@ def test_failure_evidence_is_temporary_and_cleared_after_rewrite(db, tmp_path, m
             "generated_spec": _generated_spec_payload(decision="rewrite"),
         }
     )
-    monkeypatch.setattr("webarchiver.site_ai.site_packages.get_script_root", lambda: tmp_path / "scripts_root")
+    monkeypatch.setattr("webarchiver.site_ai.package_paths.get_script_root", lambda: tmp_path / "scripts_root")
     rewrite_service = SiteAiCrawlerGenerationService(
         agent_generation_fn=_agent_fn(workflow.create_and_optionally_trial(), tmp_path / "draft"),
         storage_factory=_artifact_storage_factory({artifact.storage_path: sample_html.encode("utf-8")}),
@@ -1766,7 +1763,7 @@ def _patch_artifact_storage(monkeypatch, payloads: dict[str, bytes]) -> None:
         def get_bytes(self, key):
             return payloads[key]
 
-    monkeypatch.setattr("webarchiver.site_ai.governance.build_artifact_storage", lambda: Storage())
+    monkeypatch.setattr("webarchiver.site_ai.historical_acceptance.build_artifact_storage", lambda: Storage())
 
 
 def _create_site_ai_package(db, tmp_path: Path) -> tuple[SiteAiPackage, CrawlerScript, Path, Path]:

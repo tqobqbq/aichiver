@@ -82,14 +82,19 @@ make test    # env -u WEBARCHIVER_CODEX_PROVIDER_ID python3 -m pytest -q
 处理顺序：
 
 ```bash
-alembic current
+make local-schema-drift-check
 make local-migrate
-alembic current   # 应该显示 0099_final_schema (head)
+make local-schema-drift-check   # expected_revision 应该是 0099_final_schema，status 应该是 ready
 make local-readiness
 ```
 
-如果 `alembic current` 显示的是压缩前的旧 revision，
-当前仓库已经不再包含从该 revision 继续升级的历史链；本机环境优先重建库，保留数据时才考虑手工修正 schema 后再 `alembic stamp 0099_final_schema`。
+如果 drift check 显示的是压缩前的旧 revision，当前仓库已经不再包含从该 revision 继续升级的历史链。本机环境优先备份数据后重建库：
+
+```bash
+make local-reset-schema I_UNDERSTAND_DATA_LOSS=true BOOTSTRAP=true
+```
+
+保留数据时才考虑手工修正 schema 后再 `alembic stamp 0099_final_schema`。
 
 搜索现在是 metadata-only，不依赖内容正文搜索表或 search-vector 列；不需要运行搜索索引重建任务。
 
@@ -131,6 +136,8 @@ make ai-smoke    # 真实调一次，确认 token & quota 都可用
 | `make local-migrate` | 读取 `.env.local` 后执行 `alembic upgrade head` |
 | `make local-bootstrap` | 读取 `.env.local` 后跑 `webarchiver bootstrap`：初始化默认 codebook、scheduler 配置等 |
 | `make local-readiness` | 读取 `.env.local` 后输出本机 readiness snapshot（含 db、AI、storage 检查） |
+| `make local-schema-drift-check` | 读取 `.env.local` 后输出 Alembic revision、ORM fingerprint、缺表/缺列/缺索引摘要 |
+| `make local-reset-schema I_UNDERSTAND_DATA_LOSS=true BOOTSTRAP=true` | 显式确认后重建本机 schema，可选 bootstrap；会删除现有 WebArchiver 表数据 |
 | `make local-run-topic ARGS="--max-iterations 15 --max-seconds 240"` | 读取 `.env.local` 后运行三支柱集成入口 |
 | `make local-serve` | 本地 readiness 模式启动 API |
 

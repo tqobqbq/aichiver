@@ -40,7 +40,7 @@ def _env_positive_int(name: str) -> int | None:
 def _ai_response_cache_policy() -> dict[str, object]:
     enabled = _env_bool("WEBARCHIVER_AI_RESPONSE_CACHE_ENABLED", default=False)
     max_entries = _env_positive_int("WEBARCHIVER_AI_RESPONSE_CACHE_MAX_ENTRIES") or 256
-    ttl_seconds = _env_positive_int("WEBARCHIVER_AI_RESPONSE_CACHE_TTL_SECONDS")
+    ttl_seconds = _env_positive_int("WEBARCHIVER_AI_RESPONSE_CACHE_TTL_SECONDS") or 604_800
     backend = os.environ.get("WEBARCHIVER_AI_RESPONSE_CACHE_BACKEND", "memory").strip().lower() or "memory"
     if backend not in {"memory", "local_json"}:
         backend = "memory"
@@ -173,4 +173,34 @@ def ai_response_cache_maintenance_profile(
             "not_distributed_cache_invalidation",
             "not_cache_approval_workflow",
         ],
+    }
+
+
+def ai_response_cache_clear_profile(*, cache_dir: str | None = None) -> dict[str, object]:
+    policy = _ai_response_cache_policy()
+    effective_cache_dir = cache_dir if cache_dir is not None else str(policy.get("cache_dir") or "")
+    root = Path(str(effective_cache_dir).strip()) if str(effective_cache_dir or "").strip() else None
+    scanned_count = 0
+    deleted_count = 0
+    failed_count = 0
+    if root is not None and root.exists() and root.is_dir():
+        for path in sorted(root.glob("*.json")):
+            scanned_count += 1
+            try:
+                path.unlink()
+                deleted_count += 1
+            except OSError:
+                failed_count += 1
+    return {
+        "profile": "webarchiver-ai-provider-local-json-response-cache-clear-v1",
+        "backend": "local_json",
+        "cache_dir_configured": root is not None,
+        "cache_dir_hash_prefix": hashlib.sha256(str(root or "").encode("utf-8")).hexdigest()[:16] if root else None,
+        "scanned_entry_count": scanned_count,
+        "deleted_entry_count": deleted_count,
+        "failed_delete_count": failed_count,
+        "request_input_returned": False,
+        "prompt_text_returned": False,
+        "raw_completion_text_returned": False,
+        "api_key_returned": False,
     }

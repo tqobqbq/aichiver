@@ -1,0 +1,215 @@
+from __future__ import annotations
+
+from datetime import UTC, datetime
+from pathlib import Path
+
+from sqlalchemy.orm import Session
+
+from webarchiver.db.enums import ScriptStatus
+from webarchiver.db.models import ApexDomain, CrawlerScript, SiteAiPackage, SiteAiRecordView, SiteAiTrialRun
+from webarchiver.route_packages.lifecycle import (
+    PRODUCTION_PACKAGE_STATUSES,
+    REJECTABLE_PACKAGE_STATUSES,
+    approve_package,
+    freeze_package,
+    mark_package_rewrite_in_progress,
+    production_checkpoint_decision,
+    reject_package,
+    require_status,
+)
+from webarchiver.site_ai.gitops import snapshot_candidate_package
+from webarchiver.site_ai.historical_acceptance import assert_historical_acceptance
+from webarchiver.site_ai.records import STAGING_STAGE, clear_staging_records, promote_staging_records
+from webarchiver.site_ai.review_assets import append_review_event
+
+PRODUCTION_FINALIZE_THRESHOLD = 10
+
+
+def approve_candidate_package(
+    db: Session,
+    *,
+    package_id: int,
+    review_note: str | None = None,
+    require_git_commit: bool = True,
+) -> SiteAiPackage:
+    package = db.query(SiteAiPackage).filter(SiteAiPackage.id == package_id).one_or_none()
+    if package is None:
+        raise LookupError("site AI package not found")
+    require_status(package_id=package_id, status=package.status, expected={"candidate"}, action="approve")
+    if package.script_id is None:
+        raise ValueError("site_ai package has no script_id")
+    staging_count = (
+        db.query(SiteAiRecordView)
+        .filter(
+            SiteAiRecordView.site_package_id == package.id,
+            SiteAiRecordView.stage == STAGING_STAGE,
+            SiteAiRecordView.is_deleted.is_(False),
+        )
+        .count()
+    )
+    if staging_count <= 0:
+        raise ValueError("site_ai package has no staging record_view rows to promote")
+    from webarchiver.site_ai.package_promotion import promote_site_package_files
+
+    assert_historical_acceptance(db, package=package)
+    promote_site_package_files(db, package=package)
+    script = db.query(CrawlerScript).filter(CrawlerScript.id == package.script_id).one()
+    apex = db.query(ApexDomain).filter(ApexDomain.id == package.apex_domain_id).one()
+    promoted_count = promote_staging_records(db, package=package)
+    if promoted_count <= 0:
+        raise ValueError("site_ai package has no staging record_view rows to promote")
+    git_approval = snapshot_candidate_package(
+        package_path=package.package_path,
+        apex_hostname=package.apex_hostname,
+        package_id=package.id,
+    )
+    if require_git_commit and (not git_approval.get("managed") or not git_approval.get("commit")):
+        raise ValueError(f"site_ai package cannot be approved without a Git commit: {git_approval.get('reason') or git_approval.get('error') or 'commit_failed'}")
+    now = datetime.now(UTC)
+    (
+        db.query(SiteAiPackage)
+        .filter(
+            SiteAiPackage.apex_domain_id == package.apex_domain_id,
+            SiteAiPackage.status.in_(PRODUCTION_PACKAGE_STATUSES),
+            SiteAiPackage.id != package.id,
+        )
+        .update({"status": "frozen"}, synchronize_session=False)
+    )
+    approve_package(package, review_note=review_note, approved_git_commit=_git_commit(git_approval), reviewed_at=now)
+    script.reviewed_at = now
+    script.review_note = review_note
+    script.status = ScriptStatus.ACTIVE
+    script.is_active = True
+    apex.route_script_id = script.id
+    apex.status = "active"
+    db.flush()
+    return package
+
+
+def reject_candidate_package(db: Session, *, package_id: int, review_note: str | None = None) -> SiteAiPackage:
+    package = db.query(SiteAiPackage).filter(SiteAiPackage.id == package_id).one_or_none()
+    if package is None:
+        raise LookupError("site AI package not found")
+    require_status(package_id=package_id, status=package.status, expected=REJECTABLE_PACKAGE_STATUSES, action="be rejected")
+    clear_staging_records(db, package=package)
+    _drop_trial_schemas(db, package=package)
+    from webarchiver.site_ai.package_promotion import discard_review_package_files
+
+    discard_review_package_files(package=package)
+    reject_package(package, review_note=review_note)
+    apex = db.query(ApexDomain).filter(ApexDomain.id == package.apex_domain_id).one_or_none()
+    if apex is not None:
+        apex.status = "active"
+    db.flush()
+    return package
+
+
+def record_refused_generation(
+    db: Session,
+    *,
+    apex_domain_id: int,
+    apex_hostname: str,
+    package_dir: Path,
+    generated_spec: dict[str, object] | None,
+    refusal: dict[str, object],
+) -> SiteAiPackage:
+    change_plan = _refusal_change_plan(generated_spec, refusal)
+    package = SiteAiPackage(
+        apex_domain_id=apex_domain_id,
+        apex_hostname=apex_hostname,
+        script_id=None,
+        package_path=str(package_dir),
+        package_version="refused",
+        status="refused",
+        manifest_json={"status": "refused", "apex_hostname": apex_hostname},
+        contract_json=generated_spec or {},
+        change_plan_json=change_plan,
+        review_note=str(refusal.get("reason") or "LLM refused generation"),
+    )
+    db.add(package)
+    db.flush()
+    append_review_event(
+        package.package_path,
+        event="refuse_generation",
+        payload={"profile": "site-ai-refusal-v1", **package.change_plan_json},
+    )
+    return package
+
+
+def record_production_success(db: Session, *, package: SiteAiPackage) -> SiteAiPackage:
+    package.production_success_count = (package.production_success_count or 0) + 1
+    decision = production_checkpoint_decision(
+        package_status=package.status,
+        production_success_count=package.production_success_count,
+        threshold=PRODUCTION_FINALIZE_THRESHOLD,
+        checkpoint_action=(package.review_checkpoint_json or {}).get("action"),
+    )
+    if decision.should_open_review:
+        package.review_checkpoint_json = {
+            "profile": "site-ai-final-review-checkpoint-v1",
+            "threshold": PRODUCTION_FINALIZE_THRESHOLD,
+            "production_success_count": package.production_success_count,
+            "action": decision.action,
+            "raw_html_included": False,
+            "created_at": datetime.now(UTC).isoformat(),
+        }
+    db.flush()
+    return package
+
+
+def mark_package_rewrite_started(db: Session, *, package: SiteAiPackage, rewrite_package_id: int) -> SiteAiPackage:
+    evidence_cleared = mark_package_rewrite_in_progress(package, rewrite_package_id=rewrite_package_id)
+    append_review_event(
+        package.package_path,
+        event="rewrite_started",
+        payload={
+            "profile": "site-ai-rewrite-started-v1",
+            "rewrite_package_id": rewrite_package_id,
+            "failure_evidence_cleared": evidence_cleared,
+            "raw_html_included": False,
+        },
+    )
+    db.flush()
+    return package
+
+
+def _drop_trial_schemas(db: Session, *, package: SiteAiPackage) -> None:
+    bind = db.get_bind()
+    if bind is None or bind.dialect.name != "postgresql":
+        return
+    from webarchiver.route_packages.trial_staging import RoutePackageTrialStaging
+
+    staging = RoutePackageTrialStaging()
+    trials = db.query(SiteAiTrialRun).filter(SiteAiTrialRun.site_package_id == package.id).all()
+    for trial in trials:
+        staging.drop_schema(db, staging.schema_name(package.id, trial.id))
+
+
+def _refusal_change_plan(generated_spec: dict[str, object] | None, refusal: dict[str, object]) -> dict[str, object]:
+    if isinstance(generated_spec, dict) and isinstance(generated_spec.get("change_plan"), dict):
+        plan = dict(generated_spec["change_plan"])
+        plan.setdefault("recommended_action", refusal.get("recommended_action") or "keep_default_capture")
+        return plan
+    return {
+        "decision": "refuse_generation",
+        "reason": str(refusal.get("reason") or "LLM refused generation"),
+        "change_type": "refusal",
+        "recommended_action": refusal.get("recommended_action") or "keep_default_capture",
+        "render_impact": "No site AI renderer will be promoted.",
+        "rollback_plan": "Continue default capture.",
+    }
+
+
+def _git_commit(payload: dict[str, object]) -> str | None:
+    value = payload.get("approved_commit") or payload.get("commit")
+    return str(value) if isinstance(value, str) and value else None
+
+
+__all__ = [
+    "PRODUCTION_FINALIZE_THRESHOLD",
+    "approve_candidate_package",
+    "mark_package_rewrite_started",
+    "record_production_success",
+    "record_refused_generation",
+    "reject_candidate_package",
+]

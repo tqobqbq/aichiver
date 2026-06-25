@@ -136,9 +136,11 @@ def test_codec_tools_are_registered_without_old_template_aliases():
 
 
 def test_executor_dispatches_codec_tools(monkeypatch):
-    monkeypatch.setattr(tool_surface, "_apex_html_samples", lambda _context, _limit: _samples(2))
+    from webarchiver.site_ai import tool_codec
+
+    monkeypatch.setattr(tool_codec, "_apex_html_samples", lambda _context, _limit: _samples(2))
     monkeypatch.setattr(
-        tool_surface,
+        tool_codec,
         "_capture_html",
         lambda _context, _capture_id: _article(
             "Fresh New Title",

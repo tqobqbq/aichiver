@@ -9,6 +9,7 @@ from webarchiver.script_runtime.custom_tables import (
     CustomTableError,
     _authorize_ddl,
     ensure_custom_table,
+    preview_custom_table_ddl,
     write_custom_rows,
 )
 
@@ -32,6 +33,19 @@ def test_ensure_custom_table_skipped_on_non_postgres(db) -> None:
     assert result["reason"] == "postgresql_required"
     assert result["table"] == "my_table"
     assert result["columns"] == ["title", "score"]
+    assert result["migration_id"].startswith("custom-table:")
+    assert result["sql_preview"] == 'CREATE TABLE IF NOT EXISTS "my_table" (id BIGSERIAL PRIMARY KEY, "title" TEXT, "score" BIGINT)'
+
+
+def test_preview_custom_table_ddl_returns_stable_migration_plan() -> None:
+    first = preview_custom_table_ddl(name="records", columns=[("title", "text"), ("score", "int")])
+    second = preview_custom_table_ddl(name="records", columns=[("title", "text"), ("score", "int")])
+
+    assert first == second
+    assert first["profile"] == "site-ai-script-custom-table-ddl-plan-v1"
+    assert first["migration_id"].startswith("custom-table:")
+    assert first["hash"].startswith("sha256:")
+    assert first["sql_preview"] == 'CREATE TABLE IF NOT EXISTS "records" (id BIGSERIAL PRIMARY KEY, "title" TEXT, "score" BIGINT)'
 
 
 def test_write_custom_rows_skipped_on_non_postgres(db) -> None:

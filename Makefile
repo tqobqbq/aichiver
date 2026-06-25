@@ -1,4 +1,4 @@
-.PHONY: test productize migrate bootstrap provision-site-ai-role readiness ai-status ai-smoke gate secret local-db-status local-install local-migrate local-bootstrap local-provision-site-ai-role local-setup local-readiness local-print-config local-ai-status local-gate local-topic-summary local-run-topic local-frontier-worker local-serve archive-url replay-capture
+.PHONY: test test-integration productize migrate bootstrap provision-site-ai-role readiness ai-status ai-smoke gate secret local-db-status local-install local-migrate local-bootstrap local-provision-site-ai-role local-setup local-readiness local-schema-drift-check local-reset-schema local-print-config local-ai-status local-gate local-topic-summary local-run-topic local-serve archive-url replay-capture
 
 # Helper: source local .env.local before running a webarchiver subcommand.
 # Usage:  make archive-url URL='http://example.com'
@@ -7,6 +7,9 @@ LOCAL_ENV_SOURCE = set -a && [ -f .env.local ] && . ./.env.local; set +a;
 
 test:
 	env -u WEBARCHIVER_CODEX_PROVIDER_ID python3 -m pytest -q
+
+test-integration:
+	@$(LOCAL_ENV_SOURCE) env -u WEBARCHIVER_CODEX_PROVIDER_ID python3 -m pytest -q -m integration
 
 productize: test local-readiness local-gate
 
@@ -54,6 +57,13 @@ local-setup: local-db-status local-migrate local-bootstrap
 local-readiness:
 	@$(LOCAL_ENV_SOURCE) WEBARCHIVER_LOCAL_READINESS_MODE=true python3 -m webarchiver.main readiness-snapshot
 
+local-schema-drift-check:
+	@$(LOCAL_ENV_SOURCE) python3 -m webarchiver.main schema-drift-check
+
+local-reset-schema:
+	@if [ "$(I_UNDERSTAND_DATA_LOSS)" != "true" ]; then echo 'usage: make local-reset-schema I_UNDERSTAND_DATA_LOSS=true [BOOTSTRAP=true]'; exit 2; fi
+	@$(LOCAL_ENV_SOURCE) python3 -m webarchiver.main reset-local-schema --i-understand-data-loss $(if $(BOOTSTRAP),--bootstrap,)
+
 local-print-config:
 	@$(LOCAL_ENV_SOURCE) python3 -m webarchiver.main print-config
 
@@ -68,9 +78,6 @@ local-topic-summary:
 
 local-run-topic:
 	@$(LOCAL_ENV_SOURCE) python3 -m webarchiver.main run-topic $(ARGS)
-
-local-frontier-worker:
-	@$(LOCAL_ENV_SOURCE) python3 -m webarchiver.main frontier-worker-daemon --worker-id "$${WEBARCHIVER_FRONTIER_WORKER_ID:-worker-local-0}" --shard-id "$${WEBARCHIVER_FRONTIER_WORKER_SHARD_ID:-0}" $(ARGS)
 
 local-serve:
 	@$(LOCAL_ENV_SOURCE) WEBARCHIVER_LOCAL_READINESS_MODE=true python3 -m webarchiver.main serve

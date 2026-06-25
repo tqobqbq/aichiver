@@ -5,7 +5,9 @@ import sys
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, patch
 
-from webarchiver.main import build_parser, main, run_background_maintenance_daemon
+from webarchiver.cli.background import run_background_maintenance_daemon
+from webarchiver.cli.parser import build_parser
+from webarchiver.main import main
 from webarchiver.settings import Settings
 
 
@@ -25,12 +27,33 @@ def test_parser_includes_ai_provider_status_command() -> None:
     assert args.command == "ai-provider-status"
 
 
+def test_parser_includes_validate_config_command() -> None:
+    parser = build_parser()
+
+    args = parser.parse_args(["validate-config"])
+
+    assert args.command == "validate-config"
+
+
+def test_parser_includes_route_inventory_command() -> None:
+    parser = build_parser()
+
+    args = parser.parse_args(["route-inventory", "--output", "docs/api-route-inventory.md"])
+
+    assert args.command == "route-inventory"
+    assert args.output == "docs/api-route-inventory.md"
+
+
 def test_parser_includes_ai_provider_smoke_command() -> None:
     parser = build_parser()
 
     args = parser.parse_args(["ai-provider-smoke"])
 
     assert args.command == "ai-provider-smoke"
+    assert args.mode == "version"
+
+    args = parser.parse_args(["ai-provider-smoke", "--mode", "small-prompt"])
+    assert args.mode == "small-prompt"
 
 
 def test_parser_includes_ai_response_cache_maintenance_command() -> None:
@@ -59,6 +82,23 @@ def test_parser_includes_ai_response_cache_maintenance_command() -> None:
     assert args.apply is True
 
 
+def test_parser_includes_ai_response_cache_clear_command() -> None:
+    parser = build_parser()
+
+    args = parser.parse_args(
+        [
+            "ai-response-cache-clear",
+            "--cache-dir",
+            "/tmp/cache",
+            "--i-understand-cache-loss",
+        ]
+    )
+
+    assert args.command == "ai-response-cache-clear"
+    assert args.cache_dir == "/tmp/cache"
+    assert args.i_understand_cache_loss is True
+
+
 
 
 
@@ -69,6 +109,24 @@ def test_parser_includes_productization_gate_command() -> None:
     args = parser.parse_args(["productization-gate"])
 
     assert args.command == "productization-gate"
+
+
+def test_parser_includes_schema_drift_check_command() -> None:
+    parser = build_parser()
+
+    args = parser.parse_args(["schema-drift-check"])
+
+    assert args.command == "schema-drift-check"
+
+
+def test_parser_includes_reset_local_schema_command() -> None:
+    parser = build_parser()
+
+    args = parser.parse_args(["reset-local-schema", "--i-understand-data-loss", "--bootstrap"])
+
+    assert args.command == "reset-local-schema"
+    assert args.i_understand_data_loss is True
+    assert args.bootstrap is True
 
 
 def test_parser_includes_generate_secret_key_command() -> None:
@@ -124,6 +182,15 @@ def test_parser_includes_codec_hot_path_profile_command() -> None:
     assert args.verify_round_trip is True
 
 
+def test_parser_includes_script_doctor_command() -> None:
+    parser = build_parser()
+
+    args = parser.parse_args(["script-doctor", "/tmp/script.py"])
+
+    assert args.command == "script-doctor"
+    assert args.script_path == "/tmp/script.py"
+
+
 def test_parser_includes_storage_audit_command() -> None:
     parser = build_parser()
 
@@ -134,6 +201,32 @@ def test_parser_includes_storage_audit_command() -> None:
     assert args.limit == 5
     assert args.delete is False
     assert args.min_age_seconds == 0
+
+
+def test_parser_includes_storage_health_command() -> None:
+    parser = build_parser()
+
+    args = parser.parse_args(["storage-health", "--prefix", "get-artifacts/"])
+
+    assert args.command == "storage-health"
+    assert args.prefix == "get-artifacts/"
+
+
+def test_parser_includes_worker_preflight_command() -> None:
+    parser = build_parser()
+
+    args = parser.parse_args(["worker-preflight", "--check-db"])
+
+    assert args.command == "worker-preflight"
+    assert args.check_db is True
+
+
+def test_parser_includes_site_ai_agent_preflight_command() -> None:
+    parser = build_parser()
+
+    args = parser.parse_args(["site-ai-agent-preflight"])
+
+    assert args.command == "site-ai-agent-preflight"
 
 
 
@@ -298,7 +391,7 @@ def test_main_ai_provider_status_prints_sanitized_provider_status(capsys) -> Non
     }
 
     with patch.object(sys, "argv", ["webarchiver", "ai-provider-status"]), patch(
-        "webarchiver.main.build_ai_provider_status",
+        "webarchiver.cli.operator_commands.build_ai_provider_status",
         return_value=provider_status,
     ) as build_status:
         main()
@@ -324,9 +417,9 @@ def test_main_readiness_snapshot_prints_payload_and_closes_session(capsys) -> No
     }
 
     with patch.object(sys, "argv", ["webarchiver", "readiness-snapshot"]), patch(
-        "webarchiver.main.SessionLocal",
+        "webarchiver.cli.operator_commands.SessionLocal",
         session_factory,
-    ), patch("webarchiver.main.build_readiness_snapshot", return_value=payload) as build_snapshot:
+    ), patch("webarchiver.cli.operator_commands.build_readiness_snapshot", return_value=payload) as build_snapshot:
         main()
 
     session_factory.assert_called_once_with()
@@ -340,10 +433,10 @@ def test_main_readiness_snapshot_prints_structured_error_and_closes_session(caps
     leaked_key = "sk-" + ("a" * 24)
 
     with patch.object(sys, "argv", ["webarchiver", "readiness-snapshot"]), patch(
-        "webarchiver.main.SessionLocal",
+        "webarchiver.cli.operator_commands.SessionLocal",
         session_factory,
     ), patch(
-        "webarchiver.main.build_readiness_snapshot",
+        "webarchiver.cli.operator_commands.build_readiness_snapshot",
         side_effect=RuntimeError(f"database unavailable for {leaked_key}"),
     ) as build_snapshot:
         try:
@@ -366,37 +459,153 @@ def test_main_readiness_snapshot_prints_structured_error_and_closes_session(caps
     assert leaked_key not in str(payload)
 
 
+def test_main_validate_config_prints_payload(capsys) -> None:
+    payload = {"status": "valid", "errors": []}
+
+    with patch.object(sys, "argv", ["webarchiver", "validate-config"]), patch(
+        "webarchiver.cli.operator_commands.validate_config",
+        return_value=payload,
+    ) as validate:
+        main()
+
+    validate.assert_called_once()
+    assert json.loads(capsys.readouterr().out) == payload
+
+
+def test_main_validate_config_exits_nonzero_on_invalid_config(capsys) -> None:
+    payload = {"status": "invalid", "errors": [{"message": "bad"}]}
+
+    with patch.object(sys, "argv", ["webarchiver", "validate-config"]), patch(
+        "webarchiver.cli.operator_commands.validate_config",
+        return_value=payload,
+    ):
+        try:
+            main()
+        except SystemExit as exc:
+            assert exc.code == 1
+        else:
+            raise AssertionError("expected SystemExit")
+
+    assert json.loads(capsys.readouterr().out) == payload
+
+
+def test_main_route_inventory_prints_routes(capsys) -> None:
+    routes = [{"path": "/api/readiness", "methods": ["GET"]}]
+
+    with patch.object(sys, "argv", ["webarchiver", "route-inventory"]), patch(
+        "webarchiver.cli.operator_commands.build_route_inventory",
+        return_value=routes,
+    ) as inventory:
+        main()
+
+    inventory.assert_called_once()
+    assert json.loads(capsys.readouterr().out) == {"routes": routes}
+
+
+def test_main_route_inventory_writes_markdown(capsys) -> None:
+    payload = {"status": "written", "path": "docs/api-route-inventory.md", "route_count": 3}
+
+    with patch.object(
+        sys,
+        "argv",
+        ["webarchiver", "route-inventory", "--output", "docs/api-route-inventory.md"],
+    ), patch("webarchiver.cli.operator_commands.write_route_inventory_markdown", return_value=payload) as writer:
+        main()
+
+    writer.assert_called_once()
+    assert json.loads(capsys.readouterr().out) == payload
+
+
+def test_main_schema_drift_check_prints_status_and_closes_session(capsys) -> None:
+    db = MagicMock()
+    db.get_bind.return_value = object()
+    session_factory = MagicMock(return_value=db)
+    payload = {"status": "ready", "expected_revision": "0099_final_schema"}
+
+    with patch.object(sys, "argv", ["webarchiver", "schema-drift-check"]), patch(
+        "webarchiver.cli.operator_commands.SessionLocal",
+        session_factory,
+    ), patch("webarchiver.cli.operator_commands.build_schema_status", return_value=payload) as build_status:
+        main()
+
+    session_factory.assert_called_once_with()
+    build_status.assert_called_once_with(db.get_bind.return_value)
+    db.close.assert_called_once_with()
+    assert json.loads(capsys.readouterr().out) == payload
+
+
+def test_main_reset_local_schema_requires_confirmation(capsys) -> None:
+    with patch.object(sys, "argv", ["webarchiver", "reset-local-schema"]):
+        try:
+            main()
+        except SystemExit as exc:
+            assert exc.code == 2
+        else:
+            raise AssertionError("expected SystemExit")
+
+    payload = json.loads(capsys.readouterr().out)
+    assert payload["error_kind"] == "ConfirmationRequired"
+
+
+def test_main_reset_local_schema_runs_reset_and_optional_bootstrap(capsys) -> None:
+    reset_db = MagicMock()
+    reset_db.get_bind.return_value = object()
+    bootstrap_db = MagicMock()
+    session_factory = MagicMock(side_effect=[reset_db, bootstrap_db])
+    schema_payload = {"status": "ready"}
+
+    with patch.object(
+        sys,
+        "argv",
+        ["webarchiver", "reset-local-schema", "--i-understand-data-loss", "--bootstrap"],
+    ), patch("webarchiver.cli.operator_commands.SessionLocal", session_factory), patch(
+        "webarchiver.cli.operator_commands.reset_schema",
+        return_value=schema_payload,
+    ) as reset, patch("webarchiver.main.archive_service") as archive_service:
+        archive_service.bootstrap.return_value = {"seed_script_count": 4}
+        main()
+
+    reset.assert_called_once_with(reset_db.get_bind.return_value)
+    archive_service.bootstrap.assert_called_once_with(bootstrap_db)
+    reset_db.close.assert_called_once_with()
+    bootstrap_db.close.assert_called_once_with()
+    assert json.loads(capsys.readouterr().out) == {
+        "schema": schema_payload,
+        "bootstrap": {"seed_script_count": 4},
+    }
+
+
 def test_main_ai_provider_smoke_prints_sanitized_smoke_result(capsys) -> None:
     smoke_result = {
         "status": "ok",
-        "stage": "summarize_page",
+        "stage": "version",
         "provider": "claude",
         "model": "gpt-5.5",
         "summary_present": True,
     }
 
     with patch.object(sys, "argv", ["webarchiver", "ai-provider-smoke"]), patch(
-        "webarchiver.main.build_ai_provider_smoke",
+        "webarchiver.cli.operator_commands.build_ai_provider_smoke",
         return_value=smoke_result,
     ) as build_smoke:
         main()
 
-    build_smoke.assert_called_once_with()
+    build_smoke.assert_called_once_with(mode="version")
     output = capsys.readouterr().out
-    assert '"stage": "summarize_page"' in output
+    assert '"stage": "version"' in output
     assert "api_key" not in output
 
 
 def test_main_ai_provider_smoke_exits_nonzero_on_error(capsys) -> None:
     smoke_result = {
         "status": "error",
-        "stage": "summarize_page",
+        "stage": "version",
         "error_kind": "LLMProviderError",
         "message": "model request failed: PermissionDeniedError status_code=403 code=insufficient_quota",
     }
 
     with patch.object(sys, "argv", ["webarchiver", "ai-provider-smoke"]), patch(
-        "webarchiver.main.build_ai_provider_smoke",
+        "webarchiver.cli.operator_commands.build_ai_provider_smoke",
         return_value=smoke_result,
     ) as build_smoke:
         try:
@@ -406,7 +615,7 @@ def test_main_ai_provider_smoke_exits_nonzero_on_error(capsys) -> None:
         else:
             raise AssertionError("expected SystemExit")
 
-    build_smoke.assert_called_once_with()
+    build_smoke.assert_called_once_with(mode="version")
     output = capsys.readouterr().out
     assert '"status": "error"' in output
     assert "insufficient_quota" in output
@@ -417,14 +626,15 @@ def test_main_productization_gate_prints_gate_and_exits_zero_when_ready(capsys) 
         "status": "ready",
         "checks": {
             "ai_provider_configured": True,
-            "ai_provider_live_smoke": True,
+            "ai_provider_version_smoke": True,
+            "schema_ready": True,
             "readiness_snapshot_ready": True,
         },
         "reasons": ["Productization gate checks are ready"],
     }
 
     with patch.object(sys, "argv", ["webarchiver", "productization-gate"]), patch(
-        "webarchiver.main.build_productization_gate",
+        "webarchiver.cli.operator_commands.build_productization_gate",
         return_value=gate,
     ) as build_gate:
         main()
@@ -456,7 +666,7 @@ def test_main_ai_response_cache_maintenance_prints_profile(capsys) -> None:
             "--apply",
         ],
     ), patch(
-        "webarchiver.main.ai_response_cache_maintenance_profile",
+        "webarchiver.cli.operator_commands.ai_response_cache_maintenance_profile",
         return_value=expected,
     ) as maintenance:
         main()
@@ -471,19 +681,59 @@ def test_main_ai_response_cache_maintenance_prints_profile(capsys) -> None:
     assert json.loads(capsys.readouterr().out) == expected
 
 
+def test_main_ai_response_cache_clear_requires_confirmation(capsys) -> None:
+    with patch.object(sys, "argv", ["webarchiver", "ai-response-cache-clear"]):
+        try:
+            main()
+        except SystemExit as exc:
+            assert exc.code == 2
+        else:
+            raise AssertionError("expected SystemExit")
+
+    payload = json.loads(capsys.readouterr().out)
+    assert payload["error_kind"] == "ConfirmationRequired"
+
+
+def test_main_ai_response_cache_clear_prints_profile(capsys) -> None:
+    expected = {
+        "profile": "webarchiver-ai-provider-local-json-response-cache-clear-v1",
+        "deleted_entry_count": 2,
+    }
+
+    with patch.object(
+        sys,
+        "argv",
+        [
+            "webarchiver",
+            "ai-response-cache-clear",
+            "--cache-dir",
+            "/tmp/cache",
+            "--i-understand-cache-loss",
+        ],
+    ), patch(
+        "webarchiver.cli.operator_commands.ai_response_cache_clear_profile",
+        return_value=expected,
+    ) as clear:
+        main()
+
+    clear.assert_called_once_with(cache_dir="/tmp/cache")
+    assert json.loads(capsys.readouterr().out) == expected
+
+
 def test_main_productization_gate_exits_nonzero_when_gate_not_ready(capsys) -> None:
     gate = {
         "status": "not_ready",
         "checks": {
             "ai_provider_configured": True,
-            "ai_provider_live_smoke": False,
+            "ai_provider_version_smoke": False,
+            "schema_ready": True,
             "readiness_snapshot_ready": True,
         },
-        "reasons": ["AI provider live smoke failed"],
+        "reasons": ["AI provider version smoke failed"],
     }
 
     with patch.object(sys, "argv", ["webarchiver", "productization-gate"]), patch(
-        "webarchiver.main.build_productization_gate",
+        "webarchiver.cli.operator_commands.build_productization_gate",
         return_value=gate,
     ) as build_gate:
         try:
@@ -500,7 +750,7 @@ def test_main_productization_gate_exits_nonzero_when_gate_not_ready(capsys) -> N
 
 
 def test_generate_secret_key_returns_urlsafe_secret() -> None:
-    from webarchiver.main import generate_secret_key
+    from webarchiver.cli.gate import generate_secret_key
 
     secret = generate_secret_key()
 
@@ -510,8 +760,8 @@ def test_generate_secret_key_returns_urlsafe_secret() -> None:
     assert secret not in {"change-me-in-production", "replace-with-at-least-32-random-characters"}
 
 
-def test_build_productization_gate_requires_configured_provider_and_live_smoke() -> None:
-    from webarchiver.main import build_productization_gate
+def test_build_productization_gate_requires_configured_provider_and_version_smoke() -> None:
+    from webarchiver.cli.gate import build_productization_gate
 
     provider_status = {
         "status": "configured",
@@ -520,8 +770,8 @@ def test_build_productization_gate_requires_configured_provider_and_live_smoke()
         "api_key_source": "codex_auth_json",
     }
     smoke = {
-        "status": "summarized",
-        "stage": "summarize_page",
+        "status": "ok",
+        "stage": "version",
         "summary_present": True,
         "provider_status": provider_status,
     }
@@ -532,10 +782,12 @@ def test_build_productization_gate_requires_configured_provider_and_live_smoke()
             "reasons": ["ready"],
         }
     }
+    schema = {"status": "ready"}
 
     gate = build_productization_gate(
         provider_status_fn=MagicMock(return_value=provider_status),
         smoke_fn=MagicMock(return_value=smoke),
+        schema_status_fn=MagicMock(return_value=schema),
         readiness_snapshot_fn=MagicMock(return_value=readiness),
     )
 
@@ -543,18 +795,20 @@ def test_build_productization_gate_requires_configured_provider_and_live_smoke()
         "status": "ready",
         "checks": {
             "ai_provider_configured": True,
-            "ai_provider_live_smoke": True,
+            "ai_provider_version_smoke": True,
+            "schema_ready": True,
             "readiness_snapshot_ready": True,
         },
         "reasons": ["Productization gate checks are ready"],
         "ai_provider": provider_status,
         "ai_provider_smoke": smoke,
+        "schema": schema,
         "readiness": readiness,
     }
 
 
-def test_build_productization_gate_reports_live_smoke_failure_without_leaking_secrets() -> None:
-    from webarchiver.main import build_productization_gate
+def test_build_productization_gate_reports_version_smoke_failure_without_leaking_secrets() -> None:
+    from webarchiver.cli.gate import build_productization_gate
 
     provider_status = {
         "status": "configured",
@@ -564,7 +818,7 @@ def test_build_productization_gate_reports_live_smoke_failure_without_leaking_se
     }
     smoke = {
         "status": "error",
-        "stage": "summarize_page",
+        "stage": "version",
         "error_kind": "LLMProviderError",
         "message": "model request failed: PermissionDeniedError status_code=403 code=insufficient_quota",
         "api_key": "must-not-leak",
@@ -577,29 +831,32 @@ def test_build_productization_gate_reports_live_smoke_failure_without_leaking_se
             "reasons": ["ready"],
         }
     }
+    schema = {"status": "ready"}
 
     gate = build_productization_gate(
         provider_status_fn=MagicMock(return_value=provider_status),
         smoke_fn=MagicMock(return_value=smoke),
+        schema_status_fn=MagicMock(return_value=schema),
         readiness_snapshot_fn=MagicMock(return_value=readiness),
     )
 
     assert gate["status"] == "not_ready"
     assert gate["checks"] == {
         "ai_provider_configured": True,
-        "ai_provider_live_smoke": False,
+        "ai_provider_version_smoke": False,
+        "schema_ready": True,
         "readiness_snapshot_ready": True,
     }
-    assert gate["reasons"] == ["AI provider live smoke failed"]
+    assert gate["reasons"] == ["AI provider version smoke failed"]
     assert "must-not-leak" not in str(gate)
     assert "api_key_configured" in str(gate)
 
 
 def test_build_productization_gate_requires_ready_readiness_snapshot() -> None:
-    from webarchiver.main import build_productization_gate
+    from webarchiver.cli.gate import build_productization_gate
 
     provider_status = {"status": "configured", "api_key_configured": True}
-    smoke = {"status": "summarized", "summary_present": True}
+    smoke = {"status": "ok", "stage": "version", "summary_present": True}
     readiness = {
         "readiness_summary": {
             "status": "not_ready",
@@ -607,36 +864,71 @@ def test_build_productization_gate_requires_ready_readiness_snapshot() -> None:
             "reasons": ["production secret key is not configured"],
         }
     }
+    schema = {"status": "ready"}
 
     gate = build_productization_gate(
         provider_status_fn=MagicMock(return_value=provider_status),
         smoke_fn=MagicMock(return_value=smoke),
+        schema_status_fn=MagicMock(return_value=schema),
         readiness_snapshot_fn=MagicMock(return_value=readiness),
     )
 
     assert gate["status"] == "not_ready"
     assert gate["checks"] == {
         "ai_provider_configured": True,
-        "ai_provider_live_smoke": True,
+        "ai_provider_version_smoke": True,
+        "schema_ready": True,
         "readiness_snapshot_ready": False,
     }
     assert gate["reasons"] == ["Readiness snapshot is not ready"]
     assert gate["readiness"] == readiness
 
 
-def test_build_productization_gate_returns_structured_readiness_error() -> None:
-    from webarchiver.main import build_productization_gate
+def test_build_productization_gate_reports_schema_drift_before_readiness_details() -> None:
+    from webarchiver.cli.gate import build_productization_gate
+
+    schema = {
+        "status": "not_ready",
+        "expected_revision": "0099_final_schema",
+        "current_revision": "0099_add_capture_search_document_search_vector",
+        "missing_columns": {"apex_domains": ["site_ai_generation_attempt_count"]},
+    }
+    readiness = {
+        "readiness_summary": {
+            "status": "not_ready",
+            "checks": {"db_schema_ready": False},
+            "reasons": ["database schema is not current"],
+        }
+    }
 
     gate = build_productization_gate(
         provider_status_fn=MagicMock(return_value={"status": "configured", "api_key_configured": True}),
-        smoke_fn=MagicMock(return_value={"status": "summarized", "summary_present": True}),
+        smoke_fn=MagicMock(return_value={"status": "ok", "stage": "version", "summary_present": True}),
+        schema_status_fn=MagicMock(return_value=schema),
+        readiness_snapshot_fn=MagicMock(return_value=readiness),
+    )
+
+    assert gate["status"] == "not_ready"
+    assert gate["checks"]["schema_ready"] is False
+    assert "Database schema is not current" in gate["reasons"]
+    assert gate["schema"] == schema
+
+
+def test_build_productization_gate_returns_structured_readiness_error() -> None:
+    from webarchiver.cli.gate import build_productization_gate
+
+    gate = build_productization_gate(
+        provider_status_fn=MagicMock(return_value={"status": "configured", "api_key_configured": True}),
+        smoke_fn=MagicMock(return_value={"status": "ok", "stage": "version", "summary_present": True}),
+        schema_status_fn=MagicMock(return_value={"status": "ready"}),
         readiness_snapshot_fn=MagicMock(side_effect=RuntimeError("database unavailable for sk-" + ("a" * 24))),
     )
 
     assert gate["status"] == "not_ready"
     assert gate["checks"] == {
         "ai_provider_configured": True,
-        "ai_provider_live_smoke": True,
+        "ai_provider_version_smoke": True,
+        "schema_ready": True,
         "readiness_snapshot_ready": False,
     }
     assert gate["reasons"] == ["Readiness snapshot failed"]
@@ -648,10 +940,10 @@ def test_build_productization_gate_returns_structured_readiness_error() -> None:
 
 
 def test_build_ai_provider_smoke_reports_cli_version(monkeypatch) -> None:
-    from webarchiver.main import build_ai_provider_smoke
+    from webarchiver.cli.gate import build_ai_provider_smoke
 
     monkeypatch.setenv("WEBARCHIVER_LLM_CLI_PROVIDER", "codex")
-    monkeypatch.setattr("webarchiver.main.shutil.which", lambda binary: "/usr/bin/codex")
+    monkeypatch.setattr("webarchiver.cli.gate.shutil.which", lambda binary: "/usr/bin/codex")
     result = build_ai_provider_smoke(
         runner=lambda: SimpleNamespace(returncode=0, stdout="codex 0.137.0\n", stderr="")
     )
@@ -663,10 +955,10 @@ def test_build_ai_provider_smoke_reports_cli_version(monkeypatch) -> None:
 
 
 def test_build_ai_provider_smoke_reports_missing_binary(monkeypatch) -> None:
-    from webarchiver.main import build_ai_provider_smoke
+    from webarchiver.cli.gate import build_ai_provider_smoke
 
     monkeypatch.setenv("WEBARCHIVER_LLM_CLI_PROVIDER", "claude")
-    monkeypatch.setattr("webarchiver.main.shutil.which", lambda binary: None)
+    monkeypatch.setattr("webarchiver.cli.gate.shutil.which", lambda binary: None)
     result = build_ai_provider_smoke()
     assert result["status"] == "error"
     assert result["stage"] == "which"
@@ -674,10 +966,35 @@ def test_build_ai_provider_smoke_reports_missing_binary(monkeypatch) -> None:
     assert result["provider_status"]["binary"] == "claude"
 
 
-def test_build_ai_provider_smoke_redacts_secret_shaped_failure_messages(monkeypatch) -> None:
-    from webarchiver.main import build_ai_provider_smoke
+def test_build_ai_provider_smoke_reports_small_prompt_as_unsupported() -> None:
+    from webarchiver.cli.gate import build_ai_provider_smoke
 
-    monkeypatch.setattr("webarchiver.main.shutil.which", lambda binary: "/usr/bin/codex")
+    result = build_ai_provider_smoke(mode="small-prompt")
+
+    assert result["status"] == "error"
+    assert result["stage"] == "small_prompt"
+    assert result["error_kind"] == "UnsupportedProbe"
+    assert result["summary_present"] is False
+
+
+def test_build_ai_provider_smoke_can_run_site_ai_agent_preflight() -> None:
+    from webarchiver.cli.gate import build_ai_provider_smoke
+
+    with patch(
+        "webarchiver.cli.gate.build_site_ai_agent_preflight",
+        return_value={"status": "ready"},
+    ):
+        result = build_ai_provider_smoke(mode="site-ai-agent-preflight")
+
+    assert result["status"] == "ok"
+    assert result["stage"] == "site_ai_agent_preflight"
+    assert result["summary_present"] is True
+
+
+def test_build_ai_provider_smoke_redacts_secret_shaped_failure_messages(monkeypatch) -> None:
+    from webarchiver.cli.gate import build_ai_provider_smoke
+
+    monkeypatch.setattr("webarchiver.cli.gate.shutil.which", lambda binary: "/usr/bin/codex")
     leaked_key = "sk-" + "a" * 40
 
     def boom():
@@ -696,7 +1013,7 @@ def test_main_bootstrap_runs_archive_service_and_closes_session(capsys) -> None:
     archive_service.bootstrap.return_value = {"seed_script_count": 4}
 
     with patch.object(sys, "argv", ["webarchiver", "bootstrap"]), patch(
-        "webarchiver.main.SessionLocal",
+        "webarchiver.cli.workflow_commands.SessionLocal",
         session_factory,
     ), patch("webarchiver.main.archive_service", archive_service):
         main()
@@ -713,9 +1030,9 @@ def test_main_storage_audit_prints_report_and_closes_session(capsys) -> None:
     report = {"mode": "audit", "orphan_count": 1, "orphan_keys": ["tmp/orphan.bin"]}
 
     with patch.object(sys, "argv", ["webarchiver", "storage-audit", "--prefix", "tmp/", "--limit", "5"]), patch(
-        "webarchiver.main.SessionLocal",
+        "webarchiver.cli.operator_commands.SessionLocal",
         session_factory,
-    ), patch("webarchiver.main.audit_artifact_storage", return_value=report) as audit_storage:
+    ), patch("webarchiver.cli.operator_commands.audit_artifact_storage", return_value=report) as audit_storage:
         main()
 
     session_factory.assert_called_once_with()
@@ -724,6 +1041,113 @@ def test_main_storage_audit_prints_report_and_closes_session(capsys) -> None:
     output = capsys.readouterr().out
     assert '"mode": "audit"' in output
     assert '"orphan_count": 1' in output
+
+
+def test_main_script_doctor_prints_report(capsys) -> None:
+    report = {"profile": "webarchiver-script-doctor-v1", "status": "valid"}
+
+    with patch.object(sys, "argv", ["webarchiver", "script-doctor", "/tmp/script.py"]), patch(
+        "webarchiver.cli.operator_commands.build_script_doctor_report",
+        return_value=report,
+    ) as doctor:
+        main()
+
+    doctor.assert_called_once_with("/tmp/script.py")
+    assert json.loads(capsys.readouterr().out) == report
+
+
+def test_main_script_doctor_exits_nonzero_when_invalid(capsys) -> None:
+    report = {"profile": "webarchiver-script-doctor-v1", "status": "invalid"}
+
+    with patch.object(sys, "argv", ["webarchiver", "script-doctor", "/tmp/script.py"]), patch(
+        "webarchiver.cli.operator_commands.build_script_doctor_report",
+        return_value=report,
+    ):
+        try:
+            main()
+        except SystemExit as exc:
+            assert exc.code == 1
+        else:
+            raise AssertionError("expected SystemExit")
+
+    assert json.loads(capsys.readouterr().out) == report
+
+
+def test_main_storage_health_prints_report_and_closes_session(capsys) -> None:
+    db = MagicMock()
+    session_factory = MagicMock(return_value=db)
+    report = {"profile": "webarchiver-artifact-storage-health-v1", "status": "healthy"}
+
+    with patch.object(sys, "argv", ["webarchiver", "storage-health", "--prefix", "get-artifacts/"]), patch(
+        "webarchiver.cli.operator_commands.SessionLocal",
+        session_factory,
+    ), patch("webarchiver.cli.operator_commands.build_artifact_storage_health", return_value=report) as health:
+        main()
+
+    session_factory.assert_called_once_with()
+    health.assert_called_once_with(db, prefix="get-artifacts/")
+    db.close.assert_called_once_with()
+    assert json.loads(capsys.readouterr().out) == report
+
+
+def test_main_worker_preflight_prints_report(capsys) -> None:
+    report = {"profile": "webarchiver-worker-preflight-v1", "status": "ready"}
+
+    with patch.object(sys, "argv", ["webarchiver", "worker-preflight", "--check-db"]), patch(
+        "webarchiver.cli.operator_commands.build_worker_preflight",
+        return_value=report,
+    ) as preflight:
+        main()
+
+    preflight.assert_called_once()
+    assert json.loads(capsys.readouterr().out) == report
+
+
+def test_main_worker_preflight_exits_nonzero_when_not_ready(capsys) -> None:
+    report = {"profile": "webarchiver-worker-preflight-v1", "status": "not_ready"}
+
+    with patch.object(sys, "argv", ["webarchiver", "worker-preflight"]), patch(
+        "webarchiver.cli.operator_commands.build_worker_preflight",
+        return_value=report,
+    ):
+        try:
+            main()
+        except SystemExit as exc:
+            assert exc.code == 1
+        else:
+            raise AssertionError("expected SystemExit")
+
+    assert json.loads(capsys.readouterr().out) == report
+
+
+def test_main_site_ai_agent_preflight_prints_report(capsys) -> None:
+    report = {"profile": "webarchiver-site-ai-agent-preflight-v1", "status": "ready"}
+
+    with patch.object(sys, "argv", ["webarchiver", "site-ai-agent-preflight"]), patch(
+        "webarchiver.cli.operator_commands.build_site_ai_agent_preflight",
+        return_value=report,
+    ) as preflight:
+        main()
+
+    preflight.assert_called_once_with()
+    assert json.loads(capsys.readouterr().out) == report
+
+
+def test_main_site_ai_agent_preflight_exits_nonzero_when_not_ready(capsys) -> None:
+    report = {"profile": "webarchiver-site-ai-agent-preflight-v1", "status": "not_ready"}
+
+    with patch.object(sys, "argv", ["webarchiver", "site-ai-agent-preflight"]), patch(
+        "webarchiver.cli.operator_commands.build_site_ai_agent_preflight",
+        return_value=report,
+    ):
+        try:
+            main()
+        except SystemExit as exc:
+            assert exc.code == 1
+        else:
+            raise AssertionError("expected SystemExit")
+
+    assert json.loads(capsys.readouterr().out) == report
 
 
 
@@ -1031,8 +1455,8 @@ def test_main_artifact_storage_missing_reference_repair_prints_summary(capsys) -
             "25",
             "--apply",
         ],
-    ), patch("webarchiver.main.SessionLocal", session_factory), patch(
-        "webarchiver.main.repair_missing_artifact_storage_references",
+    ), patch("webarchiver.cli.operator_commands.SessionLocal", session_factory), patch(
+        "webarchiver.cli.operator_commands.repair_missing_artifact_storage_references",
         return_value=payload,
     ) as repair:
         main()
@@ -1089,7 +1513,7 @@ def test_main_frontier_loop_runs_direct_projection_iteration_and_closes_session(
             "--progress-every",
             "99",
         ],
-    ), patch("webarchiver.main.SessionLocal", session_factory), patch("webarchiver.main.archive_service", archive_service):
+    ), patch("webarchiver.cli.workflow_commands.SessionLocal", session_factory), patch("webarchiver.main.archive_service", archive_service):
         main()
 
     session_factory.assert_called_once_with()
@@ -1170,27 +1594,11 @@ def test_main_background_maintenance_daemon_prints_summary(capsys) -> None:
         sys,
         "argv",
         ["webarchiver", "background-maintenance-daemon", "--max-run-seconds", "0"],
-    ), patch("webarchiver.main.run_background_maintenance_daemon", return_value=payload) as daemon:
+    ), patch("webarchiver.cli.operator_commands.run_background_maintenance_daemon", return_value=payload) as daemon:
         main()
 
     daemon.assert_called_once_with(max_run_seconds=0.0, force_enabled=True)
     assert json.loads(capsys.readouterr().out) == payload
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
 
 
 

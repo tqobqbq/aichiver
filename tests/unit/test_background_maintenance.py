@@ -50,7 +50,7 @@ def test_tick_site_ai_crawler_artifact_gc_prunes_superseded_lineage(tmp_path, mo
             {"script_id": 3, "script": "2.py", "codec": "2.codec.html", "supersedes": 2, "active": True},
         ],
     }), encoding="utf-8")
-    monkeypatch.setattr("webarchiver.site_ai.site_packages.get_script_root", lambda: scripts_root)
+    monkeypatch.setattr("webarchiver.site_ai.package_paths.get_script_root", lambda: scripts_root)
     session = _Session()
     service = BackgroundMaintenanceService(
         frontier_runner=_Runner(),

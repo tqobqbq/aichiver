@@ -107,7 +107,7 @@ def codec_contracts_summary(package: SiteAiPackage) -> list[dict[str, object]]:
     manifest = _read_manifest(package)
     if manifest is None or not manifest.crawlers:
         return []
-    from webarchiver.site_ai.site_packages import load_codec
+    from webarchiver.site_ai.codec_loader import load_codec
 
     package_dir = Path(package.package_path)
     out: list[dict[str, object]] = []

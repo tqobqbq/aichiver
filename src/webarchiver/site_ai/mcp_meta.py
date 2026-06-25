@@ -11,7 +11,8 @@ from __future__ import annotations
 
 from typing import Any
 
-from webarchiver.site_ai.tools import SiteAiToolContext, build_site_ai_tool_executor, site_ai_tool_definitions
+from webarchiver.site_ai.tool_catalog import site_ai_tool_definitions
+from webarchiver.site_ai.tools import SiteAiToolContext, build_site_ai_tool_executor
 
 
 META_TOOL_DEFINITIONS: list[dict[str, Any]] = [

@@ -6,7 +6,7 @@ from typing import Any
 
 from webarchiver.script_runtime.loader import load_script_module
 from webarchiver.site_ai.contracts import RecordSummary, RenderResult
-from webarchiver.site_ai.site_packages import load_package_manifest
+from webarchiver.site_ai.package_lineage import load_package_manifest
 
 
 class SitePackageRuntimeError(RuntimeError):

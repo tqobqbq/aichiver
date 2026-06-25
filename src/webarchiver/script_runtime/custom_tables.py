@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import hashlib
+import json
 import os
 from typing import Any, Mapping, Sequence
 
@@ -48,22 +50,48 @@ def ensure_custom_table(
     DDL only runs on PostgreSQL; on any other dialect (e.g. the sqlite unit
     suite) it is a no-op that reports status "skipped".
     """
-    table = _validate_table_name(name)
-    column_defs = _validate_columns(columns)
+    plan = preview_custom_table_ddl(name=name, columns=columns)
     payload: dict[str, object] = {
         "profile": "site-ai-script-custom-table-ddl-v1",
-        "table": table,
-        "columns": [column for column, _type in column_defs],
+        "table": plan["table"],
+        "columns": plan["columns"],
+        "migration_id": plan["migration_id"],
+        "sql_preview": plan["sql_preview"],
     }
     if not _is_postgres(db):
         return {**payload, "status": "skipped", "reason": "postgresql_required"}
     auth = _authorize_ddl(db, script_id)
     if not auth["allowed"]:
         return {**payload, "status": "skipped", "reason": auth["reason"]}
-    column_sql = ", ".join(f'{_quote(column)} {sql_type}' for column, sql_type in column_defs)
-    ddl = f'CREATE TABLE IF NOT EXISTS {_quote(table)} (id BIGSERIAL PRIMARY KEY, {column_sql})'
+    ddl = str(plan["sql_preview"])
     db.execute(text(ddl))
     return {**payload, "status": "applied", "mode": auth["mode"], "ddl": ddl}
+
+
+def preview_custom_table_ddl(
+    *,
+    name: str,
+    columns: Mapping[str, str] | Sequence[tuple[str, str]],
+) -> dict[str, object]:
+    table = _validate_table_name(name)
+    column_defs = _validate_columns(columns)
+    column_sql = ", ".join(f'{_quote(column)} {sql_type}' for column, sql_type in column_defs)
+    ddl = f'CREATE TABLE IF NOT EXISTS {_quote(table)} (id BIGSERIAL PRIMARY KEY, {column_sql})'
+    canonical = {
+        "profile": "site-ai-script-custom-table-ddl-plan-v1",
+        "table": table,
+        "columns": column_defs,
+        "sql": ddl,
+    }
+    digest = hashlib.sha256(json.dumps(canonical, sort_keys=True, separators=(",", ":")).encode("utf-8")).hexdigest()
+    return {
+        "profile": "site-ai-script-custom-table-ddl-plan-v1",
+        "migration_id": f"custom-table:{digest[:24]}",
+        "table": table,
+        "columns": [column for column, _type in column_defs],
+        "sql_preview": ddl,
+        "hash": f"sha256:{digest}",
+    }
 
 
 def write_custom_rows(

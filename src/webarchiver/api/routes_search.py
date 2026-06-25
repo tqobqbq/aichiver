@@ -43,6 +43,7 @@ def search(
     )
     result: dict[str, object] = {
         "query": query,
+        "search_mode": "metadata_only",
         "filters": _route_filter_echo(filters),
         "topic": topic,
         "deduplicate": deduplicate,
@@ -73,8 +74,10 @@ def _route_search_plan(*, query: str, filters: SearchFilters, topic: str | None)
         "profile": "webarchiver-search-query-filter-plan-v1",
         "query": {
             "text": query,
-            "mode": "full_text_terms",
+            "mode": "metadata_terms",
+            "searched_fields": ["url", "final_url", "http_status", "status", "error_kind", "capture_kind"],
         },
+        "limitations": ["content_body_search_disabled", "no_persisted_search_document_index"],
         "filters": {
             "source": "SearchFilters",
             "active": _route_filter_echo(filters),

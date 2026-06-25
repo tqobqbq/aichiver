@@ -29,8 +29,16 @@ def capture_with_playwright(
 
     try:
         from playwright.sync_api import sync_playwright
-    except Exception:
-        return fetch_url(url)
+    except Exception as exc:
+        result = fetch_url(url, proxy=proxy, user_agent=user_agent)
+        result.metadata.update(
+            {
+                "requested_transport": "playwright",
+                "transport_fallback_reason": "playwright_unavailable",
+                "transport_fallback_error_kind": type(exc).__name__,
+            }
+        )
+        return result
 
     settings = get_settings()
     if storage_state is None:

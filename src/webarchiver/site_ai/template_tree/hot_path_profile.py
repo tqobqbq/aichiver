@@ -6,7 +6,7 @@ import tracemalloc
 from pathlib import Path
 from typing import Any
 
-from webarchiver.site_ai.site_packages import load_codec
+from webarchiver.site_ai.codec_loader import load_codec
 from webarchiver.site_ai.template_tree.extract import assert_extract
 from webarchiver.site_ai.template_tree.render import render
 from webarchiver.site_ai.template_tree.residual import residual_round_trip_equal, text_byte_len

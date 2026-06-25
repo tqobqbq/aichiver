@@ -195,7 +195,7 @@ class SiteScript(BaselineCrawlerScript):
             return None
         from pathlib import Path
 
-        from webarchiver.site_ai.site_packages import load_package_manifest
+        from webarchiver.site_ai.package_lineage import load_package_manifest
 
         return load_package_manifest(Path(self.package_dir))
 
@@ -248,7 +248,8 @@ class SiteScript(BaselineCrawlerScript):
             return None
         from pathlib import Path
 
-        from webarchiver.site_ai.site_packages import SitePackageError, load_codec
+        from webarchiver.site_ai.codec_loader import load_codec
+        from webarchiver.site_ai.errors import SitePackageError
 
         package_dir = Path(self.package_dir)
         script_path = getattr(self, "script_provenance_path", None)

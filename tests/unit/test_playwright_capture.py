@@ -1,8 +1,43 @@
+import builtins
+
+from webarchiver.capture.base import CaptureResult
 from webarchiver.capture.playwright_capture import capture_with_playwright
 
 
 def test_playwright_capture_callable() -> None:
     assert callable(capture_with_playwright)
+
+
+def test_playwright_capture_fallback_records_reason_when_playwright_unavailable(monkeypatch) -> None:
+    original_import = builtins.__import__
+    fallback = CaptureResult(
+        request_url="https://example.com/",
+        final_url="https://example.com/",
+        status_code=200,
+        metadata={"headers": {"content-type": "text/html"}, "transport": "requests"},
+    )
+    called: dict[str, object] = {}
+
+    def fake_import(name, *args, **kwargs):
+        if name == "playwright.sync_api":
+            raise ImportError("not installed")
+        return original_import(name, *args, **kwargs)
+
+    def fake_fetch_url(url: str, *, proxy=None, user_agent=None):
+        called.update({"url": url, "proxy": proxy, "user_agent": user_agent})
+        return fallback
+
+    monkeypatch.setattr(builtins, "__import__", fake_import)
+    monkeypatch.setattr("webarchiver.capture.playwright_capture.fetch_url", fake_fetch_url)
+
+    result = capture_with_playwright("https://example.com/", proxy="http://proxy", user_agent="ua")
+
+    assert result is fallback
+    assert called == {"url": "https://example.com/", "proxy": "http://proxy", "user_agent": "ua"}
+    assert result.metadata["transport"] == "requests"
+    assert result.metadata["requested_transport"] == "playwright"
+    assert result.metadata["transport_fallback_reason"] == "playwright_unavailable"
+    assert result.metadata["transport_fallback_error_kind"] == "ImportError"
 
 
 def test_playwright_capture_records_route_discovered_urls_with_temporary_response_bodies(monkeypatch) -> None:
