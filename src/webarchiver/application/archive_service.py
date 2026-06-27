@@ -5,6 +5,7 @@ from typing import Any, Callable
 
 from sqlalchemy.orm import Session
 
+from webarchiver.application.failure_payloads import exception_error_kind, failure_payload
 from webarchiver.application.frontier import FrontierRunner
 from webarchiver.application.script_execution import ScriptExecutionService
 from webarchiver.application.script_execution_types import (
@@ -90,22 +91,29 @@ class ArchiveService:
             with use_capture_proxy(proxy_url):
                 result = self.script_execution.execute_url(db, url=url)
         except TrialExecutionError as exc:
-            return {
-                "url": url,
-                "status": "trial_failed",
-                "package_id": exc.package_id,
-                "trial_run_id": exc.trial_run_id,
-                "error_kind": exc.error_kind,
-                "reason": exc.reason,
-            }
+            return failure_payload(
+                status="trial_failed",
+                error_kind=exc.error_kind,
+                reason=exc.reason,
+                next_action="review_package",
+                extras={
+                    "url": url,
+                    "package_id": exc.package_id,
+                    "trial_run_id": exc.trial_run_id,
+                },
+            )
         if isinstance(result, TrialBlockedResult):
-            return {
-                "url": url,
-                "status": "blocked_trial_quota",
-                "package_id": result.package_id,
-                "trial_run_id": result.trial_run_id,
-                "reason": result.reason,
-            }
+            return failure_payload(
+                status="blocked_trial_quota",
+                error_kind="quota_exhausted",
+                reason=result.reason,
+                next_action="retry_later",
+                extras={
+                    "url": url,
+                    "package_id": result.package_id,
+                    "trial_run_id": result.trial_run_id,
+                },
+            )
         if isinstance(result, TrialCapturedResult):
             return {
                 "url": url,
@@ -173,11 +181,12 @@ class ArchiveService:
                 return
             generation = self.site_ai_generation.maybe_generate_after_capture_result(db, payload, url=url)
         except Exception as exc:
-            generation = {
-                "status": "failed",
-                "error_kind": type(exc).__name__,
-                "error": str(exc)[:500],
-            }
+            generation = failure_payload(
+                status="failed",
+                error_kind=exception_error_kind(exc),
+                reason="site_ai_generation_failed",
+                next_action="inspect_logs",
+            )
         if isinstance(generation, dict) and generation.get("status") != "not_eligible":
             payload["site_ai_generation"] = generation
 

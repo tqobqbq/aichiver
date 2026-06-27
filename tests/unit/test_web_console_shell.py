@@ -14,6 +14,7 @@ def test_index_serves_operator_console_shell() -> None:
     assert "Site Crawlers" in response.text
     assert "Crawl Control" in response.text
     assert "Archive Search" in response.text
+    assert "Runtime & Security" in response.text
     assert "Table Browser" in response.text
     assert "Render Preview" in response.text
     assert 'id="crawl-form"' in response.text
@@ -25,6 +26,8 @@ def test_index_serves_operator_console_shell() -> None:
     assert 'id="render-frame"' in response.text
     assert 'id="search-metadata-status"' in response.text
     assert 'id="site-crawler-status"' in response.text
+    assert 'id="operator-runtime-status"' in response.text
+    assert 'id="operator-runtime-list"' in response.text
     assert "Script-driven crawler scaffold" not in response.text
     assert "Initial scaffold" not in response.text
 
@@ -61,4 +64,6 @@ def test_static_app_script_is_served_and_targets_operational_apis() -> None:
     assert "blockers" not in response.text
     assert "search-metadata-status" in response.text
     assert "site-crawler-status" in response.text
+    assert "operator-runtime-status" in response.text
+    assert "operator-runtime-list" in response.text
     assert "UI scaffold ready" not in response.text

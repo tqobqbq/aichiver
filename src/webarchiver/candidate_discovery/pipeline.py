@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 import random
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Any
 from urllib.parse import urljoin
 
@@ -25,6 +25,7 @@ class DiscoveryIngestResult:
     discovered: list[dict[str, object]]
     accepted_count: int
     probe_url_id: int | None
+    diagnostics: list[dict[str, object]] = field(default_factory=list)
 
 
 class DiscoveredUrlIngestor:
@@ -51,7 +52,12 @@ class DiscoveredUrlIngestor:
         source_page_score: int,
     ) -> DiscoveryIngestResult:
         if not html:
-            return DiscoveryIngestResult(discovered=[], accepted_count=0, probe_url_id=None)
+            return DiscoveryIngestResult(
+                discovered=[],
+                accepted_count=0,
+                probe_url_id=None,
+                diagnostics=[{"stage": "extract", "status": "skipped", "reason": "empty_html"}],
+            )
         candidates = self._build_candidates(source_url, html)
         scored = self._score_candidates(
             candidates,
@@ -74,6 +80,12 @@ class DiscoveredUrlIngestor:
             discovered=[self._serialize_candidate(candidate) for candidate in admitted if candidate.url in frontier_url_ids],
             accepted_count=accepted_count,
             probe_url_id=probe_url_id,
+            diagnostics=self._diagnose_candidates(
+                scored,
+                accepted_urls={candidate.url for candidate in accepted},
+                admitted_urls=set(frontier_url_ids),
+                probe=probe,
+            ),
         )
 
     def ingest_network_urls(
@@ -116,6 +128,13 @@ class DiscoveredUrlIngestor:
             discovered=[self._serialize_candidate(candidate) for candidate in accepted if candidate.url in frontier_url_ids],
             accepted_count=accepted_count,
             probe_url_id=None,
+            diagnostics=self._diagnose_candidates(
+                candidates,
+                accepted_urls={candidate.url for candidate in accepted},
+                admitted_urls=set(frontier_url_ids),
+                probe=None,
+                extract_stage="network_extract",
+            ),
         )
 
     def _build_candidates(self, source_url: str, html: str) -> list[UrlCandidate]:
@@ -266,6 +285,26 @@ class DiscoveredUrlIngestor:
             }
         return item
 
+    def _diagnose_candidates(
+        self,
+        candidates: list[UrlCandidate],
+        *,
+        accepted_urls: set[str],
+        admitted_urls: set[str],
+        probe: UrlCandidate | None,
+        extract_stage: str = "extract",
+    ) -> list[dict[str, object]]:
+        return [
+            _candidate_diagnostic(
+                candidate,
+                accepted=candidate.url in accepted_urls,
+                admitted=candidate.url in admitted_urls,
+                probe=probe is not None and candidate.url == probe.url,
+                extract_stage=extract_stage,
+            )
+            for candidate in candidates
+        ]
+
 
 def _ensure_topic_frontier_state(
     ctx: Any,
@@ -304,3 +343,70 @@ def _dedupe_candidates(candidates: list[UrlCandidate]) -> list[UrlCandidate]:
         seen.add(candidate.url)
         deduped.append(candidate)
     return deduped
+
+
+def _candidate_diagnostic(
+    candidate: UrlCandidate,
+    *,
+    accepted: bool,
+    admitted: bool,
+    probe: bool,
+    extract_stage: str,
+) -> dict[str, object]:
+    reject_reason = candidate.reject_reason
+    return {
+        "url": candidate.url,
+        "raw_value": candidate.raw_value,
+        "source_attr": candidate.source_attr,
+        "source_selector": candidate.source_selector,
+        "decision": candidate.decision,
+        "reject_reason": reject_reason,
+        "priority_score": candidate.score.priority_score,
+        "topic_score": candidate.score.relevance_score,
+        "uncertainty_score": candidate.score.uncertainty_score,
+        "accepted": accepted,
+        "probe": probe,
+        "frontier_admitted": admitted,
+        "steps": [
+            {
+                "stage": extract_stage,
+                "status": "candidate",
+                "reason": f"discovered_{candidate.source_attr}",
+            },
+            {
+                "stage": "normalize_filter",
+                "status": candidate.decision,
+                "reason": reject_reason or "passed",
+            },
+            {
+                "stage": "score",
+                "status": "scored",
+                "reason": "rule_ml_scored",
+                "rule_score": candidate.score.rule_score,
+                "ml_score": candidate.score.ml_score,
+            },
+            {
+                "stage": "rank",
+                "status": "accepted" if accepted else "not_accepted",
+                "reason": "within_accepted_limit" if accepted else reject_reason or "below_accepted_limit",
+            },
+            {
+                "stage": "probe",
+                "status": "selected" if probe else "not_selected",
+                "reason": "exploration_probe" if probe else "not_probe",
+            },
+            {
+                "stage": "frontier_admission",
+                "status": "admitted" if admitted else "not_admitted",
+                "reason": "frontier_state_created" if admitted else _not_admitted_reason(candidate, accepted=accepted, probe=probe),
+            },
+        ],
+    }
+
+
+def _not_admitted_reason(candidate: UrlCandidate, *, accepted: bool, probe: bool) -> str:
+    if candidate.reject_reason:
+        return candidate.reject_reason
+    if not accepted and not probe:
+        return "not_selected_for_admission"
+    return "frontier_gate_or_ingest_skipped"

@@ -6,6 +6,7 @@ from sqlalchemy import create_engine
 from sqlalchemy.orm import sessionmaker
 
 from webarchiver.capture.escalation.proxy_pool import ProxyPool
+from webarchiver.capture.escalation.proxy_pool import build_proxy_pool_status
 from webarchiver.capture.escalation.session import ApexSessionState
 from webarchiver.db.models import ProxyEndpoint
 from webarchiver.db.session import Base
@@ -110,5 +111,30 @@ def test_dead_proxy_is_never_selected() -> None:
         pool = ProxyPool(db, _enabled_settings())
         chosen = pool.select_for_apex(ApexSessionState(apex_domain_id=1))
         assert chosen.proxy_url == "http://ok"
+    finally:
+        db.close(); engine.dispose()
+
+
+def test_proxy_pool_status_reports_operational_state() -> None:
+    db, engine = _db()
+    try:
+        db.add_all(
+            [
+                ProxyEndpoint(proxy_url="http://p1", weight=100, health="healthy"),
+                ProxyEndpoint(proxy_url="http://p2", weight=90, health="degraded"),
+                ProxyEndpoint(proxy_url="http://p3", weight=80, health="dead"),
+            ]
+        )
+        db.flush()
+
+        enabled = build_proxy_pool_status(db, Settings(proxy_pool_enabled=True), now=datetime(2026, 1, 1, tzinfo=UTC))
+        disabled = build_proxy_pool_status(db, Settings(proxy_pool_enabled=False), now=datetime(2026, 1, 1, tzinfo=UTC))
+
+        assert enabled["status"] == "ready"
+        assert enabled["total_count"] == 3
+        assert enabled["available_count"] == 2
+        assert enabled["dead_count"] == 1
+        assert disabled["status"] == "disabled"
+        assert disabled["reason"] == "proxy_pool_disabled"
     finally:
         db.close(); engine.dispose()

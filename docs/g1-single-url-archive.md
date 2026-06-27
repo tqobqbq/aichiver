@@ -7,6 +7,14 @@
 把"提交一个 URL → 抓取 → 持久化 → 在本地重新渲染原页"的最短路径跑通，
 让支柱 1（Wayback 式归档）从架构图变成可触发的命令。
 
+## 状态摘要
+
+| 目标态 | 当前已落地 | 未落地 / 仍需验证 |
+|---|---|---|
+| 单 URL capture 能保存证据并只用本地数据 replay | `archive-url`、artifact storage、GET/POST capture、charset-aware render、replay-capture 已接通；`tests/integration/test_capture_replay_search_smoke.py` 覆盖本机 capture → storage → replay → metadata search | replay QA 和 storage health 仍可继续扩展诊断 |
+| 归档面不承诺 WARC/WACZ 或正文搜索 | capture manifest、dependency/readiness、metadata-only search 已对齐 | replay QA 和 storage health 仍可继续扩展诊断 |
+| 无 governed selection 时使用稳定 baseline | requests baseline 默认路径、Playwright/POST 可通过脚本或治理路径使用 | 需要 JS 的站点仍应通过 route package/Playwright 治理路径显式接入 |
+
 ## 入口
 
 ### CLI（推荐）

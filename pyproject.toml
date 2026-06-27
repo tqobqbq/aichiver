@@ -51,4 +51,5 @@ pythonpath = ["src", "."]
 addopts = "-q -m 'not integration'"
 markers = [
   "integration: tests that require external services or credentials",
+  "live_network: opt-in live transport smoke tests gated by WEBARCHIVER_LIVE_SMOKE",
 ]

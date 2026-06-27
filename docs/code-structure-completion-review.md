@@ -150,7 +150,7 @@ config/
 
 1. **[已对齐]** 不引入 `config/schemas/*.schema.json` 注册(已确认无多 profile 加载器,单 profile 是产品边界);已提供轻量 CLI `validate-config`,只校验唯一 active profile 的必填字段,保持单文件。
 2. **[已对齐]** 保留单文件、单 profile、单 topic 的配置模型；`validate-config` 明确拒绝多 profile registry。
-3. 把 seed URL 的来源、优先级、语言、站点类型作为可选字段，为当前唯一 topic 的学习与审查提供更清楚的证据。
+3. **[已对齐]** `topic-profile.json` 的 `seed_urls` 已升级为 seed 对象列表，支持可选 `source`、`priority`、`language`、`site_type`；`validate-config`、加载器和 topic CLI 输出都会保留这些证据字段。
 4. **[已对齐]** 测试和 `validate-config` 已加入约束：`topic-profile.json` 是唯一 active profile，拒绝 `profiles/topics` registry。
 
 ### 2.3 `docs/`
@@ -183,7 +183,7 @@ docs/
 
 1. **[已对齐]** 已增加自动化文档一致性测试：扫描主文档中的 `src/webarchiver/...py` 当前入口路径并验证文件存在。
 2. **[已对齐]** `route package` 的现实治理边界已重新整理：通用 lifecycle 原语在 `route_packages/`，site-ai 专用治理仍在 `site_ai/`。
-3. 给每个主文档加入“目标态 / 当前已落地 / 未落地”三列摘要。
+3. **[已对齐]** 已给主文档补充三列状态摘要：`目标态 / 当前已落地 / 未落地或仍需验证`，覆盖架构、需求、仓库结构、当前债务、实施计划、产品化、本地设置、安全、发布和 G1-G5 主线文档。
 4. **[已对齐]** frontend/search 文案已修正，避免对外声称已支持正文索引。
 
 ### 2.4 `extension/`
@@ -211,7 +211,7 @@ extension/
 
 **改进建议：**
 
-1. 为扩展增加最小 JS 单元测试或 Playwright extension smoke test。
+1. **[已对齐]** 已增加扩展端最小 JS 单元测试：`extension/handoff_core.test.js` 用 Node 内置 test runner 覆盖 API base 规范化、cookie submit payload 和 tab tracking；`tests/unit/test_extension_js.py` 将其纳入默认 pytest。
 2. **[已对齐]** 服务端已增加 handoff 审计记录，包括 parked、claim、submit、invalid token、expired token、cookie merge 数量等。
 3. **[已对齐]** 已把 handoff 扩展与“主动单页归档扩展”拆成两个能力：当前扩展偏 anti-bot handoff，不再误读为完整浏览器采集插件。
 4. **[已对齐]** 浏览器 ingest 已从一期范围移出，`repository-structure.md` 与 plugin status 均明确当前不支持 browser ingest / offline queue。
@@ -334,7 +334,7 @@ application/
 
 **问题与风险：**
 
-- `frontier.py` 约 1152 行，`topic_learning.py` 约 1554 行，`script_execution.py` 约 803 行，已经进入“核心复杂模块”区间。
+- 原先超长的核心模块已大幅收敛：`main.py` 只保留薄入口，`frontier.py`、`topic_learning.py`、`script_execution.py`、`routes_replay.py` 和 `site_ai/site_packages.py` 都已拆到可读范围；API 失败响应构造也收敛到 `api/failures.py`，避免路由层重复铺开结构化错误细节。
 - `application/` 与 `site_ai/` 的交叉依赖较多，例如 `ArchiveService` 自动触发 `SiteAiCrawlerGenerationService`，`ScriptExecutionService` 直接调用 `site_ai.governance`、`site_ai.records`、`site_ai.package_runtime`。
 - 成功路径很强，但失败路径、重试策略、状态恢复和可观测性需要更多产品级验证。
 
@@ -342,7 +342,7 @@ application/
 
 1. **[已对齐]** `frontier` 已按前缀平铺拆分(`frontier_projection_service.py`、`frontier_runtime_queue.py`、`frontier_feedback.py`、`frontier_repository.py` 等),`frontier.py` 收敛到 478 行;沿用平铺前缀即可,不必再造 `frontier/` 子包。
 2. **[已对齐]** site-ai 专用逻辑已下沉到 `site_ai/execution.py`;application 直接调用即可,不必额外引入抽象接口层。
-3. 对核心编排增加“状态机图 + 失败转移表”，并让测试覆盖每个状态转移。
+3. **[已对齐]** 核心编排状态机图和失败转移表已补到 `docs/rollout.md`；`route_packages/lifecycle.py` 的纯转移测试与 site-ai autonomy 测试覆盖 trial、review、checkpoint、rewrite、autonomy 关键转移。
 4. **[已对齐]** `ArchiveService` 已增加 `site_ai_generation_policy` 显式 hook，可关闭或替换自动 site-ai 生成触发，降低 archive 主路径的隐式副作用。
 
 ### 2.9 `src/webarchiver/db/`
@@ -412,10 +412,10 @@ capture/
 
 **改进建议：**
 
-1. 增加 opt-in live smoke tests：requests、Playwright、本机静态站点、模拟 Cloudflare/captcha/login。
+1. **[已对齐]** 已增加 opt-in live smoke tests：`tests/integration/test_fetch_live_smoke.py` 覆盖 requests、Playwright、本机静态站点、模拟 Cloudflare/captcha/login，并用 `WEBARCHIVER_LIVE_SMOKE=1` 显式启用。
 2. **[已对齐]** Playwright fallback 已增加 metadata 标记：`requested_transport`、`transport_fallback_reason`、`transport_fallback_error_kind`。
-3. 把 solver adapter 做成 plugin registry，明确每个 solver 的 enabled/configured/unavailable 状态。
-4. 为 proxy pool 与 credential encryption 增加运维检查，避免配置缺失时行为不透明。
+3. **[已对齐]** solver adapter 已收敛为 registry + 状态快照，`solver_statuses()` 明确每个 solver 的 `enabled/configured/unavailable` 状态，并进入 readiness snapshot。
+4. **[已对齐]** proxy pool 与 credential encryption 已进入 readiness 运维检查：输出启用状态、可用 proxy 计数、credential key 来源和缺失原因，不暴露代理 URL、密文或明文。
 
 ### 2.11 `src/webarchiver/parsing/`、`scheduler/`、`scoring/`、`candidate_discovery/`
 
@@ -450,7 +450,7 @@ candidate_discovery/
 1. **[已对齐]** 已明确禁止把当前配置扩展成多 `topic_id/profile_id` registry；`validate-config` 拒绝 `profiles/topics` registry。
 2. **[已对齐]** 已新增 `docs/graph-boundary.md`，明确链接图、模板图、站点结构图三者不要混在一起。
 3. **[已对齐]** 当前唯一 topic 的 scorer version 已增加 offline evaluation report、deterministic holdout 和 activation gate，避免 scorer 自动演进不可解释。
-4. 将 discovery pipeline 的每一步输出诊断化，方便 operator 判断 URL 为什么被过滤或接受。
+4. **[已对齐]** discovery pipeline 已输出 stepwise diagnostics，`DiscoveredUrlIngestor` 返回每个候选的 normalize/filter/score/rank/probe/frontier admission 诊断，便于 operator 判断 URL 为什么被过滤或接受。
 
 ### 2.12 `src/webarchiver/replay/`、`search/`、`extract/`
 
@@ -734,8 +734,8 @@ tests/unit/
 
 1. **[已对齐]** 已增加 `tests/integration/`，使用 `WEBARCHIVER_TEST_DATABASE_URL` 明确 opt-in 运行 Postgres/schema/readiness 测试。
 2. **[已对齐]** 已增加 schema drift integration test：连接 DB 时验证当前 revision、缺表/缺列和 ORM fingerprint。
-3. 对 extension 增加最小 JS test 或 browser smoke test。
-4. 将 live-network 测试与常规单元测试分离，避免 CI/本地默认依赖外网。
+3. **[已对齐]** 已对 handoff extension 增加最小 JS test，并通过 pytest 桥接执行；browser smoke 仍保留给后续模拟 challenge 页链路。
+4. **[已对齐]** live-network 测试已迁到 `tests/integration/` 并用 `integration` + `WEBARCHIVER_LIVE_SMOKE` 显式 opt-in，默认单元测试不再依赖外网。
 
 ## 3. 主要功能框架梳理
 
@@ -819,7 +819,7 @@ requests capture
 **完成情况：部分完成。**
 
 - 设计与代码都有，但真实目标站点验证不足，外部 solver 是 seam/stub 状态。
-- 改进重点是 live smoke、清晰 fallback metadata、extension 测试和权限/审计。
+- 改进重点现在转向第三方 live smoke、清晰 fallback metadata、extension 测试和权限/审计。
 
 ### 3.5 回放、搜索、提取主线
 
@@ -853,13 +853,13 @@ capture rows + artifacts
 
 **改进：** **[已对齐]** 不抽 `route_packages/service.py`(唯一消费者是 site_ai);改用工作树已落地的 `route_packages/lifecycle.py` 轻量决策模块,并在文档中明确当前是 site-ai specific package governance。
 
-### P1：核心模块过大
+### P1：核心模块过大（已收敛）
 
-**现象：** `main.py`、`application/frontier.py`、`application/topic_learning.py`、`site_ai/site_packages.py`、`api/routes_replay.py` 等文件较长。
+**原始现象：** `main.py`、`application/frontier.py`、`application/topic_learning.py`、`site_ai/site_packages.py`、`api/routes_replay.py` 等文件较长。
 
 **影响：** 修改风险增大，单元测试虽多但阅读成本高。
 
-**改进：** 按状态机、policy、persistence、presentation 拆包。
+**改进：** **[已对齐]** 已按职责拆分入口、frontier、DB model、site-ai package、route package lifecycle 等模块；本轮补充 `api/failures.py`，把结构化 HTTP failure detail 构造从各路由抽出，保持路由层紧致。
 
 ### P1：浏览器扩展 ingest 未闭环（本轮已降低承诺）
 
@@ -869,20 +869,20 @@ capture rows + artifacts
 
 **改进：** **[已对齐]** 不补一期 ingest API；当前文档、plugin status 和结构说明均改成 human handoff-only。
 
-### P2：真实环境验证不足
+### P2：真实环境验证不足（本机 opt-in 基线已建立）
 
 **现象：** anti-bot、Playwright、AI agent、extension 主要依赖单元测试和 mock。
 
 **影响：** 产品化时最容易在外部依赖、浏览器环境、DB 权限、AI CLI 配置上失败。
 
-**改进：** 建立 opt-in integration suite，默认不跑外网，使用本机模拟站点和临时 Postgres。
+**改进：** **[已对齐]** 已建立 opt-in integration suite，默认不跑外网：Postgres/schema/readiness 使用 `WEBARCHIVER_TEST_DATABASE_URL`，本机静态站点覆盖 capture/replay/search 与 frontier，site-ai dry-run 不依赖真实 LLM，live-network smoke 由 `WEBARCHIVER_LIVE_SMOKE=1` 显式启用。
 
 ## 5. 总体功能框架改进路线
 
 ### 阶段 A：先恢复可运行产品化基线
 
 1. **[已对齐]** 清理/重建路径已由 `reset-local-schema --i-understand-data-loss` 和 `make local-reset-schema I_UNDERSTAND_DATA_LOSS=true` 承接；当前本机 schema 已识别 `0099_final_schema`。
-2. 运行 `bootstrap`、`readiness-snapshot`、`productization-gate`，直到 gate 输出 `ready`；当前剩余 blocker 是 production secret key 未配置。
+2. **[已对齐]** 已运行 `bootstrap`、`readiness-snapshot`、`productization-gate`；未设置 `WEBARCHIVER_SECRET_KEY` 时 gate 明确停在 production secret blocker，临时提供非占位 secret 时 gate 输出 `ready`。
 3. **[已对齐]** gate 已加入 schema revision/fingerprint 检查，避免未来再次被 readiness SQL 才发现。
 
 ### 阶段 B：收敛边界，减少认知负担
@@ -893,22 +893,22 @@ capture rows + artifacts
 
 ### 阶段 C：强化运行闭环
 
-1. 为 capture → storage → replay → search 增加一套本机端到端 smoke。
-2. 为 frontier 增加 small local crawl fixture：seed → candidate → run-next → attempt → learning evidence。
-3. 为 site-ai 增加 agent dry-run fixture：不用真实 LLM，验证 draft lease、materialize、trial、approval 全链路。
-4. 为 handoff extension 增加模拟 challenge 页和 cookie submit smoke。
+1. **[已对齐]** 已增加 `tests/integration/test_capture_replay_search_smoke.py`：本机静态 HTTP 源站 → `ArchiveService.capture_url` → local artifact packfile → replay urlkey index → `/api/replay/{kind}/{id}/render` → metadata-only search，默认仍随 integration 标记隔离。
+2. **[已对齐]** 已增加 `tests/integration/test_frontier_local_crawl_smoke.py`：本机 seed 页面 → discovery candidate/frontier state → `run_next_frontier` runtime queue → `FrontierAttempt` decision audit → topic frontier learning profile。
+3. **[已对齐]** 已增加 site-ai agent dry-run fixture：`tests/integration/test_site_ai_dry_run_smoke.py` 不用真实 LLM，验证 draft lease、materialize、trial、approval、freeze/rewrite 完整闭环。
+4. **[已对齐]** 已在 `extension/handoff_core.test.js` 增加 background smoke：模拟 `/api/handoff/next` claim、打开 challenge tab、从 solved URL 读取 cookie、提交 `/api/handoff/{id}/cookies` 并清理 tab。
 
 ### 阶段 D：提升可观测性与 operator UX
 
 1. **[已对齐]** route inventory surface、schema fingerprint、artifact health、worker isolation、AI provider smoke surface 都已进入 `/api/readiness` snapshot。
-2. 前端 dashboard 显示：DB schema 状态、frontier queue、latest attempts、site-ai package 状态、handoff pending。
-3. 失败结果统一输出 low-cardinality `error_kind`、`reason`、`next_action`。
+2. **[已对齐]** 前端 dashboard 已增加 Operator Dashboard：`/api/overview/operator` 聚合 DB schema/gate reasons、runtime/security 摘要、frontier queue/runtime queue/latest attempts、site-ai package 状态、handoff pending，首页用紧凑列表展示。
+3. **[已对齐]** 失败结果已统一输出 low-cardinality `error_kind`、`reason`、`next_action`：capture/frontier/site-ai/handoff 的用户可见失败 payload 与 HTTP detail 均使用统一结构，内部原始异常文本不进入公开失败结果。
 
 ### 阶段 E：再扩展产品能力
 
 1. **[已对齐]** 单 topic frontier 固化：唯一 active profile、明确 scorer version、review queue 与配置校验。
 2. **[已对齐]** 可选 graph 能力：已新增 `docs/graph-boundary.md`，只有在明确链接图/站点结构图用途后再填充 `graph/`。
-3. 更强隔离：如未来需要，增加 OS/container sandbox，但不要破坏当前本机直装路线。
+3. **[已对齐]** 更强隔离边界已收敛为显式 contract：`WEBARCHIVER_LLM_CLI_SANDBOX_PROVIDER` 当前只支持 `none`，`container`/`bubblewrap`/未知值 fail-closed；readiness 输出 `outer_sandbox_enabled=false`、`fail_closed=true` 和 limitations，OS/container sandbox 作为未来独立 runtime boundary，不破坏当前本机直装路线。
 4. **[已对齐]** 可选正文索引：readable text descriptor 和搜索文档均明确保持 metadata-only，只有在明确 retention、安全、存储成本后再启用。
 
 ## 6. 建议的近期任务清单
@@ -920,8 +920,8 @@ capture rows + artifacts
 3. **[已对齐] 修正文档现实差异：** `route_packages/`、`ingest/`、search 文案已同步。
 4. **[已对齐] 拆 `api/runtime.py` 与 `main.py`：** `api/runtime.py` 已收敛为组合根，CLI 已拆入 `src/webarchiver/cli/`。
 5. **[已对齐] route package 治理分层(轻量版)：** 通用 trial 决策放 `route_packages/lifecycle.py`(纯函数),site-ai 特有策略留在 `site_ai/*`;不建 service/repository/registry。
-6. **增加 integration smoke：** Postgres、capture/replay、frontier、site-ai dry-run、handoff extension。
-7. **补 operator dashboard：** schema status、gate reasons、frontier queue、package review、handoff pending。
+6. **[已对齐] 增加 integration smoke：** Postgres、capture/replay、frontier、site-ai dry-run 已有本机闭环 smoke；handoff extension 已有本机 JS smoke，后续只剩真实浏览器扩展环境可选 smoke。
+7. **[已对齐] 补 operator dashboard：** 首页 Operator Dashboard 已显示 schema status、gate reasons、runtime/security 摘要、frontier queue/latest attempts、package review 状态与 handoff pending。
 
 ## 7. 总评
 

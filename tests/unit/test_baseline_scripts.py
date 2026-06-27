@@ -147,7 +147,7 @@ def test_baseline_ingests_playwright_network_urls_as_routed_crawl_candidates() -
 
 def test_baseline_discovered_url_preview_includes_link_context_and_topic_evidence() -> None:
     from scripts.system.baseline_script_base import BaselineCrawlerScript
-    from webarchiver.scoring.topic_profile import TopicProfile
+    from webarchiver.scoring.topic_profile import TopicProfile, TopicSeedUrl
 
     class FakeContext:
         db = None
@@ -168,7 +168,7 @@ def test_baseline_discovered_url_preview_includes_link_context_and_topic_evidenc
                 aliases=("マリみて",),
                 transliterations=(),
                 negative_terms=(),
-                seed_urls=("https://example.com/topic",),
+                seed_urls=(TopicSeedUrl("https://example.com/topic"),),
                 approved_terms=(),
             )
 

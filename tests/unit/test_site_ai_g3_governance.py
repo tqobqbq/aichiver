@@ -380,8 +380,10 @@ def test_generation_fails_when_materialize_round_trip_sample_does_not_match_code
     result = service.generate_for_apex(db, apex, _generation_signal())
 
     assert result["status"] == "failed"
-    assert result["error_kind"] == "SitePackageError"
-    assert "round-trip sample" in result["error"]
+    assert result["error_kind"] == "site_ai_runtime_error"
+    assert result["reason"] == "site_ai_generation_failed"
+    assert result["next_action"] == "inspect_logs"
+    assert "error" not in result
 
 
 def test_generation_refusal_records_refused_site_ai_package(db, tmp_path, monkeypatch) -> None:

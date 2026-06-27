@@ -2,6 +2,14 @@
 
 本文描述简化后的三主线架构（2026-05 全面精简后）。历史的超大自动生成版本已删除；当前文档以精简、准确、可维护为目标。schema 真相以 `src/webarchiver/db/models.py` 为准。
 
+## 状态摘要
+
+| 目标态 | 当前已落地 | 未落地 / 仍需验证 |
+|---|---|---|
+| 三主线共享同一平台内核，脚本或 route package 承载站点逻辑 | `application/`、`api/runtime*.py`、`site_ai/`、`route_packages/lifecycle.py` 已按边界拆分；capture/replay/search、frontier、run-topic 和 site-ai dry-run 均有本机 opt-in smoke | 真实浏览器扩展环境和第三方 live targets 仍需 operator 验证 |
+| 只保存归档证据和可审查事实，不恢复超配持久队列 | capture、artifact、replay URL key、frontier attempts、topic state、route package governance 已是主要事实源；discovery pipeline 已输出 stepwise diagnostics | 更丰富的 operator 分析视图仍可继续补强 |
+| trial 包先隔离试跑，再审查晋升为 trusted | worker subprocess、trial schema、role isolation preflight、lifecycle 决策层已存在；外层 sandbox 选择器已 fail-closed，当前只支持 `none` | 更强 OS/container sandbox 仍是未来独立 runtime boundary，不是当前运行前提 |
+
 ## 三条主线
 
 1. **网页保存（类 Wayback）**：抓取并永久保存页面证据，提供只读回放。

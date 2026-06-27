@@ -166,9 +166,11 @@ def test_capture_url_serializes_trial_blocked_result() -> None:
     assert result == {
         "url": "https://example.com/a",
         "status": "blocked_trial_quota",
+        "error_kind": "quota_exhausted",
         "package_id": 5,
         "trial_run_id": 9,
         "reason": "trial_quota_exhausted",
+        "next_action": "retry_later",
     }
 
 
@@ -210,10 +212,11 @@ def test_capture_url_serializes_trial_execution_failure() -> None:
     assert result == {
         "url": "https://example.com/a",
         "status": "trial_failed",
+        "error_kind": "runtime_error",
+        "reason": "trial_execution_failed",
+        "next_action": "review_package",
         "package_id": 5,
         "trial_run_id": 9,
-        "error_kind": "RuntimeError",
-        "reason": "trial_execution_failed",
     }
 
 

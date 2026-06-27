@@ -5,6 +5,7 @@ from uuid import uuid4
 
 from sqlalchemy.orm import Session
 
+from webarchiver.application.failure_payloads import exception_error_kind
 from webarchiver.db.models import ApexDomain, SiteAiPackage, SiteAiTrialRun
 from webarchiver.route_packages.lifecycle import (
     freeze_package,
@@ -160,9 +161,14 @@ def freeze_package_for_failure(
 
 def compact_failure_evidence(failure: Exception, *, rewrite_failures: int) -> dict[str, object]:
     evidence = getattr(failure, "evidence", None)
+    next_action = "review_failure" if rewrite_failures >= MAX_REWRITE_FAILURES else "regenerate_package"
+    error_kind = exception_error_kind(failure)
     payload = {
         "profile": "site-ai-compact-failure-evidence-v1",
-        "failure_kind": str(getattr(failure, "failure_kind", type(failure).__name__)),
+        "error_kind": error_kind,
+        "reason": "site_ai_trial_failed",
+        "next_action": next_action,
+        "failure_kind": error_kind,
         "message": str(failure)[:300],
         "rewrite_failures": rewrite_failures,
         "raw_html_included": False,

@@ -47,7 +47,12 @@ def test_revisit_candidate_profile_route_returns_400_for_invalid_limit() -> None
             capture_revisit_candidate_profile_route("get", 7, limit=0, db=db)
         except Exception as exc:
             assert getattr(exc, "status_code") == 400
-            assert getattr(exc, "detail") == "limit must be >= 1"
+            assert getattr(exc, "detail") == {
+                "status": "error",
+                "error_kind": "validation_error",
+                "reason": "invalid_revisit_profile_request",
+                "next_action": "fix_request",
+            }
         else:
             raise AssertionError("expected 400")
 
@@ -160,6 +165,22 @@ def test_execute_capture_accepts_null_proxy_url_from_ui() -> None:
     mock_capture.assert_called_once_with(ANY, url="https://example.com", proxy_url=None)
 
 
+def test_execute_capture_returns_structured_failure_for_missing_url() -> None:
+    client = TestClient(create_app())
+
+    response = client.post("/api/captures/execute", json={"url": ""})
+
+    assert response.status_code == 400
+    assert response.json() == {
+        "detail": {
+            "status": "error",
+            "error_kind": "validation_error",
+            "reason": "url_required",
+            "next_action": "fix_request",
+        }
+    }
+
+
 def test_get_capture_returns_payload() -> None:
     capture = type(
         "GetCaptureRow",
@@ -258,7 +279,12 @@ def test_capture_manifest_returns_404_for_missing_capture() -> None:
             capture_manifest("get", 404, db=db)
         except Exception as exc:
             assert getattr(exc, "status_code") == 404
-            assert getattr(exc, "detail") == "capture not found"
+            assert getattr(exc, "detail") == {
+                "status": "error",
+                "error_kind": "not_found",
+                "reason": "capture_not_found",
+                "next_action": "fix_request",
+            }
         else:
             raise AssertionError("expected 404")
 
@@ -271,6 +297,11 @@ def test_capture_dependency_index_returns_404_for_missing_capture() -> None:
             capture_dependency_index("get", 404, db=db)
         except Exception as exc:
             assert getattr(exc, "status_code") == 404
-            assert getattr(exc, "detail") == "capture not found"
+            assert getattr(exc, "detail") == {
+                "status": "error",
+                "error_kind": "not_found",
+                "reason": "capture_not_found",
+                "next_action": "fix_request",
+            }
         else:
             raise AssertionError("expected 404")

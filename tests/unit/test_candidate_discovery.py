@@ -9,7 +9,7 @@ from webarchiver.ai.online_model import HashedFtrlModel
 from webarchiver.candidate_discovery.pending import PendingProbeFeatureCache
 from webarchiver.candidate_discovery.pipeline import DiscoveredUrlIngestor
 from webarchiver.candidate_discovery.types import CandidateScore, UrlCandidate
-from webarchiver.scoring.topic_profile import TopicProfile
+from webarchiver.scoring.topic_profile import TopicProfile, TopicSeedUrl
 from webarchiver.scoring.topic_scorer_versions import DEFAULT_TOPIC_SCORER_PARAMETERS
 
 
@@ -80,7 +80,7 @@ def test_discovery_ingestor_ingests_accepted_and_probe() -> None:
             aliases=(),
             transliterations=(),
             negative_terms=(),
-            seed_urls=("https://example.com/start",),
+            seed_urls=(TopicSeedUrl("https://example.com/start"),),
             approved_terms=(),
         ),
         scorer_parameters=DEFAULT_TOPIC_SCORER_PARAMETERS,
@@ -162,6 +162,30 @@ def test_frontier_admission_respects_domain_and_cached_robots_policy() -> None:
     assert [call["url_id"] for call in calls] == [1]
     assert [item["url"] for item in result.discovered] == ["https://example.com/allowed"]
     assert result.accepted_count == 1
+
+
+def test_discovery_ingestor_emits_stepwise_diagnostics() -> None:
+    policy = _policy()
+    ctx = _Context()
+    ingestor = DiscoveredUrlIngestor(policy=policy, ensure_frontier_state_fn=lambda **kwargs: None)
+
+    result = ingestor.ingest_html_links(
+        ctx,
+        capture_id=7,
+        source_url="https://example.com/start",
+        html='<a href="/blocked/page">Blocked</a><img src="/logo.png">',
+        topic_profile=None,
+        scorer_parameters=DEFAULT_TOPIC_SCORER_PARAMETERS,
+        source_page_score=0,
+    )
+
+    blocked = next(item for item in result.diagnostics if item["url"] == "https://example.com/logo.png")
+    assert blocked["decision"] == "hard_rejected"
+    assert blocked["reject_reason"] == "non-html-asset"
+    assert blocked["steps"][1]["stage"] == "normalize_filter"
+    assert blocked["steps"][1]["reason"] == "non-html-asset"
+    assert blocked["steps"][-1]["stage"] == "frontier_admission"
+    assert blocked["steps"][-1]["reason"] == "non-html-asset"
 
 
 class _Context:

@@ -21,6 +21,7 @@ class CliRuntimeConfigError(ValueError):
 
 
 SANDBOX_PROVIDER_ENV = "WEBARCHIVER_LLM_CLI_SANDBOX_PROVIDER"
+SANDBOX_PROVIDER_PROFILE = "webarchiver-outer-sandbox-provider-v1"
 _SUPPORTED_SANDBOX_PROVIDERS = frozenset({"none"})
 _KNOWN_SANDBOX_PROVIDERS = frozenset({"none", "container", "bubblewrap"})
 
@@ -47,19 +48,31 @@ def build_sandbox_provider_status(raw: str | None = None) -> dict[str, object]:
         resolved = resolve_sandbox_provider(value)
     except CliRuntimeConfigError as exc:
         return {
+            "profile": SANDBOX_PROVIDER_PROFILE,
             "status": "unsupported",
             "provider": value,
+            "outer_sandbox_enabled": False,
+            "fail_closed": True,
             "supported_providers": sorted(_SUPPORTED_SANDBOX_PROVIDERS),
             "known_providers": sorted(_KNOWN_SANDBOX_PROVIDERS),
+            "limitations": ["unsupported_outer_sandbox_provider_fail_closed"],
             "error_kind": type(exc).__name__,
             "message": str(exc),
         }
     return {
+        "profile": SANDBOX_PROVIDER_PROFILE,
         "status": "configured",
         "provider": resolved,
+        "outer_sandbox_enabled": False,
+        "fail_closed": True,
+        "runtime_boundary": "local_process_cli",
         "supported_providers": sorted(_SUPPORTED_SANDBOX_PROVIDERS),
         "known_providers": sorted(_KNOWN_SANDBOX_PROVIDERS),
-        "limitations": ["outer_sandbox_provider_none_only"],
+        "limitations": [
+            "outer_sandbox_provider_none_only",
+            "no_os_container_sandbox",
+            "no_global_network_egress_policy",
+        ],
     }
 
 

@@ -5,8 +5,10 @@ from sqlalchemy import create_engine
 from sqlalchemy.orm import sessionmaker
 
 from webarchiver.capture.escalation import credentials
+from webarchiver.capture.escalation.credentials import build_credential_encryption_status
 from webarchiver.db.models import ApexCredential
 from webarchiver.db.session import Base
+from webarchiver.settings import Settings
 
 
 def _memory_session():
@@ -78,6 +80,31 @@ def test_load_missing_credential_returns_none() -> None:
     db, engine = _memory_session()
     try:
         assert credentials.load_credential(db, 999) is None
+    finally:
+        db.close()
+        engine.dispose()
+
+
+def test_credential_encryption_status_reports_key_source_and_count() -> None:
+    db, engine = _memory_session()
+    try:
+        credentials.store_credential(db, apex_domain_id=1, login_url="https://x/login", username="a", secret="1")
+        db.commit()
+        explicit = build_credential_encryption_status(db, Settings(credential_encryption_key="k" * 32))
+        fallback = build_credential_encryption_status(db, Settings(secret_key="z" * 40))
+        empty_db, empty_engine = _memory_session()
+        try:
+            unused = build_credential_encryption_status(empty_db, Settings(secret_key="z" * 40))
+        finally:
+            empty_db.close()
+            empty_engine.dispose()
+
+        assert explicit["status"] == "ready"
+        assert explicit["key_source"] == "credential_encryption_key"
+        assert explicit["active_credential_count"] == 1
+        assert fallback["status"] == "warning"
+        assert fallback["key_source"] == "secret_key_fallback"
+        assert unused["status"] == "unused"
     finally:
         db.close()
         engine.dispose()

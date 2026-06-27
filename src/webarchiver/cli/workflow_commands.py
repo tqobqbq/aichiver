@@ -97,11 +97,11 @@ def run_seed_topic(args: object, *, archive_service: object) -> None:
             db.commit()
         print(f"# reset frontier_* tables before seeding topic={profile.canonical_name!r}")
     seeded: list[dict[str, object]] = []
-    for seed_url in profile.seed_urls:
+    for seed in profile.seed_urls:
         with SessionLocal() as db:
-            result = archive_service.capture_url(db, seed_url)
+            result = archive_service.capture_url(db, seed.url)
             db.commit()
-        seeded.append({"url": seed_url, "result": result})
+        seeded.append({**seed.metadata(), "result": result})
     print(
         json.dumps(
             {"topic": profile.canonical_name, "seed_count": len(seeded), "seeds": seeded},
@@ -195,6 +195,7 @@ def run_topic_summary() -> None:
         json.dumps(
             {
                 "topic": profile.canonical_name,
+                "seed_urls": [seed.metadata() for seed in profile.seed_urls],
                 "totals": {
                     "urls": int(urls_count),
                     "topic_frontier_states": int(tfs_count),
@@ -227,11 +228,11 @@ def run_topic(args: object, *, archive_service: object) -> None:
                 db.execute(sa_text("DELETE FROM topic_frontier_states"))
                 db.commit()
         seeded: list[dict[str, object]] = []
-        for seed_url in topic.seed_urls:
+        for seed in topic.seed_urls:
             with SessionLocal() as db:
-                result = archive_service.capture_url(db, seed_url)
+                result = archive_service.capture_url(db, seed.url)
                 db.commit()
-            seeded.append({"url": seed_url, "capture_id": result.get("capture_id"), "discovered": (result.get("result") or {}).get("discovered_count")})
+            seeded.append({**seed.metadata(), "capture_id": result.get("capture_id"), "discovered": (result.get("result") or {}).get("discovered_count")})
         phases["seed"] = {"reset": getattr(args, "reset"), "count": len(seeded), "seeds": seeded}
 
     loop_started = time.monotonic()

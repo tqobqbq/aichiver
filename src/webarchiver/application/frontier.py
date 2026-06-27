@@ -14,13 +14,13 @@ from webarchiver.application import frontier_repository
 from webarchiver.application import frontier_run_payloads
 from webarchiver.application import frontier_run_state
 from webarchiver.application import frontier_attempt_audit
+from webarchiver.application.failure_payloads import exception_error_kind
 from webarchiver.application.frontier_evidence import FrontierDecisionEvidence
 from webarchiver.application.frontier_runtime_queue import RuntimeFrontierQueue
 from webarchiver.application.frontier_types import (
     FrontierRow as _FrontierRow,
     RuntimeFrontierItem,
     escalation_outcome as _escalation_outcome,
-    runtime_error_kind as _runtime_error_kind,
 )
 from webarchiver.application.script_execution import ScriptExecutionService
 from webarchiver.application.script_execution_types import (
@@ -223,7 +223,16 @@ class FrontierRunner:
                 )
                 payload["runtime_frontier_queue"] = queue_report
                 self._attach_frontier_decision_audit(payload, projected=projected, selected=selected, status="trial_failed", reason=exc.reason)
-                frontier_run_state.record_failure(db, item=selected, frontier_state=frontier_state, attempt=attempt, payload=payload, status="trial_failed", error_kind=_runtime_error_kind(exc.error_kind), error_message=exc.reason)
+                frontier_run_state.record_failure(
+                    db,
+                    item=selected,
+                    frontier_state=frontier_state,
+                    attempt=attempt,
+                    payload=payload,
+                    status="trial_failed",
+                    error_kind=str(payload["error_kind"]),
+                    error_message=exc.reason,
+                )
                 return payload
             except Exception as exc:
                 payload = frontier_run_payloads.runtime_failure_payload(
@@ -233,8 +242,17 @@ class FrontierRunner:
                     strategy=self._runtime_frontier_strategy,
                 )
                 payload["runtime_frontier_queue"] = queue_report
-                self._attach_frontier_decision_audit(payload, projected=projected, selected=selected, status="failed", reason=str(exc))
-                frontier_run_state.record_failure(db, item=selected, frontier_state=frontier_state, attempt=attempt, payload=payload, status="failed", error_kind=type(exc).__name__, error_message=str(exc))
+                self._attach_frontier_decision_audit(payload, projected=projected, selected=selected, status="failed", reason="runtime_execution_failed")
+                frontier_run_state.record_failure(
+                    db,
+                    item=selected,
+                    frontier_state=frontier_state,
+                    attempt=attempt,
+                    payload=payload,
+                    status="failed",
+                    error_kind=exception_error_kind(exc),
+                    error_message=str(exc),
+                )
                 return payload
 
             if isinstance(result, TrialBlockedResult):
@@ -281,9 +299,20 @@ class FrontierRunner:
                 return payload
             if escalation_outcome == "blocked":
                 payload["status"] = "blocked"
-                error_message = "capture blocked by anti-bot challenge"
-                self._attach_frontier_decision_audit(payload, projected=projected, selected=selected, status="blocked", reason=error_message)
-                frontier_run_state.record_failure(db, item=selected, frontier_state=frontier_state, attempt=attempt, payload=payload, status="blocked", error_kind="escalation_blocked", error_message=error_message)
+                payload["error_kind"] = "challenge_blocked"
+                payload["reason"] = "anti_bot_challenge"
+                payload["next_action"] = "claim_handoff"
+                self._attach_frontier_decision_audit(payload, projected=projected, selected=selected, status="blocked", reason="anti_bot_challenge")
+                frontier_run_state.record_failure(
+                    db,
+                    item=selected,
+                    frontier_state=frontier_state,
+                    attempt=attempt,
+                    payload=payload,
+                    status="blocked",
+                    error_kind="challenge_blocked",
+                    error_message="capture blocked by anti-bot challenge",
+                )
                 return payload
             self._attach_frontier_decision_audit(payload, projected=projected, selected=selected, status=status, reason="selected")
             frontier_run_state.record_success(db, item=selected, frontier_state=frontier_state, attempt=attempt, payload=payload, status=status, now=run_now)

@@ -11,6 +11,9 @@ from webarchiver.ai.cli_runtime import build_sandbox_provider_status
 from webarchiver.application.frontier import FrontierRunner
 from webarchiver.application.storage_lifecycle import build_artifact_storage_health
 from webarchiver.application.worker_preflight import build_worker_preflight
+from webarchiver.capture.escalation.adapters import solver_statuses
+from webarchiver.capture.escalation.credentials import build_credential_encryption_status
+from webarchiver.capture.escalation.proxy_pool import build_proxy_pool_status
 from webarchiver.db.models import (
     CrawlerScript,
     GetCapture,
@@ -110,7 +113,7 @@ def _compute_readiness_summary(
     if checks["production_secret_configured"]:
         ready_reasons.append("production secret key is configured")
     if checks["sandbox_provider_supported"]:
-        ready_reasons.append("outer sandbox provider configuration is supported")
+        ready_reasons.append("outer sandbox provider configuration is fail-closed and supported")
     ready_reasons.append("phase 2 attachment points are documented")
     if local_readiness_mode and (
         not checks["ai_provider_configured"]
@@ -173,9 +176,12 @@ def build_readiness_snapshot(db: Session, *, settings: Settings | None = None) -
 
     projected_items = FrontierRunner().project_frontier(db, limit=500, include_suppressed=True)
     ai_provider = build_ai_provider_status()
+    solver_adapters = solver_statuses(settings)
     sandbox_provider = build_sandbox_provider_status()
     storage = _safe_storage_health(db)
     worker = build_worker_preflight(settings=settings, check_db=False)
+    proxy_pool = build_proxy_pool_status(db, settings)
+    credential_encryption = build_credential_encryption_status(db, settings)
     operator_surfaces = _operator_surfaces()
 
     scheduler_status_counts = {status: 0 for status in _SCHEDULER_STATUSES}
@@ -275,9 +281,12 @@ def build_readiness_snapshot(db: Session, *, settings: Settings | None = None) -
     return {
         "db_schema": db_schema,
         "ai_provider": ai_provider,
+        "solver_adapters": solver_adapters,
         "sandbox_provider": sandbox_provider,
         "storage": storage,
         "worker": worker,
+        "proxy_pool": proxy_pool,
+        "credential_encryption": credential_encryption,
         "operator_surfaces": operator_surfaces,
         "scheduler": scheduler,
         "governance": governance,

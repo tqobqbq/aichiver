@@ -41,11 +41,19 @@ def test_wrap_with_sandbox_is_identity_for_none() -> None:
 
 def test_build_sandbox_provider_status_reports_supported_none() -> None:
     assert build_sandbox_provider_status("none") == {
+        "profile": "webarchiver-outer-sandbox-provider-v1",
         "status": "configured",
         "provider": "none",
+        "outer_sandbox_enabled": False,
+        "fail_closed": True,
+        "runtime_boundary": "local_process_cli",
         "supported_providers": ["none"],
         "known_providers": ["bubblewrap", "container", "none"],
-        "limitations": ["outer_sandbox_provider_none_only"],
+        "limitations": [
+            "outer_sandbox_provider_none_only",
+            "no_os_container_sandbox",
+            "no_global_network_egress_policy",
+        ],
     }
 
 
@@ -54,6 +62,9 @@ def test_build_sandbox_provider_status_reports_known_unsupported_provider() -> N
 
     assert status["status"] == "unsupported"
     assert status["provider"] == "container"
+    assert status["outer_sandbox_enabled"] is False
+    assert status["fail_closed"] is True
+    assert "unsupported_outer_sandbox_provider_fail_closed" in status["limitations"]
     assert status["error_kind"] == "CliRuntimeConfigError"
 
 

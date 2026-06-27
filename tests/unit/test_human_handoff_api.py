@@ -173,7 +173,14 @@ def _client(monkeypatch, *, token="secret-token"):
 def test_api_requires_token(monkeypatch) -> None:
     client, db, engine = _client(monkeypatch)
     try:
-        assert client.get("/api/handoff/next").status_code == 403
+        response = client.get("/api/handoff/next")
+        assert response.status_code == 403
+        assert response.json()["detail"] == {
+            "status": "error",
+            "error_kind": "auth_error",
+            "reason": "invalid_handoff_token",
+            "next_action": "submit_valid_token",
+        }
         assert client.get("/api/handoff/next", headers={"Authorization": "Bearer wrong"}).status_code == 403
     finally:
         db.close(); engine.dispose()
@@ -211,5 +218,25 @@ def test_api_submit_cookies_resumes(monkeypatch) -> None:
         assert response.status_code == 200
         assert response.json()["resumed"] is True
         assert db.query(TopicFrontierState).one().crawl_status == "retry"
+    finally:
+        db.close(); engine.dispose()
+
+
+def test_api_submit_cookies_rejects_invalid_payload_with_structured_detail(monkeypatch) -> None:
+    client, db, engine = _client(monkeypatch)
+    try:
+        auth = {"Authorization": "Bearer secret-token"}
+        response = client.post(
+            "/api/handoff/999/cookies",
+            headers=auth,
+            json={"claim_token": "x", "cookies": "not-a-list"},
+        )
+        assert response.status_code == 400
+        assert response.json()["detail"] == {
+            "status": "error",
+            "error_kind": "validation_error",
+            "reason": "invalid_cookies_payload",
+            "next_action": "fix_request",
+        }
     finally:
         db.close(); engine.dispose()

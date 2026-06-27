@@ -81,6 +81,14 @@ h2 {
   margin-top: 16px;
 }
 
+.operator-dashboard {
+  grid-template-columns: repeat(auto-fit, minmax(240px, 1fr));
+}
+
+.operator-dashboard .wide {
+  min-height: 220px;
+}
+
 .crawl-console {
   grid-template-columns: minmax(0, 1.35fr) minmax(320px, 0.65fr);
   margin-top: 16px;
@@ -324,6 +332,16 @@ button:disabled {
   grid-column: 1 / -1;
   color: var(--muted);
   line-height: 1.45;
+}
+
+.compact-list li {
+  display: grid;
+  grid-template-columns: minmax(0, 0.9fr) minmax(0, 1.1fr);
+}
+
+.compact-list span {
+  min-width: 0;
+  overflow-wrap: anywhere;
 }
 
 .table-wrap {

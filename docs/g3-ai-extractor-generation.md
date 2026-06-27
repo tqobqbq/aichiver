@@ -15,6 +15,14 @@
 Crawl4AI、Firecrawl、Diffbot、Zyte、Crawlee、Apify、Algolia Crawler、Scrapy 等方案对
 “AI 生成站点专用爬虫、只保存有用信息、运行中持续变准”的可借鉴设计。
 
+## 状态摘要
+
+| 目标态 | 当前已落地 | 未落地 / 仍需验证 |
+|---|---|---|
+| AI 从真实 capture 样本生成站点脚本并物化到本机 | provider profile/generate/evaluate、site structure、materialize、script registry、route script binding 已存在；`tests/integration/test_site_ai_dry_run_smoke.py` 覆盖 draft lease、materialize、trial、approval、freeze/rewrite | 真实 LLM 长链路和第三方站点仍需 operator 验证 |
+| 生成脚本只保存 useful payload，不重复保存模板噪声 | generated spec、save policy、benchmark score summary、useful artifact JSON 路径已存在；Operator Dashboard 已集中展示 package 状态 | 更细的 selector/quality drift dashboard 仍可继续扩展 |
+| LLM 调用显式配置和 smoke，不假装离线可用 | AI provider status、AI smoke、response cache TTL 和维护命令已存在 | 成本/配额策略仍主要依赖 provider/API key 层 |
+
 ## 入口
 
 ```bash

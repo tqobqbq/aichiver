@@ -7,6 +7,14 @@
 
 如果需要确认“当前仓库现实上还没收敛好的地方”，请配合阅读 `docs/current-state-and-architecture-debt.md`。
 
+## 状态摘要
+
+| 目标态 | 当前已落地 | 未落地 / 仍需验证 |
+|---|---|---|
+| 平台内核、脚本包、治理层分清目录边界 | `application/`、`api/`、`cli/`、`site_ai/`、`route_packages/`、`scripts/` 已按职责收敛 | 需要继续用文档一致性测试防止旧路径和已删除 API 回流 |
+| 不为单一消费者预置 service/repository/registry 三件套 | route package 通用层保持为 `lifecycle.py`，site-ai 专用治理留在 `site_ai/` | 未来出现第二消费者时再提升抽象层 |
+| 文档描述当前代码，不把历史目标误作已挂载能力 | mounted API、metadata-only search、browser ingest 范围已校准 | 主文档仍需持续维护目标态 / 现实 / 缺口摘要 |
+
 ## 文档层级
 
 当你需要决定仓库下一步应该做什么时，使用以下顺序：

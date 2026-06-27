@@ -6,7 +6,11 @@ from webarchiver.scoring.topic_link_scorer import (
 )
 from webarchiver.scoring.topic_scorer_versions import DEFAULT_TOPIC_SCORER_PARAMETERS, scorer_parameters_from_json
 from webarchiver.scoring.topic_terms import any_term_matches
-from webarchiver.scoring.topic_profile import TopicProfile
+from webarchiver.scoring.topic_profile import TopicProfile, TopicSeedUrl
+
+
+def _seed_urls() -> tuple[TopicSeedUrl, ...]:
+    return (TopicSeedUrl("https://example.com/topic/maria-sama"),)
 
 
 def test_any_term_matches_accepts_text_then_terms() -> None:
@@ -20,7 +24,7 @@ def test_score_topic_link_rewards_alias_matches_and_main_content_context() -> No
         aliases=("マリア様がみてる", "マリみて"),
         transliterations=("Maria-sama ga Miteru",),
         negative_terms=("fanfiction",),
-        seed_urls=("https://example.com/topic/maria-sama",),
+        seed_urls=_seed_urls(),
         approved_terms=("福沢祐巳",),
     )
     features = compute_features(
@@ -47,7 +51,7 @@ def test_score_topic_link_exposes_reproducible_feature_log() -> None:
         aliases=("マリみて",),
         transliterations=(),
         negative_terms=(),
-        seed_urls=("https://example.com/topic/maria-sama",),
+        seed_urls=_seed_urls(),
         approved_terms=(),
     )
     features = compute_features(
@@ -82,7 +86,7 @@ def test_score_topic_link_penalizes_footer_and_negative_term_collisions() -> Non
         aliases=("マリア様がみてる",),
         transliterations=("Maria-sama ga Miteru",),
         negative_terms=("fanfiction",),
-        seed_urls=("https://example.com/topic/maria-sama",),
+        seed_urls=_seed_urls(),
         approved_terms=(),
     )
     features = compute_features(
@@ -107,7 +111,7 @@ def test_score_topic_link_penalizes_boilerplate_context_regions() -> None:
         aliases=("マリア様がみてる",),
         transliterations=("Maria-sama ga Miteru",),
         negative_terms=(),
-        seed_urls=("https://example.com/topic/maria-sama",),
+        seed_urls=_seed_urls(),
         approved_terms=(),
     )
 
@@ -146,7 +150,7 @@ def test_score_topic_link_counts_approved_terms_as_positive_topic_terms() -> Non
         aliases=(),
         transliterations=(),
         negative_terms=(),
-        seed_urls=("https://example.com/topic/maria-sama",),
+        seed_urls=_seed_urls(),
         approved_terms=("福沢祐巳",),
     )
     features = compute_features(
@@ -170,7 +174,7 @@ def test_score_topic_link_rewards_topic_terms_in_target_url_tokens() -> None:
         aliases=(),
         transliterations=(),
         negative_terms=(),
-        seed_urls=("https://example.com/topic/maria-sama",),
+        seed_urls=_seed_urls(),
         approved_terms=("Fukuzawa Yumi",),
     )
     features = compute_features(
@@ -194,7 +198,7 @@ def test_score_topic_link_does_not_penalize_negative_source_page_score() -> None
         aliases=("マリみて",),
         transliterations=(),
         negative_terms=(),
-        seed_urls=("https://example.com/topic/maria-sama",),
+        seed_urls=_seed_urls(),
         approved_terms=(),
     )
     features = compute_features(
@@ -217,7 +221,7 @@ def test_parameterized_scorer_reproduces_default_rule_version() -> None:
         aliases=("マリみて",),
         transliterations=(),
         negative_terms=("fanfiction",),
-        seed_urls=("https://example.com/topic/maria-sama",),
+        seed_urls=_seed_urls(),
         approved_terms=("福沢祐巳",),
     )
     features = compute_features(
@@ -267,7 +271,7 @@ def test_default_scorer_does_not_apply_trap_penalty_for_rule_v1() -> None:
         aliases=("マリみて",),
         transliterations=(),
         negative_terms=(),
-        seed_urls=("https://example.com/topic/maria-sama",),
+        seed_urls=_seed_urls(),
         approved_terms=(),
     )
     features = compute_features(
@@ -302,7 +306,7 @@ def test_custom_parameters_change_score_breakdown() -> None:
         aliases=("マリみて",),
         transliterations=(),
         negative_terms=(),
-        seed_urls=("https://example.com/topic/maria-sama",),
+        seed_urls=_seed_urls(),
         approved_terms=(),
     )
     features = compute_features(

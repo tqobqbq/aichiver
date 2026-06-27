@@ -4,110 +4,111 @@
 // person solves it (content.js banner button, or auto-detected captcha token)
 // captures the page's cookies and posts them back so the crawl resumes.
 
+if (typeof importScripts === "function") importScripts("handoff_core.js");
+if (typeof HandoffCore === "undefined" && typeof require === "function") {
+  var HandoffCore = require("./handoff_core.js");
+}
+
 const POLL_ALARM = "wa-handoff-poll";
-
-chrome.runtime.onInstalled.addListener(schedulePoll);
-chrome.runtime.onStartup.addListener(schedulePoll);
-chrome.alarms.onAlarm.addListener((alarm) => {
-  if (alarm.name === POLL_ALARM) pollOnce();
-});
-
-function schedulePoll() {
-  chrome.alarms.create(POLL_ALARM, { periodInMinutes: 0.5 });
-}
-
-async function getConfig() {
-  const { apiBase, token } = await chrome.storage.local.get(["apiBase", "token"]);
-  return { apiBase: (apiBase || "").replace(/\/+$/, ""), token: token || "" };
-}
-
-async function trackedTabs() {
-  return (await chrome.storage.session.get("tabs")).tabs || {};
-}
-
-async function pollOnce() {
-  const { apiBase, token } = await getConfig();
-  if (!apiBase || !token) return { ok: false, reason: "not_configured" };
-  let response;
-  try {
-    response = await fetch(`${apiBase}/api/handoff/next`, { headers: { Authorization: `Bearer ${token}` } });
-  } catch (error) {
-    return { ok: false, reason: String(error) };
-  }
-  if (response.status === 204) return { ok: true, claimed: false };
-  if (response.status !== 200) return { ok: false, reason: `http_${response.status}` };
-  const challenge = await response.json();
-  const tab = await chrome.tabs.create({ url: challenge.url, active: true });
-  const tabs = await trackedTabs();
-  tabs[tab.id] = challenge;
-  await chrome.storage.session.set({ tabs });
-  return { ok: true, claimed: true, challenge };
-}
-
-async function submitSolved(tabId, challenge) {
-  const { apiBase, token } = await getConfig();
-  if (!apiBase || !token) return;
-  const target = challenge.final_url || challenge.url;
-  const cookies = await chrome.cookies.getAll({ url: target });
-  const body = JSON.stringify({
-    claim_token: challenge.claim_token,
-    final_url: target,
-    user_agent: navigator.userAgent,
-    cookies: cookies.map((c) => ({
-      name: c.name,
-      value: c.value,
-      domain: c.domain,
-      path: c.path,
-      secure: c.secure,
-      httpOnly: c.httpOnly,
-      expires: c.expirationDate,
-      sameSite: c.sameSite,
-    })),
+if (typeof chrome !== "undefined") {
+  const HandoffBackground = createHandoffBackground({
+    chromeApi: chrome,
+    fetchFn: fetch,
+    navigatorObj: navigator,
   });
-  try {
-    await fetch(`${apiBase}/api/handoff/${challenge.challenge_id}/cookies`, {
-      method: "POST",
-      headers: { "Content-Type": "application/json", Authorization: `Bearer ${token}` },
-      body,
-    });
-  } catch (error) {
-    // Leave the tab open so the operator can retry; the claim will expire and re-queue.
-    return;
-  }
-  const tabs = await trackedTabs();
-  delete tabs[tabId];
-  await chrome.storage.session.set({ tabs });
-  try {
-    await chrome.tabs.remove(tabId);
-  } catch (error) {
-    /* tab already closed */
-  }
+
+  chrome.runtime.onInstalled.addListener(HandoffBackground.schedulePoll);
+  chrome.runtime.onStartup.addListener(HandoffBackground.schedulePoll);
+  chrome.alarms.onAlarm.addListener((alarm) => {
+    if (alarm.name === POLL_ALARM) HandoffBackground.pollOnce();
+  });
+
+  chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
+    (async () => {
+      const tabId = sender.tab && sender.tab.id;
+      if (message.type === "poll-now") {
+        sendResponse(await HandoffBackground.pollOnce());
+        return;
+      }
+      const tabs = await HandoffBackground.trackedTabs();
+      if (message.type === "whoami") {
+        sendResponse({ challenge: tabs[tabId] || null });
+        return;
+      }
+      if (message.type === "solved" && tabs[tabId]) {
+        await HandoffBackground.submitSolved(tabId, tabs[tabId]);
+      }
+      sendResponse({ ok: true });
+    })();
+    return true; // keep the message channel open for the async response
+  });
+
+  chrome.tabs.onRemoved.addListener(async (tabId) => {
+    const tabs = await HandoffBackground.trackedTabs();
+    if (tabs[tabId]) await chrome.storage.session.set({ tabs: HandoffCore.forgetTab(tabs, tabId) });
+  });
 }
 
-chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
-  (async () => {
-    const tabId = sender.tab && sender.tab.id;
-    if (message.type === "poll-now") {
-      sendResponse(await pollOnce());
+function createHandoffBackground({ chromeApi, fetchFn, navigatorObj }) {
+  function schedulePoll() {
+    chromeApi.alarms.create(POLL_ALARM, { periodInMinutes: 0.5 });
+  }
+
+  async function getConfig() {
+    const { apiBase, token } = await chromeApi.storage.local.get(["apiBase", "token"]);
+    return HandoffCore.normalizeConfig({ apiBase, token });
+  }
+
+  async function trackedTabs() {
+    return (await chromeApi.storage.session.get("tabs")).tabs || {};
+  }
+
+  async function pollOnce() {
+    const { apiBase, token } = await getConfig();
+    if (!apiBase || !token) return { ok: false, reason: "not_configured" };
+    let response;
+    try {
+      response = await fetchFn(`${apiBase}/api/handoff/next`, { headers: { Authorization: `Bearer ${token}` } });
+    } catch (error) {
+      return { ok: false, reason: String(error) };
+    }
+    if (response.status === 204) return { ok: true, claimed: false };
+    if (response.status !== 200) return { ok: false, reason: `http_${response.status}` };
+    const challenge = await response.json();
+    const tab = await chromeApi.tabs.create({ url: challenge.url, active: true });
+    await chromeApi.storage.session.set({ tabs: HandoffCore.rememberTab(await trackedTabs(), tab.id, challenge) });
+    return { ok: true, claimed: true, challenge };
+  }
+
+  async function submitSolved(tabId, challenge) {
+    const { apiBase, token } = await getConfig();
+    if (!apiBase || !token) return;
+    const target = challenge.final_url || challenge.url;
+    const payload = HandoffCore.cookiePayload({
+      challenge,
+      cookies: await chromeApi.cookies.getAll({ url: target }),
+      userAgent: navigatorObj.userAgent,
+    });
+    try {
+      await fetchFn(`${apiBase}${payload.endpointPath}`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json", Authorization: `Bearer ${token}` },
+        body: JSON.stringify(payload.body),
+      });
+    } catch (error) {
+      // Leave the tab open so the operator can retry; the claim will expire and re-queue.
       return;
     }
     const tabs = await trackedTabs();
-    if (message.type === "whoami") {
-      sendResponse({ challenge: tabs[tabId] || null });
-      return;
+    await chromeApi.storage.session.set({ tabs: HandoffCore.forgetTab(tabs, tabId) });
+    try {
+      await chromeApi.tabs.remove(tabId);
+    } catch (error) {
+      /* tab already closed */
     }
-    if (message.type === "solved" && tabs[tabId]) {
-      await submitSolved(tabId, tabs[tabId]);
-    }
-    sendResponse({ ok: true });
-  })();
-  return true; // keep the message channel open for the async response
-});
-
-chrome.tabs.onRemoved.addListener(async (tabId) => {
-  const tabs = await trackedTabs();
-  if (tabs[tabId]) {
-    delete tabs[tabId];
-    await chrome.storage.session.set({ tabs });
   }
-});
+
+  return { schedulePoll, pollOnce, submitSolved, trackedTabs };
+}
+
+if (typeof module !== "undefined") module.exports = { createHandoffBackground };

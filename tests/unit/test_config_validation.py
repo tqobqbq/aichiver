@@ -27,7 +27,7 @@ def test_validate_config_rejects_profile_registry_and_bad_seed_url(tmp_path) -> 
     policy_path = tmp_path / "url-filter-policy.json"
     topic_payload = _valid_topic_payload()
     topic_payload["profiles"] = [{"canonical_name": "second"}]
-    topic_payload["seed_urls"] = ["ftp://example.com/file"]
+    topic_payload["seed_urls"] = [{"url": "ftp://example.com/file"}]
     topic_path.write_text(json.dumps(topic_payload), encoding="utf-8")
     policy_path.write_text(json.dumps(_valid_policy_payload()), encoding="utf-8")
 
@@ -42,13 +42,42 @@ def test_validate_config_rejects_profile_registry_and_bad_seed_url(tmp_path) -> 
     assert "must be an absolute http(s) URL" in messages
 
 
+def test_validate_config_rejects_legacy_string_seed_urls(tmp_path) -> None:
+    topic_path = tmp_path / "topic-profile.json"
+    policy_path = tmp_path / "url-filter-policy.json"
+    topic_payload = _valid_topic_payload()
+    topic_payload["seed_urls"] = ["https://example.com/legacy"]
+    topic_path.write_text(json.dumps(topic_payload), encoding="utf-8")
+    policy_path.write_text(json.dumps(_valid_policy_payload()), encoding="utf-8")
+
+    result = validate_config(
+        Settings(topic_profile_path=str(topic_path)),
+        url_filter_policy_path=policy_path,
+    )
+
+    assert result["status"] == "invalid"
+    assert {
+        "scope": "topic_profile",
+        "field": "seed_urls[0]",
+        "message": "must be an object with url",
+    } in result["errors"]
+
+
 def _valid_topic_payload() -> dict[str, object]:
     return {
         "canonical_name": "example",
         "aliases": ["Example"],
         "transliterations": ["Example"],
         "negative_terms": ["shop"],
-        "seed_urls": ["https://example.com/"],
+        "seed_urls": [
+            {
+                "url": "https://example.com/",
+                "source": "official-index",
+                "priority": 10,
+                "language": "en",
+                "site_type": "index",
+            }
+        ],
         "approved_terms": ["example"],
     }
 

@@ -3,11 +3,12 @@ from __future__ import annotations
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
-from webarchiver.api.routes_overview import system_overview
+from webarchiver.api.routes_overview import operator_dashboard, system_overview
 
 
 def test_overview_route_exists() -> None:
     assert callable(system_overview)
+    assert callable(operator_dashboard)
 
 
 def test_system_overview_uses_runtime_frontier_projection_counts_and_recent_items() -> None:
@@ -266,3 +267,169 @@ def test_system_overview_includes_script_status_summary() -> None:
             "active": 1,
         },
     }
+
+
+def test_operator_dashboard_summarizes_operator_surfaces() -> None:
+    projected = SimpleNamespace(
+        url=SimpleNamespace(id=31),
+        hints=SimpleNamespace(priority_hint=88, reason_tags=("topic",), suppression_hint=None),
+        status="queued",
+        eligible_by_domain=True,
+        next_eligible_at=None,
+        attempt_count=0,
+    )
+    attempt = SimpleNamespace(
+        id=4,
+        url_id=31,
+        status="captured",
+        error_kind=None,
+        started_at=None,
+        finished_at=None,
+        result_json={"capture_kind": "get", "capture_id": 9},
+    )
+    package = SimpleNamespace(
+        id=6,
+        apex_hostname="example.com",
+        status="candidate",
+        consecutive_successes=10,
+        production_success_count=0,
+        reviewed_at=None,
+    )
+    handoff = SimpleNamespace(
+        id=8,
+        apex_domain_id=2,
+        challenge_kind="cloudflare",
+        status="pending",
+        claimed_at=None,
+        expires_at=None,
+    )
+
+    class QueryStub:
+        def __init__(self, rows):
+            self.rows = rows
+
+        def filter(self, *_args, **_kwargs):
+            return self
+
+        def order_by(self, *_args, **_kwargs):
+            return self
+
+        def limit(self, _value):
+            return self
+
+        def all(self):
+            return self.rows
+
+    db = MagicMock()
+    db.query.side_effect = lambda model: QueryStub(
+        {
+            "FrontierAttempt": [attempt],
+            "SiteAiPackage": [package],
+            "PendingHumanChallenge": [handoff],
+        }.get(model.__name__, [])
+    )
+    readiness = {
+        "db_schema": {
+            "status": "ready",
+            "current_revision": "0099_final_schema",
+            "expected_revision": "0099_final_schema",
+            "metadata_fingerprint": "abc",
+            "reasons": [],
+        },
+        "readiness_summary": {
+            "status": "ready",
+            "reasons": ["frontier projection is available"],
+            "checks": {"db_schema_ready": True},
+        },
+        "ai_provider": {
+            "status": "configured",
+            "provider_name": "codex",
+            "transport": "cli",
+            "binary": "codex",
+            "binary_path": "/usr/bin/codex",
+        },
+        "sandbox_provider": {
+            "status": "configured",
+            "provider": "none",
+            "runtime_boundary": "local_process_cli",
+            "outer_sandbox_enabled": False,
+            "fail_closed": True,
+        },
+        "solver_adapters": {
+            "selected": {"cloudflare": None, "captcha": None},
+            "plugins": [
+                {"name": "flaresolverr", "kind": "cloudflare", "configured": False, "enabled": False},
+                {"name": "2captcha", "kind": "captcha", "configured": False, "enabled": False},
+            ],
+        },
+        "proxy_pool": {
+            "status": "disabled",
+            "reason": "proxy_pool_disabled",
+            "available_count": 0,
+            "enabled_count": 0,
+            "total_count": 0,
+        },
+        "credential_encryption": {
+            "status": "unused",
+            "reason": "no_credentials_stored",
+            "active_credential_count": 0,
+            "key_source": None,
+        },
+        "worker": {
+            "status": "disabled",
+            "checks": {"trial_db_role_isolation_enabled": False},
+            "reasons": ["trial DB role isolation is disabled"],
+        },
+        "storage": {
+            "status": "healthy",
+            "storage_backend": "LocalArtifactStorage",
+            "referenced_key_count": 1,
+            "stored_key_count": 1,
+            "orphan_count": 0,
+            "missing_reference_count": 0,
+        },
+    }
+
+    with (
+        patch("webarchiver.api.routes_overview.build_readiness_snapshot", return_value=readiness),
+        patch("webarchiver.api.routes_overview.service.frontier_runner.project_frontier", return_value=[projected]),
+        patch(
+            "webarchiver.api.routes_overview.service.frontier_runner.runtime_frontier_queue_status",
+            return_value={"queue_size": 1, "durable": False},
+        ),
+    ):
+        result = operator_dashboard(db=db)
+
+    assert result["schema"]["status"] == "ready"
+    assert result["readiness"]["status"] == "ready"
+    assert result["runtime"]["status"] == "ready"
+    assert [row["primary"] for row in result["runtime"]["items"]] == [
+        "AI provider",
+        "Outer sandbox",
+        "Solver adapters",
+        "Proxy pool",
+        "Credential encryption",
+        "Worker preflight",
+        "Artifact storage",
+    ]
+    runtime_items = {row["primary"]: row for row in result["runtime"]["items"]}
+    assert runtime_items["Outer sandbox"]["secondary"] == "none / local_process_cli / outer sandbox off / fail-closed"
+    assert runtime_items["Solver adapters"]["secondary"] == "cloudflare off / captcha off / 0 configured"
+    assert runtime_items["Proxy pool"]["secondary"] == "0 available / 0 enabled / 0 total / proxy_pool_disabled"
+    assert runtime_items["Credential encryption"]["secondary"] == "0 stored / no_credentials_stored"
+    assert result["frontier"]["queue"]["eligible"] == 1
+    assert result["frontier"]["latest_attempts"] == [
+        {
+            "id": 4,
+            "url_id": 31,
+            "status": "captured",
+            "error_kind": None,
+            "started_at": None,
+            "finished_at": None,
+            "capture_kind": "get",
+            "capture_id": 9,
+        }
+    ]
+    assert result["site_ai"]["status_counts"] == {"candidate": 1}
+    assert result["handoff"]["pending_count"] == 1
+    assert result["handoff"]["status_counts"] == {"pending": 1}

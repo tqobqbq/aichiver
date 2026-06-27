@@ -20,9 +20,27 @@
     "ebay listing"
   ],
   "seed_urls": [
-    "http://zentan.web.fc2.com/menu.html",
-    "https://www.baka-tsuki.org/project/index.php?title=Maria-sama_ga_Miteru",
-    "http://wato.skr.jp/marimite-tt/?continueFlag=f58c4b1fd5ec23035a52c59831a152e2"
+    {
+      "url": "http://zentan.web.fc2.com/menu.html",
+      "source": "fan-site-index",
+      "priority": 100,
+      "language": "ja",
+      "site_type": "index"
+    },
+    {
+      "url": "https://www.baka-tsuki.org/project/index.php?title=Maria-sama_ga_Miteru",
+      "source": "translation-project",
+      "priority": 90,
+      "language": "en",
+      "site_type": "wiki"
+    },
+    {
+      "url": "http://wato.skr.jp/marimite-tt/?continueFlag=f58c4b1fd5ec23035a52c59831a152e2",
+      "source": "fan-site-reference",
+      "priority": 70,
+      "language": "ja",
+      "site_type": "reference"
+    }
   ],
   "approved_terms": [
     "マリア様がみてる",

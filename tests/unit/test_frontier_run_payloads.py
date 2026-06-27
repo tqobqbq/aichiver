@@ -62,6 +62,22 @@ def test_execution_latency_ms_is_never_negative() -> None:
     assert frontier_run_payloads.execution_latency_ms(started_at=10.0, finished_at=9.0) == 0
 
 
+def test_runtime_failure_payload_uses_low_cardinality_failure_fields() -> None:
+    item = _runtime_item()
+    payload = frontier_run_payloads.runtime_failure_payload(
+        RuntimeError("database refused https://example.com/private"),
+        item=item,
+        attempt=FrontierAttempt(id=8, url_id=item.url.id, status="selected"),
+        strategy=DEFAULT_FRONTIER_STRATEGY,
+    )
+
+    assert payload["status"] == "failed"
+    assert payload["error_kind"] == "runtime_error"
+    assert payload["reason"] == "runtime_execution_failed"
+    assert payload["next_action"] == "inspect_logs"
+    assert "error" not in payload
+
+
 def _runtime_item() -> RuntimeFrontierItem:
     now = datetime(2026, 5, 30, 12, tzinfo=UTC)
     url = Url(

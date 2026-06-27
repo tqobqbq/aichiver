@@ -13,9 +13,9 @@ _TOPIC_REQUIRED_LISTS = (
     "aliases",
     "transliterations",
     "negative_terms",
-    "seed_urls",
     "approved_terms",
 )
+_TOPIC_SEED_URL_FIELDS = frozenset({"url", "source", "priority", "language", "site_type"})
 _POLICY_REQUIRED_LISTS = (
     "allowed_schemes",
     "asset_suffixes",
@@ -102,18 +102,34 @@ def _validate_topic_payload(payload: dict[str, Any]) -> list[dict[str, str]]:
         values = payload.get(key)
         if not _is_string_list(values):
             errors.append({"scope": "topic_profile", "field": key, "message": "must be a list of strings"})
-    for index, seed_url in enumerate(payload.get("seed_urls") or []):
-        if not isinstance(seed_url, str):
+    errors.extend(_validate_seed_urls(payload.get("seed_urls")))
+    return errors
+
+
+def _validate_seed_urls(value: object) -> list[dict[str, str]]:
+    errors: list[dict[str, str]] = []
+    if not isinstance(value, list) or not value:
+        return [{"scope": "topic_profile", "field": "seed_urls", "message": "must be a non-empty list of seed URL objects"}]
+    for index, seed_url in enumerate(value):
+        field = f"seed_urls[{index}]"
+        if not isinstance(seed_url, dict):
+            errors.append({"scope": "topic_profile", "field": field, "message": "must be an object with url"})
             continue
-        parsed = urlparse(seed_url)
-        if parsed.scheme not in {"http", "https"} or not parsed.netloc:
-            errors.append(
-                {
-                    "scope": "topic_profile",
-                    "field": f"seed_urls[{index}]",
-                    "message": "must be an absolute http(s) URL",
-                }
-            )
+        unknown = sorted(set(seed_url) - _TOPIC_SEED_URL_FIELDS)
+        if unknown:
+            errors.append({"scope": "topic_profile", "field": field, "message": f"unknown fields: {', '.join(unknown)}"})
+        url = seed_url.get("url")
+        if not isinstance(url, str) or not url.strip():
+            errors.append({"scope": "topic_profile", "field": f"{field}.url", "message": "must be a non-empty string"})
+        elif not _is_http_url(url):
+            errors.append({"scope": "topic_profile", "field": f"{field}.url", "message": "must be an absolute http(s) URL"})
+        for key in ("source", "language", "site_type"):
+            metadata = seed_url.get(key)
+            if metadata is not None and (not isinstance(metadata, str) or not metadata.strip()):
+                errors.append({"scope": "topic_profile", "field": f"{field}.{key}", "message": "must be a non-empty string when present"})
+        priority = seed_url.get("priority")
+        if priority is not None and (not isinstance(priority, int) or isinstance(priority, bool) or priority < 0):
+            errors.append({"scope": "topic_profile", "field": f"{field}.priority", "message": "must be a non-negative integer when present"})
     return errors
 
 
@@ -141,6 +157,11 @@ def _validate_policy_payload(payload: dict[str, Any]) -> list[dict[str, str]]:
 
 def _is_string_list(value: object) -> bool:
     return isinstance(value, list) and all(isinstance(item, str) and item.strip() for item in value)
+
+
+def _is_http_url(value: str) -> bool:
+    parsed = urlparse(value)
+    return parsed.scheme in {"http", "https"} and bool(parsed.netloc)
 
 
 def _is_positive_int(value: object) -> bool:

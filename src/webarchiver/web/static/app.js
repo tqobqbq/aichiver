@@ -1,6 +1,7 @@
 const endpoints = {
   readiness: '/api/readiness',
   overview: '/api/overview',
+  operator: '/api/overview/operator',
   frontierSummary: '/api/frontier/summary',
   captures: '/api/captures',
   captureExecute: '/api/captures/execute',
@@ -27,11 +28,11 @@ const setStatusClass = (id, status) => {
     return;
   }
   element.classList.remove('ok', 'warn', 'bad', 'info');
-  if (status === 'ready' || status === 'configured') {
+  if (status === 'ready' || status === 'configured' || status === 'healthy') {
     element.classList.add('ok');
-  } else if (status === 'needs_review' || status === 'not_ready') {
+  } else if (status === 'needs_review' || status === 'not_ready' || status === 'warning' || status === 'degraded' || status === 'needs_attention') {
     element.classList.add('warn');
-  } else if (status === 'error' || status === 'not_configured') {
+  } else if (status === 'error' || status === 'not_configured' || status === 'unsupported') {
     element.classList.add('bad');
   } else {
     element.classList.add('info');
@@ -240,6 +241,59 @@ const renderOverview = (payload) => {
   ];
   text('review-count', `${reviewRows.length} recent`);
   renderList('review-list', reviewRows, 'No recent trials', formatRow);
+};
+
+const renderOperatorDashboard = (payload) => {
+  const schema = payload.schema || {};
+  const readiness = payload.readiness || {};
+  const schemaStatus = schema.status || 'unknown';
+  text('operator-schema-status', schemaStatus.replaceAll('_', ' '));
+  setStatusClass('operator-schema-status', schemaStatus);
+  renderList('operator-schema-list', [
+    { primary: 'DB schema', secondary: [schema.revision, schema.expected_revision].filter(Boolean).join(' / ') || 'revision unavailable' },
+    { primary: 'Gate', secondary: readiness.reasons?.[0] || readiness.status || 'no gate reason' },
+  ], 'Schema status unavailable', (row) => [row.primary, row.secondary]);
+
+  const runtime = payload.runtime || {};
+  const runtimeStatus = runtime.status || 'unknown';
+  text('operator-runtime-status', runtimeStatus.replaceAll('_', ' '));
+  setStatusClass('operator-runtime-status', runtimeStatus);
+  renderList('operator-runtime-list', runtime.items || [], 'Runtime status unavailable', (row) => [
+    row.primary || 'Runtime check',
+    `${row.status || 'unknown'} / ${row.secondary || 'status unavailable'}`,
+  ]);
+
+  const frontier = payload.frontier || {};
+  const queue = frontier.queue || {};
+  text('operator-frontier-status', `${queue.eligible ?? 0} ready`);
+  setStatusClass('operator-frontier-status', (queue.eligible ?? 0) > 0 ? 'ready' : 'info');
+  renderList('operator-frontier-list', queue.items || [], 'No frontier queue items', (row) => [
+    `URL #${row.url_id}`,
+    `${row.status} / priority ${row.priority ?? 0} / attempts ${row.attempt_count ?? 0}`,
+  ]);
+
+  const attempts = frontier.latest_attempts || [];
+  text('operator-attempt-status', `${attempts.length} shown`);
+  renderList('operator-attempt-list', attempts, 'No frontier attempts', (row) => [
+    `Attempt #${row.id}`,
+    row.capture_kind && row.capture_id
+      ? `${row.status} / ${row.capture_kind} #${row.capture_id}`
+      : `${row.status}${row.error_kind ? ` / ${row.error_kind}` : ''}`,
+  ]);
+
+  const siteAi = payload.site_ai || {};
+  const handoff = payload.handoff || {};
+  text('operator-package-status', `${siteAi.total ?? 0} packages / ${handoff.pending_count ?? 0} handoff`);
+  setStatusClass('operator-package-status', (handoff.pending_count ?? 0) > 0 ? 'needs_review' : 'info');
+  const packageRows = (siteAi.packages || []).map((row) => ({
+    primary: `${row.apex_hostname || 'apex'} #${row.id}`,
+    secondary: `${row.status} / trial ${row.consecutive_successes ?? 0} / prod ${row.production_success_count ?? 0}`,
+  }));
+  const handoffRows = (handoff.items || []).map((row) => ({
+    primary: `Handoff #${row.id}`,
+    secondary: `${row.challenge_kind} / ${row.status}`,
+  }));
+  renderList('operator-package-list', [...handoffRows, ...packageRows], 'No package or handoff items', (row) => [row.primary, row.secondary]);
 };
 
 const renderFrontierSummary = (payload) => {
@@ -475,9 +529,10 @@ const renderError = (label, error) => {
 
 const boot = async () => {
   text('last-updated', new Date().toLocaleString());
-  const [readiness, overview, frontierSummary, captures, generatedScripts, siteAiPackages] = await Promise.allSettled([
+  const [readiness, overview, operator, frontierSummary, captures, generatedScripts, siteAiPackages] = await Promise.allSettled([
     fetchJson(endpoints.readiness),
     fetchJson(endpoints.overview),
+    fetchJson(endpoints.operator),
     fetchJson(endpoints.frontierSummary),
     fetchJson(endpoints.captures),
     fetchJson(endpoints.generatedScripts),
@@ -498,6 +553,26 @@ const boot = async () => {
   } else {
     text('review-count', 'Unavailable');
     renderList('review-list', [], 'Review data unavailable', () => ['', '']);
+  }
+
+  if (operator.status === 'fulfilled') {
+    renderOperatorDashboard(operator.value);
+  } else {
+    text('operator-schema-status', 'Unavailable');
+    setStatusClass('operator-schema-status', 'error');
+    renderList('operator-schema-list', [], 'Schema data unavailable', () => ['', '']);
+    text('operator-runtime-status', 'Unavailable');
+    setStatusClass('operator-runtime-status', 'error');
+    renderList('operator-runtime-list', [], 'Runtime data unavailable', () => ['', '']);
+    text('operator-frontier-status', 'Unavailable');
+    setStatusClass('operator-frontier-status', 'error');
+    renderList('operator-frontier-list', [], 'Frontier data unavailable', () => ['', '']);
+    text('operator-attempt-status', 'Unavailable');
+    setStatusClass('operator-attempt-status', 'error');
+    renderList('operator-attempt-list', [], 'Attempt data unavailable', () => ['', '']);
+    text('operator-package-status', 'Unavailable');
+    setStatusClass('operator-package-status', 'error');
+    renderList('operator-package-list', [], 'Package data unavailable', () => ['', '']);
   }
 
   if (frontierSummary.status === 'fulfilled') {

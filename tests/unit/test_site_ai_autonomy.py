@@ -1,7 +1,7 @@
 from unittest.mock import MagicMock
 
 from webarchiver.db.models import ApexDomain, SiteAiPackage
-from webarchiver.site_ai.autonomy import apply_autonomy_resources, autonomy_resource_plan, run_autonomous_once
+from webarchiver.site_ai.autonomy import apply_autonomy_resources, approve_autonomy, autonomy_resource_plan, run_autonomous_once
 
 
 def test_autonomy_resource_plan_declares_isolated_schema_role_and_limits() -> None:
@@ -55,3 +55,25 @@ def test_run_autonomous_once_holds_paused_apex() -> None:
 
     assert result["status"] == "held"
     assert result["apex_status"] == "paused"
+
+
+def test_approve_autonomy_transitions_approved_package(tmp_path) -> None:
+    package = SiteAiPackage(
+        id=7,
+        apex_domain_id=3,
+        apex_hostname="example.com",
+        package_path=str(tmp_path),
+        status="approved",
+        manifest_json={"autonomy": {"enabled": True}},
+    )
+    query = MagicMock()
+    query.filter.return_value.one_or_none.return_value = package
+    db = MagicMock()
+    db.query.return_value = query
+
+    result = approve_autonomy(db, package_id=7, review_note="allow daemon", resource_apply={"status": "skipped"})
+
+    assert result is package
+    assert package.status == "autonomous"
+    assert package.review_note == "allow daemon"
+    db.flush.assert_called_once_with()

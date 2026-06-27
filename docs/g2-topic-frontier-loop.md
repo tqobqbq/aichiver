@@ -6,10 +6,18 @@
 
 支柱 2 把 topic profile 的 seed URL 扩展成一个可持续的主题 frontier：脚本发现链接，评分器给链接打 topic score，frontier runner 按当前投影选择下一条 URL 执行。
 
+## 状态摘要
+
+| 目标态 | 当前已落地 | 未落地 / 仍需验证 |
+|---|---|---|
+| seed → candidate → run-next → attempt 形成可复盘 frontier | seed URL 对象元数据、runtime projection、in-memory queue、frontier attempts audit、topic state 已存在；`tests/integration/test_frontier_local_crawl_smoke.py` 覆盖本机 small crawl fixture | 真实 robots / third-party target 行为仍需继续验证 |
+| 发现、评分、学习不依赖持久执行队列表 | candidate discovery pipeline、topic scorer、pending probe features、FTRL update 已存在；discovery diagnostics 已输出到候选流水线 | scorer activation gate 和分析视图仍可继续产品化 |
+| frontier 是本机循环入口，不承诺分布式 worker | `seed-topic`、`frontier-loop`、`topic-summary` 已提供；integration smoke 与默认单元测试已分离 | 分布式 worker 不在当前产品边界内 |
+
 ## 入口
 
 ```bash
-# 1) 按 topic profile 的 seed_urls 重新归档，可选重置 topic frontier 状态和 attempts
+# 1) 按 topic profile 的 seed_urls[].url 重新归档，可选重置 topic frontier 状态和 attempts
 make seed-topic
 # 或: python3 -m webarchiver.main seed-topic --reset
 

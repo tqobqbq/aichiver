@@ -7,6 +7,14 @@
 
 它不是“当前代码实现说明书”。如果需要了解现有实现与目标框架的偏差，请同时阅读 `docs/current-state-and-architecture-debt.md`。
 
+## 状态摘要
+
+| 目标态 | 当前已落地 | 未落地 / 仍需验证 |
+|---|---|---|
+| Python-first 归档平台，以 PostgreSQL 和对象存储式 artifact 为核心 | ORM/final schema、artifact storage、capture/replay、metadata-only search、schema drift gate 已存在 | productization gate 当前仍受本机 `WEBARCHIVER_SECRET_KEY` 等环境项阻塞 |
+| 采集方式覆盖 requests、Playwright、POST 与治理后的站点脚本 | baseline requests、Playwright fallback metadata、POST baseline、capability policy、route package trial 路径已接通 | 浏览器扩展采集不在一期承诺；当前扩展只做 human handoff |
+| AI 生成站点脚本经过 trial、评估、审核再进入可信路径 | `site_ai/` 生成、materialize、trial、review governance 和 AI smoke surface 已存在；site-ai dry-run smoke 与 Operator Dashboard 已落地 | 真实 LLM / 第三方站点的长链路仍需 operator 验证 |
+
 ## 文档角色
 
 - 本文负责回答“项目应该做成什么样”

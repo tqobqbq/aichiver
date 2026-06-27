@@ -4,6 +4,7 @@ from datetime import UTC, datetime
 
 from sqlalchemy.orm import Session
 
+from webarchiver.application.failure_payloads import failure_payload
 from webarchiver.db.models import ApexDomain, SiteAiPackage
 from webarchiver.route_packages.lifecycle import finalize_package, freeze_package
 from webarchiver.site_ai.gitops import snapshot_candidate_package
@@ -28,14 +29,20 @@ def record_human_instruction(
     freeze_package(package)
     package.consecutive_successes = 0
     package.review_note = text
-    package.failure_summary_json = {
-        "profile": "site-ai-human-rewrite-instruction-v1",
-        "action": "freeze_apex_and_request_llm_rewrite",
-        "instruction": text[:1000],
-        "reviewer": reviewer,
-        "raw_html_included": False,
-        "created_at": datetime.now(UTC).isoformat(),
-    }
+    package.failure_summary_json = failure_payload(
+        status="failed",
+        error_kind="conflict",
+        reason="human_rewrite_requested",
+        next_action="regenerate_package",
+        extras={
+            "profile": "site-ai-human-rewrite-instruction-v1",
+            "action": "freeze_apex_and_request_llm_rewrite",
+            "instruction": text[:1000],
+            "reviewer": reviewer,
+            "raw_html_included": False,
+            "created_at": datetime.now(UTC).isoformat(),
+        },
+    )
     apex = db.query(ApexDomain).filter(ApexDomain.id == package.apex_domain_id).one_or_none()
     if apex is not None:
         apex.status = "paused"

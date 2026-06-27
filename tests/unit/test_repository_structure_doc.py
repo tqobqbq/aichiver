@@ -154,6 +154,41 @@ def test_current_state_doc_exists_and_lists_key_gaps() -> None:
     assert "application/" in debt
 
 
+def test_status_summaries_reflect_landed_smoke_and_dashboard_surfaces() -> None:
+    docs = {
+        "docs/architecture.md": ["capture/replay/search", "run-topic", "site-ai dry-run"],
+        "docs/g1-single-url-archive.md": ["test_capture_replay_search_smoke.py"],
+        "docs/g2-topic-frontier-loop.md": ["test_frontier_local_crawl_smoke.py", "discovery diagnostics"],
+        "docs/g3-ai-extractor-generation.md": ["test_site_ai_dry_run_smoke.py", "Operator Dashboard"],
+        "docs/g4-integrated-run-topic.md": ["test_run_topic_local_smoke_runs_seed_and_frontier_loop"],
+        "docs/setup-local.md": ["WEBARCHIVER_LIVE_SMOKE=1", "Operator Dashboard"],
+        "docs/requirements-and-framework.md": ["site-ai dry-run smoke", "Operator Dashboard"],
+        "docs/implementation-plan.md": ["integration smoke", "低基数错误输出已落地"],
+        "docs/rollout.md": ["Operator Dashboard 已集中展示"],
+        "docs/security.md": ["extension JS smoke 已落地"],
+    }
+    stale_phrases = [
+        "capture → storage → replay → search 还缺本机端到端 smoke",
+        "small local crawl fixture 仍未补齐",
+        "discovery pipeline 每一步输出仍需诊断化",
+        "live smoke 与默认单元测试仍需明确分离",
+        "agent dry-run fixture 仍需覆盖",
+        "本机 E2E smoke 仍未覆盖完整链路",
+        "live-network smokes 仍需独立 opt-in suite",
+        "dashboard 还未把 schema、frontier、site-ai、handoff 状态集中显示",
+        "integration smoke、extension smoke、dashboard、低基数错误输出仍未完成",
+        "operator dashboard 还未集中展示 package review 和 pending handoff",
+        "extension 端还缺 JS/browser smoke",
+    ]
+
+    for path, required_phrases in docs.items():
+        text = _read(path)
+        for phrase in required_phrases:
+            assert phrase in text, path
+        for phrase in stale_phrases:
+            assert phrase not in text, f"{path}: stale phrase {phrase!r}"
+
+
 def test_route_package_runtime_tree_example_documents_non_committed_shape() -> None:
     route_tree = _read("docs/examples/route-package-tree.md")
 

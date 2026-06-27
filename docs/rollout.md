@@ -6,6 +6,14 @@
 
 本文描述目标治理行为。如果遇到现实偏差，请配合阅读 `docs/current-state-and-architecture-debt.md`。
 
+## 状态摘要
+
+| 目标态 | 当前已落地 | 未落地 / 仍需验证 |
+|---|---|---|
+| route package 先 trial，再凭 evidence 晋升或拒绝 | lifecycle 状态机图、失败转移表、review/activate/freeze/refuse/autonomy/finalize 转移和测试已存在 | selected promotion 和更细 rollout policy 仍是后续阶段 |
+| 失败版本可回滚且不污染正式 capture 统计 | trial success/failure 不直接更新正式 URL/domain counters；rollback 写状态和 note；Operator Dashboard 已集中展示 package review 和 pending handoff | selected promotion 和更细 rollout policy 仍是后续阶段 |
+| 治理逻辑保持轻量，不拆出未使用的大型 registry | 通用状态转移在 `route_packages/lifecycle.py`，site-ai 专用治理留在 `site_ai/` | 未来出现第二消费者时再提升抽象层 |
+
 ## Package trust promotion
 
 rollout 的最小治理单元是 route package，而不只是单个 generated script。
@@ -34,31 +42,44 @@ rollout 必须允许快速迭代，但不能让低质量生成包悄悄污染正
 
 ## 生命周期状态
 
-route package 的治理语义至少应覆盖：
+当前实现使用 `SiteAiPackage.status` 和 `SiteAiTrialRun.status` 表达 route package 治理状态；通用转移规则在 `src/webarchiver/route_packages/lifecycle.py`，站点 AI 的 record view、codec、git snapshot、apex pause 等副作用留在 `src/webarchiver/site_ai/*_governance.py`。
 
-- `draft`
-- `validated`
-- `trial`
-- `active`
-- `disabled`
-- `rejected`
-- `rolled_back`
+### 状态机图
 
-具体实现可以通过状态值，也可以通过状态加元数据组合表达。关键是 review gate 和 rollback 能力，而不是某个枚举字面值。
+```mermaid
+stateDiagram-v2
+    [*] --> staging: create_staging_package
+    staging --> staging: trial success below required streak
+    staging --> candidate: required consecutive successes
+    staging --> frozen: trial failure / assertion failure
+    candidate --> approved: human approve + promote_all
+    candidate --> refused: reject
+    staging --> refused: reject
+    frozen --> refused: reject or rewrite started
+    approved --> autonomous: approve autonomy
+    approved --> finalized: human finalize after production review
+    approved --> frozen: production review freeze / human rewrite instruction
+    autonomous --> frozen: production review freeze / human rewrite instruction
+    finalized --> frozen: human rewrite instruction
+```
 
-### 当前实现
+`blocked_trial_quota` 不是持久状态；它只是本次 capture/frontier attempt 的 outcome。生产 review checkpoint 也不是状态：`production_success_count == threshold` 时只写 `review_checkpoint_json.action="llm_review_due"`，后续 LLM / human review 再决定是否 `finalized`、`frozen` 或继续 `approved`。
 
-当前代码中 `DomainRoutePackage.status` 使用以下字符串值：
+### 转移表
 
-- `draft`
-- `validated`
-- `trial`
-- `active`
-- `disabled`
-- `rejected`
-- `rolled_back`
-
-`review_package()` 将通过静态 router contract 检查的包标为 `validated`，`activate_package()` 只接受 `validated` 包。`rollback()` 会把目标包重新激活，并将同一 apex domain 下被替换的 active 包标为 `rolled_back`，同时写入 `review_note="rollback"` 作为审计线索。
+| 转移 | 入口状态 | 出口状态 | 触发 | 失败 / 阻塞语义 | 测试 |
+|---|---|---|---|---|---|
+| `create_staging_package` | none | package `staging`, trial `running` | site-ai materialize 后创建 staging package | 无 trial URL 时保持 `not_evaluated` | `test_site_ai_g3_governance.py` package creation paths |
+| `record_trial_success` below threshold | trial `running`, package `staging` | trial `running`, package `staging` | 单次 trial 成功但未达 required streak | 不晋升，不写 production state | `test_route_package_lifecycle.py::test_documented_trial_success_transitions` |
+| `record_trial_success` reaches threshold | trial `running`, package `staging` | trial `candidate`, package `candidate` | consecutive successes 达到 manifest policy | 候选等待人工 review，后续 capture 被阻塞为 pending review | `test_route_package_lifecycle.py::test_documented_trial_success_transitions` |
+| `record_trial_failure` | trial `running`, package `staging` | trial `failed`, package `frozen` | assertion/runtime failure | 清 staging records、pause apex、记录 compact failure evidence | `test_route_package_lifecycle.py::test_trial_failure_decision_freezes_package_for_review` |
+| `approve_candidate_package` | package `candidate` | package `approved` | human approve + historical acceptance + git snapshot | 缺 staging rows、历史覆盖下降或无 git commit 时拒绝晋升 | `test_site_ai_g3_governance.py::test_approve_candidate_promotes_records_and_enables_production_render` |
+| `reject_candidate_package` | package `staging` / `candidate` / `frozen` | package `refused` | human reject | 清 staging records、丢弃 package files、恢复 apex active | `test_route_package_lifecycle.py::test_documented_package_review_transitions` |
+| `record_production_success` checkpoint | package `approved` | package `approved` + checkpoint | production success count hits threshold | 已有 checkpoint 时不重复打开 review | `test_route_package_lifecycle.py::test_documented_production_checkpoint_transitions` |
+| `record_production_review_decision(finalize)` | package `approved` | package `finalized` | LLM review 后 human finalize | 未完成 LLM review 时拒绝 finalize | `test_site_ai_g3_governance.py::test_human_finalize_decision_is_terminal` |
+| `record_production_review_decision(freeze_and_rewrite)` / human instruction | package `approved` / `autonomous` / `finalized` | package `frozen` | reviewer 要求 rewrite 或质量下降 | pause apex，保留 review evidence | `test_site_ai_g3_governance.py::test_human_instruction_freezes_package_and_records_review_history` |
+| `approve_autonomy` | package `approved` | package `autonomous` | autonomy manifest enabled + human approval | 未 approved 或 manifest 未启用时拒绝 | `test_site_ai_autonomy.py::test_approve_autonomy_transitions_approved_package` |
+| `mark_package_rewrite_started` | package `frozen` | old package `refused`, new package starts `staging` | LLM rewrite begins | 清旧 compact failure evidence，review history 记录 rewrite | `test_route_package_lifecycle.py::test_documented_package_review_transitions` |
 
 ## 验证门槛
 

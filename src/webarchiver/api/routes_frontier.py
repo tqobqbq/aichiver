@@ -2,10 +2,11 @@ from __future__ import annotations
 
 from datetime import UTC, datetime
 
-from fastapi import APIRouter, Body, Depends, HTTPException
+from fastapi import APIRouter, Body, Depends
 from sqlalchemy.orm import Session
 
 from webarchiver.api.deps import db_session
+from webarchiver.api.failures import raise_http_failure
 from webarchiver.api.runtime import archive_service
 from webarchiver.db.models import FrontierAttempt, TopicFrontierState, Url
 from webarchiver.scheduler.url_identity import frontier_url_seen_filter_key as build_frontier_url_seen_filter_key
@@ -162,7 +163,13 @@ def frontier_url_seen_filter_key(url: str, shard_count: int = 1024) -> dict[str,
     try:
         return build_frontier_url_seen_filter_key(url, shard_count=shard_count)
     except ValueError as exc:
-        raise HTTPException(status_code=400, detail=str(exc)) from exc
+        raise_http_failure(
+            400,
+            error_kind="validation_error",
+            reason="invalid_seen_filter_request",
+            next_action="fix_request",
+            exc=exc,
+        )
 
 
 @router.get("/page")
@@ -180,14 +187,20 @@ def frontier_page(
             include_suppressed=include_suppressed,
         )
     except ValueError as exc:
-        raise HTTPException(status_code=400, detail=str(exc)) from exc
+        raise_http_failure(
+            400,
+            error_kind="validation_error",
+            reason="invalid_frontier_page_request",
+            next_action="fix_request",
+            exc=exc,
+        )
 
 
 @router.get("/{frontier_id}/diagnose")
 def diagnose_frontier(frontier_id: int, db: Session = Depends(db_session)) -> dict[str, object]:
     item = service.frontier_runner.get_frontier_item(db, frontier_id)
     if item is None:
-        raise HTTPException(status_code=404, detail="frontier item not found")
+        raise_http_failure(404, error_kind="not_found", reason="frontier_item_not_found", next_action="fix_request")
     return {
         "frontier_id": item.frontier_id,
         "url": item.url.original_url,
@@ -221,7 +234,7 @@ def run_next_frontier(payload: dict[str, object] | None = Body(default=None), db
     body = payload if isinstance(payload, dict) else {}
     result = service.run_next_frontier(db, proxy_url=_optional_proxy_url(body.get("proxy_url")))
     if result is None:
-        raise HTTPException(status_code=404, detail="no eligible frontier item")
+        raise_http_failure(404, error_kind="not_found", reason="no_eligible_frontier_item", next_action="retry_later")
     return result
 
 
@@ -229,7 +242,7 @@ def _optional_proxy_url(value: object) -> str | None:
     if value in (None, ""):
         return None
     if not isinstance(value, str):
-        raise HTTPException(status_code=400, detail="proxy_url must be a string")
+        raise_http_failure(400, error_kind="validation_error", reason="invalid_proxy_url", next_action="fix_request")
     text = value.strip()
     if not text:
         return None
@@ -254,7 +267,7 @@ def retry_frontier(frontier_id: int, db: Session = Depends(db_session)) -> dict[
 def _frontier_url_or_404(db: Session, frontier_id: int) -> Url:
     item = db.query(Url).filter(Url.id == frontier_id, Url.is_deleted.is_(False)).one_or_none()
     if item is None:
-        raise HTTPException(status_code=404, detail="frontier item not found")
+        raise_http_failure(404, error_kind="not_found", reason="frontier_item_not_found", next_action="fix_request")
     return item
 
 

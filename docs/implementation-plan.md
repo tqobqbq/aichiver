@@ -1,5 +1,13 @@
 # 实现计划基线
 
+## 状态摘要
+
+| 目标态 | 当前已落地 | 未落地 / 仍需验证 |
+|---|---|---|
+| 按文档优先级收敛架构，不在实现中反复横跳 | 主线边界、final schema、本机直装、route package trial、metadata-only search 已定稿 | 剩余工作应继续按 `code-structure-completion-review.md` 逐项消减 |
+| 先清边界，再补产品化闭环 | CLI/API/application/db/site-ai/route package 拆分和 readiness/gate 已大幅收敛；integration smoke、extension smoke、dashboard、低基数错误输出已落地 | 真实第三方 live targets 和更细 operator drill-down 仍需继续验证 |
+| 不引入没有第二消费者的抽象层 | route package lifecycle、storage 后端、subprocess 协议等均按当前消费者规模保守处理 | 新抽象必须由真实第二实现或第二消费者驱动 |
+
 ## 文档用途
 
 本文不是一次性冲刺清单，而是后续实现前必须遵守的约束文档。它回答的问题是：

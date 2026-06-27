@@ -4,8 +4,9 @@ from typing import Any
 
 from webarchiver.application import frontier_capture_result_evidence
 from webarchiver.application import frontier_decision_audit
+from webarchiver.application.failure_payloads import exception_error_kind, failure_payload, normalize_token
 from webarchiver.application import frontier_run_policy_evidence
-from webarchiver.application.frontier_types import RuntimeFrontierItem, runtime_error_kind
+from webarchiver.application.frontier_types import RuntimeFrontierItem
 from webarchiver.application.script_execution_types import (
     ScriptExecutionResult,
     TrialBlockedResult,
@@ -27,18 +28,22 @@ def trial_execution_error_payload(
     attempt: FrontierAttempt,
     strategy: Any,
 ) -> dict[str, object]:
-    return enrich_run_next_payload(
-        {
+    payload = failure_payload(
+        status="trial_failed",
+        error_kind=exc.error_kind,
+        reason=exc.reason,
+        next_action="review_package",
+        extras={
             "profile": RUN_NEXT_PROFILE,
             "source": RUN_NEXT_SOURCE,
-            "status": "trial_failed",
             "package_id": exc.package_id,
             "trial_run_id": exc.trial_run_id,
-            "error_kind": runtime_error_kind(exc.error_kind),
-            "reason": exc.reason,
             "frontier_attempt_id": attempt.id,
             "limitations": list(RUN_NEXT_LIMITATIONS),
         },
+    )
+    return enrich_run_next_payload(
+        payload,
         item=item,
         strategy=strategy,
     )
@@ -51,16 +56,20 @@ def runtime_failure_payload(
     attempt: FrontierAttempt,
     strategy: Any,
 ) -> dict[str, object]:
-    return enrich_run_next_payload(
-        {
+    payload = failure_payload(
+        status="failed",
+        error_kind=exception_error_kind(exc),
+        reason="runtime_execution_failed",
+        next_action="inspect_logs",
+        extras={
             "profile": RUN_NEXT_PROFILE,
             "source": RUN_NEXT_SOURCE,
-            "status": "failed",
-            "error_kind": type(exc).__name__,
-            "error": str(exc),
             "frontier_attempt_id": attempt.id,
             "limitations": list(RUN_NEXT_LIMITATIONS),
         },
+    )
+    return enrich_run_next_payload(
+        payload,
         item=item,
         strategy=strategy,
     )
@@ -74,18 +83,23 @@ def trial_blocked_payload(
     queue_report: dict[str, object],
     strategy: Any,
 ) -> dict[str, object]:
-    return enrich_run_next_payload(
-        {
+    payload = failure_payload(
+        status="blocked_trial_quota",
+        error_kind="quota_exhausted",
+        reason=result.reason,
+        next_action="retry_later",
+        extras={
             "profile": RUN_NEXT_PROFILE,
             "source": RUN_NEXT_SOURCE,
-            "status": "blocked_trial_quota",
             "package_id": result.package_id,
             "trial_run_id": result.trial_run_id,
-            "reason": result.reason,
             "frontier_attempt_id": attempt.id,
             "runtime_frontier_queue": queue_report,
             "limitations": list(RUN_NEXT_LIMITATIONS),
         },
+    )
+    return enrich_run_next_payload(
+        payload,
         item=item,
         strategy=strategy,
     )
@@ -171,12 +185,13 @@ def attach_decision_audit(
     strategy: Any,
     strategy_audit_json: dict[str, object],
 ) -> None:
+    audit_reason = normalize_token(reason, default="operation_failed") if status in {"failed", "trial_failed", "blocked"} else reason
     payload["frontier_decision_audit"] = frontier_decision_audit.decision_audit_payload(
         decision_kind=RUN_NEXT_DECISION_KIND,
         projected=projected,
         selected=selected,
         status=status,
-        reason=reason,
+        reason=audit_reason,
         result=payload,
         strategy=strategy,
         strategy_audit_json=strategy_audit_json,

@@ -6,6 +6,14 @@ green before the project can be called productized.
 
 Do not mark the project productized until every gate is green.
 
+## Status Summary
+
+| Target State | Landed Now | Missing / Still To Verify |
+|---|---|---|
+| `productization-gate` is the release truth and exits 0 only when ready | Gate checks readiness, schema drift, AI provider smoke, config sanitization, and local operator surfaces | Current local blocker remains environment configuration such as a non-placeholder production secret key |
+| Schema drift is caught before runtime readiness claims | `schema-drift-check`, final-schema reset path, readiness schema summary, and Make targets are present | Operators still need to run the local reset/migrate path on old pre-squash databases |
+| Productization evidence is local and reproducible without GitHub Actions | Local Make/CLI targets cover test, config, readiness, gate, schema checks; live-network and local E2E smokes now live under opt-in integration tests | Current local blocker remains environment configuration such as a non-placeholder production secret key |
+
 ## Required Gates
 
 Run these commands from the repository root:
@@ -35,6 +43,7 @@ make gate
 - configured non-placeholder `WEBARCHIVER_SECRET_KEY`
 - AI provider config resolution from Codex-compatible configuration
 - AI provider live smoke through the page-summary path
+- outer sandbox provider config is fail-closed; only `WEBARCHIVER_LLM_CLI_SANDBOX_PROVIDER=none` is supported today
 - sanitized output that does not expose API keys, tokens, passwords, or secrets
 
 ## Current Known Blockers
@@ -46,6 +55,7 @@ These are environmental blockers, not green status:
 - `alembic upgrade head` must complete against that database.
 - `WEBARCHIVER_SECRET_KEY` must be generated and must not be a documented placeholder.
 - The Codex config mounted at `CODEX_HOME` must resolve a Responses API provider.
+- `WEBARCHIVER_LLM_CLI_SANDBOX_PROVIDER` must be unset or `none`; `container` and `bubblewrap` remain future runtime boundaries.
 - AI provider live smoke must succeed; quota, token, provider, or network failures keep the project `not_ready`.
 
 ## Operator Sequence

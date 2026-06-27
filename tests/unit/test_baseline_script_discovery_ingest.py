@@ -8,11 +8,15 @@ from unittest.mock import Mock
 
 from webarchiver.db.enums import TopicTermStatus
 from webarchiver.db.models import TopicFrontierState, TopicScorerVersion, TopicTermCandidate, Url
-from webarchiver.scoring.topic_profile import TopicProfile
+from webarchiver.scoring.topic_profile import TopicProfile, TopicSeedUrl
 
 _WORKTREE_ROOT = Path(__file__).resolve().parents[2]
 _SCRIPT_PATH = _WORKTREE_ROOT / "scripts" / "system" / "baseline_script_base.py"
 _MODULE_NAME = "task92_baseline_script_base"
+
+
+def _seed_urls(url: str) -> tuple[TopicSeedUrl, ...]:
+    return (TopicSeedUrl(url),)
 
 
 def _load_baseline_module():
@@ -217,7 +221,7 @@ def test_record_discovered_urls_scores_topic_evidence_for_frontier_state() -> No
             aliases=("マリみて",),
             transliterations=(),
             negative_terms=("fanfiction",),
-            seed_urls=("https://example.com/start",),
+            seed_urls=_seed_urls("https://example.com/start"),
             approved_terms=("福沢祐巳",),
         )
     )
@@ -260,7 +264,7 @@ def test_record_discovered_urls_applies_boilerplate_region_penalty_to_topic_evid
             aliases=("マリみて",),
             transliterations=(),
             negative_terms=(),
-            seed_urls=("https://example.com/start",),
+            seed_urls=_seed_urls("https://example.com/start"),
             approved_terms=(),
         )
     )
@@ -316,7 +320,7 @@ def test_record_discovered_urls_uses_active_topic_scorer_version_for_frontier_sc
             aliases=("マリみて",),
             transliterations=(),
             negative_terms=(),
-            seed_urls=("https://example.com/start",),
+            seed_urls=_seed_urls("https://example.com/start"),
             approved_terms=(),
         )
     )
@@ -356,7 +360,7 @@ def test_record_discovered_urls_scores_database_approved_terms_as_active_topic_t
             aliases=(),
             transliterations=(),
             negative_terms=(),
-            seed_urls=("https://example.com/start",),
+            seed_urls=_seed_urls("https://example.com/start"),
             approved_terms=(),
         )
     )
@@ -407,7 +411,7 @@ def test_record_discovered_urls_scores_source_page_topic_strength() -> None:
             aliases=("マリみて",),
             transliterations=(),
             negative_terms=(),
-            seed_urls=("https://example.com/source",),
+            seed_urls=_seed_urls("https://example.com/source"),
             approved_terms=(),
         )
     )
@@ -436,7 +440,7 @@ def test_record_discovered_urls_records_source_summary() -> None:
             aliases=(),
             transliterations=(),
             negative_terms=(),
-            seed_urls=("https://example.com/source",),
+            seed_urls=_seed_urls("https://example.com/source"),
             approved_terms=(),
         )
     )

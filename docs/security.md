@@ -4,6 +4,14 @@
 
 本文描述目标权限模型和当前已经明确的安全边界。它不假设所有身份与工作区能力已经完整落地；相关实现偏差请参考 `docs/current-state-and-architecture-debt.md`。
 
+## 状态摘要
+
+| 目标态 | 当前已落地 | 未落地 / 仍需验证 |
+|---|---|---|
+| 单用户本机模式下仍保护高风险凭据和操作 | plugin token、handoff audit、credential encryption 设置检查、trial DB role preflight、runtime/security dashboard surfacing 已存在 | 真实 proxy pool 与凭据轮换仍需在外部目标上验证 |
+| AI/trial 代码默认不污染正式状态 | trial schema、restricted role、public schema write block、trial quota blocked result 已存在；外层 sandbox provider 配置已 fail-closed，当前只支持 `none` | OS/container sandbox、network egress policy 仍是未来独立 runtime boundary |
+| human handoff 可审计且不伪装成完整浏览器 ingest | pending challenge、claim/submit、cookie merge 审计已经记录；extension JS smoke 已落地 | 真实浏览器 challenge 页和第三方站点仍需 operator 验证 |
+
 ## 认证
 
 当前系统为单用户模式，不需要多用户认证体系。浏览器扩展通过 plugin token 访问后端。
@@ -93,6 +101,7 @@ restricted PostgreSQL role 应只获得：
 - 它不是 network egress policy
 - 它不是 OS-level resource boundary
 - 项目当前支持本机 worker process + 数据库角色/搜索路径隔离，不把 Docker / compose 作为运行前提
+- `WEBARCHIVER_LLM_CLI_SANDBOX_PROVIDER` 当前唯一支持值是 `none`；设置 `container`、`bubblewrap` 或未知值会 fail-closed，而不是悄悄降级为无沙箱执行
 
 ## 合规控制
 

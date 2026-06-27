@@ -19,6 +19,7 @@ from webarchiver.api.routes_site_ai import (
     update_site_ai_global_asset,
     update_site_ai_package_asset,
 )
+from webarchiver.site_ai.package_runtime import SitePackageRuntimeError
 
 
 def test_render_site_ai_url_calls_service_with_normalized_url() -> None:
@@ -56,6 +57,38 @@ def test_site_ai_router_is_mounted() -> None:
     assert response.status_code == 200
     assert response.json()["html"] == "<main>ok</main>"
     mock_render.assert_called_once()
+
+
+def test_render_site_ai_url_returns_structured_failure_for_missing_url() -> None:
+    client = TestClient(create_app())
+
+    response = client.get("/api/site-ai/render", params={"url": " "})
+
+    assert response.status_code == 400
+    assert response.json()["detail"] == {
+        "status": "error",
+        "error_kind": "validation_error",
+        "reason": "url_required",
+        "next_action": "fix_request",
+    }
+
+
+def test_render_site_ai_url_returns_structured_failure_for_runtime_conflict() -> None:
+    client = TestClient(create_app())
+
+    with patch(
+        "webarchiver.api.routes_site_ai.service.render_site_ai_url",
+        side_effect=SitePackageRuntimeError("raw render failure"),
+    ):
+        response = client.get("/api/site-ai/render", params={"url": "https://example.com/a"})
+
+    assert response.status_code == 409
+    assert response.json()["detail"] == {
+        "status": "error",
+        "error_kind": "conflict",
+        "reason": "site_ai_render_failed",
+        "next_action": "review_package",
+    }
 
 
 def test_list_site_ai_packages_calls_review_service() -> None:

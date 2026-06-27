@@ -2,6 +2,14 @@
 
 适用于 2026-05-26 之后的本地直装路径。仓库不再保留 Dockerfile / docker-compose 作为运行入口；开发、迁移、测试和守护进程都走本机 Python、PostgreSQL 和 Make targets。
 
+## 状态摘要
+
+| 目标态 | 当前已落地 | 未落地 / 仍需验证 |
+|---|---|---|
+| 本机 Python + PostgreSQL 是唯一支持运行路径 | Make targets、`.env.local` 流程、Alembic final schema、local readiness/gate 已记录 | 旧数据库需要 operator 明确选择 reset、migrate 或手工 stamp |
+| 默认测试不依赖外网或 live provider | `make test` 清理 provider env；AI smoke 和 gate 是显式命令；live-network smokes 已在 `tests/integration/` 中用 `WEBARCHIVER_LIVE_SMOKE=1` 显式启用 | 第三方 live targets 仍需 operator 自行选择验证 |
+| 本地排障能快速区分 schema、secret、provider 问题 | `schema-drift-check`、readiness snapshot、AI status/smoke、productization gate 和 Operator Dashboard runtime/security 摘要已存在 | dashboard 还可继续增加更细的 package review drill-down |
+
 ## 1. PostgreSQL
 
 确认本地 Postgres 已经启动并允许 `webarchiver/webarchiver` 登录：

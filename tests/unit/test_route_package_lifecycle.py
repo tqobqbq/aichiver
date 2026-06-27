@@ -15,17 +15,19 @@ from webarchiver.route_packages.lifecycle import (
 )
 
 
-def test_trial_success_decision_promotes_only_after_required_streak() -> None:
+def test_documented_trial_success_transitions() -> None:
     pending = trial_success_decision(current_consecutive_successes=8, required_successes=10)
     accepted = trial_success_decision(current_consecutive_successes=9, required_successes=10)
 
     assert pending.consecutive_successes == 9
     assert pending.trial_status is None
     assert pending.acceptance_status == "not_evaluated"
+    assert pending.acceptance_reason == "awaiting_required_consecutive_successes"
     assert pending.package_status is None
     assert accepted.consecutive_successes == 10
     assert accepted.trial_status == "candidate"
     assert accepted.acceptance_status == "accepted"
+    assert accepted.acceptance_reason == "required_consecutive_successes_satisfied"
     assert accepted.package_status == "candidate"
 
 
@@ -35,6 +37,7 @@ def test_trial_failure_decision_freezes_package_for_review() -> None:
     assert decision.consecutive_successes == 0
     assert decision.trial_status == "failed"
     assert decision.acceptance_status == "needs_review"
+    assert decision.acceptance_reason == "trial_assert_or_runtime_failure"
     assert decision.package_status == "frozen"
 
 
@@ -43,48 +46,65 @@ def test_require_status_reports_action_and_expected_states() -> None:
         require_status(package_id=7, status="frozen", expected={"candidate"}, action="approve")
 
 
-def test_production_checkpoint_opens_review_once_at_threshold() -> None:
-    due = production_checkpoint_decision(
-        package_status="approved",
-        production_success_count=10,
+@pytest.mark.parametrize(
+    ("package_status", "success_count", "checkpoint_action", "should_open", "action"),
+    [
+        ("approved", 9, None, False, None),
+        ("approved", 10, None, True, "llm_review_due"),
+        ("approved", 10, "llm_review_due", False, None),
+        ("candidate", 10, None, False, None),
+        ("autonomous", 10, None, False, None),
+        ("finalized", 10, None, False, None),
+    ],
+)
+def test_documented_production_checkpoint_transitions(
+    package_status: str,
+    success_count: int,
+    checkpoint_action: str | None,
+    should_open: bool,
+    action: str | None,
+) -> None:
+    decision = production_checkpoint_decision(
+        package_status=package_status,
+        production_success_count=success_count,
         threshold=10,
-        checkpoint_action=None,
-    )
-    already_pending = production_checkpoint_decision(
-        package_status="approved",
-        production_success_count=10,
-        threshold=10,
-        checkpoint_action="llm_review_due",
+        checkpoint_action=checkpoint_action,
     )
 
-    assert due.should_open_review is True
-    assert due.action == "llm_review_due"
-    assert already_pending.should_open_review is False
-    assert already_pending.action is None
+    assert decision.should_open_review is should_open
+    assert decision.action == action
 
 
-def test_package_review_transitions_are_generic_state_mutations() -> None:
-    package = _Package()
+def test_documented_package_review_transitions() -> None:
+    approved = _Package()
+    approve_package(approved, review_note="ok", approved_git_commit="abc")
+    assert approved.status == "approved"
+    assert approved.review_note == "ok"
+    assert approved.approved_git_commit == "abc"
+    assert approved.reviewed_at is not None
+    assert approved.approved_at == approved.reviewed_at
+    assert approved.failure_summary_json is None
 
-    approve_package(package, review_note="ok", approved_git_commit="abc")
-    assert package.status == "approved"
-    assert package.review_note == "ok"
-    assert package.approved_git_commit == "abc"
-    assert package.reviewed_at is not None
-    assert package.approved_at == package.reviewed_at
-    assert package.failure_summary_json is None
+    frozen = _Package()
+    freeze_package(frozen, failure_summary={"reason": "drift"})
+    assert frozen.status == "frozen"
+    assert frozen.failure_summary_json == {"reason": "drift"}
 
-    freeze_package(package, failure_summary={"reason": "drift"})
-    assert package.status == "frozen"
-    assert package.failure_summary_json == {"reason": "drift"}
+    refused = _Package(failure_summary_json={"reason": "assertion"})
+    reject_package(refused, review_note="no")
+    assert refused.status == "refused"
+    assert refused.review_note == "no"
+    assert refused.failure_summary_json is None
 
-    reject_package(package, review_note="no")
-    assert package.status == "refused"
-    assert package.review_note == "no"
-    assert package.failure_summary_json is None
+    finalized = _Package(status="approved")
+    finalize_package(finalized)
+    assert finalized.status == "finalized"
 
-    finalize_package(package)
-    assert package.status == "finalized"
+    rewritten = _Package(status="frozen", failure_summary_json={"reason": "assertion"})
+    assert mark_package_rewrite_in_progress(rewritten, rewrite_package_id=12) is True
+    assert rewritten.status == "refused"
+    assert rewritten.review_note == "rewritten by site AI package 12"
+    assert rewritten.failure_summary_json is None
 
 
 def test_mark_package_rewrite_in_progress_clears_temporary_failure_evidence() -> None:
@@ -99,8 +119,8 @@ def test_mark_package_rewrite_in_progress_clears_temporary_failure_evidence() ->
 
 
 class _Package:
-    def __init__(self, *, failure_summary_json: dict[str, object] | None = None) -> None:
-        self.status = "candidate"
+    def __init__(self, *, status: str = "candidate", failure_summary_json: dict[str, object] | None = None) -> None:
+        self.status = status
         self.reviewed_at = None
         self.approved_at = None
         self.review_note = None

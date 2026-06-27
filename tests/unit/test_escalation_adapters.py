@@ -32,6 +32,31 @@ def test_registry_selects_configured_solvers() -> None:
     assert isinstance(cap, adapters.CapsolverSolver)
 
 
+def test_solver_statuses_report_enabled_configured_and_unavailable() -> None:
+    statuses = adapters.solver_statuses(
+        Settings(flaresolverr_endpoint="http://fs.local:8191", twocaptcha_api_key="key")
+    )
+
+    selected = statuses["selected"]
+    assert selected == {"cloudflare": "flaresolverr", "captcha": "2captcha"}
+    by_kind = statuses["by_kind"]
+    assert [plugin["name"] for plugin in by_kind["cloudflare"]] == ["flaresolverr"]
+    assert [plugin["name"] for plugin in by_kind["captcha"]] == ["2captcha", "capsolver"]
+    assert by_kind["cloudflare"][0]["status"] == "enabled"
+    assert by_kind["captcha"][0]["status"] == "enabled"
+    assert by_kind["captcha"][1]["status"] == "unavailable"
+    assert by_kind["captcha"][1]["reason"] == "capsolver_api_key_not_configured"
+
+
+def test_solver_statuses_marks_nonselected_same_kind_as_configured() -> None:
+    statuses = adapters.solver_statuses(Settings(twocaptcha_api_key="one", capsolver_api_key="two"))
+
+    captcha_plugins = statuses["by_kind"]["captcha"]
+    assert captcha_plugins[0]["status"] == "enabled"
+    assert captcha_plugins[1]["status"] == "configured"
+    assert captcha_plugins[1]["reason"] == "configured_but_not_selected"
+
+
 def test_flaresolverr_solve_parses_cookies_without_real_network() -> None:
     solver = adapters.FlareSolverrSolver("http://fs.local:8191/")
     response = MagicMock()

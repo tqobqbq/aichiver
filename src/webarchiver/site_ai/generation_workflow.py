@@ -5,6 +5,7 @@ from typing import Any, Callable
 
 from sqlalchemy.orm import Session
 
+from webarchiver.application.failure_payloads import exception_error_kind, failure_payload
 from webarchiver.db.models import ApexDomain, SiteAiPackage
 from webarchiver.site_ai.agent_run_config import (
     agent_max_draft_bytes,
@@ -137,20 +138,24 @@ def generate_for_apex(
             status="failed",
             signal=signal,
             extra={
-                "error_kind": type(exc).__name__,
-                "error": str(exc)[:500],
+                "error_kind": exception_error_kind(exc),
+                "reason": "site_ai_generation_failed",
+                "next_action": "inspect_logs",
                 "finished_at": now_fn().isoformat(),
             },
         )
         db.commit()
-        return {
-            "status": "failed",
-            "apex_domain_id": apex.id,
-            "apex_hostname": apex.apex_hostname,
-            "signal": signal.as_dict(),
-            "error_kind": type(exc).__name__,
-            "error": str(exc)[:500],
-        }
+        return failure_payload(
+            status="failed",
+            error_kind=exception_error_kind(exc),
+            reason="site_ai_generation_failed",
+            next_action="inspect_logs",
+            extras={
+                "apex_domain_id": apex.id,
+                "apex_hostname": apex.apex_hostname,
+                "signal": signal.as_dict(),
+            },
+        )
 
 
 def rewrite_frozen_package(

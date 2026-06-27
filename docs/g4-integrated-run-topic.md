@@ -11,6 +11,14 @@
 2. 在 `config/topic-profile.json` 写主题画像
 3. 运行 `webarchiver run-topic`
 
+## 状态摘要
+
+| 目标态 | 当前已落地 | 未落地 / 仍需验证 |
+|---|---|---|
+| 一条本机命令串起 seed、frontier、site-ai generation | `run-topic` 三阶段、seed metadata 输出、frontier loop、site-ai trigger policy 已接通；`test_run_topic_local_smoke_runs_seed_and_frontier_loop` 覆盖本机入口，site-ai dry-run 由独立 smoke 覆盖 | 真实 LLM + 第三方站点的完整长链路仍需 operator 验证 |
+| topic 仍是单 profile、单 active topic | `validate-config` 拒绝 `profiles/topics` registry；seed URL 已有证据字段 | 不支持多 topic 并行是当前产品边界，不应被误补 |
+| Phase 3 只在证据足够时生成脚本 | site-ai fixed thresholds、route_script_id 跳过、useful payload policy 已存在 | representative sample selection 仍需改进 |
+
 ## 入口
 
 ```bash
@@ -38,7 +46,7 @@ python3 -m webarchiver.main run-topic \
 
 ```
 Phase 1  seed                 (可选 --reset 重置 frontier_* 表)
-  └─ 对每个 topic.seed_urls 调 ArchiveService.capture_url
+  └─ 对每个 topic.seed_urls[].url 调 ArchiveService.capture_url
      └─ 写 urls / get_captures / artifacts / topic_frontier_states
 
 Phase 2  frontier_loop

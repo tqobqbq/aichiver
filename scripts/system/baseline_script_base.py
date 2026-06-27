@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, field, replace
+from datetime import UTC, datetime
 import json
 
 from webarchiver.capture.base import CaptureResult
@@ -185,6 +186,7 @@ class BaselineCrawlerScript:
             capture_result=capture_result,
             artifact_id=artifact.id,
         )
+        captured_at = datetime.now(UTC)
         capture = GetCapture(
                 url_id=url_row.id,
                 script_id=ctx.script_id,
@@ -195,6 +197,8 @@ class BaselineCrawlerScript:
                 http_status=capture_result.status_code,
                 content_type_code=_capture_content_type_code(ctx.db, artifact_content_type),
                 final_url=capture_result.final_url,
+                started_at=captured_at,
+                finished_at=captured_at,
         )
         ctx.db.add(capture)
         ctx.db.flush()

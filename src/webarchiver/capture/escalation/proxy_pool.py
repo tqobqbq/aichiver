@@ -97,3 +97,42 @@ class ProxyPool:
         if proxy_id is None:
             return None
         return self.db.query(ProxyEndpoint).filter(ProxyEndpoint.id == proxy_id).one_or_none()
+
+
+def build_proxy_pool_status(db: Session, settings: Settings | None = None, *, now: datetime | None = None) -> dict[str, object]:
+    settings = settings or get_settings()
+    now = now or datetime.now(UTC)
+    base = db.query(ProxyEndpoint).filter(ProxyEndpoint.is_deleted.is_(False))
+    total_count = base.count()
+    enabled_count = base.filter(ProxyEndpoint.enabled.is_(True)).count()
+    dead_count = base.filter(ProxyEndpoint.health == "dead").count()
+    cooldown_count = base.filter(ProxyEndpoint.cooldown_until > now).count()
+    available_count = base.filter(
+        ProxyEndpoint.enabled.is_(True),
+        ProxyEndpoint.health != "dead",
+        (ProxyEndpoint.cooldown_until.is_(None)) | (ProxyEndpoint.cooldown_until <= now),
+    ).count()
+    if not settings.proxy_pool_enabled:
+        status = "disabled"
+        reason = "proxy_pool_disabled"
+    elif available_count > 0:
+        status = "ready"
+        reason = None
+    elif enabled_count == 0:
+        status = "not_ready"
+        reason = "no_enabled_proxy_endpoints"
+    else:
+        status = "degraded"
+        reason = "no_available_proxy_endpoints"
+    return {
+        "profile": "webarchiver-proxy-pool-status-v1",
+        "status": status,
+        "reason": reason,
+        "enabled": settings.proxy_pool_enabled,
+        "total_count": total_count,
+        "enabled_count": enabled_count,
+        "available_count": available_count,
+        "cooldown_count": cooldown_count,
+        "dead_count": dead_count,
+        "cooldown_seconds": settings.proxy_cooldown_seconds,
+    }

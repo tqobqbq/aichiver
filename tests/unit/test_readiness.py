@@ -9,7 +9,7 @@ from webarchiver.settings import Settings
 
 def test_readiness_snapshot_reports_runtime_projection_without_durable_queue() -> None:
     db = _Db()
-    settings = Settings(secret_key="x" * 40, local_readiness_mode=True)
+    settings = Settings(secret_key="x" * 40, local_readiness_mode=True, flaresolverr_endpoint="http://fs.local:8191")
     projected = [
         SimpleNamespace(status="queued", hints=SimpleNamespace(suppression_hint=None)),
         SimpleNamespace(status="suppressed", hints=SimpleNamespace(suppression_hint="non-html-asset")),
@@ -38,6 +38,10 @@ def test_readiness_snapshot_reports_runtime_projection_without_durable_queue() -
     assert "no_persisted_search_document_index" in result["search"]["limitations"]
     assert result["storage"]["status"] == "healthy"
     assert result["worker"]["profile"] == "webarchiver-worker-preflight-v1"
+    assert result["proxy_pool"]["status"] == "disabled"
+    assert result["credential_encryption"]["status"] == "unused"
+    assert result["solver_adapters"]["selected"] == {"cloudflare": "flaresolverr", "captcha": None}
+    assert result["solver_adapters"]["by_kind"]["cloudflare"][0]["status"] == "enabled"
     assert result["operator_surfaces"]["route_inventory"]["source"] == "app.routes"
     assert result["operator_surfaces"]["ai_provider_smoke"]["gate_mode"] == "version"
 

@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from datetime import UTC, datetime
 from urllib.parse import urljoin, urlsplit
 
 import httpx
@@ -48,6 +49,7 @@ class PostBaselineCrawlerScript:
             response_bytes = response.content
             request_artifact = ctx.store_artifact(request_body, request_content_type)
             response_artifact = ctx.store_artifact(response_bytes, response.headers.get("content-type"))
+            captured_at = datetime.now(UTC)
             capture = PostCapture(
                 url_id=request_url_row.id,
                 script_id=script_id,
@@ -60,6 +62,8 @@ class PostBaselineCrawlerScript:
                 request_content_type_code=content_type_codes.get_or_create(db, request_content_type),
                 content_type_code=content_type_codes.get_or_create(db, response.headers.get("content-type") or "application/octet-stream"),
                 final_url=str(response.url),
+                started_at=captured_at,
+                finished_at=captured_at,
             )
             db.add(capture)
             db.flush()

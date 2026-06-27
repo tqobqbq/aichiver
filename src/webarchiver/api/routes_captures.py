@@ -1,10 +1,11 @@
 from __future__ import annotations
 
-from fastapi import APIRouter, Depends, HTTPException
+from fastapi import APIRouter, Depends
 from fastapi.responses import HTMLResponse
 from sqlalchemy.orm import Session
 
 from webarchiver.api.deps import db_session
+from webarchiver.api.failures import raise_http_failure
 from webarchiver.api.runtime import archive_service
 from webarchiver.application.capture_manifest import build_capture_debug_package, build_capture_dependency_index, build_capture_manifest, capture_revisit_candidate_profile
 from webarchiver.db.models import CrawlerScript, GetCapture, PostCapture
@@ -64,7 +65,7 @@ def list_captures(db: Session = Depends(db_session)) -> dict[str, list]:
 def execute_capture(payload: dict[str, object], db: Session = Depends(db_session)) -> dict[str, object]:
     url = (payload.get("url") or "").strip()
     if not url:
-        raise HTTPException(status_code=400, detail="url is required")
+        raise_http_failure(400, error_kind="validation_error", reason="url_required", next_action="fix_request")
     proxy_url = _optional_proxy_url(payload.get("proxy_url"))
     return service.capture_url(db, url=url, proxy_url=proxy_url)
 
@@ -73,7 +74,7 @@ def _optional_proxy_url(value: object) -> str | None:
     if value in (None, ""):
         return None
     if not isinstance(value, str):
-        raise HTTPException(status_code=400, detail="proxy_url must be a string")
+        raise_http_failure(400, error_kind="validation_error", reason="invalid_proxy_url", next_action="fix_request")
     text = value.strip()
     if not text:
         return None
@@ -87,7 +88,7 @@ def get_capture(capture_kind: str, capture_id: int, db: Session = Depends(db_ses
     else:
         capture = db.query(PostCapture).filter(PostCapture.id == capture_id, PostCapture.is_deleted.is_(False)).one_or_none()
     if capture is None:
-        raise HTTPException(status_code=404, detail="capture not found")
+        raise_http_failure(404, error_kind="not_found", reason="capture_not_found", next_action="fix_request")
     script = db.query(CrawlerScript).filter(CrawlerScript.id == capture.script_id).one_or_none()
     payload = {
         "id": capture.id,
@@ -113,7 +114,7 @@ def get_capture(capture_kind: str, capture_id: int, db: Session = Depends(db_ses
 def capture_manifest(capture_kind: str, capture_id: int, db: Session = Depends(db_session)) -> dict[str, object]:
     manifest = build_capture_manifest(db, capture_kind=capture_kind, capture_id=capture_id)
     if manifest is None:
-        raise HTTPException(status_code=404, detail="capture not found")
+        raise_http_failure(404, error_kind="not_found", reason="capture_not_found", next_action="fix_request")
     return manifest
 
 
@@ -121,7 +122,7 @@ def capture_manifest(capture_kind: str, capture_id: int, db: Session = Depends(d
 def capture_dependency_index(capture_kind: str, capture_id: int, db: Session = Depends(db_session)) -> dict[str, object]:
     dependency_index = build_capture_dependency_index(db, capture_kind=capture_kind, capture_id=capture_id)
     if dependency_index is None:
-        raise HTTPException(status_code=404, detail="capture not found")
+        raise_http_failure(404, error_kind="not_found", reason="capture_not_found", next_action="fix_request")
     return dependency_index
 
 
@@ -129,7 +130,7 @@ def capture_dependency_index(capture_kind: str, capture_id: int, db: Session = D
 def capture_debug_package(capture_kind: str, capture_id: int, db: Session = Depends(db_session)) -> dict[str, object]:
     package = build_capture_debug_package(db, capture_kind=capture_kind, capture_id=capture_id)
     if package is None:
-        raise HTTPException(status_code=404, detail="capture not found")
+        raise_http_failure(404, error_kind="not_found", reason="capture_not_found", next_action="fix_request")
     return package
 
 
@@ -143,9 +144,15 @@ def capture_revisit_candidate_profile_route(
     try:
         profile = capture_revisit_candidate_profile(db, capture_kind=capture_kind, capture_id=capture_id, limit=limit)
     except ValueError as exc:
-        raise HTTPException(status_code=400, detail=str(exc)) from exc
+        raise_http_failure(
+            400,
+            error_kind="validation_error",
+            reason="invalid_revisit_profile_request",
+            next_action="fix_request",
+            exc=exc,
+        )
     if profile is None:
-        raise HTTPException(status_code=404, detail="capture not found")
+        raise_http_failure(404, error_kind="not_found", reason="capture_not_found", next_action="fix_request")
     return profile
 
 

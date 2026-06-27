@@ -45,6 +45,9 @@ def test_compact_failure_evidence_truncates_nested_values_and_holds_after_rewrit
 
     payload = compact_failure_evidence(failure, rewrite_failures=5)
 
+    assert payload["error_kind"] == "record_assert_fail"
+    assert payload["reason"] == "site_ai_trial_failed"
+    assert payload["next_action"] == "review_failure"
     assert payload["failure_kind"] == "record_assert_fail"
     assert payload["message"] == "x" * 300
     assert payload["action"] == "hold_for_human"

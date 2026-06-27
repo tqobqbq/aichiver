@@ -8,6 +8,14 @@
   per-apex assignment, (4) runtime "need Playwright?" detection, (5) Cloudflare
   detection + bypass, (6) captcha auto-solve with human fallback.
 
+## Status Summary
+
+| Target State | Landed Now | Missing / Still To Verify |
+|---|---|---|
+| Escalation is one apex-keyed pipeline, inert unless configured | Capture orchestrator, session/proxy/login/challenge models, detector tests, handoff server routes, fallback metadata, and opt-in live smoke for requests, Playwright, static site, Cloudflare/captcha/login simulation are present | third-party live targets and provider-backed solvers still need operator validation |
+| Solver adapters are pluggable and default-off | Cloudflare/captcha settings, registry/status output, and handoff fallback exist; unavailable solvers do not change default flow | provider-backed solvers still need operator validation on real targets |
+| Credentials and proxies are operator-visible without leaking secrets | encrypted credential settings, proxy health fields, readiness status output, sanitized output patterns, and Operator Dashboard runtime/security surfacing exist | third-party proxy pools and provider-backed credentials still need operator validation on real targets |
+
 ## Context
 
 WebArchiver can only fetch the "easy" web today. The capture layer is minimal:
@@ -248,10 +256,12 @@ human-handoff browser) so cleared/login cookies stay valid across tiers.
 
 ## Honest limitations (set expectations)
 
-- **Not verified against live targets.** All ~70 escalation tests use mocks/stubs/fakes
-  and sqlite; no real HTTP fetch, browser launch, proxy, Cloudflare site, captcha, or
-  loaded extension has been exercised. The control-flow and DB logic are tested; real-world
-  efficacy is not.
+- **Local live smoke exists, but third-party targets are still unverified.** Most escalation
+  tests still use mocks/stubs/fakes and sqlite, but the opt-in smoke suite now exercises real
+  HTTP fetch, browser launch, and login/challenge flows against a local server. Real external
+  sites, proxies, Cloudflare, captcha providers, and loaded extension behavior still need
+  operator validation. The control-flow and DB logic are tested; real-world efficacy is only
+  partially established.
 - **Browser-dependent paths are unit-tested at the orchestration layer only.** Captcha
   token injection (`captcha.py`), browser login, and the Playwright tier are `pragma: no
   cover` — the orchestrator's *use* of them is tested with fakes, the browser code itself is
@@ -265,5 +275,3 @@ human-handoff browser) so cleared/login cookies stay valid across tiers.
   change, and can false-positive/negative. The ladder is bounded and degrades to a human.
 - Anti-bot evasion can conflict with site ToS — this pipeline is for the operator's own
   authorized archival use; per-apex enablement keeps it deliberate, not blanket.
-
-
