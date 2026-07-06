@@ -1,7 +1,10 @@
 from __future__ import annotations
 
-from datetime import datetime
 from typing import Any
+
+
+_TERMINAL_STATUSES = {"retired"}
+_PARKED_STATUSES = {"pending_human"}
 
 
 def status_flow_summary(projected: list[Any]) -> dict[str, object]:
@@ -10,6 +13,7 @@ def status_flow_summary(projected: list[Any]) -> dict[str, object]:
         "scheduler_selectable": 0,
         "waiting": 0,
         "suppressed": 0,
+        "parked": 0,
         "terminal": 0,
         "unknown": 0,
     }
@@ -22,7 +26,9 @@ def status_flow_summary(projected: list[Any]) -> dict[str, object]:
             stage_counts["waiting"] += 1
         elif status == "suppressed":
             stage_counts["suppressed"] += 1
-        elif status in {"captured", "failed", "retired"}:
+        elif status in _PARKED_STATUSES:
+            stage_counts["parked"] += 1
+        elif status in _TERMINAL_STATUSES:
             stage_counts["terminal"] += 1
         else:
             stage_counts["unknown"] += 1
@@ -54,13 +60,6 @@ def frontier_queue_summary(
                 "eligible": sum(1 for item in items if _is_executable_projection(item)),
                 "blocked": sum(1 for item in items if getattr(item, "status", None) == "blocked"),
                 "suppressed": sum(1 for item in items if getattr(item, "status", None) == "suppressed"),
-                "terminal": sum(1 for item in items if getattr(item, "status", None) in {"captured", "failed", "retired"}),
-                "unknown": sum(
-                    1
-                    for item in items
-                    if getattr(item, "status", None) not in {"queued", "retry", "revisit", "blocked", "suppressed", "captured", "failed", "retired"}
-                ),
-                "next_eligible_at": earliest_next_eligible_at(items),
                 "max_priority": max(priorities) if priorities else None,
             }
         )
@@ -73,22 +72,9 @@ def frontier_queue_summary(
         "queue_count": len(queue_rows),
         "limit": limit,
         "truncated": queue_truncated,
-        "queue_limit": limit,
         "returned_queue_count": len(bounded_queue_rows),
-        "queue_truncated": queue_truncated,
         "queues": bounded_queue_rows,
     }
-
-
-def earliest_next_eligible_at(items: list[Any]) -> str | None:
-    next_times = [
-        next_eligible_at
-        for item in items
-        if isinstance((next_eligible_at := getattr(item, "next_eligible_at", None)), datetime)
-    ]
-    if not next_times:
-        return None
-    return min(next_times).isoformat()
 
 
 def _is_executable_projection(item: Any) -> bool:
@@ -97,6 +83,5 @@ def _is_executable_projection(item: Any) -> bool:
     return (
         status in {"queued", "retry", "revisit"}
         and bool(getattr(item, "eligible_by_domain", False))
-        and getattr(item, "next_eligible_at", None) is None
         and getattr(hints, "suppression_hint", None) is None
     )

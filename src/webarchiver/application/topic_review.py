@@ -5,14 +5,12 @@ from datetime import UTC, datetime
 from sqlalchemy.orm import Session
 
 from webarchiver.db.enums import TopicPageLabel, TopicTermStatus
-from webarchiver.db.models import TopicFrontierState, TopicPageLabelRecord, TopicScorerVersion, TopicTermCandidate, Url
+from webarchiver.db.models import TopicPageLabelRecord, TopicScorerVersion, TopicTermCandidate, Url
 from webarchiver.scoring.topic_link_scorer import TOPIC_LINK_SCORER_VERSION
 from webarchiver.application.topic_review_payloads import (
     LABEL_STUDIO_IMPORT_PROFILE,
-    REVIEWABLE_FRONTIER_STATUSES,
-    candidate_terms_from_frontier,
-    frontier_state_snapshot,
-    is_reviewable_frontier_candidate,
+    candidate_terms_from_url,
+    is_reviewable_url,
     label_studio_agreement_status,
     label_studio_choice,
     label_studio_reviewer,
@@ -33,28 +31,26 @@ from webarchiver.application.topic_review_payloads import (
 class TopicReviewService:
     def review_queue(self, db: Session, *, limit: int = 25) -> list[dict[str, object]]:
         rows = (
-            db.query(TopicFrontierState, Url, TopicPageLabelRecord)
-            .join(Url, Url.id == TopicFrontierState.url_id)
+            db.query(Url, TopicPageLabelRecord)
             .outerjoin(TopicPageLabelRecord, TopicPageLabelRecord.url_id == Url.id)
             .filter(
                 Url.is_deleted.is_(False),
                 TopicPageLabelRecord.id.is_(None),
-                TopicFrontierState.suppression_reason.is_(None),
-                TopicFrontierState.crawl_status.in_(tuple(REVIEWABLE_FRONTIER_STATUSES)),
+                Url.suppression_reason.is_(None),
             )
             .order_by(
-                TopicFrontierState.topic_score.desc(),
-                TopicFrontierState.uncertainty_score.desc(),
-                TopicFrontierState.priority_score.desc(),
-                TopicFrontierState.id.asc(),
+                Url.topic_score.desc(),
+                Url.uncertainty.desc(),
+                Url.score.desc(),
+                Url.id.asc(),
             )
             .limit(max(limit * 5, limit))
             .all()
         )
         candidates = [
-            serialize_review_candidate(state, url)
-            for state, url, label in rows
-            if label is None and is_reviewable_frontier_candidate(state, url)
+            serialize_review_candidate(url)
+            for url, label in rows
+            if label is None and is_reviewable_url(url)
         ]
         candidates.sort(
             key=lambda item: (
@@ -73,7 +69,7 @@ class TopicReviewService:
         tasks = [label_studio_task(item, scorer_version=scorer_version) for item in items]
         return {
             "profile": "label-studio-inspired-topic-review-task-export-v1",
-            "source": "topic_frontier_states_review_queue",
+            "source": "urls_review_queue",
             "scorer_version": scorer_version,
             "task_count": len(tasks),
             "task_limit": limit,
@@ -133,7 +129,6 @@ class TopicReviewService:
             "agreement_status": agreement_status,
         }
 
-
     def list_term_candidates(self, db: Session, *, limit: int = 50) -> list[dict[str, object]]:
         rows = (
             db.query(TopicTermCandidate)
@@ -169,8 +164,7 @@ class TopicReviewService:
 
     def mine_term_candidates(self, db: Session, *, limit: int = 50) -> list[dict[str, object]]:
         rows = (
-            db.query(TopicFrontierState, Url, TopicPageLabelRecord)
-            .join(Url, Url.id == TopicFrontierState.url_id)
+            db.query(Url, TopicPageLabelRecord)
             .join(TopicPageLabelRecord, TopicPageLabelRecord.url_id == Url.id)
             .filter(TopicPageLabelRecord.label.in_((TopicPageLabel.STRONG, TopicPageLabel.IRRELEVANT)))
             .limit(max(limit * 20, limit))
@@ -179,8 +173,8 @@ class TopicReviewService:
         existing_by_term = {normalize_term_key(row.term): row for row in db.query(TopicTermCandidate).all()}
         mined: dict[str, dict[str, object]] = {}
         terms_by_key: dict[str, str] = {}
-        for state, url, label in rows:
-            for term in candidate_terms_from_frontier(state, url):
+        for url, label in rows:
+            for term in candidate_terms_from_url(url):
                 key = normalize_term_key(term)
                 if not key:
                     continue
@@ -190,7 +184,7 @@ class TopicReviewService:
                     evidence["strong_count"] = int(evidence["strong_count"]) + 1
                     examples = evidence["examples"]
                     if isinstance(examples, list) and len(examples) < 5:
-                        examples.append(term_example(state, url))
+                        examples.append(term_example(url))
                 elif label.label == TopicPageLabel.IRRELEVANT:
                     evidence["irrelevant_count"] = int(evidence["irrelevant_count"]) + 1
 
@@ -226,13 +220,7 @@ class TopicReviewService:
     ) -> TopicPageLabelRecord:
         row = TopicPageLabelRecord(url_id=url_id, label=label, reviewer=reviewer, evidence_json=evidence)
         db.add(row)
-        self._apply_page_label_to_frontier_state(
-            db,
-            url_id=url_id,
-            label=label,
-            reviewer=reviewer,
-            evidence=evidence,
-        )
+        self._apply_page_label_to_url(db, url_id=url_id, label=label)
         db.commit()
         return row
 
@@ -245,17 +233,16 @@ class TopicReviewService:
     ) -> list[dict[str, object]]:
         scorer_version = self._normalize_scorer_version_for_db(db, scorer_version=scorer_version)
         rows = (
-            db.query(TopicPageLabelRecord, Url, TopicFrontierState)
+            db.query(TopicPageLabelRecord, Url)
             .join(Url, Url.id == TopicPageLabelRecord.url_id)
-            .outerjoin(TopicFrontierState, TopicFrontierState.url_id == TopicPageLabelRecord.url_id)
             .filter(Url.is_deleted.is_(False))
             .order_by(TopicPageLabelRecord.created_at.desc(), TopicPageLabelRecord.id.desc())
             .limit(limit)
             .all()
         )
         return [
-            serialize_training_example(label, url, state, scorer_version=scorer_version)
-            for label, url, state in rows
+            serialize_training_example(label, url, scorer_version=scorer_version)
+            for label, url in rows
         ]
 
     def create_training_dataset_snapshot(
@@ -300,46 +287,22 @@ class TopicReviewService:
             return row.version
         return TOPIC_LINK_SCORER_VERSION
 
-    def _apply_page_label_to_frontier_state(
-        self,
-        db: Session,
-        *,
-        url_id: int,
-        label: TopicPageLabel,
-        reviewer: str | None,
-        evidence: dict | None,
-    ) -> None:
-        state = db.query(TopicFrontierState).filter(TopicFrontierState.url_id == url_id).one_or_none()
-        if state is None:
+    def _apply_page_label_to_url(self, db: Session, *, url_id: int, label: TopicPageLabel) -> None:
+        url = db.query(Url).filter(Url.id == url_id).one_or_none()
+        if url is None:
             return
-        before = frontier_state_snapshot(state)
-
-        metadata = dict(state.metadata_json or {})
-        metadata["last_review_label"] = label.value
-        metadata["last_reviewer"] = reviewer
-        reviewed_at = datetime.now(UTC)
-        metadata["last_reviewed_at"] = reviewed_at.isoformat()
-        if evidence:
-            metadata["last_review_evidence"] = evidence
-        metadata["last_review_before"] = before
-        state.metadata_json = metadata
-
         if label == TopicPageLabel.IRRELEVANT:
-            state.crawl_status = "suppressed"
-            state.suppression_reason = "review-irrelevant"
+            url.state = "suppressed"
+            url.suppression_reason = "review-irrelevant"
             return
-
+        if url.state in {"suppressed", "retired"}:
+            url.state = "queued"
+        url.suppression_reason = None
         if label == TopicPageLabel.STRONG:
-            state.crawl_status = "revisit"
-            state.suppression_reason = None
-            state.priority_score = 100
-            state.topic_score = 100
-            state.uncertainty_score = 0
-            return
-
-        if label == TopicPageLabel.WEAK:
-            state.crawl_status = "queued"
-            state.suppression_reason = None
-            state.priority_score = min(int(state.priority_score or 0), 40)
-            state.topic_score = min(int(state.topic_score or 0), 40)
-            state.uncertainty_score = max(int(state.uncertainty_score or 0), 60)
+            url.score = 100
+            url.topic_score = 100
+            url.uncertainty = 0
+        elif label == TopicPageLabel.WEAK:
+            url.score = min(int(url.score or 0), 40)
+            url.topic_score = min(int(url.topic_score or 0), 40)
+            url.uncertainty = max(int(url.uncertainty or 0), 60)

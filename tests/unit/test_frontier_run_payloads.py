@@ -1,18 +1,15 @@
 from __future__ import annotations
 
-from datetime import UTC, datetime
-
 from webarchiver.application import frontier_run_payloads
 from webarchiver.application.frontier_types import RuntimeFrontierItem
 from webarchiver.application.script_execution_types import ScriptExecutionResult
-from webarchiver.db.models import ApexDomain, FrontierAttempt, FullDomain, TopicFrontierState, Url
+from webarchiver.db.models import ApexDomain, FullDomain, Url
 from webarchiver.scheduler.frontier_strategy import DEFAULT_FRONTIER_STRATEGY
 from webarchiver.scheduler.path_heuristics import PathHeuristicHints
 
 
 def test_script_execution_payload_preserves_run_next_evidence_fields() -> None:
     item = _runtime_item()
-    attempt = FrontierAttempt(id=5, url_id=item.url.id, status="selected")
     result = ScriptExecutionResult(
         script_path="/tmp/script.py",
         capture_id=55,
@@ -21,40 +18,26 @@ def test_script_execution_payload_preserves_run_next_evidence_fields() -> None:
         result={
             "discovered_preview": ["https://example.com/next"],
             "structured_fields": {"title": "Example"},
+            "page_topic_score": 85,
         },
     )
 
     payload = frontier_run_payloads.script_execution_payload(
         result,
         item=item,
-        attempt=attempt,
         queue_report={"profile": "runtime-frontier-queue-selection-v1"},
         execution_latency_ms=12,
         strategy=DEFAULT_FRONTIER_STRATEGY,
-    )
-    frontier_run_payloads.attach_decision_audit(
-        payload,
-        projected=[item],
-        selected=item,
-        status="captured",
-        reason="selected",
-        strategy=DEFAULT_FRONTIER_STRATEGY,
-        strategy_audit_json=frontier_run_payloads.strategy_audit_json(
-            DEFAULT_FRONTIER_STRATEGY,
-            source="default",
-        ),
     )
 
     assert payload["profile"] == frontier_run_payloads.RUN_NEXT_PROFILE
     assert payload["source"] == frontier_run_payloads.RUN_NEXT_SOURCE
     assert payload["default_run_next_source"] == frontier_run_payloads.RUN_NEXT_SOURCE
-    assert payload["frontier_attempt_id"] == 5
+    assert payload["status"] == "captured"
     assert payload["discovered_count"] == 1
     assert payload["saved_information_summary"]["structured_field_count"] == 1
-    assert payload["robots_policy_evidence"] == {"status": "allowed"}
+    assert payload["page_topic_score"] == 85
     assert payload["rendering_policy_evidence"]["should_render"] is False
-    assert payload["frontier_decision_audit"]["decision_kind"] == frontier_run_payloads.RUN_NEXT_DECISION_KIND
-    assert payload["frontier_decision_audit"]["selected_url_id"] == item.url.id
 
 
 def test_execution_latency_ms_is_never_negative() -> None:
@@ -67,7 +50,6 @@ def test_runtime_failure_payload_uses_low_cardinality_failure_fields() -> None:
     payload = frontier_run_payloads.runtime_failure_payload(
         RuntimeError("database refused https://example.com/private"),
         item=item,
-        attempt=FrontierAttempt(id=8, url_id=item.url.id, status="selected"),
         strategy=DEFAULT_FRONTIER_STRATEGY,
     )
 
@@ -79,7 +61,6 @@ def test_runtime_failure_payload_uses_low_cardinality_failure_fields() -> None:
 
 
 def _runtime_item() -> RuntimeFrontierItem:
-    now = datetime(2026, 5, 30, 12, tzinfo=UTC)
     url = Url(
         id=1,
         original_url="https://example.com/page",
@@ -105,11 +86,6 @@ def _runtime_item() -> RuntimeFrontierItem:
         ),
         status="queued",
         eligible_by_domain=True,
-        next_eligible_at=None,
-        attempt_count=0,
         topic_hit_score=70,
         topic_uncertainty_score=20,
-        topic_breakdown={"topic": 70},
-        frontier_state=TopicFrontierState(id=3, url_id=1, crawl_status="queued", discovered_at=now),
-        robots_policy_evidence={"status": "allowed"},
     )

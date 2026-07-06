@@ -36,8 +36,8 @@ python3 -m webarchiver.main run-topic \
 |---|---|---|
 | `--max-seconds` | 600 | frontier loop 阶段的时间预算（秒） |
 | `--max-iterations` | 100 | frontier loop 阶段的成功迭代数上限 |
-| `--reset` | off | 进 seed 之前先 `DELETE FROM topic_frontier_states / frontier_attempts` |
-| `--no-seed` | off | 跳过 seed-topic 阶段（假定 topic_frontier_states 已经有数据） |
+| `--reset` | off | 进 seed 之前先把 `urls` 的 frontier 列复位（state=queued、分数归零、抓取摘要清空） |
+| `--no-seed` | off | 跳过 seed-topic 阶段（假定 `urls` 已经有待跑数据） |
 | `--no-extractor` | off | 跳过 AI 抽取脚本生成阶段 |
 | `--extractor-top-apex` | 2 | frontier loop 后最多扫描前 K 个 apex 的 site_ai 生成条件 |
 | `--extractor-min-captures` | 2 | 旧参数；当前自动生成以 site_ai 固定阈值为准 |
@@ -45,17 +45,17 @@ python3 -m webarchiver.main run-topic \
 ## 三阶段流水线
 
 ```
-Phase 1  seed                 (可选 --reset 重置 frontier_* 表)
+Phase 1  seed                 (可选 --reset 复位 urls 的 frontier 列)
   └─ 对每个 topic.seed_urls[].url 调 ArchiveService.capture_url
-     └─ 写 urls / get_captures / artifacts / topic_frontier_states
+     └─ 写 urls / get_captures / artifacts,链接经概率准入直接落在 urls 行上
 
 Phase 2  frontier_loop
   └─ archive_service.run_next_frontier(db)  循环：
-     ├─ 用 URL/domain/topic frontier state 批量计算 runtime projection 并补充进程内 URL id 队列
+     ├─ fast lane 优先,不足时用 URL/domain 批量计算 runtime projection 补充进程内堆
      ├─ 从进程内队列取 URL id，并在当前 session 重新解析可执行项
-     ├─ 调 ScriptExecutionService.execute_url 抓页 + 抽链
-     └─ UPSERT topic_frontier_states
-  └─ 任一终止条件触发后退出：
+     ├─ 调 ScriptExecutionService.execute_url 抓页;HTML 才抽链/打分/训练
+     └─ 把 state/分数/抓取摘要直接写回 url 行
+  └─ 任一终止条件触发后退出（退出时 FTRL 权重落盘一次）：
      stop_reason ∈ {max_seconds, max_iterations, queue_exhausted}
 
 Phase 3  extractor_generation  (可选 --no-extractor)
@@ -95,13 +95,11 @@ python3 -m webarchiver.main run-topic --no-seed \
 | fc2.com | 7 | 7 | auto_fc2_com_extractor (id=7) | **accepted** (all_trials_succeeded) |
 | wato.skr.jp | 6 | 10 | auto_wato_skr_jp_extractor (id=8) | **accepted** (all_trials_succeeded) |
 
-**整体 totals**
+**整体 totals（历史运行记录,当时还存在 topic_frontier_states/frontier_attempts 表;现 totals 输出 urls/fetched_urls/get_captures/crawler_scripts）**
 
 | 表 | 数 |
 |---|---|
 | urls | 2 804 |
-| topic_frontier_states | 2 684 |
-| frontier_attempts | 46 |
 | get_captures | 57 |
 | crawler_scripts | 8 |
 

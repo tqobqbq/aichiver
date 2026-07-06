@@ -1,14 +1,12 @@
 from __future__ import annotations
 
-from datetime import UTC, datetime
-
 from fastapi import APIRouter, Body, Depends
 from sqlalchemy.orm import Session
 
 from webarchiver.api.deps import db_session
 from webarchiver.api.failures import raise_http_failure
 from webarchiver.api.runtime import archive_service
-from webarchiver.db.models import FrontierAttempt, TopicFrontierState, Url
+from webarchiver.db.models import Url
 from webarchiver.scheduler.url_identity import frontier_url_seen_filter_key as build_frontier_url_seen_filter_key
 
 router = APIRouter(prefix="/api/frontier", tags=["frontier"])
@@ -19,20 +17,6 @@ _STANDARD_FRONTIER_STATUSES = ("queued", "retry", "revisit", "blocked", "suppres
 
 def _serialize_reason_tags(reason_tags: tuple[str, ...]) -> str | None:
     return ",".join(reason_tags) if reason_tags else None
-
-
-def _isoformat_or_none(value: object) -> str | None:
-    return value.isoformat() if hasattr(value, "isoformat") else None
-
-
-def _frontier_state_fields(item: object) -> dict[str, object]:
-    state = getattr(item, "frontier_state", None)
-    return {
-        "last_selected_at": _isoformat_or_none(getattr(state, "last_selected_at", None)),
-        "selected_count": getattr(state, "selected_count", 0) if state is not None else 0,
-        "success_count": getattr(state, "success_count", 0) if state is not None else 0,
-        "failure_count": getattr(state, "failure_count", 0) if state is not None else 0,
-    }
 
 
 def _frontier_status_counts(items: list[object]) -> dict[str, int]:
@@ -49,13 +33,7 @@ def _is_active_frontier_item(item: object) -> bool:
         getattr(item, "status", None) in _ACTIVE_FRONTIER_STATUSES
         and bool(getattr(item, "eligible_by_domain", False))
         and getattr(hints, "suppression_hint", None) is None
-        and getattr(item, "next_eligible_at", None) is None
     )
-
-
-def _earliest_next_eligible_at(items: list[object]) -> str | None:
-    next_times = [item.next_eligible_at for item in items if getattr(item, "next_eligible_at", None) is not None]
-    return min(next_times).isoformat() if next_times else None
 
 
 @router.get("")
@@ -67,17 +45,14 @@ def list_frontier(db: Session = Depends(db_session)) -> dict[str, list]:
                 "id": item.frontier_id,
                 "url_id": item.url.id,
                 "status": item.status,
-                "depth": 0,
+                "state": item.url.state,
                 "suggested_priority": item.hints.priority_hint,
                 "reason": _serialize_reason_tags(item.hints.reason_tags),
                 "should_render": item.hints.should_render_hint,
                 "suppression_hint": item.hints.suppression_hint,
-                "next_eligible_at": item.next_eligible_at.isoformat() if item.next_eligible_at else None,
-                "attempt_count": item.attempt_count,
-                "topic_hit_score": getattr(item, "topic_hit_score", 0),
-                "topic_uncertainty_score": getattr(item, "topic_uncertainty_score", 100),
-                "topic_breakdown": getattr(item, "topic_breakdown", None) or {},
-                **_frontier_state_fields(item),
+                "consecutive_failures": item.url.consecutive_failures,
+                "topic_hit_score": item.topic_hit_score,
+                "topic_uncertainty_score": item.topic_uncertainty_score,
             }
             for item in items
         ]
@@ -93,7 +68,6 @@ def frontier_summary(db: Session = Depends(db_session)) -> dict[str, object]:
         "eligible_count": sum(1 for item in items if _is_active_frontier_item(item)),
         "blocked_count": status_counts.get("blocked", 0),
         "suppressed_count": status_counts.get("suppressed", 0),
-        "next_eligible_at": _earliest_next_eligible_at(items),
         "status_counts": status_counts,
     }
 
@@ -106,56 +80,6 @@ def next_frontier_decision(db: Session = Depends(db_session)) -> dict[str, objec
 @router.get("/runtime-queue")
 def runtime_frontier_queue() -> dict[str, object]:
     return service.frontier_runner.runtime_frontier_queue_status()
-
-
-@router.get("/attempt-decision-evidence")
-def frontier_attempt_decision_evidence(db: Session = Depends(db_session)) -> dict[str, list[dict[str, object]]]:
-    rows = db.query(FrontierAttempt).order_by(FrontierAttempt.id.desc()).limit(50).all()
-    items: list[dict[str, object]] = []
-    for row in rows:
-        result = row.result_json if isinstance(row.result_json, dict) else {}
-        audit = result.get("frontier_decision_audit")
-        if not isinstance(audit, dict):
-            continue
-        items.append(
-            {
-                "id": row.id,
-                "frontier_attempt_id": row.id,
-                "created_at": row.created_at.isoformat() if row.created_at else None,
-                "decision_kind": audit.get("decision_kind"),
-                "status": audit.get("status"),
-                "reason": audit.get("reason"),
-                "selected_url_id": audit.get("selected_url_id"),
-                "selected_status": audit.get("selected_status"),
-                "decision": audit.get("decision_json") if isinstance(audit.get("decision_json"), dict) else {},
-                "counts": audit.get("counts_json") if isinstance(audit.get("counts_json"), dict) else {},
-                "result": audit.get("result_json") if isinstance(audit.get("result_json"), dict) else {},
-                "source": "frontier_attempts.result_json.frontier_decision_audit",
-            }
-        )
-    return {"items": items}
-
-
-def _serialize_frontier_attempt(row: FrontierAttempt) -> dict[str, object]:
-    return {
-        "id": row.id,
-        "url_id": row.url_id,
-        "topic_frontier_state_id": row.topic_frontier_state_id,
-        "status": row.status,
-        "result": row.result_json,
-        "error_kind": row.error_kind,
-        "error_message": row.error_message,
-        "started_at": row.started_at.isoformat() if row.started_at else None,
-        "finished_at": row.finished_at.isoformat() if row.finished_at else None,
-        "created_at": row.created_at.isoformat() if row.created_at else None,
-        "updated_at": row.updated_at.isoformat() if row.updated_at else None,
-    }
-
-
-@router.get("/attempts")
-def frontier_attempts(db: Session = Depends(db_session)) -> dict[str, list[dict[str, object]]]:
-    rows = db.query(FrontierAttempt).order_by(FrontierAttempt.id.desc()).limit(50).all()
-    return {"items": [_serialize_frontier_attempt(row) for row in rows]}
 
 
 @router.get("/seen-filter-key")
@@ -205,7 +129,7 @@ def diagnose_frontier(frontier_id: int, db: Session = Depends(db_session)) -> di
         "frontier_id": item.frontier_id,
         "url": item.url.original_url,
         "status": item.status,
-        "eligible_by_time": item.next_eligible_at is None,
+        "state": item.url.state,
         "eligible_by_domain": item.eligible_by_domain,
         "domain": {
             "apex_hostname": item.apex_domain.apex_hostname,
@@ -219,12 +143,9 @@ def diagnose_frontier(frontier_id: int, db: Session = Depends(db_session)) -> di
             "reason": _serialize_reason_tags(item.hints.reason_tags),
             "should_render": item.hints.should_render_hint,
             "suppression_hint": item.hints.suppression_hint,
-            "attempt_count": item.attempt_count,
-            "next_eligible_at": item.next_eligible_at.isoformat() if item.next_eligible_at else None,
-            "topic_hit_score": getattr(item, "topic_hit_score", 0),
-            "topic_uncertainty_score": getattr(item, "topic_uncertainty_score", 100),
-            "topic_breakdown": getattr(item, "topic_breakdown", None) or {},
-            **_frontier_state_fields(item),
+            "consecutive_failures": item.url.consecutive_failures,
+            "topic_hit_score": item.topic_hit_score,
+            "topic_uncertainty_score": item.topic_uncertainty_score,
         },
     }
 
@@ -249,21 +170,6 @@ def _optional_proxy_url(value: object) -> str | None:
     return text
 
 
-@router.post("/{frontier_id}/retry")
-def retry_frontier(frontier_id: int, db: Session = Depends(db_session)) -> dict[str, object]:
-    item = _frontier_url_or_404(db, frontier_id)
-    item.last_attempted_at = None
-    item.last_http_status = None
-    item.last_error_kind = None
-    item.consecutive_failures = 0
-    state = _frontier_state_for_control(db, item)
-    state.crawl_status = "queued"
-    state.suppression_reason = None
-    db.commit()
-    projected = service.frontier_runner.get_frontier_item(db, frontier_id)
-    return {"frontier_id": item.id, "status": projected.status if projected is not None else "queued"}
-
-
 def _frontier_url_or_404(db: Session, frontier_id: int) -> Url:
     item = db.query(Url).filter(Url.id == frontier_id, Url.is_deleted.is_(False)).one_or_none()
     if item is None:
@@ -271,52 +177,49 @@ def _frontier_url_or_404(db: Session, frontier_id: int) -> Url:
     return item
 
 
-def _frontier_state_for_control(db: Session, item: Url) -> TopicFrontierState:
-    state = db.query(TopicFrontierState).filter(TopicFrontierState.url_id == item.id).one_or_none()
-    if isinstance(state, TopicFrontierState):
-        return state
-    state = TopicFrontierState(
-        url_id=item.id,
-        discovered_at=datetime.now(UTC),
-        crawl_status="queued",
-        priority_score=0,
-        topic_score=0,
-        uncertainty_score=100,
-    )
-    db.add(state)
-    return state
+def _frontier_control_payload(item: Url) -> dict[str, object]:
+    return {"frontier_id": item.id, "state": item.state, "suppression_reason": item.suppression_reason}
 
 
-def _frontier_control_payload(item: Url, state: TopicFrontierState) -> dict[str, object]:
-    return {"frontier_id": item.id, "status": state.crawl_status, "suppression_reason": state.suppression_reason}
+@router.post("/{frontier_id}/retry")
+def retry_frontier(frontier_id: int, db: Session = Depends(db_session)) -> dict[str, object]:
+    item = _frontier_url_or_404(db, frontier_id)
+    item.last_attempted_at = None
+    item.last_http_status = None
+    item.last_error_kind = None
+    item.consecutive_failures = 0
+    item.state = "queued"
+    item.suppression_reason = None
+    db.commit()
+    projected = service.frontier_runner.get_frontier_item(db, frontier_id)
+    return {"frontier_id": item.id, "status": projected.status if projected is not None else "queued"}
 
 
 @router.post("/{frontier_id}/revisit")
 def revisit_frontier(frontier_id: int, db: Session = Depends(db_session)) -> dict[str, object]:
     item = _frontier_url_or_404(db, frontier_id)
-    state = _frontier_state_for_control(db, item)
-    state.crawl_status = "revisit"
-    state.suppression_reason = None
+    item.state = "queued"
+    item.suppression_reason = None
+    item.last_attempted_at = None
     db.commit()
-    return _frontier_control_payload(item, state)
+    return _frontier_control_payload(item)
+
 
 @router.post("/{frontier_id}/retire")
 def retire_frontier(frontier_id: int, payload: dict[str, object] | None = Body(default=None), db: Session = Depends(db_session)) -> dict[str, object]:
     body = payload if isinstance(payload, dict) else {}
     item = _frontier_url_or_404(db, frontier_id)
-    state = _frontier_state_for_control(db, item)
-    state.crawl_status = "retired"
-    state.suppression_reason = str(body.get("reason") or "operator-retired")
+    item.state = "retired"
+    item.suppression_reason = str(body.get("reason") or "operator-retired")
     db.commit()
-    return _frontier_control_payload(item, state)
+    return _frontier_control_payload(item)
 
 
 @router.post("/{frontier_id}/suppress")
 def suppress_frontier(frontier_id: int, payload: dict[str, object] | None = Body(default=None), db: Session = Depends(db_session)) -> dict[str, object]:
     body = payload if isinstance(payload, dict) else {}
     item = _frontier_url_or_404(db, frontier_id)
-    state = _frontier_state_for_control(db, item)
-    state.crawl_status = "suppressed"
-    state.suppression_reason = str(body.get("reason") or "operator-suppressed")
+    item.state = "suppressed"
+    item.suppression_reason = str(body.get("reason") or "operator-suppressed")
     db.commit()
-    return _frontier_control_payload(item, state)
+    return _frontier_control_payload(item)

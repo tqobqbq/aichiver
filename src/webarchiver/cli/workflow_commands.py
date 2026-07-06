@@ -86,16 +86,23 @@ def run_replay_capture(args: object, *, archive_service: object) -> None:
         sys.stdout.write(rendered)
 
 
+_RESET_URLS_SQL = (
+    "UPDATE urls SET state='queued', score=0, topic_score=0, uncertainty=100, "
+    "content_signature=NULL, suppression_reason=NULL, last_attempted_at=NULL, "
+    "last_success_at=NULL, last_capture_id=NULL, last_http_status=NULL, "
+    "last_error_kind=NULL, consecutive_failures=0"
+)
+
+
 def run_seed_topic(args: object, *, archive_service: object) -> None:
     from webarchiver.scoring.topic_profile import load_topic_profile
 
     profile = load_topic_profile(get_settings())
     if getattr(args, "reset"):
         with SessionLocal() as db:
-            db.execute(sa_text("DELETE FROM frontier_attempts"))
-            db.execute(sa_text("DELETE FROM topic_frontier_states"))
+            db.execute(sa_text(_RESET_URLS_SQL))
             db.commit()
-        print(f"# reset frontier_* tables before seeding topic={profile.canonical_name!r}")
+        print(f"# reset urls frontier columns before seeding topic={profile.canonical_name!r}")
     seeded: list[dict[str, object]] = []
     for seed in profile.seed_urls:
         with SessionLocal() as db:
@@ -113,6 +120,8 @@ def run_seed_topic(args: object, *, archive_service: object) -> None:
 
 
 def run_frontier_loop(args: object, *, archive_service: object) -> None:
+    from webarchiver.ai.online_model import save_model
+
     started = time.monotonic()
     iter_count = 0
     status_counts: dict[str, int] = {}
@@ -156,6 +165,7 @@ def run_frontier_loop(args: object, *, archive_service: object) -> None:
                 f"# iter {iter_count} elapsed={int(elapsed)}s status_counts={dict(sorted(status_counts.items()))}",
                 flush=True,
             )
+    save_model()
     print(
         json.dumps(
             {
@@ -176,16 +186,13 @@ def run_topic_summary() -> None:
     profile = load_topic_profile(get_settings())
     with SessionLocal() as db:
         urls_count = db.execute(sa_text("SELECT count(*) FROM urls")).scalar() or 0
-        tfs_count = db.execute(sa_text("SELECT count(*) FROM topic_frontier_states")).scalar() or 0
-        attempts_count = db.execute(sa_text("SELECT count(*) FROM frontier_attempts")).scalar() or 0
         captures_count = db.execute(sa_text("SELECT count(*) FROM get_captures WHERE is_deleted=false")).scalar() or 0
-        status_rows = db.execute(sa_text("SELECT crawl_status, count(*) FROM topic_frontier_states GROUP BY crawl_status ORDER BY count(*) DESC")).all()
-        score_rows = db.execute(sa_text("SELECT (topic_score / 10) * 10 AS bucket, count(*) FROM topic_frontier_states GROUP BY bucket ORDER BY bucket DESC")).all()
+        status_rows = db.execute(sa_text("SELECT state, count(*) FROM urls GROUP BY state ORDER BY count(*) DESC")).all()
+        score_rows = db.execute(sa_text("SELECT (topic_score / 10) * 10 AS bucket, count(*) FROM urls GROUP BY bucket ORDER BY bucket DESC")).all()
         domain_rows = db.execute(
             sa_text(
                 "SELECT ad.apex_hostname, count(*) "
-                "FROM topic_frontier_states tfs "
-                "JOIN urls u ON u.id = tfs.url_id "
+                "FROM urls u "
                 "JOIN full_domains fd ON fd.id = u.full_domain_id "
                 "JOIN apex_domains ad ON ad.id = fd.apex_domain_id "
                 "GROUP BY ad.apex_hostname ORDER BY count(*) DESC LIMIT 10"
@@ -198,11 +205,9 @@ def run_topic_summary() -> None:
                 "seed_urls": [seed.metadata() for seed in profile.seed_urls],
                 "totals": {
                     "urls": int(urls_count),
-                    "topic_frontier_states": int(tfs_count),
-                    "frontier_attempts": int(attempts_count),
                     "get_captures": int(captures_count),
                 },
-                "crawl_status": {str(row[0]): int(row[1]) for row in status_rows},
+                "url_states": {str(row[0]): int(row[1]) for row in status_rows},
                 "topic_score_buckets": [{"bucket_low": int(row[0]), "count": int(row[1])} for row in score_rows],
                 "top_apex_domains": [{"apex": str(row[0]), "count": int(row[1])} for row in domain_rows],
             },
@@ -214,6 +219,7 @@ def run_topic_summary() -> None:
 
 
 def run_topic(args: object, *, archive_service: object) -> None:
+    from webarchiver.ai.online_model import save_model
     from webarchiver.scoring.topic_profile import load_topic_profile
     from webarchiver.site_ai.service import SiteAiCrawlerGenerationService
 
@@ -224,8 +230,7 @@ def run_topic(args: object, *, archive_service: object) -> None:
     if not getattr(args, "no_seed"):
         if getattr(args, "reset"):
             with SessionLocal() as db:
-                db.execute(sa_text("DELETE FROM frontier_attempts"))
-                db.execute(sa_text("DELETE FROM topic_frontier_states"))
+                db.execute(sa_text(_RESET_URLS_SQL))
                 db.commit()
         seeded: list[dict[str, object]] = []
         for seed in topic.seed_urls:
@@ -279,6 +284,7 @@ def run_topic(args: object, *, archive_service: object) -> None:
         "elapsed_seconds": round(time.monotonic() - loop_started, 1),
         "status_counts": status_counts,
     }
+    save_model()
 
     extractor_results: list[dict[str, object]] = []
     if not getattr(args, "no_extractor"):
@@ -314,8 +320,7 @@ def run_topic(args: object, *, archive_service: object) -> None:
         totals = db.execute(
             sa_text(
                 "SELECT (SELECT count(*) FROM urls) urls, "
-                "(SELECT count(*) FROM topic_frontier_states) tfs, "
-                "(SELECT count(*) FROM frontier_attempts) attempts, "
+                "(SELECT count(*) FROM urls WHERE state='fetched') fetched_urls, "
                 "(SELECT count(*) FROM get_captures WHERE is_deleted=false) captures, "
                 "(SELECT count(*) FROM crawler_scripts) scripts "
             )
@@ -328,10 +333,9 @@ def run_topic(args: object, *, archive_service: object) -> None:
                 "phases": phases,
                 "totals": {
                     "urls": int(totals[0]),
-                    "topic_frontier_states": int(totals[1]),
-                    "frontier_attempts": int(totals[2]),
-                    "get_captures": int(totals[3]),
-                    "crawler_scripts": int(totals[4]),
+                    "fetched_urls": int(totals[1]),
+                    "get_captures": int(totals[2]),
+                    "crawler_scripts": int(totals[3]),
                 },
             },
             indent=2,

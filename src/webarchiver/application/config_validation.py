@@ -32,17 +32,16 @@ _POLICY_POSITIVE_INTS = (
     "query_trap_total_value_threshold",
     "query_trap_repeated_value_threshold",
     "max_repeated_path_segment",
-    "accepted_per_page_limit",
-    "probe_candidate_pool_limit",
-    "probe_rejected_pool_limit",
-    "probe_hard_rejected_pool_limit",
-    "max_pending_probe_features",
-    "max_pending_per_domain",
-    "pending_ttl_seconds",
+    "admit_threshold",
+    "page_admit_safety_limit",
+    "max_pending_training_features",
+    "pending_training_per_domain",
+    "pending_training_ttl_seconds",
 )
-_POLICY_NONNEGATIVE_FLOATS = (
-    "hard_rejected_weight_multiplier",
-    "soft_rejected_weight_multiplier",
+_POLICY_NONNEGATIVE_INTS = (
+    "admit_floor",
+    "probabilistic_admit_per_page",
+    "asset_cost_penalty",
 )
 
 
@@ -147,11 +146,15 @@ def _validate_policy_payload(payload: dict[str, Any]) -> list[dict[str, str]]:
     for key in _POLICY_POSITIVE_INTS:
         if not _is_positive_int(payload.get(key)):
             errors.append({"scope": "url_filter_policy", "field": key, "message": "must be a positive integer"})
-    if not _is_probability(payload.get("probe_probability")):
-        errors.append({"scope": "url_filter_policy", "field": "probe_probability", "message": "must be between 0 and 1"})
-    for key in _POLICY_NONNEGATIVE_FLOATS:
-        if not _is_nonnegative_number(payload.get(key)):
-            errors.append({"scope": "url_filter_policy", "field": key, "message": "must be a non-negative number"})
+    for key in _POLICY_NONNEGATIVE_INTS:
+        if not _is_nonnegative_int(payload.get(key)):
+            errors.append({"scope": "url_filter_policy", "field": key, "message": "must be a non-negative integer"})
+    if not _is_probability(payload.get("fast_feedback_probability")):
+        errors.append({"scope": "url_filter_policy", "field": "fast_feedback_probability", "message": "must be between 0 and 1"})
+    admit_threshold = payload.get("admit_threshold")
+    admit_floor = payload.get("admit_floor")
+    if _is_positive_int(admit_threshold) and _is_nonnegative_int(admit_floor) and admit_floor >= admit_threshold:
+        errors.append({"scope": "url_filter_policy", "field": "admit_floor", "message": "must be lower than admit_threshold"})
     return errors
 
 
@@ -166,6 +169,10 @@ def _is_http_url(value: str) -> bool:
 
 def _is_positive_int(value: object) -> bool:
     return isinstance(value, int) and not isinstance(value, bool) and value > 0
+
+
+def _is_nonnegative_int(value: object) -> bool:
+    return isinstance(value, int) and not isinstance(value, bool) and value >= 0
 
 
 def _is_nonnegative_number(value: object) -> bool:

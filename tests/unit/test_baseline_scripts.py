@@ -76,20 +76,52 @@ def test_baseline_render_returns_no_capture_result_for_unknown_url() -> None:
         engine.dispose()
 
 
-def test_baseline_discovered_url_ingest_skips_non_http_urls() -> None:
+def _ingesting_script(script=None):
+    import random
+
     from scripts.system.baseline_script_base import BaselineCrawlerScript
+    from webarchiver.candidate_discovery.config import policy_from_json
+    from webarchiver.candidate_discovery.pipeline import DiscoveredUrlIngestor
 
-    class FakeContext:
-        def __init__(self) -> None:
-            self.urls: list[str] = []
+    class _FixedRandom(random.Random):
+        def random(self) -> float:
+            return 0.0
 
-        def ingest_discovered_url(self, url: str, method_name: str = "get"):
-            self.urls.append(url)
-            from types import SimpleNamespace
+    policy = policy_from_json(
+        {
+            "version": "test",
+            "admit_threshold": 10,
+            "admit_floor": 1,
+            "fast_feedback_probability": 0.0,
+        }
+    )
+    ingestor = DiscoveredUrlIngestor(policy=policy, rng=_FixedRandom(0))
+    script = script or BaselineCrawlerScript()
+    script._discovered_url_ingestor = lambda: ingestor
+    return script
 
-            return SimpleNamespace(id=len(self.urls))
 
-    ctx = FakeContext()
+class _IngestContext:
+    db = None
+
+    def __init__(self) -> None:
+        self.urls: list[str] = []
+
+    def ingest_discovered_url(self, url: str, method_name: str = "get"):
+        from types import SimpleNamespace
+
+        assert method_name == "get"
+        self.urls.append(url)
+        return SimpleNamespace(id=len(self.urls), score=0, topic_score=0, uncertainty=100)
+
+    def get_or_create_apex_domain(self, url: str):
+        from types import SimpleNamespace
+
+        return SimpleNamespace(id=1, status="active")
+
+
+def test_baseline_discovered_url_ingest_skips_non_http_urls() -> None:
+    ctx = _IngestContext()
     html = """
     <a href="/ok">ok</a>
     <a href="#section">anchor</a>
@@ -98,7 +130,7 @@ def test_baseline_discovered_url_ingest_skips_non_http_urls() -> None:
     <script src="javascript:alert(1)"></script>
     """
 
-    discovered = BaselineCrawlerScript()._record_discovered_urls(
+    discovered = _ingesting_script()._record_discovered_urls(
         ctx,
         capture_id=1,
         source_url="https://example.com/page",
@@ -110,18 +142,7 @@ def test_baseline_discovered_url_ingest_skips_non_http_urls() -> None:
 
 
 def test_baseline_ingests_playwright_network_urls_as_routed_crawl_candidates() -> None:
-    from scripts.system.baseline_script_base import BaselineCrawlerScript
     from webarchiver.capture.base import CaptureResult
-
-    class FakeContext:
-        def __init__(self) -> None:
-            self.urls: list[str] = []
-
-        def ingest_discovered_url(self, url: str, method_name: str = "get"):
-            self.urls.append(url)
-            from types import SimpleNamespace
-
-            return SimpleNamespace(id=len(self.urls))
 
     capture_result = CaptureResult(
         request_url="https://example.com/",
@@ -134,32 +155,20 @@ def test_baseline_ingests_playwright_network_urls_as_routed_crawl_candidates() -
             ]
         },
     )
-    ctx = FakeContext()
+    ctx = _IngestContext()
 
-    discovered = BaselineCrawlerScript()._record_network_discovered_urls(ctx, capture_result)
+    discovered = _ingesting_script()._record_network_discovered_urls(ctx, capture_result, source_page_score=50)
 
     assert ctx.urls == ["https://cdn.example.com/page"]
     assert [item["url"] for item in discovered] == ["https://cdn.example.com/page"]
     assert discovered[0]["source_attr"] == "network"
     assert discovered[0]["source_selector"] == "playwright"
-    assert discovered[0]["decision"] == "accepted"
+    assert discovered[0]["admission"] == "score-threshold"
 
 
-def test_baseline_discovered_url_preview_includes_link_context_and_topic_evidence() -> None:
+def test_baseline_discovered_url_preview_includes_topic_scores() -> None:
     from scripts.system.baseline_script_base import BaselineCrawlerScript
     from webarchiver.scoring.topic_profile import TopicProfile, TopicSeedUrl
-
-    class FakeContext:
-        db = None
-
-        def __init__(self) -> None:
-            self.urls: list[str] = []
-
-        def ingest_discovered_url(self, url: str, method_name: str = "get"):
-            self.urls.append(url)
-            from types import SimpleNamespace
-
-            return SimpleNamespace(id=len(self.urls))
 
     class ScriptWithProfile(BaselineCrawlerScript):
         def _load_topic_profile_or_none(self, db=None):
@@ -179,41 +188,22 @@ def test_baseline_discovered_url_preview_includes_link_context_and_topic_evidenc
     </main>
     """
 
-    discovered = ScriptWithProfile()._record_discovered_urls(
-        FakeContext(),
+    discovered = _ingesting_script(ScriptWithProfile())._record_discovered_urls(
+        _IngestContext(),
         capture_id=1,
         source_url="https://example.com/page",
         html=html,
     )
 
     assert [item["url"] for item in discovered] == ["https://example.com/topic/maria"]
-    assert discovered[0]["decision"] == "accepted"
-    assert discovered[0]["topic_evidence"]["hit_score"] == 75
-    assert discovered[0]["topic_evidence"]["uncertainty_score"] == 25
-    assert discovered[0]["topic_evidence"]["breakdown"]["discovery_score"] == 33
-    assert discovered[0]["topic_evidence"]["feature_log"]["matched_signals"] == [
-        "anchor_match",
-        "surrounding_text_match",
-        "main_region_bonus",
-    ]
+    assert discovered[0]["admission"] == "score-threshold"
+    assert discovered[0]["topic_score"] >= 70
+    assert discovered[0]["uncertainty_score"] <= 30
+    assert discovered[0]["priority_score"] >= 70
 
 
 def test_baseline_records_playwright_network_urls_without_persisting_response_bodies() -> None:
-    from scripts.system.baseline_script_base import BaselineCrawlerScript
     from webarchiver.capture.base import CaptureResult
-
-    class FakeUrlRow:
-        id = 42
-
-    class FakeContext:
-        def __init__(self) -> None:
-            self.ingested: list[str] = []
-
-        def ingest_discovered_url(self, url: str, method_name: str = "get"):
-            assert method_name == "get"
-            assert url == "https://cdn.example.com/page"
-            self.ingested.append(url)
-            return FakeUrlRow()
 
     capture_result = CaptureResult(
         request_url="https://example.com/",
@@ -222,11 +212,11 @@ def test_baseline_records_playwright_network_urls_without_persisting_response_bo
             "route_discovered_urls": ["https://cdn.example.com/page"],
         },
     )
-    ctx = FakeContext()
+    ctx = _IngestContext()
 
-    BaselineCrawlerScript()._record_network_discovered_urls(ctx, capture_result, source_capture_id=7)
+    _ingesting_script()._record_network_discovered_urls(ctx, capture_result, source_capture_id=7, source_page_score=50)
 
-    assert ctx.ingested == ["https://cdn.example.com/page"]
+    assert ctx.urls == ["https://cdn.example.com/page"]
 
 
 def test_baseline_capture_fetches_network_resource_again_without_pending_cache(monkeypatch) -> None:

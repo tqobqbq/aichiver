@@ -168,18 +168,19 @@
 - 根级 orchestration facade 已删除；旧 Python import alias 不再作为兼容目标。
 - 当前 API 现实以 `src/webarchiver/api/app.py` 为准。
 
-## 6. Frontier 执行证据已收敛到进程内队列 + attempts
+## 6. Frontier 执行状态已收敛到 urls 单表 + 进程内队列
 
 ### 目标结构
 
-Frontier 调度运行时从 `urls`、domain rows 和 `topic_frontier_states` 投影候选 URL，并把可执行 URL id 放进进程内队列。短期选择、等待、公平性和 worker 协调不落盘；执行事实落在 `frontier_attempts`，decision audit 内嵌在 attempt result JSON。
+Frontier 调度运行时从 `urls` 和 domain rows 投影候选 URL，并把可执行 URL id 放进进程内队列（fast-feedback lane 优先）。短期选择、等待、公平性和 worker 协调不落盘；执行结果直接写回 `urls` 行（state、抓取摘要、content signature），执行历史只有 capture 行和日志。
 
 ### 当前实现
 
-- `FrontierRunner.refill_runtime_frontier_queue()` 用 keyset projection 补进程内 URL id 队列；`run_next()` 弹出 URL id 后重新解析当前 session 的 item
-- `FrontierAttempt.result_json.frontier_decision_audit` 保存 bounded candidate snapshot、selected decision、logged feedback metadata 和 counts
-- `TopicLearningService` 的 ranking / reward / candidate action profiles 从上述嵌入审计读取真实运行证据
-- `routes_frontier.attempt-decision-evidence` 直接读取 `frontier_attempts.result_json.frontier_decision_audit`
+- `FrontierRunner` 用 keyset projection 补进程内 URL id 堆；`run_next()` 先消费 fast lane、再弹堆顶，重新解析当前 session 的 item 并复查可执行性
+- `topic_frontier_states` 与 `frontier_attempts` 表已删除；urls 增加 state/score/topic_score/uncertainty/content_signature/suppression_reason 列
+- `TopicLearningService` / active-learning / review 全部直接读 urls 列与 topic labels
+- robots/sitemaps/rate_limits 模块已删除（零调用方的虚构礼貌层）；安全边界由 URL 硬门与 apex 状态门承担
+- 在线学习:每页至多 1 条 fast-feedback URL 的特征短暂驻留进程内 pending cache，抓回 HTML 后按页面主题分训练 FTRL，权重持久化为单个 WAFT 文件
 - `application/frontier_records.py` 已删除；旧 fake-row 形状都不再保留
 - frontier attempt cold-export / hot-row-delete / full-fidelity restore 的 public API、`FrontierRunner` 方法和 background maintenance ticks 已删除
 - frontier 观测只保留当前投影、分页投影、进程内 runtime queue 状态、run-next 和 attempt evidence；学习证据从 attempts、labels、topic state metadata 与 scorer-version metadata 读取，内部持久执行控制面和 standalone learning-event 表不保留
@@ -200,7 +201,7 @@ Frontier 调度运行时从 `urls`、domain rows 和 `topic_frontier_states` 投
 
 ### 对后续实现的影响
 
-- 新运行证据不要写回临时协调表；需要审计时读取 `frontier_attempts.result_json.frontier_decision_audit`
+- 新运行证据不要写回临时协调表；run-next 的选择证据是即时响应数据,持久事实是更新后的 urls 行与 capture 行
 - 新迁移不要重新创建 frontier 执行控制表
 - capacity plan / distribution plan 文档不要把 transient coordination 当成 durable hot table
 - 后续清理必须避免新增已删除 schema 的 runtime response

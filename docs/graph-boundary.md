@@ -3,8 +3,8 @@
 `src/webarchiver/graph/` is intentionally empty today.
 
 Do not add a generic graph store until one concrete product path requires it.
-The current topic frontier writes accepted candidates to `urls` and
-`topic_frontier_states`; it does not persist a source-target link graph.
+The current topic frontier writes accepted candidates to `urls` (identity plus
+frontier state columns); it does not persist a source-target link graph.
 
 ## Graph Types
 

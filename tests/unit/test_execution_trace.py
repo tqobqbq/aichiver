@@ -10,12 +10,13 @@ def test_execution_trace_route_exists() -> None:
     assert callable(execution_trace)
 
 
-def test_frontier_trace_leaves_source_capture_unknown_in_runtime_projection() -> None:
+def test_frontier_trace_serializes_url_fetch_summary_from_runtime_projection() -> None:
     projected_child = SimpleNamespace(
         frontier_id=21,
         url=SimpleNamespace(
             id=21,
             original_url="https://example.com/thread/1",
+            state="fetched",
             last_capture_id=8,
             last_http_status=None,
             last_error_kind=None,
@@ -25,8 +26,6 @@ def test_frontier_trace_leaves_source_capture_unknown_in_runtime_projection() ->
         ),
         hints=SimpleNamespace(reason_tags=("content", "new-candidate")),
         status="queued",
-        next_eligible_at=None,
-        attempt_count=0,
     )
     db = MagicMock()
 
@@ -41,10 +40,10 @@ def test_frontier_trace_leaves_source_capture_unknown_in_runtime_projection() ->
             {
                 "id": 21,
                 "url_id": 21,
-                "source_capture_kind": None,
-                "source_capture_id": None,
                 "status": "queued",
-                "attempt_count": 0,
+                "state": "fetched",
+                "last_capture_id": 8,
+                "consecutive_failures": 0,
                 "reason": "content,new-candidate",
             }
         ]

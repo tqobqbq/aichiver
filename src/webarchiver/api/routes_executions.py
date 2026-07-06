@@ -68,10 +68,10 @@ def frontier_trace(db: Session = Depends(db_session)) -> dict[str, list]:
             {
                 "id": row.frontier_id,
                 "url_id": row.url.id,
-                "source_capture_kind": None,
-                "source_capture_id": None,
                 "status": row.status,
-                "attempt_count": row.attempt_count,
+                "state": row.url.state,
+                "last_capture_id": row.url.last_capture_id,
+                "consecutive_failures": row.url.consecutive_failures,
                 "reason": _serialize_reason_tags(row.hints.reason_tags),
             }
             for row in rows

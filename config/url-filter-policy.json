@@ -1,5 +1,5 @@
 {
-  "version": "url-hard-filter-policy-v1",
+  "version": "url-filter-policy-v2",
   "allowed_schemes": ["http", "https"],
   "asset_suffixes": [
     ".jpg",
@@ -72,14 +72,13 @@
   "query_trap_total_value_threshold": 8,
   "query_trap_repeated_value_threshold": 4,
   "max_repeated_path_segment": 3,
-  "accepted_per_page_limit": 100,
-  "probe_probability": 0.9,
-  "probe_candidate_pool_limit": 500,
-  "probe_rejected_pool_limit": 100,
-  "probe_hard_rejected_pool_limit": 25,
-  "hard_rejected_weight_multiplier": 0.01,
-  "soft_rejected_weight_multiplier": 0.1,
-  "max_pending_probe_features": 10000,
-  "max_pending_per_domain": 100,
-  "pending_ttl_seconds": 3600
+  "admit_threshold": 60,
+  "admit_floor": 20,
+  "probabilistic_admit_per_page": 2,
+  "page_admit_safety_limit": 300,
+  "asset_cost_penalty": 10,
+  "fast_feedback_probability": 0.9,
+  "max_pending_training_features": 1024,
+  "pending_training_per_domain": 16,
+  "pending_training_ttl_seconds": 300
 }

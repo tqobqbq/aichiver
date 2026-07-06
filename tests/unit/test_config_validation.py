@@ -84,7 +84,7 @@ def _valid_topic_payload() -> dict[str, object]:
 
 def _valid_policy_payload() -> dict[str, object]:
     return {
-        "version": "url-hard-filter-policy-v1",
+        "version": "url-filter-policy-v2",
         "allowed_schemes": ["http", "https"],
         "asset_suffixes": [".jpg"],
         "auth_path_tokens": ["/login"],
@@ -98,14 +98,32 @@ def _valid_policy_payload() -> dict[str, object]:
         "query_trap_total_value_threshold": 8,
         "query_trap_repeated_value_threshold": 4,
         "max_repeated_path_segment": 3,
-        "accepted_per_page_limit": 100,
-        "probe_probability": 0.9,
-        "probe_candidate_pool_limit": 500,
-        "probe_rejected_pool_limit": 100,
-        "probe_hard_rejected_pool_limit": 25,
-        "hard_rejected_weight_multiplier": 0.01,
-        "soft_rejected_weight_multiplier": 0.1,
-        "max_pending_probe_features": 10000,
-        "max_pending_per_domain": 100,
-        "pending_ttl_seconds": 3600,
+        "admit_threshold": 60,
+        "admit_floor": 20,
+        "probabilistic_admit_per_page": 2,
+        "page_admit_safety_limit": 300,
+        "asset_cost_penalty": 10,
+        "fast_feedback_probability": 0.9,
+        "max_pending_training_features": 1024,
+        "pending_training_per_domain": 16,
+        "pending_training_ttl_seconds": 300,
     }
+
+
+def test_validate_config_rejects_inverted_admission_band(tmp_path) -> None:
+    topic_path = tmp_path / "topic-profile.json"
+    policy_path = tmp_path / "url-filter-policy.json"
+    topic_path.write_text(json.dumps(_valid_topic_payload()), encoding="utf-8")
+    policy_payload = _valid_policy_payload()
+    policy_payload["admit_floor"] = 60
+    policy_payload["fast_feedback_probability"] = 1.5
+    policy_path.write_text(json.dumps(policy_payload), encoding="utf-8")
+
+    result = validate_config(
+        Settings(topic_profile_path=str(topic_path)),
+        url_filter_policy_path=policy_path,
+    )
+
+    assert result["status"] == "invalid"
+    fields = {error["field"] for error in result["errors"]}
+    assert {"admit_floor", "fast_feedback_probability"} <= fields

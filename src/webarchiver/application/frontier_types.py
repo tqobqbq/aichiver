@@ -1,9 +1,8 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
-from datetime import datetime
 
-from webarchiver.db.models import ApexDomain, FullDomain, TopicFrontierState, Url
+from webarchiver.db.models import ApexDomain, FullDomain, Url
 from webarchiver.scheduler.path_heuristics import PathHeuristicHints
 from webarchiver.scoring.topic_link_scorer import TOPIC_LINK_SCORER_VERSION
 
@@ -38,18 +37,11 @@ class RuntimeFrontierItem:
     hints: PathHeuristicHints
     status: str
     eligible_by_domain: bool
-    next_eligible_at: datetime | None
-    attempt_count: int
     topic_hit_score: int = 0
     topic_uncertainty_score: int = 100
-    topic_breakdown: dict[str, int] | None = None
-    branch_yield_adjustment: int = 0
-    branch_yield_score: int | None = None
     scorer_version: str = TOPIC_LINK_SCORER_VERSION
-    frontier_state: TopicFrontierState | None = None
     canonical_key: str | None = None
     duplicate_of_frontier_id: int | None = None
-    robots_policy_evidence: dict[str, object] | None = None
 
 
 @dataclass(slots=True)
@@ -57,7 +49,6 @@ class FrontierRow:
     url: Url
     full_domain: FullDomain
     apex_domain: ApexDomain
-    frontier_state: TopicFrontierState | None
 
 
 __all__ = [

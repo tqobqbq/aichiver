@@ -7,15 +7,16 @@ from urllib.parse import urljoin
 
 from selectolax.parser import HTMLParser
 
-from webarchiver.candidate_discovery.config import UrlFilterPolicy, cached_url_filter_policy
-from webarchiver.candidate_discovery.exploration import choose_probe
-from webarchiver.candidate_discovery.frontier_gate import apex_domain_id, eligible_for_frontier
-from webarchiver.candidate_discovery.hard_filters import apply_hard_filters
 from webarchiver.ai.online_model import predict_expected_reward
-from webarchiver.candidate_discovery.pending import PENDING_PROBES
+from webarchiver.candidate_discovery.config import UrlFilterPolicy, cached_url_filter_policy
+from webarchiver.candidate_discovery.fast_feedback import FAST_LANE, choose_fast_feedback
+from webarchiver.candidate_discovery.frontier_gate import apex_domain_id, eligible_for_frontier
+from webarchiver.candidate_discovery.hard_filters import apply_hard_filters, is_asset_url
+from webarchiver.candidate_discovery.pending import PENDING_TRAINING_FEATURES
 from webarchiver.candidate_discovery.rule_scorer import score_candidate
 from webarchiver.candidate_discovery.types import UrlCandidate
 from webarchiver.parsing.links import extract_links
+from webarchiver.scoring.scale import clamp_score
 from webarchiver.scoring.topic_link_scorer import TopicScorerParameters
 from webarchiver.scoring.topic_profile import TopicProfile
 
@@ -24,8 +25,17 @@ from webarchiver.scoring.topic_profile import TopicProfile
 class DiscoveryIngestResult:
     discovered: list[dict[str, object]]
     accepted_count: int
-    probe_url_id: int | None
+    fast_feedback_url_id: int | None
     diagnostics: list[dict[str, object]] = field(default_factory=list)
+
+
+def admit_probability(score: int, *, threshold: int, floor: int) -> float:
+    """Score-to-probability admission: >=threshold certain, <floor never, linear between."""
+    if score >= threshold:
+        return 1.0
+    if score < floor:
+        return 0.0
+    return (score - floor) / (threshold - floor)
 
 
 class DiscoveredUrlIngestor:
@@ -34,11 +44,9 @@ class DiscoveredUrlIngestor:
         *,
         policy: UrlFilterPolicy | None = None,
         rng: random.Random | None = None,
-        ensure_frontier_state_fn: Any | None = None,
     ) -> None:
         self.policy = policy or cached_url_filter_policy()
         self.rng = rng or random.Random()
-        self.ensure_frontier_state_fn = ensure_frontier_state_fn
 
     def ingest_html_links(
         self,
@@ -55,7 +63,7 @@ class DiscoveredUrlIngestor:
             return DiscoveryIngestResult(
                 discovered=[],
                 accepted_count=0,
-                probe_url_id=None,
+                fast_feedback_url_id=None,
                 diagnostics=[{"stage": "extract", "status": "skipped", "reason": "empty_html"}],
             )
         candidates = self._build_candidates(source_url, html)
@@ -65,27 +73,13 @@ class DiscoveredUrlIngestor:
             scorer_parameters=scorer_parameters,
             source_page_score=source_page_score,
         )
-        accepted = self._accepted_candidates(scored)
-        probe = choose_probe(scored, policy=self.policy, rng=self.rng)
-        admitted = _dedupe_candidates([*accepted, *([probe] if probe is not None else [])])
-        frontier_url_ids, accepted_count, probe_url_id = self._ingest_candidates(
-            ctx,
-            admitted,
-            capture_id=capture_id,
-            source_capture_kind="get",
-            accepted_urls={candidate.url for candidate in accepted},
-            probe=probe,
-        )
+        admitted = self._admit(ctx, scored)
+        fast_feedback_url_id = self._select_fast_feedback(ctx, admitted)
         return DiscoveryIngestResult(
-            discovered=[self._serialize_candidate(candidate) for candidate in admitted if candidate.url in frontier_url_ids],
-            accepted_count=accepted_count,
-            probe_url_id=probe_url_id,
-            diagnostics=self._diagnose_candidates(
-                scored,
-                accepted_urls={candidate.url for candidate in accepted},
-                admitted_urls=set(frontier_url_ids),
-                probe=probe,
-            ),
+            discovered=[self._serialize_candidate(candidate) for candidate in admitted],
+            accepted_count=len(admitted),
+            fast_feedback_url_id=fast_feedback_url_id,
+            diagnostics=self._diagnose_candidates(scored, fast_feedback_url_id=fast_feedback_url_id),
         )
 
     def ingest_network_urls(
@@ -94,13 +88,13 @@ class DiscoveredUrlIngestor:
         *,
         raw_urls: list[object],
         source_capture_id: int | None,
+        source_page_score: int = 0,
     ) -> DiscoveryIngestResult:
         candidates: list[UrlCandidate] = []
         seen: set[str] = set()
+        seen_canonical: set[str] = set()
         for raw_url in raw_urls:
-            if not isinstance(raw_url, str) or not raw_url:
-                continue
-            if raw_url in seen:
+            if not isinstance(raw_url, str) or not raw_url or raw_url in seen:
                 continue
             seen.add(raw_url)
             candidate = UrlCandidate(
@@ -109,32 +103,18 @@ class DiscoveredUrlIngestor:
                 source_attr="network",
                 source_selector="playwright",
                 raw_value=raw_url,
-                suggested_priority=35,
             )
             candidate = apply_hard_filters(candidate, self.policy)
-            candidate.score.priority_score = 35 if candidate.decision == "accepted" else 0
-            candidate.score.rule_score = candidate.score.priority_score
+            _mark_canonical_duplicate(candidate, seen_canonical)
+            if candidate.accepted:
+                self._score_as_asset(candidate, source_page_score)
             candidates.append(candidate)
-        accepted = self._accepted_candidates(candidates)
-        frontier_url_ids, accepted_count, _probe_url_id = self._ingest_candidates(
-            ctx,
-            accepted,
-            capture_id=source_capture_id,
-            source_capture_kind="get",
-            accepted_urls={candidate.url for candidate in accepted},
-            probe=None,
-        )
+        admitted = self._admit(ctx, candidates)
         return DiscoveryIngestResult(
-            discovered=[self._serialize_candidate(candidate) for candidate in accepted if candidate.url in frontier_url_ids],
-            accepted_count=accepted_count,
-            probe_url_id=None,
-            diagnostics=self._diagnose_candidates(
-                candidates,
-                accepted_urls={candidate.url for candidate in accepted},
-                admitted_urls=set(frontier_url_ids),
-                probe=None,
-                extract_stage="network_extract",
-            ),
+            discovered=[self._serialize_candidate(candidate) for candidate in admitted],
+            accepted_count=len(admitted),
+            fast_feedback_url_id=None,
+            diagnostics=self._diagnose_candidates(candidates, fast_feedback_url_id=None, extract_stage="network_extract"),
         )
 
     def _build_candidates(self, source_url: str, html: str) -> list[UrlCandidate]:
@@ -155,9 +135,7 @@ class DiscoveredUrlIngestor:
         for selector, attr in (("a[href]", "href"), ("img[src]", "src"), ("script[src]", "src"), ("link[href]", "href"), ("iframe[src]", "src")):
             for node in tree.css(selector):
                 value = node.attributes.get(attr)
-                if str(value).strip().startswith("#"):
-                    continue
-                if not value:
+                if not value or str(value).strip().startswith("#"):
                     continue
                 absolute_url = urljoin(source_url, value)
                 if absolute_url in seen:
@@ -175,7 +153,6 @@ class DiscoveredUrlIngestor:
                         surrounding_text=context.get("surrounding_text"),
                         dom_region=context.get("dom_region"),
                         rel=context.get("rel"),
-                        suggested_priority=50 if attr == "href" else 25 if attr == "src" else 20,
                     )
                 )
         return candidates
@@ -192,181 +169,147 @@ class DiscoveredUrlIngestor:
         seen_canonical: set[str] = set()
         for candidate in candidates:
             candidate = apply_hard_filters(candidate, self.policy)
-            if candidate.canonical_key and candidate.canonical_key in seen_canonical:
-                candidate.decision = "soft_rejected"
-                candidate.reject_reason = "duplicate-canonical-url"
-            if candidate.canonical_key:
-                seen_canonical.add(candidate.canonical_key)
-            candidate = score_candidate(
-                candidate,
-                topic_profile=topic_profile,
-                scorer_parameters=scorer_parameters,
-                source_page_score=source_page_score,
-            )
-            ml_score = predict_expected_reward(candidate.score.feature_vector)
-            candidate.score.ml_score = ml_score
-            candidate.score.priority_score = max(
-                0,
-                round(candidate.score.rule_score + ml_score * 20.0),
-            )
+            _mark_canonical_duplicate(candidate, seen_canonical)
+            if candidate.rejected:
+                scored.append(candidate)
+                continue
+            if is_asset_url(candidate.url, self.policy):
+                self._score_as_asset(candidate, source_page_score)
+            else:
+                candidate = score_candidate(
+                    candidate,
+                    topic_profile=topic_profile,
+                    scorer_parameters=scorer_parameters,
+                    source_page_score=source_page_score,
+                )
+                candidate.score.ml_score = predict_expected_reward(candidate.score.feature_vector)
+                candidate.score.priority_score = clamp_score(candidate.score.rule_score + candidate.score.ml_score * 20.0)
             scored.append(candidate)
         return scored
 
-    def _accepted_candidates(self, candidates: list[UrlCandidate]) -> list[UrlCandidate]:
-        accepted = [candidate for candidate in candidates if candidate.decision == "accepted"]
-        accepted.sort(key=lambda candidate: (-candidate.score.priority_score, candidate.url))
-        return accepted[: self.policy.accepted_per_page_limit]
+    def _score_as_asset(self, candidate: UrlCandidate, source_page_score: int) -> None:
+        """Assets ride their source page's relevance, minus the fetch cost."""
+        asset_score = clamp_score(source_page_score - self.policy.asset_cost_penalty)
+        candidate.score.priority_score = asset_score
+        candidate.score.rule_score = asset_score
 
-    def _ingest_candidates(
-        self,
-        ctx: Any,
-        candidates: list[UrlCandidate],
-        *,
-        capture_id: int | None,
-        source_capture_kind: str,
-        accepted_urls: set[str],
-        probe: UrlCandidate | None,
-    ) -> tuple[dict[str, int], int, int | None]:
-        url_ids: dict[str, int] = {}
-        accepted_count = 0
-        probe_url_id = None
+    def _admit(self, ctx: Any, scored: list[UrlCandidate]) -> list[UrlCandidate]:
+        """Probability admission into `urls`; hard-rejected candidates never enter."""
+        admitted: list[UrlCandidate] = []
+        quota = self.policy.probabilistic_admit_per_page
+        candidates = sorted(
+            (candidate for candidate in scored if candidate.accepted),
+            key=lambda candidate: (-candidate.score.priority_score, candidate.url),
+        )
         for candidate in candidates:
-            is_accepted = candidate.url in accepted_urls
-            is_probe = probe is not None and candidate.url == probe.url
-            if not is_accepted and is_probe and not eligible_for_frontier(ctx, candidate.url):
+            if len(admitted) >= self.policy.page_admit_safety_limit:
+                candidate.admission_reason = "safety-limit"
+                continue
+            probability = admit_probability(
+                candidate.score.priority_score,
+                threshold=self.policy.admit_threshold,
+                floor=self.policy.admit_floor,
+            )
+            probabilistic = probability < 1.0
+            if probabilistic:
+                if probability <= 0.0:
+                    candidate.admission_reason = "below-floor"
+                    continue
+                if quota <= 0:
+                    candidate.admission_reason = "probability-quota-exhausted"
+                    continue
+                if self.rng.random() >= probability:
+                    candidate.admission_reason = "probability-not-selected"
+                    continue
+            if not eligible_for_frontier(ctx, candidate.url):
+                candidate.admission_reason = "domain-gate"
                 continue
             url_row = ctx.ingest_discovered_url(candidate.url, method_name="get")
             url_id = getattr(url_row, "id", None)
             if url_id is None:
+                candidate.admission_reason = "ingest-skipped"
                 continue
-            if not eligible_for_frontier(ctx, candidate.url):
-                continue
-            if is_probe:
-                candidate.score.priority_score = max(candidate.score.priority_score, 10_000)
-            url_ids[candidate.url] = int(url_id)
-            _ensure_topic_frontier_state(
-                ctx,
-                url_id=int(url_id),
-                capture_id=capture_id,
-                source_capture_kind=source_capture_kind,
-                candidate=candidate,
-                metadata_extra={"candidate_probe": {"decision": candidate.decision, "reject_reason": candidate.reject_reason}} if is_probe else None,
-                ensure_frontier_state_fn=self.ensure_frontier_state_fn,
-            )
-            if is_accepted:
-                accepted_count += 1
-            if is_probe:
-                probe_url_id = int(url_id)
-                PENDING_PROBES.put(
-                    int(url_id),
-                    apex_domain_id=apex_domain_id(ctx, candidate.url),
-                    x=candidate.score.feature_vector,
-                )
-        return url_ids, accepted_count, probe_url_id
+            candidate.url_id = int(url_id)
+            candidate.admission_reason = "probabilistic" if probabilistic else "score-threshold"
+            url_row.score = candidate.score.priority_score
+            url_row.topic_score = candidate.score.relevance_score
+            url_row.uncertainty = candidate.score.uncertainty_score
+            if probabilistic:
+                quota -= 1
+            admitted.append(candidate)
+        return admitted
+
+    def _select_fast_feedback(self, ctx: Any, admitted: list[UrlCandidate]) -> int | None:
+        """push_front must succeed before the features are cached — order is the contract."""
+        choice = choose_fast_feedback(admitted, policy=self.policy, rng=self.rng)
+        if choice is None or choice.url_id is None:
+            return None
+        if not FAST_LANE.push(choice.url_id):
+            return None
+        PENDING_TRAINING_FEATURES.put(
+            choice.url_id,
+            apex_domain_id=apex_domain_id(ctx, choice.url),
+            x=choice.score.feature_vector,
+        )
+        return choice.url_id
 
     def _serialize_candidate(self, candidate: UrlCandidate) -> dict[str, object]:
-        item: dict[str, object] = {
+        return {
             "url": candidate.url,
+            "url_id": candidate.url_id,
             "source_attr": candidate.source_attr,
             "source_selector": candidate.source_selector,
-            "suggested_priority": candidate.suggested_priority,
             "reason": f"discovered_{candidate.source_attr}",
-            "decision": candidate.decision,
+            "admission": candidate.admission_reason,
             "priority_score": candidate.score.priority_score,
+            "topic_score": candidate.score.relevance_score,
+            "uncertainty_score": candidate.score.uncertainty_score,
         }
-        if candidate.reject_reason is not None:
-            item["reject_reason"] = candidate.reject_reason
-        if candidate.score.relevance_score > 0:
-            item["topic_evidence"] = {
-                "hit_score": candidate.score.relevance_score,
-                "uncertainty_score": candidate.score.uncertainty_score,
-                "breakdown": candidate.score.breakdown,
-                "feature_log": candidate.score.feature_log,
-            }
-        return item
 
     def _diagnose_candidates(
         self,
         candidates: list[UrlCandidate],
         *,
-        accepted_urls: set[str],
-        admitted_urls: set[str],
-        probe: UrlCandidate | None,
+        fast_feedback_url_id: int | None,
         extract_stage: str = "extract",
     ) -> list[dict[str, object]]:
         return [
-            _candidate_diagnostic(
-                candidate,
-                accepted=candidate.url in accepted_urls,
-                admitted=candidate.url in admitted_urls,
-                probe=probe is not None and candidate.url == probe.url,
-                extract_stage=extract_stage,
-            )
+            _candidate_diagnostic(candidate, fast_feedback_url_id=fast_feedback_url_id, extract_stage=extract_stage)
             for candidate in candidates
         ]
 
 
-def _ensure_topic_frontier_state(
-    ctx: Any,
-    *,
-    url_id: int,
-    capture_id: int | None,
-    source_capture_kind: str,
-    candidate: UrlCandidate,
-    metadata_extra: dict[str, object] | None = None,
-    ensure_frontier_state_fn: Any | None = None,
-) -> None:
-    metadata = dict(metadata_extra or {})
-    if ensure_frontier_state_fn is None:
+def _mark_canonical_duplicate(candidate: UrlCandidate, seen_canonical: set[str]) -> None:
+    if not candidate.accepted or not candidate.canonical_key:
         return
-    ensure_frontier_state_fn(
-        db=getattr(ctx, "db", None),
-        url_id=url_id,
-        discovered_at=None,
-        discovery_depth=1,
-        discovery_source_capture_kind=source_capture_kind,
-        discovery_source_capture_id=capture_id,
-        priority_score=candidate.score.priority_score,
-        topic_score=candidate.score.relevance_score,
-        uncertainty_score=candidate.score.uncertainty_score,
-        score_breakdown_json=candidate.score.breakdown or None,
-        feature_log_json={**candidate.score.feature_log, **metadata} if candidate.score.feature_log or metadata else None,
-    )
-
-
-def _dedupe_candidates(candidates: list[UrlCandidate]) -> list[UrlCandidate]:
-    deduped: list[UrlCandidate] = []
-    seen: set[str] = set()
-    for candidate in candidates:
-        if candidate.url in seen:
-            continue
-        seen.add(candidate.url)
-        deduped.append(candidate)
-    return deduped
+    if candidate.canonical_key in seen_canonical:
+        candidate.decision = "hard_rejected"
+        candidate.reject_reason = "duplicate-canonical-url"
+    else:
+        seen_canonical.add(candidate.canonical_key)
 
 
 def _candidate_diagnostic(
     candidate: UrlCandidate,
     *,
-    accepted: bool,
-    admitted: bool,
-    probe: bool,
+    fast_feedback_url_id: int | None,
     extract_stage: str,
 ) -> dict[str, object]:
-    reject_reason = candidate.reject_reason
+    admitted = candidate.url_id is not None
     return {
         "url": candidate.url,
         "raw_value": candidate.raw_value,
         "source_attr": candidate.source_attr,
         "source_selector": candidate.source_selector,
         "decision": candidate.decision,
-        "reject_reason": reject_reason,
+        "reject_reason": candidate.reject_reason,
+        "penalties": list(candidate.penalty_reasons),
         "priority_score": candidate.score.priority_score,
         "topic_score": candidate.score.relevance_score,
         "uncertainty_score": candidate.score.uncertainty_score,
-        "accepted": accepted,
-        "probe": probe,
-        "frontier_admitted": admitted,
+        "admitted": admitted,
+        "admission_reason": candidate.admission_reason,
+        "fast_feedback": admitted and candidate.url_id == fast_feedback_url_id,
         "steps": [
             {
                 "stage": extract_stage,
@@ -376,7 +319,7 @@ def _candidate_diagnostic(
             {
                 "stage": "normalize_filter",
                 "status": candidate.decision,
-                "reason": reject_reason or "passed",
+                "reason": candidate.reject_reason or "passed",
             },
             {
                 "stage": "score",
@@ -386,27 +329,9 @@ def _candidate_diagnostic(
                 "ml_score": candidate.score.ml_score,
             },
             {
-                "stage": "rank",
-                "status": "accepted" if accepted else "not_accepted",
-                "reason": "within_accepted_limit" if accepted else reject_reason or "below_accepted_limit",
-            },
-            {
-                "stage": "probe",
-                "status": "selected" if probe else "not_selected",
-                "reason": "exploration_probe" if probe else "not_probe",
-            },
-            {
-                "stage": "frontier_admission",
+                "stage": "admission",
                 "status": "admitted" if admitted else "not_admitted",
-                "reason": "frontier_state_created" if admitted else _not_admitted_reason(candidate, accepted=accepted, probe=probe),
+                "reason": candidate.admission_reason or candidate.reject_reason or "not_admitted",
             },
         ],
     }
-
-
-def _not_admitted_reason(candidate: UrlCandidate, *, accepted: bool, probe: bool) -> str:
-    if candidate.reject_reason:
-        return candidate.reject_reason
-    if not accepted and not probe:
-        return "not_selected_for_admission"
-    return "frontier_gate_or_ingest_skipped"

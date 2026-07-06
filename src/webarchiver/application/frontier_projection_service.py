@@ -1,7 +1,6 @@
 from __future__ import annotations
 
 from collections.abc import Callable
-from datetime import UTC, datetime
 from typing import Any
 
 from sqlalchemy.orm import Session
@@ -9,9 +8,9 @@ from sqlalchemy.orm import Session
 from webarchiver.application import frontier_projection_policy
 from webarchiver.application.frontier_projection_builder import build_runtime_frontier_item
 from webarchiver.application.frontier_types import FrontierRow, RuntimeFrontierItem
-from webarchiver.db.models import ApexDomain, FullDomain, TopicFrontierState, TopicScorerVersion, Url
+from webarchiver.db.models import TopicScorerVersion
 from webarchiver.scheduler.path_heuristics import LatestUrlState, PathHeuristicHints
-from webarchiver.scheduler.url_identity import canonical_frontier_hash, canonical_frontier_key
+from webarchiver.scheduler.url_identity import canonical_frontier_key
 from webarchiver.scoring.topic_link_scorer import TOPIC_LINK_SCORER_VERSION
 
 
@@ -27,8 +26,6 @@ def project_frontier_rows(
     sort_by_strategy: bool = False,
 ) -> list[RuntimeFrontierItem]:
     scorer_version = active_topic_scorer_version(db)
-    frontier_state_by_url_id = _frontier_state_index(db, rows)
-    now = datetime.now(UTC)
     projected = [
         item
         for item in (
@@ -36,9 +33,6 @@ def project_frontier_rows(
                 url_row=row.url,
                 full_domain=row.full_domain,
                 apex_domain=row.apex_domain,
-                frontier_state=row.frontier_state,
-                source_frontier_state=_source_frontier_state(row, frontier_state_by_url_id),
-                now=now,
                 scorer_version=scorer_version,
                 strategy=strategy,
                 evaluate_path_heuristics=evaluate_path_heuristics,
@@ -66,14 +60,10 @@ def normalize_frontier_row(row: object | None) -> FrontierRow | None:
         values = tuple(row)
     except TypeError:
         return None
-    if len(values) == 4:
-        url_row, full_domain, apex_domain, frontier_state = values
-    elif len(values) == 3:
-        url_row, full_domain, apex_domain = values
-        frontier_state = None
-    else:
+    if len(values) < 3:
         return None
-    return FrontierRow(url=url_row, full_domain=full_domain, apex_domain=apex_domain, frontier_state=frontier_state)
+    url_row, full_domain, apex_domain = values[:3]
+    return FrontierRow(url=url_row, full_domain=full_domain, apex_domain=apex_domain)
 
 
 def active_topic_scorer_version(db: Session) -> str:
@@ -101,9 +91,6 @@ def dedupe_projected_items(
     for item in items:
         canonical_key = canonical_frontier_key(item.url.original_url)
         item.canonical_key = canonical_key
-        duplicate_cluster_key = canonical_frontier_hash(canonical_key)
-        if item.frontier_state is not None and item.frontier_state.duplicate_cluster_key != duplicate_cluster_key:
-            item.frontier_state.duplicate_cluster_key = duplicate_cluster_key
         duplicate_of_frontier_id = seen_keys.get(canonical_key)
         if duplicate_of_frontier_id is not None:
             if include_suppressed:
@@ -113,46 +100,6 @@ def dedupe_projected_items(
         seen_keys[canonical_key] = item.frontier_id
         deduped.append(item)
     return deduped
-
-
-def _frontier_state_index(db: Session, rows: list[FrontierRow]) -> dict[int, TopicFrontierState]:
-    frontier_state_by_url_id = {
-        row.frontier_state.url_id: row.frontier_state for row in rows if row.frontier_state is not None
-    }
-    missing_source_url_ids = {
-        int(row.frontier_state.discovery_source_url_id)
-        for row in rows
-        if row.frontier_state is not None
-        and row.frontier_state.discovery_source_url_id is not None
-        and row.frontier_state.discovery_source_url_id not in frontier_state_by_url_id
-    }
-    if not missing_source_url_ids:
-        return frontier_state_by_url_id
-    try:
-        source_states = (
-            db.query(TopicFrontierState)
-            .filter(TopicFrontierState.url_id.in_(missing_source_url_ids))
-            .all()
-        )
-    except Exception:
-        source_states = []
-    frontier_state_by_url_id.update(
-        {
-            state.url_id: state
-            for state in source_states
-            if isinstance(state, TopicFrontierState) and state.url_id is not None
-        }
-    )
-    return frontier_state_by_url_id
-
-
-def _source_frontier_state(
-    row: FrontierRow,
-    frontier_state_by_url_id: dict[int, TopicFrontierState],
-) -> TopicFrontierState | None:
-    if row.frontier_state is None:
-        return None
-    return frontier_state_by_url_id.get(row.frontier_state.discovery_source_url_id)
 
 
 def _mark_duplicate(item: RuntimeFrontierItem, *, duplicate_of_frontier_id: int) -> None:

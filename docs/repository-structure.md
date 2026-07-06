@@ -143,8 +143,7 @@ trial 包的 restricted subprocess runtime，负责：
 - frontier strategy descriptors
 - domain identity helpers
 - retry / revisit policy helpers
-- robots
-- sitemap parsing and URL identity helpers
+- URL identity helpers
 - recrawl helpers
 
 平台共享调度属于这里，领域特有抓取策略仍属于 trusted package。
@@ -165,14 +164,14 @@ trial 包的 restricted subprocess runtime，负责：
 
 Topic frontier 的候选发现、过滤、评分和在线学习接入热路径：
 
-- `config.py` — URL hard-filter policy loader，配置落在 `config/url-filter-policy.json`
-- `hard_filters.py` — URL normalize、asset/auth/search/trap 等硬过滤
-- `frontier_gate.py` — domain status 和 cached robots policy admission
-- `rule_scorer.py` — 主题相关分、发现分和成本惩罚
+- `config.py` — URL filter/admission policy loader，配置落在 `config/url-filter-policy.json`
+- `hard_filters.py` — URL normalize、安全硬门（本地地址/凭据/控制字符）与软惩罚标注
+- `frontier_gate.py` — domain status（banned/paused）admission
+- `rule_scorer.py` — 主题相关分、发现分和惩罚扣分
 - `features.py` — hashed sparse feature vector
-- `exploration.py` — Structural Thompson 和 risk-aware epsilon/probe sampling
-- `pending.py` — 进程内 pending probe feature cache
-- `pipeline.py` — baseline 抽链到 `urls` / `topic_frontier_states` 的 admission pipeline
+- `fast_feedback.py` — k=1 加权蓄水池选样 + 进程内 fast lane
+- `pending.py` — 进程内 pending training feature cache
+- `pipeline.py` — 抽链 → 过滤 → 打分 → 概率准入 → fast-feedback 选样的 admission pipeline，直接写 `urls` 行
 
 这里不维护 source-target link graph；候选 URL 是否进入 frontier 由 admission pipeline 直接决定。
 

@@ -4,7 +4,8 @@ from dataclasses import dataclass, field
 from typing import Any
 
 
-SparseFeatureVector = dict[int, float]
+SparseFeatureVector = tuple[int, ...]
+"""Sorted hashed feature ids; every present feature has implicit value 1.0."""
 
 
 @dataclass(slots=True)
@@ -18,7 +19,7 @@ class CandidateScore:
     uncertainty_score: int = 100
     breakdown: dict[str, int] = field(default_factory=dict)
     feature_log: dict[str, Any] = field(default_factory=dict)
-    feature_vector: SparseFeatureVector = field(default_factory=dict)
+    feature_vector: SparseFeatureVector = ()
 
 
 @dataclass(slots=True)
@@ -35,7 +36,9 @@ class UrlCandidate:
     canonical_key: str | None = None
     decision: str = "accepted"
     reject_reason: str | None = None
-    suggested_priority: int = 0
+    penalty_reasons: tuple[str, ...] = ()
+    admission_reason: str | None = None
+    url_id: int | None = None
     score: CandidateScore = field(default_factory=CandidateScore)
 
     @property
@@ -44,4 +47,4 @@ class UrlCandidate:
 
     @property
     def rejected(self) -> bool:
-        return self.decision in {"soft_rejected", "hard_rejected"}
+        return self.decision != "accepted"

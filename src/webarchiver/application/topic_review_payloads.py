@@ -2,35 +2,33 @@ from __future__ import annotations
 
 import re
 
+from webarchiver.application.frontier_projection_policy import OVERRIDE_URL_STATES
 
-REVIEWABLE_FRONTIER_STATUSES = {"queued", "retry", "revisit"}
+
 HIGH_TOPIC_THRESHOLD = 50
 UNCERTAIN_TOPIC_THRESHOLD = 50
 TERM_STOPWORDS = {"about", "click here", "continue", "home", "next", "previous", "read more", "search"}
 LABEL_STUDIO_IMPORT_PROFILE = "label-studio-inspired-topic-review-annotation-import-v1"
 
 
-def is_reviewable_frontier_candidate(state: object, url: object) -> bool:
+def is_reviewable_url(url: object) -> bool:
     if getattr(url, "is_deleted", False):
         return False
-    if getattr(state, "suppression_reason", None):
+    if getattr(url, "suppression_reason", None):
         return False
-    return str(getattr(state, "crawl_status", "") or "") in REVIEWABLE_FRONTIER_STATUSES
+    return str(getattr(url, "state", "") or "") not in OVERRIDE_URL_STATES
 
 
-def serialize_review_candidate(state: object, url: object) -> dict[str, object]:
-    topic_score = int(getattr(state, "topic_score", 0) or 0)
-    uncertainty_score = int(getattr(state, "uncertainty_score", 0) or 0)
-    discovered_at = getattr(state, "discovered_at", None)
+def serialize_review_candidate(url: object) -> dict[str, object]:
+    topic_score = int(getattr(url, "topic_score", 0) or 0)
+    uncertainty_score = int(getattr(url, "uncertainty", 0) or 0)
     return {
         "url_id": getattr(url, "id"),
         "url": getattr(url, "original_url"),
-        "crawl_status": getattr(state, "crawl_status"),
+        "state": getattr(url, "state"),
         "topic_hit_score": topic_score,
         "topic_uncertainty_score": uncertainty_score,
-        "priority_score": int(getattr(state, "priority_score", 0) or 0),
-        "score_breakdown": getattr(state, "score_breakdown_json", None) or {},
-        "discovered_at": discovered_at.isoformat() if discovered_at else None,
+        "priority_score": int(getattr(url, "score", 0) or 0),
         "review_reason": review_reason(topic_score=topic_score, uncertainty_score=uncertainty_score),
     }
 
@@ -69,11 +67,10 @@ def label_studio_task(item: dict[str, object], *, scorer_version: str) -> dict[s
             }
         ],
         "meta": {
-            "crawl_status": item.get("crawl_status"),
+            "state": item.get("state"),
             "topic_hit_score": topic_hit_score,
             "topic_uncertainty_score": int(item.get("topic_uncertainty_score") or 0),
             "priority_score": int(item.get("priority_score") or 0),
-            "score_breakdown": item.get("score_breakdown") if isinstance(item.get("score_breakdown"), dict) else {},
             "raw_html_included": False,
             "raw_page_text_included": False,
         },
@@ -155,7 +152,6 @@ def label_studio_review_reason(task: dict[str, object]) -> str | None:
 def serialize_training_example(
     label: object,
     url: object,
-    state: object | None,
     *,
     scorer_version: str,
 ) -> dict[str, object]:
@@ -166,26 +162,20 @@ def serialize_training_example(
         "label": str(label_value),
         "reviewer": getattr(label, "reviewer", None),
         "evidence": getattr(label, "evidence_json", None) or {},
-        "features": training_features(state, scorer_version=scorer_version),
+        "features": training_features(url, scorer_version=scorer_version),
     }
 
 
-def training_features(state: object | None, *, scorer_version: str) -> dict[str, object]:
-    if state is None:
+def training_features(url: object | None, *, scorer_version: str) -> dict[str, object]:
+    if url is None:
         return {"scorer_version": scorer_version}
-    features: dict[str, object] = {
-        "topic_hit_score": int(getattr(state, "topic_score", 0) or 0),
-        "topic_uncertainty_score": int(getattr(state, "uncertainty_score", 0) or 0),
-        "priority_score": int(getattr(state, "priority_score", 0) or 0),
-        "crawl_status": getattr(state, "crawl_status"),
-        "score_breakdown": getattr(state, "score_breakdown_json", None) or {},
+    return {
+        "topic_hit_score": int(getattr(url, "topic_score", 0) or 0),
+        "topic_uncertainty_score": int(getattr(url, "uncertainty", 0) or 0),
+        "priority_score": int(getattr(url, "score", 0) or 0),
+        "state": getattr(url, "state", None),
         "scorer_version": scorer_version,
     }
-    metadata = getattr(state, "metadata_json", None)
-    feature_log = metadata.get("topic_feature_log") if isinstance(metadata, dict) else None
-    if isinstance(feature_log, dict):
-        features["feature_log"] = feature_log
-    return features
 
 
 def training_dataset_evaluation_report(
@@ -196,9 +186,6 @@ def training_dataset_evaluation_report(
     label_counts: dict[str, int] = {}
     hit_score_totals: dict[str, int] = {}
     uncertainty_score_totals: dict[str, int] = {}
-    matched_signal_counts: dict[str, int] = {}
-    feature_log_coverage_count = 0
-    trap_feature_count = 0
     for example in examples:
         label = str(example.get("label") or "unknown")
         features = example.get("features")
@@ -209,26 +196,11 @@ def training_dataset_evaluation_report(
         uncertainty_score_totals[label] = uncertainty_score_totals.get(label, 0) + int(
             features.get("topic_uncertainty_score") or 0
         )
-        feature_log = features.get("feature_log")
-        if isinstance(feature_log, dict):
-            feature_log_coverage_count += 1
-            if bool(feature_log.get("looks_like_trap")):
-                trap_feature_count += 1
-            matched_signals = feature_log.get("matched_signals")
-            if isinstance(matched_signals, list):
-                for signal in matched_signals:
-                    if isinstance(signal, str) and signal:
-                        matched_signal_counts[signal] = matched_signal_counts.get(signal, 0) + 1
-
     return {
         "example_count": len(examples),
         "label_counts": dict(sorted(label_counts.items())),
         "average_topic_hit_score_by_label": _averages_by_label(hit_score_totals, label_counts),
         "average_topic_uncertainty_score_by_label": _averages_by_label(uncertainty_score_totals, label_counts),
-        "feature_log_coverage_count": feature_log_coverage_count,
-        "feature_log_coverage_rate": round(feature_log_coverage_count / len(examples), 2) if examples else 0.0,
-        "matched_signal_counts": dict(sorted(matched_signal_counts.items())),
-        "trap_feature_count": trap_feature_count,
         "scorer_version": scorer_version,
     }
 
@@ -243,15 +215,9 @@ def serialize_term_candidate(candidate: object) -> dict[str, object]:
     }
 
 
-def candidate_terms_from_frontier(state: object, url: object) -> list[str]:
-    metadata = getattr(state, "metadata_json", None) if isinstance(getattr(state, "metadata_json", None), dict) else {}
+def candidate_terms_from_url(url: object) -> list[str]:
     terms: list[str] = []
-    for value in (
-        metadata.get("title"),
-        metadata.get("page_title"),
-        metadata.get("anchor_text"),
-        getattr(url, "path", None),
-    ):
+    for value in (getattr(url, "path", None),):
         term = normalize_candidate_term(str(value) if value is not None else None)
         if term is not None:
             terms.append(term)
@@ -277,22 +243,11 @@ def normalize_term_key(term: str | None) -> str:
     return re.sub(r"\s+", " ", term or "").strip().casefold()
 
 
-def term_example(state: object, url: object) -> dict[str, object]:
+def term_example(url: object) -> dict[str, object]:
     return {
-        "url_id": getattr(state, "url_id"),
+        "url_id": getattr(url, "id"),
         "url": getattr(url, "original_url"),
-        "topic_score": int(getattr(state, "topic_score", 0) or 0),
-    }
-
-
-def frontier_state_snapshot(state: object) -> dict[str, object]:
-    return {
-        "crawl_status": getattr(state, "crawl_status"),
-        "suppression_reason": getattr(state, "suppression_reason", None),
-        "priority_score": int(getattr(state, "priority_score", 0) or 0),
-        "topic_score": int(getattr(state, "topic_score", 0) or 0),
-        "uncertainty_score": int(getattr(state, "uncertainty_score", 0) or 0),
-        "metadata": getattr(state, "metadata_json", None) or {},
+        "topic_score": int(getattr(url, "topic_score", 0) or 0),
     }
 
 

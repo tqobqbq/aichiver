@@ -573,7 +573,7 @@ def test_build_capture_manifest_returns_get_capture_evidence() -> None:
 
 
 def test_build_capture_manifest_includes_topic_relevance_metadata() -> None:
-    from webarchiver.db.models import ContentTypeCode, Artifact, GetCapture, TopicFrontierState, Url
+    from webarchiver.db.models import ContentTypeCode, Artifact, GetCapture, Url
 
     finished_at = datetime(2026, 5, 11, 9, 30, tzinfo=UTC)
     capture = SimpleNamespace(
@@ -591,7 +591,14 @@ def test_build_capture_manifest_includes_topic_relevance_metadata() -> None:
         finished_at=finished_at,
         is_deleted=False,
     )
-    url = SimpleNamespace(id=4, original_url="https://example.com/source")
+    url = SimpleNamespace(
+        id=4,
+        original_url="https://example.com/source",
+        topic_score=82,
+        uncertainty=18,
+        score=70,
+        state="fetched",
+    )
     artifact = SimpleNamespace(
         id=99,
         storage_path="get-artifacts/aa/page.html",
@@ -601,24 +608,12 @@ def test_build_capture_manifest_includes_topic_relevance_metadata() -> None:
         is_deleted=False,
     )
     content_type = SimpleNamespace(id=12, name="text/html")
-    frontier_state = SimpleNamespace(
-        url_id=4,
-        topic_score=82,
-        uncertainty_score=18,
-        priority_score=70,
-        score_breakdown_json={
-            "scorer_version": "topic-link-scorer-v2",
-            "source": "topic_frontier_projection",
-            "signals": {"anchor": 42},
-        },
-    )
     db = _ModelDb(
         {
             GetCapture: _ModelQuery(one=capture),
             Url: _ModelQuery(one=url),
             Artifact: _ModelQuery(one=artifact),
             ContentTypeCode: _ModelQuery(one=content_type),
-            TopicFrontierState: _ModelQuery(one=frontier_state),
         }
     )
 
@@ -629,13 +624,7 @@ def test_build_capture_manifest_includes_topic_relevance_metadata() -> None:
         "topic_score": 82,
         "uncertainty_score": 18,
         "priority_score": 70,
-        "scorer_version": "topic-link-scorer-v2",
-        "source": "topic_frontier_projection",
-        "score_breakdown": {
-            "scorer_version": "topic-link-scorer-v2",
-            "source": "topic_frontier_projection",
-            "signals": {"anchor": 42},
-        },
+        "source": "urls",
     }
 
 

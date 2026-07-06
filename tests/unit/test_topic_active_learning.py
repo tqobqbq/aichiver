@@ -2,32 +2,30 @@ from __future__ import annotations
 
 from webarchiver.application.topic_active_learning import select_candidates, topic_score_bucket
 from webarchiver.db.enums import TopicPageLabel
-from webarchiver.db.models import TopicFrontierState, TopicPageLabelRecord, Url
+from webarchiver.db.models import TopicPageLabelRecord, Url
 
 
 def test_select_candidates_filters_labeled_urls_and_keeps_payload_compact() -> None:
-    uncertain = _state(1, topic_score=49, uncertainty_score=92)
-    novel = _state(2, topic_score=78, uncertainty_score=35, novelty_score=88)
-    labeled = _state(3, topic_score=80, uncertainty_score=90)
+    uncertain = _url(1, "https://example.com/uncertain", topic_score=49, uncertainty=92, score=49)
+    boundary = _url(2, "https://example.com/boundary", topic_score=60, uncertainty=40, score=80)
+    labeled = _url(3, "https://example.com/labeled", topic_score=80, uncertainty=90, score=80)
+    confident = _url(4, "https://example.com/confident", topic_score=95, uncertainty=10, score=90)
     db = _Db(
         {
-            (TopicFrontierState, Url): [
-                (uncertain, _url(1, "https://example.com/uncertain")),
-                (novel, _url(2, "https://example.com/novel")),
-                (labeled, _url(3, "https://example.com/labeled")),
-            ],
+            (Url,): [uncertain, boundary, labeled, confident],
             (TopicPageLabelRecord,): [TopicPageLabelRecord(url_id=3, label=TopicPageLabel.STRONG)],
         }
     )
 
     result = select_candidates(db, active_scorer_version="topic-link-rule-v1", limit=2, candidate_pool_limit=10)
 
-    assert result["source"] == "topic_frontier_states_join_urls"
+    assert result["source"] == "urls"
     assert result["returned_count"] == 2
-    assert [item["url_id"] for item in result["items"]] == [2, 1]
-    assert result["reason_counts"] == {"novel_link_neighborhood": 1, "uncertain_topic_score": 1}
+    # uncertain(49+92+39=180) outranks boundary(80+40+30=150); labeled + confident are excluded
+    assert [item["url_id"] for item in result["items"]] == [1, 2]
+    assert result["reason_counts"] == {"uncertain_topic_score": 2}
     assert "https://" not in str(result)
-    assert db.queries == [(TopicFrontierState, Url), (TopicPageLabelRecord,)]
+    assert db.queries == [(Url,), (TopicPageLabelRecord,)]
 
 
 def test_topic_score_bucket_is_stable() -> None:
@@ -40,19 +38,7 @@ def test_topic_score_bucket_is_stable() -> None:
     ]
 
 
-def _state(url_id: int, *, topic_score: int, uncertainty_score: int, novelty_score: int = 0) -> TopicFrontierState:
-    return TopicFrontierState(
-        id=url_id,
-        url_id=url_id,
-        crawl_status="queued",
-        priority_score=topic_score,
-        topic_score=topic_score,
-        uncertainty_score=uncertainty_score,
-        score_breakdown_json={"novelty_score": novelty_score},
-    )
-
-
-def _url(url_id: int, original_url: str) -> Url:
+def _url(url_id: int, original_url: str, *, topic_score: int, uncertainty: int, score: int) -> Url:
     return Url(
         id=url_id,
         original_url=original_url,
@@ -61,6 +47,10 @@ def _url(url_id: int, original_url: str) -> Url:
         full_domain_id=1,
         path="/",
         is_deleted=False,
+        state="queued",
+        score=score,
+        topic_score=topic_score,
+        uncertainty=uncertainty,
     )
 
 

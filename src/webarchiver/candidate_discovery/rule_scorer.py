@@ -3,11 +3,19 @@ from __future__ import annotations
 from webarchiver.candidate_discovery.features import hashed_feature_vector
 from webarchiver.candidate_discovery.types import CandidateScore, UrlCandidate
 from webarchiver.scoring.link_features import compute_features
+from webarchiver.scoring.scale import clamp_score
 from webarchiver.scoring.topic_link_scorer import TopicScorerParameters, score_topic_link_with_parameters
 from webarchiver.scoring.topic_profile import TopicProfile
 
 
 DISCOVERY_PATH_TOKENS = ("/topic/", "/tag/", "/author/", "/archive/", "/forum", "/board", "/thread/")
+
+PENALTY_WEIGHTS = {
+    "search-results": 30,
+    "nofollow": 10,
+    "query-heavy": 10,
+    "repeated-path": 10,
+}
 
 
 def score_candidate(
@@ -38,7 +46,7 @@ def score_candidate(
 
     discovery = _discovery_score(candidate)
     cost_penalty = _cost_penalty(candidate)
-    rule_score = max(0, relevance + discovery - cost_penalty)
+    rule_score = clamp_score(relevance + discovery - cost_penalty)
     candidate.score = CandidateScore(
         relevance_score=relevance,
         discovery_score=discovery,
@@ -47,7 +55,7 @@ def score_candidate(
         priority_score=rule_score,
         uncertainty_score=uncertainty,
         breakdown={**breakdown, "discovery_score": discovery, "cost_penalty": -cost_penalty},
-        feature_log={**feature_log, "discovery_score": discovery, "reject_reason": candidate.reject_reason},
+        feature_log={**feature_log, "discovery_score": discovery, "penalties": list(candidate.penalty_reasons)},
     )
     candidate.score.feature_vector = hashed_feature_vector(candidate, source_page_score=source_page_score)
     return candidate
@@ -66,8 +74,4 @@ def _discovery_score(candidate: UrlCandidate) -> int:
 
 
 def _cost_penalty(candidate: UrlCandidate) -> int:
-    if candidate.decision == "hard_rejected":
-        return 80
-    if candidate.decision == "soft_rejected":
-        return 30
-    return 0
+    return sum(PENALTY_WEIGHTS.get(reason, 10) for reason in candidate.penalty_reasons)

@@ -14,7 +14,6 @@ EXPECTED_TABLES = {
     "artifacts",
     "content_type_codes",
     "crawler_scripts",
-    "frontier_attempts",
     "full_domains",
     "get_captures",
     "pending_human_challenges",
@@ -27,7 +26,6 @@ EXPECTED_TABLES = {
     "site_ai_packages",
     "site_ai_record_views",
     "site_ai_trial_runs",
-    "topic_frontier_states",
     "topic_page_labels",
     "topic_scorer_versions",
     "topic_term_candidates",
@@ -78,49 +76,34 @@ def test_direct_frontier_state_tables_have_current_columns_only() -> None:
         "is_deleted",
         "deleted_at",
     }
-    assert set(Base.metadata.tables["topic_frontier_states"].c.keys()) == {
-        "id",
-        "url_id",
-        "topic_score",
-        "uncertainty_score",
-        "priority_score",
-        "score_breakdown_json",
-        "crawl_status",
-        "suppression_reason",
-        "discovered_at",
-        "discovery_depth",
-        "discovery_source_url_id",
-        "discovery_source_capture_kind",
-        "discovery_source_capture_id",
-        "last_selected_at",
-        "selected_count",
-        "success_count",
-        "failure_count",
-        "last_render_mode",
-        "last_content_signature",
-        "duplicate_cluster_key",
-        "metadata_json",
-        "created_at",
-        "updated_at",
-    }
 
 
-def test_direct_frontier_attempts_keep_only_execution_fact_columns() -> None:
-    table = Base.metadata.tables["frontier_attempts"]
+def test_urls_table_carries_the_whole_frontier_state() -> None:
+    table = Base.metadata.tables["urls"]
 
     assert {
         "id",
-        "url_id",
-        "topic_frontier_state_id",
-        "status",
-        "result_json",
-        "error_kind",
-        "error_message",
-        "started_at",
-        "finished_at",
-        "created_at",
-        "updated_at",
+        "full_domain_id",
+        "scheme_code",
+        "method_code",
+        "path",
+        "original_url",
+        "state",
+        "score",
+        "topic_score",
+        "uncertainty",
+        "content_signature",
+        "suppression_reason",
+        "first_seen_at",
+        "last_seen_at",
+        "last_attempted_at",
+        "last_success_at",
+        "last_capture_id",
+        "last_http_status",
+        "last_error_kind",
+        "consecutive_failures",
     }.issubset(table.c.keys())
+    assert any(index.name == "ix_urls_state_score" for index in table.indexes)
 
 
 def test_site_ai_final_g3_tables_exist() -> None:

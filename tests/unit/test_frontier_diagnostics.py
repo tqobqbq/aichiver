@@ -1,8 +1,7 @@
 from __future__ import annotations
 
-from datetime import UTC, datetime
 from types import SimpleNamespace
-from unittest.mock import MagicMock, patch
+from unittest.mock import patch
 
 from webarchiver.api.routes_frontier import (
     diagnose_frontier,
@@ -24,7 +23,8 @@ def test_list_frontier_returns_runtime_projection_items() -> None:
 
     assert result["items"][0]["id"] == 3
     assert result["items"][0]["status"] == "queued"
-    assert result["items"][0]["next_eligible_at"] is None
+    assert result["items"][0]["state"] == "queued"
+    assert result["items"][0]["consecutive_failures"] == 0
     method.assert_called_once_with(db, limit=500, include_suppressed=False)
 
 
@@ -91,7 +91,8 @@ def test_diagnose_frontier_returns_runtime_item_details() -> None:
         "failure_count": 1,
         "crawl_count": 3,
     }
-    assert result["item"]["next_eligible_at"] is None
+    assert result["state"] == "queued"
+    assert result["item"]["consecutive_failures"] == 0
 
 
 def test_seen_filter_key_uses_canonical_hash_without_raw_url_store() -> None:
@@ -105,7 +106,12 @@ def test_seen_filter_key_uses_canonical_hash_without_raw_url_store() -> None:
 def _projected_item(*, frontier_id: int, status: str, suppression_hint: str | None = None):
     return SimpleNamespace(
         frontier_id=frontier_id,
-        url=SimpleNamespace(id=frontier_id, original_url="https://example.com/page"),
+        url=SimpleNamespace(
+            id=frontier_id,
+            original_url="https://example.com/page",
+            state="queued",
+            consecutive_failures=0,
+        ),
         full_domain=SimpleNamespace(id=6, subdomain="www"),
         apex_domain=SimpleNamespace(apex_hostname="example.com", success_count=2, failure_count=1, crawl_count=3),
         hints=SimpleNamespace(
@@ -116,15 +122,6 @@ def _projected_item(*, frontier_id: int, status: str, suppression_hint: str | No
         ),
         status=status,
         eligible_by_domain=True,
-        next_eligible_at=None,
-        attempt_count=0,
         topic_hit_score=71,
         topic_uncertainty_score=22,
-        topic_breakdown={"anchor_match": 40},
-        frontier_state=SimpleNamespace(
-            last_selected_at=datetime(2026, 5, 30, 12, tzinfo=UTC),
-            selected_count=1,
-            success_count=0,
-            failure_count=0,
-        ),
     )

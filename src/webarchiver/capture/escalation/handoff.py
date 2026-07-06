@@ -3,8 +3,8 @@
 When the ladder can't clear a challenge automatically it *parks* the URL here.
 The companion browser extension claims the oldest entry, a person solves it in a
 real browser, and the resulting cookies are *submitted* back — which merges them
-into the per-apex session and flips the URL's frontier state back to ``retry`` so
-the crawl resumes.
+into the per-apex session and flips the URL's state back to ``queued`` so the
+crawl resumes.
 """
 
 from __future__ import annotations
@@ -15,7 +15,7 @@ from datetime import UTC, datetime, timedelta
 from sqlalchemy.orm import Session
 
 from webarchiver.capture.escalation.session import ApexSessionStore
-from webarchiver.db.models import PendingHumanChallenge, TopicFrontierState
+from webarchiver.db.models import PendingHumanChallenge, Url
 from webarchiver.storage.shared import get_or_create_url
 
 _OPEN_STATUSES = ("pending", "claimed")
@@ -165,11 +165,11 @@ def list_pending(db: Session, *, limit: int = 50) -> list[dict]:
 
 
 def _requeue_url(db: Session, url_id: int) -> bool:
-    state = db.query(TopicFrontierState).filter(TopicFrontierState.url_id == url_id).one_or_none()
-    if state is None:
+    url = db.query(Url).filter(Url.id == url_id).one_or_none()
+    if url is None:
         return False
-    state.crawl_status = "retry"
-    state.suppression_reason = None
+    url.state = "queued"
+    url.suppression_reason = None
     return True
 
 

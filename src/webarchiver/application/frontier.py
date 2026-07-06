@@ -13,9 +13,7 @@ from webarchiver.application import frontier_projection_service
 from webarchiver.application import frontier_repository
 from webarchiver.application import frontier_run_payloads
 from webarchiver.application import frontier_run_state
-from webarchiver.application import frontier_attempt_audit
 from webarchiver.application.failure_payloads import exception_error_kind
-from webarchiver.application.frontier_evidence import FrontierDecisionEvidence
 from webarchiver.application.frontier_runtime_queue import RuntimeFrontierQueue
 from webarchiver.application.frontier_types import (
     FrontierRow as _FrontierRow,
@@ -29,7 +27,6 @@ from webarchiver.application.script_execution_types import (
     TrialCapturedResult,
     TrialExecutionError,
 )
-from webarchiver.db.models import FrontierAttempt
 from webarchiver.replay.urlkey_index import upsert_replay_urlkey_capture_index
 from webarchiver.scheduler.frontier_strategy import (
     DEFAULT_FRONTIER_STRATEGY,
@@ -115,7 +112,7 @@ class FrontierRunner:
             row
             for row in (
                 frontier_projection_service.normalize_frontier_row(raw)
-                for raw in self._candidate_rows(
+                for raw in frontier_repository.candidate_rows(
                     db,
                     batch_size=_batch_size,
                     include_suppressed=include_suppressed,
@@ -149,7 +146,7 @@ class FrontierRunner:
             row
             for row in (
                 frontier_projection_service.normalize_frontier_row(raw)
-                for raw in self._candidate_rows_paginated(
+                for raw in frontier_repository.candidate_rows_paginated(
                     db,
                     batch_size=limit + 1,
                     after_url_id=after_url_id,
@@ -188,27 +185,17 @@ class FrontierRunner:
             "reason": reason,
             "selected": frontier_decision_audit.serialize_decision_item(selected) if selected is not None else None,
             "strategy": self._runtime_frontier_strategy_audit_json(),
-            "counts": {
-                "total": len(diagnostic_projected),
-                "eligible": sum(1 for item in diagnostic_projected if frontier_decision_audit.is_executable_projection(item)),
-                "blocked": sum(1 for item in diagnostic_projected if item.status == "blocked"),
-                "suppressed": sum(1 for item in diagnostic_projected if item.status == "suppressed"),
-            },
+            "counts": frontier_decision_audit.frontier_counts(diagnostic_projected),
             "status_flow_summary": frontier_projection_summary.status_flow_summary(diagnostic_projected),
             "frontier_queue_summary": frontier_projection_summary.frontier_queue_summary(diagnostic_projected),
-            "next_eligible_at": frontier_projection_summary.earliest_next_eligible_at(diagnostic_projected),
         }
 
     def run_next(self, db: Session) -> dict[str, object] | None:
         run_now = datetime.now(UTC)
-        selected, projected, queue_report = self.next_runtime_frontier_item(db)
+        selected, queue_report = self.next_runtime_frontier_item(db)
         if selected is None:
             return None
         try:
-            frontier_state = frontier_run_state.ensure_runtime_frontier_state(db, selected, now=run_now)
-            if frontier_state is not None:
-                frontier_run_state.mark_frontier_selected(frontier_state, now=run_now)
-            attempt = frontier_run_state.record_frontier_attempt(db, item=selected, frontier_state=frontier_state, now=run_now)
             selected.url.last_attempted_at = run_now
             frontier_run_state.flush_if_possible(db)
             execution_started_at = self._monotonic()
@@ -218,53 +205,28 @@ class FrontierRunner:
                 payload = frontier_run_payloads.trial_execution_error_payload(
                     exc,
                     item=selected,
-                    attempt=attempt,
                     strategy=self._runtime_frontier_strategy,
                 )
                 payload["runtime_frontier_queue"] = queue_report
-                self._attach_frontier_decision_audit(payload, projected=projected, selected=selected, status="trial_failed", reason=exc.reason)
-                frontier_run_state.record_failure(
-                    db,
-                    item=selected,
-                    frontier_state=frontier_state,
-                    attempt=attempt,
-                    payload=payload,
-                    status="trial_failed",
-                    error_kind=str(payload["error_kind"]),
-                    error_message=exc.reason,
-                )
+                frontier_run_state.record_failure(db, item=selected, payload=payload, error_kind=str(payload["error_kind"]))
                 return payload
             except Exception as exc:
                 payload = frontier_run_payloads.runtime_failure_payload(
                     exc,
                     item=selected,
-                    attempt=attempt,
                     strategy=self._runtime_frontier_strategy,
                 )
                 payload["runtime_frontier_queue"] = queue_report
-                self._attach_frontier_decision_audit(payload, projected=projected, selected=selected, status="failed", reason="runtime_execution_failed")
-                frontier_run_state.record_failure(
-                    db,
-                    item=selected,
-                    frontier_state=frontier_state,
-                    attempt=attempt,
-                    payload=payload,
-                    status="failed",
-                    error_kind=exception_error_kind(exc),
-                    error_message=str(exc),
-                )
+                frontier_run_state.record_failure(db, item=selected, payload=payload, error_kind=exception_error_kind(exc))
                 return payload
 
             if isinstance(result, TrialBlockedResult):
                 payload = frontier_run_payloads.trial_blocked_payload(
                     result,
                     item=selected,
-                    attempt=attempt,
                     queue_report=queue_report,
                     strategy=self._runtime_frontier_strategy,
                 )
-                self._attach_frontier_decision_audit(payload, projected=projected, selected=selected, status="blocked_trial_quota", reason=result.reason)
-                frontier_run_state.finish_frontier_attempt(attempt, status="blocked_trial_quota", result=payload)
                 db.commit()
                 return payload
 
@@ -272,21 +234,17 @@ class FrontierRunner:
                 payload = frontier_run_payloads.trial_captured_payload(
                     result,
                     item=selected,
-                    attempt=attempt,
                     queue_report=queue_report,
                     strategy=self._runtime_frontier_strategy,
                 )
-                self._attach_frontier_decision_audit(payload, projected=projected, selected=selected, status=result.status, reason="selected")
-                frontier_run_state.record_success(db, item=selected, frontier_state=frontier_state, attempt=attempt, payload=payload, status=result.status, now=run_now)
+                frontier_run_state.record_success(db, item=selected, payload=payload, now=run_now)
                 return payload
 
             if not isinstance(result, ScriptExecutionResult):
                 raise RuntimeError("frontier run_next received an unsupported execution result type")
-            status = "trial_captured" if result.is_trial else "captured"
             payload = frontier_run_payloads.script_execution_payload(
                 result,
                 item=selected,
-                attempt=attempt,
                 queue_report=queue_report,
                 execution_latency_ms=self._execution_latency_ms(execution_started_at),
                 strategy=self._runtime_frontier_strategy,
@@ -294,33 +252,21 @@ class FrontierRunner:
             escalation_outcome = _escalation_outcome(result.result)
             if escalation_outcome == "pending_human":
                 payload["status"] = "pending_human"
-                self._attach_frontier_decision_audit(payload, projected=projected, selected=selected, status="pending_human", reason="human_handoff")
-                frontier_run_state.record_parked(db, item=selected, frontier_state=frontier_state, attempt=attempt, payload=payload, status="pending_human", now=run_now)
+                frontier_run_state.record_parked(db, item=selected, payload=payload, status="pending_human", now=run_now)
                 return payload
             if escalation_outcome == "blocked":
                 payload["status"] = "blocked"
                 payload["error_kind"] = "challenge_blocked"
                 payload["reason"] = "anti_bot_challenge"
                 payload["next_action"] = "claim_handoff"
-                self._attach_frontier_decision_audit(payload, projected=projected, selected=selected, status="blocked", reason="anti_bot_challenge")
-                frontier_run_state.record_failure(
-                    db,
-                    item=selected,
-                    frontier_state=frontier_state,
-                    attempt=attempt,
-                    payload=payload,
-                    status="blocked",
-                    error_kind="challenge_blocked",
-                    error_message="capture blocked by anti-bot challenge",
-                )
+                frontier_run_state.record_failure(db, item=selected, payload=payload, error_kind="challenge_blocked")
                 return payload
-            self._attach_frontier_decision_audit(payload, projected=projected, selected=selected, status=status, reason="selected")
-            frontier_run_state.record_success(db, item=selected, frontier_state=frontier_state, attempt=attempt, payload=payload, status=status, now=run_now)
+            frontier_run_state.record_success(db, item=selected, payload=payload, now=run_now)
             if not result.is_trial:
                 upsert_replay_urlkey_capture_index(db, capture_kind=str(result.capture_kind), capture_id=int(result.capture_id))
             return payload
         finally:
-            self._finish_runtime_frontier_item(selected.frontier_id)
+            self._runtime_queue.finish(selected.frontier_id)
 
     def get_frontier_item(self, db: Session, frontier_id: int) -> RuntimeFrontierItem | None:
         items = self._frontier_items_for_url_ids(db, [frontier_id], include_suppressed=True)
@@ -329,7 +275,7 @@ class FrontierRunner:
     def next_runtime_frontier_item(
         self,
         db: Session,
-    ) -> tuple[RuntimeFrontierItem | None, list[RuntimeFrontierItem], dict[str, object]]:
+    ) -> tuple[RuntimeFrontierItem | None, dict[str, object]]:
         return self._runtime_queue.select(
             load_rows=lambda batch_size, after_url_id: self._runtime_queue_load_rows(
                 db,
@@ -345,27 +291,7 @@ class FrontierRunner:
             is_executable=frontier_decision_audit.is_executable_projection,
             sort_key=self._runtime_queue_sort_key,
             get_item=lambda frontier_id: self.get_frontier_item(db, frontier_id),
-            audit_snapshot=lambda selected: self._runtime_frontier_audit_snapshot(db, selected=selected),
         )
-
-    def _finish_runtime_frontier_item(self, frontier_id: int) -> None:
-        self._runtime_queue.finish(frontier_id)
-
-    def _runtime_frontier_audit_snapshot(
-        self,
-        db: Session,
-        *,
-        selected: RuntimeFrontierItem,
-    ) -> list[RuntimeFrontierItem]:
-        snapshot_limit = frontier_decision_audit.candidate_snapshot_limit(self._runtime_frontier_strategy)
-        queue_limit = max(0, snapshot_limit - 1)
-        queue_ids = self._runtime_queue.snapshot_ids(limit=queue_limit)
-        queue_items = [
-            item
-            for item in self._frontier_items_for_url_ids(db, queue_ids, include_suppressed=False)
-            if frontier_decision_audit.is_executable_projection(item)
-        ]
-        return [selected, *queue_items]
 
     def _runtime_queue_load_rows(
         self,
@@ -378,7 +304,7 @@ class FrontierRunner:
             row
             for row in (
                 frontier_projection_service.normalize_frontier_row(raw)
-                for raw in self._candidate_rows_paginated(
+                for raw in frontier_repository.candidate_rows_paginated(
                     db,
                     batch_size=batch_size,
                     after_url_id=after_url_id,
@@ -424,7 +350,6 @@ class FrontierRunner:
         include_suppressed: bool,
         sort_by_strategy: bool = False,
     ) -> list[RuntimeFrontierItem]:
-        self._refresh_runtime_frontier_strategy(db)
         return frontier_projection_service.project_frontier_rows(
             db,
             rows,
@@ -436,69 +361,11 @@ class FrontierRunner:
             sort_by_strategy=sort_by_strategy,
         )
 
-    def _candidate_rows(self, db: Session, *, batch_size: int, include_suppressed: bool) -> list[object]:
-        return frontier_repository.candidate_rows(
-            db,
-            batch_size=batch_size,
-            include_suppressed=include_suppressed,
-        )
-
-    def _candidate_rows_paginated(
-        self,
-        db: Session,
-        *,
-        batch_size: int,
-        after_url_id: int | None,
-        include_suppressed: bool,
-    ) -> list[object]:
-        return frontier_repository.candidate_rows_paginated(
-            db,
-            batch_size=batch_size,
-            after_url_id=after_url_id,
-            include_suppressed=include_suppressed,
-        )
-
-    def _frontier_attempt_decision_audits(
-        self,
-        attempts: list[FrontierAttempt],
-        *,
-        decision_kind: str | None = None,
-        limit: int | None = None,
-    ) -> list[FrontierDecisionEvidence]:
-        return frontier_attempt_audit.decision_audits_from_attempts(
-            attempts,
-            decision_kind=decision_kind,
-            limit=limit,
-        )
-
-    def _attach_frontier_decision_audit(
-        self,
-        result: dict[str, object],
-        *,
-        projected: list[RuntimeFrontierItem],
-        selected: RuntimeFrontierItem | None,
-        status: str,
-        reason: str | None,
-    ) -> None:
-        frontier_run_payloads.attach_decision_audit(
-            result,
-            projected=projected,
-            selected=selected,
-            status=status,
-            reason=reason,
-            strategy=self._runtime_frontier_strategy,
-            strategy_audit_json=self._runtime_frontier_strategy_audit_json(),
-        )
-
     def _runtime_frontier_strategy_audit_json(self) -> dict[str, object]:
         return frontier_run_payloads.strategy_audit_json(
             self._runtime_frontier_strategy,
             source=self._runtime_frontier_strategy_source,
         )
-
-    def _refresh_runtime_frontier_strategy(self, db: Session) -> None:
-        self._runtime_frontier_strategy = DEFAULT_FRONTIER_STRATEGY
-        self._runtime_frontier_strategy_source = "default"
 
     def _execution_latency_ms(self, started_at: float) -> int:
         return frontier_run_payloads.execution_latency_ms(

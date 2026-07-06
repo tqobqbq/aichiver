@@ -1,13 +1,14 @@
 from __future__ import annotations
 
+import random
 from types import SimpleNamespace
 
-from webarchiver.candidate_discovery.config import policy_from_json
-from webarchiver.candidate_discovery.exploration import choose_probe
-from webarchiver.candidate_discovery.hard_filters import apply_hard_filters
 from webarchiver.ai.online_model import HashedFtrlModel
-from webarchiver.candidate_discovery.pending import PendingProbeFeatureCache
-from webarchiver.candidate_discovery.pipeline import DiscoveredUrlIngestor
+from webarchiver.candidate_discovery.config import policy_from_json
+from webarchiver.candidate_discovery.fast_feedback import FAST_LANE, FastFeedbackLane, choose_fast_feedback
+from webarchiver.candidate_discovery.hard_filters import apply_hard_filters, is_asset_url, normalize_url
+from webarchiver.candidate_discovery.pending import PENDING_TRAINING_FEATURES, PendingTrainingFeatureCache
+from webarchiver.candidate_discovery.pipeline import DiscoveredUrlIngestor, admit_probability
 from webarchiver.candidate_discovery.types import CandidateScore, UrlCandidate
 from webarchiver.scoring.topic_profile import TopicProfile, TopicSeedUrl
 from webarchiver.scoring.topic_scorer_versions import DEFAULT_TOPIC_SCORER_PARAMETERS
@@ -23,111 +24,366 @@ def _policy(**overrides):
         "search_query_keys": ["q"],
         "tracking_query_keys": ["utm_source"],
         "session_query_keys": ["sid"],
-        "accepted_per_page_limit": 10,
-        "probe_probability": 0.0,
         **overrides,
     }
     return policy_from_json(payload)
 
 
-def test_hard_filter_normalizes_tracking_query_and_rejects_assets() -> None:
+def _candidate(url: str, **kwargs) -> UrlCandidate:
+    return UrlCandidate(
+        url=url,
+        source_url="https://source.example/",
+        source_attr=kwargs.pop("source_attr", "href"),
+        source_selector=kwargs.pop("source_selector", "a[href]"),
+        raw_value=kwargs.pop("raw_value", url),
+        **kwargs,
+    )
+
+
+def _profile() -> TopicProfile:
+    return TopicProfile(
+        canonical_name="Maria-sama ga Miteru",
+        aliases=(),
+        transliterations=(),
+        negative_terms=(),
+        seed_urls=(TopicSeedUrl("https://example.com/start"),),
+        approved_terms=(),
+    )
+
+
+class _Context:
+    def __init__(self) -> None:
+        self.db = object()
+        self.ingested: list[tuple[str, str]] = []
+        self.url_rows: list[SimpleNamespace] = []
+        self.apex = SimpleNamespace(id=1, status="active")
+
+    def ingest_discovered_url(self, url: str, method_name: str = "get"):
+        self.ingested.append((url, method_name))
+        row = SimpleNamespace(id=len(self.ingested), score=0, topic_score=0, uncertainty=100)
+        self.url_rows.append(row)
+        return row
+
+    def get_or_create_apex_domain(self, url: str):
+        return self.apex
+
+
+class _FixedRandom(random.Random):
+    """Deterministic rng: always returns the configured value."""
+
+    def __init__(self, value: float = 0.0) -> None:
+        super().__init__(0)
+        self._value = value
+
+    def random(self) -> float:
+        return self._value
+
+
+# --- hard filters ------------------------------------------------------------
+
+
+def test_normalize_strips_tracking_and_session_keys_and_sorts_query() -> None:
     policy = _policy()
     candidate = apply_hard_filters(
-        UrlCandidate(
-            url="HTTPS://Example.COM:443/page?utm_source=x&b=2&a=1#frag",
-            source_url="https://source.example/",
-            source_attr="href",
-            source_selector="a[href]",
-            raw_value="/page",
-        ),
+        _candidate("HTTPS://Example.COM:443/page?utm_source=x&sid=abc&b=2&a=1#frag"),
         policy,
     )
-
     assert candidate.decision == "accepted"
     assert candidate.url == "https://example.com/page?a=1&b=2"
+    assert candidate.penalty_reasons == ()
 
-    asset = apply_hard_filters(
-        UrlCandidate(
-            url="https://example.com/logo.png",
-            source_url="https://source.example/",
-            source_attr="img",
-            source_selector="img[src]",
-            raw_value="/logo.png",
-        ),
-        policy,
+
+def test_asset_suffix_is_not_rejected_and_is_detected() -> None:
+    policy = _policy()
+    asset = apply_hard_filters(_candidate("https://example.com/logo.png", source_attr="src"), policy)
+    assert asset.decision == "accepted"
+    assert is_asset_url(asset.url, policy)
+    assert not is_asset_url("https://example.com/page", policy)
+
+
+def test_nofollow_and_search_become_penalties_not_rejects() -> None:
+    policy = _policy()
+    nofollow = apply_hard_filters(_candidate("https://example.com/page", rel="nofollow"), policy)
+    assert nofollow.decision == "accepted"
+    assert "nofollow" in nofollow.penalty_reasons
+
+    search = apply_hard_filters(_candidate("https://example.com/find?q=maria"), policy)
+    assert search.decision == "accepted"
+    assert "search-results" in search.penalty_reasons
+
+
+def test_local_and_unsafe_urls_are_hard_rejected() -> None:
+    policy = _policy()
+    expected = {
+        "http://localhost/page": "local-address",
+        "http://127.0.0.1/page": "local-address",
+        "http://10.1.2.3/page": "local-address",
+        "http://169.254.169.254/latest/meta-data": "local-address",
+        "http://[::1]/page": "local-address",
+        "http://metadata.internal/x": "local-address",
+        "https://user:pass@example.com/": "credentials-in-url",
+        "https://example.com/pa%2gge": "malformed-percent-encoding",
+        "https://#x": "fragment-only",
+        "http:///a": "missing-host",
+    }
+    for url, reason in expected.items():
+        candidate = apply_hard_filters(_candidate(url), policy)
+        assert candidate.decision == "hard_rejected", url
+        assert candidate.reject_reason == reason, url
+
+    control = apply_hard_filters(_candidate("https://example.com/a\x00b"), policy)
+    assert control.reject_reason == "control-characters"
+
+
+def test_relative_fragment_and_traps_still_hard_rejected() -> None:
+    policy = _policy()
+    assert normalize_url("https://example.com/#top", policy) == ("https://example.com/", None)
+    assert apply_hard_filters(_candidate("https://example.com/login"), policy).reject_reason == "auth-or-account"
+    assert apply_hard_filters(_candidate("https://example.com/calendar"), policy).reject_reason == "path-trap"
+    assert (
+        apply_hard_filters(_candidate("https://example.com/a/a/a/a/a"), policy).reject_reason == "path-repetition"
     )
 
-    assert asset.decision == "hard_rejected"
-    assert asset.reject_reason == "non-html-asset"
+
+# --- probability admission ----------------------------------------------------
 
 
-def test_discovery_ingestor_ingests_accepted_and_probe() -> None:
-    policy = _policy(probe_probability=1.0)
+def test_admit_probability_shape() -> None:
+    assert admit_probability(60, threshold=60, floor=20) == 1.0
+    assert admit_probability(100, threshold=60, floor=20) == 1.0
+    assert admit_probability(19, threshold=60, floor=20) == 0.0
+    assert admit_probability(40, threshold=60, floor=20) == 0.5
+
+
+def test_admission_threshold_probabilistic_quota_and_floor() -> None:
+    policy = _policy(admit_threshold=60, admit_floor=20, probabilistic_admit_per_page=1)
+    ingestor = DiscoveredUrlIngestor(policy=policy, rng=_FixedRandom(0.0))
     ctx = _Context()
-    calls = []
+    high = _candidate("https://example.com/high")
+    high.score = CandidateScore(priority_score=80)
+    mid_a = _candidate("https://example.com/mid-a")
+    mid_a.score = CandidateScore(priority_score=40)
+    mid_b = _candidate("https://example.com/mid-b")
+    mid_b.score = CandidateScore(priority_score=40)
+    low = _candidate("https://example.com/low")
+    low.score = CandidateScore(priority_score=5)
+    rejected = _candidate("https://example.com/rejected")
+    rejected.decision = "hard_rejected"
+    rejected.score = CandidateScore(priority_score=99)
 
-    def ensure_state(**kwargs):
-        calls.append(kwargs)
+    admitted = ingestor._admit(ctx, [high, mid_a, mid_b, low, rejected])
 
-    ingestor = DiscoveredUrlIngestor(policy=policy, rng=_FirstRandom(), ensure_frontier_state_fn=ensure_state)
+    admitted_urls = {candidate.url for candidate in admitted}
+    assert admitted_urls == {"https://example.com/high", "https://example.com/mid-a"}
+    assert high.admission_reason == "score-threshold"
+    assert mid_a.admission_reason == "probabilistic"
+    assert mid_b.admission_reason == "probability-quota-exhausted"
+    assert low.admission_reason == "below-floor"
+    assert rejected.url_id is None
+    assert high.url_id is not None
+    # admitted rows got their scores persisted onto the url row
+    assert ctx.url_rows[0].score == 80
+
+
+def test_admission_probability_not_selected_and_safety_limit() -> None:
+    policy = _policy(admit_threshold=60, admit_floor=20, probabilistic_admit_per_page=5, page_admit_safety_limit=1)
+    ingestor = DiscoveredUrlIngestor(policy=policy, rng=_FixedRandom(0.99))
+    ctx = _Context()
+    mid = _candidate("https://example.com/mid")
+    mid.score = CandidateScore(priority_score=40)
+    admitted = ingestor._admit(ctx, [mid])
+    assert admitted == []
+    assert mid.admission_reason == "probability-not-selected"
+
+    first = _candidate("https://example.com/a")
+    first.score = CandidateScore(priority_score=90)
+    second = _candidate("https://example.com/b")
+    second.score = CandidateScore(priority_score=85)
+    admitted = ingestor._admit(ctx, [first, second])
+    assert len(admitted) == 1
+    assert second.admission_reason == "safety-limit"
+
+
+def test_banned_domain_never_admits() -> None:
+    policy = _policy()
+    ingestor = DiscoveredUrlIngestor(policy=policy, rng=_FixedRandom(0.0))
+    ctx = _Context()
+    ctx.apex = SimpleNamespace(id=1, status="banned")
+    candidate = _candidate("https://example.com/high")
+    candidate.score = CandidateScore(priority_score=90)
+    assert ingestor._admit(ctx, [candidate]) == []
+    assert candidate.admission_reason == "domain-gate"
+    assert ctx.ingested == []
+
+
+# --- end-to-end html ingest ----------------------------------------------------
+
+
+def test_ingest_html_links_admits_scores_and_selects_fast_feedback() -> None:
+    FAST_LANE.clear()
+    policy = _policy(admit_threshold=10, admit_floor=1, fast_feedback_probability=1.0)
+    ingestor = DiscoveredUrlIngestor(policy=policy, rng=_FixedRandom(0.0))
+    ctx = _Context()
     result = ingestor.ingest_html_links(
         ctx,
         capture_id=7,
         source_url="https://example.com/start",
         html='<main><a href="/topic/maria">Maria-sama ga Miteru</a></main><img src="/logo.png">',
-        topic_profile=TopicProfile(
-            canonical_name="Maria-sama ga Miteru",
-            aliases=(),
-            transliterations=(),
-            negative_terms=(),
-            seed_urls=(TopicSeedUrl("https://example.com/start"),),
-            approved_terms=(),
-        ),
+        topic_profile=_profile(),
         scorer_parameters=DEFAULT_TOPIC_SCORER_PARAMETERS,
-        source_page_score=0,
+        source_page_score=80,
+    )
+    assert ("https://example.com/topic/maria", "get") in ctx.ingested
+    assert result.accepted_count == len(result.discovered) == 2
+    assert result.fast_feedback_url_id is not None
+    # the fast-feedback pick is the HTML link, never the asset
+    picked = next(item for item in result.discovered if item["url_id"] == result.fast_feedback_url_id)
+    assert picked["url"] == "https://example.com/topic/maria"
+    assert FAST_LANE.pop() == result.fast_feedback_url_id
+    assert PENDING_TRAINING_FEATURES.pop(result.fast_feedback_url_id) is not None
+    # asset scored from the source page score minus the penalty
+    asset = next(item for item in result.discovered if item["url"].endswith("logo.png"))
+    assert asset["priority_score"] == 80 - policy.asset_cost_penalty
+
+
+def test_ingest_html_links_deduplicates_canonical_variants() -> None:
+    policy = _policy(admit_threshold=10, admit_floor=1, fast_feedback_probability=0.0)
+    ingestor = DiscoveredUrlIngestor(policy=policy, rng=_FixedRandom(0.0))
+    ctx = _Context()
+    result = ingestor.ingest_html_links(
+        ctx,
+        capture_id=7,
+        source_url="https://example.com/start",
+        html='<a href="/page?utm_source=a">One</a><a href="/page">Two</a>',
+        topic_profile=None,
+        scorer_parameters=DEFAULT_TOPIC_SCORER_PARAMETERS,
+        source_page_score=80,
+    )
+    assert len(result.discovered) <= 1
+    duplicate = next(item for item in result.diagnostics if item["reject_reason"] == "duplicate-canonical-url")
+    assert duplicate["decision"] == "hard_rejected"
+
+
+def test_ingest_network_urls_scores_as_assets_of_source_page() -> None:
+    policy = _policy(admit_threshold=60, admit_floor=20)
+    ingestor = DiscoveredUrlIngestor(policy=policy, rng=_FixedRandom(0.0))
+    ctx = _Context()
+    result = ingestor.ingest_network_urls(
+        ctx,
+        raw_urls=["https://cdn.example.com/app.js", "not-a-url", "https://cdn.example.com/app.js"],
+        source_capture_id=3,
+        source_page_score=90,
+    )
+    assert len(result.discovered) == 1
+    assert result.discovered[0]["priority_score"] == 90 - policy.asset_cost_penalty
+    assert result.fast_feedback_url_id is None
+
+
+def test_diagnostics_show_admission_stage() -> None:
+    policy = _policy(admit_threshold=10, admit_floor=1, fast_feedback_probability=0.0)
+    ingestor = DiscoveredUrlIngestor(policy=policy, rng=_FixedRandom(0.0))
+    ctx = _Context()
+    result = ingestor.ingest_html_links(
+        ctx,
+        capture_id=7,
+        source_url="https://example.com/start",
+        html='<a href="/login">Login</a><a href="/topic/x">X</a>',
+        topic_profile=None,
+        scorer_parameters=DEFAULT_TOPIC_SCORER_PARAMETERS,
+        source_page_score=50,
+    )
+    blocked = next(item for item in result.diagnostics if item["url"].endswith("/login"))
+    assert blocked["decision"] == "hard_rejected"
+    assert blocked["steps"][1]["stage"] == "normalize_filter"
+    assert blocked["steps"][-1]["stage"] == "admission"
+    assert blocked["steps"][-1]["status"] == "not_admitted"
+    admitted = next(item for item in result.diagnostics if item["url"].endswith("/topic/x"))
+    assert admitted["admitted"] is True
+    assert admitted["steps"][-1]["status"] == "admitted"
+
+
+# --- fast feedback -------------------------------------------------------------
+
+
+def _admitted(url: str, url_id: int, priority: int) -> UrlCandidate:
+    candidate = _candidate(url)
+    candidate.url_id = url_id
+    candidate.score = CandidateScore(priority_score=priority, feature_vector=(1, 2, 3))
+    return candidate
+
+
+def test_choose_fast_feedback_skips_assets_and_has_no_min_score() -> None:
+    policy = _policy(fast_feedback_probability=1.0)
+    low_score_page = _admitted("https://example.com/low", 1, 0)
+    asset = _admitted("https://example.com/app.js", 2, 90)
+    choice = choose_fast_feedback([low_score_page, asset], policy=policy, rng=_FixedRandom(0.0))
+    assert choice is low_score_page
+
+
+def test_choose_fast_feedback_respects_probability_gate() -> None:
+    policy = _policy(fast_feedback_probability=0.5)
+    candidate = _admitted("https://example.com/x", 1, 50)
+    assert choose_fast_feedback([candidate], policy=policy, rng=_FixedRandom(0.9)) is None
+
+
+def test_fast_lane_push_pop_and_duplicate_rejection() -> None:
+    lane = FastFeedbackLane(capacity=2)
+    assert lane.push(7) is True
+    assert lane.push(7) is False
+    assert lane.push(8) is True
+    assert lane.push(9) is False  # capacity
+    assert lane.pop() == 7
+    assert lane.pop() == 8
+    assert lane.pop() is None
+
+
+def test_full_fast_lane_means_no_pending_features_are_cached() -> None:
+    """Lane push must succeed before features are cached — order is the contract."""
+    FAST_LANE.clear()
+    while FAST_LANE.push(-(FAST_LANE.size() + 1)):  # fill to capacity with sentinel ids
+        pass
+    policy = _policy(admit_threshold=10, admit_floor=1, fast_feedback_probability=1.0)
+    ingestor = DiscoveredUrlIngestor(policy=policy, rng=_FixedRandom(0.0))
+    ctx = _Context()
+
+    result = ingestor.ingest_html_links(
+        ctx,
+        capture_id=7,
+        source_url="https://example.com/start",
+        html='<a href="/topic/a">A</a>',
+        topic_profile=None,
+        scorer_parameters=DEFAULT_TOPIC_SCORER_PARAMETERS,
+        source_page_score=80,
     )
 
-    assert ("https://example.com/topic/maria", "get") in ctx.ingested
-    assert result.probe_url_id == 1
-    assert calls[0]["url_id"] == 1
-    assert calls[0]["priority_score"] > 0
+    assert result.accepted_count == 1
+    assert result.fast_feedback_url_id is None
+    admitted_id = result.discovered[0]["url_id"]
+    assert PENDING_TRAINING_FEATURES.pop(admitted_id) is None
+    FAST_LANE.clear()
 
 
-def test_pending_probe_cache_evicts_by_domain_and_ttl() -> None:
-    policy = _policy(max_pending_probe_features=3, max_pending_per_domain=1, pending_ttl_seconds=1)
-    cache = PendingProbeFeatureCache(policy=policy)
+def test_pending_training_cache_evicts_by_domain_and_capacity() -> None:
+    policy = _policy(max_pending_training_features=3, pending_training_per_domain=1, pending_training_ttl_seconds=60)
+    cache = PendingTrainingFeatureCache(policy=policy)
 
-    cache.put(1, apex_domain_id=1, x={1: 1.0})
-    cache.put(2, apex_domain_id=1, x={2: 1.0})
-    cache.put(3, apex_domain_id=2, x={3: 1.0})
+    cache.put(1, apex_domain_id=1, x=(1,))
+    cache.put(2, apex_domain_id=1, x=(2,))
+    cache.put(3, apex_domain_id=2, x=(3, 3, 1))
 
     assert cache.pop(1) is None
     assert cache.pop(2) is not None
-    assert cache.pop(3) is not None
+    row = cache.pop(3)
+    assert row is not None
+    assert row.x == (1, 3)
 
 
-def test_weighted_probe_can_sample_bounded_hard_rejected_candidate() -> None:
-    policy = _policy(probe_probability=1.0, accepted_per_page_limit=1)
-    hard = UrlCandidate(
-        url="https://example.com/logo.png",
-        source_url="https://example.com/start",
-        source_attr="src",
-        source_selector="img[src]",
-        raw_value="/logo.png",
-        decision="hard_rejected",
-        reject_reason="non-html-asset",
-        suggested_priority=25,
-        score=CandidateScore(priority_score=250),
-    )
-
-    probe = choose_probe([hard], policy=policy, rng=_FirstRandom())
-
-    assert probe is hard
+# --- model ----------------------------------------------------------------------
 
 
 def test_hashed_ftrl_updates_prediction_toward_reward() -> None:
     model = HashedFtrlModel(alpha=0.1, beta=1.0, l2=1.0)
-    x = {17: 1.0, 29: 0.5}
+    x = (17, 29)
 
     before = model.predict(x)
     for _ in range(8):
@@ -135,77 +391,9 @@ def test_hashed_ftrl_updates_prediction_toward_reward() -> None:
     after = model.predict(x)
 
     assert after > before
+    assert model.update_count == 8
 
 
-def test_frontier_admission_respects_domain_and_cached_robots_policy() -> None:
-    policy = _policy()
-    ctx = _Context()
-    ctx.apex = SimpleNamespace(
-        id=1,
-        status="active",
-        notes_json={"robots_txt_body": "User-agent: *\nDisallow: /blocked\n"},
-    )
-    calls = []
-    ingestor = DiscoveredUrlIngestor(policy=policy, ensure_frontier_state_fn=lambda **kwargs: calls.append(kwargs))
-
-    result = ingestor.ingest_html_links(
-        ctx,
-        capture_id=7,
-        source_url="https://example.com/start",
-        html='<a href="/allowed">Allowed</a><a href="/blocked/page">Blocked</a>',
-        topic_profile=None,
-        scorer_parameters=DEFAULT_TOPIC_SCORER_PARAMETERS,
-        source_page_score=0,
-    )
-
-    assert ctx.ingested == [("https://example.com/allowed", "get"), ("https://example.com/blocked/page", "get")]
-    assert [call["url_id"] for call in calls] == [1]
-    assert [item["url"] for item in result.discovered] == ["https://example.com/allowed"]
-    assert result.accepted_count == 1
-
-
-def test_discovery_ingestor_emits_stepwise_diagnostics() -> None:
-    policy = _policy()
-    ctx = _Context()
-    ingestor = DiscoveredUrlIngestor(policy=policy, ensure_frontier_state_fn=lambda **kwargs: None)
-
-    result = ingestor.ingest_html_links(
-        ctx,
-        capture_id=7,
-        source_url="https://example.com/start",
-        html='<a href="/blocked/page">Blocked</a><img src="/logo.png">',
-        topic_profile=None,
-        scorer_parameters=DEFAULT_TOPIC_SCORER_PARAMETERS,
-        source_page_score=0,
-    )
-
-    blocked = next(item for item in result.diagnostics if item["url"] == "https://example.com/logo.png")
-    assert blocked["decision"] == "hard_rejected"
-    assert blocked["reject_reason"] == "non-html-asset"
-    assert blocked["steps"][1]["stage"] == "normalize_filter"
-    assert blocked["steps"][1]["reason"] == "non-html-asset"
-    assert blocked["steps"][-1]["stage"] == "frontier_admission"
-    assert blocked["steps"][-1]["reason"] == "non-html-asset"
-
-
-class _Context:
-    def __init__(self) -> None:
-        self.db = object()
-        self.ingested: list[tuple[str, str]] = []
-        self.apex = SimpleNamespace(id=1, status="active")
-
-    def ingest_discovered_url(self, url: str, method_name: str = "get"):
-        self.ingested.append((url, method_name))
-        return SimpleNamespace(id=len(self.ingested))
-
-    def get_or_create_apex_domain(self, url: str):
-        return self.apex
-
-
-class _FirstRandom:
-    def random(self) -> float:
-        return 0.0
-
-    def betavariate(self, alpha: float, beta: float) -> float:
-        _ = alpha, beta
-        return 0.0
+def test_policy_clamps_floor_below_threshold() -> None:
+    policy = _policy(admit_threshold=50, admit_floor=90)
+    assert policy.admit_floor == 49

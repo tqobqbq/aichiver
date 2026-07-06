@@ -2,23 +2,13 @@ from __future__ import annotations
 
 from webarchiver.application.topic_review import TopicReviewService
 from webarchiver.db.enums import TopicPageLabel, TopicTermStatus
-from webarchiver.db.models import TopicFrontierState, TopicPageLabelRecord, TopicTermCandidate, Url
+from webarchiver.db.models import TopicPageLabelRecord, TopicTermCandidate, Url
 
 
-def test_mine_term_candidates_uses_labeled_frontier_pages() -> None:
-    state = TopicFrontierState(
-        id=1,
-        url_id=10,
-        crawl_status="queued",
-        priority_score=80,
-        topic_score=80,
-        uncertainty_score=20,
-        score_breakdown_json={"approved_term_match": 10},
-        metadata_json={"topic_feature_log": {"matched_terms": ["Maria-sama", "Yumi"]}},
-    )
-    url = Url(id=10, original_url="https://example.com/maria-sama/yumi", scheme_code=2, method_code=1, full_domain_id=1, path="/maria-sama/yumi", is_deleted=False)
+def test_mine_term_candidates_uses_labeled_pages() -> None:
+    url = _url(10, "https://example.com/maria-sama/yumi", path="/maria-sama/yumi", topic_score=80)
     label = TopicPageLabelRecord(url_id=10, label=TopicPageLabel.STRONG)
-    db = _Db({(TopicFrontierState, Url, TopicPageLabelRecord): [(state, url, label)], (TopicTermCandidate,): []})
+    db = _Db({(Url, TopicPageLabelRecord): [(url, label)], (TopicTermCandidate,): []})
 
     result = TopicReviewService().mine_term_candidates(db, limit=5)
 
@@ -29,17 +19,10 @@ def test_mine_term_candidates_uses_labeled_frontier_pages() -> None:
 
 
 def test_review_queue_serializes_reviewable_candidates() -> None:
-    state = TopicFrontierState(
-        id=1,
-        url_id=10,
-        crawl_status="queued",
-        priority_score=70,
-        topic_score=80,
-        uncertainty_score=20,
-        score_breakdown_json={"approved_term_match": 10},
-    )
-    url = Url(id=10, original_url="https://example.com/topic", scheme_code=2, method_code=1, full_domain_id=1, path="/topic", is_deleted=False)
-    db = _Db({(TopicFrontierState, Url, TopicPageLabelRecord): [(state, url, None)]})
+    url = _url(10, "https://example.com/topic", path="/topic", topic_score=80, uncertainty=20, score=70)
+    suppressed = _url(11, "https://example.com/spam", path="/spam", topic_score=90, state="suppressed")
+    suppressed.suppression_reason = "review-irrelevant"
+    db = _Db({(Url, TopicPageLabelRecord): [(url, None), (suppressed, None)]})
 
     result = TopicReviewService().review_queue(db, limit=5)
 
@@ -47,15 +30,58 @@ def test_review_queue_serializes_reviewable_candidates() -> None:
         {
             "url_id": 10,
             "url": "https://example.com/topic",
-            "crawl_status": "queued",
+            "state": "queued",
             "topic_hit_score": 80,
             "topic_uncertainty_score": 20,
             "priority_score": 70,
-            "score_breakdown": {"approved_term_match": 10},
-            "discovered_at": None,
             "review_reason": "high-topic",
         }
     ]
+
+
+def test_record_page_label_applies_label_to_url_state_and_scores() -> None:
+    url = _url(10, "https://example.com/topic", path="/topic", topic_score=80, uncertainty=20, score=70)
+    db = _Db({(Url,): [url]})
+    service = TopicReviewService()
+
+    service.record_page_label(db, url_id=10, label=TopicPageLabel.IRRELEVANT, reviewer="alice", evidence=None)
+    assert url.state == "suppressed"
+    assert url.suppression_reason == "review-irrelevant"
+
+    service.record_page_label(db, url_id=10, label=TopicPageLabel.STRONG, reviewer="alice", evidence=None)
+    assert url.state == "queued"
+    assert url.suppression_reason is None
+    assert (url.score, url.topic_score, url.uncertainty) == (100, 100, 0)
+
+    service.record_page_label(db, url_id=10, label=TopicPageLabel.WEAK, reviewer="alice", evidence=None)
+    assert (url.score, url.topic_score, url.uncertainty) == (40, 40, 60)
+    assert len(db.added) == 3
+    assert db.committed is True
+
+
+def _url(
+    url_id: int,
+    original_url: str,
+    *,
+    path: str,
+    topic_score: int = 0,
+    uncertainty: int = 100,
+    score: int = 0,
+    state: str = "queued",
+) -> Url:
+    return Url(
+        id=url_id,
+        original_url=original_url,
+        scheme_code=2,
+        method_code=1,
+        full_domain_id=1,
+        path=path,
+        is_deleted=False,
+        state=state,
+        score=score,
+        topic_score=topic_score,
+        uncertainty=uncertainty,
+    )
 
 
 class _Query:
@@ -79,6 +105,9 @@ class _Query:
 
     def all(self):
         return self.rows
+
+    def one_or_none(self):
+        return self.rows[0] if self.rows else None
 
 
 class _Db:

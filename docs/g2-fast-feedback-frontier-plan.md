@@ -26,7 +26,7 @@ v1(2026-06-27)经代码逐条核查后修订为本 v2。v2 的每条"现状"描�
 3. **fast-feedback 是唯一训练通道。** 从本批入表的 HTML 中按分数加权抽最多 1 个,`push_front` 成功后才缓存特征;抓取完成且 pending 命中才训练。
 4. **训练只认 HTML。** 响应 content-type 非 HTML 一律不训练;reward 来自页面主题分(打分器需新建)。
 5. **静态资产要抓,走 frontier。** admission 时按后缀预判打分(父页分 − 惩罚)走同一概率准入;抓到后按响应 content-type 只存 bytes,不解析、不抽链、不训练。
-6. **robots 逻辑全删。** 域级礼貌只由 `scheduler/rate_limits.py` 承担。
+6. **robots 逻辑全删。** (实施修正:`scheduler/rate_limits.py` 一并删除——它在运行路径上零调用方,是虚构的礼貌层;域级节流待真实需求出现再建。)
 7. **运行时队列 volatile。** fast lane 与优先级堆只在进程内,可从 `urls` 重建。
 8. **`urls` 是唯一 frontier 持久化表。** `topic_frontier_states`、`frontier_attempts` 删除;执行历史从此只有日志。
 9. **FTRL 权重 = 内存单份原地更新 + 磁盘单文件。** 多轮训练后落盘一次,tmp+rename 原子替换,frontier-loop 单写者。
@@ -355,7 +355,7 @@ max_pending_probe_features / max_pending_per_domain / pending_ttl_seconds  # 改
 文档:g2-topic-frontier-loop.md、candidate-discovery-learning.md(随实现更新)
 ```
 
-行为损失(知情):robots 的 crawl-delay/request-rate 提示消失;域级限速由 `scheduler/rate_limits.py` 独立承担(保留)。
+行为损失(知情):robots 的 crawl-delay/request-rate 提示消失。实施修正:`scheduler/rate_limits.py` 也一并删除——审计发现它零调用方,从未真正限速;保留只会假装有礼貌层。
 
 ## 9. 测试计划
 
@@ -394,7 +394,7 @@ urls 是唯一 frontier 持久化表;无 topic_frontier_states、无 frontier_at
 运行时队列与 fast lane 可丢失,可从 urls 重建。
 模型 = 内存单份原地更新 + 磁盘单个权重文件;多轮一存;单写者;可丢失重学。
 所有 topic/priority 分数 0-100。
-全仓库无 robots 逻辑;礼貌只由 rate_limits 承担。
+全仓库无 robots/sitemaps/rate_limits 逻辑;礼貌层待真实需求出现再建。
 ```
 
 已知取舍(均为知情决策):事后抓取的资产可能与页面捕获时刻版本不一致或 404;执行历史只剩日志;不得并行运行两个 frontier-loop(模型文件单写者)。

@@ -1,0 +1,80 @@
+from __future__ import annotations
+
+import random
+from collections import deque
+from threading import RLock
+from typing import Iterable
+
+from webarchiver.candidate_discovery.config import UrlFilterPolicy
+from webarchiver.candidate_discovery.hard_filters import is_asset_url
+from webarchiver.candidate_discovery.types import UrlCandidate
+
+
+def choose_fast_feedback(
+    admitted: Iterable[UrlCandidate],
+    *,
+    policy: UrlFilterPolicy,
+    rng: random.Random,
+) -> UrlCandidate | None:
+    """Pick at most one admitted HTML candidate per page for fast-feedback training.
+
+    k=1 weighted reservoir (Chao). The weight floor of 1.0 keeps probabilistically
+    admitted low-score URLs reachable; a min-score filter here would reintroduce
+    censored training, so there is none by design.
+    """
+    if rng.random() >= policy.fast_feedback_probability:
+        return None
+    selected: UrlCandidate | None = None
+    total = 0.0
+    for candidate in admitted:
+        if candidate.url_id is None or not candidate.score.feature_vector:
+            continue
+        if is_asset_url(candidate.url, policy):
+            continue
+        weight = max(1.0, float(candidate.score.priority_score))
+        total += weight
+        if rng.random() < weight / total:
+            selected = candidate
+    return selected
+
+
+class FastFeedbackLane:
+    """Process-local jump-the-queue lane of url ids awaiting a fast fetch.
+
+    Volatile by design: on crash the ids survive in `urls` and are fetched
+    through the normal queue later, just without training.
+    """
+
+    def __init__(self, *, capacity: int = 256) -> None:
+        self._capacity = capacity
+        self._ids: deque[int] = deque()
+        self._members: set[int] = set()
+        self._lock = RLock()
+
+    def push(self, url_id: int) -> bool:
+        with self._lock:
+            if url_id in self._members or len(self._ids) >= self._capacity:
+                return False
+            self._ids.append(url_id)
+            self._members.add(url_id)
+            return True
+
+    def pop(self) -> int | None:
+        with self._lock:
+            if not self._ids:
+                return None
+            url_id = self._ids.popleft()
+            self._members.discard(url_id)
+            return url_id
+
+    def size(self) -> int:
+        with self._lock:
+            return len(self._ids)
+
+    def clear(self) -> None:
+        with self._lock:
+            self._ids.clear()
+            self._members.clear()
+
+
+FAST_LANE = FastFeedbackLane()

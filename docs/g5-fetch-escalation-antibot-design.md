@@ -128,10 +128,9 @@ crawl skips wasted tiers. **Decay**: K clean requests-tier successes reset
 from a transient block).
 
 **Reuse frontier retry, don't reinvent it:** a non-success escalation returns a
-sentinel; `run_next` maps it onto the **existing** `_record_failure(error_kind=...)`
-which already drives `crawl_status` → `retry`/`revisit` + backoff
-(`application/frontier.py:252`). Human resolution re-queues by flipping
-`TopicFrontierState.crawl_status="retry"`.
+sentinel; `run_next` maps it onto the **existing** failure/parked recording,
+which drives the projected `retry`/`revisit` statuses. Human resolution
+re-queues by flipping `Url.state="queued"`.
 
 ## Cookies / proxy / login mechanics
 

@@ -5,10 +5,8 @@ from datetime import UTC, datetime
 from sqlalchemy.orm import Session
 
 from webarchiver.application import topic_active_learning, topic_scorer_training
-from webarchiver.application.topic_frontier_learning import TopicFrontierLearningService
 from webarchiver.db.enums import TopicPageLabel
 from webarchiver.db.models import (
-    TopicFrontierState,
     TopicPageLabelRecord,
     TopicScorerVersion,
     Url,
@@ -33,9 +31,6 @@ class TopicLearningService:
             limit=limit,
             candidate_pool_limit=candidate_pool_limit,
         )
-
-    def build_frontier_learning_profile(self, db: Session, *, limit: int = 100) -> dict[str, object]:
-        return TopicFrontierLearningService().build_profile(db, limit=limit)
 
     def train_scorer_version(
         self,
@@ -198,48 +193,39 @@ class TopicLearningService:
         scorer_version: str,
     ) -> list[dict[str, object]]:
         rows = (
-            db.query(TopicPageLabelRecord, Url, TopicFrontierState)
+            db.query(TopicPageLabelRecord, Url)
             .join(Url, Url.id == TopicPageLabelRecord.url_id)
-            .outerjoin(TopicFrontierState, TopicFrontierState.url_id == TopicPageLabelRecord.url_id)
             .filter(Url.is_deleted.is_(False))
             .order_by(TopicPageLabelRecord.created_at.desc(), TopicPageLabelRecord.id.desc())
             .limit(limit)
             .all()
         )
         return [
-            self._serialize_training_example(label, url, state, scorer_version=scorer_version)
-            for label, url, state in rows
+            self._serialize_training_example(label, url, scorer_version=scorer_version)
+            for label, url in rows
         ]
 
     def _serialize_training_example(
         self,
         label: TopicPageLabelRecord,
         url: Url,
-        state: TopicFrontierState | None,
         *,
         scorer_version: str,
     ) -> dict[str, object]:
         label_value = label.label.value if isinstance(label.label, TopicPageLabel) else str(label.label)
-        score_breakdown = state.score_breakdown_json if state and isinstance(state.score_breakdown_json, dict) else {}
-        features = {
-            "topic_hit_score": int(state.topic_score or 0) if state else 0,
-            "topic_uncertainty_score": int(state.uncertainty_score or 0) if state else 100,
-            "priority_score": int(state.priority_score or 0) if state else 0,
-            "crawl_status": state.crawl_status if state else None,
-            "score_breakdown": score_breakdown,
-            "scorer_version": score_breakdown.get("scorer_version", scorer_version),
-        }
-        metadata = getattr(state, "metadata_json", None)
-        feature_log = metadata.get("topic_feature_log") if isinstance(metadata, dict) else None
-        if isinstance(feature_log, dict):
-            features["feature_log"] = feature_log
         return {
             "url_id": label.url_id,
             "url": url.original_url,
             "label": label_value,
             "reviewer": label.reviewer,
             "evidence": label.evidence_json or {},
-            "features": features,
+            "features": {
+                "topic_hit_score": int(url.topic_score or 0),
+                "topic_uncertainty_score": int(url.uncertainty or 0),
+                "priority_score": int(url.score or 0),
+                "state": url.state,
+                "scorer_version": scorer_version,
+            },
         }
 
     def _deactivate_active_scorers(self, db: Session, *, scorer_kind: str) -> None:

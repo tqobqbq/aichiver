@@ -2,7 +2,7 @@ from __future__ import annotations
 
 from sqlalchemy.orm import Session
 
-from webarchiver.db.models import ApexDomain, FrontierAttempt, FullDomain, GetCapture, PostCapture, SiteAiPackage, Url
+from webarchiver.db.models import ApexDomain, FullDomain, GetCapture, PostCapture, SiteAiPackage, Url
 from webarchiver.scheduler.domain_identity import extract_apex_domain
 
 
@@ -20,20 +20,6 @@ def apex_id_from_capture_result(db: Session, result: dict[str, object], *, url: 
         apex_id = apex_id_for_capture(db, capture_kind=capture_kind, capture_id=capture_id)
         if apex_id is not None:
             return apex_id
-
-    attempt_id = int_or_none(result.get("frontier_attempt_id"))
-    if attempt_id is not None:
-        attempt = db.query(FrontierAttempt).filter(FrontierAttempt.id == attempt_id).one_or_none()
-        if attempt is not None:
-            return apex_id_for_url_id(db, attempt.url_id)
-
-    audit = result.get("frontier_decision_audit")
-    if isinstance(audit, dict):
-        selected_url_id = int_or_none(audit.get("selected_url_id"))
-        if selected_url_id is not None:
-            apex_id = apex_id_for_url_id(db, selected_url_id)
-            if apex_id is not None:
-                return apex_id
 
     if isinstance(url, str) and url.strip():
         apex_hostname = extract_apex_domain(url)

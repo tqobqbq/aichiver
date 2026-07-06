@@ -1,41 +1,36 @@
 from __future__ import annotations
 
 from datetime import UTC, datetime
+
 from webarchiver.application.frontier_projection_service import dedupe_projected_items, normalize_frontier_row
 from webarchiver.application.frontier_types import RuntimeFrontierItem
-from webarchiver.db.models import ApexDomain, FullDomain, TopicFrontierState, Url
+from webarchiver.db.models import ApexDomain, FullDomain, Url
 from webarchiver.scheduler.path_heuristics import PathHeuristicHints
 
 
-def test_normalize_frontier_row_accepts_rows_with_or_without_frontier_state() -> None:
+def test_normalize_frontier_row_requires_url_domain_apex_triple() -> None:
     url = _url(1, "https://example.com/a")
     full_domain = FullDomain(id=2, apex_domain_id=3)
     apex = ApexDomain(id=3, apex_hostname="example.com")
-    state = TopicFrontierState(url_id=1)
 
-    with_state = normalize_frontier_row((url, full_domain, apex, state))
-    without_state = normalize_frontier_row((url, full_domain, apex))
+    row = normalize_frontier_row((url, full_domain, apex))
 
-    assert with_state is not None
-    assert with_state.url is url
-    assert with_state.frontier_state is state
-    assert without_state is not None
-    assert without_state.frontier_state is None
+    assert row is not None
+    assert row.url is url
+    assert row.full_domain is full_domain
+    assert row.apex_domain is apex
     assert normalize_frontier_row((url, full_domain)) is None
     assert normalize_frontier_row(None) is None
 
 
-def test_dedupe_projected_items_updates_duplicate_cluster_and_suppresses_when_requested() -> None:
-    first_state = TopicFrontierState(url_id=1)
-    duplicate_state = TopicFrontierState(url_id=2)
-    first = _item(1, "https://example.com/a", state=first_state)
-    duplicate = _item(2, "https://example.com/a#fragment", state=duplicate_state)
+def test_dedupe_projected_items_marks_duplicate_when_suppressed_included() -> None:
+    first = _item(1, "https://example.com/a")
+    duplicate = _item(2, "https://example.com/a#fragment")
 
     result = dedupe_projected_items([first, duplicate], include_suppressed=True)
 
     assert result == [first, duplicate]
     assert first.canonical_key == duplicate.canonical_key
-    assert first_state.duplicate_cluster_key == duplicate_state.duplicate_cluster_key
     assert duplicate.status == "suppressed"
     assert duplicate.eligible_by_domain is False
     assert duplicate.duplicate_of_frontier_id == 1
@@ -55,7 +50,7 @@ def test_dedupe_projected_items_drops_duplicate_when_suppressed_items_are_exclud
     assert [item.frontier_id for item in result] == [1]
 
 
-def _item(frontier_id: int, url: str, *, state: TopicFrontierState | None = None) -> RuntimeFrontierItem:
+def _item(frontier_id: int, url: str) -> RuntimeFrontierItem:
     return RuntimeFrontierItem(
         frontier_id=frontier_id,
         url=_url(frontier_id, url),
@@ -71,9 +66,6 @@ def _item(frontier_id: int, url: str, *, state: TopicFrontierState | None = None
         ),
         status="queued",
         eligible_by_domain=True,
-        next_eligible_at=None,
-        attempt_count=0,
-        frontier_state=state,
     )
 
 

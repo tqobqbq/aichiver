@@ -56,28 +56,26 @@ def test_application_frontier_runner_accepts_current_dependency_injection() -> N
 def test_frontier_decision_item_serializes_compact_topic_metadata() -> None:
     item = SimpleNamespace(
         frontier_id=4,
-        url=SimpleNamespace(id=42, original_url="https://example.com/topic/raw-url-not-copied"),
+        url=SimpleNamespace(
+            id=42,
+            original_url="https://example.com/topic/raw-url-not-copied",
+            state="queued",
+            consecutive_failures=0,
+        ),
         hints=SimpleNamespace(priority_hint=75, reason_tags=("topic",), should_render_hint=False, suppression_hint=None),
         status="queued",
         eligible_by_domain=True,
-        next_eligible_at=None,
-        attempt_count=0,
         topic_hit_score=62,
         topic_uncertainty_score=38,
-        topic_breakdown={"anchor_match": 40},
-        branch_yield_adjustment=0,
         scorer_version="topic-rule",
         canonical_key=None,
         duplicate_of_frontier_id=None,
-        frontier_state=SimpleNamespace(
-            metadata_json={
-                "topic_feature_log": {
-                    "matched_signals": ["anchor_match"],
-                }
-            }
-        ),
     )
 
     payload = serialize_decision_item(item)
 
     assert payload["url"] == "https://example.com/topic/raw-url-not-copied"
+    assert payload["topic_hit_score"] == 62
+    assert payload["consecutive_failures"] == 0
+    assert payload["scorer_version"] == "topic-rule"
+    assert "duplicate_of_frontier_id" not in payload

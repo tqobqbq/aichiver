@@ -9,7 +9,6 @@ from webarchiver.application.readiness import build_readiness_snapshot
 from webarchiver.db.models import (
     ApexDomain,
     CrawlerScript,
-    FrontierAttempt,
     GetCapture,
     PendingHumanChallenge,
     PostCapture,
@@ -104,7 +103,8 @@ def system_overview(db: Session = Depends(db_session)) -> dict[str, object]:
                     "id": row.frontier_id,
                     "url_id": row.url.id,
                     "status": row.status,
-                    "attempt_count": row.attempt_count,
+                    "state": row.url.state,
+                    "consecutive_failures": row.url.consecutive_failures,
                     "reason": _serialize_reason_tags(row.hints.reason_tags),
                 }
                 for row in recent_frontier
@@ -136,10 +136,6 @@ def operator_dashboard(db: Session = Depends(db_session)) -> dict[str, object]:
         "frontier": {
             "queue": _frontier_queue_summary(projected),
             "runtime_queue": service.frontier_runner.runtime_frontier_queue_status(),
-            "latest_attempts": [
-                _serialize_frontier_attempt(row)
-                for row in db.query(FrontierAttempt).order_by(FrontierAttempt.id.desc()).limit(8).all()
-            ],
         },
         "site_ai": _site_ai_operator_summary(db.query(SiteAiPackage).order_by(SiteAiPackage.id.desc()).limit(12).all()),
         "handoff": _handoff_operator_summary(
@@ -319,8 +315,7 @@ def _frontier_queue_summary(items: list[object]) -> dict[str, object]:
                 "status": item.status,
                 "priority": item.hints.priority_hint,
                 "reason": _serialize_reason_tags(item.hints.reason_tags),
-                "attempt_count": item.attempt_count,
-                "next_eligible_at": _isoformat(getattr(item, "next_eligible_at", None)),
+                "consecutive_failures": item.url.consecutive_failures,
             }
             for item in items[:8]
         ],
@@ -332,23 +327,8 @@ def _frontier_item_ready(item: object) -> bool:
     return (
         getattr(item, "status", None) in {"queued", "retry", "revisit"}
         and getattr(item, "eligible_by_domain", False) is True
-        and getattr(item, "next_eligible_at", None) is None
         and getattr(hints, "suppression_hint", None) is None
     )
-
-
-def _serialize_frontier_attempt(row: FrontierAttempt) -> dict[str, object]:
-    result = row.result_json if isinstance(row.result_json, dict) else {}
-    return {
-        "id": row.id,
-        "url_id": row.url_id,
-        "status": row.status,
-        "error_kind": row.error_kind,
-        "started_at": _isoformat(row.started_at),
-        "finished_at": _isoformat(row.finished_at),
-        "capture_kind": result.get("capture_kind"),
-        "capture_id": result.get("capture_id"),
-    }
 
 
 def _site_ai_operator_summary(rows: list[SiteAiPackage]) -> dict[str, object]:

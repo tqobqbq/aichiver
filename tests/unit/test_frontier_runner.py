@@ -1,25 +1,25 @@
 from __future__ import annotations
 
-from datetime import UTC, datetime
 from collections.abc import Iterable
-from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
 from webarchiver.application import frontier_projection_service
 from webarchiver.application.frontier import FrontierRunner
-from webarchiver.application.frontier_types import RuntimeFrontierItem
+from webarchiver.application.frontier_types import FrontierRow, RuntimeFrontierItem
 from webarchiver.application.script_execution_types import ScriptExecutionResult, TrialBlockedResult
-from webarchiver.candidate_discovery.pending import PENDING_PROBES
-from webarchiver.db.models import ApexDomain, FullDomain, TopicFrontierState, Url
+from webarchiver.candidate_discovery.fast_feedback import FAST_LANE
+from webarchiver.candidate_discovery.pending import PENDING_TRAINING_FEATURES
+from webarchiver.db.models import ApexDomain, FullDomain, Url
 from webarchiver.scheduler.path_heuristics import PathHeuristicHints
 
 
 def test_project_frontier_page_is_runtime_projection_only() -> None:
     runner = FrontierRunner()
     item = _runtime_item()
-    runner._candidate_rows_paginated = MagicMock(return_value=[])  # type: ignore[method-assign]
 
-    with patch.object(frontier_projection_service, "project_frontier_rows", return_value=[item]):
+    with patch.object(frontier_projection_service, "project_frontier_rows", return_value=[item]), patch(
+        "webarchiver.application.frontier_repository.candidate_rows_paginated", return_value=[]
+    ):
         result = runner.project_frontier_page(MagicMock(), limit=10)
 
     assert result["source"] == "runtime_frontier_projection"
@@ -28,6 +28,7 @@ def test_project_frontier_page_is_runtime_projection_only() -> None:
 
 
 def test_runtime_frontier_queue_status_is_process_local_and_non_durable() -> None:
+    FAST_LANE.clear()
     runner = FrontierRunner(runtime_queue_batch_size=10, runtime_queue_refill_threshold=3)
 
     status = runner.runtime_frontier_queue_status()
@@ -35,30 +36,66 @@ def test_runtime_frontier_queue_status_is_process_local_and_non_durable() -> Non
     assert status["profile"] == "runtime-frontier-queue-status-v1"
     assert status["source"] == "process_local_memory"
     assert status["queue_size"] == 0
+    assert status["fast_lane_size"] == 0
     assert status["batch_size"] == 10
     assert status["refill_threshold"] == 3
     assert status["durable"] is False
 
 
 def test_next_runtime_frontier_item_refills_memory_queue_and_returns_current_session_item() -> None:
+    FAST_LANE.clear()
     db = MagicMock()
     item1 = _runtime_item(frontier_id=1, topic_score=70)
     item2 = _runtime_item(frontier_id=2, topic_score=90)
     runner = FrontierRunner(runtime_queue_batch_size=2, runtime_queue_refill_threshold=0)
-    runner._candidate_rows_paginated = MagicMock(return_value=[_frontier_row(item1), _frontier_row(item2)])  # type: ignore[method-assign]
+    runner._runtime_queue_load_rows = MagicMock(return_value=[_frontier_row(item1), _frontier_row(item2)])  # type: ignore[method-assign]
     runner._project_frontier_rows = MagicMock(return_value=[item2, item1])  # type: ignore[method-assign]
     runner.get_frontier_item = MagicMock(return_value=item2)  # type: ignore[method-assign]
-    runner._runtime_frontier_audit_snapshot = MagicMock(return_value=[item2, item1])  # type: ignore[method-assign]
 
-    selected, projected, report = runner.next_runtime_frontier_item(db)
+    selected, report = runner.next_runtime_frontier_item(db)
 
     assert selected is item2
-    assert projected == [item2, item1]
     assert report["status"] == "selected"
+    assert report["selected_source"] == "heap"
     assert report["source"] == "process_local_memory"
     assert report["durable"] is False
     assert runner.runtime_frontier_queue_status()["queue_size"] == 1
-    runner._candidate_rows_paginated.assert_called_once()
+    runner._runtime_queue_load_rows.assert_called_once()
+
+
+def test_fast_lane_id_is_selected_before_heap_and_rechecked() -> None:
+    FAST_LANE.clear()
+    db = MagicMock()
+    item = _runtime_item(frontier_id=42)
+    runner = FrontierRunner(runtime_queue_batch_size=2, runtime_queue_refill_threshold=0)
+    runner._runtime_queue_load_rows = MagicMock(return_value=[])  # type: ignore[method-assign]
+    runner._project_frontier_rows = MagicMock(return_value=[])  # type: ignore[method-assign]
+    runner.get_frontier_item = MagicMock(return_value=item)  # type: ignore[method-assign]
+    FAST_LANE.push(42)
+
+    selected, report = runner.next_runtime_frontier_item(db)
+
+    assert selected is item
+    assert report["selected_source"] == "fast_lane"
+    assert FAST_LANE.size() == 0
+    # the re-projection recheck ran for the fast-lane id
+    runner.get_frontier_item.assert_called_once_with(db, 42)
+
+
+def test_fast_lane_stale_id_is_skipped_not_executed() -> None:
+    FAST_LANE.clear()
+    db = MagicMock()
+    runner = FrontierRunner(runtime_queue_batch_size=2, runtime_queue_refill_threshold=0)
+    runner._runtime_queue_load_rows = MagicMock(return_value=[])  # type: ignore[method-assign]
+    runner._project_frontier_rows = MagicMock(return_value=[])  # type: ignore[method-assign]
+    runner.get_frontier_item = MagicMock(return_value=None)  # type: ignore[method-assign]
+    FAST_LANE.push(42)
+
+    selected, report = runner.next_runtime_frontier_item(db)
+
+    assert selected is None
+    assert report["status"] == "empty"
+    assert report["skipped_stale_ids"] == [42]
 
 
 def test_run_next_executes_selected_runtime_queue_item_and_indexes_replay_capture() -> None:
@@ -66,7 +103,7 @@ def test_run_next_executes_selected_runtime_queue_item_and_indexes_replay_captur
     item = _runtime_item()
     runner = FrontierRunner(script_execution=MagicMock())
     queue_report = {"profile": "runtime-frontier-queue-selection-v1", "durable": False}
-    runner.next_runtime_frontier_item = MagicMock(return_value=(item, [item], queue_report))  # type: ignore[method-assign]
+    runner.next_runtime_frontier_item = MagicMock(return_value=(item, queue_report))  # type: ignore[method-assign]
     runner.script_execution.execute_url.return_value = ScriptExecutionResult(
         script_path="/tmp/script.py",
         capture_id=55,
@@ -83,36 +120,78 @@ def test_run_next_executes_selected_runtime_queue_item_and_indexes_replay_captur
     assert result["status"] == "captured"
     assert result["default_run_next_source"] == "runtime_frontier_queue"
     assert result["runtime_frontier_queue"] is queue_report
-    assert result["frontier_decision_audit"]["decision_kind"] == "runtime_queue_run_next"
+    assert item.url.state == "fetched"
+    assert item.url.last_capture_id == 55
     assert db.committed is True
     replay_index.assert_called_once_with(db, capture_kind="get", capture_id=55)
 
 
-def test_run_next_trains_pending_probe_and_removes_feature_snapshot() -> None:
+def test_run_next_trains_only_on_pending_hit_with_html_page_score() -> None:
     db = _Db()
     item = _runtime_item(frontier_id=777)
     runner = FrontierRunner(script_execution=MagicMock())
     runner.next_runtime_frontier_item = MagicMock(  # type: ignore[method-assign]
-        return_value=(item, [item], {"profile": "runtime-frontier-queue-selection-v1", "durable": False})
+        return_value=(item, {"profile": "runtime-frontier-queue-selection-v1", "durable": False})
     )
     runner.script_execution.execute_url.return_value = ScriptExecutionResult(
         script_path="/tmp/script.py",
         capture_id=56,
         capture_kind="get",
         script_id=6,
-        result={
-            "saved_information_summary": {"saved_information_count": 1},
-            "capture_result_summary": {"discovered_count": 5},
-        },
+        result={"page_topic_score": 85, "content_type": "text/html"},
     )
-    PENDING_PROBES.put(item.url.id, apex_domain_id=item.apex_domain.id, x={101: 1.0})
+    PENDING_TRAINING_FEATURES.put(item.url.id, apex_domain_id=item.apex_domain.id, x=(101,))
 
     with patch("webarchiver.application.frontier.upsert_replay_urlkey_capture_index"):
         result = runner.run_next(db)
 
     assert result["candidate_learning"]["trained"] is True
-    assert result["candidate_learning"]["reward"] > 0
-    assert PENDING_PROBES.pop(item.url.id) is None
+    assert result["candidate_learning"]["reward"] == 1.0
+    assert result["candidate_learning"]["page_topic_score"] == 85
+    assert PENDING_TRAINING_FEATURES.pop(item.url.id) is None
+
+
+def test_run_next_does_not_train_without_page_topic_score() -> None:
+    db = _Db()
+    item = _runtime_item(frontier_id=778)
+    runner = FrontierRunner(script_execution=MagicMock())
+    runner.next_runtime_frontier_item = MagicMock(  # type: ignore[method-assign]
+        return_value=(item, {"profile": "runtime-frontier-queue-selection-v1", "durable": False})
+    )
+    runner.script_execution.execute_url.return_value = ScriptExecutionResult(
+        script_path="/tmp/script.py",
+        capture_id=57,
+        capture_kind="get",
+        script_id=6,
+        result={"content_type": "image/png"},
+    )
+    PENDING_TRAINING_FEATURES.put(item.url.id, apex_domain_id=item.apex_domain.id, x=(102,))
+
+    with patch("webarchiver.application.frontier.upsert_replay_urlkey_capture_index"):
+        result = runner.run_next(db)
+
+    assert "candidate_learning" not in result
+    # the pending feature was consumed and dropped, never trained
+    assert PENDING_TRAINING_FEATURES.pop(item.url.id) is None
+
+
+def test_run_next_failure_marks_url_failed_and_discards_pending() -> None:
+    db = _Db()
+    item = _runtime_item(frontier_id=779)
+    runner = FrontierRunner(script_execution=MagicMock())
+    runner.next_runtime_frontier_item = MagicMock(  # type: ignore[method-assign]
+        return_value=(item, {"profile": "runtime-frontier-queue-selection-v1", "durable": False})
+    )
+    runner.script_execution.execute_url.side_effect = RuntimeError("boom")
+    PENDING_TRAINING_FEATURES.put(item.url.id, apex_domain_id=item.apex_domain.id, x=(103,))
+
+    result = runner.run_next(db)
+
+    assert result["status"] == "failed"
+    assert item.url.state == "failed"
+    assert item.url.consecutive_failures == 1
+    assert PENDING_TRAINING_FEATURES.pop(item.url.id) is None
+    assert db.committed is True
 
 
 def test_run_next_trial_blocked_stays_in_memory_without_blocked_url_row() -> None:
@@ -120,7 +199,7 @@ def test_run_next_trial_blocked_stays_in_memory_without_blocked_url_row() -> Non
     item = _runtime_item()
     runner = FrontierRunner(script_execution=MagicMock())
     runner.next_runtime_frontier_item = MagicMock(  # type: ignore[method-assign]
-        return_value=(item, [item], {"profile": "runtime-frontier-queue-selection-v1", "durable": False})
+        return_value=(item, {"profile": "runtime-frontier-queue-selection-v1", "durable": False})
     )
     runner.script_execution.execute_url.return_value = TrialBlockedResult(
         package_id=5,
@@ -135,8 +214,8 @@ def test_run_next_trial_blocked_stays_in_memory_without_blocked_url_row() -> Non
     assert result["error_kind"] == "quota_exhausted"
     assert result["reason"] == "trial_quota_exhausted"
     assert result["next_action"] == "retry_later"
-    assert item.frontier_state.crawl_status == "queued"
-    assert item.frontier_state.suppression_reason is None
+    assert item.url.state == "queued"
+    assert item.url.suppression_reason is None
     assert db.committed is True
 
 
@@ -148,12 +227,11 @@ def test_next_decision_reports_selected_runtime_projection() -> None:
     result = runner.next_decision(MagicMock())
 
     assert result["status"] == "selected"
-    assert result["selected"]["decision_rule_evidence"]["source"] == "runtime_frontier_projection"
+    assert result["selected"]["url_id"] == 1
     assert result["counts"]["eligible"] == 1
 
 
 def _runtime_item(*, frontier_id: int = 1, topic_score: int = 70) -> RuntimeFrontierItem:
-    now = datetime(2026, 5, 30, 12, tzinfo=UTC)
     url = Url(
         id=frontier_id,
         original_url=f"https://example.com/page-{frontier_id}",
@@ -162,19 +240,14 @@ def _runtime_item(*, frontier_id: int = 1, topic_score: int = 70) -> RuntimeFron
         full_domain_id=1,
         path="/page",
         is_deleted=False,
+        state="queued",
+        score=80,
+        topic_score=topic_score,
+        uncertainty=20,
         consecutive_failures=0,
     )
     full_domain = FullDomain(id=1, apex_domain_id=1, subdomain=None)
     apex = ApexDomain(id=1, apex_hostname="example.com", status="active", crawl_count=0, success_count=0, failure_count=0)
-    state = TopicFrontierState(
-        id=3,
-        url_id=frontier_id,
-        crawl_status="queued",
-        priority_score=80,
-        topic_score=topic_score,
-        uncertainty_score=20,
-        discovered_at=now,
-    )
     return RuntimeFrontierItem(
         frontier_id=frontier_id,
         url=url,
@@ -190,18 +263,13 @@ def _runtime_item(*, frontier_id: int = 1, topic_score: int = 70) -> RuntimeFron
         ),
         status="queued",
         eligible_by_domain=True,
-        next_eligible_at=None,
-        attempt_count=0,
         topic_hit_score=topic_score,
         topic_uncertainty_score=20,
-        topic_breakdown={"topic": 70},
-        frontier_state=state,
-        robots_policy_evidence={"status": "allowed"},
     )
 
 
-def _frontier_row(item: RuntimeFrontierItem) -> tuple[Url, FullDomain, ApexDomain, TopicFrontierState | None]:
-    return item.url, item.full_domain, item.apex_domain, item.frontier_state
+def _frontier_row(item: RuntimeFrontierItem) -> FrontierRow:
+    return FrontierRow(url=item.url, full_domain=item.full_domain, apex_domain=item.apex_domain)
 
 
 class _Db:

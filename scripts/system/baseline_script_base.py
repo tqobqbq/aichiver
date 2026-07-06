@@ -1,14 +1,13 @@
 from __future__ import annotations
 
-from dataclasses import dataclass, field, replace
+from dataclasses import dataclass, field
 from datetime import UTC, datetime
 import json
 
 from webarchiver.capture.base import CaptureResult
-from webarchiver.candidate_discovery.config import cached_url_filter_policy
 from webarchiver.db.enums import CaptureStatus, TopicTermStatus, TriggerType
 from webarchiver.db.codebooks import content_type_codes
-from webarchiver.db.models import GetCapture, TopicFrontierState, TopicScorerVersion, TopicTermCandidate, Url
+from webarchiver.db.models import GetCapture, TopicScorerVersion, TopicTermCandidate, Url
 from webarchiver.db.session import SessionLocal
 from webarchiver.candidate_discovery.pipeline import DiscoveredUrlIngestor
 from webarchiver.extract.readable_text import readability_signal, readable_text_preview
@@ -16,6 +15,7 @@ from webarchiver.parsing.html import parse_html
 from webarchiver.replay.render_context import RenderContext, render_context_message
 from webarchiver.replay.render_interpretation import build_render_context
 from webarchiver.scoring.topic_link_scorer import TOPIC_LINK_SCORER_VERSION, TopicScorerParameters
+from webarchiver.scoring.topic_page_scorer import score_topic_page
 from webarchiver.scoring.topic_scorer_versions import DEFAULT_TOPIC_SCORER_PARAMETERS, scorer_parameters_from_json
 from webarchiver.script_runtime.context import ScriptContext
 from webarchiver.settings import get_settings
@@ -43,63 +43,12 @@ class SaveResult:
     extra: dict = field(default_factory=dict)
 
 
-def ensure_topic_frontier_state(
-    db,
-    *,
-    url_id: int,
-    discovered_at,
-    discovery_depth: int,
-    discovery_source_url_id: int | None = None,
-    discovery_source_capture_kind: str | None = None,
-    discovery_source_capture_id: int | None = None,
-    priority_score: int = 0,
-    topic_score: int = 0,
-    uncertainty_score: int = 100,
-    score_breakdown_json: dict | None = None,
-    feature_log_json: dict | None = None,
-) -> TopicFrontierState | None:
-    if not hasattr(db, "query"):
-        return None
-    state = db.query(TopicFrontierState).filter(TopicFrontierState.url_id == url_id).one_or_none()
-    if state is None:
-        state = TopicFrontierState(
-            url_id=url_id,
-            discovered_at=discovered_at,
-            discovery_depth=discovery_depth,
-            discovery_source_url_id=discovery_source_url_id,
-            discovery_source_capture_kind=discovery_source_capture_kind,
-            discovery_source_capture_id=discovery_source_capture_id,
-            crawl_status="queued",
-            priority_score=priority_score,
-            topic_score=topic_score,
-            uncertainty_score=uncertainty_score,
-            score_breakdown_json=score_breakdown_json,
-            metadata_json={"topic_feature_log": feature_log_json} if feature_log_json is not None else None,
-            selected_count=0,
-            success_count=0,
-            failure_count=0,
-        )
-        db.add(state)
-        return state
-
-    if state.discovered_at is None or (discovered_at is not None and discovered_at < state.discovered_at):
-        state.discovered_at = discovered_at
-    if discovery_depth < state.discovery_depth:
-        state.discovery_depth = discovery_depth
-        state.discovery_source_url_id = discovery_source_url_id
-        state.discovery_source_capture_kind = discovery_source_capture_kind
-        state.discovery_source_capture_id = discovery_source_capture_id
-    if priority_score > (state.priority_score or 0):
-        state.priority_score = priority_score
-    if topic_score > (state.topic_score or 0):
-        state.topic_score = topic_score
-        state.uncertainty_score = uncertainty_score
-        state.score_breakdown_json = score_breakdown_json
-        if feature_log_json is not None:
-            metadata = dict(state.metadata_json or {})
-            metadata["topic_feature_log"] = feature_log_json
-            state.metadata_json = metadata
-    return state
+def is_html_capture(capture_result: object) -> bool:
+    """Processing route is decided by the response content type, not the URL."""
+    content_type = str(getattr(capture_result, "content_type", "") or "").lower()
+    if "html" in content_type:
+        return True
+    return not content_type and bool(getattr(capture_result, "html", None))
 
 
 class BaselineCrawlerScript:
@@ -107,8 +56,7 @@ class BaselineCrawlerScript:
     save_useful_information_only = False
 
     def _discovered_url_ingestor(self) -> DiscoveredUrlIngestor:
-        policy = replace(cached_url_filter_policy(), probe_probability=0.0)
-        return DiscoveredUrlIngestor(policy=policy, ensure_frontier_state_fn=ensure_topic_frontier_state)
+        return DiscoveredUrlIngestor()
 
     def simulate_schema(self, script_id: int) -> dict:
         _ = script_id
@@ -147,7 +95,7 @@ class BaselineCrawlerScript:
         capture_result: CaptureResult,
     ) -> tuple[bytes, str, int]:
         response_bytes = capture_result.raw_bytes or (capture_result.html or capture_result.text_content or "").encode("utf-8")
-        if not self.save_useful_information_only:
+        if not self.save_useful_information_only or not is_html_capture(capture_result):
             return response_bytes, capture_result.content_type or "application/octet-stream", 0
 
         source_text = capture_result.html or capture_result.text_content or response_bytes.decode("utf-8", errors="ignore")
@@ -223,14 +171,24 @@ class BaselineCrawlerScript:
         url: str,
         capture_result: CaptureResult,
         capture_id: int | None,
+        *,
+        page_topic_score: int = 0,
     ) -> list[dict[str, object]]:
         discovered = self._record_discovered_urls(
             ctx,
             capture_id=capture_id,
             source_url=capture_result.final_url or url,
             html=capture_result.html or "",
+            source_page_score=page_topic_score,
         )
-        discovered.extend(self._record_network_discovered_urls(ctx, capture_result, source_capture_id=capture_id))
+        discovered.extend(
+            self._record_network_discovered_urls(
+                ctx,
+                capture_result,
+                source_capture_id=capture_id,
+                source_page_score=page_topic_score,
+            )
+        )
         return discovered
 
     def capture_url(self, script_id: int, url: str, **kwargs) -> dict:
@@ -238,8 +196,21 @@ class BaselineCrawlerScript:
         try:
             ctx = ScriptContext(db=db, script_id=script_id)
             capture_result = self.fetch(url, db=db)
+            is_html = is_html_capture(capture_result)
+            page_topic_score = None
+            if is_html:
+                page_topic_score = score_topic_page(
+                    capture_result.html or capture_result.text_content or "",
+                    self._load_topic_profile_or_none(db),
+                )
             save = self.save_data(ctx, url, capture_result)
-            discovered = self.discover_urls(ctx, url, capture_result, save.capture_id)
+            # Non-HTML responses only store bytes: no parsing, no link
+            # discovery, no topic scoring, no training.
+            discovered = (
+                self.discover_urls(ctx, url, capture_result, save.capture_id, page_topic_score=page_topic_score or 0)
+                if is_html
+                else []
+            )
             ctx.record_trial(
                 capture_kind="get",
                 capture_id=save.capture_id,
@@ -266,7 +237,10 @@ class BaselineCrawlerScript:
                 "capture_id": save.capture_id,
                 "artifact_id": save.artifact_id,
                 "discovered_count": len(discovered),
+                "content_type": capture_result.content_type,
             }
+            if page_topic_score is not None:
+                result["page_topic_score"] = page_topic_score
             escalation = capture_result.metadata.get("escalation") if isinstance(capture_result.metadata, dict) else None
             if escalation:
                 result["escalation"] = escalation
@@ -376,12 +350,19 @@ class BaselineCrawlerScript:
     def _wrap_shell(self, inner_html: str) -> str:
         return f"<html><body>{inner_html}</body></html>"
 
-    def _record_discovered_urls(self, ctx: ScriptContext, *, capture_id: int, source_url: str, html: str) -> list[dict[str, object]]:
+    def _record_discovered_urls(
+        self,
+        ctx: ScriptContext,
+        *,
+        capture_id: int,
+        source_url: str,
+        html: str,
+        source_page_score: int = 0,
+    ) -> list[dict[str, object]]:
         if not html:
             return []
         topic_profile = self._load_topic_profile_or_none(getattr(ctx, "db", None))
         scorer_parameters = self._active_topic_scorer_parameters(getattr(ctx, "db", None))
-        source_page_score = self._source_page_topic_score(getattr(ctx, "db", None), source_url)
         result = self._discovered_url_ingestor().ingest_html_links(
             ctx,
             capture_id=capture_id,
@@ -435,18 +416,16 @@ class BaselineCrawlerScript:
 
     def _source_page_topic_score(self, db, source_url: str) -> int:
         source_url_id = self._url_id_for_original_url(db, source_url)
-        if source_url_id is None:
-            return 0
-        if db is None or not hasattr(db, "query"):
+        if source_url_id is None or db is None or not hasattr(db, "query"):
             return 0
         try:
-            state = db.query(TopicFrontierState).filter(TopicFrontierState.url_id == source_url_id).one_or_none()
+            url_row = db.query(Url).filter(Url.id == source_url_id).one_or_none()
         except Exception:
             return 0
-        if state is None:
+        if url_row is None:
             return 0
         try:
-            return max(0, int(getattr(state, "topic_score", 0) or 0))
+            return max(0, int(getattr(url_row, "topic_score", 0) or 0))
         except (TypeError, ValueError):
             return 0
 
@@ -493,13 +472,21 @@ class BaselineCrawlerScript:
             }
         )
 
-    def _record_network_discovered_urls(self, ctx: ScriptContext, capture_result, *, source_capture_id: int | None = None) -> list[dict[str, object]]:
+    def _record_network_discovered_urls(
+        self,
+        ctx: ScriptContext,
+        capture_result,
+        *,
+        source_capture_id: int | None = None,
+        source_page_score: int = 0,
+    ) -> list[dict[str, object]]:
         metadata = getattr(capture_result, "metadata", None)
         raw_urls = metadata.get("route_discovered_urls", []) if isinstance(metadata, dict) else []
         result = self._discovered_url_ingestor().ingest_network_urls(
             ctx,
             raw_urls=raw_urls,
             source_capture_id=source_capture_id,
+            source_page_score=source_page_score,
         )
         return result.discovered
 

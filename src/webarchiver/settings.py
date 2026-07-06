@@ -46,6 +46,8 @@ class Settings(BaseSettings):
 
     default_workspace_name: str = "default"
     max_link_candidates_per_page: int = 500
+    frontier_model_path: str = "data/frontier-model.waft"
+    frontier_model_save_every_updates: int = Field(default=200, gt=0)
     default_request_timeout_seconds: float = 20.0
     default_playwright_timeout_seconds: float = 30.0
     route_cache_ttl_seconds: float = 5.0

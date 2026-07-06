@@ -1,71 +1,44 @@
 from __future__ import annotations
 
-from types import SimpleNamespace
-
-from webarchiver.db.enums import TopicPageLabel
-from webarchiver.db.models import TopicFrontierState, TopicPageLabelRecord, TopicScorerVersion, Url
 from webarchiver.application.topic_learning import TopicLearningService
+from webarchiver.db.enums import TopicPageLabel
+from webarchiver.db.models import TopicPageLabelRecord, TopicScorerVersion, Url
+from webarchiver.scoring.topic_scorer_versions import DEFAULT_TOPIC_SCORER_PARAMETERS
 
 
-def test_select_topic_active_learning_candidates_uses_frontier_states_and_labels() -> None:
+def test_select_topic_active_learning_candidates_reads_urls_and_labels() -> None:
     active_scorer = TopicScorerVersion(version="topic-link-rule-v1", status="active", scorer_kind="rule_weighted_topic_link")
-    uncertain = _state(1, topic_score=49, uncertainty_score=92)
-    novel = _state(2, topic_score=78, uncertainty_score=35, novelty_score=88)
-    already_labeled = _state(3, topic_score=80, uncertainty_score=90)
+    uncertain = _url(1, "https://example.com/uncertain", topic_score=49, uncertainty=92, score=49)
+    boundary = _url(2, "https://example.com/boundary", topic_score=60, uncertainty=40, score=80)
+    already_labeled = _url(3, "https://example.com/labeled", topic_score=80, uncertainty=90, score=80)
     db = _Db(
         {
             (TopicScorerVersion,): [active_scorer],
-            (TopicFrontierState, Url): [
-                (uncertain, _url(1, "https://example.com/uncertain")),
-                (novel, _url(2, "https://example.com/novel")),
-                (already_labeled, _url(3, "https://example.com/labeled")),
-            ],
+            (Url,): [uncertain, boundary, already_labeled],
             (TopicPageLabelRecord,): [TopicPageLabelRecord(url_id=3, label=TopicPageLabel.STRONG)],
         }
     )
 
     result = TopicLearningService().select_topic_active_learning_candidates(db, limit=2, candidate_pool_limit=10)
 
-    assert result["source"] == "topic_frontier_states_join_urls"
+    assert result["source"] == "urls"
+    assert result["active_scorer_version"] == "topic-link-rule-v1"
     assert result["returned_count"] == 2
-    assert [item["url_id"] for item in result["items"]] == [2, 1]
+    assert [item["url_id"] for item in result["items"]] == [1, 2]
     assert "https://" not in str(result)
-    assert db.queries == [(TopicScorerVersion,), (TopicFrontierState, Url), (TopicPageLabelRecord,)]
+    assert db.queries == [(TopicScorerVersion,), (Url,), (TopicPageLabelRecord,)]
 
 
-def test_build_frontier_learning_profile_delegates_to_frontier_learning_service(monkeypatch) -> None:
-    calls: list[tuple[object, int]] = []
+def test_select_topic_active_learning_candidates_falls_back_to_default_scorer_version() -> None:
+    db = _Db({(TopicScorerVersion,): [], (Url,): [], (TopicPageLabelRecord,): []})
 
-    class _FrontierLearningService:
-        def build_profile(self, db, *, limit: int):
-            calls.append((db, limit))
-            return {"profile": "topic-frontier-learning-profile-v1"}
+    result = TopicLearningService().select_topic_active_learning_candidates(db, limit=2)
 
-    monkeypatch.setattr(
-        "webarchiver.application.topic_learning.TopicFrontierLearningService",
-        _FrontierLearningService,
-    )
-    db = object()
-
-    result = TopicLearningService().build_frontier_learning_profile(db, limit=25)
-
-    assert result == {"profile": "topic-frontier-learning-profile-v1"}
-    assert calls == [(db, 25)]
+    assert result["active_scorer_version"] == DEFAULT_TOPIC_SCORER_PARAMETERS.version
+    assert result["items"] == []
 
 
-def _state(url_id: int, *, topic_score: int, uncertainty_score: int, novelty_score: int = 0) -> TopicFrontierState:
-    return TopicFrontierState(
-        id=url_id,
-        url_id=url_id,
-        crawl_status="queued",
-        priority_score=topic_score,
-        topic_score=topic_score,
-        uncertainty_score=uncertainty_score,
-        score_breakdown_json={"novelty_score": novelty_score},
-    )
-
-
-def _url(url_id: int, original_url: str) -> Url:
+def _url(url_id: int, original_url: str, *, topic_score: int, uncertainty: int, score: int) -> Url:
     return Url(
         id=url_id,
         original_url=original_url,
@@ -74,6 +47,10 @@ def _url(url_id: int, original_url: str) -> Url:
         full_domain_id=1,
         path="/",
         is_deleted=False,
+        state="queued",
+        score=score,
+        topic_score=topic_score,
+        uncertainty=uncertainty,
     )
 
 

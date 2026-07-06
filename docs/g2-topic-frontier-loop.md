@@ -1,79 +1,67 @@
 # G2 - Pillar 2: Topic Frontier Loop
 
-最后更新：2026-05-30
+最后更新：2026-07-05
 
 ## 目的
 
-支柱 2 把 topic profile 的 seed URL 扩展成一个可持续的主题 frontier：脚本发现链接，评分器给链接打 topic score，frontier runner 按当前投影选择下一条 URL 执行。
+支柱 2 把 topic profile 的 seed URL 扩展成一个可持续的主题 frontier：脚本发现链接，评分器给链接打 topic score，frontier runner 按当前投影选择下一条 URL 执行。执行反馈只走一条通道：页面级 topic 评分驱动 FTRL 在线模型。
 
 ## 状态摘要
 
 | 目标态 | 当前已落地 | 未落地 / 仍需验证 |
 |---|---|---|
-| seed → candidate → run-next → attempt 形成可复盘 frontier | seed URL 对象元数据、runtime projection、in-memory queue、frontier attempts audit、topic state 已存在；`tests/integration/test_frontier_local_crawl_smoke.py` 覆盖本机 small crawl fixture | 真实 robots / third-party target 行为仍需继续验证 |
-| 发现、评分、学习不依赖持久执行队列表 | candidate discovery pipeline、topic scorer、pending probe features、FTRL update 已存在；discovery diagnostics 已输出到候选流水线 | scorer activation gate 和分析视图仍可继续产品化 |
-| frontier 是本机循环入口，不承诺分布式 worker | `seed-topic`、`frontier-loop`、`topic-summary` 已提供；integration smoke 与默认单元测试已分离 | 分布式 worker 不在当前产品边界内 |
+| seed → candidate → run-next 形成可持续 frontier | seed URL 对象元数据、runtime projection、in-memory queue + fast lane、urls 单表状态机；`tests/integration/test_frontier_local_crawl_smoke.py` 覆盖本机 small crawl fixture | 真实 third-party target 行为仍需继续验证 |
+| 发现、评分、学习不依赖持久执行队列表 | candidate discovery pipeline（含逐候选 discovery diagnostics 输出）、概率准入、topic link/page scorer、pending training features、FTRL 单文件持久化（WAFT）已落地 | scorer activation gate 和分析视图仍可继续产品化 |
+| frontier 是本机循环入口，不承诺分布式 worker | `seed-topic`、`frontier-loop`、`topic-summary`、`run-topic` 已提供；integration smoke 与默认单元测试已分离 | 分布式 worker 不在当前产品边界内 |
 
 ## 入口
 
 ```bash
-# 1) 按 topic profile 的 seed_urls[].url 重新归档，可选重置 topic frontier 状态和 attempts
-make seed-topic
-# 或: python3 -m webarchiver.main seed-topic --reset
+# 1) 按 topic profile 的 seed_urls[].url 重新归档,可选重置 urls 的 frontier 列
+python3 -m webarchiver.main seed-topic --reset
 
 # 2) 用 FrontierRunner.run_next() 循环展开
-make frontier-loop ITER=25 SECONDS=300
-# 或: python3 -m webarchiver.main frontier-loop \
-#       --max-iterations 25 --max-seconds 300 --progress-every 5
+python3 -m webarchiver.main frontier-loop \
+    --max-iterations 25 --max-seconds 300 --progress-every 5
 
 # 3) 打印 frontier 拓扑 + 主题分数分布
-python3 -m webarchiver.main topic-summary
+python3 -m webarchiver.main topic-summary   # 或 make local-topic-summary
 ```
 
-`seed-topic --reset` 只清空 `topic_frontier_states` 和 `frontier_attempts`，然后逐个调用 `ArchiveService.capture_url`。`urls`、domain rows、captures 和 artifact rows 都保留。
+`seed-topic --reset` 只把 `urls` 的 frontier 列复位（state=queued、score/topic_score/uncertainty 归零、抓取摘要清空），然后逐个调用 `ArchiveService.capture_url`。URL 身份、domain rows、captures 和 artifact rows 都保留。
 
-`frontier-loop` 每轮调用一次 `archive_service.run_next_frontier(db)`：
-
-- 需要时从 `urls`、domain rows 和 `topic_frontier_states` 批量计算 runtime projection，补充进程内 URL id 队列
-- 从进程内队列取 URL id，在当前 DB session 重新解析并重算可执行性
-- 走 `ScriptExecutionService.execute_url` 抓页
-- baseline script 抽链，用 topic profile 打分，并 upsert 到 `topic_frontier_states`
-- 写 `frontier_attempts` 事实和内嵌 decision audit
-
-连续 3 次拿不到候选则提前退出（`stop_reason=queue_exhausted`）。
+`frontier-loop` 每轮调用一次 `archive_service.run_next_frontier(db)`，循环退出时 `save_model()` 把 FTRL 权重落盘一次。连续 3 次拿不到候选则提前退出（`stop_reason=queue_exhausted`）。
 
 ## 当前持久化边界
 
-G2 不再维护持久执行控制表。短期执行选择只存在于当前进程的 URL id 队列和 projection 结果里；队列可从 durable facts 重新填充。
+G2 不维护任何持久执行控制表。执行状态整体收敛进 `urls` 一张表：
 
-保留落盘的是：
+- `state`：`queued`（默认）→ runner 写 `fetched`/`failed`/`pending_human`；操作员可写 `suppressed`/`retired`。`retry`/`revisit` 是投影期从最新抓取摘要推导的状态,不落盘。
+- `score` / `topic_score` / `uncertainty`：准入时写入的 0-100 分数。
+- `content_signature` / `suppression_reason` / 抓取摘要列（last_*、consecutive_failures）。
 
-- URL 身份与最新抓取摘要
-- topic frontier scoring state
-- frontier attempts 和内嵌 decision audit
-- captures、artifacts 和 replay URLKEY index
-- scorer/model state 和 bounded topic feature metadata
+短期执行选择只存在于当前进程的 URL id 堆和 fast lane 里；队列可从 durable facts 重新填充。FTRL 模型是单一内存副本 + 单个 `data/frontier-model.waft` 二进制文件（tmp+os.replace 原子写，每 N 次更新与循环退出时保存;丢了就从零重训,可承受）。
 
-这与 `docs/persistence-principles.md` 的原则一致：只有需要复盘、回放、审核或学习的事实落盘；“下一步该谁跑”这类瞬时协调不落盘。
+这与 `docs/persistence-principles.md` 的原则一致：只有需要复盘、回放、审核或学习的事实落盘；"下一步该谁跑"这类瞬时协调不落盘。
 
 ## 关键路径
 
 ```text
 FrontierRunner.run_next(db)
- ├─ refill_runtime_frontier_queue(db) when the process-local queue is low
- │   ├─ keyset query urls + domains + topic_frontier_states
- │   ├─ apply path heuristics, robots policy and strategy ordering
- │   └─ enqueue executable URL ids in memory
- ├─ pop one URL id and re-resolve RuntimeFrontierItem in the current session
+ ├─ next_runtime_frontier_item(db)
+ │   ├─ fast lane first: pop 上一页刚准入的 URL id(仍走重投影 + is_executable 复查)
+ │   ├─ heap 不足时 keyset query urls + domains,按 strategy 排序补充进程内堆
+ │   └─ pop 一个 URL id,在当前 DB session 重新解析 RuntimeFrontierItem
  ├─ ScriptExecutionService.execute_url(...)
- │   └─ scripts/domain/requests_baseline.py or governed package
- ├─ record/update topic frontier state and URL summary
- ├─ append frontier_attempts row with decision audit
+ │   └─ scripts/domain/requests_baseline.py 或 governed package
+ │       ├─ 响应是 HTML: score_topic_page 打页面分 → 抽链 → 概率准入 → 资产按 源页分-10 入队
+ │       └─ 响应非 HTML: 只存 bytes artifact + capture 行,不解析不训练
+ ├─ record_success/record_failure/record_parked 直接改写 url 行
+ │   └─ train_if_pending: pending 命中且 payload 带 page_topic_score 才训练 FTRL
  └─ upsert replay_urlkey_capture_index for non-trial captures
 ```
 
 ## 已知遗留
 
-- robots.txt 抓取与缓存仍需继续补强；当前 policy evidence 可以表达 missing-body 状态。
-- 候选发现已迁入 `candidate_discovery` pipeline；在线学习目前使用进程内 pending probe features 和轻量 FTRL 更新，模型持久化边界仍需继续收敛。
+- 候选发现在 `candidate_discovery` pipeline 内闭环；训练通道见 `docs/candidate-discovery-learning.md`。
 - `frontier-loop` 是本机循环入口，不是分布式 worker 集群。

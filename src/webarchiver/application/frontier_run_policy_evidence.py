@@ -1,7 +1,6 @@
 from __future__ import annotations
 
 from typing import Any
-from urllib.parse import urlsplit
 
 
 def with_run_policy_evidence(
@@ -10,15 +9,7 @@ def with_run_policy_evidence(
     item: Any,
     strategy: Any,
 ) -> dict[str, object]:
-    split = urlsplit(item.url.original_url)
     enriched = dict(payload)
-    enriched["robots_policy_evidence"] = item.robots_policy_evidence or {
-        "status": "not_evaluated",
-        "target_url": item.url.original_url,
-        "robots_url": f"{split.scheme}://{split.netloc}/robots.txt",
-        "policy": dict(strategy.robots_policy),
-        "missing": ["robots_body_not_available"],
-    }
     enriched["rendering_policy_evidence"] = {
         "status": "selected_for_browser" if item.hints.should_render_hint else "not_selected_for_browser",
         "target_url": item.url.original_url,

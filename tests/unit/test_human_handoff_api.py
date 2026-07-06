@@ -7,7 +7,7 @@ from sqlalchemy.orm import sessionmaker
 
 from webarchiver.capture.escalation import handoff
 from webarchiver.capture.escalation.session import ApexSessionStore
-from webarchiver.db.models import ApexDomain, PendingHumanChallenge, TopicFrontierState, Url
+from webarchiver.db.models import PendingHumanChallenge, Url
 from webarchiver.db.session import Base
 from webarchiver.storage.shared import get_or_create_url
 
@@ -59,11 +59,11 @@ def test_expired_claim_is_reclaimable() -> None:
         db.close(); engine.dispose()
 
 
-def test_submit_solution_merges_cookies_and_requeues_frontier() -> None:
+def test_submit_solution_merges_cookies_and_requeues_url() -> None:
     db, engine = _db()
     try:
         url_row = get_or_create_url(db, "https://example.com/secret")
-        db.add(TopicFrontierState(url_id=url_row.id, crawl_status="pending_human", discovery_depth=0))
+        url_row.state = "pending_human"
         db.flush()
         challenge = handoff.park_challenge(db, url="https://example.com/secret", apex_domain_id=1, challenge_kind="login")
         claimed = handoff.claim_next(db, ttl_seconds=900)
@@ -80,7 +80,7 @@ def test_submit_solution_merges_cookies_and_requeues_frontier() -> None:
         assert [event["event"] for event in audit] == ["parked", "claimed", "submit_cookies"]
         assert audit[-1]["cookie_count"] == 1
         assert "session" not in str(audit)
-        assert db.query(TopicFrontierState).one().crawl_status == "retry"
+        assert db.query(Url).filter(Url.id == url_row.id).one().state == "queued"
         state = ApexSessionStore(db).load(1)
         assert state.auth_state == "logged_in"
         assert {c["name"] for c in state.cookies["cookies"]} == {"session"}
@@ -206,7 +206,7 @@ def test_api_submit_cookies_resumes(monkeypatch) -> None:
     try:
         auth = {"Authorization": "Bearer secret-token"}
         url_row = get_or_create_url(db, "https://example.com/a")
-        db.add(TopicFrontierState(url_id=url_row.id, crawl_status="pending_human", discovery_depth=0))
+        url_row.state = "pending_human"
         handoff.park_challenge(db, url="https://example.com/a", apex_domain_id=1, challenge_kind="cloudflare")
         db.commit()
         claimed = client.get("/api/handoff/next", headers=auth).json()
@@ -217,7 +217,7 @@ def test_api_submit_cookies_resumes(monkeypatch) -> None:
         )
         assert response.status_code == 200
         assert response.json()["resumed"] is True
-        assert db.query(TopicFrontierState).one().crawl_status == "retry"
+        assert db.query(Url).filter(Url.id == url_row.id).one().state == "queued"
     finally:
         db.close(); engine.dispose()
 

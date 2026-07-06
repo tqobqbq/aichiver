@@ -1,13 +1,12 @@
 from __future__ import annotations
 
-from datetime import UTC, datetime
 from unittest.mock import MagicMock
 
 from sqlalchemy import create_engine
 from sqlalchemy.orm import sessionmaker
 
 from webarchiver.application.frontier import FrontierRunner
-from webarchiver.db.models import ApexDomain, FullDomain, TopicFrontierState, Url
+from webarchiver.db.models import ApexDomain, FullDomain, Url
 from webarchiver.db.session import Base
 
 
@@ -17,7 +16,7 @@ def test_paused_apex_is_excluded_from_project_frontier_and_run_next() -> None:
     Session = sessionmaker(bind=engine, future=True)
     db = Session()
     try:
-        apex, state = _insert_frontier_url(db, status="paused")
+        apex = _insert_frontier_url(db, status="paused")
         runner = FrontierRunner(script_execution=MagicMock())
         runner.clear_runtime_frontier_queue()
 
@@ -25,7 +24,6 @@ def test_paused_apex_is_excluded_from_project_frontier_and_run_next() -> None:
         assert runner.run_next(db) is None
 
         apex.status = "active"
-        state.crawl_status = "queued"
         db.commit()
         runner.clear_runtime_frontier_queue()
 
@@ -36,7 +34,7 @@ def test_paused_apex_is_excluded_from_project_frontier_and_run_next() -> None:
         engine.dispose()
 
 
-def _insert_frontier_url(db, *, status: str) -> tuple[ApexDomain, TopicFrontierState]:
+def _insert_frontier_url(db, *, status: str) -> ApexDomain:
     apex = ApexDomain(apex_hostname="example.com", status=status, route_script_id=0)
     db.add(apex)
     db.flush()
@@ -50,18 +48,11 @@ def _insert_frontier_url(db, *, status: str) -> tuple[ApexDomain, TopicFrontierS
         path="/article",
         original_url="https://example.com/article",
         consecutive_failures=0,
+        state="queued",
+        score=80,
+        topic_score=90,
+        uncertainty=10,
     )
     db.add(url)
-    db.flush()
-    state = TopicFrontierState(
-        url_id=url.id,
-        discovered_at=datetime(2026, 6, 2, tzinfo=UTC),
-        crawl_status="queued",
-        priority_score=80,
-        topic_score=90,
-        uncertainty_score=10,
-        score_breakdown_json={"topic": 90},
-    )
-    db.add(state)
     db.commit()
-    return apex, state
+    return apex

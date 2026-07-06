@@ -7,7 +7,7 @@ from webarchiver.application.capture_replay_interpretation import (
     normalize_content_type_header,
 )
 from webarchiver.application.capture_revisit_profile import capture_revisit_candidate_profile
-from webarchiver.db.models import Artifact, ContentTypeCode, GetCapture, PostCapture, TopicFrontierState, Url
+from webarchiver.db.models import Artifact, ContentTypeCode, GetCapture, PostCapture, Url
 from webarchiver.replay.memento import memento_descriptor_for_capture
 
 MANIFEST_VERSION = "2026-05-11.1"
@@ -65,7 +65,7 @@ def build_capture_manifest(db: Session, *, capture_kind: str, capture_id: int) -
     request_content_type = _lookup_content_type_name(db, capture_payload.get("request_content_type_code"))
     if request_content_type is not None:
         capture_payload["request_content_type"] = request_content_type
-    topic_relevance = _topic_relevance_metadata(db, capture.url_id)
+    topic_relevance = _topic_relevance_metadata(url)
     if topic_relevance is not None:
         capture_payload["topic_relevance"] = topic_relevance
     render_url = f"/api/captures/{capture_kind}/{capture.id}/render"
@@ -145,29 +145,14 @@ def _url_row(db: Session, url_id: int) -> object | None:
     return db.query(Url).filter(Url.id == url_id, Url.is_deleted.is_(False)).one_or_none()
 
 
-def _topic_frontier_state_row(db: Session, url_id: int) -> object | None:
-    try:
-        return db.query(TopicFrontierState).filter(TopicFrontierState.url_id == url_id).one_or_none()
-    except (StopIteration, AssertionError):
+def _topic_relevance_metadata(url: object | None) -> dict[str, object] | None:
+    if url is None or not hasattr(url, "topic_score"):
         return None
-
-
-def _topic_relevance_metadata(db: Session, url_id: int) -> dict[str, object] | None:
-    frontier_state = _topic_frontier_state_row(db, url_id)
-    if frontier_state is None:
-        return None
-    if not hasattr(frontier_state, "topic_score"):
-        return None
-    score_breakdown = getattr(frontier_state, "score_breakdown_json", None) or {}
-    scorer_version = score_breakdown.get("scorer_version") if isinstance(score_breakdown, dict) else None
-    source = score_breakdown.get("source") if isinstance(score_breakdown, dict) else None
     return {
-        "topic_score": getattr(frontier_state, "topic_score", 0),
-        "uncertainty_score": getattr(frontier_state, "uncertainty_score", 100),
-        "priority_score": getattr(frontier_state, "priority_score", 0),
-        "scorer_version": scorer_version,
-        "source": source or "topic_frontier_state",
-        "score_breakdown": score_breakdown,
+        "topic_score": getattr(url, "topic_score", 0),
+        "uncertainty_score": getattr(url, "uncertainty", 100),
+        "priority_score": getattr(url, "score", 0),
+        "source": "urls",
     }
 
 

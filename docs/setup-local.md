@@ -168,6 +168,5 @@ make ai-smoke    # 真实调一次，确认 token & quota 都可用
   并在 run `5` 中以 `all_trials_succeeded` 被 accepted。生成的 `.py` 是运行产物，不作为源码入库。
 - `make replay-capture ID=62 OUTPUT=.artifacts/full-run-capture-62.html` 已验证保存后的
   capture 可回放渲染。
-- `scheduler.robots.fetch_robots_txt()` 已提供可注入的 robots.txt 获取 helper；
-  frontier 当前仍优先使用 `ApexDomain.notes_json["robots_txt_body"]` 中已缓存的 body
-  做 allow/disallow、crawl-delay 和 request-rate 判断。
+- robots.txt 处理已整体删除（2026-07 fast-feedback 重构的知情取舍）；准入侧的安全
+  边界由 URL 硬门（本地地址/凭据/控制字符等）和 apex 状态门承担。

@@ -6,14 +6,17 @@ from unittest.mock import MagicMock, patch
 from webarchiver.api.routes_executions import frontier_trace, recent_executions
 
 
-def _projected_item(*, frontier_id: int, status: str, attempt_count: int, reason_tags: tuple[str, ...]):
+def _projected_item(*, frontier_id: int, status: str, state: str, consecutive_failures: int, reason_tags: tuple[str, ...]):
     return SimpleNamespace(
         frontier_id=frontier_id,
-        url=SimpleNamespace(id=frontier_id, last_capture_id=None),
+        url=SimpleNamespace(
+            id=frontier_id,
+            state=state,
+            last_capture_id=None,
+            consecutive_failures=consecutive_failures,
+        ),
         hints=SimpleNamespace(reason_tags=reason_tags),
         status=status,
-        next_eligible_at=None,
-        attempt_count=attempt_count,
     )
 
 
@@ -26,7 +29,8 @@ def test_frontier_trace_returns_runtime_projection_items() -> None:
     projected = _projected_item(
         frontier_id=12,
         status="retry",
-        attempt_count=2,
+        state="failed",
+        consecutive_failures=2,
         reason_tags=("content", "retry-candidate"),
     )
 
@@ -41,10 +45,10 @@ def test_frontier_trace_returns_runtime_projection_items() -> None:
             {
                 "id": 12,
                 "url_id": 12,
-                "source_capture_kind": None,
-                "source_capture_id": None,
                 "status": "retry",
-                "attempt_count": 2,
+                "state": "failed",
+                "last_capture_id": None,
+                "consecutive_failures": 2,
                 "reason": "content,retry-candidate",
             }
         ]

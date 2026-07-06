@@ -107,7 +107,7 @@ def build_parser() -> argparse.ArgumentParser:
     seed_topic_parser.add_argument(
         "--reset",
         action="store_true",
-        help="Truncate topic_frontier_states and frontier_attempts before seeding",
+        help="Reset urls frontier columns (state/scores) before seeding",
     )
     frontier_loop_parser = subparsers.add_parser(
         "frontier-loop",
@@ -160,12 +160,12 @@ def build_parser() -> argparse.ArgumentParser:
     run_topic_parser.add_argument(
         "--reset",
         action="store_true",
-        help="Wipe topic_frontier_states / frontier_attempts before seeding",
+        help="Reset urls frontier columns (state/scores) before seeding",
     )
     run_topic_parser.add_argument(
         "--no-seed",
         action="store_true",
-        help="Skip the seed-topic phase (assume topic_frontier_states already populated)",
+        help="Skip the seed-topic phase (assume urls already seeded)",
     )
     run_topic_parser.add_argument(
         "--no-extractor",

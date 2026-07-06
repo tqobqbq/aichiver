@@ -1,65 +1,15 @@
 from __future__ import annotations
 
 from collections.abc import Callable
-from dataclasses import dataclass
-from datetime import datetime, timedelta
 from typing import Any, cast
 
 from webarchiver.scheduler.path_heuristics import LatestUrlState, PathHeuristicHints
 
 _UNCHANGED = object()
 
-
-@dataclass(frozen=True, slots=True)
-class DomainAttemptInfo:
-    count_in_quota_window: int = 0
-    oldest_in_quota_window: datetime | None = None
-    latest_in_quota_window: datetime | None = None
-    attempted_at: tuple[datetime, ...] = ()
-
-
-def recent_domain_attempt_info(
-    rows: list[Any],
-    *,
-    now: datetime,
-    domain_quota_window: timedelta,
-) -> dict[int, DomainAttemptInfo]:
-    count_by_domain: dict[int, int] = {}
-    oldest_by_domain: dict[int, datetime] = {}
-    latest_by_domain: dict[int, datetime] = {}
-    attempts_by_domain: dict[int, list[datetime]] = {}
-    for row in rows:
-        url_row = row.url
-        apex_domain = row.apex_domain
-        if url_row.last_attempted_at is None:
-            continue
-        attempts_by_domain.setdefault(apex_domain.id, []).append(url_row.last_attempted_at)
-        if now - url_row.last_attempted_at > domain_quota_window:
-            continue
-        count_by_domain[apex_domain.id] = count_by_domain.get(apex_domain.id, 0) + 1
-        oldest = oldest_by_domain.get(apex_domain.id)
-        if oldest is None or url_row.last_attempted_at < oldest:
-            oldest_by_domain[apex_domain.id] = url_row.last_attempted_at
-        latest = latest_by_domain.get(apex_domain.id)
-        if latest is None or url_row.last_attempted_at > latest:
-            latest_by_domain[apex_domain.id] = url_row.last_attempted_at
-    return {
-        apex_domain_id: DomainAttemptInfo(
-            count_in_quota_window=count_by_domain.get(apex_domain_id, 0),
-            oldest_in_quota_window=oldest_by_domain.get(apex_domain_id),
-            latest_in_quota_window=latest_by_domain.get(apex_domain_id),
-            attempted_at=tuple(sorted(attempts, reverse=True)),
-        )
-        for apex_domain_id, attempts in attempts_by_domain.items()
-    }
-
-
-def domain_is_over_quota(
-    *,
-    recent_domain_attempt_count: int,
-    domain_quota_limit: int,
-) -> bool:
-    return recent_domain_attempt_count >= domain_quota_limit
+# urls.state values that operators (or the runner) set explicitly; everything
+# else (queued/retry/revisit/blocked/suppressed) is derived at projection time.
+OVERRIDE_URL_STATES = ("pending_human", "suppressed", "retired")
 
 
 def domain_policy_suppression(apex_domain: Any) -> str | None:
@@ -71,56 +21,12 @@ def domain_policy_suppression(apex_domain: Any) -> str | None:
     return None
 
 
-def hard_suppression(
-    *,
-    domain_policy_suppression: str | None,
-    over_quota: bool,
-) -> str | None:
-    return domain_policy_suppression or ("domain-quota-window" if over_quota else None)
-
-
-def persisted_suppression(
-    *,
-    frontier_state: Any | None,
-    focus_suppression: str | None,
-) -> str | None:
-    if frontier_state is None:
-        return focus_suppression
-    return focus_suppression or frontier_state.suppression_reason
-
-
-def topic_breakdown_with_branch_yield(
-    frontier_state: Any | None,
-    *,
-    branch_yield_adjustment: int,
-) -> dict[str, int] | None:
-    topic_breakdown = dict(frontier_state.score_breakdown_json or {}) if frontier_state is not None else None
-    if branch_yield_adjustment != 0:
-        if topic_breakdown is None:
-            topic_breakdown = {}
-        topic_breakdown["branch_yield_adjustment"] = branch_yield_adjustment
-    return topic_breakdown
-
-
-def final_projected_status(
-    *,
-    base_status: str,
-    frontier_state: Any | None,
-    hard_suppression: str | None,
-    hints: PathHeuristicHints,
-    frontier_wait_until: datetime | None,
-    robots_next_eligible: object | None,
-) -> str:
-    status = base_status
-    if frontier_state is not None and hard_suppression is None and hints.suppression_hint is None:
-        status = frontier_state.crawl_status
-    if (
-        (frontier_wait_until is not None or robots_next_eligible is not None)
-        and hard_suppression is None
-        and hints.suppression_hint is None
-    ):
-        return "blocked"
-    return status
+def final_projected_status(*, base_status: str, url_state: str, hints: PathHeuristicHints) -> str:
+    if hints.suppression_hint is not None:
+        return base_status
+    if url_state in OVERRIDE_URL_STATES:
+        return url_state
+    return base_status
 
 
 def projection_sort_key(
@@ -132,7 +38,7 @@ def projection_sort_key(
     for factor in ranking_factors:
         if factor in {"domain_eligibility", "suppression"}:
             continue
-        factor_keys.append(-ranking_factor_value(item, factor, ranking_factors))
+        factor_keys.append(-ranking_factor_value(item, factor))
     return (
         0 if item.eligible_by_domain else 1,
         0 if item.hints.suppression_hint is None else 1,
@@ -141,20 +47,9 @@ def projection_sort_key(
     )
 
 
-def ranking_factor_value(
-    item: Any,
-    factor: str,
-    ranking_factors: tuple[str, ...],
-) -> int:
+def ranking_factor_value(item: Any, factor: str) -> int:
     if factor == "topic_score":
-        score = item.topic_hit_score
-        if "branch_yield_adjustment" in ranking_factors:
-            score += item.branch_yield_adjustment
-        return score
-    if factor == "branch_yield_adjustment":
-        if "topic_score" in ranking_factors:
-            return 0
-        return item.branch_yield_adjustment
+        return item.topic_hit_score
     if factor == "uncertainty":
         return item.topic_uncertainty_score
     if factor == "path_priority":
@@ -162,23 +57,6 @@ def ranking_factor_value(
     if factor == "render_hint":
         return int(item.hints.should_render_hint)
     return 0
-
-
-def focus_policy_suppression(
-    *,
-    frontier_state: Any | None,
-    source_frontier_state: Any | None,
-    focus_policy: dict[str, object],
-) -> str | None:
-    if frontier_state is None or source_frontier_state is None:
-        return None
-    if focus_policy.get("mode") != "hard-focus":
-        return None
-    if focus_policy.get("irrelevant_page_outlink_policy") != "discard":
-        return None
-    if source_frontier_state.topic_score <= 0:
-        return "hard-focus-source-irrelevant"
-    return None
 
 
 def apply_rendering_policy(
@@ -236,8 +114,6 @@ def projected_status(
     is_retry_candidate: Callable[[LatestUrlState], bool],
     is_revisit_candidate: Callable[[LatestUrlState], bool],
 ) -> str:
-    if hints.suppression_hint == "domain-quota-window":
-        return "blocked"
     if hints.suppression_hint is not None:
         return "suppressed"
     if not eligible_by_domain:

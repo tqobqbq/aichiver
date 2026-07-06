@@ -26,16 +26,15 @@ class UrlFilterPolicy:
     query_trap_total_value_threshold: int
     query_trap_repeated_value_threshold: int
     max_repeated_path_segment: int
-    accepted_per_page_limit: int
-    probe_probability: float
-    probe_candidate_pool_limit: int
-    probe_rejected_pool_limit: int
-    probe_hard_rejected_pool_limit: int
-    hard_rejected_weight_multiplier: float
-    soft_rejected_weight_multiplier: float
-    max_pending_probe_features: int
-    max_pending_per_domain: int
-    pending_ttl_seconds: int
+    admit_threshold: int
+    admit_floor: int
+    probabilistic_admit_per_page: int
+    page_admit_safety_limit: int
+    asset_cost_penalty: int
+    fast_feedback_probability: float
+    max_pending_training_features: int
+    pending_training_per_domain: int
+    pending_training_ttl_seconds: int
 
 
 def load_url_filter_policy(path: str | Path | None = None) -> UrlFilterPolicy:
@@ -49,8 +48,10 @@ def cached_url_filter_policy(path: str | None = None) -> UrlFilterPolicy:
 
 
 def policy_from_json(payload: dict[str, Any]) -> UrlFilterPolicy:
+    admit_threshold = _positive_int(payload, "admit_threshold", 60)
+    admit_floor = _positive_int(payload, "admit_floor", 20)
     return UrlFilterPolicy(
-        version=_str(payload, "version", "url-hard-filter-policy-v1"),
+        version=_str(payload, "version", "url-filter-policy-v2"),
         allowed_schemes=frozenset(_str_list(payload, "allowed_schemes", ["http", "https"])),
         asset_suffixes=tuple(_lower_list(payload, "asset_suffixes")),
         auth_path_tokens=tuple(_lower_list(payload, "auth_path_tokens")),
@@ -64,16 +65,15 @@ def policy_from_json(payload: dict[str, Any]) -> UrlFilterPolicy:
         query_trap_total_value_threshold=_positive_int(payload, "query_trap_total_value_threshold", 8),
         query_trap_repeated_value_threshold=_positive_int(payload, "query_trap_repeated_value_threshold", 4),
         max_repeated_path_segment=_positive_int(payload, "max_repeated_path_segment", 3),
-        accepted_per_page_limit=_positive_int(payload, "accepted_per_page_limit", 100),
-        probe_probability=_probability(payload, "probe_probability", 0.9),
-        probe_candidate_pool_limit=_positive_int(payload, "probe_candidate_pool_limit", 500),
-        probe_rejected_pool_limit=_positive_int(payload, "probe_rejected_pool_limit", 100),
-        probe_hard_rejected_pool_limit=_positive_int(payload, "probe_hard_rejected_pool_limit", 25),
-        hard_rejected_weight_multiplier=_nonnegative_float(payload, "hard_rejected_weight_multiplier", 0.01),
-        soft_rejected_weight_multiplier=_nonnegative_float(payload, "soft_rejected_weight_multiplier", 0.1),
-        max_pending_probe_features=_positive_int(payload, "max_pending_probe_features", 10_000),
-        max_pending_per_domain=_positive_int(payload, "max_pending_per_domain", 100),
-        pending_ttl_seconds=_positive_int(payload, "pending_ttl_seconds", 3600),
+        admit_threshold=admit_threshold,
+        admit_floor=min(admit_floor, admit_threshold - 1),
+        probabilistic_admit_per_page=_nonnegative_int(payload, "probabilistic_admit_per_page", 2),
+        page_admit_safety_limit=_positive_int(payload, "page_admit_safety_limit", 300),
+        asset_cost_penalty=_nonnegative_int(payload, "asset_cost_penalty", 10),
+        fast_feedback_probability=_probability(payload, "fast_feedback_probability", 0.9),
+        max_pending_training_features=_positive_int(payload, "max_pending_training_features", 1024),
+        pending_training_per_domain=_positive_int(payload, "pending_training_per_domain", 16),
+        pending_training_ttl_seconds=_positive_int(payload, "pending_training_ttl_seconds", 300),
     )
 
 
@@ -94,6 +94,11 @@ def _lower_list(payload: dict[str, Any], key: str) -> list[str]:
 
 
 def _positive_int(payload: dict[str, Any], key: str, fallback: int) -> int:
+    parsed = _nonnegative_int(payload, key, fallback)
+    return parsed if parsed > 0 else fallback
+
+
+def _nonnegative_int(payload: dict[str, Any], key: str, fallback: int) -> int:
     value = payload.get(key)
     if isinstance(value, bool):
         return fallback
@@ -101,14 +106,10 @@ def _positive_int(payload: dict[str, Any], key: str, fallback: int) -> int:
         parsed = int(value)
     except (TypeError, ValueError):
         return fallback
-    return parsed if parsed > 0 else fallback
+    return parsed if parsed >= 0 else fallback
 
 
 def _probability(payload: dict[str, Any], key: str, fallback: float) -> float:
-    return max(0.0, min(1.0, _nonnegative_float(payload, key, fallback)))
-
-
-def _nonnegative_float(payload: dict[str, Any], key: str, fallback: float) -> float:
     value = payload.get(key)
     if isinstance(value, bool):
         return fallback
@@ -116,4 +117,4 @@ def _nonnegative_float(payload: dict[str, Any], key: str, fallback: float) -> fl
         parsed = float(value)
     except (TypeError, ValueError):
         return fallback
-    return parsed if parsed >= 0.0 else fallback
+    return max(0.0, min(1.0, parsed))

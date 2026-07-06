@@ -22,8 +22,6 @@
 | GET | /api/executions/recent | executions | stable | recent_executions |
 | GET | /api/executions/trace/{capture_kind}/{capture_id} | executions | stable | execution_trace |
 | GET | /api/frontier | frontier | stable | list_frontier |
-| GET | /api/frontier/attempt-decision-evidence | frontier | stable | frontier_attempt_decision_evidence |
-| GET | /api/frontier/attempts | frontier | stable | frontier_attempts |
 | GET | /api/frontier/next-decision | frontier | stable | next_frontier_decision |
 | GET | /api/frontier/page | frontier | stable | frontier_page |
 | POST | /api/frontier/run-next | frontier | stable | run_next_frontier |
@@ -42,6 +40,7 @@
 | GET | /api/handoff/pending | handoff | stable | pending |
 | POST | /api/handoff/{challenge_id}/cookies | handoff | stable | submit_cookies |
 | GET | /api/overview | overview | stable | system_overview |
+| GET | /api/overview/operator | overview | stable | operator_dashboard |
 | GET | /api/plugin/status | plugin | experimental | plugin_status |
 | GET | /api/readiness | readiness | operator | get_readiness |
 | GET | /api/readiness/site-ai-agent | readiness | operator | get_site_ai_agent_preflight |

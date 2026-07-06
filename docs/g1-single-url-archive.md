@@ -82,7 +82,7 @@ ArchiveService.capture_url(db, url)        (application/archive_service.py:87)
       ├─ 写 urls / apex_domains / full_domains
       ├─ 写 artifacts (payload 落到本地 packfile artifact storage)
       ├─ 写 get_captures (含 final_url, http_status, content_type_code)
-      ├─ 抽链入 topic_frontier_states / discovered_observations
+      ├─ 抽链经概率准入直接写 urls 行（分数落列，无独立 frontier 表）
       └─ upsert_replay_urlkey_capture_index
 ```
 

@@ -5,7 +5,8 @@ WebArchiver keeps PostgreSQL as the system record source, but it does not turn e
 ## What Stays Durable
 
 - Archived URL identity and capture evidence: `urls`, domain rows, artifact rows, captures, and route package trial records.
-- Compact topic state: `topic_frontier_states`, `frontier_attempts`, topic labels, current term candidate decisions, scorer versions, and in-memory candidate/probe learning state.
+- Compact topic state: frontier state lives directly on `urls` (state, score, topic_score, uncertainty, content signature, latest fetch summary), plus topic labels, current term candidate decisions, and scorer versions.
+- Online-model weights: a single binary WAFT file on disk (`frontier_model_path`), written atomically by the single frontier-loop writer; losing it means retraining from zero, which is acceptable.
 - AI-generated script facts: registered script rows, script trial results, capture facts, route-package governance, and artifacts. Generation summaries are immediate response data, not a separate persistence family.
 - Replay lookup: `replay_urlkey_capture_index`, because Memento/Wayback-style URL key plus timestamp lookup needs a stable disk index.
 - Codebooks: `scheme_codes`, `request_method_codes`, and `content_type_codes`. These are shared canonical vocabularies and must survive process restarts. A table is acceptable; another disk-backed representation would also be acceptable if it remains explicit and queryable.
@@ -15,22 +16,21 @@ WebArchiver keeps PostgreSQL as the system record source, but it does not turn e
 - Network response reuse between requests or workers. A needed resource can be requested again; response bodies are not parked in a short-lived reuse table.
 - Body/content search documents. Search remains metadata-only unless a future product requirement explicitly changes that.
 - Payload digest lookup beyond artifact identity and replay needs. Digest values can live on the artifact/capture facts that already own the payload.
-- Frontier execution queues or coordination rows. `FrontierRunner` may keep a process-local queue of URL ids, filled from runtime projection/keyset batches, but that queue is never a table. Before execution, the URL id is reloaded into the current DB session and eligibility is recalculated; the durable fact is only the resulting `frontier_attempts` row.
-- Frontier crawl jobs, durable strategy-version rows, and scheduler control sessions. A crawl run is the live process consuming the runtime queue; the persistent execution fact is `frontier_attempts`, with compact decision audit in `result_json`. The active frontier strategy is code/configured runtime policy, not a database table.
-- Separate frontier attempt selection columns. Priority, topic score, uncertainty, status, and reason are part of the bounded decision audit payload; duplicating them into first-class columns makes the table wider without adding a new durable fact.
+- Frontier execution queues or coordination rows. `FrontierRunner` may keep a process-local queue of URL ids (plus a fast-feedback lane), filled from runtime projection/keyset batches, but that queue is never a table. Before execution, the URL id is reloaded into the current DB session and eligibility is recalculated; the durable outcome is the updated `urls` row and the capture facts it points to.
+- Frontier attempt/decision-audit tables. Execution history is the capture rows plus process logs; per-run selection evidence is immediate response data, not a persistence family. The active frontier strategy is code/configured runtime policy, not a database table.
 - Host or domain short-term control rows. Any per-run pacing, delay, fairness, limit, or wait state belongs in process memory and can be rebuilt from current rows and recent attempts.
 - AI generation logs, generated crawler registries, and generated payload stores. The generated workflow returns profile, generation, evaluation, repair, and registration evidence directly; durable follow-up uses script rows, trial/capture facts, route-package governance, and artifacts.
 - Route package trial parking rows. Trial capacity blocks are immediate runtime outcomes, not a separate persistent URL parking state.
 - Route package trial limits or promotion policy switches. Trial URL limits are process-local service policy; promotion currently has one explicit path: accepted trial schema promoted as a whole. The database records the resulting trial facts, not the runtime limit or a configurable policy placeholder.
 - Crawl proxy registries. A proxy URL is a one-off runtime input for a capture/frontier action; credentials and connection routing are not durable archive facts.
 - Topic term approval history rows. The current term decision lives on `topic_term_candidates.status`; reviewer/time context is compact metadata on the candidate, not a separate append-only table.
-- Topic learning event rows. Decision evidence belongs on the fact that produced it: `frontier_attempts.result_json.frontier_decision_audit`, topic label evidence, topic state metadata, or scorer-version evaluation metadata. Training is an immediate operation that creates a durable `topic_scorer_versions` row; there is no separate event/run table unless a future requirement needs resumable offline training.
+- Topic learning event rows. Decision evidence belongs on the fact that produced it: topic label evidence or scorer-version evaluation metadata. Training is an immediate operation that creates a durable `topic_scorer_versions` row (rule scorer) or an in-place FTRL update persisted to the single model file; there is no separate event/run table unless a future requirement needs resumable offline training.
 
 ## Design Rule
 
 Before adding a table, ask whether the data is a durable fact a human or replay path must inspect later. If the answer is only “it helps this worker coordinate the next action,” keep it in memory, recompute it, or derive it from existing durable facts.
 
-For scheduler internals, prefer the tightest process-local structure that works: queues, short-term pacing, delays, priority windows, and fairness counters may exist in memory, but they must be rebuildable from `urls`, domain rows, `topic_frontier_states`, and recent attempts. Do not add compatibility tables, fake rows, or migration-era facades for removed scheduler concepts.
+For scheduler internals, prefer the tightest process-local structure that works: queues, short-term pacing, delays, priority windows, and fairness counters may exist in memory, but they must be rebuildable from `urls` and domain rows. Do not add compatibility tables, fake rows, or migration-era facades for removed scheduler concepts.
 
 For AI generation, do not preserve a deleted persistence concept as an ORM-like dataclass, empty service, or placeholder API. If a generated-script flow needs reviewable state, attach it to the real durable object: script registration, script trials, captures, route packages, or artifacts.
 

@@ -38,14 +38,14 @@ WebArchiver 维持两类明显不同的代码边界：
 
 ## 主线二：主题 frontier 调度
 
-`FrontierRunner.run_next()` 消费进程内 URL id 队列；队列从 `urls`、域名行和 `topic_frontier_states` 的 runtime projection/keyset batches 补充。执行前会在当前 DB session 重新解析 URL id 并重算可执行性，随后调用脚本执行，再把事实写回 `frontier_attempts` 和相关 URL/topic counters。调度选择、等待、分组和公平性是进程内计算，不再物化为执行控制表。
+`FrontierRunner.run_next()` 消费进程内 URL id 队列；队列从 `urls` 和域名行的 runtime projection/keyset batches 补充，fast-feedback lane 里刚准入的 URL 优先。执行前会在当前 DB session 重新解析 URL id 并重算可执行性，随后调用脚本执行，再把结果直接写回 `urls` 行（state、抓取摘要、content signature）。调度选择、等待、分组和公平性是进程内计算，不再物化为执行控制表。
 
 调度审计与学习的当前语义：
 
-- **决策审计**：每次 run-next 的 bounded candidate snapshot 内嵌在 `frontier_attempts.result_json.frontier_decision_audit`，用于复盘为什么选择某个 URL。
-- **运行队列**：`runtime_frontier_queue` 是进程本地内存结构，只保存 URL id、keyset 游标和 inflight id；多进程之间不复用，不承诺跨 worker 去重。
-- **状态边界**：`topic_frontier_states` 只保存 topic score、uncertainty、crawl status、发现来源、计数和 compact metadata；下一次可执行性由运行时投影重新计算。
-- **执行事实**：`frontier_attempts` 是一次选择和执行的事实记录；成功 capture 会同步更新 URL 摘要，并为非 trial capture 写入 `replay_urlkey_capture_index`。
+- **运行队列**：`runtime_frontier_queue` 是进程本地内存结构，只保存 URL id、keyset 游标、inflight id 和 fast lane；多进程之间不复用，不承诺跨 worker 去重。
+- **状态边界**：`urls` 是唯一 frontier 持久化表——身份四元组之外只保存 `state`、`score`、`topic_score`、`uncertainty`、`content_signature`、`suppression_reason` 和最新抓取摘要；`retry`/`revisit` 等派生状态由运行时投影重新计算。
+- **执行事实**：执行历史只有日志与 capture 行；成功 capture 会同步更新 URL 摘要，并为非 trial capture 写入 `replay_urlkey_capture_index`。
+- **在线学习**：每页至多一条 fast-feedback URL 进入进程内 pending cache；抓取回来确实是 HTML 时按页面主题分训练 FTRL，模型持久化为单个 WAFT 权重文件。
 - **观测边界**：后台维护只做进程内 runtime queue refill，不维护内部持久队列、AI 生成脚本调度扫描或内部告警状态机。
 
 ## 主线三：AI 站点爬虫生成

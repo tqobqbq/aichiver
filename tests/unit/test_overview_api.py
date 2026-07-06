@@ -34,10 +34,9 @@ def test_system_overview_uses_runtime_frontier_projection_counts_and_recent_item
     )
     projected = SimpleNamespace(
         frontier_id=12,
-        url=SimpleNamespace(id=12),
+        url=SimpleNamespace(id=12, state="queued", consecutive_failures=0),
         hints=SimpleNamespace(reason_tags=("content", "new-candidate")),
         status="queued",
-        attempt_count=0,
     )
 
     counts = {
@@ -112,7 +111,8 @@ def test_system_overview_uses_runtime_frontier_projection_counts_and_recent_item
                     "id": 12,
                     "url_id": 12,
                     "status": "queued",
-                    "attempt_count": 0,
+                    "state": "queued",
+                    "consecutive_failures": 0,
                     "reason": "content,new-candidate",
                 }
             ],
@@ -271,21 +271,10 @@ def test_system_overview_includes_script_status_summary() -> None:
 
 def test_operator_dashboard_summarizes_operator_surfaces() -> None:
     projected = SimpleNamespace(
-        url=SimpleNamespace(id=31),
+        url=SimpleNamespace(id=31, state="queued", consecutive_failures=0),
         hints=SimpleNamespace(priority_hint=88, reason_tags=("topic",), suppression_hint=None),
         status="queued",
         eligible_by_domain=True,
-        next_eligible_at=None,
-        attempt_count=0,
-    )
-    attempt = SimpleNamespace(
-        id=4,
-        url_id=31,
-        status="captured",
-        error_kind=None,
-        started_at=None,
-        finished_at=None,
-        result_json={"capture_kind": "get", "capture_id": 9},
     )
     package = SimpleNamespace(
         id=6,
@@ -323,7 +312,6 @@ def test_operator_dashboard_summarizes_operator_surfaces() -> None:
     db = MagicMock()
     db.query.side_effect = lambda model: QueryStub(
         {
-            "FrontierAttempt": [attempt],
             "SiteAiPackage": [package],
             "PendingHumanChallenge": [handoff],
         }.get(model.__name__, [])
@@ -418,18 +406,8 @@ def test_operator_dashboard_summarizes_operator_surfaces() -> None:
     assert runtime_items["Proxy pool"]["secondary"] == "0 available / 0 enabled / 0 total / proxy_pool_disabled"
     assert runtime_items["Credential encryption"]["secondary"] == "0 stored / no_credentials_stored"
     assert result["frontier"]["queue"]["eligible"] == 1
-    assert result["frontier"]["latest_attempts"] == [
-        {
-            "id": 4,
-            "url_id": 31,
-            "status": "captured",
-            "error_kind": None,
-            "started_at": None,
-            "finished_at": None,
-            "capture_kind": "get",
-            "capture_id": 9,
-        }
-    ]
+    assert result["frontier"]["queue"]["items"][0]["consecutive_failures"] == 0
+    assert result["frontier"]["runtime_queue"] == {"queue_size": 1, "durable": False}
     assert result["site_ai"]["status_counts"] == {"candidate": 1}
     assert result["handoff"]["pending_count"] == 1
     assert result["handoff"]["status_counts"] == {"pending": 1}

@@ -66,7 +66,8 @@ def test_app_routes_expose_current_frontier_surface() -> None:
     assert "/api/frontier/runtime-queue" in paths
     assert "/api/frontier/run-next" in paths
     assert "/api/frontier/seen-filter-key" in paths
-    assert "/api/frontier/attempt-decision-evidence" in paths
+    assert "/api/frontier/next-decision" in paths
+    assert "/api/frontier/{frontier_id}/suppress" in paths
 
 
 def test_app_routes_keep_frontier_runtime_surface_small() -> None:
@@ -74,4 +75,6 @@ def test_app_routes_keep_frontier_runtime_surface_small() -> None:
     joined = "\n".join(paths)
 
     assert "/api/frontier/worker-tick" not in paths
+    assert "/api/frontier/attempt-decision-evidence" not in paths
+    assert "/api/frontier/attempts" not in joined
     assert "/api/generated-scripts/automation-requests" not in joined

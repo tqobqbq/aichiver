@@ -3,6 +3,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 
 from webarchiver.scoring.link_features import LinkFeatures
+from webarchiver.scoring.scale import clamp_score
 from webarchiver.scoring.topic_terms import any_term_matches
 from webarchiver.scoring.topic_profile import TopicProfile
 
@@ -78,8 +79,8 @@ def score_topic_link_with_parameters(
     if features.looks_like_trap:
         breakdown["trap_penalty"] = _weight(parameters, "trap_penalty")
 
-    hit_score = max(0, sum(breakdown.values()))
-    uncertainty_score = max(0, 100 - min(max(hit_score, 0), 100))
+    hit_score = clamp_score(sum(breakdown.values()))
+    uncertainty_score = 100 - hit_score
     return TopicLinkScore(
         hit_score=hit_score,
         uncertainty_score=uncertainty_score,

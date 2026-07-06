@@ -159,18 +159,17 @@ route package trial 写入通过隔离 trial schema 承载；晋升后的脚本�
 
 当前边界：
 
-- `urls` 表保留 URL 身份与最新抓取摘要：规范化 URL、首次/最近发现时间、最近尝试、最近成功、最近 capture、最近 HTTP/error 和连续失败数。
+- `urls` 表是唯一 frontier 持久化表：身份四元组、最新抓取摘要（最近尝试/成功/capture/HTTP/error、连续失败数），加 frontier 列——`state`（queued/fetched/failed/pending_human/suppressed/retired）、`score`、`topic_score`、`uncertainty`、`content_signature`、`suppression_reason`。
 - `apex_domains` 表保留域名身份和健康摘要：域名状态、成功/失败计数、crawl count 和人工备注。
-- `topic_frontier_states` 保存单 topic frontier 的持久评分状态：发现深度、来源、当前 crawl status、优先级、topic score、不确定性、抑制原因、selection/success/failure 计数和 compact metadata。
-- `frontier_attempts` 保存一次 URL 被选择、执行、反馈和学习的事实记录；bounded decision audit 内嵌在 `result_json`。
+- FTRL 在线模型是单个磁盘 WAFT 权重文件（原子写、单写者、可丢失重学）。
 
-`topic_frontier_states` 不是执行队列表。运行时由 `FrontierRunner` 从 URL、域名和 frontier state 计算当前投影，并把可执行 URL id 批量补进进程内队列；`run_next()` 从该队列取 URL id 后，在当前 DB session 重新解析 item 并执行。等待、公平性、分组、短期 pacing 和 worker 协调都不落盘，必要时从当前行和 recent attempts 重新计算。
+`urls` 不是执行队列表。运行时由 `FrontierRunner` 从 URL 与域名行计算当前投影，把可执行 URL id 批量补进进程内堆，fast-feedback lane 优先；`run_next()` 取 URL id 后在当前 DB session 重新解析 item 并复查可执行性。`retry`/`revisit` 是投影期从最新抓取摘要推导的状态；等待、公平性、分组、短期 pacing 和 worker 协调都不落盘。
 
 下一阶段需要补齐：
 
-- 更完整的 attempts 派生画像：从 `frontier_attempts.result_json.frontier_decision_audit`、topic labels 和 scorer-version metadata 生成 reward / ranking / drift 视图
-- runtime pacing：以进程内状态和 recent attempts 派生，不创建持久控制表
-- 人工审查后的 compact metadata 写回：审查证据归属到 label、topic state 或 scorer version，不新增 standalone learning-event 表
+- 更完整的学习画像：从 urls 列、topic labels 和 scorer-version metadata 生成 reward / ranking / drift 视图
+- runtime pacing：以进程内状态派生，不创建持久控制表
+- 人工审查后的 compact metadata 写回：审查证据归属到 label 或 scorer version，不新增 standalone learning-event 表
 
 基本原则：
 
@@ -179,7 +178,7 @@ route package trial 写入通过隔离 trial schema 承载；晋升后的脚本�
 - 领域特定抓取策略仍然留在 trusted package 中
 - 平台调度层提供共享宿主级策略，而不是接管全部领域策略
 - 低风险的调度学习、scorer 参数和优先级调整可以自动生效，但必须把证据记录在产生该事实的 row 上，后续允许追加审查 metadata
-- 已审查的学习证据保留在 label、topic state、attempt 或 scorer version 上，不维护独立 append-only event 表
+- 已审查的学习证据保留在 label、urls 列或 scorer version 上，不维护独立 append-only event 表
 - 新脚本、新 DDL、capability policy 扩权和高风险执行逻辑仍然需要 trial、review 和 promotion
 
 ## 当前已确认的框架边界

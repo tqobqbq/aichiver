@@ -105,12 +105,13 @@ restricted PostgreSQL role 应只获得：
 
 ## 合规控制
 
-v1 方向包含：
+当前落地：
 
-- `robots.txt` 处理
-- crawl rate limits
-- domain allowlists / denylists
+- domain allowlists / denylists（apex 状态 banned/paused 直接挡准入与执行）
+- URL 安全硬门：本地/内网地址、URL 内嵌凭据、控制字符、畸形编码一律拒绝
 - 对敏感操作的 audit logs
+
+知情取舍（2026-07 fast-feedback 重构）：robots.txt 处理与独立 crawl rate limits 已整体删除——原实现是零调用方的虚构礼貌层；待真实礼貌需求出现时再按最小实现重建。
 
 ## 删除语义
 

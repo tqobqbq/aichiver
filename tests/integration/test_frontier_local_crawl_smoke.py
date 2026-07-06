@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import dataclasses
 import json
 import threading
 from collections.abc import Iterator
@@ -14,11 +15,11 @@ from sqlalchemy.orm import Session, sessionmaker
 from sqlalchemy.pool import StaticPool
 
 from webarchiver.application.archive_service import ArchiveService
-from webarchiver.application.topic_frontier_learning import TopicFrontierLearningService
 from webarchiver.candidate_discovery.config import cached_url_filter_policy
-from webarchiver.candidate_discovery.pending import PendingProbeFeatureCache
+from webarchiver.candidate_discovery.fast_feedback import FAST_LANE
+from webarchiver.candidate_discovery.pending import PendingTrainingFeatureCache
 from webarchiver.cli.workflow_commands import run_topic
-from webarchiver.db.models import FrontierAttempt, GetCapture, TopicFrontierState
+from webarchiver.db.models import GetCapture, Url
 from webarchiver.db.session import Base
 from webarchiver.settings import Settings, get_settings
 
@@ -26,7 +27,7 @@ from webarchiver.settings import Settings, get_settings
 pytestmark = pytest.mark.integration
 
 
-def test_frontier_small_local_crawl_records_attempt_and_learning_evidence(tmp_path, monkeypatch) -> None:
+def _configure(monkeypatch, tmp_path, *, seed_url: str) -> Settings:
     topic_profile = tmp_path / "topic-profile.json"
     topic_profile.write_text(
         json.dumps(
@@ -35,7 +36,7 @@ def test_frontier_small_local_crawl_records_attempt_and_learning_evidence(tmp_pa
                 "aliases": ["Marimite"],
                 "transliterations": [],
                 "negative_terms": ["shopping"],
-                "seed_urls": [{"url": "http://example.test/seed"}],
+                "seed_urls": [{"url": seed_url}],
                 "approved_terms": ["Yamayurikai"],
             }
         ),
@@ -47,6 +48,7 @@ def test_frontier_small_local_crawl_records_attempt_and_learning_evidence(tmp_pa
         topic_profile_path=str(topic_profile),
         default_request_timeout_seconds=2,
         escalation_enabled=False,
+        frontier_model_path=str(tmp_path / "frontier-model.waft"),
     )
     monkeypatch.setattr("webarchiver.storage.factory.get_settings", lambda: settings)
     monkeypatch.setattr("webarchiver.script_runtime.loader.get_settings", lambda: settings)
@@ -56,107 +58,86 @@ def test_frontier_small_local_crawl_records_attempt_and_learning_evidence(tmp_pa
     get_settings.cache_clear()
     cached_url_filter_policy.cache_clear()
 
-    db, engine = _db()
-    try:
-        pending_probes = PendingProbeFeatureCache()
-        monkeypatch.setattr("webarchiver.candidate_discovery.pipeline.PENDING_PROBES", pending_probes)
-        monkeypatch.setattr("webarchiver.application.frontier_run_state.PENDING_PROBES", pending_probes)
-        _bind_baseline_script_session(monkeypatch, db)
-        service = ArchiveService(
-            settings_provider=lambda: settings,
-            create_tables_fn=lambda: None,
-            site_ai_generation=_NoSiteAiGeneration(),
-            site_ai_generation_policy=lambda _payload, _url: False,
-        )
-        service.bootstrap(db)
+    # deterministic fast feedback: every capture nominates its one admitted link
+    policy = dataclasses.replace(cached_url_filter_policy(), fast_feedback_probability=1.0)
+    monkeypatch.setattr("webarchiver.candidate_discovery.pipeline.cached_url_filter_policy", lambda: policy)
+    # the fixture site lives on 127.0.0.1, which the production local-address gate rejects
+    monkeypatch.setattr("webarchiver.candidate_discovery.hard_filters._is_local_host", lambda _host: False)
 
-        with _local_site() as site:
+    # isolate the process-local training channel per test
+    FAST_LANE.clear()
+    pending = PendingTrainingFeatureCache(policy=policy)
+    monkeypatch.setattr("webarchiver.candidate_discovery.pipeline.PENDING_TRAINING_FEATURES", pending)
+    monkeypatch.setattr("webarchiver.application.frontier_run_state.PENDING_TRAINING_FEATURES", pending)
+    return settings
+
+
+def _service(settings: Settings) -> ArchiveService:
+    return ArchiveService(
+        settings_provider=lambda: settings,
+        create_tables_fn=lambda: None,
+        site_ai_generation=_NoSiteAiGeneration(),
+        site_ai_generation_policy=lambda _payload, _url: False,
+    )
+
+
+def test_frontier_small_local_crawl_admits_trains_and_fetches(tmp_path, monkeypatch) -> None:
+    with _local_site() as site:
+        settings = _configure(monkeypatch, tmp_path, seed_url=f"{site}/seed")
+        db, engine = _db()
+        try:
+            _bind_baseline_script_session(monkeypatch, db)
+            service = _service(settings)
+            service.bootstrap(db)
+
             seed_url = f"{site}/seed"
             candidate_url = f"{site}/topic/maria-sama-article"
             seed_capture = service.capture_url(db, seed_url)
             db.commit()
 
-            candidate_state = (
-                db.query(TopicFrontierState)
-                .filter(TopicFrontierState.discovery_source_capture_id == seed_capture["capture_id"])
-                .one()
-            )
-            assert candidate_state.crawl_status == "queued"
-            assert candidate_state.topic_score >= 70
-            assert candidate_state.metadata_json["topic_feature_log"]["dom_region"] == "main"
+            # seed page is HTML: scored at page level and its one link admitted
+            assert seed_capture["result"]["discovered_count"] == 1
+            assert seed_capture["result"]["page_topic_score"] >= 40
+            candidate = db.query(Url).filter(Url.original_url == candidate_url).one()
+            assert candidate.state == "queued"
+            assert candidate.topic_score >= 70
+            assert candidate.score >= 60
+            assert candidate.uncertainty <= 30
 
             run = service.run_next_frontier(db)
             assert run is not None
             assert run["status"] == "captured"
             assert run["capture_kind"] == "get"
-            assert run["frontier_attempt_id"] == db.query(FrontierAttempt).one().id
-            assert run["frontier_decision_audit"]["decision_kind"] == "runtime_queue_run_next"
-            assert run["frontier_decision_audit"]["selected_url_id"] == candidate_state.url_id
+            assert run["source"] == "runtime_frontier_queue"
+            # the seed capture pushed the admitted link into the fast lane
+            assert run["runtime_frontier_queue"]["selected_source"] == "fast_lane"
             assert run["discovered_count"] == 0
-            assert run["discovery_fanout_summary"]["fanout_bucket"] == "none"
+            # article body is on-topic HTML -> pending feature trained with full reward
+            assert run["page_topic_score"] >= 70
+            assert run["candidate_learning"]["trained"] is True
+            assert run["candidate_learning"]["reward"] == 1.0
 
-            db.refresh(candidate_state)
-            assert candidate_state.crawl_status == "revisit"
-            assert candidate_state.success_count == 1
+            db.refresh(candidate)
+            assert candidate.state == "fetched"
+            assert candidate.last_capture_id == run["capture_id"]
+            assert candidate.consecutive_failures == 0
             assert db.query(GetCapture).filter(GetCapture.final_url == candidate_url).count() == 1
-
-            learning = TopicFrontierLearningService().build_profile(db, limit=10)
-            assert learning["attempt_count"] == 1
-            assert learning["decision_count"] == 1
-            assert learning["ranking_row_count"] == 1
-            assert learning["reward_row_count"] == 1
-            assert learning["candidate_action_row_count"] >= 1
-            assert learning["reward_rows"][0]["capture_success_bucket"] == "capture_success"
-            assert learning["candidate_action_rows"][0]["selected"] is True
-    finally:
-        db.close()
-        engine.dispose()
+        finally:
+            db.close()
+            engine.dispose()
 
 
 def test_run_topic_local_smoke_runs_seed_and_frontier_loop(tmp_path, monkeypatch, capsys) -> None:
     with _local_site() as site:
-        topic_profile = tmp_path / "topic-profile.json"
-        topic_profile.write_text(
-            json.dumps(
-                {
-                    "canonical_name": "Maria-sama ga Miteru",
-                    "aliases": ["Marimite"],
-                    "transliterations": [],
-                    "negative_terms": ["shopping"],
-                    "seed_urls": [{"url": f"{site}/seed", "source": "run-topic-smoke"}],
-                    "approved_terms": ["Yamayurikai"],
-                }
-            ),
-            encoding="utf-8",
-        )
-        settings = Settings(
-            scripts_root=str(Path(__file__).resolve().parents[2] / "scripts"),
-            local_artifact_root=str(tmp_path / "artifacts"),
-            topic_profile_path=str(topic_profile),
-            default_request_timeout_seconds=2,
-            escalation_enabled=False,
-        )
-        monkeypatch.setattr("webarchiver.storage.factory.get_settings", lambda: settings)
-        monkeypatch.setattr("webarchiver.script_runtime.loader.get_settings", lambda: settings)
-        monkeypatch.setattr("webarchiver.capture.requests_capture.get_settings", lambda: settings)
-        monkeypatch.setattr("webarchiver.capture.escalation.orchestrator.get_settings", lambda: settings)
+        settings = _configure(monkeypatch, tmp_path, seed_url=f"{site}/seed")
         monkeypatch.setattr("webarchiver.cli.workflow_commands.get_settings", lambda: settings)
-        monkeypatch.setattr("scripts.system.baseline_script_base.get_settings", lambda: settings)
-        get_settings.cache_clear()
-        cached_url_filter_policy.cache_clear()
+        saved = []
+        monkeypatch.setattr("webarchiver.ai.online_model.save_model", lambda: saved.append(True))
 
         db, engine = _db()
         try:
-            pending_probes = PendingProbeFeatureCache()
-            monkeypatch.setattr("webarchiver.candidate_discovery.pipeline.PENDING_PROBES", pending_probes)
-            monkeypatch.setattr("webarchiver.application.frontier_run_state.PENDING_PROBES", pending_probes)
             _bind_baseline_script_session(monkeypatch, db)
-            service = ArchiveService(
-                settings_provider=lambda: settings,
-                create_tables_fn=lambda: None,
-                site_ai_generation=_NoSiteAiGeneration(),
-                site_ai_generation_policy=lambda _payload, _url: False,
-            )
+            service = _service(settings)
             service.bootstrap(db)
 
             run_topic(
@@ -176,9 +157,10 @@ def test_run_topic_local_smoke_runs_seed_and_frontier_loop(tmp_path, monkeypatch
             assert payload["phases"]["frontier_loop"]["iterations"] == 1
             assert payload["phases"]["frontier_loop"]["status_counts"] == {"captured": 1}
             assert payload["phases"]["extractor_generation"] == {"skipped": True, "reason": "no_extractor_flag"}
-            assert payload["totals"]["topic_frontier_states"] >= 1
-            assert payload["totals"]["frontier_attempts"] == 1
+            assert payload["totals"]["urls"] >= 2
+            assert payload["totals"]["fetched_urls"] == 1
             assert payload["totals"]["get_captures"] >= 2
+            assert saved == [True]
         finally:
             db.close()
             engine.dispose()
@@ -238,7 +220,7 @@ class _FrontierSmokeHandler(BaseHTTPRequestHandler):
             self._html(
                 "<!doctype html><html><body><main>"
                 "<h1>Maria-sama ga Miteru local seed</h1>"
-                '<p>Yamayurikai notes link to a focused Marimite article.</p>'
+                "<p>Yamayurikai notes link to a focused Marimite article.</p>"
                 '<a href="/topic/maria-sama-article">Maria-sama ga Miteru Yamayurikai article</a>'
                 "</main></body></html>"
             )
@@ -247,7 +229,8 @@ class _FrontierSmokeHandler(BaseHTTPRequestHandler):
             self._html(
                 "<!doctype html><html><body><main><article>"
                 "<h1>Maria-sama ga Miteru Yamayurikai article</h1>"
-                "<p>Small frontier local crawl fixture body.</p>"
+                "<p>Maria-sama ga Miteru fans call Maria-sama ga Miteru simply Marimite; "
+                "the Marimite fixture body keeps this local crawl on topic.</p>"
                 "</article></main></body></html>"
             )
             return
