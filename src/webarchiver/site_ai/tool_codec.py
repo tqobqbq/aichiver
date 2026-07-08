@@ -4,7 +4,15 @@ from typing import Any
 
 from webarchiver.db.models import Artifact, ContentTypeCode, FullDomain, GetCapture, Url
 from webarchiver.replay.render_interpretation import _decode_with_charset_detection
-from webarchiver.site_ai.template_tree.tool import assert_codec, induce_page_codec, render_codec_preview
+from webarchiver.site_ai.template_tree.tool import (
+    assert_codec,
+    induce_page_codec,
+    merge_page_codecs,
+    profile_codec_holes,
+    render_codec_preview,
+    scan_codec_relations,
+)
+from webarchiver.site_ai.round_trip_samples import is_html_content_type
 from webarchiver.site_ai.tool_queries_support import _bounded_int, _required_int, _required_text
 
 
@@ -31,6 +39,36 @@ def _render_codec_preview(arguments: dict[str, object]) -> dict[str, object]:
     return render_codec_preview(codec_html, record if isinstance(record, dict) else None)
 
 
+def _merge_page_codecs(arguments: dict[str, object]) -> dict[str, object]:
+    codecs = arguments.get("codecs")
+    form_names = arguments.get("form_names")
+    if not isinstance(codecs, list) or not all(isinstance(item, str) and item.strip() for item in codecs):
+        return {"status": "error", "error": "invalid_arguments", "message": "codecs must be a list of codec.html strings"}
+    if not isinstance(form_names, list) or not all(isinstance(item, str) and item.strip() for item in form_names):
+        return {"status": "error", "error": "invalid_arguments", "message": "form_names must be a list of form name strings"}
+    return merge_page_codecs(codecs, form_names)
+
+
+def _profile_codec_holes(context: Any, arguments: dict[str, object]) -> dict[str, object]:
+    codec_html, samples = _codec_and_samples(context, arguments)
+    if not samples:
+        return {"status": "insufficient_samples", "sample_count": 0}
+    return profile_codec_holes(codec_html, samples)
+
+
+def _scan_codec_relations(context: Any, arguments: dict[str, object]) -> dict[str, object]:
+    codec_html, samples = _codec_and_samples(context, arguments)
+    if len(samples) < 2:
+        return {"status": "insufficient_samples", "sample_count": len(samples), "reason": "relations_need_at_least_two_samples"}
+    return scan_codec_relations(codec_html, samples)
+
+
+def _codec_and_samples(context: Any, arguments: dict[str, object]) -> tuple[str, list[dict[str, str]]]:
+    codec_html = _required_text(arguments.get("codec_html"), "codec_html")
+    limit = _bounded_int(arguments.get("limit"), default=10, minimum=2, maximum=30)
+    return codec_html, _apex_html_samples(context, limit)
+
+
 def _apex_html_samples(context: Any, limit: int) -> list[dict[str, str]]:
     if context.storage is None:
         return []
@@ -52,7 +90,7 @@ def _apex_html_samples(context: Any, limit: int) -> list[dict[str, str]]:
     )
     samples: list[dict[str, str]] = []
     for capture, url, content_type in rows:
-        if not _is_html_type(content_type):
+        if not is_html_content_type(content_type or ""):
             continue
         html = _decoded_artifact(context, capture.artifact_id, content_type)
         if html is None:
@@ -95,7 +133,3 @@ def _decoded_artifact(context: Any, artifact_id: int | None, content_type: str |
     decoded, decoded_ok, _ = _decode_with_charset_detection(raw, content_type=content_type or "text/html")
     return decoded if decoded_ok and decoded is not None else None
 
-
-def _is_html_type(content_type: str | None) -> bool:
-    head = (content_type or "").split(";", 1)[0].strip().lower()
-    return head in {"text/html", "application/xhtml+xml"}

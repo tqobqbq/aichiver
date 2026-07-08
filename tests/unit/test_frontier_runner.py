@@ -175,6 +175,56 @@ def test_run_next_does_not_train_without_page_topic_score() -> None:
     assert PENDING_TRAINING_FEATURES.pop(item.url.id) is None
 
 
+def test_run_next_does_not_train_when_scored_payload_is_not_html() -> None:
+    db = _Db()
+    item = _runtime_item(frontier_id=780)
+    runner = FrontierRunner(script_execution=MagicMock())
+    runner.next_runtime_frontier_item = MagicMock(  # type: ignore[method-assign]
+        return_value=(item, {"profile": "runtime-frontier-queue-selection-v1", "durable": False})
+    )
+    runner.script_execution.execute_url.return_value = ScriptExecutionResult(
+        script_path="/tmp/script.py",
+        capture_id=58,
+        capture_kind="get",
+        script_id=6,
+        result={"page_topic_score": 85, "content_type": "application/pdf"},
+    )
+    PENDING_TRAINING_FEATURES.put(item.url.id, apex_domain_id=item.apex_domain.id, x=(103,))
+
+    with patch("webarchiver.application.frontier.upsert_replay_urlkey_capture_index"):
+        result = runner.run_next(db)
+
+    # a score alone must not train: the content-type gate defends against
+    # custom scripts that emit page_topic_score for non-HTML output
+    assert "candidate_learning" not in result
+    assert PENDING_TRAINING_FEATURES.pop(item.url.id) is None
+
+
+def test_run_next_does_not_train_when_scored_payload_lacks_content_type() -> None:
+    db = _Db()
+    item = _runtime_item(frontier_id=781)
+    runner = FrontierRunner(script_execution=MagicMock())
+    runner.next_runtime_frontier_item = MagicMock(  # type: ignore[method-assign]
+        return_value=(item, {"profile": "runtime-frontier-queue-selection-v1", "durable": False})
+    )
+    runner.script_execution.execute_url.return_value = ScriptExecutionResult(
+        script_path="/tmp/script.py",
+        capture_id=59,
+        capture_kind="get",
+        script_id=6,
+        result={"page_topic_score": 85},
+    )
+    PENDING_TRAINING_FEATURES.put(item.url.id, apex_domain_id=item.apex_domain.id, x=(104,))
+
+    with patch("webarchiver.application.frontier.upsert_replay_urlkey_capture_index"):
+        result = runner.run_next(db)
+
+    # the gate is hard: training requires an explicitly HTML content_type,
+    # so a script that omits it cannot train either
+    assert "candidate_learning" not in result
+    assert PENDING_TRAINING_FEATURES.pop(item.url.id) is None
+
+
 def test_run_next_failure_marks_url_failed_and_discards_pending() -> None:
     db = _Db()
     item = _runtime_item(frontier_id=779)

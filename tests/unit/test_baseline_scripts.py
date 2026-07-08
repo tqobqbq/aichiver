@@ -132,7 +132,6 @@ def test_baseline_discovered_url_ingest_skips_non_http_urls() -> None:
 
     discovered = _ingesting_script()._record_discovered_urls(
         ctx,
-        capture_id=1,
         source_url="https://example.com/page",
         html=html,
     )
@@ -190,7 +189,6 @@ def test_baseline_discovered_url_preview_includes_topic_scores() -> None:
 
     discovered = _ingesting_script(ScriptWithProfile())._record_discovered_urls(
         _IngestContext(),
-        capture_id=1,
         source_url="https://example.com/page",
         html=html,
     )
@@ -214,7 +212,7 @@ def test_baseline_records_playwright_network_urls_without_persisting_response_bo
     )
     ctx = _IngestContext()
 
-    _ingesting_script()._record_network_discovered_urls(ctx, capture_result, source_capture_id=7, source_page_score=50)
+    _ingesting_script()._record_network_discovered_urls(ctx, capture_result, source_page_score=50)
 
     assert ctx.urls == ["https://cdn.example.com/page"]
 

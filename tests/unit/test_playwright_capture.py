@@ -1,7 +1,105 @@
 import builtins
+import sys
 
 from webarchiver.capture.base import CaptureResult
 from webarchiver.capture.playwright_capture import capture_with_playwright
+
+
+class _FakeResponse:
+    def __init__(self, *, headers: dict[str, str], status: int = 200, body: bytes = b"") -> None:
+        self.url = "https://example.com/"
+        self.headers = headers
+        self.status = status
+        self._body = body
+
+    def body(self) -> bytes:
+        return self._body
+
+
+def _install_fake_playwright(monkeypatch, *, goto_response, page_html: str) -> None:
+    class FakePage:
+        url = "https://example.com/"
+
+        def route(self, pattern, handler) -> None:
+            pass
+
+        def on(self, event_name, handler) -> None:
+            pass
+
+        def goto(self, url, wait_until, timeout):
+            return goto_response
+
+        def content(self):
+            return page_html
+
+    class FakeContext:
+        def new_page(self):
+            return FakePage()
+
+        def storage_state(self):
+            return {"cookies": [], "origins": []}
+
+    class FakeBrowser:
+        def new_context(self, **kwargs):
+            return FakeContext()
+
+        def close(self):
+            pass
+
+    class FakeChromium:
+        def launch(self, **kwargs):
+            return FakeBrowser()
+
+    class FakePlaywright:
+        chromium = FakeChromium()
+
+    class FakeSyncPlaywright:
+        def __enter__(self):
+            return FakePlaywright()
+
+        def __exit__(self, exc_type, exc, tb):
+            return None
+
+    monkeypatch.setitem(
+        sys.modules,
+        "playwright.sync_api",
+        type("FakeModule", (), {"sync_playwright": staticmethod(lambda: FakeSyncPlaywright())})(),
+    )
+
+
+def test_playwright_non_html_response_archives_original_bytes(monkeypatch) -> None:
+    pdf_bytes = b"%PDF-1.7 fake-document"
+    response = _FakeResponse(headers={"content-type": "application/pdf"}, body=pdf_bytes)
+    _install_fake_playwright(
+        monkeypatch,
+        goto_response=response,
+        page_html="<html><body><embed type='application/pdf'></body></html>",
+    )
+
+    result = capture_with_playwright("https://example.com/report.pdf")
+
+    assert result.content_type == "application/pdf"
+    # the artifact source must be the network response, not Chromium's DOM wrapper
+    assert result.raw_bytes == pdf_bytes
+    # and no consumer may mistake the wrapper DOM for page content
+    assert result.html is None
+    assert result.text_content is None
+
+
+def test_playwright_missing_content_type_stays_unset_instead_of_masquerading_as_html(monkeypatch) -> None:
+    response = _FakeResponse(headers={}, body=b"opaque")
+    _install_fake_playwright(
+        monkeypatch,
+        goto_response=response,
+        page_html="<html><body>ok</body></html>",
+    )
+
+    result = capture_with_playwright("https://example.com/")
+
+    assert result.content_type is None
+    # header-less responses count as HTML: the rendered DOM is all we have
+    assert result.html == "<html><body>ok</body></html>"
+    assert result.raw_bytes == b"<html><body>ok</body></html>"
 
 
 def test_playwright_capture_callable() -> None:

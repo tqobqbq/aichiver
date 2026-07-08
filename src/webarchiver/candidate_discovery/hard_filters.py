@@ -50,7 +50,7 @@ def normalize_url(url: str, policy: UrlFilterPolicy) -> tuple[str | None, str | 
         port = parts.port
     except ValueError:
         return None, "malformed-url"
-    if parts.fragment and not parts.path and not parts.query:
+    if parts.fragment and not parts.netloc and not parts.path and not parts.query:
         return None, "fragment-only"
     scheme = parts.scheme.lower()
     if scheme not in policy.allowed_schemes:

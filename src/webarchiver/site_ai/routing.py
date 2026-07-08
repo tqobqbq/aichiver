@@ -15,7 +15,3 @@ def route_script_id_for_apex(apex_domain: Any) -> int:
     except (TypeError, ValueError):
         return DEFAULT_ROUTE_SCRIPT_ID
     return route_script_id if route_script_id > 0 else DEFAULT_ROUTE_SCRIPT_ID
-
-
-def uses_default_route(apex_domain: Any) -> bool:
-    return route_script_id_for_apex(apex_domain) == DEFAULT_ROUTE_SCRIPT_ID

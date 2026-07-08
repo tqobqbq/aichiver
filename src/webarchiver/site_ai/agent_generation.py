@@ -27,6 +27,7 @@ from webarchiver.site_ai.agent_supervisor import AgentTurn, SiteAiAgentSuperviso
 from webarchiver.site_ai.agent_targets import build_db_target_validator
 from webarchiver.site_ai.path_safety import PathSafetyError, resolve_under
 from webarchiver.site_ai.script_generation import register_generated_script
+from webarchiver.site_ai.template_tree.derive import vocabulary as derive_vocabulary
 
 DEFAULT_SELECT_PROMPT = (
     "Decide whether a site-specific crawler is worthwhile for this apex. Use the webarchiver MCP "
@@ -38,6 +39,25 @@ DEFAULT_SELECT_PROMPT = (
     "on a fresh network fetch as the only evidence. Return a control envelope: request_folder "
     "(existing folder_id or a new folder) to build one, or no_write to keep default capture."
 )
+
+
+def _derive_vocab_clause() -> str:
+    """Prompt listing generated from the closed derive vocabulary — extensions to
+    derive.py propagate here without prompt edits (§5.5-③)."""
+    listed = ", ".join(
+        name + "/" + (str(lo) if hi == lo else f"{lo}-{'*' if hi is None else hi}")
+        for name, (lo, hi) in sorted(derive_vocabulary().items())
+    )
+    return (
+        f"Derive vocabulary (fn/arity): {listed}. Induction outputs pure structure and proposes "
+        "nothing: every value judgment — volatile or opaque markings, derives, record_asserts, "
+        "oneof form splits — is yours. profile_codec_holes reports per-hole value evidence "
+        "from samples that match your codec (distinct counts, entropy, charset mix, URL shape) "
+        "and scan_codec_relations reports matching-sample-verified equal pairs and derive "
+        "candidates; whether to call them and whether to annotate is your decision."
+    )
+
+
 DEFAULT_WRITE_PROMPT = (
     "You now have write access to your draft folder only. Author the crawler directly as numbered "
     "Python file(s) (the primary is 0.py) that subclass scripts.system.site_script_base.SiteScript "
@@ -46,11 +66,11 @@ DEFAULT_WRITE_PROMPT = (
     "N.py: the annotated HTML artifact plus a meta block carrying record_schema, record_identity, semantic_policy, "
     "record_asserts for codec cross-field relations, runtime_asserts for record/render gates, failure_policy, "
     "derives, volatiles, defaults, and schema_migration. Do not add page_required_selectors; codec literal "
-    "anchors are the page-structure contract. On rewrites, include artifacts.supersedes mapping each "
-    "new/replacement N.py filename (or stem) to the previous crawler script_id it replaces; leave it "
-    "empty only for brand-new crawlers. Keep using query_table and fetch_artifact_content for read-only "
-    "evidence while authoring. When done, return a control envelope with action=finish and "
-    "artifacts={scripts:[...], codecs:[...], router:'router.py', supersedes:{...}}."
+    "anchors are the page-structure contract. " + _derive_vocab_clause() + " On rewrites, include "
+    "artifacts.supersedes mapping each new/replacement N.py filename (or stem) to the previous crawler "
+    "script_id it replaces; leave it empty only for brand-new crawlers. Keep using query_table and "
+    "fetch_artifact_content for read-only evidence while authoring. When done, return a control envelope "
+    "with action=finish and artifacts={scripts:[...], codecs:[...], router:'router.py', supersedes:{...}}."
 )
 
 

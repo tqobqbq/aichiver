@@ -9,7 +9,10 @@ from webarchiver.site_ai.tool_catalog import site_ai_tool_definitions
 from webarchiver.site_ai.tool_codec import (
     _assert_codec,
     _induce_page_codec,
+    _merge_page_codecs,
+    _profile_codec_holes,
     _render_codec_preview,
+    _scan_codec_relations,
 )
 from webarchiver.site_ai.tool_queries_apex import (
     _count_apex_evidence,
@@ -74,6 +77,12 @@ def build_site_ai_tool_executor(context: SiteAiToolContext | None) -> ToolExecut
                 return _assert_codec(context, arguments)
             if name == "render_codec_preview":
                 return _render_codec_preview(arguments)
+            if name == "merge_page_codecs":
+                return _merge_page_codecs(arguments)
+            if name == "profile_codec_holes":
+                return _profile_codec_holes(context, arguments)
+            if name == "scan_codec_relations":
+                return _scan_codec_relations(context, arguments)
             return {"status": "error", "error": "unknown_tool", "tool": name}
         except Exception as exc:
             return {"status": "error", "error": type(exc).__name__, "message": str(exc)[:300]}

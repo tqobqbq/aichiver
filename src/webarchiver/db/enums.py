@@ -33,14 +33,6 @@ class DdlMode(str, Enum):
     ENABLED = "enabled"
 
 
-class TextKind(str, Enum):
-    MAIN_TEXT = "main_text"
-    TITLE_TEXT = "title_text"
-    CLEANED_TEXT = "cleaned_text"
-    COMMENT_TEXT = "comment_text"
-    SUMMARY_TEXT = "summary_text"
-
-
 class PageType(str, Enum):
     HOME = "home"
     LISTING = "listing"
@@ -51,12 +43,6 @@ class PageType(str, Enum):
     ARCHIVE = "archive"
     SEARCH = "search"
     OTHER = "other"
-
-
-class LinkDecision(str, Enum):
-    CRAWL = "crawl"
-    DEFER = "defer"
-    SKIP = "skip"
 
 
 class TopicPageLabel(str, Enum):

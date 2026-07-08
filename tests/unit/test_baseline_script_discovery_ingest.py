@@ -178,7 +178,6 @@ def test_record_discovered_urls_routes_candidates_through_shared_ingest_path() -
 
     discovered = script._record_discovered_urls(
         ctx,
-        capture_id=17,
         source_url="https://example.com/start",
         html="""
         <html><body>
@@ -203,7 +202,6 @@ def test_record_discovered_urls_admits_assets_scored_from_source_page() -> None:
 
     discovered = script._record_discovered_urls(
         ctx,
-        capture_id=17,
         source_url="https://example.com/start",
         html='<img src="https://cdn.example.com/logo.png">',
         source_page_score=80,
@@ -221,7 +219,6 @@ def test_record_discovered_urls_deduplicates_before_ingest() -> None:
 
     discovered = script._record_discovered_urls(
         ctx,
-        capture_id=17,
         source_url="https://example.com/start",
         html="""
         <html><body>
@@ -243,7 +240,6 @@ def test_record_discovered_urls_skips_empty_html() -> None:
 
     discovered = script._record_discovered_urls(
         ctx,
-        capture_id=17,
         source_url="https://example.com/start",
         html="",
     )
@@ -261,7 +257,6 @@ def test_record_discovered_urls_scores_topic_links_above_plain_links(monkeypatch
 
     discovered = script._record_discovered_urls(
         ctx,
-        capture_id=17,
         source_url="https://example.com/start",
         html="""
         <html><body><main>
@@ -355,7 +350,7 @@ def test_record_network_discovered_urls_ingests_assets_of_source_page() -> None:
         metadata={"route_discovered_urls": ["https://cdn.example.com/page.js"]},
     )
 
-    discovered = script._record_network_discovered_urls(ctx, capture_result, source_capture_id=7, source_page_score=90)
+    discovered = script._record_network_discovered_urls(ctx, capture_result, source_page_score=90)
 
     assert [item["url"] for item in discovered] == ["https://cdn.example.com/page.js"]
     assert discovered[0]["priority_score"] == 80
@@ -371,7 +366,6 @@ def test_record_network_discovered_urls_without_metadata_is_noop() -> None:
     discovered = script._record_network_discovered_urls(
         ctx,
         CaptureResult(request_url="https://example.com/"),
-        source_capture_id=7,
     )
 
     assert discovered == []

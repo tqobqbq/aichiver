@@ -66,8 +66,8 @@ def apply_schema_migration(record: dict[str, Any], migration: dict[str, Any] | N
         old_field = str(old)
         if new_field not in out and old_field in record:
             out[new_field] = record[old_field]
-    for field in _strings(spec.get("removed")):
-        out.pop(field, None)
+    for field_name in _strings(spec.get("removed")):
+        out.pop(field_name, None)
     return out
 
 
@@ -125,20 +125,25 @@ def _compare_record(
     added: set[str],
     issues: list[KadoaIssue],
 ) -> None:
-    comparable = sorted(field for field in old if _comparable_field(field))
-    for field in comparable:
-        old_value = old.get(field)
-        new_value = new.get(field)
+    comparable = sorted(field_name for field_name in old if _comparable_field(field_name))
+    for field_name in comparable:
+        old_value = old.get(field_name)
+        new_value = new.get(field_name)
         if _is_empty(old_value):
             continue
         if _is_empty(new_value):
-            issues.append(KadoaIssue("field_coverage_down", key, field=field, expected="non_empty", observed=new_value))
+            issues.append(KadoaIssue("field_coverage_down", key, field=field_name, expected="non_empty", observed=new_value))
             continue
         if _canonical(old_value) != _canonical(new_value):
-            issues.append(KadoaIssue("field_value_changed", key, field=field, expected=old_value, observed=new_value))
-    for field in sorted(new):
-        if field not in old and field not in added and _comparable_field(field) and not _is_empty(new.get(field)):
-            issues.append(KadoaIssue("field_added_without_migration", key, field=field, observed=new.get(field)))
+            issues.append(KadoaIssue("field_value_changed", key, field=field_name, expected=old_value, observed=new_value))
+    for field_name in sorted(new):
+        if (
+            field_name not in old
+            and field_name not in added
+            and _comparable_field(field_name)
+            and not _is_empty(new.get(field_name))
+        ):
+            issues.append(KadoaIssue("field_added_without_migration", key, field=field_name, observed=new.get(field_name)))
 
 
 def _compare_residual(old_quality: dict[str, Any], new_quality: dict[str, Any], key: str, issues: list[KadoaIssue]) -> None:

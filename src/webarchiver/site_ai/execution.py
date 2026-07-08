@@ -289,7 +289,16 @@ def store_site_ai_result(
             evidence={"url": url, "package_id": package.id},
         )
     if isinstance(codec_assert, dict):
-        execution_assertions.assert_codec_result(codec_assert, url=url, package=package)
+        execution_assertions.assert_codec_result(
+            codec_assert,
+            url=url,
+            package=package,
+            capture={
+                "capture_kind": result.capture_kind,
+                "capture_id": result.capture_id,
+                "artifact_id": execution_assertions.artifact_id_from_ref(payload.get("artifact_id")),
+            },
+        )
     codec_quality = execution_assertions.codec_quality(codec_assert) if isinstance(codec_assert, dict) else None
     for record in records:
         if codec_quality:

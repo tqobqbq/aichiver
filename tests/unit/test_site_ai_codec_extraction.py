@@ -1370,3 +1370,62 @@ def test_plan_cache_honors_configured_capacity(monkeypatch):
     assert info["size"] == 1
     assert info["digests"] == [second.digest]
     assert first.digest != second.digest
+
+
+def test_drift_evidence_full_fidelity_inline_and_sidecar(tmp_path):
+    from webarchiver.site_ai.execution_assertions import drift_evidence
+
+    seven = [{"hole": f"h{i}", "kind": "anchor", "reason": "anchor_missing"} for i in range(7)]
+    evidence = drift_evidence(seven, package_path=str(tmp_path))
+    assert evidence["drift"] == seven                       # every item, full structure, inline
+    assert evidence["drift_total"] == 7
+    assert "drift_ref" not in evidence
+
+    many = [{"hole": f"h{i}", "kind": "anchor", "reason": "anchor_missing"} for i in range(230)]
+    evidence = drift_evidence(many, package_path=str(tmp_path))
+    assert evidence["drift"] == many[:50]                   # fuse decides *where*, not *whether*
+    assert evidence["drift_total"] == 230
+    sidecar = json.loads(next((tmp_path / "reviews").glob("failure-*.json")).read_text(encoding="utf-8"))
+    assert evidence["drift_ref"].endswith(".json")
+    assert sidecar["drift"] == many                         # the full list stays reference-reachable
+
+
+def test_assert_codec_result_evidence_carries_capture_ref_and_full_drift(tmp_path):
+    from webarchiver.site_ai.execution_assertions import assert_codec_result
+    from webarchiver.site_ai.runtime_assertions import SiteAiAssertionError
+
+    payload = {
+        "status": "drift",
+        "drift": [{"hole": f"h{i}", "kind": "anchor", "reason": "anchor_missing"} for i in range(7)],
+    }
+    package = SimpleNamespace(id=11, package_path=str(tmp_path))
+    capture = {"capture_kind": "get", "capture_id": 5, "artifact_id": 9}
+    with pytest.raises(SiteAiAssertionError) as exc:
+        assert_codec_result(payload, url="https://shop.example/p/1", package=package, capture=capture)
+    evidence = exc.value.evidence
+    assert evidence["drift"] == payload["drift"]
+    assert evidence["drift_total"] == 7
+    assert evidence["capture"] == capture                   # raw page bytes stay reachable by reference
+
+
+def test_compact_failure_evidence_preserves_drift_structure():
+    from webarchiver.site_ai.runtime_assertions import SiteAiAssertionError
+    from webarchiver.site_ai.trial_governance import compact_failure_evidence
+
+    drift = [{"hole": f"h{i}", "kind": "anchor", "reason": "anchor_missing", "expected": "x" * 400} for i in range(12)]
+    failure = SiteAiAssertionError(
+        "codec structural assert failed: drift",
+        failure_kind="structure_assert_fail",
+        evidence={
+            "url": "https://shop.example/p/1",
+            "drift": drift,
+            "drift_total": 12,
+            "capture": {"capture_kind": "get", "capture_id": 5, "artifact_id": 9},
+            "note": "y" * 400,
+        },
+    )
+    payload = compact_failure_evidence(failure, rewrite_failures=1)
+    evidence = payload["evidence"]
+    assert evidence["drift"] == drift                       # no list cap, no str() flattening
+    assert evidence["capture"] == {"capture_kind": "get", "capture_id": 5, "artifact_id": 9}
+    assert evidence["note"] == "y" * 300                    # non-whitelisted keys keep the compaction

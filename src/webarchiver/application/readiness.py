@@ -26,13 +26,6 @@ from webarchiver.settings import DEFAULT_SECRET_KEY, Settings, get_settings
 
 _SCHEDULER_STATUSES = ("queued", "blocked", "retry", "revisit")
 _GOVERNANCE_STATUSES = ("trial", "validated", "active")
-_SUPPRESSION_HINTS = (
-    "failure-backoff",
-    "search-results",
-    "auth-required",
-    "non-html-asset",
-    "terminal-http",
-)
 _PLACEHOLDER_SECRET_KEYS = {
     DEFAULT_SECRET_KEY,
     "replace-with-at-least-32-random-characters",
@@ -185,7 +178,9 @@ def build_readiness_snapshot(db: Session, *, settings: Settings | None = None) -
     operator_surfaces = _operator_surfaces()
 
     scheduler_status_counts = {status: 0 for status in _SCHEDULER_STATUSES}
-    suppression_counts: Counter[str] = Counter({hint: 0 for hint in _SUPPRESSION_HINTS})
+    # Only hints actually observed appear: the producer vocabulary lives in
+    # path_heuristics/projection code and zero-seeding it here always drifts.
+    suppression_counts: Counter[str] = Counter()
 
     for item in projected_items:
         if item.status in scheduler_status_counts:

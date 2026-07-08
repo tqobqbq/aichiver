@@ -9,6 +9,7 @@ from webarchiver.application import frontier_content_signature
 from webarchiver.application.frontier_feedback import training_reward
 from webarchiver.application.frontier_types import RuntimeFrontierItem
 from webarchiver.candidate_discovery.pending import PENDING_TRAINING_FEATURES
+from webarchiver.capture.base import is_html_content_type
 
 
 def record_failure(
@@ -43,8 +44,8 @@ def record_success(
     signature = frontier_content_signature.content_signature(payload)
     if signature is not None:
         item.url.content_signature = signature
-    item.apex_domain.crawl_count = (item.apex_domain.crawl_count or 0) + 1
-    item.apex_domain.success_count = (item.apex_domain.success_count or 0) + 1
+    # Apex crawl/success counters are owned by the capture script layer
+    # (baseline_script_base.capture_url), which sees trial captures too.
     db.commit()
 
 
@@ -65,14 +66,19 @@ def record_parked(
 def train_if_pending(url_id: int, payload: dict[str, object]) -> None:
     """The only training entry point: pending hit + HTML page score, else drop.
 
-    `page_topic_score` is present in the payload only when the fetch came back
-    as HTML and was scored — one field carries both training gates.
+    The gate is hard: the payload must carry both `page_topic_score` and an
+    explicitly HTML `content_type`. A custom script that emits a score for
+    non-HTML output — or omits the content type — cannot train; the informed
+    cost is that header-less HTML captures never train either.
     """
     pending = PENDING_TRAINING_FEATURES.pop(url_id)
     if pending is None:
         return
     page_topic_score = payload.get("page_topic_score")
     if not isinstance(page_topic_score, int) or isinstance(page_topic_score, bool):
+        return
+    content_type = payload.get("content_type")
+    if not isinstance(content_type, str) or not is_html_content_type(content_type):
         return
     reward = training_reward(page_topic_score)
     payload["candidate_learning"] = {

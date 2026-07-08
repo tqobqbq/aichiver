@@ -2,11 +2,12 @@
 
 A codec.html file is the page skeleton itself: FIXED literals are the page's own
 bytes, holes are ``{{field}}`` / ``{{{rich}}}`` / ``{{#each}}`` / ``{{#if}}`` /
-``{{@volatile:name}}`` markers, and an inert ``<script type="application/
-webarchiver+codec">`` config block carries the dissolved contract plus the
-per-hole metadata that is not implied by the marker (count, presence, derive,
-embedded handler). ``to_codec_html``/``from_codec_html`` round-trip the renderable
-artifact losslessly: ``to_codec_html(from_codec_html(codec)) == codec``.
+``{{#oneof}}…{{#form name}}…{{/form}}…{{/oneof}}`` / ``{{@volatile:name}}`` markers,
+and an inert ``<script type="application/webarchiver+codec">`` config block carries
+the dissolved contract plus the per-hole metadata that is not implied by the marker
+(count, presence, derive, embedded handler). ``to_codec_html``/``from_codec_html``
+round-trip the renderable artifact losslessly:
+``to_codec_html(from_codec_html(codec)) == codec``.
 A literal ``{{`` in site content is escaped ``\\{{`` so it is never read as a hole.
 """
 
@@ -60,6 +61,8 @@ def _emit(t: Template, holes: dict, path: str) -> str:
             out.append("{{#if %s}}%s{{/if}}" % (p.field, _emit(p.body, holes, hp)))
         elif p.kind == "scope":
             out.append(_inject_data_wa(_emit(p.body, holes, path), p.assert_depth, p.extract))
+        elif p.kind == "oneof":
+            out.append("{{#oneof %s}}%s{{/oneof}}" % (p.field, _emit_arms(p, holes, hp)))
         elif p.opaque:
             out.append("{{@opaque:%s}}" % p.field)
         elif p.default:
@@ -74,6 +77,15 @@ def _emit(t: Template, holes: dict, path: str) -> str:
             out.append("{{{%s}}}" % p.field)
         else:
             out.append("{{%s}}" % p.field)
+    return "".join(out)
+
+
+def _emit_arms(p: Hole, holes: dict, path: str) -> str:
+    out: list[str] = []
+    for name, arm in p.arms or ():
+        if not _SAFE_FIELD.match(name):
+            raise ValueError(f"codec.html: unsafe form name {name!r} (must be a [A-Za-z0-9_.-] token)")
+        out.append("{{#form %s}}%s{{/form}}" % (name, _emit(arm, holes, f"{path}/{name}")))
     return "".join(out)
 
 
@@ -590,7 +602,29 @@ def _build(
             block_holes.append(None)
             block_tags.append("scope")
             ctx.append(ctx[-1])                             # scopes are path-transparent
-        elif val in ("/each", "/if", "/scope"):
+        elif val.startswith("#oneof "):
+            field = val[7:].strip()
+            h = _hole(field, holes, hp(field), consumed, kind="oneof", arms=[])
+            cur.append(h)
+            stack.append([])                                # only whitespace separators may land here
+            block_holes.append(h)
+            block_tags.append("oneof")
+            ctx.append(hp(field))
+        elif val.startswith("#form "):
+            name = val[6:].strip()
+            if block_tags[-1] != "oneof":
+                raise ValueError("codec.html: {{#form}} is only legal directly inside {{#oneof}}")
+            _validate_hole_marker(name)
+            owner = block_holes[-1]
+            if any(existing == name for existing, _arm in owner.arms):
+                raise ValueError(f"codec.html: duplicate form name {name!r} in oneof {owner.field}")
+            arm_parts: list = []
+            owner.arms.append((name, Template(parts=arm_parts)))
+            stack.append(arm_parts)
+            block_holes.append(None)
+            block_tags.append("form")
+            ctx.append(f"{ctx[-1]}/{name}")
+        elif val in ("/each", "/if", "/scope", "/oneof", "/form"):
             expected = val[1:]
             if len(stack) == 1:
                 raise ValueError(f"codec.html: unexpected closing block {val}")
@@ -607,6 +641,11 @@ def _build(
                     if hole.count is None:
                         observed_max = maximum if maximum is not None else minimum
                         hole.count = (minimum, minimum, observed_max)
+            if val == "/oneof":
+                if any(not isinstance(part, str) or part.strip() for part in stack[-1]):
+                    raise ValueError(f"codec.html: oneof {hole.field} may contain only {{{{#form}}}} blocks")
+                if len(hole.arms) < 2:
+                    raise ValueError(f"codec.html: oneof {hole.field} requires at least two form arms")
             stack.pop()
             ctx.pop()
         elif val.startswith("@volatile:"):

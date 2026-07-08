@@ -1,5 +1,6 @@
 from webarchiver.site_ai.template_tree import assert_extract, induce
 from webarchiver.site_ai.template_tree.codec import to_codec_html
+from webarchiver.site_ai.template_tree.tool import scan_codec_relations
 
 
 def _dp_lcs_len(a, b):
@@ -80,37 +81,45 @@ def test_attribute_value_variation_is_a_hole():
     assert 'class="buy"' in codec
 
 
-def test_induction_proposes_cross_field_equal_assert():
+def test_equal_relation_is_scanned_not_proposed_and_llm_authors_the_assert():
     def page(i):
         return (
             f'<html><body><main><span class="price">${10 + i}.00</span>'
             f'<span class="mirror">${10 + i}.00</span></main></body></html>'
         )
 
-    t = induce([{"html": page(i)} for i in range(6)])[0]
+    samples = [{"html": page(i)} for i in range(6)]
+    t = induce(samples)[0]
     assert {"price", "mirror"} <= set(t.fields)
-    assert t.meta["record_asserts"] == [{"assert": "equal", "fields": ["price", "mirror"], "tol": "exact"}]
+    assert "record_asserts" not in t.meta and "derives" not in t.meta   # U11: induction outputs pure structure
+    scan = scan_codec_relations(to_codec_html(t), samples)
+    assert {"assert": "equal", "fields": ["mirror", "price"], "verified_on": 6} in scan["equal_pairs"]
 
+    t.meta["record_asserts"] = [{"assert": "equal", "fields": ["price", "mirror"], "tol": "exact"}]  # the LLM's call
     bad = assert_extract(t, page(3).replace('<span class="mirror">$13.00</span>', '<span class="mirror">$99.00</span>'))
     assert bad.status == "drift"
     assert any(d.kind == "equal" for d in bad.drift)
 
 
-def test_induction_proposes_slug_derive_and_drops_duplicate_storage():
+def test_slug_derive_is_scanned_not_proposed_and_llm_authors_the_annotation():
     def page(i):
         return (
             f"<html><body><main><h1>Product {i} Deluxe</h1>"
             f'<span class="slug">product-{i}-deluxe</span></main></body></html>'
         )
 
-    t = induce([{"html": page(i)} for i in range(6)])[0]
+    samples = [{"html": page(i)} for i in range(6)]
+    t = induce(samples)[0]
     slug = t.fields["slug"]
-    assert slug.derive == ["slugify", {"field": "h1"}]
-    assert t.meta["derives"]["slug"]["fn"] == ["slugify", {"field": "h1"}]
+    assert slug.derive is None and "derives" not in t.meta              # U11: no auto-derive
+    scan = scan_codec_relations(to_codec_html(t), samples)
+    assert {"field": "slug", "fn": ["slugify", {"field": "h1"}], "fields": ["h1"], "verified_on": 6} in scan["derive_candidates"]
 
+    slug.derive = ["slugify", {"field": "h1"}]                          # the LLM's call
+    t.meta["derives"] = {"slug": {"fn": slug.derive, "match": "exact", "on_fail": "hard_fail"}}
     ok = assert_extract(t, page(7))
     assert ok.status == "ok"
-    assert ok.extracted == {"h1": "Product 7 Deluxe"}
+    assert ok.extracted == {"h1": "Product 7 Deluxe"}                   # derived value asserted, not stored
 
     bad = assert_extract(t, page(7).replace("product-7-deluxe", "wrong-slug"))
     assert bad.status == "drift"

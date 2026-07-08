@@ -6,7 +6,6 @@ from webarchiver.application.capture_replay_interpretation import (
     build_capture_replay_interpretation,
     normalize_content_type_header,
 )
-from webarchiver.application.capture_revisit_profile import capture_revisit_candidate_profile
 from webarchiver.db.models import Artifact, ContentTypeCode, GetCapture, PostCapture, Url
 from webarchiver.replay.memento import memento_descriptor_for_capture
 

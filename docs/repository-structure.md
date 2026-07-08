@@ -153,7 +153,6 @@ trial 包的 restricted subprocess runtime，负责：
 链接与页面价值评分构件：
 
 - `link_features.py` — 链接特征提取
-- `link_scorer.py` — 链接评分
 - `topic_profile.py` — topic profile config model / loader
 - `topic_terms.py` — topic term normalization / matching
 - `page_value.py` — 页面价值评估
@@ -221,8 +220,8 @@ HTTP 参数校验和数据库查询留在 `api/routes_replay.py`；可测试、�
 
 - `generation_workflow.py` — 分析样本、生成/重写、注册、试跑、写回与 note 记录
 - `script_generation.py` — 生成脚本文件与注册 helper
-- `service.py`、`policy.py`、`routing.py`、`script_folders.py` — apex 触发、路由和脚本目录物化，service 只保留轻量编排
-- `contracts.py`、`site_packages.py`、`generation_inputs.py`、`generation_payloads.py`、`generation_workflow.py`、`package_governance.py`、`review_governance.py`、`autonomy.py`、`package_paths.py`、`package_lineage.py`、`package_io.py`、`package_materialization.py`、`round_trip_samples.py`、`agent_run_config.py`、`package_promotion.py`、`package_crawlers.py`、`package_migration.py`、`trial_governance.py`、`codec_governance.py`、`codec_governance_meta.py`、`codec_governance_validation.py`、`codec_loader.py`、`codec_source_cache.py`、`historical_acceptance.py`、`execution.py`、`package_runtime.py`、`runtime_assertions.py`、`execution_assertions.py`、`tool_catalog.py`、`tool_queries_support.py`、`tool_queries_apex.py`、`tool_queries_sql.py`、`tool_queries.py`、`tool_codec.py`、`tools.py` — apex 包契约、薄 API 汇总、生成输入解析/生成 payload 原语、生成/重写闭环、生成拒绝与 package 级治理、review 与 autonomy 规则、路径/lineage/io/物化/历史样本分配/agent 运行边界/promote/crawler/migration 原语、trial package 查询/运行状态、codec governance 门面、codec meta 推导、codec 合约校验、codec 加载与热路径缓存、历史 record 重放验收、站点 AI 执行编排、渲染入口、运行时断言、执行期 codec/artifact 断言和 MCP 工具面
+- `service.py`、`policy.py`、`routing.py` — apex 触发和路由，service 只保留轻量编排
+- `contracts.py`、`site_packages.py`、`generation_inputs.py`、`generation_payloads.py`、`generation_workflow.py`、`package_governance.py`、`review_governance.py`、`autonomy.py`、`package_paths.py`、`package_lineage.py`、`package_io.py`、`package_materialization.py`、`round_trip_samples.py`、`agent_run_config.py`、`package_promotion.py`、`package_crawlers.py`、`package_migration.py`、`trial_governance.py`、`codec_governance.py`、`codec_governance_meta.py`、`codec_governance_validation.py`、`codec_loader.py`、`codec_source_cache.py`、`historical_acceptance.py`、`execution.py`、`package_runtime.py`、`runtime_assertions.py`、`execution_assertions.py`、`tool_catalog.py`、`tool_queries_support.py`、`tool_queries_apex.py`、`tool_queries_sql.py`、`tool_codec.py`、`tools.py` — apex 包契约、薄 API 汇总、生成输入解析/生成 payload 原语、生成/重写闭环、生成拒绝与 package 级治理、review 与 autonomy 规则、路径/lineage/io/物化/历史样本分配/agent 运行边界/promote/crawler/migration 原语、trial package 查询/运行状态、codec governance 门面、codec meta 推导、codec 合约校验、codec 加载与热路径缓存、历史 record 重放验收、站点 AI 执行编排、渲染入口、运行时断言、执行期 codec/artifact 断言和 MCP 工具面
 
 `site_ai` 可以调用 `src/webarchiver/ai/` 的 LLM/ML 接口，但 `ai` 不应反向依赖 `site_ai`。
 

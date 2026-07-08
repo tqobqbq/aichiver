@@ -13,7 +13,6 @@ from webarchiver.application.script_execution_types import (
     ScriptExecutionResult,
     TrialBlockedResult,
     TrialCapturedResult,
-    TrialExecutionError,
 )
 from webarchiver.site_ai.contracts import RenderResult
 from webarchiver.site_ai.execution import (

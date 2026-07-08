@@ -7,6 +7,7 @@ from sqlalchemy.orm import Session
 from webarchiver.db.models import CrawlerScript, SiteAiPackage, SiteAiRecordView
 from webarchiver.route_packages.lifecycle import PRODUCTION_PACKAGE_STATUSES
 from webarchiver.site_ai.contracts import SiteAiPackageManifest
+from webarchiver.site_ai.execution_assertions import drift_evidence
 from webarchiver.site_ai.kadoa_gate import validate_historical_acceptance
 from webarchiver.site_ai.runtime_assertions import SiteAiAssertionError
 from webarchiver.storage.factory import build_artifact_storage
@@ -158,7 +159,7 @@ def candidate_reextract_payloads(
                     "artifact_id": artifact_id,
                     "url": row.source_url,
                     "status": result.status,
-                    "drift": [item.to_json() for item in result.drift[:5]],
+                    **drift_evidence([item.to_json() for item in result.drift], package_path=package.package_path),
                     "quality": result.quality,
                 },
             )
@@ -170,7 +171,7 @@ def candidate_reextract_payloads(
                 "quality": result.quality,
                 "residual_breakdown": result.residual_breakdown,
                 "status": result.status,
-                "drift": [item.to_json() for item in result.drift[:5]],
+                "drift": [item.to_json() for item in result.drift],
                 "_codec_meta": dict(plan.meta),
             }
         )

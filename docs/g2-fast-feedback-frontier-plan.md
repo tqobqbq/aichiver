@@ -1,6 +1,6 @@
 # G2 主线二:高性能极简 fast-feedback 主题 frontier 方案(v2 定稿)
 
-最后更新:2026-07-03
+最后更新:2026-07-06(施工落地后的 as-built 修正)
 
 v1(2026-06-27)经代码逐条核查后修订为本 v2。v2 的每条"现状"描述均以 `文件:行号` 为准;所有开放决策已于 2026-07-02/03 拍板,本文即施工依据。
 
@@ -85,13 +85,16 @@ HTML page captured
 
 ```text
 urls(现有四元组表原地加列,身份/去重/ingest_discovered_url 全不动):
-  state SMALLINT NOT NULL DEFAULT 0    -- 0 queued, 1 fetched, 2 failed, 3 skipped
+  state VARCHAR(16) NOT NULL DEFAULT 'queued'
+                                       -- 实施修正:字符串词表替代原计划的 SMALLINT 0-3,直读直写;
+                                       -- 运行态 queued/fetched/failed + 操作员覆盖态
+                                       -- pending_human/suppressed/retired(配套 suppression_reason 列)。
                                        -- 注意:没有 fetching。inflight 只在内存(_inflight set),
                                        -- 崩溃不会留下卡死的中间态。
-  score SMALLINT NOT NULL DEFAULT 0    -- 0-100 优先级分
-  topic_score SMALLINT NOT NULL DEFAULT 0
-  uncertainty SMALLINT NOT NULL DEFAULT 100
-  content_signature VARCHAR(64)        -- 迁自 topic_frontier_states.last_content_signature
+  score INTEGER NOT NULL DEFAULT 0     -- 0-100 优先级分
+  topic_score INTEGER NOT NULL DEFAULT 0
+  uncertainty INTEGER NOT NULL DEFAULT 100
+  content_signature VARCHAR(64)        -- 逻辑上迁自 topic_frontier_states.last_content_signature
 
 captures / artifacts:现状不变(资产 bytes 走 content-addressed artifact)。
 
@@ -109,6 +112,8 @@ captures / artifacts:现状不变(资产 bytes 走 content-addressed artifact)�
 5. 索引:`CREATE INDEX ix_urls_frontier ON urls (state, score DESC) WHERE state = 0;`
    仅服务统计与重建。**refill 保持现有 url-id keyset 分页 + 内存堆排序设计**(避免热行扫描与饥饿),不改为 `ORDER BY score DESC` 全表方式。
 
+实施修正(2026-07-06):实际落地走仓库的 `0099_final_schema` 全量建表 DDL 流水线——模型定义原地改写,**没有增量 ALTER,也没有回填**,旧 `topic_frontier_states` 数据随 schema 重置直接废弃(与"执行历史只剩日志"同级的知情取舍)。索引落地为普通复合索引 `ix_urls_state_score (state, score)`,非 partial DESC 形式;"仅服务统计与重建、refill 走 keyset 分页"的约束不变。
+
 ### 3.3 运行时队列
 
 现有 `RuntimeFrontierQueue`(堆 + keyset refill + `_seen`/`_inflight`,`application/frontier_runtime_queue.py`)保留,新增 fast lane:
@@ -123,6 +128,8 @@ def pop(self):
 ```
 
 实现要点:fast lane 弹出后仍走既有"重投影 + `is_executable` 复查"路径——**插队不豁免限速与域压制**。崩溃语义:fast lane 与 pending 一起丢,URL 留在 `urls`,以后照常抓,只是不训练。
+
+实施修正(2026-07-06):落地为独立的 `FastFeedbackLane`(FIFO,容量 256),`push` 只查 lane 自身成员——**不查队列 `_seen`/`_inflight`**(pipeline 层拿不到 runner 的队列实例,不为此引入耦合)。因此同一 id 可能同时在 lane 与堆中登记,由"弹出后 `is_executable` 复查"兜底:后到的副本按 stale 丢弃,代价一次多余投影。弹出时若 id 已 inflight 则直接丢弃不回排——并发中的那次抓取会照常消费 pending 并训练。
 
 ### 3.4 FTRL 单文件持久化
 
@@ -163,7 +170,7 @@ def admit_probability(score: int, *, threshold: int, floor: int) -> float:
 
 - 默认 `admit_threshold=60`,`admit_floor=20`。
 - **≥T:全部入表**(不占概率名额;仅受 `page_admit_safety_limit`(默认 300)这一纯粹的病态页保护)。
-- **[L,T):按 p 抽,且每页最多 `probabilistic_admit_per_page`(默认 2)个**——低分行是永久落盘的,必须限量。
+- **[L,T):按 p 抽,且每页最多 `probabilistic_admit_per_page`(默认 2)个**——低分行是永久落盘的,必须限量。(实施注记:该段按随机顺序抽签消耗名额——若按分数顺序,名额会集中在 T 下沿,低分尾部被重新截断,§5.3 反对 min_score 的同一理由在这里同样成立。)
 - **低分探索由此天然存在**:概率入表的低分 URL 与高分 URL 同池参加 fast-feedback 加权抽样(§5.3 权重下限 1.0),模型能收到"圈外"反馈——这替代了 v1 删掉的 probe/Thompson/rejected-pool 全部探索机制,且不需要任何额外部件。
 - **冷启动可行**:无 profile 时分数集中在 15-45,概率通道保证每页仍有少量入表,闭环能启动(v1 的硬阈值 60 会导致第一天零 admission、训练死锁)。
 - hard gate 拒绝的 URL **不参与概率**,绝对不入表。
@@ -194,6 +201,7 @@ tracking/session 参数:照旧 normalize + canonical 去重
 - **执行时**:所有 URL 统一 GET;**处理路径由响应 content-type 决定**——非 HTML → `store_artifact(bytes)` + capture 行,跳过解析/抽链/save_data/主题打分;是 HTML → 完整流水线。判断以响应为准:无后缀的伪装资产、返回 HTML 的"资产 URL"(错误页)都自愈,预判错了也不产生错误处理。
 - **训练**:fast-feedback 挑选时按后缀现算排除资产;即便漏网被选中,训练门(content-type 非 HTML 不训练)兜底,丢 pending 即可,无害。
 - **回放**:经 `replay_urlkey_capture_index` 按 URLKEY 关联(现机制)。
+- **实施修正(2026-07-06)**:`scheduler/path_heuristics.py` 原本把资产后缀分类为 `non-html-asset` 投影压制,导致入表资产永不执行——本清单(§6)当初漏列该文件。已修复:asset 类只降排序(priority −40),不再压制;后缀判定统一复用 `url-filter-policy.json` 的 `asset_suffixes` 单一真相源(消除本地表含 .pdf、缺字体/媒体的分叉;`.pdf` 现按普通链接打分)。另:browser tier(escalation)抓到的非 HTML 现以 `response.body()` 原始 bytes 归档(此前是 Chromium DOM 包装),且 content-type 缺失不再回退 `text/html`。
 - 已知取舍(知情决策):事后经队列抓到的资产可能与页面捕获时刻的版本不一致或已 404。
 
 ---
@@ -210,7 +218,7 @@ pop 命中才训练 / miss 不训练且无回退 / 失败与 parked discard / TT
 1. **抽样池**:本批**已入表**的 HTML(后缀现算排除资产),替代 probe 的 accepted+soft+hard 三段池;删除 `choose_probe`、`StructuralThompsonSampler`、`risk_aware_epsilon` 及其配置。
 2. **顺序**:入表拿到 url_id → `push_front` 成功 → 才 `PENDING_TRAINING_FEATURES.put`(现在是 ingest 时无条件 put)。
 3. **fast lane 消费**(§3.3)。
-4. **训练门**:响应 content-type 非 HTML → 不训练(替代 v1 的 kind 门)。
+4. **训练门**:响应 content-type 非 HTML → 不训练(替代 v1 的 kind 门)。(实施修正:run payload 现随 `page_topic_score` 一并携带 `content_type`,`train_if_pending` 复查且为**硬门**——content_type 缺失或非 HTML 一律不训,自定义脚本伪造 page_topic_score 也训不了;代价=无 content-type 头的 HTML 捕获不训练,知情取舍。)
 5. **reward 切换**(§5.4)。
 
 改名与紧凑化顺带做:`PendingProbeFeature→PendingTrainingFeature`、`PendingProbeFeatureCache→PendingTrainingFeatureCache`、`PENDING_PROBES→PENDING_TRAINING_FEATURES`;`x` 从 `dict` 改 `tuple(sorted(int(fid) for fid in x))`(特征值恒 1.0)。

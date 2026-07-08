@@ -4,7 +4,7 @@ from dataclasses import dataclass, field
 from datetime import UTC, datetime
 import json
 
-from webarchiver.capture.base import CaptureResult
+from webarchiver.capture.base import CaptureResult, is_html_content_type
 from webarchiver.db.enums import CaptureStatus, TopicTermStatus, TriggerType
 from webarchiver.db.codebooks import content_type_codes
 from webarchiver.db.models import GetCapture, TopicScorerVersion, TopicTermCandidate, Url
@@ -45,10 +45,10 @@ class SaveResult:
 
 def is_html_capture(capture_result: object) -> bool:
     """Processing route is decided by the response content type, not the URL."""
-    content_type = str(getattr(capture_result, "content_type", "") or "").lower()
-    if "html" in content_type:
-        return True
-    return not content_type and bool(getattr(capture_result, "html", None))
+    content_type = getattr(capture_result, "content_type", None)
+    if content_type:
+        return is_html_content_type(str(content_type))
+    return bool(getattr(capture_result, "html", None))
 
 
 class BaselineCrawlerScript:
@@ -96,7 +96,8 @@ class BaselineCrawlerScript:
     ) -> tuple[bytes, str, int]:
         response_bytes = capture_result.raw_bytes or (capture_result.html or capture_result.text_content or "").encode("utf-8")
         if not self.save_useful_information_only or not is_html_capture(capture_result):
-            return response_bytes, capture_result.content_type or "application/octet-stream", 0
+            fallback = "text/html" if is_html_capture(capture_result) else "application/octet-stream"
+            return response_bytes, capture_result.content_type or fallback, 0
 
         source_text = capture_result.html or capture_result.text_content or response_bytes.decode("utf-8", errors="ignore")
         useful_text = readable_text_preview(source_text)
@@ -170,13 +171,11 @@ class BaselineCrawlerScript:
         ctx: ScriptContext,
         url: str,
         capture_result: CaptureResult,
-        capture_id: int | None,
         *,
         page_topic_score: int = 0,
     ) -> list[dict[str, object]]:
         discovered = self._record_discovered_urls(
             ctx,
-            capture_id=capture_id,
             source_url=capture_result.final_url or url,
             html=capture_result.html or "",
             source_page_score=page_topic_score,
@@ -185,7 +184,6 @@ class BaselineCrawlerScript:
             self._record_network_discovered_urls(
                 ctx,
                 capture_result,
-                source_capture_id=capture_id,
                 source_page_score=page_topic_score,
             )
         )
@@ -207,7 +205,7 @@ class BaselineCrawlerScript:
             # Non-HTML responses only store bytes: no parsing, no link
             # discovery, no topic scoring, no training.
             discovered = (
-                self.discover_urls(ctx, url, capture_result, save.capture_id, page_topic_score=page_topic_score or 0)
+                self.discover_urls(ctx, url, capture_result, page_topic_score=page_topic_score or 0)
                 if is_html
                 else []
             )
@@ -354,7 +352,6 @@ class BaselineCrawlerScript:
         self,
         ctx: ScriptContext,
         *,
-        capture_id: int,
         source_url: str,
         html: str,
         source_page_score: int = 0,
@@ -365,7 +362,6 @@ class BaselineCrawlerScript:
         scorer_parameters = self._active_topic_scorer_parameters(getattr(ctx, "db", None))
         result = self._discovered_url_ingestor().ingest_html_links(
             ctx,
-            capture_id=capture_id,
             source_url=source_url,
             html=html,
             topic_profile=topic_profile,
@@ -477,7 +473,6 @@ class BaselineCrawlerScript:
         ctx: ScriptContext,
         capture_result,
         *,
-        source_capture_id: int | None = None,
         source_page_score: int = 0,
     ) -> list[dict[str, object]]:
         metadata = getattr(capture_result, "metadata", None)
@@ -485,7 +480,6 @@ class BaselineCrawlerScript:
         result = self._discovered_url_ingestor().ingest_network_urls(
             ctx,
             raw_urls=raw_urls,
-            source_capture_id=source_capture_id,
             source_page_score=source_page_score,
         )
         return result.discovered

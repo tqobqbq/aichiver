@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from webarchiver.capture.base import CaptureResult
+from webarchiver.capture.base import CaptureResult, is_html_content_type
 from webarchiver.capture.network_policy import NetworkRouteAction, decide_network_route
 from webarchiver.capture.proxy_context import (
     current_capture_proxy,
@@ -83,11 +83,12 @@ def capture_with_playwright(
         page.on("response", lambda response: resource_urls.append(response.url))
 
         response = page.goto(url, wait_until="networkidle", timeout=int(settings.default_playwright_timeout_seconds * 1000))
-        html = page.content()
+        rendered = page.content()
         final_url = page.url
         headers: dict[str, str] = {}
         content_type = None
         status_code = None
+        response_body: bytes | None = None
         if response is not None:
             try:
                 headers = dict(response.headers)
@@ -98,16 +99,24 @@ def capture_with_playwright(
                 status_code = response.status
             except Exception:
                 status_code = None
+        # Header-less responses count as HTML: `rendered` is all we have.
+        is_html = content_type is None or is_html_content_type(content_type)
+        if response is not None and not is_html:
+            # Non-HTML: archive the network response, not Chromium's DOM wrapper.
+            try:
+                response_body = response.body()
+            except Exception:
+                response_body = None
         captured_state = _safe_storage_state(context)
         browser.close()
     return CaptureResult(
         request_url=url,
         final_url=final_url,
         status_code=status_code,
-        content_type=content_type or "text/html",
-        html=html,
-        raw_bytes=html.encode("utf-8"),
-        text_content=html,
+        content_type=content_type,
+        html=rendered if is_html else None,
+        raw_bytes=response_body if response_body is not None else rendered.encode("utf-8"),
+        text_content=rendered if is_html else None,
         metadata={
             "headers": headers,
             "transport": "playwright",

@@ -114,10 +114,9 @@ def assert_extract(template: Template | Plan, html: str) -> AssertResult:
     plan = template if isinstance(template, Plan) else None
     template = _template(template)
     canon = canonicalize(html)
-    lead_literal = _first_literal(template.parts, plan)
-    if lead_literal is not None and _find_anchor(lead_literal, plan, canon, 0, len(canon)) == -1:
-        lead = _literal_anchor(lead_literal, plan)
-        return _empty_result("route_mismatch", [DriftItem(template.page_type, "route", "root_anchor_absent", expected=lead[:48])], {})
+    gate = _route_gate(template, plan, canon)
+    if gate is not None:
+        return _empty_result("route_mismatch", [gate], {})
     drift: list[DriftItem] = []
     state = _ResidualState(canon)
     record, _, routed, rendered_len = _extract(template.parts, state, 0, len(canon), drift, template.meta, plan=plan, rpos=0)
@@ -138,6 +137,28 @@ def extract(template: Template | Plan, html: str) -> dict:
 
 def _template(value: Template | Plan) -> Template:
     return value.template if isinstance(value, Plan) else value
+
+
+def _route_gate(template: Template, plan: Plan | None, canon: Canon) -> DriftItem | None:
+    """Root route check (§3.1/§4.3-⑤): the first top-level anchor must be on the page.
+
+    A template opening with a oneof generalizes the check to *any arm lead present*;
+    all leads absent means the page shape is entirely unknown — a routing signal,
+    not template drift."""
+    for p in template.parts:
+        if isinstance(p, str):
+            lit = _literal_anchor(p, plan)
+            if not lit:
+                continue
+            if _find_anchor(p, plan, canon, 0, len(canon)) == -1:
+                return DriftItem(template.page_type, "route", "root_anchor_absent", expected=lit[:48])
+            return None
+        if p.kind == "oneof":
+            leads = [_first_anchor(arm.parts, plan) or "" for _name, arm in p.arms or ()]
+            if any(lead and _find_anchor_text(lead, canon, 0, len(canon)) != -1 for lead in leads):
+                return None
+            return DriftItem(p.field, "route", "no_form_anchor", expected=[lead[:48] for lead in leads])
+    return None
 
 
 def _empty_result(status: str, drift: list[DriftItem], record: dict) -> AssertResult:
@@ -186,7 +207,7 @@ def _empty_residual_quality() -> dict[str, object]:
 
 def _status(drift: list[DriftItem]) -> str:
     kinds = {d.kind for d in drift}
-    if kinds & {"anchor", "iterator", "json", "equal", "route", "volatile", "derive"}:
+    if kinds & {"anchor", "iterator", "json", "equal", "route", "volatile", "derive", "oneof"}:
         return "drift"                       # structure / invariant-JSON / cross-field relation changed
     if "slot" in kinds:
         return "extract_incomplete"          # structure ok, a required value is missing
@@ -259,8 +280,8 @@ def _store_json_path(p, path: str, value: object, record: dict, align: dict, dri
         if extracted is None:
             drift.append(DriftItem(f"{name}.{path}", "json", "json_string_boundary_mismatch", value, spec))
             return
-        for field, item in extracted.items():
-            record[field] = item
+        for field_name, item in extracted.items():
+            record[field_name] = item
         return
     record[f"{p.field}.{path}"] = value
 
@@ -432,6 +453,26 @@ def _extract(
                     rpos = child_rpos
             elif mode != "no_store":
                 record[p.field] = None
+        elif p.kind == "oneof":              # §4.3-③: declaration order = priority, first clean arm wins
+            attempts: list[dict] = []
+            for arm_name, arm in p.arms or ():
+                lead = _first_anchor(arm.parts, plan)
+                if lead and _find_anchor_text(lead, canon, pos, nb) == -1:
+                    attempts.append({"form": arm_name, "reason": "form_anchor_absent", "expected": lead[:48]})
+                    continue
+                sub_drift: list[DriftItem] = []       # probe buffer — a losing arm's drift is not page drift
+                child = state.fork()
+                sub, _, routed, child_rpos = _extract(arm.parts, child, pos, nb, sub_drift, meta, f"{name}.{arm_name}.", mode, plan=plan, rpos=rpos)
+                if routed and not sub_drift:          # arm-local status ok: structure held, required slots filled
+                    state.merge(child)
+                    if mode != "no_store":
+                        record[p.field] = {"form": arm_name, **sub}
+                    rpos = child_rpos
+                    break
+                first = sub_drift[0].to_json() if sub_drift else {"reason": "form_route_lost"}
+                attempts.append({"form": arm_name, **first})
+            else:
+                drift.append(DriftItem(name, "oneof", "no_form_matched", observed=attempts))
         elif p.content_kind == "rich_html":
             chunk = canon.raw(pos, nb)
             rstart = rpos
@@ -582,8 +623,7 @@ def _literal_html(parts: list) -> str:
         if isinstance(part, str):
             out.append(part)
             continue
-        child = part.item or part.body
-        if child is not None:
+        for child in part.subtemplates():
             out.append(_literal_html(child.parts))
     return "".join(out)
 

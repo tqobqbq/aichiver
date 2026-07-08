@@ -12,7 +12,7 @@ def test_readiness_snapshot_reports_runtime_projection_without_durable_queue() -
     settings = Settings(secret_key="x" * 40, local_readiness_mode=True, flaresolverr_endpoint="http://fs.local:8191")
     projected = [
         SimpleNamespace(status="queued", hints=SimpleNamespace(suppression_hint=None)),
-        SimpleNamespace(status="suppressed", hints=SimpleNamespace(suppression_hint="non-html-asset")),
+        SimpleNamespace(status="suppressed", hints=SimpleNamespace(suppression_hint="search-results")),
     ]
 
     with patch("webarchiver.application.readiness.FrontierRunner") as runner_cls, patch(

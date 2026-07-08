@@ -11,7 +11,6 @@ from webarchiver.route_packages.lifecycle import (
     PRODUCTION_PACKAGE_STATUSES,
     REJECTABLE_PACKAGE_STATUSES,
     approve_package,
-    freeze_package,
     mark_package_rewrite_in_progress,
     production_checkpoint_decision,
     reject_package,

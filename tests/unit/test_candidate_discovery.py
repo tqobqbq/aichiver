@@ -134,6 +134,10 @@ def test_local_and_unsafe_urls_are_hard_rejected() -> None:
     control = apply_hard_filters(_candidate("https://example.com/a\x00b"), policy)
     assert control.reject_reason == "control-characters"
 
+    # a fragment on a real host is just that page — fetchable, not rejected
+    homepage = apply_hard_filters(_candidate("https://example.com#top"), policy)
+    assert homepage.decision == "accepted"
+
 
 def test_relative_fragment_and_traps_still_hard_rejected() -> None:
     policy = _policy()
@@ -174,15 +178,43 @@ def test_admission_threshold_probabilistic_quota_and_floor() -> None:
     admitted = ingestor._admit(ctx, [high, mid_a, mid_b, low, rejected])
 
     admitted_urls = {candidate.url for candidate in admitted}
-    assert admitted_urls == {"https://example.com/high", "https://example.com/mid-a"}
+    assert "https://example.com/high" in admitted_urls
+    # exactly one of the two mid candidates wins the per-page quota of 1;
+    # which one is up to the rng draw order, not their (equal) scores
+    mids = {mid_a.admission_reason, mid_b.admission_reason}
+    assert mids == {"probabilistic", "probability-quota-exhausted"}
+    assert len(admitted_urls) == 2
     assert high.admission_reason == "score-threshold"
-    assert mid_a.admission_reason == "probabilistic"
-    assert mid_b.admission_reason == "probability-quota-exhausted"
     assert low.admission_reason == "below-floor"
     assert rejected.url_id is None
     assert high.url_id is not None
     # admitted rows got their scores persisted onto the url row
     assert ctx.url_rows[0].score == 80
+
+
+class _ReversingRandom(_FixedRandom):
+    """Draws always succeed; shuffle deterministically reverses the sequence."""
+
+    def shuffle(self, seq) -> None:  # type: ignore[override]
+        seq.reverse()
+
+
+def test_probabilistic_band_draws_in_random_order_not_by_rank() -> None:
+    policy = _policy(admit_threshold=60, admit_floor=20, probabilistic_admit_per_page=1)
+    ingestor = DiscoveredUrlIngestor(policy=policy, rng=_ReversingRandom(0.0))
+    ctx = _Context()
+    upper = _candidate("https://example.com/upper")
+    upper.score = CandidateScore(priority_score=55)
+    lower = _candidate("https://example.com/lower")
+    lower.score = CandidateScore(priority_score=25)
+
+    admitted = ingestor._admit(ctx, [upper, lower])
+
+    # rank order would hand the quota to 55 every time; the shuffled draw
+    # lets the low tail through, which is the whole point of the band
+    assert [candidate.url for candidate in admitted] == ["https://example.com/lower"]
+    assert lower.admission_reason == "probabilistic"
+    assert upper.admission_reason == "probability-quota-exhausted"
 
 
 def test_admission_probability_not_selected_and_safety_limit() -> None:
@@ -226,7 +258,6 @@ def test_ingest_html_links_admits_scores_and_selects_fast_feedback() -> None:
     ctx = _Context()
     result = ingestor.ingest_html_links(
         ctx,
-        capture_id=7,
         source_url="https://example.com/start",
         html='<main><a href="/topic/maria">Maria-sama ga Miteru</a></main><img src="/logo.png">',
         topic_profile=_profile(),
@@ -234,7 +265,7 @@ def test_ingest_html_links_admits_scores_and_selects_fast_feedback() -> None:
         source_page_score=80,
     )
     assert ("https://example.com/topic/maria", "get") in ctx.ingested
-    assert result.accepted_count == len(result.discovered) == 2
+    assert len(result.discovered) == 2
     assert result.fast_feedback_url_id is not None
     # the fast-feedback pick is the HTML link, never the asset
     picked = next(item for item in result.discovered if item["url_id"] == result.fast_feedback_url_id)
@@ -252,7 +283,6 @@ def test_ingest_html_links_deduplicates_canonical_variants() -> None:
     ctx = _Context()
     result = ingestor.ingest_html_links(
         ctx,
-        capture_id=7,
         source_url="https://example.com/start",
         html='<a href="/page?utm_source=a">One</a><a href="/page">Two</a>',
         topic_profile=None,
@@ -271,7 +301,6 @@ def test_ingest_network_urls_scores_as_assets_of_source_page() -> None:
     result = ingestor.ingest_network_urls(
         ctx,
         raw_urls=["https://cdn.example.com/app.js", "not-a-url", "https://cdn.example.com/app.js"],
-        source_capture_id=3,
         source_page_score=90,
     )
     assert len(result.discovered) == 1
@@ -285,7 +314,6 @@ def test_diagnostics_show_admission_stage() -> None:
     ctx = _Context()
     result = ingestor.ingest_html_links(
         ctx,
-        capture_id=7,
         source_url="https://example.com/start",
         html='<a href="/login">Login</a><a href="/topic/x">X</a>',
         topic_profile=None,
@@ -295,6 +323,9 @@ def test_diagnostics_show_admission_stage() -> None:
     blocked = next(item for item in result.diagnostics if item["url"].endswith("/login"))
     assert blocked["decision"] == "hard_rejected"
     assert blocked["steps"][1]["stage"] == "normalize_filter"
+    assert blocked["steps"][2]["stage"] == "score"
+    assert blocked["steps"][2]["status"] == "skipped"
+    assert blocked["steps"][2]["reason"] == "auth-or-account"
     assert blocked["steps"][-1]["stage"] == "admission"
     assert blocked["steps"][-1]["status"] == "not_admitted"
     admitted = next(item for item in result.diagnostics if item["url"].endswith("/topic/x"))
@@ -348,7 +379,6 @@ def test_full_fast_lane_means_no_pending_features_are_cached() -> None:
 
     result = ingestor.ingest_html_links(
         ctx,
-        capture_id=7,
         source_url="https://example.com/start",
         html='<a href="/topic/a">A</a>',
         topic_profile=None,
@@ -356,7 +386,7 @@ def test_full_fast_lane_means_no_pending_features_are_cached() -> None:
         source_page_score=80,
     )
 
-    assert result.accepted_count == 1
+    assert len(result.discovered) == 1
     assert result.fast_feedback_url_id is None
     admitted_id = result.discovered[0]["url_id"]
     assert PENDING_TRAINING_FEATURES.pop(admitted_id) is None
@@ -397,3 +427,9 @@ def test_hashed_ftrl_updates_prediction_toward_reward() -> None:
 def test_policy_clamps_floor_below_threshold() -> None:
     policy = _policy(admit_threshold=50, admit_floor=90)
     assert policy.admit_floor == 49
+
+
+def test_policy_accepts_zero_floor() -> None:
+    # floor 0 is a legitimate band edge: every accepted URL gets some probability
+    policy = _policy(admit_threshold=50, admit_floor=0)
+    assert policy.admit_floor == 0

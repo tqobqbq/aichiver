@@ -103,6 +103,32 @@ def site_ai_tool_definitions() -> list[dict[str, object]]:
             {"codec_html": {"type": "string"}, "record": {"type": "object", "additionalProperties": True}},
             required=["codec_html"],
         ),
+        _tool(
+            "merge_page_codecs",
+            "Mechanically wrap several page-form codec.html artifacts into one root {{#oneof}} codec; "
+            "you decide whether to merge and what each {{#form}} is named. Declaration order is match priority.",
+            {
+                "codecs": {"type": "array", "items": {"type": "string"}},
+                "form_names": {"type": "array", "items": {"type": "string"}},
+            },
+            required=["codecs", "form_names"],
+        ),
+        _tool(
+            "profile_codec_holes",
+            "Read-only per-hole value evidence over stored captures that match the supplied codec: presence, "
+            "distinct counts, entropy, charset mix, URL shape, plus skipped-sample counts. Use it to decide "
+            "{{@volatile:}} / opaque markings yourself — nothing is auto-proposed.",
+            {"codec_html": {"type": "string"}, "limit": {"type": "integer", "minimum": 2, "maximum": 30}},
+            required=["codec_html"],
+        ),
+        _tool(
+            "scan_codec_relations",
+            "Read-only cross-field relation candidates verified on every stored capture that matches the supplied "
+            "codec: exact equal pairs and selected derive relations (each with fields, fn, verified_on), plus "
+            "skipped-sample counts. Use it to decide derives / record_asserts annotations yourself — nothing is auto-proposed.",
+            {"codec_html": {"type": "string"}, "limit": {"type": "integer", "minimum": 2, "maximum": 30}},
+            required=["codec_html"],
+        ),
     ]
 
 

@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from collections import Counter, OrderedDict
+from collections import OrderedDict
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from threading import RLock
@@ -67,15 +67,10 @@ class PendingTrainingFeatureCache:
     def _evict_domain_if_needed(self, apex_domain_id: int | None) -> None:
         if apex_domain_id is None:
             return
-        counts = Counter(row.apex_domain_id for row in self._rows.values())
-        while counts.get(apex_domain_id, 0) >= self.policy.pending_training_per_domain:
-            for url_id, row in list(self._rows.items()):
-                if row.apex_domain_id == apex_domain_id:
-                    self._rows.pop(url_id, None)
-                    counts[apex_domain_id] -= 1
-                    break
-            else:
-                break
+        domain_rows = [url_id for url_id, row in self._rows.items() if row.apex_domain_id == apex_domain_id]
+        overflow = len(domain_rows) - self.policy.pending_training_per_domain + 1
+        for url_id in domain_rows[:overflow]:
+            self._rows.pop(url_id, None)
 
 
 PENDING_TRAINING_FEATURES = PendingTrainingFeatureCache()

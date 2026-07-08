@@ -7,7 +7,12 @@ from sqlalchemy.orm import Session
 from webarchiver.api.deps import db_session
 from webarchiver.api.failures import raise_http_failure
 from webarchiver.api.runtime import archive_service
-from webarchiver.application.capture_manifest import build_capture_debug_package, build_capture_dependency_index, build_capture_manifest, capture_revisit_candidate_profile
+from webarchiver.application.capture_manifest import (
+    build_capture_debug_package,
+    build_capture_dependency_index,
+    build_capture_manifest,
+)
+from webarchiver.application.capture_revisit_profile import capture_revisit_candidate_profile
 from webarchiver.db.models import CrawlerScript, GetCapture, PostCapture
 
 router = APIRouter(prefix="/api/captures", tags=["captures"])

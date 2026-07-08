@@ -127,7 +127,6 @@ def test_repository_structure_doc_marks_canonical_entrypoints_and_transition_deb
     assert "tool_queries_apex.py" in structure
     assert "tool_queries_sql.py" in structure
     assert "tool_catalog.py" in structure
-    assert "tool_queries.py" in structure
     assert "tool_codec.py" in structure
     assert "tools.py" in structure
     assert "src/webarchiver/worker/" in structure

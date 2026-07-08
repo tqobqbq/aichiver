@@ -221,6 +221,8 @@ class FrontierRunner:
                 return payload
 
             if isinstance(result, TrialBlockedResult):
+                # No discard: the URL stays queued and pending features stay
+                # valid for a quick retry; the pending TTL bounds the wait.
                 payload = frontier_run_payloads.trial_blocked_payload(
                     result,
                     item=selected,

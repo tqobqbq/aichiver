@@ -5,33 +5,15 @@ from datetime import datetime
 from typing import Callable
 from urllib.parse import parse_qs, urlparse
 
+from webarchiver.candidate_discovery.config import UrlFilterPolicy, cached_url_filter_policy
+from webarchiver.candidate_discovery.hard_filters import is_asset_url
 from webarchiver.db.enums import PageType
 from webarchiver.parsing.page_classifier import classify_page
 
 _TRANSIENT_HTTP_STATUSES = {408, 425, 429, 500, 502, 503, 504}
 _TERMINAL_HTTP_STATUSES = {400, 401, 403, 404, 405, 410, 451}
-_SEARCH_QUERY_KEYS = {"q", "query", "search", "s", "term"}
 _PAGINATION_QUERY_KEYS = {"page", "p", "offset"}
-_QUERY_TRAP_TOTAL_VALUE_THRESHOLD = 8
-_QUERY_TRAP_REPEATED_VALUE_THRESHOLD = 4
-_AUTH_TOKENS = ("/login", "/logout", "/signin", "/signup", "/account", "/auth", "/session")
-_UTILITY_TOKENS = ("/feed", "/rss", "/api/", "/xmlrpc", "/wp-admin")
 _RENDER_HINT_TOKENS = ("/app", "/viewer", "/embed", "/spa", "/client")
-_ASSET_SUFFIXES = (
-    ".jpg",
-    ".jpeg",
-    ".png",
-    ".gif",
-    ".svg",
-    ".webp",
-    ".ico",
-    ".pdf",
-    ".zip",
-    ".css",
-    ".js",
-    ".json",
-    ".xml",
-)
 
 
 @dataclass(frozen=True, slots=True)
@@ -108,18 +90,19 @@ def evaluate_path_heuristics(
     strategy_hook: StrategyHook | None = None,
 ) -> PathHeuristicHints:
     state = latest_state or LatestUrlState()
+    policy = cached_url_filter_policy()
     parsed = urlparse(url)
     path = (parsed.path or "/").lower()
     query = parse_qs(parsed.query, keep_blank_values=True)
 
-    path_class, priority_hint, revisit_hint, should_render_hint, reasons = _classify_path(url, path, query)
+    path_class, priority_hint, revisit_hint, should_render_hint, reasons = _classify_path(url, path, query, policy)
     suppression_hint: str | None = _default_suppression_for_path_class(path_class)
 
     if _has_pagination(path, query):
         _append_reason(reasons, "pagination")
         priority_hint -= 10
 
-    if _has_search_query(query):
+    if _has_search_query(query, policy):
         _append_reason(reasons, "query-search")
 
     if is_new_candidate(state):
@@ -156,17 +139,24 @@ def evaluate_path_heuristics(
     return _apply_strategy_hook(url, state, hints, strategy_hook)
 
 
-def _classify_path(url: str, path: str, query: dict[str, list[str]]) -> tuple[str, int, str, bool, list[str]]:
-    if path.endswith(_ASSET_SUFFIXES):
+def _classify_path(
+    url: str,
+    path: str,
+    query: dict[str, list[str]],
+    policy: UrlFilterPolicy,
+) -> tuple[str, int, str, bool, list[str]]:
+    if is_asset_url(url, policy):
+        # Admission scores assets for frontier fetching (g2 design); this class
+        # only ranks them late — it must never suppress them.
         return "asset", -40, "rare", False, ["asset"]
-    if any(token in path for token in _AUTH_TOKENS):
+    if any(token in path for token in policy.auth_path_tokens):
         return "auth", -70, "rare", False, ["auth"]
-    if any(token in path for token in _UTILITY_TOKENS):
+    if any(token in path for token in policy.utility_path_tokens):
         return "utility", -35, "rare", False, ["utility"]
-    if _has_search_query(query):
+    if _has_search_query(query, policy):
         reasons = ["search"]
         return "search", -40, "rare", False, reasons
-    if _looks_like_query_trap(query):
+    if _looks_like_query_trap(query, policy):
         return "query_trap", -80, "rare", False, ["query-trap"]
 
     page_type = classify_page(url)
@@ -196,8 +186,6 @@ def _default_suppression_for_path_class(path_class: str) -> str | None:
         return "query-trap"
     if path_class == "auth":
         return "auth-required"
-    if path_class == "asset":
-        return "non-html-asset"
     return None
 
 
@@ -207,8 +195,8 @@ def _looks_dynamic(path: str, query: dict[str, list[str]]) -> bool:
     return any(key.lower() in {"view", "tab", "mode"} for key in query)
 
 
-def _has_search_query(query: dict[str, list[str]]) -> bool:
-    return any(key.lower() in _SEARCH_QUERY_KEYS for key in query)
+def _has_search_query(query: dict[str, list[str]], policy: UrlFilterPolicy) -> bool:
+    return any(key.lower() in policy.search_query_keys for key in query)
 
 
 def _has_pagination(path: str, query: dict[str, list[str]]) -> bool:
@@ -217,13 +205,13 @@ def _has_pagination(path: str, query: dict[str, list[str]]) -> bool:
     return any(key.lower() in _PAGINATION_QUERY_KEYS for key in query)
 
 
-def _looks_like_query_trap(query: dict[str, list[str]]) -> bool:
+def _looks_like_query_trap(query: dict[str, list[str]], policy: UrlFilterPolicy) -> bool:
     if not query:
         return False
     total_values = sum(len(values) for values in query.values())
-    if total_values >= _QUERY_TRAP_TOTAL_VALUE_THRESHOLD:
+    if total_values >= policy.query_trap_total_value_threshold:
         return True
-    return any(len(values) >= _QUERY_TRAP_REPEATED_VALUE_THRESHOLD for values in query.values())
+    return any(len(values) >= policy.query_trap_repeated_value_threshold for values in query.values())
 
 
 def _is_terminal_http_status(status_code: int | None) -> bool:

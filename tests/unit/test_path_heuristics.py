@@ -5,6 +5,7 @@ from datetime import UTC, datetime, timedelta
 
 import pytest
 
+from webarchiver.application.frontier_projection_policy import projected_status
 from webarchiver.db.enums import PageType
 import webarchiver.scheduler.path_heuristics as path_heuristics
 from webarchiver.scheduler.path_heuristics import (
@@ -215,3 +216,39 @@ def test_evaluate_path_heuristics_strategy_hook_can_decline_override(
 
     assert expected.should_render_hint is True
     assert actual == expected
+
+
+def test_asset_urls_rank_low_but_are_never_suppressed(monkeypatch: pytest.MonkeyPatch) -> None:
+    _fail_on_classification(monkeypatch)
+
+    hints = evaluate_path_heuristics("https://example.com/static/logo.png")
+
+    assert hints.path_class == "asset"
+    assert hints.suppression_hint is None
+    assert hints.priority_hint < 0
+    assert hints.should_render_hint is False
+    assert "asset" in hints.reason_tags
+
+
+def test_asset_suffixes_come_from_the_url_filter_policy(monkeypatch: pytest.MonkeyPatch) -> None:
+    _stub_classification(monkeypatch, PageType.ARTICLE)
+
+    font = evaluate_path_heuristics("https://example.com/fonts/body.woff2")
+    pdf = evaluate_path_heuristics("https://example.com/papers/report.pdf")
+
+    assert font.path_class == "asset"
+    assert pdf.path_class == "content"
+
+
+def test_admitted_asset_projects_to_an_executable_status() -> None:
+    hints = evaluate_path_heuristics("https://example.com/img/banner.jpg")
+
+    status = projected_status(
+        latest_state=LatestUrlState(),
+        hints=hints,
+        eligible_by_domain=True,
+        is_retry_candidate=is_retry_candidate,
+        is_revisit_candidate=is_revisit_candidate,
+    )
+
+    assert status == "queued"

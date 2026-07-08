@@ -16,10 +16,8 @@ from typing import Iterable
 from urllib.parse import urlparse
 
 from webarchiver.site_ai.template_tree import embedded
-from webarchiver.site_ai.template_tree.derive import evaluate
 from webarchiver.site_ai.template_tree.lex import Tok, tokenize
 from webarchiver.site_ai.template_tree.model import Hole, Template
-from webarchiver.site_ai.template_tree.safety import is_volatile
 
 _ITER_MIN = 3              # a unit repeating >= this in any one page is an iterator outright
 _ITER_MIN_VARYING = 2      # >= this, plus a per-page count that varies across pages, is also an iterator
@@ -269,7 +267,6 @@ def _build_template(pages: list[list[Tok]], urls: list[str], page_type: str) -> 
         url_patterns=tuple(_url_patterns(urls)),
     )
     tmpl.confidence = _confidence(slots, total)
-    _propose_record_relations(tmpl)
     return tmpl
 
 
@@ -400,8 +397,9 @@ def _emit_tag(tok: Tok, attrsets: list[tuple], lit: list[str], parts: list, name
     """Re-serialise a tag faithfully across pages. Identical-on-every-page → verbatim; a
     value that varies (with a stable name, order and quote) → an attr hole; if attribute
     names/order *or* quote chars differ across pages the whole attribute region becomes one
-    hole (keeps ``<tag`` / ``>`` as stable anchors). Nothing is silently dropped — a
-    per-page-random value is flagged volatile, not deleted."""
+    hole (keeps ``<tag`` / ``>`` as stable anchors). Nothing is dropped or judged (U11):
+    marking a varying value volatile is the LLM's call, made from profile_codec_holes
+    evidence (§5.5)."""
     shapes = {tuple(n for n, _, _ in a) for a in attrsets}
     disp = _attr_disposition(attrsets)
     clean = len(shapes) == 1 and not _mixed_quotes(attrsets)   # per-attr emit needs stable name+order+quote
@@ -425,101 +423,9 @@ def _emit_tag(tok: Tok, attrsets: list[tuple], lit: list[str], parts: list, name
         vals = [v for v in (_attr_value(a, name) for a in attrsets) if v]
         lit.append(f" {name}={quote}")               # quote is consistent across pages (else coarse)
         flush()
-        parts.append(Hole(field=namer.name(f"{base}_{name}"), kind="var",
-                          volatile=_is_volatile_values(vals), samples=tuple(vals)))
+        parts.append(Hole(field=namer.name(f"{base}_{name}"), kind="var", samples=tuple(vals)))
         lit.append(quote)
     lit.append(end)
-
-
-def _propose_record_relations(template: Template) -> None:
-    """Discover per-page value relations (§3.3/§6).
-
-    Induction can safely propose only relations that hold for every aligned sample.
-    Keep the first pass intentionally narrow: exact store-both equality and
-    slugify-derived duplicates. The LLM can still remove or expand these in the
-    authored codec.
-    """
-    holes = _relation_holes(template)
-    if len(holes) < 2:
-        return
-    derived = _propose_slug_derives(template, holes)
-    comparable = [hole for hole in holes if hole.field not in derived]
-    _propose_equal_asserts(template, comparable)
-
-
-def _relation_holes(template: Template) -> list[Hole]:
-    out: list[Hole] = []
-    for hole in template.holes():
-        if (
-            hole.kind == "var"
-            and hole.content_kind == "atomic"
-            and hole.stored
-            and not hole.volatile
-            and not hole.opaque
-            and len(hole.samples) >= 2
-            and all(str(value).strip() for value in hole.samples)
-            and len(set(hole.samples)) > 1
-        ):
-            out.append(hole)
-    return out
-
-
-def _propose_slug_derives(template: Template, holes: list[Hole]) -> set[str]:
-    derived: set[str] = set()
-    derives = dict(template.meta.get("derives") or {}) if isinstance(template.meta.get("derives"), dict) else {}
-    for target in holes:
-        if target.derive is not None:
-            derived.add(target.field)
-            continue
-        if not all(_slug_like(value) for value in target.samples):
-            continue
-        for source in holes:
-            if source is target or len(source.samples) != len(target.samples):
-                continue
-            if all(_slug_like(value) for value in source.samples):
-                continue
-            spec = ["slugify", {"field": source.field}]
-            records = [{source.field: value} for value in source.samples]
-            projected = tuple(evaluate(spec, record) for record in records)
-            if projected != target.samples:
-                continue
-            if all(src == dst for src, dst in zip(source.samples, target.samples, strict=True)):
-                continue
-            target.derive = spec
-            derives.setdefault(target.field, {"fn": spec, "match": "exact", "on_fail": "hard_fail"})
-            derived.add(target.field)
-            break
-    if derives:
-        template.meta["derives"] = derives
-    return derived
-
-
-def _propose_equal_asserts(template: Template, holes: list[Hole]) -> None:
-    asserts = list(template.meta.get("record_asserts") or []) if isinstance(template.meta.get("record_asserts"), list) else []
-    existing = {
-        tuple(spec.get("fields", ()))
-        for spec in asserts
-        if isinstance(spec, dict) and spec.get("assert") == "equal"
-    }
-    for i, left in enumerate(holes):
-        for right in holes[i + 1:]:
-            if len(left.samples) != len(right.samples):
-                continue
-            if left.samples != right.samples:
-                continue
-            fields = [left.field, right.field]
-            key = tuple(fields)
-            if key in existing:
-                continue
-            asserts.append({"assert": "equal", "fields": fields, "tol": "exact"})
-            existing.add(key)
-    if asserts:
-        template.meta["record_asserts"] = asserts
-
-
-def _slug_like(value: object) -> bool:
-    text = str(value).strip()
-    return bool(text) and text == text.lower() and all(c.isalnum() or c == "-" for c in text) and any(c == "-" for c in text)
 
 
 def _attr_text(name: str, value: str, quote: str) -> str:
@@ -551,16 +457,6 @@ def _attr_disposition(attrsets: list[tuple]) -> dict[str, str]:
         vals = [_attr_value(a, k) for a in present]
         disp[k] = "fixed" if (len(present) == len(attrsets) and len(set(vals)) <= 1) else "hole"
     return disp
-
-
-_URLISH = ("/", "http://", "https://", "#", "?", "./", "../", "mailto:", "tel:")
-
-
-def _is_volatile_values(vals: list[str]) -> bool:
-    """Propose volatile for per-page-random tokens, but never for URL-shaped data (§3.5)."""
-    if any(v.startswith(_URLISH) or "/" in v for v in vals):
-        return False
-    return is_volatile(vals)
 
 
 def _confidence(slots: list[_Slot], total: int) -> float:

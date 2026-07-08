@@ -24,7 +24,6 @@ from webarchiver.scoring.topic_profile import TopicProfile
 @dataclass(slots=True)
 class DiscoveryIngestResult:
     discovered: list[dict[str, object]]
-    accepted_count: int
     fast_feedback_url_id: int | None
     diagnostics: list[dict[str, object]] = field(default_factory=list)
 
@@ -52,7 +51,6 @@ class DiscoveredUrlIngestor:
         self,
         ctx: Any,
         *,
-        capture_id: int,
         source_url: str,
         html: str,
         topic_profile: TopicProfile | None,
@@ -62,7 +60,6 @@ class DiscoveredUrlIngestor:
         if not html:
             return DiscoveryIngestResult(
                 discovered=[],
-                accepted_count=0,
                 fast_feedback_url_id=None,
                 diagnostics=[{"stage": "extract", "status": "skipped", "reason": "empty_html"}],
             )
@@ -77,7 +74,6 @@ class DiscoveredUrlIngestor:
         fast_feedback_url_id = self._select_fast_feedback(ctx, admitted)
         return DiscoveryIngestResult(
             discovered=[self._serialize_candidate(candidate) for candidate in admitted],
-            accepted_count=len(admitted),
             fast_feedback_url_id=fast_feedback_url_id,
             diagnostics=self._diagnose_candidates(scored, fast_feedback_url_id=fast_feedback_url_id),
         )
@@ -87,7 +83,6 @@ class DiscoveredUrlIngestor:
         ctx: Any,
         *,
         raw_urls: list[object],
-        source_capture_id: int | None,
         source_page_score: int = 0,
     ) -> DiscoveryIngestResult:
         candidates: list[UrlCandidate] = []
@@ -112,27 +107,32 @@ class DiscoveredUrlIngestor:
         admitted = self._admit(ctx, candidates)
         return DiscoveryIngestResult(
             discovered=[self._serialize_candidate(candidate) for candidate in admitted],
-            accepted_count=len(admitted),
             fast_feedback_url_id=None,
             diagnostics=self._diagnose_candidates(candidates, fast_feedback_url_id=None, extract_stage="network_extract"),
         )
 
     def _build_candidates(self, source_url: str, html: str) -> list[UrlCandidate]:
-        link_context_by_url: dict[str, dict[str, str | None]] = {}
-        for link in extract_links(source_url, html):
-            link_context_by_url.setdefault(
-                link.target_url,
-                {
-                    "anchor_text": link.anchor_text,
-                    "surrounding_text": link.surrounding_text,
-                    "dom_region": link.dom_region,
-                    "rel": link.rel,
-                },
-            )
-        tree = HTMLParser(html)
         candidates: list[UrlCandidate] = []
         seen: set[str] = set()
-        for selector, attr in (("a[href]", "href"), ("img[src]", "src"), ("script[src]", "src"), ("link[href]", "href"), ("iframe[src]", "src")):
+        for link in extract_links(source_url, html):
+            if link.raw_href.strip().startswith("#") or link.target_url in seen:
+                continue
+            seen.add(link.target_url)
+            candidates.append(
+                UrlCandidate(
+                    url=link.target_url,
+                    source_url=source_url,
+                    source_attr="href",
+                    source_selector="a[href]",
+                    raw_value=link.raw_href,
+                    anchor_text=link.anchor_text,
+                    surrounding_text=link.surrounding_text,
+                    dom_region=link.dom_region,
+                    rel=link.rel,
+                )
+            )
+        tree = HTMLParser(html)
+        for selector, attr in (("img[src]", "src"), ("script[src]", "src"), ("link[href]", "href"), ("iframe[src]", "src")):
             for node in tree.css(selector):
                 value = node.attributes.get(attr)
                 if not value or str(value).strip().startswith("#"):
@@ -141,7 +141,6 @@ class DiscoveredUrlIngestor:
                 if absolute_url in seen:
                     continue
                 seen.add(absolute_url)
-                context = link_context_by_url.get(absolute_url, {})
                 candidates.append(
                     UrlCandidate(
                         url=absolute_url,
@@ -149,10 +148,6 @@ class DiscoveredUrlIngestor:
                         source_attr=attr,
                         source_selector=selector,
                         raw_value=value,
-                        anchor_text=context.get("anchor_text"),
-                        surrounding_text=context.get("surrounding_text"),
-                        dom_region=context.get("dom_region"),
-                        rel=context.get("rel"),
                     )
                 )
         return candidates
@@ -196,48 +191,62 @@ class DiscoveredUrlIngestor:
     def _admit(self, ctx: Any, scored: list[UrlCandidate]) -> list[UrlCandidate]:
         """Probability admission into `urls`; hard-rejected candidates never enter."""
         admitted: list[UrlCandidate] = []
-        quota = self.policy.probabilistic_admit_per_page
         candidates = sorted(
             (candidate for candidate in scored if candidate.accepted),
             key=lambda candidate: (-candidate.score.priority_score, candidate.url),
         )
+        banded: list[tuple[UrlCandidate, float]] = []
         for candidate in candidates:
-            if len(admitted) >= self.policy.page_admit_safety_limit:
-                candidate.admission_reason = "safety-limit"
-                continue
             probability = admit_probability(
                 candidate.score.priority_score,
                 threshold=self.policy.admit_threshold,
                 floor=self.policy.admit_floor,
             )
-            probabilistic = probability < 1.0
-            if probabilistic:
-                if probability <= 0.0:
-                    candidate.admission_reason = "below-floor"
-                    continue
-                if quota <= 0:
-                    candidate.admission_reason = "probability-quota-exhausted"
-                    continue
-                if self.rng.random() >= probability:
-                    candidate.admission_reason = "probability-not-selected"
-                    continue
-            if not eligible_for_frontier(ctx, candidate.url):
-                candidate.admission_reason = "domain-gate"
-                continue
-            url_row = ctx.ingest_discovered_url(candidate.url, method_name="get")
-            url_id = getattr(url_row, "id", None)
-            if url_id is None:
-                candidate.admission_reason = "ingest-skipped"
-                continue
-            candidate.url_id = int(url_id)
-            candidate.admission_reason = "probabilistic" if probabilistic else "score-threshold"
-            url_row.score = candidate.score.priority_score
-            url_row.topic_score = candidate.score.relevance_score
-            url_row.uncertainty = candidate.score.uncertainty_score
-            if probabilistic:
+            if probability >= 1.0:
+                self._ingest_admitted(ctx, candidate, admitted, probabilistic=False)
+            elif probability <= 0.0:
+                candidate.admission_reason = "below-floor"
+            else:
+                banded.append((candidate, probability))
+        # The [L,T) band draws in random order: consuming the quota by rank
+        # would spend it just under the threshold and censor the low tail.
+        self.rng.shuffle(banded)
+        quota = self.policy.probabilistic_admit_per_page
+        for candidate, probability in banded:
+            if quota <= 0:
+                candidate.admission_reason = "probability-quota-exhausted"
+            elif self.rng.random() >= probability:
+                candidate.admission_reason = "probability-not-selected"
+            elif self._ingest_admitted(ctx, candidate, admitted, probabilistic=True):
                 quota -= 1
-            admitted.append(candidate)
         return admitted
+
+    def _ingest_admitted(
+        self,
+        ctx: Any,
+        candidate: UrlCandidate,
+        admitted: list[UrlCandidate],
+        *,
+        probabilistic: bool,
+    ) -> bool:
+        if len(admitted) >= self.policy.page_admit_safety_limit:
+            candidate.admission_reason = "safety-limit"
+            return False
+        if not eligible_for_frontier(ctx, candidate.url):
+            candidate.admission_reason = "domain-gate"
+            return False
+        url_row = ctx.ingest_discovered_url(candidate.url, method_name="get")
+        url_id = getattr(url_row, "id", None)
+        if url_id is None:
+            candidate.admission_reason = "ingest-skipped"
+            return False
+        candidate.url_id = int(url_id)
+        candidate.admission_reason = "probabilistic" if probabilistic else "score-threshold"
+        url_row.score = candidate.score.priority_score
+        url_row.topic_score = candidate.score.relevance_score
+        url_row.uncertainty = candidate.score.uncertainty_score
+        admitted.append(candidate)
+        return True
 
     def _select_fast_feedback(self, ctx: Any, admitted: list[UrlCandidate]) -> int | None:
         """push_front must succeed before the features are cached — order is the contract."""
@@ -296,6 +305,20 @@ def _candidate_diagnostic(
     extract_stage: str,
 ) -> dict[str, object]:
     admitted = candidate.url_id is not None
+    if candidate.rejected:
+        score_step: dict[str, object] = {
+            "stage": "score",
+            "status": "skipped",
+            "reason": candidate.reject_reason or "rejected",
+        }
+    else:
+        score_step = {
+            "stage": "score",
+            "status": "scored",
+            "reason": "rule_ml_scored",
+            "rule_score": candidate.score.rule_score,
+            "ml_score": candidate.score.ml_score,
+        }
     return {
         "url": candidate.url,
         "raw_value": candidate.raw_value,
@@ -321,13 +344,7 @@ def _candidate_diagnostic(
                 "status": candidate.decision,
                 "reason": candidate.reject_reason or "passed",
             },
-            {
-                "stage": "score",
-                "status": "scored",
-                "reason": "rule_ml_scored",
-                "rule_score": candidate.score.rule_score,
-                "ml_score": candidate.score.ml_score,
-            },
+            score_step,
             {
                 "stage": "admission",
                 "status": "admitted" if admitted else "not_admitted",

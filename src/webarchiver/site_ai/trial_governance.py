@@ -229,10 +229,17 @@ def _git_ref(payload: dict[str, object]) -> str | None:
     return str(value) if isinstance(value, str) and value else None
 
 
+# Evidence keys the repair LLM needs verbatim (U4: all information reaches the LLM).
+# Structured drift/capture references must survive compaction byte-for-byte.
+_FULL_FIDELITY_KEYS = frozenset({"drift", "drift_total", "drift_ref", "capture", "residual_breakdown", "quality"})
+
+
 def _compact_mapping(value: dict[str, object]) -> dict[str, object]:
     compact: dict[str, object] = {}
     for key, item in value.items():
-        if isinstance(item, str):
+        if key in _FULL_FIDELITY_KEYS:
+            compact[key] = item
+        elif isinstance(item, str):
             compact[key] = item[:300]
         elif isinstance(item, (int, float, bool)) or item is None:
             compact[key] = item

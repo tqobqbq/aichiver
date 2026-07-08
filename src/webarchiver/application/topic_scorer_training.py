@@ -65,23 +65,12 @@ def evaluation_report(
     candidate_weak_threshold = int(thresholds["weak"])
     candidate_strong_threshold = int(thresholds["strong"])
     label_counts = Counter(str(example["label"]) for example in examples)
-    irrelevant_examples = [example for example in examples if example["label"] == TopicPageLabel.IRRELEVANT.value]
-    positive_examples = [
-        example
-        for example in examples
-        if example["label"] in {TopicPageLabel.STRONG.value, TopicPageLabel.WEAK.value}
-    ]
-    strong_examples = [example for example in examples if example["label"] == TopicPageLabel.STRONG.value]
-    positive_passes = [example for example in positive_examples if topic_score(example) >= candidate_weak_threshold]
-    strong_false_negatives = [
-        example for example in strong_examples if topic_score(example) < candidate_strong_threshold
-    ]
-    baseline_false_positives = [
-        example for example in irrelevant_examples if topic_score(example) >= baseline_weak_threshold
-    ]
-    candidate_false_positives = [
-        example for example in irrelevant_examples if topic_score(example) >= candidate_weak_threshold
-    ]
+    metrics = evaluation_metrics_for_examples(
+        examples,
+        baseline_weak_threshold=baseline_weak_threshold,
+        candidate_weak_threshold=candidate_weak_threshold,
+        candidate_strong_threshold=candidate_strong_threshold,
+    )
     feature_log = feature_log_summary(examples)
     parameter_drift = parameter_drift_report(
         base_thresholds=baseline_thresholds,
@@ -92,20 +81,12 @@ def evaluation_report(
     return {
         "candidate_scorer_version": candidate_version,
         "base_scorer_version": base_scorer_version,
-        "example_count": len(examples),
+        **metrics,
         "label_counts": dict(sorted(label_counts.items())),
-        "irrelevant_example_count": len(irrelevant_examples),
-        "positive_example_count": len(positive_examples),
-        "positive_pass_count": len(positive_passes),
-        "strong_false_negative_count": len(strong_false_negatives),
         "average_topic_hit_score_by_label": {
             label: average(topic_score(example) for example in examples if example["label"] == label)
             for label in sorted(label_counts)
         },
-        "baseline_false_positive_count": len(baseline_false_positives),
-        "candidate_false_positive_count": len(candidate_false_positives),
-        "false_positive_count": len(candidate_false_positives),
-        "false_positive_regression": len(candidate_false_positives) > len(baseline_false_positives),
         "feature_log_coverage_count": feature_log["feature_log_coverage_count"],
         "feature_log_coverage_rate": feature_log["feature_log_coverage_rate"],
         "matched_signal_counts": feature_log["matched_signal_counts"],

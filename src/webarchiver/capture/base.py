@@ -5,6 +5,16 @@ from dataclasses import dataclass, field
 from webarchiver.parsing.links import ExtractedLink
 
 
+def is_html_content_type(content_type: str | None) -> bool:
+    """True when the response media type explicitly says HTML.
+
+    This is the routing predicate for captured responses (parse/extract/train
+    vs. bytes-only storage). A missing content type is NOT HTML here — callers
+    that want a lenient fallback must decide that themselves.
+    """
+    return "html" in (content_type or "").lower()
+
+
 @dataclass(slots=True)
 class CaptureResult:
     request_url: str

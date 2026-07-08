@@ -147,6 +147,8 @@ done
 
 ## 2026-05-26 本机运行补充
 
+（2026-07-06 注：本节是当日运行日志。其中 `topic_frontier_states`/`frontier_attempts` 两表与 robots 机制已在 2026-07 fast-feedback 重构中删除，见 `docs/g2-fast-feedback-frontier-plan.md` §7/§8。）
+
 - Alembic history 已压缩为单个最终 schema migration
   `0099_final_schema`；新库可一次性创建当前完整表结构。
 - 搜索为 metadata-only，不维护内容正文索引表，也没有本地内容搜索重建任务。
@@ -159,6 +161,6 @@ done
   `auto_fc2_com_extractor` 以 `all_trials_succeeded` 被接受。
 - 本次 seed 产生的 `capture_id=62` 已通过 `make replay-capture ID=62 OUTPUT=.artifacts/full-run-capture-62.html`
   回放验证，可从存储重新渲染出 9406 字节 HTML。
-- robots.txt 获取已落到 `scheduler.robots.fetch_robots_txt()`，作为后续 frontier claim
-  前缓存与强制 robots policy 的基础；当前已缓存 body 仍由
-  `ApexDomain.notes_json["robots_txt_body"]` 驱动。
+- （已失效）robots.txt 获取当时落在 `scheduler.robots.fetch_robots_txt()`；该模块连同
+  robots/sitemaps/rate_limits 已于 2026-07 fast-feedback 重构整体删除，
+  礼貌层待真实需求出现再建。

@@ -9,10 +9,6 @@ DEFAULT_GENERATED_SCRIPTS_DIR = DEFAULT_SCRIPTS_ROOT / "generated"
 DEFAULT_LOCAL_ARTIFACT_ROOT = DEFAULT_PROJECT_ROOT / ".artifacts"
 
 
-def project_root() -> Path:
-    return DEFAULT_PROJECT_ROOT
-
-
 def scripts_root() -> Path:
     from webarchiver.settings import get_settings
 

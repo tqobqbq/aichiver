@@ -17,10 +17,11 @@ ASSERT_DEPTH_VALUES = frozenset({"deep", "structure", "self", "none"})
 @dataclass(slots=True)
 class Hole:
     field: str                                   # field_name — the frozen record/render key (§10.1)
-    kind: str = "var"                            # var | iter | opt | scope | embedded
+    kind: str = "var"                            # var | iter | opt | scope | oneof | embedded
     content_kind: str = "atomic"                 # atomic | rich_html  (§10.3)
     item: "Template | None" = None               # iter: the item subtemplate
     body: "Template | None" = None               # opt / scope: the wrapped block
+    arms: "list[tuple[str, Template]] | None" = None   # oneof: ordered (form_name, arm); declaration order = priority (§4.3)
     count: tuple[int, int, int] | None = None    # iter provenance: observed (min, median, max)
     min_count: int | None = None                 # iter runtime control: default = observed min
     max_count: int | None = None                 # iter runtime control: None means unbounded
@@ -39,6 +40,14 @@ class Hole:
     def stored(self) -> bool:
         return self.derive is None and not self.default
 
+    def subtemplates(self):
+        """Child templates in declaration order (iter item, opt/scope body, oneof arms)."""
+        sub = self.item or self.body
+        if sub is not None:
+            yield sub
+        for _name, arm in self.arms or ():
+            yield arm
+
 
 @dataclass(slots=True)
 class Template:
@@ -56,11 +65,10 @@ class Template:
                 yield p
 
     def walk_holes(self):
-        """Holes at every depth (descends iter items / opt bodies)."""
+        """Holes at every depth (descends iter items / opt bodies / oneof arms)."""
         for h in self.holes():
             yield h
-            sub = h.item or h.body
-            if sub is not None:
+            for sub in h.subtemplates():
                 yield from sub.walk_holes()
 
     @property

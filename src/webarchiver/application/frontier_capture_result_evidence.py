@@ -14,6 +14,9 @@ def capture_result_evidence(result: dict | None) -> dict[str, object]:
     page_topic_score = result.get("page_topic_score")
     if isinstance(page_topic_score, int) and not isinstance(page_topic_score, bool):
         evidence["page_topic_score"] = page_topic_score
+    content_type = result.get("content_type")
+    if isinstance(content_type, str) and content_type:
+        evidence["content_type"] = content_type
     discovered_count = discovered_count_from_result(result)
     summary: dict[str, object] = {}
     status = result.get("status")

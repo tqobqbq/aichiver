@@ -158,3 +158,95 @@ def test_executor_dispatches_codec_tools(monkeypatch):
     preview = execute("render_codec_preview", {"codec_html": induced["codec_html"], "record": {"h1": "Preview"}})
     assert preview["status"] == "ok" and "Preview" in preview["html"]
     assert execute("induce_page_template", {})["error"] == "unknown_tool"
+
+
+def _relation_page(i):
+    return (
+        f'<html><body><main><b class="site">https://x{i}.example</b>'
+        f'<i class="path">/p/{i}</i><a href="https://x{i}.example/p/{i}">go</a>'
+        f"<h1>Item {i} Fine</h1><span class=\"slug\">item-{i}-fine</span></main></body></html>"
+    )
+
+
+def test_scan_codec_relations_reports_vocabulary_verified_candidates():
+    from webarchiver.site_ai.template_tree.codec import to_codec_html
+    from webarchiver.site_ai.template_tree.induce import induce as induce_templates
+    from webarchiver.site_ai.template_tree.tool import scan_codec_relations
+
+    samples = [{"html": _relation_page(i)} for i in range(6)]
+    codec = to_codec_html(induce_templates(samples)[0])
+    scan = scan_codec_relations(codec, samples)
+    assert scan["status"] == "ok" and scan["sample_count"] == 6
+    assert scan["vocabulary"]["slugify"] == [1, 1] and scan["vocabulary"]["concat"] == [0, None]
+    by_field = {(row["field"], tuple(row["fields"])): row["fn"] for row in scan["derive_candidates"]}
+    assert by_field[("slug", ("h1",))] == ["slugify", {"field": "h1"}]
+    href_fn = by_field[("a_href", ("site", "path"))]
+    assert href_fn == ["url_join", {"field": "site"}, {"field": "path"}]  # binary vocab scanned in order
+    assert all(row["verified_on"] == 6 for row in scan["derive_candidates"])
+
+
+def test_scan_codec_relations_never_claims_from_one_sample_or_partial_equality():
+    from webarchiver.site_ai.template_tree.codec import to_codec_html
+    from webarchiver.site_ai.template_tree.induce import induce as induce_templates
+    from webarchiver.site_ai.template_tree.tool import scan_codec_relations
+
+    samples = [{"html": _relation_page(i)} for i in range(6)]
+    codec = to_codec_html(induce_templates(samples)[0])
+    single = scan_codec_relations(codec, samples[:1])
+    assert single["equal_pairs"] == [] and single["derive_candidates"] == []  # one sample proves nothing
+
+    def page(i, left, right):
+        return f'<html><body><main><b class="l">{left}</b><i class="r">{right}</i><u>{i}</u></main></body></html>'
+    pages = [{"html": page(i, f"v{i}", f"v{i}" if i == 0 else f"w{i}")} for i in range(6)]
+    codec = to_codec_html(induce_templates(pages)[0])
+    scan = scan_codec_relations(codec, pages)
+    assert scan["equal_pairs"] == []              # equal on one page out of six is a coincidence, not a relation
+
+
+def test_profile_codec_holes_reports_presence_and_distinct_counts():
+    from webarchiver.site_ai.template_tree.codec import to_codec_html
+    from webarchiver.site_ai.template_tree.induce import induce as induce_templates
+    from webarchiver.site_ai.template_tree.tool import profile_codec_holes
+
+    samples = [{"html": _relation_page(i)} for i in range(6)]
+    codec = to_codec_html(induce_templates(samples)[0])
+    profile = profile_codec_holes(codec, samples)
+    assert profile["status"] == "ok" and profile["sample_count"] == 6
+    h1 = next(row for row in profile["holes"] if row["field"] == "h1")
+    assert h1["present_on"] == 6 and h1["distinct"] == 6
+    assert h1["values"][0] == "Item 0 Fine" and len(h1["values"]) == 5   # bounded head, real values
+    assert not h1["profile"]["volatile_shaped"]                          # prose is data, not junk
+
+
+def test_profile_and_relation_tools_skip_samples_that_do_not_match_the_codec():
+    from webarchiver.site_ai.template_tree.codec import to_codec_html
+    from webarchiver.site_ai.template_tree.induce import induce as induce_templates
+    from webarchiver.site_ai.template_tree.tool import profile_codec_holes, scan_codec_relations
+
+    samples = [{"html": _relation_page(i)} for i in range(6)]
+    alien = {"html": "<html><body><table><tr><td>foreign shape</td></tr></table></body></html>"}
+    codec = to_codec_html(induce_templates(samples)[0])
+
+    scan = scan_codec_relations(codec, [*samples, alien])
+    assert scan["sample_count"] == 6
+    assert scan["input_sample_count"] == 7
+    assert scan["skipped_sample_count"] == 1
+    assert scan["skipped_samples"][0]["status"] == "route_mismatch"
+    by_field = {(row["field"], tuple(row["fields"])): row for row in scan["derive_candidates"]}
+    assert by_field[("slug", ("h1",))]["verified_on"] == 6
+
+    profile = profile_codec_holes(codec, [*samples, alien])
+    assert profile["sample_count"] == 6
+    assert profile["input_sample_count"] == 7
+    assert profile["skipped_sample_count"] == 1
+    h1 = next(row for row in profile["holes"] if row["field"] == "h1")
+    assert h1["present_on"] == 6
+
+
+def test_merge_and_relation_tools_are_reachable_through_the_executor():
+    context = tool_surface.SiteAiToolContext(db=SimpleNamespace(), apex_domain_id=1, apex_hostname="x.com")
+    execute = tool_surface.build_site_ai_tool_executor(context)
+    result = execute("merge_page_codecs", {"codecs": ["x"], "form_names": ["a"]})
+    assert result["status"] == "error" and result["error"] == "invalid_arguments" or "at least two" in str(result)
+    names = {tool["name"] for tool in tool_surface.site_ai_tool_definitions()}
+    assert {"merge_page_codecs", "profile_codec_holes", "scan_codec_relations"} <= names

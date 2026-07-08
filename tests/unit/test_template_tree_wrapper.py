@@ -1,9 +1,10 @@
-from webarchiver.site_ai.template_tree import extract, induce, render
+from webarchiver.site_ai.template_tree import assert_extract, extract, induce, render
 from webarchiver.site_ai.template_tree import embedded
 from webarchiver.site_ai.template_tree.codec import to_codec_html
 from webarchiver.site_ai.template_tree.derive import enforce, matches, resolve, validate
 from webarchiver.site_ai.template_tree.model import Hole, Template
 from webarchiver.site_ai.template_tree.safety import is_volatile, sanitize
+from webarchiver.site_ai.template_tree.tool import profile_codec_holes
 
 
 def _shop(i):
@@ -98,24 +99,35 @@ def test_is_volatile_flags_nonces_not_real_data():
     assert not is_volatile(["12.50", "13.00"])
 
 
-def test_volatile_attribute_becomes_a_flagged_hole_not_dropped():
+def test_volatile_is_profiled_not_flagged_and_the_llm_annotates():
     toks = ["a1b2c3d4e5f6g7", "z9y8x7w6v5u4t3", "qq11ww22ee33rz", "mm44nn55oo66py", "kk77ll88jj99hx", "aa00bb11cc22dy"]
-    def page(i):
-        return f'<html><body><form><input name="csrf" value="{toks[i]}"><h1>Item {i}</h1></form></body></html>'
-    t = induce([{"html": page(i)} for i in range(6)])[0]
-    # no silent drop (§3.5): the random per-page token is captured as a hole, *flagged* volatile
-    vol = [h for h in t.walk_holes() if h.volatile]
+    def page(tok, i):
+        return f'<html><body><form><input name="csrf" value="{tok}"><h1>Item {i}</h1></form></body></html>'
+    samples = [{"html": page(toks[i], i)} for i in range(6)]
+    t = induce(samples)[0]
+    assert not any(h.volatile for h in t.walk_holes())   # U11: induction judges nothing
     codec = to_codec_html(t)
-    assert len(vol) == 1 and "value=" in codec
-    assert "{{h1}}" in codec
+    assert "value=" in codec                             # no silent drop (§3.5): the token is still a hole
+    profile = profile_codec_holes(codec, samples)
+    row = next(r for r in profile["holes"] if r["profile"]["volatile_shaped"])
+    assert row["distinct"] == 6 and row["profile"]["tokenish"] and not row["profile"]["url_shaped"]
+
+    hole = next(h for h in t.walk_holes() if h.field == row["field"])
+    hole.volatile = True                                 # the LLM's call, made from the profile evidence
+    result = assert_extract(t, page("fresh0token1xyz", 3))
+    assert result.status == "ok"
+    assert row["field"] not in result.extracted          # volatile values assert shape, never store
 
 
 def test_url_shaped_varying_attr_is_data_not_volatile():
     def page(i):
         return f'<html><body><main><a class="buy" href="/products/item-{i}00/details">Buy</a></main></body></html>'
-    t = induce([{"html": page(i)} for i in range(6)])[0]
+    samples = [{"html": page(i)} for i in range(6)]
+    t = induce(samples)[0]
     assert 'href="{{buy_href}}"' in to_codec_html(t)    # URL-shaped href is a data hole
-    assert not any(h.volatile for h in t.walk_holes())  # never mis-flagged as volatile junk
+    profile = profile_codec_holes(to_codec_html(t), samples)
+    row = next(r for r in profile["holes"] if r["field"] == "buy_href")
+    assert row["profile"]["url_shaped"] and not row["profile"]["volatile_shaped"]  # never volatile junk
 
 
 # --- §4 resync extraction -------------------------------------------------- #

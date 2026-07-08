@@ -119,6 +119,12 @@ _ARITY = {
 }
 
 
+def vocabulary() -> dict[str, tuple[int, int | None]]:
+    """The closed derive vocabulary with arities — prompt/tool listings generate from
+    this so vocabulary extensions propagate without prompt edits (§5.5)."""
+    return dict(_ARITY)
+
+
 def validate_spec(spec) -> None:
     """Validate a derive S-expression without evaluating it."""
     if not isinstance(spec, list) or not spec:

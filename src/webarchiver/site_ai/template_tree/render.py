@@ -55,6 +55,13 @@ def _render_plan_into(plan: Plan, ops: tuple[RenderStep, ...], record: dict, out
             sub = record.get(step.field)
             if step.field in record and sub is not None:
                 pos = _render_plan_into(plan, step.child, sub if isinstance(sub, dict) else record, out, spans, pos)
+        elif step.kind == "oneof":
+            sub = record.get(step.field)
+            sub = sub if isinstance(sub, dict) else {}
+            for arm_name, child in step.arms:      # §5: the record's form key selects the arm
+                if arm_name == sub.get("form"):
+                    pos = _render_plan_into(plan, child, sub, out, spans, pos)
+                    break
         elif step.kind == "scope":
             start = pos
             pos = _render_plan_into(plan, step.child, record, out, spans, pos)
@@ -92,6 +99,13 @@ def _render_into(template: Template, record: dict, out: list[str], spans: list[R
             sub = record.get(p.field)
             if p.field in record and sub is not None:
                 pos = _render_into(p.body, sub if isinstance(sub, dict) else record, out, spans, pos)
+        elif p.kind == "oneof":
+            sub = record.get(p.field)
+            sub = sub if isinstance(sub, dict) else {}
+            for arm_name, arm in p.arms or ():     # §5: the record's form key selects the arm
+                if arm_name == sub.get("form"):
+                    pos = _render_into(arm, sub, out, spans, pos)
+                    break
         elif p.kind == "scope":
             start = pos
             pos = _render_into(p.body, record, out, spans, pos)   # transparent wrapper: render its body against the same record

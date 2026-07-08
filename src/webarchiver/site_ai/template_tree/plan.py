@@ -127,6 +127,7 @@ class RenderStep:
     hole_id: int = 0
     span_kind: str = ""
     child: tuple["RenderStep", ...] = ()
+    arms: tuple[tuple[str, tuple["RenderStep", ...]], ...] = ()
     assert_depth: str = "deep"
     extract: bool = True
 
@@ -256,7 +257,7 @@ def _build_plan(digest: str, source_kind: str, template: Template) -> Plan:
 
 
 def _validate_authoring(template: Template) -> None:
-    if _first_literal_anchor(template) is None:
+    if _first_literal_anchor(template) is None and _leading_oneof(template) is None:
         raise ValueError("codec template must contain at least one literal anchor")
     for hole in template.walk_holes():
         child = hole.item or hole.body
@@ -266,7 +267,24 @@ def _validate_authoring(template: Template) -> None:
             raise ValueError(f"optional_unanchored: {hole.field}")
         if hole.kind == "scope" and child is not None and _leading_literal_anchor(child) is None:
             raise ValueError(f"scope_unanchored: {hole.field}")
+        if hole.kind == "oneof":
+            if len(hole.arms or ()) < 2:
+                raise ValueError(f"oneof_underpopulated: {hole.field}")
+            for name, arm in hole.arms:
+                if _leading_literal_anchor(arm) is None:
+                    raise ValueError(f"oneof_arm_unanchored: {hole.field}.{name}")
     _validate_record_assert_authoring(template)
+
+
+def _leading_oneof(template: Template) -> Hole | None:
+    """The oneof hole opening the template, if nothing anchorable precedes it (§4.3-⑤)."""
+    for part in template.parts:
+        if isinstance(part, str):
+            if canon_literal(part):
+                return None
+            continue
+        return part if part.kind == "oneof" else None
+    return None
 
 
 def _first_literal_anchor(template: Template) -> str | None:
@@ -373,8 +391,7 @@ def _collect_literals(parts: list, out: list[tuple[int, str]], scoped: list[tupl
             if canon_literal(part):
                 local.append(item)
             continue
-        child = part.item or part.body
-        if child is not None:
+        for child in part.subtemplates():
             _collect_literals(child.parts, out, scoped)
     scoped.append((local, Counter(canon_literal(literal)[:64] for _ident, literal in local)))
 
@@ -467,8 +484,9 @@ def _derives_are_active_inside(hole: Hole) -> bool:
 def _active_holes(template: Template):
     for hole in template.holes():
         yield hole
-        child = hole.item or hole.body
-        if child is not None and _derives_are_active_inside(hole):
+        if not _derives_are_active_inside(hole):
+            continue
+        for child in hole.subtemplates():
             yield from _active_holes(child)
 
 
@@ -518,6 +536,13 @@ def _compile_render_ops(parts: list) -> tuple[RenderStep, ...]:
                 child=_compile_render_ops(part.body.parts if part.body is not None else []),
                 assert_depth=part.assert_depth,
                 extract=part.extract,
+            ))
+        elif part.kind == "oneof":
+            out.append(RenderStep(
+                kind="oneof",
+                field=part.field,
+                hole_id=id(part),
+                arms=tuple((name, _compile_render_ops(arm.parts)) for name, arm in part.arms or ()),
             ))
         else:
             out.append(RenderStep(kind="field", field=part.field, hole_id=id(part), span_kind=_render_span_kind(part)))
@@ -587,8 +612,7 @@ def _literal_html(parts: list) -> str:
         if isinstance(part, str):
             out.append(part)
             continue
-        child = part.item or part.body
-        if child is not None:
+        for child in part.subtemplates():
             out.append(_literal_html(child.parts))
     return "".join(out)
 

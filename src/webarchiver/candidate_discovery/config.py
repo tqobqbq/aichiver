@@ -49,7 +49,7 @@ def cached_url_filter_policy(path: str | None = None) -> UrlFilterPolicy:
 
 def policy_from_json(payload: dict[str, Any]) -> UrlFilterPolicy:
     admit_threshold = _positive_int(payload, "admit_threshold", 60)
-    admit_floor = _positive_int(payload, "admit_floor", 20)
+    admit_floor = _nonnegative_int(payload, "admit_floor", 20)
     return UrlFilterPolicy(
         version=_str(payload, "version", "url-filter-policy-v2"),
         allowed_schemes=frozenset(_str_list(payload, "allowed_schemes", ["http", "https"])),
@@ -66,7 +66,7 @@ def policy_from_json(payload: dict[str, Any]) -> UrlFilterPolicy:
         query_trap_repeated_value_threshold=_positive_int(payload, "query_trap_repeated_value_threshold", 4),
         max_repeated_path_segment=_positive_int(payload, "max_repeated_path_segment", 3),
         admit_threshold=admit_threshold,
-        admit_floor=min(admit_floor, admit_threshold - 1),
+        admit_floor=min(admit_floor, admit_threshold - 1),  # floor 0 = every accepted URL gets some probability
         probabilistic_admit_per_page=_nonnegative_int(payload, "probabilistic_admit_per_page", 2),
         page_admit_safety_limit=_positive_int(payload, "page_admit_safety_limit", 300),
         asset_cost_penalty=_nonnegative_int(payload, "asset_cost_penalty", 10),

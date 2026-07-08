@@ -1,7 +1,9 @@
 from __future__ import annotations
 
+import json
 from pathlib import Path
 from typing import Any, Callable
+from uuid import uuid4
 
 from sqlalchemy.orm import Session
 
@@ -10,6 +12,34 @@ from webarchiver.replay.render_interpretation import _decode_with_charset_detect
 from webarchiver.site_ai.codec_loader import load_codec
 from webarchiver.site_ai.runtime_assertions import SiteAiAssertionError
 from webarchiver.site_ai.template_tree import assert_extract
+
+
+_DRIFT_INLINE_LIMIT = 200   # size fuse: decides *where* the full list lives, never whether the LLM gets it
+_DRIFT_INLINE_HEAD = 50
+
+
+def drift_evidence(drift: list[dict], *, package_path: str | None = None) -> dict[str, object]:
+    """Full-fidelity drift evidence: the complete structured DriftItem list, inline.
+
+    Beyond the inline fuse the full list is dumped to a ``reviews/`` sidecar and the
+    evidence carries the head plus a ``drift_ref`` path — the repair LLM always has
+    reference-reachable access to every item.
+    """
+    items = list(drift)
+    evidence: dict[str, object] = {"drift": items, "drift_total": len(items)}
+    if len(items) > _DRIFT_INLINE_LIMIT and package_path:
+        evidence["drift"] = items[:_DRIFT_INLINE_HEAD]
+        evidence["drift_ref"] = _dump_drift_sidecar(items, package_path)
+    return evidence
+
+
+def _dump_drift_sidecar(items: list[dict], package_path: str) -> str:
+    reviews = Path(package_path) / "reviews"
+    reviews.mkdir(parents=True, exist_ok=True)
+    path = reviews / f"failure-{uuid4().hex[:16]}.json"
+    payload = {"profile": "site-ai-drift-sidecar-v1", "drift_total": len(items), "drift": items}
+    path.write_text(json.dumps(payload, ensure_ascii=False, indent=1), encoding="utf-8")
+    return str(path)
 
 
 def codec_quality(payload: dict[str, object]) -> dict[str, object]:
@@ -79,8 +109,11 @@ def assert_codec_capture(
         if fallback_html and fallback_html.strip():
             assert_codec_structure(package, fallback_html, url=url, script_path=script_path)
         return None
-    html = capture_html_for_codec(
+    _capture, artifact_id, content_type = capture_artifact_ref(db, capture_kind=capture_kind, capture_id=capture_id)
+    html = _decoded_artifact_html(
         db,
+        artifact_id=artifact_id,
+        content_type=content_type,
         capture_kind=capture_kind,
         capture_id=capture_id,
         url=url,
@@ -93,7 +126,12 @@ def assert_codec_capture(
             assert_codec_structure(package, fallback_html, url=url, script_path=script_path)
         return fallback_payload
     payload = assert_extract(load_codec(Path(package.package_path), script_path=script_path), html).to_json()
-    assert_codec_result(payload, url=url, package=package)
+    assert_codec_result(
+        payload,
+        url=url,
+        package=package,
+        capture={"capture_kind": capture_kind, "capture_id": capture_id, "artifact_id": artifact_id},
+    )
     return payload
 
 
@@ -108,6 +146,31 @@ def capture_html_for_codec(
     required: bool = True,
 ) -> str | None:
     _capture, artifact_id, content_type = capture_artifact_ref(db, capture_kind=capture_kind, capture_id=capture_id)
+    return _decoded_artifact_html(
+        db,
+        artifact_id=artifact_id,
+        content_type=content_type,
+        capture_kind=capture_kind,
+        capture_id=capture_id,
+        url=url,
+        package=package,
+        artifact_storage_factory=artifact_storage_factory,
+        required=required,
+    )
+
+
+def _decoded_artifact_html(
+    db: Session,
+    *,
+    artifact_id: int | None,
+    content_type: str | None,
+    capture_kind: str,
+    capture_id: int,
+    url: str,
+    package: SiteAiPackage,
+    artifact_storage_factory: Callable[[], Any],
+    required: bool,
+) -> str | None:
     if artifact_id is None:
         if not required:
             return None
@@ -189,11 +252,10 @@ def capture_content_type(db: Session, capture: object | None) -> str | None:
 
 def assert_codec_structure(package: SiteAiPackage, html: str, *, url: str, script_path: str | None = None) -> None:
     result = assert_extract(load_codec(Path(package.package_path), script_path=script_path), html)
-    diag = [d.to_json() for d in result.drift[:5]]
     evidence = {
         "url": url,
         "status": result.status,
-        "drift": diag,
+        **drift_evidence([d.to_json() for d in result.drift], package_path=package.package_path),
         "residual_breakdown": result.residual_breakdown,
         "quality": result.quality,
     }
@@ -211,16 +273,24 @@ def assert_codec_structure(package: SiteAiPackage, html: str, *, url: str, scrip
         )
 
 
-def assert_codec_result(payload: dict[str, object], *, url: str, package: SiteAiPackage) -> None:
+def assert_codec_result(
+    payload: dict[str, object],
+    *,
+    url: str,
+    package: SiteAiPackage,
+    capture: dict[str, object] | None = None,
+) -> None:
     status = str(payload.get("status") or "")
     evidence = {
         "url": url,
         "package_id": package.id,
         "status": status,
-        "drift": list(payload.get("drift") or [])[:5],
+        **drift_evidence(list(payload.get("drift") or []), package_path=package.package_path),
         "residual_breakdown": payload.get("residual_breakdown") or {},
         "quality": payload.get("quality") or {},
     }
+    if capture:
+        evidence["capture"] = capture
     if status in ("route_mismatch", "drift"):
         raise SiteAiAssertionError(
             f"codec structural assert failed: {status}",
@@ -268,5 +338,6 @@ __all__ = [
     "capture_content_type",
     "capture_html_for_codec",
     "codec_quality",
+    "drift_evidence",
     "records_with_codec_extraction",
 ]
