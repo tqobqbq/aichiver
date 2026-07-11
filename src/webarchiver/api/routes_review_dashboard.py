@@ -11,8 +11,12 @@ service = review_dashboard_service
 
 
 @router.get("/{script_id}")
-def review_dashboard(script_id: int, db: Session = Depends(db_session)) -> dict[str, object]:
+def review_dashboard(
+    script_id: int,
+    apex_domain_id: int,
+    db: Session = Depends(db_session),
+) -> dict[str, object]:
     try:
-        return service.build_review_dashboard(db, script_id)
+        return service.build_review_dashboard(db, script_id, apex_domain_id=apex_domain_id)
     except LookupError as exc:
         raise HTTPException(status_code=404, detail="script not found") from exc

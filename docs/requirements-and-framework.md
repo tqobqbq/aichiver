@@ -55,10 +55,10 @@ WebArchiver 是一个 Python-first 的归档抓取系统，目标上更接近“
 
 - requests / httpx 风格采集
 - Playwright 采集
-- 浏览器扩展单页采集
-- 浏览器扩展时间窗口采集
+- 浏览器扩展单页采集（**远期目标，未实现**：当前扩展只承担 human handoff，见 `docs/plugin.md`）
+- 浏览器扩展时间窗口采集（**远期目标，未实现**，同上）
 
-这些方式共享一套平台治理、持久化和渲染契约，但各自可以有不同的 transport 行为。
+这些方式共享一套平台治理、持久化和渲染契约，但各自可以有不同的 transport 行为。浏览器扩展采集不属于一期承诺。
 
 ## AI 脚本生成职责
 
@@ -77,7 +77,7 @@ AI 在本项目中不是单纯做摘要或结构化抽取，而是直接参与�
 
 项目当前坚持以下渲染约束：
 
-- 只有一个渲染面：`render_view(capture_id)`（文档历史版本曾使用 `script_render` 名称，实际代码和脚本契约中统一使用 `render_view`）
+- 只有一个无歧义的 capture 回放面：`render_capture(capture_kind, capture_id)`；`render_view(capture_id)` 仅作为旧 GET 脚本兼容 hook
 - 没有独立的“回放产品面”
 - 渲染必须只依赖已存储的 capture / artifact 数据
 - 渲染不能访问线上实时网络
@@ -94,7 +94,7 @@ AI 在本项目中不是单纯做摘要或结构化抽取，而是直接参与�
 - AI 生成脚本如确实需要建立站点专用表，应只保存索引、状态、统计、关系、payload 指针和必要治理元数据；不把大正文、完整结构化结果或网页模板内容内联到表里。
 - 对重复框架噪声的抑制属于 AI 脚本和保存策略的一部分；是否保存完整模板框架由脚本策略决定
 - GET capture 使用 GET artifact 保存响应体
-- POST capture 使用 POST artifact 保存请求体，并使用 GET artifact 保存响应体
+- POST 请求体规范化为 `RequestBody(artifact_id, request_content_type_code)`，URL 与 POST capture 引用同一 `request_body_id`；URL 还持久化不可静默升级的 `request_retry_safe` 与精确 `idempotency_key`，响应体使用独立 artifact
 - artifact 复用键为 `(size, hash)`
 
 ## 域名与 URL 模型
@@ -112,6 +112,7 @@ AI 在本项目中不是单纯做摘要或结构化抽取，而是直接参与�
   - `scheme_code`
   - `method_code`
   - `path`
+  - 非空时的 `request_body_id`、`request_retry_safe` 与精确 `idempotency_key`（POST）
 - `path` 包含 query，不包含 fragment
 
 ## 脚本与路由模型
@@ -123,7 +124,7 @@ AI 在本项目中不是单纯做摘要或结构化抽取，而是直接参与�
 - 领域行为由脚本或路由包承载
 - 主程序负责选择执行单元、提供受控上下文、记录治理证据
 - 路由选择首先看受治理的 route package 选择
-- 对没有受治理选择的域名，执行已注册的 `domain/requests_baseline.py`
+- 对没有专用受治理选择的域名，执行 `script_id=0` 的默认 route package
 - 主文档不再把数据库路由表视为默认未来方向
 
 ## 信任与治理模型
@@ -155,11 +156,11 @@ route package trial 写入通过隔离 trial schema 承载；晋升后的脚本�
 
 ## Frontier 与调度模型
 
-调度模型先服务“当前单 topic frontier”。下一阶段优先把 Frontier 从候选 URL 投影逻辑升级为可恢复、可审计、可学习、可自动生效但可复审的调度控制面。
+调度模型先服务“当前单 topic frontier”。“可恢复、可审计、可学习”已由 g2 fast-feedback 重构落地（durable inflight lease、urls 单表事实、FTRL 在线学习）；剩余的调度控制面增强（pacing、公平性）是远期目标。
 
 当前边界：
 
-- `urls` 表是唯一 frontier 持久化表：身份四元组、最新抓取摘要（最近尝试/成功/capture/HTTP/error、连续失败数），加 frontier 列——`state`（queued/fetched/failed/pending_human/suppressed/retired）、`score`、`topic_score`、`uncertainty`、`content_signature`、`suppression_reason`。
+- `urls` 表是唯一 frontier 持久化表：身份四元组、最新抓取摘要（最近尝试/成功/capture/HTTP/error、连续失败数），加 frontier 列——`state`（queued/inflight/fetched/failed/pending_human/post_completed/suppressed/retired）、`score`、`topic_score`、`uncertainty`、`content_signature`、`suppression_reason`。
 - `apex_domains` 表保留域名身份和健康摘要：域名状态、成功/失败计数、crawl count 和人工备注。
 - FTRL 在线模型是单个磁盘 WAFT 权重文件（原子写、单写者、可丢失重学）。
 
@@ -168,13 +169,13 @@ route package trial 写入通过隔离 trial schema 承载；晋升后的脚本�
 下一阶段需要补齐：
 
 - 更完整的学习画像：从 urls 列、topic labels 和 scorer-version metadata 生成 reward / ranking / drift 视图
-- runtime pacing：以进程内状态派生，不创建持久控制表
+- runtime pacing / 域级礼貌层（**明确远期目标**：g2 重构已删除 robots/rate_limits 礼貌层，“待真实需求出现再建”；实现时以进程内状态派生，不创建持久控制表）
 - 人工审查后的 compact metadata 写回：审查证据归属到 label 或 scorer version，不新增 standalone learning-event 表
 
 基本原则：
 
 - 让脚本发现新 URL 并写入 `urls` 表
-- 平台调度层负责通用重试、重访、抑制和公平性，但短期执行控制保留在内存中
+- 平台调度层负责通用重试、重访、抑制（域级公平性/pacing 属远期目标），短期执行控制保留在内存中
 - 领域特定抓取策略仍然留在 trusted package 中
 - 平台调度层提供共享宿主级策略，而不是接管全部领域策略
 - 低风险的调度学习、scorer 参数和优先级调整可以自动生效，但必须把证据记录在产生该事实的 row 上，后续允许追加审查 metadata

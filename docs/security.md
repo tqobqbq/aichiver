@@ -8,13 +8,13 @@
 
 | 目标态 | 当前已落地 | 未落地 / 仍需验证 |
 |---|---|---|
-| 单用户本机模式下仍保护高风险凭据和操作 | plugin token、handoff audit、credential encryption 设置检查、trial DB role preflight、runtime/security dashboard surfacing 已存在 | 真实 proxy pool 与凭据轮换仍需在外部目标上验证 |
+| 单用户本机模式下仍保护高风险凭据和操作 | human_handoff_token、handoff audit、credential encryption 设置检查、trial DB role preflight、runtime/security dashboard surfacing 已存在 | 真实 proxy pool 与凭据轮换仍需在外部目标上验证 |
 | AI/trial 代码默认不污染正式状态 | trial schema、restricted role、public schema write block、trial quota blocked result 已存在；外层 sandbox provider 配置已 fail-closed，当前只支持 `none` | OS/container sandbox、network egress policy 仍是未来独立 runtime boundary |
 | human handoff 可审计且不伪装成完整浏览器 ingest | pending challenge、claim/submit、cookie merge 审计已经记录；extension JS smoke 已落地 | 真实浏览器 challenge 页和第三方站点仍需 operator 验证 |
 
 ## 认证
 
-当前系统为单用户模式，不需要多用户认证体系。浏览器扩展通过 plugin token 访问后端。
+当前系统为单用户模式，不需要多用户认证体系。浏览器扩展（human handoff companion）通过 `human_handoff_token`（`settings.py`）访问 `/api/handoff/*`。
 
 ## 高风险操作
 
@@ -27,13 +27,17 @@
 
 ## 会话复用模型
 
-认证会话复用必须满足：
+**当前已实现**：登录凭据静态加密保存（`capture/escalation/credentials.py`，Fernet），human handoff 的 cookie 回传（操作员解 Cloudflare/captcha 后回写 apex session）。
+
+**远期目标（未实现，非一期承诺）**：完整的"会话导入"通道及其安全约束——依赖 `docs/plugin.md` 尚未落地的浏览器扩展导入路径：
 
 - 导入材料静态加密保存
-- 允许域名或子域名由操作员显式控制
+- 允许域名或子域名由操作员显式控制（域名白名单）
 - allowlist 外复用被阻止
 - 会话可撤销、可过期
 - 会话使用可审计
+
+（代码中目前没有 session import 路径、域名白名单或吊销/过期机制。）
 
 ## 数据边界
 
@@ -50,8 +54,11 @@ Trial packages 在未确认前可以执行真实 capture 逻辑，但数据库�
 
 - normal helper / ORM writes 落入 isolated trial schema
 - trial database context fail-closed，不回退到 `public`
-- script-writable platform tables 在需要时克隆到 trial schema（当前克隆的表列表定义在 `src/webarchiver/route_packages/trial_staging.py` 的 `CORE_TRIAL_TABLES` 中，包括 `scheme_codes`、`request_method_codes`、`content_type_codes`、`apex_domains`、`full_domains`、`script_trials`、`urls`、`artifact_files`、`artifacts`、`get_captures`、`post_captures`）
+- script-writable platform tables 在需要时克隆到 trial schema（当前克隆的表列表定义在 `src/webarchiver/route_packages/trial_staging.py` 的 `CORE_TRIAL_TABLES` 中，包括 `scheme_codes`、`request_method_codes`、`content_type_codes`、`apex_domains`、`full_domains`、`script_trials`、`artifact_files`、`artifacts`、`request_bodies`、`urls`、`get_captures`、`post_captures`）
 - 平台 SQLAlchemy 路径阻止显式 `public.*` 写入（通过 `db/session.py` 中的 `_block_public_schema_writes_during_trial` 实现，在 trial schema 绑定期间拦截所有对 `public` schema 的写操作）
+- local artifact bytes 使用 `<local_artifact_root>/trials/<safe-trial-schema>/packfiles` 独立物理目录；拒绝 trial 时同时删除该目录，production packfiles 不变
+- trial capture 只执行一次 requests transport；browser escalation、代理、登录、验证码 solver 与 human handoff 均禁用，因此不会读取或复制 production 的 session、credential 或 challenge secrets
+- capture artifact 的读取和 codec 验证保持在 trial DB + artifact context 内；`SiteAiRecordView` 写入、依赖该记录的 render 验证与 trial 治理记录在退出 context 后使用 public
 - artifact namespace 由 package id 和 trial run id 派生，不作为 trial run 表字段重复保存
 - trial runs 记录 successful / failed URL counts、`acceptance_status` 和 `acceptance_reason`
 - trial URL limit 是 `RoutePackageService` 的进程内策略，不写入 trial run 表
@@ -70,7 +77,7 @@ Trial packages 在未确认前可以执行真实 capture 逻辑，但数据库�
 - 审核时间
 - trial acceptance 状态与理由
 
-当前 MVP 只实现 accepted trial schema 整体晋升和 `reject` 拒绝路径；promotion 只允许 `acceptance_status=accepted` 的 running trial run 进入 active，不把可配置 promotion policy 作为持久字段。`DomainRoutePackage` 的生命周期状态包括 `draft`、`validated`、`trial`、`active`、`disabled`、`rejected`、`rolled_back`。selected promotion is reserved for a later phase。
+当前 MVP 只实现 accepted trial schema 整体晋升和 `reject` 拒绝路径；promotion 只把审核通过的 staging 包整体晋升，不把可配置 promotion policy 作为持久字段。包模型是 `SiteAiPackage`（`db/model_site_ai.py`），生命周期状态为 `staging`、`candidate`、`approved`、`frozen`、`refused`、`autonomous`、`finalized`（`route_packages/lifecycle.py`）；没有 `active`/`validated`/`rolled_back` 状态。selected promotion is reserved for a later phase。
 
 ## Trial DB Role Isolation
 

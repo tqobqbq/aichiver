@@ -8,9 +8,7 @@ CURRENT_ENTRYPOINT_DOCS = [
     "docs/architecture.md",
     "docs/requirements-and-framework.md",
     "docs/repository-structure.md",
-    "docs/implementation-plan.md",
     "docs/script-authoring.md",
-    "docs/code-structure-completion-review.md",
 ]
 SOURCE_PATH_RE = re.compile(r"src/webarchiver/[A-Za-z0-9_./-]+\.py")
 
@@ -83,15 +81,13 @@ def test_repository_structure_doc_marks_canonical_entrypoints_and_transition_deb
     assert "frontier_runtime_queue.py" in structure
     assert "frontier_run_payloads.py" in structure
     assert "frontier_run_state.py" in structure
-    assert "frontier_attempt_audit.py" in structure
+    assert "frontier_decision_audit.py" in structure
     assert "frontier_feedback.py" in structure
     assert "artifact_storage_inventory.py" in structure
     assert "artifact_storage_health.py" in structure
     assert "artifact_storage_cleanup.py" in structure
     assert "artifact_storage_repair.py" in structure
     assert "topic_active_learning.py" in structure
-    assert "topic_frontier_learning.py" in structure
-    assert "topic_frontier_learning_payloads.py" in structure
     assert "generated_benchmark_payloads.py" in structure
     assert "generated_benchmark_examples.py" in structure
     assert "generated_benchmark_quality.py" in structure
@@ -158,11 +154,9 @@ def test_status_summaries_reflect_landed_smoke_and_dashboard_surfaces() -> None:
         "docs/architecture.md": ["capture/replay/search", "run-topic", "site-ai dry-run"],
         "docs/g1-single-url-archive.md": ["test_capture_replay_search_smoke.py"],
         "docs/g2-topic-frontier-loop.md": ["test_frontier_local_crawl_smoke.py", "discovery diagnostics"],
-        "docs/g3-ai-extractor-generation.md": ["test_site_ai_dry_run_smoke.py", "Operator Dashboard"],
         "docs/g4-integrated-run-topic.md": ["test_run_topic_local_smoke_runs_seed_and_frontier_loop"],
         "docs/setup-local.md": ["WEBARCHIVER_LIVE_SMOKE=1", "Operator Dashboard"],
         "docs/requirements-and-framework.md": ["site-ai dry-run smoke", "Operator Dashboard"],
-        "docs/implementation-plan.md": ["integration smoke", "低基数错误输出已落地"],
         "docs/rollout.md": ["Operator Dashboard 已集中展示"],
         "docs/security.md": ["extension JS smoke 已落地"],
     }

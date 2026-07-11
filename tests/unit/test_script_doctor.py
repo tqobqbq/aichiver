@@ -20,7 +20,9 @@ def test_script_doctor_reports_valid_script_contract(tmp_path) -> None:
         "def analyze_html(script_id, capture_kind, capture_id):\n"
         "    return {'status': 'ok'}\n"
         "def render_view(capture_id):\n"
-        "    return '<html></html>'\n",
+        "    return '<html></html>'\n"
+        "def render_capture(capture_kind, capture_id):\n"
+        "    return render_view(capture_id)\n",
         encoding="utf-8",
     )
 
@@ -30,12 +32,13 @@ def test_script_doctor_reports_valid_script_contract(tmp_path) -> None:
     assert report["checks"]["imports"] is True
     assert report["checks"]["capture_url_present"] is True
     assert report["checks"]["render_view_present"] is True
+    assert report["checks"]["render_capture_present"] is True
     assert report["checks"]["capability_policy_present"] is True
     assert report["metadata"]["extraction_schema"] == {"record_type": "page"}
     assert report["contract"]["contract_kind"] == "crawler_script"
     assert report["contract"]["capabilities"]["requested"] == ["requests_fetch"]
     assert report["contract"]["ddl"]["declared_tables"] == ["pages"]
-    assert report["contract"]["render"]["primary_hook"] == "render_view"
+    assert report["contract"]["render"]["primary_hook"] == "render_capture"
 
 
 def test_script_doctor_reports_import_failure(tmp_path) -> None:

@@ -42,6 +42,7 @@ def build_script_doctor_report(script_path: str) -> dict[str, object]:
             "known_hooks_present": bool(contract.get("callable_hooks")),
             "capture_url_present": bool(contract.get("hooks", {}).get("capture_url")),
             "render_view_present": bool(contract.get("hooks", {}).get("render_view")),
+            "render_capture_present": bool(contract.get("hooks", {}).get("render_capture")),
             "capability_policy_present": bool(contract.get("capability_policy_present")),
             "extraction_schema_present": "extraction_schema" in metadata,
         }

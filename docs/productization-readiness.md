@@ -64,14 +64,13 @@ For local productization validation:
 
 ```bash
 make secret
-cp .env.example .env
+cp .env.example .env.local   # never .env — pydantic auto-loads .env into pytest and breaks readiness-contract tests (see docs/setup-local.md §3)
 make local-migrate
 make local-bootstrap
 make local-gate
 ```
 
-The local sequence expects PostgreSQL to already be running at `WEBARCHIVER_DATABASE_URL`, runs migrations, starts
-`webarchiver serve`, and exposes `/health` on `${WEBARCHIVER_HTTP_PORT:-8000}`.
+The local sequence expects PostgreSQL to already be running at `WEBARCHIVER_DATABASE_URL`; `make local-*` targets source `.env.local` themselves. `make local-gate` runs the gate CLI and prints JSON — it does not start `webarchiver serve` (start that separately via `make local-serve` if you need `/health` on `${WEBARCHIVER_HTTP_PORT:-8000}`).
 
 ## No GitHub Actions Workflows
 

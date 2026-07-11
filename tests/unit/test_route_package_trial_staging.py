@@ -28,6 +28,7 @@ class FakeDb:
         self.failure = failure or RuntimeError("db execute failed")
         self.current_search_path = current_search_path
         self.info: dict[str, object] = {}
+        self.lifecycle: list[str] = []
 
     def execute(self, statement, params=None):
         sql = str(statement)
@@ -36,6 +37,15 @@ class FakeDb:
             raise self.failure
         if sql == "SELECT current_setting('search_path')":
             return FakeScalarResult(self.current_search_path)
+
+    def commit(self) -> None:
+        self.lifecycle.append("commit")
+
+    def rollback(self) -> None:
+        self.lifecycle.append("rollback")
+
+    def close(self) -> None:
+        self.lifecycle.append("close")
 
 
 class FakeScalarResult:
@@ -60,11 +70,113 @@ def test_create_trial_schema_creates_schema_and_core_table_clones() -> None:
 
     executed_sql = "\n".join(sql for sql, _params in db.executed)
     assert "CREATE SCHEMA IF NOT EXISTS trial_pkg_12_run_34" in executed_sql
-    assert "INCLUDING DEFAULTS INCLUDING IDENTITY" in executed_sql
+    assert (
+        "INCLUDING DEFAULTS INCLUDING IDENTITY INCLUDING CONSTRAINTS INCLUDING INDEXES"
+        in executed_sql
+    )
     assert "INCLUDING ALL" not in executed_sql
     for table_name in CORE_TRIAL_TABLES:
         assert f"CREATE TABLE IF NOT EXISTS trial_pkg_12_run_34.{table_name}" in executed_sql
         assert f"LIKE public.{table_name}" in executed_sql
+
+
+def test_create_trial_schema_adds_all_idempotent_clone_foreign_keys() -> None:
+    db = FakeDb()
+    staging = RoutePackageTrialStaging()
+
+    staging.create_trial_schema(db, schema_name="trial_pkg_12_run_34")
+
+    executed_sql = "\n".join(sql for sql, _params in db.executed)
+    expected_constraints = {
+        "fk_trial_artifacts_file": (
+            "trial_pkg_12_run_34.artifacts",
+            "(file_id)",
+            "trial_pkg_12_run_34.artifact_files (id)",
+        ),
+        "fk_trial_full_domains_apex_domain": (
+            "trial_pkg_12_run_34.full_domains",
+            "(apex_domain_id)",
+            "trial_pkg_12_run_34.apex_domains (id)",
+        ),
+        "fk_trial_request_bodies_artifact": (
+            "trial_pkg_12_run_34.request_bodies",
+            "(artifact_id)",
+            "trial_pkg_12_run_34.artifacts (id)",
+        ),
+        "fk_trial_request_bodies_content_type": (
+            "trial_pkg_12_run_34.request_bodies",
+            "(request_content_type_code)",
+            "trial_pkg_12_run_34.content_type_codes (id)",
+        ),
+        "fk_trial_urls_full_domain": (
+            "trial_pkg_12_run_34.urls",
+            "(full_domain_id)",
+            "trial_pkg_12_run_34.full_domains (id)",
+        ),
+        "fk_trial_urls_scheme_code": (
+            "trial_pkg_12_run_34.urls",
+            "(scheme_code)",
+            "trial_pkg_12_run_34.scheme_codes (id)",
+        ),
+        "fk_trial_urls_method_code": (
+            "trial_pkg_12_run_34.urls",
+            "(method_code)",
+            "trial_pkg_12_run_34.request_method_codes (id)",
+        ),
+        "fk_trial_urls_request_body": (
+            "trial_pkg_12_run_34.urls",
+            "(request_body_id)",
+            "trial_pkg_12_run_34.request_bodies (id)",
+        ),
+        "fk_trial_get_captures_url": (
+            "trial_pkg_12_run_34.get_captures",
+            "(url_id)",
+            "trial_pkg_12_run_34.urls (id)",
+        ),
+        "fk_trial_get_captures_artifact": (
+            "trial_pkg_12_run_34.get_captures",
+            "(artifact_id)",
+            "trial_pkg_12_run_34.artifacts (id)",
+        ),
+        "fk_trial_get_captures_content_type": (
+            "trial_pkg_12_run_34.get_captures",
+            "(content_type_code)",
+            "trial_pkg_12_run_34.content_type_codes (id)",
+        ),
+        "fk_trial_post_captures_url": (
+            "trial_pkg_12_run_34.post_captures",
+            "(url_id)",
+            "trial_pkg_12_run_34.urls (id)",
+        ),
+        "fk_trial_post_captures_request_body": (
+            "trial_pkg_12_run_34.post_captures",
+            "(request_body_id)",
+            "trial_pkg_12_run_34.request_bodies (id)",
+        ),
+        "fk_trial_post_captures_response_artifact": (
+            "trial_pkg_12_run_34.post_captures",
+            "(response_artifact_id)",
+            "trial_pkg_12_run_34.artifacts (id)",
+        ),
+        "fk_trial_post_captures_content_type": (
+            "trial_pkg_12_run_34.post_captures",
+            "(content_type_code)",
+            "trial_pkg_12_run_34.content_type_codes (id)",
+        ),
+        "fk_trial_post_captures_url_request_body": (
+            "trial_pkg_12_run_34.post_captures",
+            "(url_id, request_body_id)",
+            "trial_pkg_12_run_34.urls (id, request_body_id)",
+        ),
+    }
+    for constraint, (table, local_columns, target) in expected_constraints.items():
+        assert f"conname = '{constraint}'" in executed_sql
+        assert f"conrelid = '{table}'::regclass" in executed_sql
+        assert f"ALTER TABLE {table} ADD CONSTRAINT {constraint}" in executed_sql
+        assert f"FOREIGN KEY {local_columns} REFERENCES {target}" in executed_sql
+    assert executed_sql.count("ADD CONSTRAINT fk_trial_") == len(expected_constraints)
+    assert executed_sql.count("IF NOT EXISTS") >= len(expected_constraints) + 1
+    assert "REFERENCES trial_pkg_12_run_34.crawler_scripts" not in executed_sql
 
 
 def test_create_trial_schema_rebinds_primary_key_defaults_to_trial_sequences() -> None:
@@ -127,20 +239,26 @@ def test_core_trial_tables_include_script_writable_platform_tables() -> None:
     assert "request_method_codes" in CORE_TRIAL_TABLES
     assert "content_type_codes" in CORE_TRIAL_TABLES
     assert "script_trials" in CORE_TRIAL_TABLES
+    assert "request_bodies" in CORE_TRIAL_TABLES
+    assert CORE_TRIAL_TABLES.index("artifacts") < CORE_TRIAL_TABLES.index("request_bodies")
+    assert CORE_TRIAL_TABLES.index("request_bodies") < CORE_TRIAL_TABLES.index("urls")
 
 
-def test_trial_execution_context_sets_local_search_path_without_session_reset() -> None:
-    db = FakeDb()
-    context = TrialExecutionContext(db, schema_name="trial_pkg_12_run_34")
+def test_trial_execution_context_uses_isolated_session_and_commits_success() -> None:
+    caller_db = FakeDb()
+    trial_db = FakeDb()
+    context = TrialExecutionContext(
+        caller_db,
+        schema_name="trial_pkg_12_run_34",
+        trial_session_factory=lambda db: trial_db if db is caller_db else None,
+    )
 
-    with context:
-        pass
+    with context as execution_db:
+        assert execution_db is trial_db
 
-    assert db.executed == [
-        ("SELECT current_setting('search_path')", {}),
-        ("SET LOCAL search_path TO trial_pkg_12_run_34", {}),
-        ("SELECT set_config('search_path', :search_path, true)", {"search_path": "public"}),
-    ]
+    assert caller_db.executed == []
+    assert trial_db.info["webarchiver_trial_schema"] == "trial_pkg_12_run_34"
+    assert trial_db.lifecycle == ["commit", "close"]
 
 
 def test_trial_execution_context_binds_schema_to_new_sessionlocal_sessions_without_autobegin(monkeypatch) -> None:
@@ -155,8 +273,13 @@ def test_trial_execution_context_binds_schema_to_new_sessionlocal_sessions_witho
 
     monkeypatch.setattr(db_session, "_SessionFactory", fake_session_factory, raising=False)
     service_db = FakeDb()
+    trial_db = FakeDb()
 
-    with TrialExecutionContext(service_db, schema_name="trial_pkg_12_run_34"):
+    with TrialExecutionContext(
+        service_db,
+        schema_name="trial_pkg_12_run_34",
+        trial_session_factory=lambda _db: trial_db,
+    ):
         script_db = db_session.SessionLocal()
 
     assert created_sessions == [script_db]
@@ -166,6 +289,7 @@ def test_trial_execution_context_binds_schema_to_new_sessionlocal_sessions_witho
     outside_trial_session = db_session.SessionLocal()
     assert created_sessions == [script_db, outside_trial_session]
     assert outside_trial_session.executed == []
+    assert trial_db.lifecycle == ["commit", "close"]
 
 
 def test_trial_aware_session_applies_bound_schema_when_transaction_begins() -> None:
@@ -314,44 +438,52 @@ def test_trial_role_can_write_trial_schema_but_not_public_schema_in_postgres() -
         admin_engine.dispose()
 
 
-def test_trial_execution_context_preserves_original_exception_on_exit() -> None:
-    db = FakeDb(
-        fail_on_statement="SELECT set_config('search_path', :search_path, true)",
-        failure=RuntimeError("cleanup failed"),
+def test_trial_execution_context_preserves_original_exception_when_rollback_fails() -> None:
+    caller_db = FakeDb()
+    trial_db = FakeDb()
+
+    def fail_rollback() -> None:
+        trial_db.lifecycle.append("rollback")
+        raise RuntimeError("cleanup failed")
+
+    trial_db.rollback = fail_rollback
+    context = TrialExecutionContext(
+        caller_db,
+        schema_name="trial_pkg_12_run_34",
+        trial_session_factory=lambda _db: trial_db,
     )
-    context = TrialExecutionContext(db, schema_name="trial_pkg_12_run_34")
 
     with pytest.raises(ValueError, match="boom"):
         with context:
             raise ValueError("boom")
 
-    assert db.executed == [
-        ("SELECT current_setting('search_path')", {}),
-        ("SET LOCAL search_path TO trial_pkg_12_run_34", {}),
-        ("SELECT set_config('search_path', :search_path, true)", {"search_path": "public"}),
-    ]
+    assert trial_db.lifecycle == ["rollback", "close"]
 
 
-def test_trial_execution_context_raises_cleanup_error_after_successful_body() -> None:
-    db = FakeDb(
-        fail_on_statement="SELECT set_config('search_path', :search_path, true)",
-        failure=RuntimeError("cleanup failed"),
+def test_trial_execution_context_raises_commit_error_after_successful_body() -> None:
+    caller_db = FakeDb()
+    trial_db = FakeDb()
+
+    def fail_commit() -> None:
+        trial_db.lifecycle.append("commit")
+        raise RuntimeError("commit failed")
+
+    trial_db.commit = fail_commit
+    context = TrialExecutionContext(
+        caller_db,
+        schema_name="trial_pkg_12_run_34",
+        trial_session_factory=lambda _db: trial_db,
     )
-    context = TrialExecutionContext(db, schema_name="trial_pkg_12_run_34")
 
-    with pytest.raises(RuntimeError, match="cleanup failed"):
+    with pytest.raises(RuntimeError, match="commit failed"):
         with context:
             pass
 
-    assert db.executed == [
-        ("SELECT current_setting('search_path')", {}),
-        ("SET LOCAL search_path TO trial_pkg_12_run_34", {}),
-        ("SELECT set_config('search_path', :search_path, true)", {"search_path": "public"}),
-    ]
+    assert trial_db.lifecycle == ["commit", "close"]
 
 
 @pytest.mark.integration
-def test_trial_execution_context_restores_search_path_in_postgres_transaction() -> None:
+def test_trial_execution_context_isolates_search_path_in_postgres_transaction() -> None:
     postgres_url = os.environ.get("WEBARCHIVER_TEST_POSTGRES_URL")
     if not postgres_url:
         pytest.skip("set WEBARCHIVER_TEST_POSTGRES_URL to run PostgreSQL transaction test")
@@ -361,18 +493,29 @@ def test_trial_execution_context_restores_search_path_in_postgres_transaction() 
         with Session(engine) as db, db.begin():
             initial_search_path = db.execute(text("SELECT current_setting('search_path')")).scalar_one()
 
-            with TrialExecutionContext(db, schema_name="trial_pkg_12_run_34"):
-                in_context_search_path = db.execute(text("SELECT current_setting('search_path')")).scalar_one()
+            with TrialExecutionContext(db, schema_name="trial_pkg_12_run_34") as trial_db:
+                trial_search_path = trial_db.execute(
+                    text("SELECT current_setting('search_path')")
+                ).scalar_one()
+                caller_search_path = db.execute(
+                    text("SELECT current_setting('search_path')")
+                ).scalar_one()
 
             restored_search_path = db.execute(text("SELECT current_setting('search_path')")).scalar_one()
     finally:
         engine.dispose()
 
-    assert in_context_search_path == "trial_pkg_12_run_34"
+    assert trial_search_path == "trial_pkg_12_run_34"
+    assert caller_search_path == initial_search_path
     assert restored_search_path == initial_search_path
 
 
-def test_reject_trial_schema_drops_schema() -> None:
+def test_reject_trial_schema_drops_schema_and_cleans_artifacts(monkeypatch) -> None:
+    cleaned: list[str] = []
+    monkeypatch.setattr(
+        "webarchiver.route_packages.trial_staging.remove_trial_artifact_storage",
+        cleaned.append,
+    )
     db = FakeDb()
     staging = RoutePackageTrialStaging()
 
@@ -381,3 +524,4 @@ def test_reject_trial_schema_drops_schema() -> None:
     assert db.executed == [
         ("DROP SCHEMA IF EXISTS trial_pkg_12_run_34 CASCADE", {}),
     ]
+    assert cleaned == ["trial_pkg_12_run_34"]

@@ -87,7 +87,7 @@
 2. 测试验证 mounted 与 unmounted 差异
 3. 对保留的轻量面继续补真实能力；对已删除入口避免重新引入兼容 stub
 
-## 3. governed route package 主路径与 baseline 默认路径并存
+## 3. governed route package 与 `script_id=0` 默认包
 
 ### 目标结构
 
@@ -101,8 +101,8 @@
 
 - `src/webarchiver/route_packages/` 和 `src/webarchiver/worker/` 已经形成治理主线
 - route package 目录已有轻量 `manifest.json` 元数据契约，声明 `router.py` entrypoint 与 `route_url` capability
-- 仓库不再提交示例 `scripts/<folder_id>/` package；测试按需创建临时 route package fixture，本机运行时由生成/治理流程创建 package 目录
-- 没有 governed selection 的 URL 直接使用已注册的 `domain/requests_baseline.py`
+- 可执行默认包 `scripts/site_packages/0/` 由 bootstrap 在本机物化并注册（`db/bootstrap.py`），不随仓库提交；其他数值 package 由生成/治理流程创建，测试按需创建临时 fixture
+- 没有专用 governed selection 的 URL 执行有效默认包 `site_packages/0/router.py → 0.py`
 - 历史 `src/webarchiver/routes/` DB-backed route runtime 已删除
 - 历史 `script_routes` 表已通过迁移删除
 - 顶层 `scripts/router.py`、`src/webarchiver/router_admin.py` 和 `/api/router` 已删除
@@ -113,11 +113,11 @@
 当前仓库保留两类路由观念：
 
 - route package 选择
-- 无治理选择时的注册 requests baseline 默认执行
+- `route_script_id=0` 的可执行默认包
 
 ### 对后续实现的影响
 
-- 路由真相已经从三套收敛为两套：治理主路径与 baseline 默认路径
+- 路由真相已经收敛为同一套数值 `script_id` package 模型，`0` 是默认值
 - 后续文档、实现和测试不应重新引入 DB-backed `script_routes`
 
 ### 建议收敛顺序
@@ -181,19 +181,14 @@ Frontier 调度运行时从 `urls` 和 domain rows 投影候选 URL，并把可�
 - `TopicLearningService` / active-learning / review 全部直接读 urls 列与 topic labels
 - robots/sitemaps/rate_limits 模块已删除（零调用方的虚构礼貌层）；安全边界由 URL 硬门与 apex 状态门承担
 - 在线学习:每页至多 1 条 fast-feedback URL 的特征短暂驻留进程内 pending cache，抓回 HTML 后按页面主题分训练 FTRL，权重持久化为单个 WAFT 文件
-- `application/frontier_records.py` 已删除；旧 fake-row 形状都不再保留
-- frontier attempt cold-export / hot-row-delete / full-fidelity restore 的 public API、`FrontierRunner` 方法和 background maintenance ticks 已删除
-- frontier 观测只保留当前投影、分页投影、进程内 runtime queue 状态、run-next 和 attempt evidence；学习证据从 attempts、labels、topic state metadata 与 scorer-version metadata 读取，内部持久执行控制面和 standalone learning-event 表不保留
-- capture preservation-event-log public API 和 helper 已删除；旧 `preservation_event_log` 只作为已删除表名出现在 schema/test 词汇和历史文档中。Wayback-like 主线保留 capture list/execute/get/manifest/dependency-index/render 和 payload reuse candidate。用户已明确不要 WARC/WACZ 导出，因此不提供 export.warc、export.wacz 或 WACZ integrity route。
-- search index alert notification、search worker fleet recommendation / target 和 AI payload-quality notification 的旧控制面已删除；当前运行面不维护内部 notification lifecycle。
-- 站点级 AI crawler registry、payload store、LSH / similarity verification 和 selector repair / patch control surface 已删除；不再有 registry、due scan/cursor、payload writer、repair-request、candidate-trial、approval、proposal、materialization、patch artifact、promotion 或 rollback endpoints/service methods。AI 生成后的持久事实只使用 script registration、script trials、captures、route packages 和 artifacts。
-- selector drift 的真实 AI 修复闭环保留在 generated workflow：`max_evaluation_repair_cycles` 调用 `build_evaluation_repair_feedback`，用 compact trial/evaluation evidence 驱动重新生成；不会维护站点 crawler 侧 standalone selector patch 控制面。
-- 站点级 AI crawler schedule worker、通用 schedule/sensor/repair planner、recorder 和独立 request lifecycle 已删除。
-- generated AI provider price / billing reconciliation 控制面已删除：脚本生成入口不维护内部成本审批或计费 reconciliation；成本控制放在 provider/API key 层。
-- generated script benchmark dataset helpers / service / `benchmark_dataset_id` 控制面已删除；旧 `generated_script_benchmark_datasets`、`generated_script_benchmark_urls` 只作为已删除 schema/test 词汇保留。AI crawler 评估保留 inline `benchmark_cases`，用于字段级 expected values、useful-content quality 和 evaluation repair feedback。
-- AI 生成运行摘要、benchmark / prompt 子表和内存摘要路径已删除；generated workflow 直接返回 profile / generation / evaluation / repair / registration evidence，不再有 run service、run route、run dataclass 或 fake persistence。
-- generated learning sample label、learning snapshot export 和 artifact storage 的旧控制面已删除。当前 artifact storage 运行面保留 `audit_artifact_storage()`、`cleanup_orphan_artifacts()` 和 `repair_missing_artifact_storage_references()`。
-- 用户已明确要求不追求旧数据兼容，过往数据可以删除；`webarchiver.db.models` 已不再 re-export 已删除表旧类名，`webarchiver.db.compat`、`application.removed_table_records`、`application.removed_records_base`、`application.generated_run_records`、`application.generated_site_crawler_records` 和 `application.storage_lifecycle_records` 都已删除。
+- `application/frontier_records.py`、frontier attempt cold-export / hot-row-delete / full-fidelity restore 的 public API 与相应 background maintenance ticks 已删除；旧 fake-row 形状不再保留
+- frontier 观测只保留当前投影、分页投影、进程内 runtime queue 状态和 run-next 即时证据；学习证据从 urls 列、topic labels 与 scorer-version metadata 读取，内部持久执行控制面和 standalone learning-event 表不保留
+- Wayback-like 主线保留 capture list/execute/get/manifest/dependency-index/render 和 payload reuse candidate；用户已明确不要 WARC/WACZ 导出，因此不提供 export.warc、export.wacz 或 WACZ integrity route
+- 历史超配控制面已成批删除且不应回流：preservation event log、search/AI notification lifecycle、站点级 AI crawler registry / payload store / LSH 相似度 / selector patch 控制面、schedule worker / planner / recorder、AI billing reconciliation、benchmark dataset 表族（`generated_script_benchmark_datasets` 等）。已删除表名只作为 schema/test 词汇出现，runtime 不返回其兼容契约；AI 生成后的持久事实只使用 script registration、script trials、captures、route packages 和 artifacts
+- selector drift 的真实修复闭环走 production_review：包累计 10 次成功试跑触发 finalize 审查（`PRODUCTION_FINALIZE_THRESHOLD`），决策为 continue / freeze_and_rewrite / request_human_review / update_notes，由此驱动冻结重写；不会维护站点 crawler 侧 standalone selector patch 控制面
+- AI crawler 评估保留 inline `benchmark_cases`，用于字段级 expected values 和 useful-content quality；生成入口（CLI agent loop）把生成与评估证据作为即时结果返回，不再有 run service、run route、run dataclass 或 fake persistence
+- 当前 artifact storage 运行面保留 `audit_artifact_storage()`、`cleanup_orphan_artifacts()` 和 `repair_missing_artifact_storage_references()`
+- 用户已明确要求不追求旧数据兼容，过往数据可以删除；`webarchiver.db.models` 不再 re-export 已删除表旧类名，`webarchiver.db.compat` 等兼容模块已删除
 
 ### 偏差说明
 
@@ -208,6 +203,6 @@ Frontier 调度运行时从 `urls` 和 domain rows 投影候选 URL，并把可�
 
 ### 建议收敛顺序
 
-1. 新代码只使用进程内 runtime queue、runtime projection 和 attempts 嵌入审计
-2. 把旧执行控制面测试迁到当前投影、attempt 和 route surface
+1. 新代码只使用进程内 runtime queue 和 runtime projection；选择/执行证据是即时响应数据与 capture 行，不新增审计表
+2. 把旧执行控制面测试迁到当前投影和 route surface
 3. 继续保持 frontier 公共面小而直接

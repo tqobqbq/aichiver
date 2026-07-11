@@ -5,7 +5,7 @@ import re
 from dataclasses import dataclass
 from pathlib import Path
 
-from sqlalchemy import select
+from sqlalchemy import select, text
 from sqlalchemy.orm import Session
 
 from webarchiver.db.models import ArtifactFile
@@ -36,6 +36,7 @@ class LocalArtifactStorage:
             raise TypeError("packfile artifact storage requires db= for writes")
         if not isinstance(data, bytes):
             raise TypeError("data must be bytes")
+        self._lock_sqlite_packfile_allocator(db)
         file_row = self._claim_writable_file(db, size_bytes=len(data))
         offset = int(file_row.written_bytes or 0)
         path = self._packfile_path(int(file_row.id))
@@ -124,6 +125,27 @@ class LocalArtifactStorage:
             "legal_hold_status": None,
             "error_kind": "no_native_object_lock",
         }
+
+    @staticmethod
+    def _lock_sqlite_packfile_allocator(db: Session) -> None:
+        """Serialize SQLite offset allocation before reading packfile metadata.
+
+        SQLite ignores ``SELECT ... FOR UPDATE``. A harmless UPDATE acquires its
+        database-wide writer lock before the offset query, and the caller's
+        transaction keeps that lock through commit or rollback. The payload is
+        fsynced before the metadata can commit, while rollback can leave only an
+        unreferenced tail that the next locked writer safely overwrites.
+        """
+        bind = db.get_bind()
+        if bind.dialect.name != "sqlite":
+            return
+        db.execute(
+            text(
+                "UPDATE artifact_files "
+                "SET written_bytes = written_bytes "
+                "WHERE 0"
+            )
+        )
 
     def _claim_writable_file(self, db: Session, *, size_bytes: int) -> ArtifactFile:
         row = db.execute(

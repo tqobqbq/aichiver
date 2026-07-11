@@ -2,11 +2,9 @@ from __future__ import annotations
 
 from sqlalchemy.orm import Session
 
-from webarchiver.application.capture_replay_interpretation import (
-    build_capture_replay_interpretation,
-    normalize_content_type_header,
-)
-from webarchiver.db.models import Artifact, ContentTypeCode, GetCapture, PostCapture, Url
+from webarchiver.application.capture_replay_interpretation import build_capture_replay_interpretation
+from webarchiver.db.models import Artifact, ContentTypeCode, GetCapture, PostCapture, RequestBody, Url
+from webarchiver.http_content_type import normalize_content_type_header
 from webarchiver.replay.memento import memento_descriptor_for_capture
 
 MANIFEST_VERSION = "2026-05-11.1"
@@ -20,6 +18,7 @@ def build_capture_manifest(db: Session, *, capture_kind: str, capture_id: int) -
         if capture is None:
             return None
         url = _url_row(db, capture.url_id)
+        request_body = None
         artifacts = [
             _artifact_manifest(
                 db,
@@ -34,13 +33,14 @@ def build_capture_manifest(db: Session, *, capture_kind: str, capture_id: int) -
         if capture is None:
             return None
         url = _url_row(db, capture.url_id)
+        request_body = _request_body_row(db, capture.request_body_id)
         artifacts = [
             _artifact_manifest(
                 db,
                 role="request",
                 table="artifacts",
                 model=Artifact,
-                artifact_id=capture.request_artifact_id,
+                artifact_id=request_body.artifact_id if request_body is not None else None,
             ),
             _artifact_manifest(
                 db,
@@ -55,7 +55,12 @@ def build_capture_manifest(db: Session, *, capture_kind: str, capture_id: int) -
 
     present_artifacts = [artifact for artifact in artifacts if artifact is not None]
     missing_artifacts = _missing_artifact_roles(artifacts)
-    capture_payload = _capture_manifest(capture, capture_kind=capture_kind, url=url)
+    capture_payload = _capture_manifest(
+        capture,
+        capture_kind=capture_kind,
+        url=url,
+        request_body=request_body,
+    )
     response_content_type = _lookup_content_type_name(db, capture_payload.get("content_type_code"))
     if response_content_type is None:
         response_content_type = _legacy_response_header_content_type(capture)
@@ -144,6 +149,10 @@ def _url_row(db: Session, url_id: int) -> object | None:
     return db.query(Url).filter(Url.id == url_id, Url.is_deleted.is_(False)).one_or_none()
 
 
+def _request_body_row(db: Session, request_body_id: int) -> object | None:
+    return db.query(RequestBody).filter(RequestBody.id == request_body_id).one_or_none()
+
+
 def _topic_relevance_metadata(url: object | None) -> dict[str, object] | None:
     if url is None or not hasattr(url, "topic_score"):
         return None
@@ -196,11 +205,16 @@ def _lookup_content_type_name(db: Session, code_id: object) -> str | None:
         return None
     if row is None:
         return None
-    value = getattr(row, "name", None)
-    return value.strip().lower() if isinstance(value, str) and value.strip() else None
+    return normalize_content_type_header(getattr(row, "name", None))
 
 
-def _capture_manifest(capture: object, *, capture_kind: str, url: object | None) -> dict[str, object]:
+def _capture_manifest(
+    capture: object,
+    *,
+    capture_kind: str,
+    url: object | None,
+    request_body: object | None,
+) -> dict[str, object]:
     payload = {
         "id": capture.id,
         "kind": capture_kind,
@@ -214,11 +228,13 @@ def _capture_manifest(capture: object, *, capture_kind: str, url: object | None)
         "content_type_code": capture.content_type_code,
         "started_at": capture.started_at.isoformat() if capture.started_at else None,
         "finished_at": capture.finished_at.isoformat() if capture.finished_at else None,
-        "used_session_reuse": capture_kind == "post" and getattr(capture, "request_artifact_id", None) is not None,
+        # RequestBody records POST identity only; no transport/session provenance is persisted yet.
+        "used_session_reuse": False,
     }
-    request_content_type_code = getattr(capture, "request_content_type_code", None)
-    if request_content_type_code is not None:
-        payload["request_content_type_code"] = request_content_type_code
+    if capture_kind == "post":
+        payload["request_body_id"] = capture.request_body_id
+        if request_body is not None:
+            payload["request_content_type_code"] = request_body.request_content_type_code
     return payload
 
 

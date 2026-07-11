@@ -19,8 +19,20 @@ def staging_packages_root() -> Path:
     return get_script_root() / SITE_AI_STAGING_DIRNAME
 
 
-def site_package_dir(apex_domain_id: int, *, root: Path | None = None) -> Path:
-    return (root or site_packages_root()) / str(positive_apex_domain_id(apex_domain_id))
+def site_package_dir(script_id: int, *, root: Path | None = None) -> Path:
+    return (root or site_packages_root()) / str(nonnegative_script_id(script_id))
+
+
+def nonnegative_script_id(value: int) -> int:
+    if isinstance(value, bool):
+        raise ValueError("script_id must be a non-negative integer")
+    try:
+        parsed = int(value)
+    except (TypeError, ValueError) as exc:
+        raise ValueError("script_id must be a non-negative integer") from exc
+    if parsed < 0:
+        raise ValueError("script_id must be a non-negative integer")
+    return parsed
 
 
 def positive_apex_domain_id(value: int) -> int:
@@ -50,6 +62,7 @@ def safe_apex_folder(apex_hostname: str) -> str:
 __all__ = [
     "SITE_AI_STAGING_DIRNAME",
     "SITE_PACKAGES_DIRNAME",
+    "nonnegative_script_id",
     "positive_apex_domain_id",
     "safe_apex_folder",
     "site_package_dir",

@@ -25,7 +25,7 @@ rollout 的最小治理单元是 route package，而不只是单个 generated sc
 - trial run 记录成功/失败 URL 计数和 acceptance 状态；trial schema / artifact namespace 由 package id 与 trial run id 派生
 - trial success / failure 只作为 review evidence，不更新正式 URL / capture / domain 成功失败统计
 
-当前 MVP 已实现 `promote_all` 整体 schema 晋升。promotion 前必须先得到 `accepted` trial run；任何 trial 执行失败都会把该 run 标为 `needs_review`，不能直接晋升。selected promotion is reserved for a later phase。
+当前 MVP 已实现 `promote_all` 整体 schema 晋升（文档级名称；代码符号为 `site_ai/records.py` 的 `promote_staging_records` + `package_promotion.promote_site_package_files`）。promotion 前必须先得到 `accepted` trial run；任何 trial 执行失败都会把该 run 标为 `needs_review`，不能直接晋升。selected promotion is reserved for a later phase。
 
 当 runtime trial URL limit 用尽时，本次 capture/frontier attempt 记录 `blocked_trial_quota`。它不是 URL 持久状态；下一次运行会重新按当前 package 状态和运行时 limit 判断，不维护单独 fallback parking 状态。
 
@@ -102,9 +102,9 @@ v1 倾向在强自验证之后允许更自动的推进，但仍必须保留人�
 - 人工 reviewer 可以 approve、reject、pause、stop
 - approval state 必须可审计
 
-## rollout 维度
+## rollout 维度（明确远期目标，未实现）
 
-一条 rollout 记录理应能表达：
+当前没有 rollout 记录模型或表。一条 rollout 记录理应能表达：
 
 - package version
 - rollout scope
@@ -118,9 +118,9 @@ v1 倾向在强自验证之后允许更自动的推进，但仍必须保留人�
 - 某些 page type
 - 某些 workspace / domain 组合
 
-## Circuit breaking
+## Circuit breaking（部分实现；自动阈值熔断为明确远期目标）
 
-当质量下降时，activated package 必须可回滚。触发条件可以包括：
+已实现的冻结路径：trial 失败冻结与 production_review 决策冻结（`route_packages/lifecycle.py`、`site_ai/production_review.py`）。基于质量指标越阈的**自动**熔断未实现。当质量下降时，activated package 必须可停用。触发条件可以包括：
 
 - 重复执行失败
 - schema mismatch
@@ -130,10 +130,10 @@ v1 倾向在强自验证之后允许更自动的推进，但仍必须保留人�
 
 ## 回滚行为
 
-回滚时应满足：
+当前实际回滚形态：rewrite 流程**拒绝旧包并新开一个 staging 包**（`route_packages/lifecycle.py` 的 freeze_and_rewrite 路径），没有"恢复上一个稳定版本"机制，也没有 `rolled_back` 状态。版本恢复保留为远期目标。回滚（停用）时应满足：
 
 - 停止使用失败版本
-- 尽可能恢复上一个稳定 active 版本
+- ~~尽可能恢复上一个稳定 active 版本~~（远期目标，未实现）
 - 保持 crawl / archive 流程可继续
 - 写入 audit 证据
 - 保留调查所需元数据

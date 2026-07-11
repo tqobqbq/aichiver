@@ -11,6 +11,24 @@ def load_package_manifest(package_dir: Path) -> SiteAiPackageManifest:
     return SiteAiPackageManifest.model_validate(_read_json(package_dir / "manifest.json"))
 
 
+def validate_package_manifest_identity(
+    package_dir: Path,
+    *,
+    expected_script_id: int,
+    expected_apex_domain_id: int,
+    target_dir: Path,
+) -> SiteAiPackageManifest:
+    """Load a promotion manifest and bind it to its database/package destination."""
+    manifest = load_package_manifest(package_dir)
+    if manifest.script_id != expected_script_id:
+        raise SitePackageError("manifest script_id does not match site package script_id")
+    if manifest.apex_domain_id != expected_apex_domain_id:
+        raise SitePackageError("manifest apex_domain_id does not match site package apex_domain_id")
+    if target_dir.name != str(expected_script_id):
+        raise SitePackageError("manifest script_id does not match target package directory")
+    return manifest
+
+
 def prune_superseded_crawler_artifacts(package_dir: Path, *, keep: int = 1, dry_run: bool = True) -> dict[str, object]:
     """Prune old superseded numbered crawler artifacts according to manifest lineage."""
     if keep < 0:
@@ -98,4 +116,5 @@ __all__ = [
     "artifact_stem",
     "load_package_manifest",
     "prune_superseded_crawler_artifacts",
+    "validate_package_manifest_identity",
 ]

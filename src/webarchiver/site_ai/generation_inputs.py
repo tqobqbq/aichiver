@@ -3,6 +3,7 @@ from __future__ import annotations
 from sqlalchemy.orm import Session
 
 from webarchiver.db.models import ApexDomain, FullDomain, GetCapture, PostCapture, SiteAiPackage, Url
+from webarchiver.route_packages.lifecycle import PRODUCTION_PACKAGE_STATUSES
 from webarchiver.scheduler.domain_identity import extract_apex_domain
 
 
@@ -56,6 +57,18 @@ def pending_site_ai_package(db: Session, *, apex_domain_id: int) -> SiteAiPackag
         .filter(
             SiteAiPackage.apex_domain_id == apex_domain_id,
             SiteAiPackage.status.in_(("staging", "candidate", "frozen")),
+        )
+        .order_by(SiteAiPackage.id.desc())
+        .first()
+    )
+
+
+def production_site_ai_package(db: Session, *, apex_domain_id: int) -> SiteAiPackage | None:
+    return (
+        db.query(SiteAiPackage)
+        .filter(
+            SiteAiPackage.apex_domain_id == apex_domain_id,
+            SiteAiPackage.status.in_(PRODUCTION_PACKAGE_STATUSES),
         )
         .order_by(SiteAiPackage.id.desc())
         .first()

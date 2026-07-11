@@ -43,7 +43,7 @@ for existing flows, respecting the 2026-05 simplification mandate.
 ## Architecture: one insertion point
 
 Every script (seed, AI-generated, baseline) overrides only `capture_transport()`.
-`fetch()` is defined **exactly once** (`scripts/system/baseline_script_base.py:169`)
+`fetch()` is defined **exactly once** (`scripts/system/baseline_script_base.py:120`)
 and never overridden. So we insert the pipeline there — once — and every capture
 path (single-URL `capture_url` **and** frontier `run_next`) gets it for free:
 
@@ -89,7 +89,7 @@ rows are cheap; **no new per-URL tables**.
   (`cloudflare|turnstile|recaptcha|hcaptcha|login|unknown`), `status`
   (`pending|claimed|solved|expired`), `claim_token`, `expires_at`, `final_url`, `detail_json`.
 - **`CaptureStatus`** enum (`db/enums.py`): add `BLOCKED`, `CHALLENGED`, `PENDING_HUMAN`.
-- **`settings.py`** (all default-off): `escalation_enabled=True`, `escalation_max_tiers=4`,
+- **`settings.py`** (escalation on by default; solver/proxy/handoff features inert until configured): `escalation_enabled=True`, `escalation_max_tiers=4`,
   `proxy_pool_enabled=False`, `flaresolverr_endpoint=None`, `twocaptcha_api_key=None`,
   `capsolver_api_key=None`, `human_handoff_token=None`, `credential_encryption_key=None`.
 
@@ -138,9 +138,12 @@ re-queues by flipping `Url.state="queued"`.
   (default `None` = today). Orchestrator passes the apex jar and reads Set-Cookie back.
 - **Playwright**: add optional `storage_state: dict | None = None` to
   `capture_with_playwright` → `browser.new_context(storage_state=...)`; read back
-  `context.storage_state()`. `capture/escalation/cookies.py` does the jar↔json↔storage_state conversions.
+  `context.storage_state()`. `capture/escalation/session.py` does the jar↔json↔storage_state conversions.
 - **Proxy pool** (`capture/escalation/proxy_pool.py`): sticky per-apex selection,
   rotate on failure, skip dead/cooldown, weighted choice; updates health/cooldown.
+  The proxy actually used is stamped into `CaptureResult.metadata["proxy_endpoint_id"]`
+  and persisted on the capture row (`get_captures.proxy_endpoint_id` /
+  `post_captures.proxy_endpoint_id`, NULL = no proxy).
 - **Login** (`capture/escalation/login.py`): `form_post` (httpx POST with the apex jar
   → session cookie persists) or `browser` (Playwright fill+submit, read storage_state);
   verify via `success_markers_json`; set `auth_state`. Creds via
@@ -166,7 +169,7 @@ reclaims abandoned claims):
   `claim_token`, `expires_at`); return `{challenge_id,url,final_url,challenge_kind,claim_token}` or 204.
 - `POST /api/handoff/{id}/cookies` → validate token, **merge cookies into
   `ApexSession.cookies_json`**, update `auth_state`/clear `behind_cloudflare`, mark
-  `solved`, **re-queue** the URL (`crawl_status="retry"`). Resume = next `run_next`.
+  `solved`, **re-queue** the URL (`url.state="queued"`, `escalation/handoff.py`). Resume = next `run_next`.
 - `GET /api/handoff/pending` → operator/debug list (token-gated).
 
 Companion extension `extension/` (manifest v3 — server side is the focus, extension is thin):
@@ -198,12 +201,12 @@ outcomes); `api/app.py`; `pyproject.toml` (pin `cryptography`).
 ## Build sequence (TDD; no commits unless asked)
 
 1. Models + enums + migration + settings + `crypto.py` → `test_escalation_crypto.py`, `test_models_escalation.py`
-2. `cookies.py` + transport jar/storage_state params → `test_escalation_cookies.py`
+2. session cookie conversions (`session.py`) + transport jar/storage_state params → `test_escalation_cookies.py`
 3. `detect.py` (wraps `decide_browser_escalation`) → `test_escalation_detect.py`
 4. Adapters + registry (noop default) → `test_escalation_adapters.py`
 5. `proxy_pool.py` + `apex_session.py` → `test_escalation_proxy_pool.py`
 6. `login.py` + `credentials.py` → `test_escalation_login.py`
-7. `ladder.py` + `orchestrator.py` + wire `fetch()` → `test_escalation_ladder.py`, `test_escalation_orchestrator.py`
+7. escalation ladder (lives inside `orchestrator.py`; no separate ladder.py) + wire `fetch()` → `test_escalation_orchestrator.py`
 8. Handoff router + app register + frontier re-queue → `test_human_handoff_api.py`
 9. `extension/` companion artifact (manual smoke only)
 

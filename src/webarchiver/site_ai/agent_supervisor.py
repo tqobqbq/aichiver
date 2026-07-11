@@ -46,7 +46,8 @@ class AgentTurnResult:
 @dataclass(frozen=True, slots=True)
 class ResolvedTarget:
     folder_key: str
-    source_dir: Path | None  # existing folder to copy into the draft; None for a new folder
+    source_dir: Path | None  # existing package to copy into the draft; None for a new package
+    target_script_id: int | None = None
 
 
 # agent_turn(*, phase, sandbox, cwd, resume_session, prompt) -> AgentTurnResult
@@ -116,6 +117,7 @@ class SiteAiAgentSupervisor:
             apex_hostname=self.apex_hostname,
             folder_key=target.folder_key,
             draft_root="",
+            target_script_id=target.target_script_id,
             agent_provider=self.provider,
         )
         try:
@@ -147,11 +149,29 @@ class SiteAiAgentSupervisor:
 
     def _handoff(self, lease: Lease) -> str:
         """Compact resume handoff: the new writable scope + current lease (§4.2/§9.2)."""
+        if lease.target_script_id is None:
+            artifact_rule = "This is a new package; its first numbered crawler may be 0.py."
+        else:
+            used = {
+                int(path.stem)
+                for path in Path(lease.draft_root).glob("*.py")
+                if path.stem.isdigit()
+            }
+            next_number = 0
+            while next_number in used:
+                next_number += 1
+            artifact_rule = (
+                "This is an existing append-only target: do not modify or return any existing numbered "
+                f"crawler/codec. Create a new unused pair; the next available pair is {next_number}.py "
+                f"and {next_number}.codec.html."
+            )
         return (
             "HANDOFF — your ONLY writable scope is this draft folder: "
             f"{lease.draft_root}\n"
-            f"Lease: folder_key={lease.folder_key}, apex={lease.apex_hostname} (#{lease.apex_domain_id}), "
-            f"state={lease.state.value}. Use the webarchiver MCP tools for any further read-only queries."
+            f"Lease: folder_key={lease.folder_key}, target_script_id={lease.target_script_id}, "
+            f"apex={lease.apex_hostname} (#{lease.apex_domain_id}), state={lease.state.value}. "
+            f"{artifact_rule} "
+            "Use the webarchiver MCP tools for any further read-only queries."
         )
 
     def switch(self, envelope: ControlEnvelope) -> Lease:
@@ -254,6 +274,7 @@ class SiteAiAgentSupervisor:
             apex_hostname=self.apex_hostname,
             folder_key=folder_key,
             draft_root=str(self.run.draft_root(folder_key)),
+            target_script_id=_optional_non_negative_int(event.get("target_script_id")),
             agent_provider=self.provider,
         )
         lease.state = LeaseState(state_value)
@@ -267,12 +288,23 @@ class SiteAiAgentSupervisor:
                 "run_id": self.run.run_id,
                 "lease_id": lease.lease_id,
                 "folder_key": lease.folder_key,
+                "target_script_id": lease.target_script_id,
                 "state": lease.state.value,
                 "apex_hostname": lease.apex_hostname,
                 "created_at": lease.created_at.isoformat(),
                 "revoked_at": lease.revoked_at.isoformat() if lease.revoked_at else None,
             }
         )
+
+
+def _optional_non_negative_int(value: object) -> int | None:
+    if value is None or isinstance(value, bool):
+        return None
+    try:
+        parsed = int(value)
+    except (TypeError, ValueError):
+        return None
+    return parsed if parsed >= 0 else None
 
 
 @dataclass(frozen=True, slots=True)
@@ -288,6 +320,7 @@ def _lease_summary(lease: Lease | None) -> dict[str, object] | None:
     return {
         "lease_id": lease.lease_id,
         "folder_key": lease.folder_key,
+        "target_script_id": lease.target_script_id,
         "draft_root": lease.draft_root,
         "state": lease.state.value,
         "apex_hostname": lease.apex_hostname,

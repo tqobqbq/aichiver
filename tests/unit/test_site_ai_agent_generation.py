@@ -5,9 +5,13 @@ from types import SimpleNamespace
 
 import pytest
 
-from webarchiver.site_ai.agent_generation import AgentGenerationError, run_agent_generation
-from webarchiver.site_ai.agent_lease import ControlEnvelope, FinishArtifacts, FolderRequest
-from webarchiver.site_ai.agent_supervisor import AgentTurnResult
+from webarchiver.site_ai.agent_generation import (
+    DEFAULT_WRITE_PROMPT,
+    AgentGenerationError,
+    run_agent_generation,
+)
+from webarchiver.site_ai.agent_lease import ControlEnvelope, FinishArtifacts, FolderRequest, Lease
+from webarchiver.site_ai.agent_supervisor import AgentTurnResult, SiteAiAgentSupervisor
 
 
 class _AuthoringAgent:
@@ -19,10 +23,18 @@ class _AuthoringAgent:
         write: tuple[str, ...] = ("0.py", "0.codec.html", "router.py"),
         router: str = "router.py",
         supersedes: dict[str, int] | None = None,
+        script_source: str | None = None,
     ) -> None:
         self.write = set(write)
         self.router = router
         self.supersedes = dict(supersedes or {})
+        self.script_source = script_source or (
+            "from scripts.system.site_script_base import SiteScript\n"
+            "class GeneratedScript(SiteScript):\n    pass\n"
+            "_SCRIPT = GeneratedScript()\n"
+            "capture_url = _SCRIPT.capture_url\n"
+            "render_capture = _SCRIPT.render_capture\n"
+        )
 
     def __call__(self, *, phase, sandbox, cwd, resume_session, prompt, output_schema, add_dirs=None, mcp_env=None) -> AgentTurnResult:
         if phase == "select":
@@ -34,7 +46,7 @@ class _AuthoringAgent:
                 session_id="s1",
             )
         if "0.py" in self.write:
-            Path(cwd, "0.py").write_text("def capture_url(**kwargs):\n    return {'capture_kind': 'get', 'capture_id': 1}\n", encoding="utf-8")
+            Path(cwd, "0.py").write_text(self.script_source, encoding="utf-8")
         if "router.py" in self.write:
             Path(cwd, "router.py").write_text("def route_url(url):\n    return ''\n", encoding="utf-8")
         if "0.codec.html" in self.write:
@@ -79,6 +91,42 @@ def test_run_agent_generation_registers_authored_script(tmp_path) -> None:
     assert result["authored"]["router"].endswith("/router.py")
     assert result["authored"]["supersedes"] == {}
     assert result["lease"]["folder_key"] == "new"
+
+
+def test_existing_target_handoff_requires_next_unused_append_only_pair(tmp_path) -> None:
+    draft = tmp_path / "draft"
+    draft.mkdir()
+    (draft / "0.py").write_text("# existing\n", encoding="utf-8")
+    (draft / "2.py").write_text("# existing\n", encoding="utf-8")
+    lease = Lease(
+        lease_id="lease",
+        run_id="run",
+        apex_domain_id=7,
+        apex_hostname="example.com",
+        folder_key="script-0",
+        draft_root=str(draft),
+        target_script_id=0,
+    )
+    supervisor = object.__new__(SiteAiAgentSupervisor)
+
+    handoff = supervisor._handoff(lease)
+
+    assert "existing append-only target" in handoff
+    assert "next available pair is 1.py and 1.codec.html" in handoff
+    assert "primary is 0.py" not in DEFAULT_WRITE_PROMPT
+
+
+def test_generated_script_contract_requires_kind_aware_render_entrypoint(tmp_path) -> None:
+    assert "render_capture" in DEFAULT_WRITE_PROMPT
+    missing_render = (
+        "from scripts.system.site_script_base import SiteScript\n"
+        "class GeneratedScript(SiteScript):\n    pass\n"
+        "_SCRIPT = GeneratedScript()\n"
+        "capture_url = _SCRIPT.capture_url\n"
+    )
+
+    with pytest.raises(AgentGenerationError, match="render_capture"):
+        _run(_AuthoringAgent(script_source=missing_render), tmp_path)
 
 
 def test_run_agent_generation_returns_declared_crawler_lineage(tmp_path) -> None:

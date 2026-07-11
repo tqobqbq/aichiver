@@ -15,7 +15,7 @@ def test_architecture_describes_platform_kernel_and_script_packages() -> None:
     assert "脚本优先、平台治理、试运行晋升" in architecture
     assert "site_structure_summary" in architecture
     assert "site_structure_expectations" in architecture
-    assert "benchmark_score_summary" in architecture
+    assert "benchmark_score" in architecture
     assert "duplicate-canonical-url" in architecture
     assert "storage_lifecycle.py" in architecture
     assert "搜索只覆盖 URL、状态和 capture 元数据" in architecture

@@ -2,7 +2,7 @@ from __future__ import annotations
 
 from datetime import datetime
 
-from sqlalchemy import DateTime, Enum, ForeignKey, Index, Integer, String, Text, UniqueConstraint
+from sqlalchemy import Boolean, CheckConstraint, DateTime, Enum, ForeignKey, Index, Integer, String, Text, UniqueConstraint, text
 from sqlalchemy.orm import Mapped, mapped_column
 
 from webarchiver.db.enums import TopicPageLabel, TopicTermStatus
@@ -16,7 +16,58 @@ def _enum_values(enum_cls: type) -> list[str]:
 class Url(TimestampMixin, SoftDeleteMixin, Base):
     __tablename__ = "urls"
     __table_args__ = (
-        UniqueConstraint("full_domain_id", "scheme_code", "method_code", "path", name="uq_urls_domain_scheme_method_path"),
+        Index(
+            "uq_urls_without_request_body",
+            "full_domain_id",
+            "scheme_code",
+            "method_code",
+            "path",
+            unique=True,
+            postgresql_where=text("request_body_id IS NULL"),
+            sqlite_where=text("request_body_id IS NULL"),
+        ),
+        Index(
+            "uq_urls_post_without_idempotency_key",
+            "full_domain_id",
+            "scheme_code",
+            "method_code",
+            "path",
+            "request_body_id",
+            "request_retry_safe",
+            unique=True,
+            postgresql_where=text(
+                "request_body_id IS NOT NULL AND idempotency_key IS NULL"
+            ),
+            sqlite_where=text(
+                "request_body_id IS NOT NULL AND idempotency_key IS NULL"
+            ),
+        ),
+        Index(
+            "uq_urls_post_with_idempotency_key",
+            "full_domain_id",
+            "scheme_code",
+            "method_code",
+            "path",
+            "request_body_id",
+            "idempotency_key",
+            unique=True,
+            postgresql_where=text(
+                "request_body_id IS NOT NULL AND idempotency_key IS NOT NULL"
+            ),
+            sqlite_where=text(
+                "request_body_id IS NOT NULL AND idempotency_key IS NOT NULL"
+            ),
+        ),
+        CheckConstraint(
+            "request_body_id IS NOT NULL OR "
+            "(idempotency_key IS NULL AND NOT request_retry_safe)",
+            name="ck_urls_get_has_no_replay_policy",
+        ),
+        CheckConstraint(
+            "idempotency_key IS NULL OR request_retry_safe",
+            name="ck_urls_key_requires_retry_safe",
+        ),
+        UniqueConstraint("id", "request_body_id", name="uq_urls_id_request_body"),
         Index("ix_urls_state_score", "state", "score"),
     )
 
@@ -24,6 +75,19 @@ class Url(TimestampMixin, SoftDeleteMixin, Base):
     full_domain_id: Mapped[int] = mapped_column(ForeignKey("full_domains.id"), index=True)
     scheme_code: Mapped[int] = mapped_column(ForeignKey("scheme_codes.id"), index=True)
     method_code: Mapped[int] = mapped_column(ForeignKey("request_method_codes.id"), index=True)
+    request_body_id: Mapped[int | None] = mapped_column(
+        ForeignKey("request_bodies.id"),
+        nullable=True,
+    )
+    request_retry_safe: Mapped[bool] = mapped_column(
+        Boolean,
+        default=False,
+        nullable=False,
+    )
+    idempotency_key: Mapped[str | None] = mapped_column(
+        String(512),
+        nullable=True,
+    )
     path: Mapped[str] = mapped_column(Text)
     original_url: Mapped[str] = mapped_column(Text)
     state: Mapped[str] = mapped_column(String(16), default="queued", nullable=False)
@@ -44,7 +108,23 @@ class Url(TimestampMixin, SoftDeleteMixin, Base):
 
 class FullDomain(TimestampMixin, SoftDeleteMixin, Base):
     __tablename__ = "full_domains"
-    __table_args__ = (UniqueConstraint("apex_domain_id", "subdomain", name="uq_full_domain_parts"),)
+    __table_args__ = (
+        Index(
+            "uq_full_domains_apex_root",
+            "apex_domain_id",
+            unique=True,
+            postgresql_where=text("subdomain IS NULL"),
+            sqlite_where=text("subdomain IS NULL"),
+        ),
+        Index(
+            "uq_full_domains_apex_subdomain",
+            "apex_domain_id",
+            "subdomain",
+            unique=True,
+            postgresql_where=text("subdomain IS NOT NULL"),
+            sqlite_where=text("subdomain IS NOT NULL"),
+        ),
+    )
 
     id: Mapped[int] = mapped_column(primary_key=True)
     apex_domain_id: Mapped[int] = mapped_column(ForeignKey("apex_domains.id"), index=True)

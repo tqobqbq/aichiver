@@ -2,10 +2,67 @@ from __future__ import annotations
 
 from pathlib import Path
 
+from sqlalchemy.orm import Session
+
+from webarchiver.db.models import CrawlerScript
+from webarchiver.site_ai.contracts import CrawlerArtifactManifest, SiteAiPackageManifest
 from webarchiver.site_ai.errors import SitePackageError
-from webarchiver.site_ai.package_lineage import artifact_stem
+from webarchiver.site_ai.package_lineage import artifact_stem, load_package_manifest
 from webarchiver.site_ai.template_tree.model import Template
 from webarchiver.site_ai.template_tree.plan import Plan
+
+
+def manifest_crawler_for_script(
+    package_dir: str | Path,
+    script_path: str | Path,
+    *,
+    manifest: SiteAiPackageManifest | None = None,
+    require_active: bool = True,
+) -> CrawlerArtifactManifest:
+    """Resolve a routed path to exactly one manifest-declared crawler."""
+    root = Path(package_dir).expanduser().resolve(strict=False)
+    routed = Path(script_path).expanduser()
+    routed = routed.resolve(strict=False) if routed.is_absolute() else (root / routed).resolve(strict=False)
+    try:
+        routed.relative_to(root)
+    except ValueError as exc:
+        raise SitePackageError("routed crawler escapes package root") from exc
+    package_manifest = manifest or load_package_manifest(root)
+    matches: list[CrawlerArtifactManifest] = []
+    for crawler in package_manifest.crawlers:
+        declared = (root / crawler.script).resolve(strict=False)
+        try:
+            declared.relative_to(root)
+        except ValueError as exc:
+            raise SitePackageError("manifest crawler escapes package root") from exc
+        if declared == routed:
+            matches.append(crawler)
+    if len(matches) != 1:
+        raise SitePackageError("routed script is not exactly one manifest crawler")
+    crawler = matches[0]
+    if require_active and not crawler.active:
+        raise SitePackageError("routed manifest crawler is inactive")
+    return crawler
+
+
+def registered_crawler_for_manifest(
+    db: Session,
+    *,
+    package_dir: str | Path,
+    crawler: CrawlerArtifactManifest,
+) -> CrawlerScript:
+    """Bind a manifest crawler identity to its registered row and exact package path."""
+    row = db.query(CrawlerScript).filter(CrawlerScript.id == crawler.script_id).one_or_none()
+    if row is None:
+        raise SitePackageError(f"manifest crawler {crawler.script_id} is not registered")
+    root = Path(package_dir).expanduser().resolve(strict=False)
+    declared = (root / crawler.script).resolve(strict=False)
+    registered = Path(row.script_path).expanduser().resolve(strict=False)
+    if registered != declared:
+        raise SitePackageError(
+            f"manifest crawler {crawler.script_id} path does not match its registered script path"
+        )
+    return row
 
 
 def authored_codec_sources(script_sources: list[Path], codecs: list[str]) -> dict[str, Path]:
@@ -42,13 +99,13 @@ def normalize_crawler_supersedes(script_sources: list[Path], mapping: dict[str, 
             unknown.append(str(raw_key))
             continue
         if isinstance(raw_value, bool):
-            raise SitePackageError("crawler supersedes values must be positive script ids")
+            raise SitePackageError("crawler supersedes values must be non-negative script ids")
         try:
             script_id = int(raw_value)
         except (TypeError, ValueError) as exc:
-            raise SitePackageError("crawler supersedes values must be positive script ids") from exc
-        if script_id <= 0:
-            raise SitePackageError("crawler supersedes values must be positive script ids")
+            raise SitePackageError("crawler supersedes values must be non-negative script ids") from exc
+        if script_id < 0:
+            raise SitePackageError("crawler supersedes values must be non-negative script ids")
         previous = out.get(stem)
         if previous is not None and previous != script_id:
             raise SitePackageError(f"conflicting supersedes declarations for crawler {stem}")
@@ -114,6 +171,8 @@ def sample_html(sample: dict | str) -> str:
 
 __all__ = [
     "assert_numbered_bijection",
+    "manifest_crawler_for_script",
+    "registered_crawler_for_manifest",
     "authored_codec_sources",
     "normalize_crawler_supersedes",
     "numbered_codec_paths",

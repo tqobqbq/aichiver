@@ -9,7 +9,7 @@ _UNCHANGED = object()
 
 # urls.state values that operators (or the runner) set explicitly; everything
 # else (queued/retry/revisit/blocked/suppressed) is derived at projection time.
-OVERRIDE_URL_STATES = ("pending_human", "suppressed", "retired")
+OVERRIDE_URL_STATES = ("pending_human", "post_completed", "suppressed", "retired")
 
 
 def domain_policy_suppression(apex_domain: Any) -> str | None:

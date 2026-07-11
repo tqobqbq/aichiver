@@ -9,7 +9,7 @@
 - 主程序负责选择执行单元
 - 脚本负责抓取、持久化、发现和渲染
 - 主程序只接受受控输出
-- 正式渲染统一走 `render_view(capture_id)`
+- 正式 capture 回放统一走 `render_capture(capture_kind, capture_id)`；`render_view(capture_id)` 仅保留为 GET 兼容 hook
 
 trial route package 在信任边界上是例外：worker 会在受限 trial 数据库上下文中执行 trial router 和 capture 脚本，主程序只接收 trial evidence。
 
@@ -21,11 +21,13 @@ trial route package 在信任边界上是例外：worker 会在受限 trial 数�
 - `apply_schema(script_id)`
 - `capture_url(script_id, url, **kwargs)`
 - `analyze_html(script_id, capture_kind, capture_id)`
-- `render_view(capture_id)`
+- `render_capture(capture_kind, capture_id)`
+
+`render_view(capture_id)` 不是新契约的必需 hook，只作为旧 GET 脚本的兼容入口。
 
 当前运行时仍然主要依赖 hook 名称约定，因此新增 hook 时必须同步修改文档、模板、helper 和测试。
 
-`load_script_module()` 会在导入后附加 `__webarchiver_contract_report__`，`webarchiver script-doctor <script.py>` 会直接输出同一份契约报告。报告按 `schema`、`capture`、`render`、`discovery`、`router` 分组列出入口点，并包含 capabilities、transport、DDL intent、render hook 和缺失必需 hook。普通 crawler script 必须满足上面的五个最小 hook；route package 的 `router.py` 只要求 `route_url(url)`。
+`load_script_module()` 会在导入后附加 `__webarchiver_contract_report__`，`webarchiver script-doctor <script.py>` 会直接输出同一份契约报告。报告按 `schema`、`capture`、`render`、`discovery`、`router` 分组列出入口点，并包含 capabilities、transport、DDL intent、render hook 和缺失必需 hook。普通 crawler script 必须满足上述 schema、capture 与 kind-aware render hook；route package 的 `router.py` 只要求 `route_url(url)`。新生成的编号脚本必须在模块级绑定 `capture_url` 和 `render_capture`，并继承 `SiteScript`。
 
 ## 轻量 route package manifest
 
@@ -38,7 +40,7 @@ trial route package 在信任边界上是例外：worker 会在受限 trial 数�
   "manifest_version": 1,
   "package_kind": "route_package",
   "apex_domain_id": 7,
-  "folder_id": 10,
+  "script_id": 10,
   "entrypoints": {
     "router": "router.py"
   },
@@ -50,7 +52,7 @@ review 阶段会校验：
 
 - `manifest_version` 必须为 `1`
 - `package_kind` 必须为 `route_package`
-- `folder_id` 必须与 route package 记录一致
+- `script_id` 必须与 route package 记录一致
 - `entrypoints.router` 必须为 `router.py`
 - `capabilities` 必须包含 `route_url`
 
@@ -58,7 +60,7 @@ review 阶段会校验：
 
 ### `analyze_html` hook
 
-`analyze_html` 用于对已抓取页面进行批量分析。平台在爬取到大量同域名 URL 时触发此 hook，对已存储的 capture 进行结构化分析（例如识别列表页与详情页的关系、提取重复模板特征、评估页面价值）。脚本作者应实现此 hook 以支持域名级别的批量分析能力。
+`analyze_html` 用于对已抓取页面进行批量分析（例如识别列表页与详情页的关系、提取重复模板特征、评估页面价值）。它是契约必需 hook，脚本作者应实现；但注意**平台侧的批量触发（"爬取到大量同域名 URL 时调用"）目前未实现**，当前没有运行时调用方（远期目标，见 `docs/open-questions.md`）。
 
 ### Extraction Schema Contract
 
@@ -70,7 +72,7 @@ AI-generated script plans can include the same `extraction_schema` contract. The
 
 When generated-script samples include stored HTML or text, the platform adds deterministic `site_structure` evidence before calling the LLM. This evidence summarizes DOM shape, repeated class/id blocks, pagination links, forms, auth-wall signals, and heading/time content hints. Script authors should treat it as review evidence and a starting point for selectors or extraction schemas, not as a complete extraction DSL.
 
-Selector choices should be treated as reviewable artifacts, not disposable strings hidden inside generated Python. For long-running site-specific crawlers, store enough bounded evidence to repair drift later: field name, primary selector, fallback selector family, DOM region, tag/class/id token summary, nearby heading or label, selector fingerprint hash, confidence threshold, and relocation strategy. Generated Spec v1 now supports `extraction_spec.selector_artifacts`; these compile into `template_hints.generated_spec_selector_artifacts` so trial evaluation and repair can distinguish selector drift from schema or save-policy failure. When a selector fails, prefer producing relocation evidence and a targeted repair directive over rewriting the whole script.
+页面结构契约不再以 selector 清单表达：生成脚本的结构断言与抽取由同号 `N.codec.html` 承载（字面锚点 + 洞），drift 证据全量落在 trial evidence（`drift_evidence` + 超限 sidecar）。修复漂移时优先基于 drift 证据离线重写 codec，而不是在 Python 里维护 selector 备选族。（历史的 GeneratedSpec `selector_artifacts` 机制已随 CLI-agent 重构删除。）
 
 ## DDL 规则
 
@@ -137,13 +139,20 @@ Reviewed and promoted packages 会走正常 trusted execution path，而不再�
 
 适用于：
 
-- 请求体本身有保存价值
-- 请求体进入 `artifacts`
-- 响应体进入 `artifacts`
+- 请求体本身有保存价值并参与 URL 身份
+- 请求体 artifact 与规范化 Content-Type 组成 `RequestBody`
+- URL 与 `PostCapture` 引用同一 `request_body_id`
+- 响应体进入独立 `artifacts`
 
 ### 示例脚本
 
 `example_com.py` 是一个可参考的域特定 GET 脚本，沿用了基线继承方式。
+
+### SiteScript 默认抓取与反爬 hook
+
+AI / route package 里的编号脚本默认继承 `scripts.system.site_script_base.SiteScript`。这个基类统一承载站点脚本的默认抓取能力：`fetch()` 走平台 `CaptureOrchestrator`，先 requests，再按检测结果进入 browser、Cloudflare/captcha 外部 solver、login、proxy 或 human handoff。站点脚本不应直接写死 2captcha、Capsolver、FlareSolverr 或 Playwright 调用；需要定制时优先覆盖 provider seam——`capture_settings()`、`capture_orchestrator()`、`capture_providers()`、`capture_postprocessors()`（`scripts/system/site_script_base.py`），而不是复制整条升级链路。solver/浏览器/登录逻辑一律在升级链路内部的 provider 接口后面（`capture/escalation/`），SiteScript 不暴露 per-solver 覆写 hook。
+
+Cloudflare、captcha、login、browser-needed 的检测与求解都发生在 orchestrator 内部（`capture/escalation/detect.py`、`adapters.py`）；普通抓取一律调用 `fetch()`，orchestrator 会同时维护 apex cookies、proxy state 与 human handoff，并把实际使用的代理写进 capture 行（`proxy_endpoint_id`，NULL=无代理）。
 
 ## 脚本模板
 
@@ -159,7 +168,7 @@ Reviewed and promoted packages 会走正常 trusted execution path，而不再�
 
 ## 渲染规则
 
-`render_view(capture_id)` 必须：
+`render_capture(capture_kind, capture_id)` 必须：
 
 - 只依赖存储数据
 - 不抓取线上实时网页
@@ -175,9 +184,9 @@ Reviewed and promoted packages 会走正常 trusted execution path，而不再�
 
 ### POST capture
 
-- 一个 `post_capture`
-- 一个请求体 `post_artifact`
-- 一个响应体 `get_artifact`
+- 一个规范化 `request_body`（请求 artifact + 请求 Content-Type）
+- 一个引用同一 `request_body_id` 的 `post_capture`
+- 一个响应 artifact
 
 artifact 复用键为 `(size, hash)`。
 
@@ -192,7 +201,7 @@ artifact 复用键为 `(size, hash)`。
 
 ## AI 生成脚本建议
 
-AI-generated scripts are produced through a staged provider workflow: profile samples, generate a constrained script plan, write the script through the platform template writer, then evaluate trial URLs. The model does not write arbitrary Python directly to disk in the default path; generated code still enters the existing script/trial governance flow.
+AI 生成走 CLI agent loop（`site_ai/agent_generation.py`，唯一后端）：agent 在仓库外租约草稿目录中**直接编写**编号 `N.py`（SiteScript 子类）、同号 `N.codec.html` 与 `router.py`；程序侧以 AST 契约检查（`_validate_site_script_contract`）+ codec round-trip 校验把关，然后照常进入 script/trial 治理流程（trial schema 隔离、10 次试跑 DDL 门、人工审批晋升）。历史的 "profile → 受限 plan → 平台模板写入" 分阶段 provider 流程已删除。
 
 generated-script trial evaluation calls the platform worker capture boundary for each trial URL. This keeps generated capture execution on the same timeout-managed worker path as other script capture work, instead of loading generated capture code directly in the workflow process.
 

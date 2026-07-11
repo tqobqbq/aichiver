@@ -5,13 +5,11 @@ from typing import TypeAlias
 
 from sqlalchemy.orm import Session
 
-from webarchiver.db.models import ContentTypeCode, Artifact, GetCapture
+from webarchiver.db.models import ContentTypeCode, Artifact, GetCapture, PostCapture
 from webarchiver.replay.render_context import RenderContext, RenderContextArtifactMissing, RenderContextNotFound
 from webarchiver.storage.factory import build_artifact_storage
 
 RenderContextBuildResult: TypeAlias = RenderContext | RenderContextNotFound | RenderContextArtifactMissing
-
-_PROVENANCE_LABEL = "render_view[get]"
 
 _META_CHARSET_RE = re.compile(
     rb"""<meta[^>]+charset\s*=\s*["']?([A-Za-z0-9_\-:.]+)""",
@@ -33,24 +31,43 @@ _TEXTUAL_CONTENT_TYPE_PREFIXES: tuple[str, ...] = (
 )
 
 
-def build_render_context(db: Session, capture_id: int) -> RenderContextBuildResult:
-    capture = db.query(GetCapture).filter(GetCapture.id == capture_id, GetCapture.is_deleted.is_(False)).one_or_none()
+def build_render_context(
+    db: Session,
+    capture_id: int,
+    capture_kind: str = "get",
+) -> RenderContextBuildResult:
+    normalized_kind = capture_kind.strip().lower()
+    if normalized_kind == "get":
+        capture_model = GetCapture
+        artifact_attr = "artifact_id"
+    elif normalized_kind == "post":
+        capture_model = PostCapture
+        artifact_attr = "response_artifact_id"
+    else:
+        raise ValueError(f"unsupported capture kind: {capture_kind}")
+
+    provenance_label = f"render_view[{normalized_kind}]"
+    capture = (
+        db.query(capture_model)
+        .filter(capture_model.id == capture_id, capture_model.is_deleted.is_(False))
+        .one_or_none()
+    )
     if capture is None:
         return RenderContextNotFound(kind="capture_not_found", message="Capture not found.")
 
-    artifact_id = getattr(capture, "artifact_id", None)
+    artifact_id = getattr(capture, artifact_attr, None)
     artifact = None
     if artifact_id is not None:
         artifact = db.query(Artifact).filter(Artifact.id == artifact_id, Artifact.is_deleted.is_(False)).one_or_none()
     if artifact is None:
-        return RenderContextArtifactMissing(message="Artifact not found.", provenance_label=_PROVENANCE_LABEL)
+        return RenderContextArtifactMissing(message="Artifact not found.", provenance_label=provenance_label)
 
     try:
         raw = _read_artifact_bytes(artifact.storage_path)
     except FileNotFoundError:
         return RenderContextArtifactMissing(
             message=f"Artifact path not found: {artifact.storage_path}",
-            provenance_label=_PROVENANCE_LABEL,
+            provenance_label=provenance_label,
         )
 
     content_type = _resolve_content_type(db, capture=capture, artifact=artifact)
@@ -58,7 +75,7 @@ def build_render_context(db: Session, capture_id: int) -> RenderContextBuildResu
 
     return RenderContext(
         capture_id=capture.id,
-        capture_kind="get",
+        capture_kind=normalized_kind,
         final_url=capture.final_url,
         artifact_id=artifact.id,
         artifact_storage_path=artifact.storage_path,
@@ -68,8 +85,9 @@ def build_render_context(db: Session, capture_id: int) -> RenderContextBuildResu
         decode_error_summary=decode_error,
         is_html_like=_is_html_like(content_type=content_type, decoded_text=decoded),
         finished_at_iso=capture.finished_at.isoformat() if capture.finished_at else None,
+        # A POST body does not prove cookies, login state, or a browser session were reused.
         session_reuse_flag=False,
-        provenance_label=_PROVENANCE_LABEL,
+        provenance_label=provenance_label,
     )
 
 
@@ -141,7 +159,7 @@ def _read_artifact_bytes(storage_key: str) -> bytes:
     raise RuntimeError(f"Artifact storage backend must implement get_bytes(): {type(storage).__name__}")
 
 
-def _resolve_content_type(db: Session, *, capture: GetCapture, artifact: Artifact) -> str | None:
+def _resolve_content_type(db: Session, *, capture: object, artifact: Artifact) -> str | None:
     _ = artifact
     content_type = _lookup_content_type_name(db, getattr(capture, "content_type_code", None))
     if content_type is not None:

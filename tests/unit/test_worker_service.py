@@ -10,20 +10,25 @@ from webarchiver.worker.contracts import ApplySchemaRequest, CaptureRequest, Tri
 from webarchiver.worker.runtime import run_apply_schema, run_capture
 
 
-TRIAL_SCRIPT_PATH = str(SCRIPT_ROOT / "10" / "capture.py")
-TRIAL_ROUTER_PATH = str(SCRIPT_ROOT / "10" / "router.py")
+TRIAL_SCRIPT_PATH = str(SCRIPT_ROOT / "site_packages" / "10" / "capture.py")
+TRIAL_ROUTER_PATH = str(SCRIPT_ROOT / "site_packages" / "10" / "router.py")
 
 
 def _trial_capture_request(**overrides) -> TrialCaptureRequest:
     values = {
         "url": "https://example.com/a",
-        "package_folder_id": 10,
+        "package_script_id": 10,
         "script_id_by_path": {TRIAL_SCRIPT_PATH: 42},
         "trial_schema_name": "trial_pkg_5_run_9",
         "trial_database_url": "postgresql+psycopg://trial@localhost/db",
     }
     values.update(overrides)
     return TrialCaptureRequest(**values)
+
+
+def test_trial_capture_request_accepts_default_package_script_id_zero() -> None:
+    request = _trial_capture_request(package_script_id=0)
+    assert request.package_script_id == 0
 
 
 class QueryMock:
@@ -217,8 +222,8 @@ def test_run_trial_capture_uses_configured_script_root(monkeypatch, tmp_path) ->
     from webarchiver.worker.runtime import run_trial_capture
 
     configured_root = tmp_path / "scripts"
-    package_router_path = str(configured_root / "10" / "router.py")
-    package_script_path = str(configured_root / "10" / "capture.py")
+    package_router_path = str(configured_root / "site_packages" / "10" / "router.py")
+    package_script_path = str(configured_root / "site_packages" / "10" / "capture.py")
     loaded_paths: list[str] = []
 
     monkeypatch.setattr(
@@ -414,7 +419,7 @@ def test_trial_subprocess_main_emits_prefixed_worker_result(monkeypatch, capsys)
 
     request_payload = {
         "url": "https://example.com/a",
-        "package_folder_id": 10,
+        "package_script_id": 10,
         "script_id_by_path": {TRIAL_SCRIPT_PATH: 42},
         "trial_schema_name": "trial_pkg_5_run_9",
         "trial_database_url": "postgresql+psycopg://trial@localhost/db",
@@ -453,7 +458,7 @@ def test_trial_subprocess_main_writes_result_file_when_env_path_is_set(monkeypat
     result_path = tmp_path / "trial-result.jsonl"
     request_payload = {
         "url": "https://example.com/a",
-        "package_folder_id": 10,
+        "package_script_id": 10,
         "script_id_by_path": {TRIAL_SCRIPT_PATH: 42},
         "trial_schema_name": "trial_pkg_5_run_9",
         "trial_database_url": "postgresql+psycopg://trial@localhost/db",
@@ -481,7 +486,7 @@ def test_trial_subprocess_main_records_memory_budget_log(monkeypatch, capsys) ->
 
     request_payload = {
         "url": "https://example.com/a",
-        "package_folder_id": 10,
+        "package_script_id": 10,
         "script_id_by_path": {TRIAL_SCRIPT_PATH: 42},
         "trial_schema_name": "trial_pkg_5_run_9",
         "trial_database_url": "postgresql+psycopg://trial@localhost/db",
@@ -992,7 +997,7 @@ def test_worker_execution_service_executes_trial_capture_via_sanitized_subproces
     assert "postgresql+psycopg://trial@localhost/db" not in calls[0]["args"]
     submitted_payload = json.loads(calls[0]["input"])
     assert submitted_payload["trial_database_url"] == "postgresql+psycopg://trial@localhost/db"
-    assert submitted_payload["package_folder_id"] == 10
+    assert submitted_payload["package_script_id"] == 10
     assert submitted_payload["script_id_by_path"] == {TRIAL_SCRIPT_PATH: 42}
     assert "script_path" not in submitted_payload
     assert "script_id" not in submitted_payload

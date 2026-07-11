@@ -8,16 +8,18 @@ def test_can_load_domain_script_module() -> None:
     module = load_script_module(str(path))
     assert hasattr(module, 'capture_url')
     assert hasattr(module, 'render_view')
+    assert hasattr(module, 'render_capture')
     report = module.__webarchiver_contract_report__
     assert report["status"] == "valid"
     assert report["contract_kind"] == "crawler_script"
     assert report["hooks"]["capture_url"] is True
     assert report["hooks"]["render_view"] is True
+    assert report["hooks"]["render_capture"] is True
     assert "capture_url" in report["callable_hooks"]
     assert report["missing_required_hooks"] == []
     assert report["entrypoints"]["schema"] == {"simulate_schema": True, "apply_schema": True}
     assert report["entrypoints"]["capture"] == {"capture_url": True, "analyze_html": True}
-    assert report["render"]["primary_hook"] == "render_view"
+    assert report["render"]["primary_hook"] == "render_capture"
     assert report["ddl"] == {
         "declared_tables": ["example_com_records"],
         "simulate_schema_hook": True,
@@ -43,6 +45,7 @@ def test_load_script_module_attaches_invalid_contract_report_for_non_script(tmp_
             "capture_url": False,
             "analyze_html": False,
             "render_view": False,
+            "render_capture": False,
             "render": False,
             "render_url": False,
             "get_record_by_url": False,
@@ -57,6 +60,7 @@ def test_load_script_module_attaches_invalid_contract_report_for_non_script(tmp_
             "schema": {"simulate_schema": False, "apply_schema": False},
             "capture": {"capture_url": False, "analyze_html": False},
             "render": {
+                "render_capture": False,
                 "render_view": False,
                 "render": False,
                 "render_url": False,
@@ -121,9 +125,26 @@ def test_script_contract_report_rejects_partial_crawler_contract(tmp_path) -> No
         "simulate_schema",
         "apply_schema",
         "analyze_html",
-        "render_view",
+        "render_capture",
     ]
-    assert "missing required crawler_script hooks: simulate_schema, apply_schema, analyze_html, render_view" in report["issues"]
+    assert "missing required crawler_script hooks: simulate_schema, apply_schema, analyze_html, render_capture" in report["issues"]
+
+
+def test_script_contract_requires_kind_aware_render_capture(tmp_path) -> None:
+    script = tmp_path / "get_only_render.py"
+    script.write_text(
+        "def simulate_schema(script_id):\n    return {}\n"
+        "def apply_schema(script_id):\n    return {}\n"
+        "def capture_url(script_id, url):\n    return {}\n"
+        "def analyze_html(script_id, capture_kind, capture_id):\n    return {}\n"
+        "def render_view(capture_id):\n    return '<html></html>'\n",
+        encoding="utf-8",
+    )
+
+    report = load_script_module(str(script)).__webarchiver_contract_report__
+
+    assert report["status"] == "invalid"
+    assert report["missing_required_hooks"] == ["render_capture"]
 
 
 def test_load_script_module_caches_by_path_mtime_and_size(tmp_path) -> None:

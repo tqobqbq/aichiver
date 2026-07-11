@@ -19,7 +19,7 @@
 2. **保存策略必须 schema-first。**
    先定义 record type、字段、key fields、useful information、template noise，再让脚本按这个契约保存结构化 artifact。原始 HTML 只作为 capture evidence 存在，不作为“有用内容”重复保存。
 3. **站点专用 crawler 应是 package，而不是一次性生成的裸 Python 文件。**
-   每个站点最终应拥有 `crawler.py`、`router.py`、`manifest.json`，并逐步增加站点 profile、抽取 schema、selector evidence、benchmark cases、recrawl policy 等 package 内治理资料。
+   每个站点最终应拥有一个以 `script_id` 命名的 route package，其中包含编号 `<n>.py`、同号 codec、`router.py`、`manifest.json`，并逐步增加站点 profile、抽取 schema、selector evidence、benchmark cases、recrawl policy 等治理资料。
 4. **持续变准依赖闭环证据，不依赖单纯“让模型再想想”。**
    需要记录字段覆盖率、selector 命中、模板噪声比例、重复率、主题命中率、失败页面类型、成本和耗时；修复 prompt 只吃这些 compact evidence。
 5. **短期最值得借鉴 Crawl4AI / Firecrawl / Diffbot / Zyte 的“干净内容 + 结构化抽取”层，Crawlee / Apify / Scrapy 的“运行时治理”层，WebLists / BardeenAgent 的“Agent 先探索，之后固化成程序”范式。**
@@ -116,9 +116,10 @@ capture samples
       action_plan
       crawl_strategy
   -> compile to site package
-      scripts/<script_id>/manifest.json
-      scripts/<script_id>/router.py
-      scripts/<script_id>/crawler.py
+      scripts/.site_ai_staging/<script_id>/manifest.json
+      scripts/.site_ai_staging/<script_id>/router.py
+      scripts/.site_ai_staging/<script_id>/<n>.py
+      scripts/.site_ai_staging/<script_id>/<n>.codec.html
       optional package-local spec/evidence files
   -> trial run
       field coverage
@@ -140,7 +141,7 @@ capture samples
 |---|---|
 | `manifest.json` | 站点、entrypoint、capability、版本、生成来源、治理状态 |
 | `router.py` | URL 到 crawler entrypoint 的站点路由 |
-| `crawler.py` | 可执行站点 crawler |
+| `<n>.py` + `<n>.codec.html` | append-only 的可执行站点 crawler 与同号抽取 codec；`router.py` 返回编号脚本路径 |
 | `generated_spec.json` | 可审查的 Generated Spec v1，作为 Python 的源设计 |
 | `quality_cases.jsonl` | 小规模 benchmark / expected fields / useful-content examples |
 | `selector_evidence.json` | selector artifact、fingerprint、fallback、漂移判断依据 |
@@ -231,7 +232,7 @@ AI 输出不应直接覆盖 active crawler；必须重新生成 spec/script，�
 
 ### 中期
 
-1. `scripts/<script_id>/` 物化 `generated_spec.json`、`quality_cases.jsonl`、`crawl_strategy.json`。
+1. 在 `scripts/.site_ai_staging/<script_id>/` 物化 `generated_spec.json`、`quality_cases.jsonl`、`crawl_strategy.json`，审核后与编号脚本一同晋升到 `scripts/site_packages/<script_id>/`。
 2. 将生成脚本内部接口拆清楚：`extract_records` 与 `discover_links`。
 3. repair loop 只读取 compact evidence，不读取全量历史日志。
 4. active crawler 的定期运行由现有 frontier / scheduler 驱动，不新增独立 site-ai scheduler 表。
@@ -456,6 +457,8 @@ diff `<lastmod>`（及 Atom `atom:updated`/`atom:id`）对比上次状态；只�
 
 下表对照 `src/webarchiver/site_ai/` 现状（2026-06-01 核），**同时校正前文“落地建议·近期”**——其中若干项其实已经落地。
 
+> **2026-07 失效声明**：本表核对的是 GeneratedSpecV1 时代的代码，mainline-3 CLI-agent 重构后 `GeneratedSpecV1`、`ExtractionSpec.selector_artifacts`、`build_evaluation_repair_feedback()` 等符号已全部删除，下表“已存在”的判断随之失效，仅作历史保留。本研究对代码的两处**已验证落地影响**是：Kadoa 的“重生成 + 历史数据 diff 验收”→ `site_ai/kadoa_gate.py`；D 簇多页对齐理论（RoadRunner/EXALG 等）→ `site_ai/template_tree/` 归纳引擎。`discover_urls`/`receive_url` 分离在脚本层面已存在（`scripts/system/site_script_base.py`）。
+
 | 概念 | 现状 | 说明（符号/位置） |
 |---|---|---|
 | `save_policy.useful_information` / `template_noise` / `evidence_requirements` / `raw_capture_policy` | **已存在** | `GeneratedSpecV1.save_policy`（`ai/generated_spec.py`），即第 7 节“只保存有用信息”的契约字段 |
@@ -469,7 +472,7 @@ diff `<lastmod>`（及 Atom `atom:updated`/`atom:id`）对比上次状态；只�
 | recrawl policy 状态机 | **缺口** | 无 recrawl 触发/状态机；建议按 E.2 信号级联实现，且复用主线二 frontier |
 | 自动 selector 晋升/relocation | **缺口（有意保守）** | 漂移只产证据 + 喂修复，不自动改 active；符合“AI 修复须重进 trial 治理”的纪律 |
 
-**据此修订“近期下一步”（聚焦真正的 4 个缺口，全部复用现有 runtime/frontier/artifact/capture/route package，不新增表、不新增调度器）：**
+**据此修订“近期下一步”**（2026-07 注：第 1–3 条引用的 GeneratedSpecV1/selector_artifacts 结构已删除，作废；第 4 条 recrawl 信号级联**保留为明确远期目标**——利用 WebSub/IndexNow/sitemap lastmod 等站方信号驱动重抓，作为主线二 frontier 的候选来源，当前只有 `frontier_revisit_policy.py` 启发式）：
 
 1. 把 `content_view` 落成确定性 stage（C.1）：对样本/试跑 capture 跑 Resiliparse 主内容 + `isProbablyReaderable()`，把
    `useful_content_ratio` / `template_noise_ratio` 作为真实计算值喂给已有的 `benchmark_quality` 评分，而不只当修复文本。

@@ -8,28 +8,34 @@ from webarchiver.capture.proxy_context import (
     current_capture_proxy,
     current_capture_user_agent,
 )
+from webarchiver.http_content_type import normalize_request_content_type_header
 from webarchiver.settings import get_settings
 
 
-def fetch_url(
+def request_url(
     url: str,
     *,
+    method: str = "get",
+    request_body: bytes | None = None,
+    request_content_type: str | None = None,
     cookies: httpx.Cookies | None = None,
     proxy: str | None = None,
     user_agent: str | None = None,
+    **request_kwargs: object,
 ) -> CaptureResult:
-    """Fetch ``url`` with httpx.
+    """Capture a GET or POST with the shared httpx session behavior."""
 
-    ``cookies`` seeds the request jar (per-apex session reuse); cookies the
-    server sets come back in ``metadata["cookies"]`` with their attributes
-    (secure/expires/httpOnly). ``proxy`` and ``user_agent`` override the ambient
-    capture-session contextvars.
-    """
+    normalized_method = method.strip().upper()
+    if normalized_method not in {"GET", "POST"}:
+        raise ValueError(f"unsupported request method: {method}")
 
     settings = get_settings()
     client_kwargs: dict[str, object] = {
         "timeout": settings.default_request_timeout_seconds,
-        "follow_redirects": True,
+        # POST redirects are returned to the caller for explicit policy.
+        # Automatic 301/302/303/307/308 handling can issue a second write or
+        # leak an Idempotency-Key to another origin.
+        "follow_redirects": normalized_method == "GET",
     }
     proxy_url = proxy or current_capture_proxy()
     if proxy_url:
@@ -38,13 +44,46 @@ def fetch_url(
         cookies = current_capture_cookies()
     if cookies is not None:
         client_kwargs["cookies"] = cookies
+
+    raw_headers = request_kwargs.pop("headers", None)
+    if raw_headers is None:
+        headers: dict[str, str] = {}
+    elif isinstance(raw_headers, dict):
+        headers = {str(name): str(value) for name, value in raw_headers.items()}
+    else:
+        raise TypeError("headers must be a mapping")
+
     agent = user_agent or current_capture_user_agent()
-    request_headers = {"User-Agent": agent} if agent else None
+    if agent and not _has_header(headers, "user-agent"):
+        headers["User-Agent"] = agent
+    if normalized_method == "POST":
+        if "content" in request_kwargs:
+            raise TypeError("use request_body instead of content for POST capture")
+        request_kwargs["content"] = request_body or b""
+        headers = _normalize_post_content_type(headers, request_content_type)
+    elif request_body not in (None, b""):
+        raise ValueError("GET capture cannot include a request body")
+    elif request_content_type not in (None, "") or _has_header(headers, "content-type"):
+        raise ValueError("GET capture cannot include a request content type")
+
     with httpx.Client(**client_kwargs) as client:
-        response = client.get(url, headers=request_headers)
+        if normalized_method == "GET":
+            response = client.get(
+                url,
+                headers=headers or None,
+                **request_kwargs,
+            )
+        else:
+            response = client.request(
+                normalized_method,
+                url,
+                headers=headers or None,
+                **request_kwargs,
+            )
         result_cookies = cookie_jar_to_list(client.cookies)
+
     content_type = response.headers.get("content-type")
-    text = response.text if "text" in (content_type or "") or "html" in (content_type or "") else None
+    text = response.text if _is_textual_content_type(content_type) else None
     metadata: dict[str, object] = {"headers": dict(response.headers)}
     if result_cookies:
         metadata["cookies"] = result_cookies
@@ -58,6 +97,78 @@ def fetch_url(
         text_content=text,
         metadata=metadata,
     )
+
+
+def fetch_url(
+    url: str,
+    *,
+    cookies: httpx.Cookies | None = None,
+    proxy: str | None = None,
+    user_agent: str | None = None,
+) -> CaptureResult:
+    """GET-only compatibility wrapper around :func:`request_url`."""
+
+    return request_url(
+        url,
+        method="get",
+        cookies=cookies,
+        proxy=proxy,
+        user_agent=user_agent,
+    )
+
+
+def _normalize_post_content_type(
+    headers: dict[str, str],
+    request_content_type: object,
+) -> dict[str, str]:
+    explicit = None
+    if request_content_type not in (None, ""):
+        explicit = normalize_request_content_type_header(request_content_type)
+        if explicit is None:
+            raise ValueError("invalid Content-Type for POST request")
+
+    header_values = [
+        value
+        for name, value in headers.items()
+        if name.casefold() == "content-type"
+    ]
+    normalized_headers = [
+        normalize_request_content_type_header(value)
+        for value in header_values
+    ]
+    if any(value is None for value in normalized_headers):
+        raise ValueError("invalid Content-Type header for POST request")
+    distinct_headers = {value for value in normalized_headers if value is not None}
+    if len(distinct_headers) > 1:
+        raise ValueError("conflicting Content-Type headers for POST request")
+    header_content_type = next(iter(distinct_headers), None)
+    if explicit is not None and header_content_type is not None and explicit != header_content_type:
+        raise ValueError("request_content_type conflicts with Content-Type header")
+
+    normalized = {
+        name: value
+        for name, value in headers.items()
+        if name.casefold() != "content-type"
+    }
+    effective = header_content_type or explicit
+    if effective is not None:
+        normalized["Content-Type"] = effective
+    return normalized
+
+
+def _has_header(headers: dict[str, str], name: str) -> bool:
+    expected = name.casefold()
+    return any(key.casefold() == expected for key in headers)
+
+
+def _is_textual_content_type(content_type: str | None) -> bool:
+    media_type = (content_type or "").split(";", 1)[0].strip().casefold()
+    return media_type.startswith("text/") or media_type in {
+        "application/json",
+        "application/javascript",
+        "application/xhtml+xml",
+        "application/xml",
+    }
 
 
 def cookie_jar_to_list(cookies: httpx.Cookies) -> list[dict[str, object]]:

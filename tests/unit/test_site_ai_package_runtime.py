@@ -2,8 +2,11 @@ import json
 from types import SimpleNamespace
 from unittest.mock import MagicMock
 
+import pytest
+
 from webarchiver.application.script_execution import ScriptExecutionService
 from webarchiver.site_ai.package_runtime import (
+    SitePackageRuntimeError,
     get_record_by_url,
     package_dir_from_script_path,
     render_url,
@@ -26,6 +29,9 @@ def _write_package(tmp_path):
                     "assertions": "assertions.py",
                 },
                 "capabilities": ["render_url"],
+                "crawlers": [
+                    {"script_id": 5, "script": "0.py", "codec": "0.codec.html", "active": True}
+                ],
             }
         ),
         encoding="utf-8",
@@ -60,11 +66,41 @@ def test_package_runtime_loads_stable_render_interface(tmp_path) -> None:
     assert rendered.record_keys == ["https://example.com/a"]
 
 
+def test_package_runtime_rejects_router_target_missing_from_manifest(tmp_path) -> None:
+    package_dir, _script_path = _write_package(tmp_path)
+    manifest_path = package_dir / "manifest.json"
+    manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+    manifest["crawlers"] = []
+    manifest_path.write_text(json.dumps(manifest), encoding="utf-8")
+
+    with pytest.raises(SitePackageRuntimeError, match="manifest crawler"):
+        render_url(package_dir, "https://example.com/a")
+
+
+def test_package_runtime_rejects_unregistered_manifest_crawler_when_db_is_available(tmp_path) -> None:
+    from sqlalchemy import create_engine
+    from sqlalchemy.orm import sessionmaker
+
+    from webarchiver.db.session import Base
+
+    package_dir, _script_path = _write_package(tmp_path)
+    engine = create_engine("sqlite+pysqlite:///:memory:", future=True)
+    Base.metadata.create_all(engine)
+    db = sessionmaker(bind=engine, future=True)()
+    try:
+        with pytest.raises(SitePackageRuntimeError, match="not registered"):
+            render_url(package_dir, "https://example.com/a", db=db, stage="production")
+    finally:
+        db.close()
+        engine.dispose()
+
+
 def test_package_runtime_renders_via_site_script_extractor_entrypoint(tmp_path) -> None:
     from sqlalchemy import create_engine
     from sqlalchemy.orm import sessionmaker
 
-    from webarchiver.db.models import SiteAiRecordView
+    from webarchiver.db.enums import ScriptStatus
+    from webarchiver.db.models import CrawlerScript, SiteAiRecordView
     from webarchiver.db.session import Base
 
     package_dir = tmp_path / "site_packages" / "5"
@@ -82,6 +118,9 @@ def test_package_runtime_renders_via_site_script_extractor_entrypoint(tmp_path) 
                     "router": "router.py",
                     "assertions": "assertions.py",
                 },
+                "crawlers": [
+                    {"script_id": 5, "script": "0.py", "codec": "0.codec.html", "active": True}
+                ],
             }
         ),
         encoding="utf-8",
@@ -110,6 +149,14 @@ def test_package_runtime_renders_via_site_script_extractor_entrypoint(tmp_path) 
     Session = sessionmaker(bind=engine, future=True)
     db = Session()
     try:
+        db.add(
+            CrawlerScript(
+                id=5,
+                script_path=str(package_dir / "0.py"),
+                status=ScriptStatus.ACTIVE,
+                is_active=True,
+            )
+        )
         db.add(
             SiteAiRecordView(
                 apex_domain_id=5,
@@ -187,10 +234,9 @@ def test_site_script_custom_table_render_is_dialect_safe_on_sqlite(tmp_path) -> 
         engine.dispose()
 
 
-def test_site_script_artifact_payload_uses_numbered_script_provenance(tmp_path) -> None:
+def test_site_script_artifact_payload_uses_real_crawler_script_id(tmp_path) -> None:
     from scripts.system.site_script_base import SiteScript
     from webarchiver.capture.base import CaptureResult
-    from webarchiver.site_ai.script_identity import encode_site_script_id
 
     script_path = tmp_path / "site_packages" / "7" / "3.py"
     script_path.parent.mkdir(parents=True)
@@ -217,7 +263,7 @@ def test_site_script_artifact_payload_uses_numbered_script_provenance(tmp_path) 
         ),
     )
 
-    assert processor_script_id == encode_site_script_id(7, 3)
+    assert processor_script_id == 99
 
 
 def test_script_execution_renders_site_ai_url_from_apex_package(tmp_path) -> None:

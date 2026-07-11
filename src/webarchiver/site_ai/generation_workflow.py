@@ -15,7 +15,7 @@ from webarchiver.site_ai.agent_run_config import (
     agent_run_id,
     agent_run_root,
 )
-from webarchiver.site_ai.generation_inputs import int_or_none
+from webarchiver.site_ai.generation_inputs import int_or_none, production_site_ai_package
 from webarchiver.site_ai.generation_payloads import (
     authored_artifacts,
     crawler_supersedes,
@@ -40,7 +40,7 @@ def generate_for_apex(
     agent_generation_fn: Callable[..., dict[str, object]],
     storage_factory: Callable[[], Any],
 ) -> dict[str, object]:
-    if route_script_id_for_apex(apex):
+    if production_site_ai_package(db, apex_domain_id=apex.id) is not None:
         return {"status": "skipped", "reason": "already_routed", "apex_domain_id": apex.id}
 
     apex.site_ai_generation_attempt_count = int(getattr(apex, "site_ai_generation_attempt_count", 0) or 0) + 1
@@ -70,7 +70,7 @@ def generate_for_apex(
                 db,
                 apex_domain_id=apex.id,
                 apex_hostname=apex.apex_hostname,
-                package_dir=refusal_package_dir(apex.id),
+                package_dir=refusal_package_dir(route_script_id_for_apex(apex)),
                 generated_spec=mapping_or_none(generation_result.get("generated_spec")),
                 refusal=mapping_or_empty(generation_result.get("refusal")),
             )
@@ -107,7 +107,7 @@ def generate_for_apex(
             extra={
                 "script_id": script_id,
                 "script_path": folder["script_path"],
-                "folder_id": folder["folder_id"],
+                "target_script_id": folder["target_script_id"],
                 "site_package_id": folder.get("site_package_id"),
                 "trial_run_id": folder.get("trial_run_id"),
                 "finished_at": now_fn().isoformat(),
@@ -190,7 +190,7 @@ def rewrite_frozen_package(
             db,
             apex_domain_id=apex.id,
             apex_hostname=apex.apex_hostname,
-            package_dir=refusal_package_dir(apex.id),
+            package_dir=refusal_package_dir(route_script_id_for_apex(apex)),
             generated_spec=mapping_or_none(generation_result.get("generated_spec")),
             refusal=mapping_or_empty(generation_result.get("refusal")),
         )
@@ -232,9 +232,12 @@ def _materialize_generation_result(
     missing_root_error: str = "no non-production staging root for materialization; refusing to write production (fail closed)",
 ) -> tuple[int, dict[str, object]]:
     script_id = int_or_none(generation_result.get("script_id"))
+    target_script_id = int_or_none(generation_result.get("target_script_id"))
+    if target_script_id is None:
+        target_script_id = script_id
     script_path = generation_result.get("script_path")
-    if script_id is None or not isinstance(script_path, str) or not script_path:
-        raise RuntimeError("generated workflow did not return script_id and script_path")
+    if script_id is None or target_script_id is None or not isinstance(script_path, str) or not script_path:
+        raise RuntimeError("generated workflow did not return script_id, target_script_id, and script_path")
     review_root = agent_review_package_root(generation_result)
     if review_root is None:
         raise RuntimeError(missing_root_error)
@@ -250,6 +253,7 @@ def _materialize_generation_result(
     folder = materialize_site_package(
         db,
         script_id=script_id,
+        target_script_id=target_script_id,
         scripts=authored["scripts"],
         codecs=authored["codecs"],
         router_path=authored["router"],

@@ -78,10 +78,18 @@ def latest_trial_run(db: Session, package: SiteAiPackage) -> SiteAiTrialRun:
     return trial
 
 
-def package_for_script(db: Session, script_id: int) -> SiteAiPackage | None:
+def package_for_script(
+    db: Session,
+    *,
+    apex_domain_id: int,
+    script_id: int,
+) -> SiteAiPackage | None:
     return (
         db.query(SiteAiPackage)
-        .filter(SiteAiPackage.script_id == script_id)
+        .filter(
+            SiteAiPackage.apex_domain_id == apex_domain_id,
+            SiteAiPackage.script_id == script_id,
+        )
         .order_by(SiteAiPackage.id.desc())
         .first()
     )

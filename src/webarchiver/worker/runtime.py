@@ -41,7 +41,7 @@ def run_trial_capture(request: TrialCaptureRequest) -> WorkerResult:
     token = None
     try:
         token = bind_trial_schema(request.trial_schema_name)
-        package_root = (get_script_root() / str(request.package_folder_id)).resolve(strict=False)
+        package_root = (get_script_root() / "site_packages" / str(request.package_script_id)).resolve(strict=False)
         router_path = str(package_root / "router.py")
         router = load_script_module(router_path)
         routed_script_path = router.route_url(request.url)

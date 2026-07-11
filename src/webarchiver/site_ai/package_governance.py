@@ -6,7 +6,7 @@ from pathlib import Path
 from sqlalchemy.orm import Session
 
 from webarchiver.db.enums import ScriptStatus
-from webarchiver.db.models import ApexDomain, CrawlerScript, SiteAiPackage, SiteAiRecordView, SiteAiTrialRun
+from webarchiver.db.models import ApexDomain, SiteAiPackage, SiteAiRecordView, SiteAiTrialRun
 from webarchiver.route_packages.lifecycle import (
     PRODUCTION_PACKAGE_STATUSES,
     REJECTABLE_PACKAGE_STATUSES,
@@ -48,40 +48,55 @@ def approve_candidate_package(
     )
     if staging_count <= 0:
         raise ValueError("site_ai package has no staging record_view rows to promote")
-    from webarchiver.site_ai.package_promotion import promote_site_package_files
+    from webarchiver.site_ai.package_promotion import atomic_site_package_promotion
 
     assert_historical_acceptance(db, package=package)
-    promote_site_package_files(db, package=package)
-    script = db.query(CrawlerScript).filter(CrawlerScript.id == package.script_id).one()
-    apex = db.query(ApexDomain).filter(ApexDomain.id == package.apex_domain_id).one()
-    promoted_count = promote_staging_records(db, package=package)
-    if promoted_count <= 0:
-        raise ValueError("site_ai package has no staging record_view rows to promote")
-    git_approval = snapshot_candidate_package(
-        package_path=package.package_path,
-        apex_hostname=package.apex_hostname,
-        package_id=package.id,
-    )
-    if require_git_commit and (not git_approval.get("managed") or not git_approval.get("commit")):
-        raise ValueError(f"site_ai package cannot be approved without a Git commit: {git_approval.get('reason') or git_approval.get('error') or 'commit_failed'}")
-    now = datetime.now(UTC)
-    (
-        db.query(SiteAiPackage)
-        .filter(
-            SiteAiPackage.apex_domain_id == package.apex_domain_id,
-            SiteAiPackage.status.in_(PRODUCTION_PACKAGE_STATUSES),
-            SiteAiPackage.id != package.id,
+    with atomic_site_package_promotion(db, package=package):
+        from webarchiver.site_ai.package_crawlers import registered_crawler_for_manifest
+        from webarchiver.site_ai.package_lineage import load_package_manifest
+
+        apex = db.query(ApexDomain).filter(ApexDomain.id == package.apex_domain_id).one()
+        production_manifest = load_package_manifest(Path(package.package_path))
+        active_crawlers = [crawler for crawler in production_manifest.crawlers if crawler.active]
+        if not active_crawlers:
+            raise ValueError("site_ai package manifest has no active crawler")
+        scripts = [
+            registered_crawler_for_manifest(
+                db,
+                package_dir=package.package_path,
+                crawler=crawler,
+            )
+            for crawler in active_crawlers
+        ]
+        promoted_count = promote_staging_records(db, package=package)
+        if promoted_count <= 0:
+            raise ValueError("site_ai package has no staging record_view rows to promote")
+        git_approval = snapshot_candidate_package(
+            package_path=package.package_path,
+            apex_hostname=package.apex_hostname,
+            package_id=package.id,
         )
-        .update({"status": "frozen"}, synchronize_session=False)
-    )
-    approve_package(package, review_note=review_note, approved_git_commit=_git_commit(git_approval), reviewed_at=now)
-    script.reviewed_at = now
-    script.review_note = review_note
-    script.status = ScriptStatus.ACTIVE
-    script.is_active = True
-    apex.route_script_id = script.id
-    apex.status = "active"
-    db.flush()
+        if require_git_commit and (not git_approval.get("managed") or not git_approval.get("commit")):
+            raise ValueError(f"site_ai package cannot be approved without a Git commit: {git_approval.get('reason') or git_approval.get('error') or 'commit_failed'}")
+        now = datetime.now(UTC)
+        (
+            db.query(SiteAiPackage)
+            .filter(
+                SiteAiPackage.apex_domain_id == package.apex_domain_id,
+                SiteAiPackage.status.in_(PRODUCTION_PACKAGE_STATUSES),
+                SiteAiPackage.id != package.id,
+            )
+            .update({"status": "frozen"}, synchronize_session=False)
+        )
+        approve_package(package, review_note=review_note, approved_git_commit=_git_commit(git_approval), reviewed_at=now)
+        for script in scripts:
+            script.reviewed_at = now
+            script.review_note = review_note
+            script.status = ScriptStatus.ACTIVE
+            script.is_active = True
+        apex.route_script_id = package.script_id
+        apex.status = "active"
+        db.flush()
     return package
 
 
@@ -181,7 +196,10 @@ def _drop_trial_schemas(db: Session, *, package: SiteAiPackage) -> None:
     staging = RoutePackageTrialStaging()
     trials = db.query(SiteAiTrialRun).filter(SiteAiTrialRun.site_package_id == package.id).all()
     for trial in trials:
-        staging.drop_schema(db, staging.schema_name(package.id, trial.id))
+        staging.drop_schema_transactionally(
+            db,
+            staging.schema_name(package.id, trial.id),
+        )
 
 
 def _refusal_change_plan(generated_spec: dict[str, object] | None, refusal: dict[str, object]) -> dict[str, object]:

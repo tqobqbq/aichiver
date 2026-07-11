@@ -115,11 +115,13 @@ def test_materialize_copies_authored_files_and_dissolves_contract_into_template(
         round_trip_samples_by_codec=_round_trip_samples(),
     )
 
-    package_dir = tmp_path / "site_packages" / "7"
+    package_dir = tmp_path / "site_packages" / "42"
     manifest = load_package_manifest(package_dir)
     contract = load_template_contract(package_dir, script_path=package_dir / "0.py")
 
     assert result["package_kind"] == "site_ai_apex_package"
+    assert result["target_script_id"] == 42
+    assert manifest.script_id == 42
     assert result["script_path"] == str(package_dir / "0.py")
     assert script.script_path == result["script_path"]
     assert manifest.apex_hostname == "example.com"
@@ -184,7 +186,7 @@ def test_materialize_records_explicit_multi_crawler_supersedes(tmp_path) -> None
         round_trip_samples_by_codec=_round_trip_samples("1", "2"),
     )
 
-    manifest = load_package_manifest(tmp_path / "site_packages" / "18")
+    manifest = load_package_manifest(tmp_path / "site_packages" / "101")
     assert {row.script: row.supersedes for row in manifest.crawlers} == {"1.py": 51, "2.py": 52}
 
 
@@ -960,14 +962,47 @@ def test_promote_site_package_rejects_symlink_source(monkeypatch, tmp_path) -> N
     outside = tmp_path / "outside.txt"
     outside.write_text("secret", encoding="utf-8")
     (source / "leak.txt").symlink_to(outside)
-    package = SimpleNamespace(package_path=str(source), apex_domain_id=7)
+    package = SimpleNamespace(package_path=str(source), apex_domain_id=7, script_id=7)
     monkeypatch.setattr("webarchiver.site_ai.package_paths.get_script_root", lambda: tmp_path / "scripts_root")
 
     with pytest.raises(SitePackageError, match="symlink"):
         promote_site_package_files(MagicMock(), package=package)
 
 
-def _materialize_into_staging(tmp_path, *, apex_domain_id: int):
+@pytest.mark.parametrize(
+    ("field", "mismatched_value", "message"),
+    [
+        ("script_id", 8, "manifest script_id does not match site package script_id"),
+        ("apex_domain_id", 8, "manifest apex_domain_id does not match site package apex_domain_id"),
+    ],
+)
+def test_promote_rejects_source_manifest_identity_mismatch(
+    tmp_path,
+    monkeypatch,
+    field: str,
+    mismatched_value: int,
+    message: str,
+) -> None:
+    monkeypatch.setattr("webarchiver.site_ai.package_paths.get_script_root", lambda: tmp_path / "scripts_root")
+    _result, staging_root = _materialize_into_staging(tmp_path, apex_domain_id=9, script_id=9)
+    staged = staging_root / "9"
+    manifest_path = staged / "manifest.json"
+    manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+    manifest[field] = mismatched_value
+    manifest_path.write_text(json.dumps(manifest), encoding="utf-8")
+    package = SimpleNamespace(package_path=str(staged), apex_domain_id=9, script_id=9)
+
+    with pytest.raises(SitePackageError, match=message):
+        promote_site_package_files(
+            MagicMock(**{"query.return_value.all.return_value": []}),
+            package=package,
+        )
+
+    assert not (site_packages_root() / "9").exists()
+    assert package.package_path == str(staged)
+
+
+def _materialize_into_staging(tmp_path, *, apex_domain_id: int, script_id: int | None = None):
     authored = _author(tmp_path)
     script = SimpleNamespace(id=51, script_path=authored["scripts"][0])
     db = _mock_db(script)
@@ -975,6 +1010,7 @@ def _materialize_into_staging(tmp_path, *, apex_domain_id: int):
     result = materialize_site_package(
         db,
         script_id=51,
+        target_script_id=apex_domain_id if script_id is None else script_id,
         scripts=authored["scripts"],
         codecs=authored["codecs"],
         router_path=authored["router"],
@@ -988,7 +1024,7 @@ def _materialize_into_staging(tmp_path, *, apex_domain_id: int):
 
 def test_staging_root_keeps_production_untouched_and_reject_is_a_true_no_op(tmp_path, monkeypatch) -> None:
     monkeypatch.setattr("webarchiver.site_ai.package_paths.get_script_root", lambda: tmp_path / "scripts_root")
-    result, staging_root = _materialize_into_staging(tmp_path, apex_domain_id=9)
+    result, staging_root = _materialize_into_staging(tmp_path, apex_domain_id=9, script_id=9)
 
     staged_dir = staging_root / "9"
     production_dir = site_packages_root() / "9"
@@ -997,7 +1033,7 @@ def test_staging_root_keeps_production_untouched_and_reject_is_a_true_no_op(tmp_
     assert not production_dir.exists()
     assert not site_packages_root().exists()
 
-    package = SimpleNamespace(package_path=str(staged_dir), apex_domain_id=9)
+    package = SimpleNamespace(package_path=str(staged_dir), apex_domain_id=9, script_id=9)
     assert discard_review_package_files(package=package) is True
     assert not staged_dir.exists()
     assert not production_dir.exists()
@@ -1005,15 +1041,22 @@ def test_staging_root_keeps_production_untouched_and_reject_is_a_true_no_op(tmp_
 
 def test_promote_copies_staging_into_production(tmp_path, monkeypatch) -> None:
     monkeypatch.setattr("webarchiver.site_ai.package_paths.get_script_root", lambda: tmp_path / "scripts_root")
-    _result, staging_root = _materialize_into_staging(tmp_path, apex_domain_id=9)
+    _result, staging_root = _materialize_into_staging(tmp_path, apex_domain_id=9, script_id=9)
     staged_dir = staging_root / "9"
-    package = SimpleNamespace(package_path=str(staged_dir), apex_domain_id=9)
+    package = SimpleNamespace(package_path=str(staged_dir), apex_domain_id=9, script_id=9)
     db = MagicMock()
     db.query.return_value.all.return_value = []
+    backup = tmp_path / "promotion-backup"
 
+    def make_backup(**_kwargs) -> str:
+        backup.mkdir()
+        return str(backup)
+
+    monkeypatch.setattr("webarchiver.site_ai.package_promotion.tempfile.mkdtemp", make_backup)
     target = promote_site_package_files(db, package=package)
 
     assert target == site_packages_root() / "9"
+    assert not backup.exists()
     assert target.is_dir()
     assert (target / "manifest.json").exists()
     assert (target / "0.py").exists()
@@ -1025,12 +1068,12 @@ def test_promote_copies_staging_into_production(tmp_path, monkeypatch) -> None:
 
 def test_promote_removes_retired_shared_contract_artifacts_from_existing_production(tmp_path, monkeypatch) -> None:
     monkeypatch.setattr("webarchiver.site_ai.package_paths.get_script_root", lambda: tmp_path / "scripts_root")
-    _result, staging_root = _materialize_into_staging(tmp_path, apex_domain_id=9)
+    _result, staging_root = _materialize_into_staging(tmp_path, apex_domain_id=9, script_id=9)
     target = site_packages_root() / "9"
     (target / "contracts").mkdir(parents=True)
     (target / "contracts" / "template.json").write_text("{}", encoding="utf-8")
     (target / "contracts" / "codec.html").write_text("<main></main>", encoding="utf-8")
-    package = SimpleNamespace(package_path=str(staging_root / "9"), apex_domain_id=9)
+    package = SimpleNamespace(package_path=str(staging_root / "9"), apex_domain_id=9, script_id=9)
 
     promote_site_package_files(MagicMock(**{"query.return_value.all.return_value": []}), package=package)
 
@@ -1042,8 +1085,8 @@ def test_promote_removes_retired_shared_contract_artifacts_from_existing_product
 def test_promote_is_append_only_keeps_prior_numbered_scripts(tmp_path, monkeypatch) -> None:
     monkeypatch.setattr("webarchiver.site_ai.package_paths.get_script_root", lambda: tmp_path / "scripts_root")
     # First version (0.py) -> staging -> production.
-    _r1, staging1 = _materialize_into_staging(tmp_path, apex_domain_id=9)
-    promote_site_package_files(MagicMock(**{"query.return_value.all.return_value": []}), package=SimpleNamespace(package_path=str(staging1 / "9"), apex_domain_id=9))
+    _r1, staging1 = _materialize_into_staging(tmp_path, apex_domain_id=9, script_id=9)
+    promote_site_package_files(MagicMock(**{"query.return_value.all.return_value": []}), package=SimpleNamespace(package_path=str(staging1 / "9"), apex_domain_id=9, script_id=9))
     production = site_packages_root() / "9"
     assert (production / "0.py").exists()
 
@@ -1056,13 +1099,14 @@ def test_promote_is_append_only_keeps_prior_numbered_scripts(tmp_path, monkeypat
     script2 = SimpleNamespace(id=52, script_path=str(draft2 / "1.py"))
     staging2 = staging_packages_root() / "run-2"
     materialize_site_package(
-        _mock_db(script2), script_id=52, scripts=[str(draft2 / "1.py")], codecs=[str(draft2 / "1.codec.html")],
+        _mock_db(script2), script_id=52, target_script_id=9,
+        scripts=[str(draft2 / "1.py")], codecs=[str(draft2 / "1.codec.html")],
         router_path=str(draft2 / "router.py"), apex_hostname="example.com", apex_domain_id=9, root=staging2,
         round_trip_samples_by_codec=_round_trip_samples("1"),
     )
     staged_manifest = load_package_manifest(staging2 / "9")
     assert staged_manifest.crawlers[0].supersedes == 51
-    promote_site_package_files(MagicMock(**{"query.return_value.all.return_value": []}), package=SimpleNamespace(package_path=str(staging2 / "9"), apex_domain_id=9))
+    promote_site_package_files(MagicMock(**{"query.return_value.all.return_value": []}), package=SimpleNamespace(package_path=str(staging2 / "9"), apex_domain_id=9, script_id=9))
 
     # Append-only: both numbered scripts survive in production; router is overwritten (re-pointed).
     assert (production / "0.py").exists()
@@ -1077,12 +1121,80 @@ def test_promote_is_append_only_keeps_prior_numbered_scripts(tmp_path, monkeypat
     assert supersedes == {"0.py": None, "1.py": 51}
 
 
-def test_promote_rejects_mutating_existing_numbered_artifacts(tmp_path, monkeypatch) -> None:
+def test_existing_zero_package_materializes_and_promotes_by_appending(tmp_path, monkeypatch) -> None:
     monkeypatch.setattr("webarchiver.site_ai.package_paths.get_script_root", lambda: tmp_path / "scripts_root")
-    _r1, staging1 = _materialize_into_staging(tmp_path, apex_domain_id=9)
+    production = site_packages_root() / "0"
+    production.mkdir(parents=True)
+    original_script = b"# immutable default crawler\n"
+    original_codec = b"<script>immutable default codec</script>\n"
+    (production / "0.py").write_bytes(original_script)
+    (production / "0.codec.html").write_bytes(original_codec)
+    (production / "router.py").write_text("def route_url(url):\n    return '0.py'\n", encoding="utf-8")
+    (production / "manifest.json").write_text(
+        json.dumps(
+            {
+                "apex_hostname": "example.com",
+                "apex_domain_id": 7,
+                "script_id": 0,
+                "status": "approved",
+                "crawlers": [
+                    {"script_id": 0, "script": "0.py", "codec": "0.codec.html"}
+                ],
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    draft = tmp_path / "append-draft"
+    draft.mkdir()
+    (draft / "1.py").write_text(
+        "def capture_url(**kwargs):\n    return {'capture_kind': 'get', 'capture_id': 2}\n",
+        encoding="utf-8",
+    )
+    (draft / "1.codec.html").write_text(to_codec_html(_template()), encoding="utf-8")
+    (draft / "router.py").write_text("def route_url(url):\n    return '1.py'\n", encoding="utf-8")
+    script = SimpleNamespace(id=52, script_path=str(draft / "1.py"))
+    staging_root = staging_packages_root() / "append-zero"
+
+    result = materialize_site_package(
+        _mock_db(script),
+        script_id=52,
+        target_script_id=0,
+        scripts=[str(draft / "1.py")],
+        codecs=[str(draft / "1.codec.html")],
+        router_path=str(draft / "router.py"),
+        apex_hostname="example.com",
+        apex_domain_id=7,
+        root=staging_root,
+        round_trip_samples_by_codec=_round_trip_samples("1"),
+    )
+
+    staged = staging_root / "0"
+    staged_manifest = load_package_manifest(staged)
+    assert result["target_script_id"] == 0
+    assert staged_manifest.script_id == 0
+    assert staged_manifest.crawlers[0].supersedes == 0
+    assert not (staged / "0.py").exists()
+    package = SimpleNamespace(package_path=str(staged), apex_domain_id=7, script_id=0)
     promote_site_package_files(
         MagicMock(**{"query.return_value.all.return_value": []}),
-        package=SimpleNamespace(package_path=str(staging1 / "9"), apex_domain_id=9),
+        package=package,
+    )
+
+    assert package.package_path == str(production)
+    assert (production / "0.py").read_bytes() == original_script
+    assert (production / "0.codec.html").read_bytes() == original_codec
+    assert (production / "1.py").exists()
+    assert (production / "1.codec.html").exists()
+    assert "return '1.py'" in (production / "router.py").read_text(encoding="utf-8")
+
+
+def test_promote_rejects_mutating_existing_numbered_artifacts(tmp_path, monkeypatch) -> None:
+    monkeypatch.setattr("webarchiver.site_ai.package_paths.get_script_root", lambda: tmp_path / "scripts_root")
+    _r1, staging1 = _materialize_into_staging(tmp_path, apex_domain_id=9, script_id=9)
+    promote_site_package_files(
+        MagicMock(**{"query.return_value.all.return_value": []}),
+        package=SimpleNamespace(package_path=str(staging1 / "9"), apex_domain_id=9, script_id=9),
     )
 
     staging2 = staging_packages_root() / "run-mutating"
@@ -1100,7 +1212,7 @@ def test_promote_rejects_mutating_existing_numbered_artifacts(tmp_path, monkeypa
     with pytest.raises(SitePackageError, match="immutable crawler artifact"):
         promote_site_package_files(
             MagicMock(**{"query.return_value.all.return_value": []}),
-            package=SimpleNamespace(package_path=str(package_dir), apex_domain_id=9),
+            package=SimpleNamespace(package_path=str(package_dir), apex_domain_id=9, script_id=9),
         )
 
     (package_dir / "0.py").write_bytes((site_packages_root() / "9" / "0.py").read_bytes())
@@ -1108,7 +1220,7 @@ def test_promote_rejects_mutating_existing_numbered_artifacts(tmp_path, monkeypa
     with pytest.raises(SitePackageError, match="immutable crawler artifact"):
         promote_site_package_files(
             MagicMock(**{"query.return_value.all.return_value": []}),
-            package=SimpleNamespace(package_path=str(package_dir), apex_domain_id=9),
+            package=SimpleNamespace(package_path=str(package_dir), apex_domain_id=9, script_id=9),
         )
 
 

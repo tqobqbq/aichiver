@@ -36,13 +36,13 @@ python3 -m webarchiver.main topic-summary   # 或 make local-topic-summary
 
 G2 不维护任何持久执行控制表。执行状态整体收敛进 `urls` 一张表：
 
-- `state`：`queued`（默认）→ runner 写 `fetched`/`failed`/`pending_human`；操作员可写 `suppressed`/`retired`。`retry`/`revisit` 是投影期从最新抓取摘要推导的状态,不落盘。
+- `state`：`queued`（默认）→ runner 在网络前以 CAS 原子写入并提交 `inflight` lease，完成后写 `fetched`/`failed`/`pending_human`；unsafe POST 成功写 `post_completed`，失败或过期的未知结果写 `pending_human`；trial quota blocked 则释放回 `queued`。操作员可写 `suppressed`/`retired`。`retry`/`revisit` 是投影期从最新抓取摘要推导的状态,不落盘。
 - `score` / `topic_score` / `uncertainty`：准入时写入的 0-100 分数。
 - `content_signature` / `suppression_reason` / 抓取摘要列（last_*、consecutive_failures）。
 
-短期执行选择只存在于当前进程的 URL id 堆和 fast lane 里；队列可从 durable facts 重新填充。FTRL 模型是单一内存副本 + 单个 `data/frontier-model.waft` 二进制文件（tmp+os.replace 原子写，每 N 次更新与循环退出时保存;丢了就从零重训,可承受）。
+短期执行选择只存在于当前进程的 URL id 堆和 fast lane 里；队列可从 durable facts 重新填充。真正发起网络前，runner 通过 `urls.state=inflight + last_attempted_at` 做带旧 state/attempt 时间比较的跨进程 durable claim 并立即 commit。新鲜 claim 不参与投影；超过 `frontier_claim_ttl_seconds`（默认 300 秒）后，GET 与持久化了相同 `retry_safe`/`Idempotency-Key` 的 safe POST 可恢复，unsafe POST 则转 `pending_human`。网络期间不持有 claim transaction 或 claim row lock，但执行读路径可能 autobegin 独立 transaction 并占用连接。多机 worker 必须时钟同步并让 TTL 大于预期偏移；unsafe POST 不做 stale 恢复，安全性不依赖该假设。FTRL 模型是单一内存副本 + 单个 `data/frontier-model.waft` 二进制文件（tmp+os.replace 原子写，每 N 次更新与循环退出时保存;丢了就从零重训,可承受）。
 
-这与 `docs/persistence-principles.md` 的原则一致：只有需要复盘、回放、审核或学习的事实落盘；"下一步该谁跑"这类瞬时协调不落盘。
+这与 `docs/persistence-principles.md` 的原则一致：不新增持久队列表；只在已有 URL 事实上保留一个可过期、可崩溃恢复的执行 lease。
 
 ## 关键路径
 
@@ -52,8 +52,9 @@ FrontierRunner.run_next(db)
  │   ├─ fast lane first: pop 上一页刚准入的 URL id(仍走重投影 + is_executable 复查)
  │   ├─ heap 不足时 keyset query urls + domains,按 strategy 排序补充进程内堆
  │   └─ pop 一个 URL id,在当前 DB session 重新解析 RuntimeFrontierItem
+ ├─ atomic claim: state=inflight + last_attempted_at, commit before network
  ├─ ScriptExecutionService.execute_url(...)
- │   └─ scripts/domain/requests_baseline.py 或 governed package
+ │   └─ apex `route_script_id` 对应 package（默认 `site_packages/0`）
  │       ├─ 响应是 HTML: score_topic_page 打页面分 → 抽链 → 概率准入 → 资产按 源页分-10 入队
  │       └─ 响应非 HTML: 只存 bytes artifact + capture 行,不解析不训练
  ├─ record_success/record_failure/record_parked 直接改写 url 行

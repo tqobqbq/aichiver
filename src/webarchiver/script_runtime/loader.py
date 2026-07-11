@@ -19,6 +19,7 @@ _KNOWN_HOOKS = (
     "capture_url",
     "analyze_html",
     "render_view",
+    "render_capture",
     "render",
     "render_url",
     "get_record_by_url",
@@ -31,11 +32,11 @@ _CRAWLER_REQUIRED_HOOKS = (
     "apply_schema",
     "capture_url",
     "analyze_html",
-    "render_view",
+    "render_capture",
 )
 _SCHEMA_HOOKS = ("simulate_schema", "apply_schema")
 _CAPTURE_HOOKS = ("capture_url", "analyze_html")
-_RENDER_HOOKS = ("render_view", "render", "render_url", "get_record_by_url")
+_RENDER_HOOKS = ("render_capture", "render_view", "render", "render_url", "get_record_by_url")
 _DISCOVERY_HOOKS = ("discover_urls", "receive_url")
 _ROUTER_HOOKS = ("route_url",)
 
@@ -220,11 +221,11 @@ def _ddl_report(hooks: dict[str, bool], script_tables: list[str]) -> dict[str, o
 
 def _render_report(hooks: dict[str, bool]) -> dict[str, object]:
     available = [name for name in _RENDER_HOOKS if hooks[name]]
-    primary = "render_view" if hooks["render_view"] else available[0] if available else None
+    primary = "render_capture" if hooks["render_capture"] else "render_view" if hooks["render_view"] else available[0] if available else None
     return {
         "primary_hook": primary,
         "available_hooks": available,
-        "storage_backed_required": primary == "render_view",
+        "storage_backed_required": primary in {"render_capture", "render_view"},
     }
 
 

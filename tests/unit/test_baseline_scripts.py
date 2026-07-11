@@ -14,15 +14,27 @@ def test_post_baseline_script_exists() -> None:
     assert (Path(__file__).resolve().parents[2] / "scripts" / "domain" / "post_baseline.py").exists()
 
 
-def test_baseline_capture_constructors_use_current_capture_schema() -> None:
-    root = Path(__file__).resolve().parents[2]
+def test_post_baseline_uses_the_single_site_script_contract_without_codec_storage() -> None:
+    from scripts.system.post_script_base import PostBaselineCrawlerScript
+    from scripts.system.site_script_base import SiteScript
 
-    assert "GetCapture(\n                url_id=url_row.id" in (
-        root / "scripts" / "system" / "baseline_script_base.py"
-    ).read_text()
-    assert "PostCapture(\n                url_id=request_url_row.id" in (
-        root / "scripts" / "system" / "post_script_base.py"
-    ).read_text()
+    assert issubclass(PostBaselineCrawlerScript, SiteScript)
+    assert PostBaselineCrawlerScript.save_useful_information_only is False
+
+
+def test_all_route_modules_expose_kind_aware_render_capture() -> None:
+    root = Path(__file__).resolve().parents[2]
+    modules = [
+        root / "scripts" / "site_packages" / "0" / "0.py",
+        root / "scripts" / "system" / "post_script_base.py",
+        root / "scripts" / "domain" / "requests_baseline.py",
+        root / "scripts" / "domain" / "playwright_baseline.py",
+        root / "scripts" / "domain" / "post_baseline.py",
+        root / "scripts" / "domain" / "example_com.py",
+    ]
+
+    for module in modules:
+        assert "render_capture = _SCRIPT.render_capture" in module.read_text(), module
 
 
 def test_generated_style_script_artifact_payload_keeps_useful_text_not_template_html() -> None:
@@ -74,6 +86,92 @@ def test_baseline_render_returns_no_capture_result_for_unknown_url() -> None:
     finally:
         db.close()
         engine.dispose()
+
+
+def test_baseline_render_uses_canonical_get_identity_without_crossing_ports() -> None:
+    from sqlalchemy import create_engine
+    from sqlalchemy.orm import Session
+
+    from scripts.system.baseline_script_base import BaselineCrawlerScript
+    from webarchiver.db.models import CrawlerScript, GetCapture
+    from webarchiver.db.session import Base
+    from webarchiver.storage.shared import get_or_create_url
+
+    engine = create_engine("sqlite+pysqlite:///:memory:", future=True)
+    Base.metadata.create_all(engine)
+    with Session(engine) as db:
+        db.add(CrawlerScript(id=7, script_path="scripts/domain/test.py"))
+        implicit = get_or_create_url(
+            db,
+            "https://example.com/implicit?page=1",
+        )
+        explicit_default = get_or_create_url(
+            db,
+            "https://example.com:443/explicit?page=1",
+        )
+        default_port = get_or_create_url(db, "https://example.com/isolated")
+        get_or_create_url(db, "https://example.com:8443/isolated")
+        db.add_all(
+            [
+                GetCapture(
+                    url_id=implicit.id,
+                    script_id=7,
+                    artifact_id=None,
+                ),
+                GetCapture(
+                    url_id=explicit_default.id,
+                    script_id=7,
+                    artifact_id=None,
+                ),
+                GetCapture(
+                    url_id=default_port.id,
+                    script_id=7,
+                    artifact_id=None,
+                ),
+            ]
+        )
+        db.commit()
+
+        implicit_result = BaselineCrawlerScript().render(
+            "https://EXAMPLE.com:443/implicit?page=1",
+            db=db,
+        )
+        explicit_result = BaselineCrawlerScript().render(
+            "https://example.com/explicit?page=1",
+            db=db,
+        )
+        alternate_port_result = BaselineCrawlerScript().render(
+            "https://example.com:8443/isolated",
+            db=db,
+        )
+
+        assert "Artifact not found." in implicit_result.html
+        assert implicit_result.warnings == []
+        assert "Artifact not found." in explicit_result.html
+        assert explicit_result.warnings == []
+        assert alternate_port_result.warnings == ["no_capture_for_url"]
+
+    engine.dispose()
+
+
+def test_baseline_render_rejects_userinfo_during_url_lookup() -> None:
+    import pytest
+    from sqlalchemy import create_engine
+    from sqlalchemy.orm import Session
+
+    from scripts.system.baseline_script_base import BaselineCrawlerScript
+    from webarchiver.db.session import Base
+
+    engine = create_engine("sqlite+pysqlite:///:memory:", future=True)
+    Base.metadata.create_all(engine)
+    with Session(engine) as db:
+        with pytest.raises(ValueError, match="userinfo"):
+            BaselineCrawlerScript().render(
+                "https://user:secret@example.com/private",
+                db=db,
+            )
+
+    engine.dispose()
 
 
 def _ingesting_script(script=None):

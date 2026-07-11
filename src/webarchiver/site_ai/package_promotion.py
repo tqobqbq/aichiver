@@ -1,7 +1,10 @@
 from __future__ import annotations
 
+from collections.abc import Iterator
+from contextlib import contextmanager
 import json
 import shutil
+import tempfile
 from pathlib import Path
 from typing import Any
 
@@ -16,30 +19,128 @@ from webarchiver.site_ai.package_io import (
     read_json,
     remove_retired_shared_artifacts,
 )
+from webarchiver.site_ai.package_lineage import validate_package_manifest_identity
 from webarchiver.site_ai.package_paths import site_package_dir, site_packages_root
 from webarchiver.site_ai.path_safety import PathSafetyError, assert_no_symlinks, resolve_under
 
 
 def promote_site_package_files(db: Session, *, package: Any) -> Path:
+    """Promote one package atomically for callers with no later approval work."""
+    with atomic_site_package_promotion(db, package=package) as target_dir:
+        return target_dir
+
+
+@contextmanager
+def atomic_site_package_promotion(db: Session, *, package: Any) -> Iterator[Path]:
+    """Keep a byte-for-byte rollback point until the surrounding approval succeeds."""
     source_dir = Path(package.package_path).expanduser().resolve(strict=False)
-    target_dir = site_package_dir(int(package.apex_domain_id)).resolve(strict=False)
+    if package.script_id is None:
+        raise SitePackageError("site package has no target script_id")
+    if package.apex_domain_id is None:
+        raise SitePackageError("site package has no apex_domain_id")
+    target_script_id = int(package.script_id)
+    target_dir = site_package_dir(target_script_id).resolve(strict=False)
     if not source_dir.is_dir():
         raise SitePackageError(f"site package source does not exist: {source_dir}")
     try:
         assert_no_symlinks(source_dir, label="site package")
     except PathSafetyError as exc:
         raise SitePackageError(str(exc)) from exc
-    if source_dir == target_dir:
-        return target_dir
+    source_manifest = validate_package_manifest_identity(
+        source_dir,
+        expected_script_id=target_script_id,
+        expected_apex_domain_id=int(package.apex_domain_id),
+        target_dir=target_dir,
+    )
+    rollback = _PromotionRollback.capture(db, package=package, target_dir=target_dir)
+    try:
+        if source_dir != target_dir:
+            _apply_promotion(
+                db,
+                package=package,
+                source_dir=source_dir,
+                target_dir=target_dir,
+                source_manifest=source_manifest,
+            )
+        yield target_dir
+    except BaseException:
+        rollback.restore()
+        raise
+    finally:
+        rollback.cleanup()
+
+
+def _apply_promotion(
+    db: Session,
+    *,
+    package: Any,
+    source_dir: Path,
+    target_dir: Path,
+    source_manifest: SiteAiPackageManifest,
+) -> None:
     target_dir.mkdir(parents=True, exist_ok=True)
-    merged_manifest = _merged_manifest(source_dir, target_dir)
+    merged_manifest = _merged_manifest(source_manifest, target_dir)
     for src in sorted(p for p in source_dir.rglob("*") if p.is_file()):
         _promote_file(src, source_dir=source_dir, target_dir=target_dir, merged_manifest=merged_manifest)
     remove_retired_shared_artifacts(target_dir)
     _rewrite_script_paths_under(db, source_dir=source_dir, target_dir=target_dir)
     package.package_path = str(target_dir)
     ensure_global_assets(site_packages_root())
-    return target_dir
+
+
+class _PromotionRollback:
+    def __init__(
+        self,
+        *,
+        package: Any,
+        target_dir: Path,
+        target_existed: bool,
+        backup_root: Path,
+        script_paths: list[tuple[Any, str]],
+    ) -> None:
+        self.package = package
+        self.target_dir = target_dir
+        self.target_existed = target_existed
+        self.backup_root = backup_root
+        self.script_paths = script_paths
+        self.original_package_path = str(package.package_path)
+
+    @classmethod
+    def capture(cls, db: Session, *, package: Any, target_dir: Path) -> "_PromotionRollback":
+        backup_root = Path(tempfile.mkdtemp(prefix="webarchiver-site-package-promotion-"))
+        target_existed = target_dir.exists()
+        try:
+            if target_existed:
+                if not target_dir.is_dir():
+                    raise SitePackageError(f"site package target is not a directory: {target_dir}")
+                shutil.copytree(target_dir, backup_root / "package", symlinks=True)
+            rows = list(db.query(CrawlerScript).all())
+            script_paths = [(row, str(row.script_path)) for row in rows]
+            return cls(
+                package=package,
+                target_dir=target_dir,
+                target_existed=target_existed,
+                backup_root=backup_root,
+                script_paths=script_paths,
+            )
+        except BaseException:
+            shutil.rmtree(backup_root, ignore_errors=True)
+            raise
+
+    def restore(self) -> None:
+        if self.target_dir.exists():
+            if self.target_dir.is_dir() and not self.target_dir.is_symlink():
+                shutil.rmtree(self.target_dir)
+            else:
+                self.target_dir.unlink()
+        if self.target_existed:
+            shutil.copytree(self.backup_root / "package", self.target_dir, symlinks=True)
+        self.package.package_path = self.original_package_path
+        for row, script_path in self.script_paths:
+            row.script_path = script_path
+
+    def cleanup(self) -> None:
+        shutil.rmtree(self.backup_root, ignore_errors=True)
 
 
 def discard_review_package_files(*, package: Any) -> bool:
@@ -65,8 +166,10 @@ def _promote_file(
         raise SitePackageError(str(exc)) from exc
     dest.parent.mkdir(parents=True, exist_ok=True)
     payload = src.read_bytes()
-    if _is_numbered_crawler_artifact(relative) and dest.exists() and dest.read_bytes() != payload:
-        raise SitePackageError(f"refusing to overwrite immutable crawler artifact: {relative}")
+    if _is_numbered_crawler_artifact(relative) and dest.exists():
+        if dest.read_bytes() != payload:
+            raise SitePackageError(f"refusing to overwrite immutable crawler artifact: {relative}")
+        return
     if relative == Path("manifest.json") and merged_manifest is not None:
         payload = json.dumps(
             merged_manifest.model_dump(mode="json", exclude_none=True),
@@ -85,11 +188,7 @@ def _is_numbered_crawler_artifact(relative: Path) -> bool:
     return False
 
 
-def _merged_manifest(source_dir: Path, target_dir: Path) -> SiteAiPackageManifest | None:
-    source_path = source_dir / "manifest.json"
-    if not source_path.is_file():
-        return None
-    source = SiteAiPackageManifest.model_validate(read_json(source_path))
+def _merged_manifest(source: SiteAiPackageManifest, target_dir: Path) -> SiteAiPackageManifest:
     target_path = target_dir / "manifest.json"
     if not target_path.is_file():
         return source
@@ -113,4 +212,8 @@ def _rewrite_script_paths_under(db: Session, *, source_dir: Path, target_dir: Pa
         row.script_path = str(target_dir / relative)
 
 
-__all__ = ["discard_review_package_files", "promote_site_package_files"]
+__all__ = [
+    "atomic_site_package_promotion",
+    "discard_review_package_files",
+    "promote_site_package_files",
+]

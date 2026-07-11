@@ -31,7 +31,9 @@ class ContentTypeCode(CreatedOnlyMixin, Base):
     __tablename__ = "content_type_codes"
 
     id: Mapped[int] = mapped_column(primary_key=True)
-    name: Mapped[str] = mapped_column(String(255), unique=True, index=True)
+    # Response Content-Type headers are remote data and can legitimately exceed
+    # the request-side 255-character validation bound.
+    name: Mapped[str] = mapped_column(Text, unique=True, index=True)
 
 
 class CrawlerScript(CreatedOnlyMixin, Base):

@@ -23,7 +23,7 @@ v1(2026-06-27)经代码逐条核查后修订为本 v2。v2 的每条"现状"描�
 
 1. **不要 URL-only 模型。**(现状本就没有;保留为防回归不变量。)
 2. **概率准入。** hard gate 拒绝的 URL 永不入表;score < L 不入表;L ≤ score < T 按线性概率入表(每页限额);score ≥ T 全部入表。不再有 topK 策略截断。
-3. **fast-feedback 是唯一训练通道。** 从本批入表的 HTML 中按分数加权抽最多 1 个,`push_front` 成功后才缓存特征;抓取完成且 pending 命中才训练。
+3. **fast-feedback 是唯一训练通道。** 从本批入表的 HTML 中按分数加权抽最多 1 个,推入 fast lane(落地方法名为 `FastFeedbackLane.push`)成功后才缓存特征;抓取完成且 pending 命中才训练。
 4. **训练只认 HTML。** 响应 content-type 非 HTML 一律不训练;reward 来自页面主题分(打分器需新建)。
 5. **静态资产要抓,走 frontier。** admission 时按后缀预判打分(父页分 − 惩罚)走同一概率准入;抓到后按响应 content-type 只存 bytes,不解析、不抽链、不训练。
 6. **robots 逻辑全删。** (实施修正:`scheduler/rate_limits.py` 一并删除——它在运行路径上零调用方,是虚构的礼貌层;域级节流待真实需求出现再建。)
@@ -51,6 +51,8 @@ HTML page captured
 ---
 
 ## 2. 当前实现现状(经代码核查)
+
+> **历史快照说明**:本节记录 2026-07 重构前的代码状态,其中的文件与行号引用(如 exploration.py)已随重构失效,仅作决策背景保留;现行事实见 `docs/g2-topic-frontier-loop.md` 与 `docs/candidate-discovery-learning1.md`。
 
 ### 2.1 已实现、直接复用(不要重做)
 
@@ -89,8 +91,11 @@ urls(现有四元组表原地加列,身份/去重/ingest_discovered_url 全不�
                                        -- 实施修正:字符串词表替代原计划的 SMALLINT 0-3,直读直写;
                                        -- 运行态 queued/fetched/failed + 操作员覆盖态
                                        -- pending_human/suppressed/retired(配套 suppression_reason 列)。
-                                       -- 注意:没有 fetching。inflight 只在内存(_inflight set),
-                                       -- 崩溃不会留下卡死的中间态。
+                                       -- 实施修正(2026-07,取代下两行原计划):inflight 最终落地为
+                                       -- 持久 CAS 租约(state='inflight'+last_attempted_at,
+                                       -- frontier_repository.py:90),unsafe POST 另有终态 post_completed;
+                                       -- 过期 GET/replay-safe POST 租约可恢复。原计划的
+                                       -- "inflight 只在内存(_inflight set)" 未被采用。
   score INTEGER NOT NULL DEFAULT 0     -- 0-100 优先级分
   topic_score INTEGER NOT NULL DEFAULT 0
   uncertainty INTEGER NOT NULL DEFAULT 100
@@ -285,7 +290,7 @@ fast_feedback_probability: 0.9
 max_pending_training_features: 1024
 pending_training_ttl_seconds: 300
 pending_training_per_domain: 16
-model_save_every_updates: 200       # 模型文件路径走 settings
+# model_save_every_updates:实施修正——落地为 settings 项 frontier_model_save_every_updates(默认 200),不在本 JSON 中
 ```
 
 删除:

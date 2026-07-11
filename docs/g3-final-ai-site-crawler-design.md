@@ -1,6 +1,8 @@
 # G3 最终方案：AI 生成 apex 级站点爬虫系统
 
-最后更新：2026-06-01
+最后更新：2026-06-01（**2026-07 状态标注**）
+
+> **文档角色**：本文是主线三的**设计哲学与初始蓝图**，其中 §1/§2 哲学、§5 语义策略、§6 assert 分类、§12 冻结、§15 拒绝生成仍然有效并已落地。以下小节的**具体方案已被后续实现取代**，正文内联标注：§3 包结构（实际形状见 `docs/examples/route-package-tree.md`）、§3.2 Git approved-tag 治理、§4.1 写工具、§7.1 触发阈值、§7.5 异构审查（远期）、§11 里程碑审查、§13 自治 daemon（部分）。权威的生成/权限设计见 `docs/g3-site-ai-cli-agent-permission-lease-design.md`。
 
 ## 1. 目标
 
@@ -73,6 +75,8 @@ LLM 不只是生成抽取代码，还要决定：
 
 一个 apex domain 对应一个文件夹。文件夹下可以有多个脚本，而不是一个 apex 只能有一个 Python 文件。
 
+> **已被取代**：实际落地的包形状是 `manifest.json + router.py + 编号 N.py + 同号 N.codec.html`（见 `docs/examples/route-package-tree.md` 与 `site_ai/package_materialization.py`）。没有独立的 `render.py`/`assertions.py`/`contracts/extraction_contract.json`/`templates/`/`prompts/`/`notes/`/`reviews/` 目录；契约字段现存于 codec meta 块 `TemplateContractMeta`（`site_ai/contracts.py`），不是单独 JSON 文件。下面的建议结构按写作原样保留。
+
 建议结构：
 
 ```text
@@ -127,8 +131,7 @@ apex 文件夹、全局笔记、脚本、模板、prompt、contract、change pla
 - 不把 record 数据放入 Git；
 - LLM 每次生成或修改产生一个 commit；
 - 连续 trial 成功后标记 candidate；
-- 审查通过后打 approved tag；
-- 生产只允许运行 approved tag；
+- ~~审查通过后打 approved tag；生产只允许运行 approved tag~~（**已被取代**：晋升不靠 git tag，而是包生命周期状态 + apex `route_script_id`；`site_ai/gitops.py` 只做 snapshot/diff/baseline，无 tag 校验）；
 - 审查页展示 candidate 与上一个 approved 之间的 diff。
 
 Git 也用于 LLM 笔记：LLM 可以自由增删改本地笔记和全局笔记，人也可以处理；历史由 Git 保留，错误笔记可回滚。
@@ -136,6 +139,8 @@ Git 也用于 LLM 笔记：LLM 可以自由增删改本地笔记和全局笔记�
 ## 4. LLM 工具箱
 
 prompt 中应明确告诉 LLM 它可以调用这些工具，并且可以自由决定是否使用。
+
+> **已被取代**：实际 MCP 工具面是**只读证据 + codec 计算**（`site_ai/tool_catalog.py`），没有写主 artifact 表 / 写全局 URL 表 / 写全局笔记等写工具；笔记侧只有只读 `read_notes`。下列写工具设想未采用。
 
 ### 4.1 数据与站点工具
 
@@ -279,6 +284,8 @@ LLM 生成脚本时，不只生成代码，还必须生成“为什么这样抽�
 
 ### 6.2 Page-shape assert
 
+> **实现形态更新**：页面结构契约现在由 codec 字面锚点承载——`page_required_selectors` 之类的选择器清单已被明确禁止（生成 prompt 直接禁写，`site_ai/agent_generation.py`）；本节的"像不像目标页型"判断由 `N.codec.html` 的 assert_extract 承担。
+
 判断当前 HTML 是否仍像目标页面类型：
 
 - article detail 必须有主体容器、标题、正文区域；
@@ -333,7 +340,7 @@ failure evidence 不落盘，只在本次 LLM 修复 prompt 中一次性使用�
 
 ### 7.1 触发生成
 
-当前流程：当 frontier 已经为某 apex 抓到 10 个 HTML 样本时，启动脚本生成。
+当前流程：触发不再是固定 10 个 HTML 样本，而是 apex 计数加权分随尝试升级——`success_count*10 + failure_count*1 > (attempt_count+1)*100`（`site_ai/service.py`、`policy.py`）。下文按写作原样保留其余描述。
 
 LLM 可以：
 
@@ -409,6 +416,8 @@ v3 pass 10/10
 ### 7.5 审查方式
 
 默认人工审查。堵塞时可以 LLM 审查。
+
+> **明确远期目标（未实现）**：下述异构双模型交叉审查当前未落地——production_review 只用一个注入的 `review_runner`（`site_ai/production_review.py`）。保留为未来目标。
 
 异构审查原则：
 
@@ -547,7 +556,9 @@ LLM 每次生成、重写、迁移、拒绝、上线、修复时，都应输出�
 
 ## 11. 上线后监控与再审查
 
-上线后主要依靠脚本自带强 assert。额外在运行到一定数量时让 LLM 审查一次：
+上线后主要依靠脚本自带强 assert。
+
+> **已被取代**：里程碑式（100/1000/10000）多次 LLM 审查未采用；实际是单次 finalize 审查——包累计 10 次成功试跑触发（`PRODUCTION_FINALIZE_THRESHOLD`，`site_ai/package_governance.py`），决策词汇 continue/freeze_and_rewrite/request_human_review/update_notes 保留（`production_review.py`）。下面的里程碑设想按写作原样保留。
 
 ```text
 100 条时 LLM 审查一次
@@ -604,6 +615,8 @@ continue | freeze_and_rewrite | request_human_review | update_notes
 如果 apex 已经进化成自治进程，自治进程也应在自己的队列中实现等价 hold，否则会绕过冻结语义。
 
 ## 13. 自治进程
+
+> **部分实现 / 部分远期**：`run_autonomous_once` + 资源计划 + 存储上限已落地（`site_ai/autonomy.py`）；独立常驻 daemon、容器/网络隔离仍是远期目标，当前不作为运行前提。
 
 成熟脚本可以升级成独立进程，自己维护该网站的抓取循环和主题检索。
 

@@ -1,6 +1,6 @@
 # Iterative Crawler Engine Framework
 
-> **路由模型已修正**：本文最初把"外部 Python router 文件"作为主路由真相。当前主文档（`docs/architecture.md`、`docs/requirements-and-framework.md`）已将受治理的 route package selection 确立为默认主路径；没有治理选择时直接使用已注册 requests baseline。顶层 `scripts/router.py`、`router_admin.py` 和 `/api/router` 已删除。本文其余内容仍然有效，但路由相关描述应以主文档为准。
+> **路由模型已修正**：受治理的 route package selection 是主路径；没有专用选择时执行可修改的默认包 `scripts/site_packages/0/router.py → 0.py`。`0` 是有效 `script_id`，不是“无路由”。顶层 `scripts/router.py`、`router_admin.py` 和 `/api/router` 已删除。
 
 ## Purpose
 
@@ -14,11 +14,11 @@ The immediate priority is a clear execution boundary between:
 ## Core execution model
 
 1. The main program receives a URL.
-2. 平台先查看 governed route package registry；如果存在 active package selection，由包内 router 选择具体脚本；如果不存在 governed selection，执行已注册的 `domain/requests_baseline.py`。
+2. 平台从 apex 行读取 `route_script_id`；专用包由包内 router 选脚本，没有专用选择时使用有效默认包 `site_packages/0/router.py → 0.py`。
 3. The script crawls and persists its own capture and artifact data through controlled helpers.
 4. The script may insert discovered URLs into the `urls` table.
 5. The main program records trial state and gate information.
-6. Rendering later happens only through `render_view(capture_id)`.
+6. Rendering later uses the kind-aware `render_capture(capture_kind, capture_id)` entrypoint.
 7. The frontier runner can later consume queued URLs and feed them back through the same routed execution path.
 
 The script package is the primary capability boundary. Platform scheduler/frontier features are shared infrastructure that packages may use; they are not intended to replace trusted package-owned crawl policy. Trial packages receive isolated staging contexts until reviewed, while active packages can write formal package-owned state. Trial captures are evidence for review and do not update formal URL success/capture state or formal domain success/failure counters until promotion.
@@ -28,7 +28,7 @@ The script package is the primary capability boundary. Platform scheduler/fronti
 The main program should remain thin.
 
 It is responsible for:
-- resolving governed route package selection or the registered requests baseline
+- resolving the apex `route_script_id` and executable default package `script_id=0`
 - loading scripts
 - providing codebook helpers
 - enforcing DDL gating
@@ -51,7 +51,7 @@ Minimum hooks:
 - `apply_schema(script_id)`
 - `capture_url(script_id, url, **kwargs)`
 - `analyze_html(script_id, capture_kind, capture_id)`
-- `render_view(capture_id)`
+- `render_capture(capture_kind, capture_id)`
 
 Scripts may:
 - crawl with GET or POST
@@ -60,9 +60,9 @@ Scripts may:
 - write discovered URL candidates to the `urls` table
 - render the stored result later by `capture_id`
 
-## Baseline scripts
+## Legacy explicit scripts
 
-### Requests baseline
+### Requests baseline (explicit use only; never the default fallback)
 - no schema modification
 - raw response stored directly as artifact
 - all `src` and `href` values treated as discovered URLs
@@ -74,9 +74,9 @@ Scripts may:
 - only the transport differs
 
 ### POST baseline
-- stores request payload as a POST artifact
-- stores response payload as a GET artifact
-- uses the same render model as GET scripts for the response side
+- stores request bytes and request Content-Type through one normalized `RequestBody`
+- stores the response in `PostCapture.response_artifact_id`
+- renders the response side through the same kind-aware render pipeline
 
 ## Domain and URL model
 
@@ -96,6 +96,7 @@ A URL row is unique by:
 - `scheme_code`
 - `method_code`
 - `path`
+- `request_body_id`, `request_retry_safe`, and exact `idempotency_key` when applicable (POST)
 
 `path` includes query and excludes fragment.
 
@@ -106,9 +107,23 @@ A URL row is unique by:
 - one `get_artifact` response payload
 
 ### POST flow
-- one `post_capture`
-- one `post_artifact` request payload
-- one `get_artifact` response payload
+- one normalized `request_body` containing the request artifact reference and request Content-Type
+- one `post_capture` referencing the same `request_body`
+- one response `artifact`
+
+POST is non-replayable by default. The escalation ladder may automatically retry
+or change transport only when the request spec explicitly sets
+`retry_safe=True` or carries a validated `Idempotency-Key` header. The
+frontier persists that replay policy and the exact key as part of POST URL
+identity, so a recovered safe request sends the same key. Different keys (or a
+different explicit replay policy) produce different URL rows.
+
+An unsafe POST has one dispatched network attempt. Success becomes terminal
+`post_completed`; a blocked, failed, or stale unknown-outcome lease becomes
+`pending_human`. A safe POST may retry or recover an expired lease. HTTP
+redirects are never followed automatically for POST, including
+301/302/303/307/308; the 3xx response returns to the caller for an explicit,
+origin-aware decision. GET remains retry-safe and continues to follow redirects.
 
 ### Deduplication
 Artifacts are deduplicated by `(size, hash)`.
@@ -116,8 +131,10 @@ A later capture may reference an already-known artifact instead of storing dupli
 
 ## Render model
 
-There is only one render path:
-- `render_view(capture_id)`
+There is one unambiguous capture replay path:
+- `render_capture(capture_kind, capture_id)`
+
+`render_view(capture_id)` remains only as a GET compatibility hook for older scripts.
 
 Constraints:
 - render must rely only on stored data
@@ -147,14 +164,38 @@ Scheduling state is carried directly on the `urls` table rather than in a separa
 - `last_error_kind`
 - `consecutive_failures`
 
-`FrontierRunner` projects candidate URLs from the `urls` table, domain rows, and topic frontier state, applying path heuristics and runtime policy checks to determine eligibility. Executable URL ids are batched into a process-local queue; execution reloads the URL id in the current session before running.
+`FrontierRunner` projects candidate URLs from the `urls` table and domain rows (retry/revisit states are derived from the URL row's own fetch summary columns), applying path heuristics and runtime policy checks to determine eligibility. Executable URL ids are batched into a process-local queue; execution reloads the URL id in the current session before running.
+
+The authoritative (Chinese) statement of the lease/state semantics below is
+`docs/g2-topic-frontier-loop.md`; this section restates it for script authors.
+
+Before network I/O, the runner uses compare-and-swap to change the selected URL
+to `state=inflight`, writes `last_attempted_at`, and commits the claim-write
+transaction. Fresh leases are excluded from candidate projection across
+processes. An expired GET or replay-safe POST lease is eligible again after
+`frontier_claim_ttl_seconds` (default 300 seconds); an expired unsafe POST is
+parked for manual review instead. Success, failure, human-parking, and
+trial-blocked paths all replace `inflight` with their terminal or retryable
+state. No claim transaction or claim row lock is held across the network, though
+execution may autobegin a separate read transaction and retain its connection.
+
+Lease expiry currently compares worker wall clocks, so multi-host deployments
+must maintain clock synchronization and set the TTL above expected skew. This
+cannot cause an unsafe POST replay because unsafe leases are never
+auto-recovered; safe POST recovery retains the same Idempotency-Key.
 
 This preserves room for future iterative formulas without forcing the formula into v1 immediately.
 
-## Recommended next implementation order
+## Implementation order (historical, completed)
 
-1. stabilize GET baseline scripts
-2. stabilize POST baseline script
-3. complete trial gating and review enforcement
-4. iterate on frontier consumption heuristics
-5. later refine transport differences and scheduling formulas
+The originally recommended order below has been delivered: GET/POST baselines
+and trial gating landed with the mainline work, frontier consumption heuristics
+were superseded by the g2 fast-feedback design
+(`docs/g2-fast-feedback-frontier-plan.md`), and transport escalation landed as
+g5 (`docs/g5-fetch-escalation-antibot-design.md`).
+
+1. stabilize GET baseline scripts — done
+2. stabilize POST baseline script — done
+3. complete trial gating and review enforcement — done
+4. iterate on frontier consumption heuristics — superseded by g2
+5. later refine transport differences and scheduling formulas — transport via g5; scheduling via g2

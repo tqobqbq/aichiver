@@ -27,6 +27,6 @@ This example documents the route package shape that exists at runtime under the 
         └── ... same package shape before approval ...
 ```
 
-`42` is the `apex_domain_id`/folder id. `manifest.json` is the audit surface and must name `router.py` as the router entrypoint. `router.py` exports `route_url(url)`, which returns a package-relative numbered crawler such as `0.py`.
+`42` is the route package `script_id`; it is independent of `apex_domain_id`. `manifest.json` is the audit surface and must name `router.py` as the router entrypoint. `router.py` exports `route_url(url)`, which returns a package-relative numbered crawler such as `0.py`.
 
 Each numbered crawler owns the same-number codec file, for example `0.py` and `0.codec.html`. The loader attaches a script contract report to imported modules; `webarchiver script-doctor <path>` can be used on a numbered crawler or on `router.py` to inspect hooks, capabilities, DDL intent, and render entrypoints.

@@ -61,11 +61,12 @@ Phase 2  frontier_loop
 Phase 3  extractor_generation  (可选 --no-extractor)
   └─ 查 codex provider 是否可用（resolve_codex_ai_config）
   └─ site_ai 扫描 apex_domain
-     ├─ route_script_id != 0 时跳过，避免重复生成
-     ├─ 不同 URL 的 HTML 成功数 >= 10，或不同 URL 成功数 >= 100，或失败-only URL 数 >= 10 时触发
-     ├─ GeneratedScriptWorkflow.create_and_optionally_trial
-     ├─ 写 scripts/<script_id>/crawler.py + router.py + manifest.json
-     ├─ UPDATE apex_domains.route_script_id = script_id
+     ├─ 已存在 approved/autonomous/finalized 的生产 SiteAiPackage 时跳过，避免重复生成（不把数字 0 当哨兵）
+     ├─ 触发条件为 apex 计数加权分随尝试次数升级：success_count*10 + failure_count*1 > (attempt_count+1)*100
+     │  （site_ai/policy.py；首轮约需 11 次成功或 101 次失败，每多试一轮门槛翻倍）
+     ├─ SiteAiCrawlerGenerationService.maybe_generate_for_apex_id（CLI agent loop 生成）
+     ├─ 在 review staging 中写 <script_id>/<n>.py + <n>.codec.html + router.py + manifest.json，审核后晋升到 scripts/site_packages/<script_id>/
+     ├─ 审核晋升时 UPDATE apex_domains.route_script_id = script_id
      └─ 生成脚本默认只保存 useful artifact JSON，不重复保存网页模板框架
 ```
 
@@ -107,7 +108,7 @@ python3 -m webarchiver.main run-topic --no-seed \
 
 - 支柱 1：见 `docs/g1-single-url-archive.md`
 - 支柱 2：见 `docs/g2-topic-frontier-loop.md`
-- 支柱 3：见 `docs/g3-ai-extractor-generation.md`
+- 支柱 3：见 `docs/g3-site-ai-cli-agent-permission-lease-design.md`（生成/权限权威设计）
 - 整合：本文
 
 ## 已知遗留 / 不在 G4 范围
@@ -115,25 +116,25 @@ python3 -m webarchiver.main run-topic --no-seed \
 - Phase 3 用第一条 2xx capture 当 sample，没做"挑代表性 sample" — 对 baka-tsuki 这种
   又长又复杂的 wiki 是个隐患（被 zentan/wato 这类轻量首页覆盖）。生产用要选 sample
   时考虑 HTML 体量、`topic_score`、链接密度等。
-- generate-extractor 直接走 `requests_baseline` transport；JS 渲染的站点会失真。
-  Stagehand-style 升级到 selective_render 已经在 `generated_workflow.py` 的
-  browser_escalation_recommendation 路径中标注，但 G4 没自动切换。
+- 编号站点脚本统一继承 `SiteScript`，默认走平台 `CaptureOrchestrator`；普通请求先走 requests，检测到挑战后可经 provider 升级到 browser、Cloudflare/captcha、login、proxy 或 human handoff。POST 升级必须由支持完整 request spec 的 browser provider 处理，否则 fail closed，不能静默降级成 GET。
 - 没有 daemon 模式 — run-topic 退出就结束。下一步要做长跑：在外层用 systemd / supervisor
   或者 `while true; do webarchiver run-topic --no-seed; sleep N; done` 包一层。
 - frontier_attempts=46 / get_captures=57：iter 数和 attempts 数对不上，因为旧 G1/G2
   里的 capture 也被算进 captures 总数。如果要严格审计本次 run，需要按 created_at >=
   run_started 过滤。
-- site_ai 自动生成后直接写 `apex_domains.route_script_id`；`0` 表示默认行为。
-  route package 治理路径仍保留给需要显式 review / activate / rollback 的包。
+- `0` 是可执行、可修改的默认 route package，不表示“未路由”。site_ai 候选先进入 trial/review；审核晋升为生产包时才更新 `apex_domains.route_script_id`，重复生成判断依据显式生产包状态。
 
 ## 下次跑
 
 ```bash
 make local-db-status                              # 确保 PG 在
-make local-migrate                                # 确保 schema 是 0099 (head)
+make local-migrate                                # 仅为新库/未到 head 的库执行 0099
+make local-schema-drift-check                     # 必须同时确认 revision=0099 且 status=ready
 python3 -m webarchiver.main run-topic --reset \
     --max-iterations 80 --max-seconds 1200
 ```
+
+如果数据库早已显示 `0099_final_schema`，但 drift check 不是 `ready`，`local-migrate` 不会重放这条 squashed revision；必须先备份，再用 `make local-reset-schema I_UNDERSTAND_DATA_LOSS=true BOOTSTRAP=true` 重建，不能只依赖 `alembic current`。
 
 或者放 cron / 一行 wrapper 让它每小时跑一次：
 

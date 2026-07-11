@@ -51,7 +51,7 @@ agent 可以产候选文件、候选 spec、测试数据、change plan 和解释
 
 ### 4.1 默认 CLI agent(codex 或 Claude Code),本机配置可覆盖
 
-**CLI agent backend 是默认**(`WEBARCHIVER_LLM_BACKEND` 未设即走 agent;设 `=http`/`responses` 才回退到 HTTP Responses provider,后者仍被通用 generated-scripts 路由复用)。
+**CLI agent backend 是唯一后端**(mainline-3 重构后 HTTP Responses provider 与通用 generated-scripts 写入路由已删除;`WEBARCHIVER_LLM_BACKEND` 不再被读取)。
 `WEBARCHIVER_LLM_CLI_PROVIDER=codex|claude` 选择 transport,**两者都已实现为对等后端**(`site_ai/agent_codex.py` 与 `site_ai/agent_claude.py`),走同一 supervisor/lease/控制信封流程。
 默认用本机 `~/.codex/config.toml`(model / provider / token 全由它决定)。需要覆盖时显式传 flag/env:
 `-m/--model`、`-p/--profile`、`-c key=value`(见 §14)。
@@ -68,20 +68,20 @@ Claude Code 2.1.162 —— `claude -p`、`--output-format json`、`--json-schema
 实现把 `--cd`/`--sandbox` 放在 `resume` 前作为 top-level exec 选项;如果 resume 回合没有产出控制信封,
 程序用同一 `cwd`/sandbox fresh 重试一次,等价于"提权重启 fresh + handoff"。
 
-### 4.3 结构化输出 = 唯一控制信道(不用 MCP)
+### 4.3 结构化输出 = 唯一**控制**信道;MCP = 证据/工具信道
 
 agent 的每个回合以 `--output-schema` 强制的 **JSON 控制信封**(§8)结束 —— 这是 schema 校验的结构化数据,
-**不是自由文本**,结构化程度与 MCP tool-call 等同。程序读信封 → 语义校验 → 执行硬动作 → 重启下一回合。
+**不是自由文本**。程序读信封 → 语义校验 → 执行硬动作 → 重启下一回合。权限授予永远由程序做,信封只是"请求"。
 
-为什么不用 MCP:权限授予永远由程序做,信封只是"请求";MCP tool 也只是"请求",在权限安全上**不提供任何额外保障**。
-而每个硬转换本来就是重启边界,所以"回合末一个结构化决定"天然契合,无需常驻 server。
-(MCP 唯一略优处是"会话内协商被拒不重启",但本设计变更即重启,用不上。)
+**MCP 的现行角色(实现更新)**:§4.4 预留的"将来若需可加只读 MCP"已经发生——`site_ai/mcp_server.py`
+以 stdio JSON-RPC 提供只读证据查询 + codec 计算工具(`tool_catalog.py`,含 induce/assert/render/merge/profile/scan 等)。
+它承载**证据与计算**,不承载权限:所有硬动作(request_folder/finish/switch)仍只走控制信封。
 
 ### 4.4 只读证据信道(与控制信道分离)
 
-agent 探索所需的只读证据(apex URL/capture/artifact 计数、capture 摘要、template 归纳等)由程序**预算成文件**
-放进 `input/evidence.json`,或允许 agent 在沙箱内跑只读命令 / 直连只读 DB(§6)。**只读,无权限含义**,
-将来若需更灵活可加一个只读 MCP,不动安全模型。
+agent 探索所需的只读证据(apex URL/capture/artifact 计数、capture 摘要、codec 归纳等)通过 **MCP 工具按需查询**
+(`site_ai/mcp_server.py`;select prompt 直接指引 agent 调用工具,程序不再预算 `input/evidence.json` 文件,
+`agent_supervisor.py`),或直连只读 DB(§6)。**只读,无权限含义**,不动安全模型。
 
 ## 5. 文件边界:repo 外 draft
 
@@ -107,7 +107,7 @@ scripts/123/                                        production, 只读
 
 `folder_key` ∈ `new` | `existing-<script_id>` | `package-<site_package_id>` | `apex-<apex_domain_id>`。
 
-- **approve**:draft → 校验(contracts / GeneratedSpecV1 / import / 静态)→ promote 到 `scripts/site_packages/<apex_id>/`(git commit,可回退)。
+- **approve**:draft → 校验(SiteScript AST 契约检查 + codec round-trip / import / 静态)→ promote 到 `scripts/site_packages/<apex_id>/`(git commit,可回退)。
 - **discard**:`rm -rf` draft。生产从未被写,无需 revert。
 - **switch**:撤旧 draft + 建新 draft + 重启(§9.4)。
 
@@ -182,15 +182,15 @@ REVOKE CREATE ON SCHEMA public FROM site_ai_agent;                              
       "type": "object",
       "properties": {
         "choice": { "enum": ["existing", "new", "package", "apex"] },
-        "folder_id": { "type": "integer" },
+        "script_id": { "type": "integer" },
         "new_folder_name": { "type": "string" },
         "package_id": { "type": "integer" },
         "apex_domain_id": { "type": "integer" }
       }
     },
     "switch_target": { "type": "object" },        // action=request_switch 时
-    "generated_spec_path": { "type": "string" },  // write 阶段:draft 内 GeneratedSpecV1 路径
-    "migration_preview_path": { "type": "string" },// 可选:程序 render 的 migration.sql
+    "artifacts": { "type": "object" },            // finish 必填:{scripts, codecs, router, supersedes}
+                                                  // (agent_lease.py;直接指向 draft 内 N.py/N.codec.html/router.py)
     "draft_summary": { "type": "string" },
     "risks": { "type": "array", "items": { "type": "string" } },
     "reason": { "type": "string" }
@@ -198,12 +198,12 @@ REVOKE CREATE ON SCHEMA public FROM site_ai_agent;                              
 }
 ```
 
-`GeneratedSpecV1` 本身仍由既有机制单独校验(含 repair loop)。信封只承载"转换"控制。
+产物由程序侧校验:`_validate_site_script_contract` 的 AST 契约检查(`agent_generation.py`)+ codec round-trip 校验(`package_materialization.py`)。信封只承载"转换"控制。
 
 ## 9. 运行流程
 
 ### 9.1 初始只读
-1. 程序收集 compact evidence → `input/evidence.json`,建 run 目录,记 lease=requested。
+1. 程序建 run 目录,记 lease=requested(证据不预算成文件,select prompt 指引 agent 走 MCP 工具查询)。
 2. `codex exec --cd <repo> --sandbox read-only --output-schema control.json -o output/final.json`。
 3. agent 读 evidence(可只读查 DB / 建临时表实验),输出 `request_folder` 或 `no_write`。
 
@@ -219,8 +219,8 @@ REVOKE CREATE ON SCHEMA public FROM site_ai_agent;                              
 agent 输出 `request_switch`。程序:标记旧 lease revoked(记 `revoked_at`)→ 释放旧 folder 锁 → **discard 旧 draft(避免泄漏)** → **重置 session_id** → 建/激活新 lease → fresh 重启(带新 handoff)。**不在同进程内动态改沙箱。** 旧 agent 子进程无需单独 kill —— 每个回合都是一次性子进程,由 `run_process_tree` 在回合末按进程组清理(§13.4)。
 
 ### 9.5 完成
-agent 输出 `finish` + draft 内 `generated_spec_path` / `draft_summary` / `risks`。程序:**finish 即释放 folder 锁**(等待人审期间由 DB pending-package 守卫挡住重复生成,§12),
-解析 → 校验 GeneratedSpecV1 / contracts / manifest → 对 draft 跑静态与 import 检查 →
+agent 输出 `finish` + `artifacts{scripts, codecs, router, supersedes}` / `draft_summary` / `risks`。程序:**finish 即释放 folder 锁**(等待人审期间由 DB pending-package 守卫挡住重复生成,§12),
+解析 → 校验 SiteScript AST 契约 / codec round-trip / manifest → 对 draft 跑静态与 import 检查 →
 在 trial schema 跑 trial(含脚本的 `ensure_custom_table` DDL)→ 生成文件 diff + (可选)render `migration.sql` + trial 报告
 → 进入 §12 人工审查。
 
@@ -242,7 +242,7 @@ active → revoked        # 切换/撤回
 
 ```text
 <repo-parent>/.webarchiver-site-ai/runs/<run_id>/
-  input/    evidence.json  prompt.md  control_schema.json
+  input/    prompt.md  control_schema.json
   sessions/ <provider>.json                              # 持久化 session id,供 resume
   drafts/<folder_key>/    files...
   output/   decision.json  final.json                    # 最终控制信封 + 结果
@@ -289,7 +289,7 @@ LLM 改完后是一条**线性**流程:
 ## 14. 配置项
 
 ```text
-WEBARCHIVER_LLM_BACKEND=               # 默认空=cli(agent);设 http/responses 才用 HTTP Responses provider
+# WEBARCHIVER_LLM_BACKEND 已删除:CLI agent 是唯一后端,该变量不再被读取
 WEBARCHIVER_LLM_CLI_PROVIDER=codex     # codex | claude —— 两者都已实现为对等 CLI agent
 WEBARCHIVER_CLAUDE_MODEL=              # 可选:claude transport 的 --model
 WEBARCHIVER_LLM_CLI_TIMEOUT_SECONDS=120
@@ -325,10 +325,10 @@ DB 角色装配(§6):一次性运维命令 `python3 -m webarchiver.main provisio
 
 顺序:**先**融合两套系统、重构生命周期,**再**上 CLI agent。大幅重构,不为兼容留垃圾。
 
-**实现状态(2026-06-07,gap-closure 后)**:P1–P8 已实现,并补齐了一次对抗式审计找到的缺口。CLI agent backend **现为默认**(`WEBARCHIVER_LLM_BACKEND` 未设即走 agent;`=http` 才回退 HTTP provider),且 codex 与 Claude Code **两个 CLI 都是对等后端**(`WEBARCHIVER_LLM_CLI_PROVIDER`)。两种后端的候选包**都先写非生产 staging**(agent 走 repo-外 draft;HTTP 走 `<scripts>/.site_ai_staging/<run>/`),生产 `scripts/site_packages/<apex_id>/` 只在人审 approve 时由程序 promote —— 因此"生产从未在审批前被写,reject 是真 no-op"对两种后端都成立。CLI 子进程强制低权限 DB DSN(未配置 fail-closed);进程按进程组清理。folder 锁在 **finish 即释放**(等待人审由 DB pending-package 守卫),switch 会 discard 旧 draft + 重置 session;lease 带 `created_at/revoked_at`,审计事件带 `ts`,run 目录写 `output/decision.json`+`final.json` 与 `audit/supervisor_events.jsonl`。
+**实现状态(2026-06-07,gap-closure 后)**:P1–P8 已实现,并补齐了一次对抗式审计找到的缺口。CLI agent backend **现为唯一后端**(HTTP provider 已随 mainline-3 重构删除),codex 与 Claude Code **两个 CLI transport 对等**(`WEBARCHIVER_LLM_CLI_PROVIDER`)。候选包**先写 repo-外 draft**,生产 `scripts/site_packages/<apex_id>/` 只在人审 approve 时由程序 promote —— 因此"生产从未在审批前被写,reject 是真 no-op"。CLI 子进程强制低权限 DB DSN(未配置 fail-closed);进程按进程组清理。folder 锁在 **finish 即释放**(等待人审由 DB pending-package 守卫),switch 会 discard 旧 draft + 重置 session;lease 带 `created_at/revoked_at`,审计事件带 `ts`,run 目录写 `output/decision.json`+`final.json` 与 `audit/supervisor_events.jsonl`。
 
 gap-closure 增量(均带测试):
-- **后端默认 = CLI + Claude Code 对等 transport**:`provider_factory`/`service` 默认走 agent;新增 `site_ai/agent_claude.py`(`claude -p --output-format json --json-schema` + 程序侧 ControlEnvelope 校验 + fresh-retry);`cli_provider` 一次性 review 同样按 provider 选 codex/claude。
+- **后端 = CLI agent,Claude Code 对等 transport**:`site_ai/agent_claude.py`(`claude -p --output-format json --json-schema` + 程序侧 ControlEnvelope 校验 + fresh-retry);(实现更新)`ai/provider_factory` 与 `ai/cli_provider` 已删除,production_review 改为注入 `review_runner`(`production_review.py`)。
 - **生产不变式**:两种后端统一到非生产 staging root;`promote_site_package_files` 是唯一写生产的路径,并在 promote 后补齐生产全局资产。
 - **租约/审计**:finish 释放锁、switch discard 旧 draft + 重置 session、`created_at/revoked_at`、带 `ts` 的 `leases.jsonl` + `supervisor_events.jsonl`、`output/decision.json`+`final.json`。
 - **校验恢复**:folder 校验接入跨 run 锁集合 + `MAX_DRAFTS` 配额;被拒 → 带原因 `MAX_REPICKS` 次重选;handoff prompt + 绝对 evidence 路径 + `--add-dir` 让 evidence 对 agent 可达。
@@ -339,7 +339,7 @@ gap-closure 增量(均带测试):
 
 - **P1 trial/promote 融合**(§20)— ✅:删除 `DomainRoutePackage`/`RoutePackageTrialRun`/registry/repository/routes_route_packages + 调度分支;统一 dispatch 到 `apex.route_script_id`。
 - **P2 上线生命周期**(§12.1)— ✅:移除 `PRODUCTION_REVIEW_MILESTONES` 循环,改 `PRODUCTION_FINALIZE_THRESHOLD=10` 单次定稿(`==` 阈值单触发)+ `finalized` 终态。
-- **P3 CLI provider**(`ai/cli_provider`)— ✅:codex/claude transport + `--output-schema`/`--json-schema` + GeneratedSpecV1 校验/repair;`ai/provider_factory` 默认 CLI、`=http` 回退;接入 production_review。
+- **P3 CLI provider** — ✅ 后被取代:`ai/cli_provider`/`ai/provider_factory` 已随 mainline-3 重构删除;production_review 现接受注入的 `review_runner`(`site_ai/production_review.py:16-20`)。
 - **P4 run supervisor + session**(`site_ai/agent_run`, `agent_supervisor`)— ✅:run 目录、session/lease audit(带 ts)+ resume、handoff、`output/` 工件、`drive_agent_session`(含重选循环)。
 - **P5 文件租约**(`agent_lease`/`agent_supervisor`/`agent_targets`/`agent_codex`/`agent_claude`)— ✅:只读启动 → 控制信封选 target → DB fail-closed 校验(锁集合 + 配额)→ repo-外 draft(realpath + symlink 拒绝)→ resume 授权写(handoff)→ discard/switch(discard 旧 draft + 重置 session)→ finish 释放锁;lease 状态机 + `created_at/revoked_at`。
 - **P6 DB 角色**(`site_ai/agent_db_role`, `ai/cli_runtime`, `main.py`)— ✅:`site_ai_agent` grants(+`CONNECTION LIMIT`)+ `provision-site-ai-role` 装配命令;CLI 子进程低权限 DB env fail-closed。
@@ -368,8 +368,8 @@ gap-closure 增量(均带测试):
 
 | 关注 | 文件 |
 |---|---|
-| 本机配置解析(model/base_url/key) | `ai/codex_config.py` |
-| 现 LLM tool-loop / 结构化输出(待 CLI 替换) | `ai/providers/claude.py`、`ai/generated_spec.py`、`ai/prompts.py` |
+| 本机配置解析(model/base_url/key) | ~~`ai/codex_config.py`~~(已删除;配置走本机 `~/.codex/config.toml` + flag/env) |
+| 现 LLM tool-loop / 结构化输出 | ~~`ai/providers/claude.py`、`ai/generated_spec.py`~~(已删除);`ai/prompts.py` 仅存 production review prompt;`site_ai/governance.py` 现为 `package_governance.py` 之上的薄门面 |
 | 只读证据工具(可预算成 evidence) | `site_ai/tools.py` |
 | 文件落地 | `site_ai/site_packages.py::materialize_site_package/promote_site_package_files` |
 | 自定义表受限 DDL | `script_runtime/custom_tables.py` |
@@ -413,7 +413,7 @@ prompt-only 权限约束
 
 | | `DomainRoutePackage` + `RoutePackageTrialRun` | `SiteAiPackage` + `SiteAiTrialRun` |
 |---|---|---|
-| 键 | `folder_id` | `script_id`(= folder_id,见 `script_identity.py`) |
+| 键 | `script_id` | `script_id`（统一的 route package 身份，见 `script_identity.py`） |
 | trial | 克隆核心表的 trial schema 沙箱 | staging records |
 | promote | `ALTER SCHEMA RENAME` | promote staging records + git commit + 设 `route_script_id` |
 | 额外 | status draft/validated/trial/active/disabled | status staging/candidate/approved/frozen/autonomous;git 快照;**生产复审 milestone**;LLM 重写 |

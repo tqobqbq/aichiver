@@ -13,7 +13,7 @@ class ReviewDashboardService:
     def get_script_trial_summary(self, db, script_id: int) -> dict[str, object]:
         return get_script_trial_summary(db, script_id)
 
-    def build_review_dashboard(self, db, script_id: int) -> dict[str, object]:
+    def build_review_dashboard(self, db, script_id: int, *, apex_domain_id: int) -> dict[str, object]:
         script = db.query(CrawlerScript).filter(CrawlerScript.id == script_id).one_or_none()
         if script is None:
             raise LookupError("script not found")
@@ -22,7 +22,11 @@ class ReviewDashboardService:
         source = path.read_text(encoding="utf-8") if path.exists() else None
         logic_summary = _logic_summary(source)
         trial_summary = self.get_script_trial_summary(db, script_id)
-        site_ai_package = package_for_script(db, script.id) if isinstance(db, Session) else None
+        site_ai_package = (
+            package_for_script(db, apex_domain_id=apex_domain_id, script_id=script.id)
+            if isinstance(db, Session)
+            else None
+        )
         payload = {
             "script": {
                 "id": script.id,

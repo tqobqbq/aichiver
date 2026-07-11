@@ -1,0 +1,638 @@
+from __future__ import annotations
+
+from scripts.system.site_script_base import ScriptRequestSpec, SiteScript
+from webarchiver.capture.base import CaptureResult
+
+
+def _capture(html: str = "ok") -> CaptureResult:
+    return CaptureResult(
+        request_url="https://example.com/",
+        final_url="https://example.com/",
+        status_code=200,
+        content_type="text/html",
+        html=html,
+        text_content=html,
+        raw_bytes=html.encode("utf-8"),
+        metadata={"headers": {"content-type": "text/html"}},
+    )
+
+
+def test_site_script_request_spec_distinguishes_get_and_post_identity_inputs() -> None:
+    script = SiteScript()
+
+    get_spec = script.request_spec("https://example.com/a")
+    post_spec = script.request_spec(
+        "https://example.com/a",
+        request_method="post",
+        request_body="a=1",
+        request_content_type="application/x-www-form-urlencoded",
+    )
+
+    assert get_spec.method == "get"
+    assert get_spec.request_body == b""
+    assert post_spec.method == "post"
+    assert post_spec.request_body == b"a=1"
+    assert post_spec.request_content_type == "application/x-www-form-urlencoded"
+    assert get_spec.retry_safe is False
+    assert post_spec.retry_safe is False
+
+
+def test_request_spec_rejects_url_userinfo_before_capture() -> None:
+    import pytest
+
+    with pytest.raises(ValueError, match="URL userinfo is not supported"):
+        ScriptRequestSpec(
+            method="get",
+            url="https://user:secret@example.com/private",
+        )
+
+
+def test_request_spec_rejects_conflicting_method_aliases() -> None:
+    import pytest
+
+    with pytest.raises(ValueError, match="request_method conflicts with method"):
+        SiteScript().request_spec(
+            "https://example.com/api",
+            request_method="get",
+            method="post",
+        )
+
+
+def test_get_request_spec_rejects_body_and_content_type() -> None:
+    import pytest
+
+    with pytest.raises(ValueError, match="GET request cannot include a request body"):
+        SiteScript().request_spec(
+            "https://example.com/api",
+            request_method="get",
+            request_body=b"payload",
+        )
+    with pytest.raises(ValueError, match="GET request cannot include a request content type"):
+        SiteScript().request_spec(
+            "https://example.com/api",
+            request_method="get",
+            request_content_type="application/json",
+        )
+
+
+def test_post_request_spec_persists_and_sends_idempotency_key() -> None:
+    spec = SiteScript().request_spec(
+        "https://example.com/api",
+        request_method="post",
+        request_body=b"{}",
+        request_content_type="application/json",
+        idempotency_key="operation-123",
+        headers={"X-Trace": "trace-1"},
+    )
+
+    assert spec.retry_safe is True
+    assert spec.idempotency_key == "operation-123"
+    assert spec.extra["headers"] == {
+        "X-Trace": "trace-1",
+        "Idempotency-Key": "operation-123",
+    }
+
+
+def test_request_spec_rejects_get_replay_policy() -> None:
+    import pytest
+
+    with pytest.raises(ValueError, match="GET request cannot be marked retry-safe"):
+        SiteScript().request_spec(
+            "https://example.com/api",
+            request_method="get",
+            retry_safe=True,
+        )
+    with pytest.raises(ValueError, match="GET request cannot include an idempotency key"):
+        SiteScript().request_spec(
+            "https://example.com/api",
+            request_method="get",
+            idempotency_key="operation-123",
+        )
+
+
+def test_request_spec_rejects_invalid_or_conflicting_idempotency_key() -> None:
+    import pytest
+
+    with pytest.raises(ValueError, match="control characters"):
+        SiteScript().request_spec(
+            "https://example.com/api",
+            request_method="post",
+            idempotency_key="bad\nkey",
+        )
+    with pytest.raises(ValueError, match="conflicting Idempotency-Key"):
+        SiteScript().request_spec(
+            "https://example.com/api",
+            request_method="post",
+            idempotency_key="operation-1",
+            headers={"idempotency-key": "operation-2"},
+        )
+
+
+def test_post_request_spec_accepts_explicit_retry_safety() -> None:
+    spec = SiteScript().request_spec(
+        "https://example.com/api",
+        request_method="post",
+        request_body=b"{}",
+        request_content_type="application/json",
+        retry_safe=True,
+    )
+
+    assert spec.retry_safe is True
+    assert "retry_safe" not in spec.extra
+
+
+def test_request_spec_rejects_non_boolean_retry_safety() -> None:
+    import pytest
+
+    with pytest.raises(TypeError, match="retry_safe must be a boolean"):
+        SiteScript().request_spec(
+            "https://example.com/api",
+            request_method="post",
+            retry_safe="yes",
+        )
+
+
+def test_post_request_spec_uses_header_content_type_for_identity() -> None:
+    spec = SiteScript().request_spec(
+        "https://example.com/upload",
+        request_method="post",
+        request_body=b"--AbC123--",
+        headers={"content-TYPE": 'Multipart/Form-Data; Boundary="AbC123"'},
+    )
+
+    assert spec.request_content_type == 'multipart/form-data; boundary="AbC123"'
+    assert spec.extra["headers"] == {
+        "content-TYPE": 'Multipart/Form-Data; Boundary="AbC123"'
+    }
+
+
+def test_post_request_spec_rejects_conflicting_content_types() -> None:
+    import pytest
+
+    with pytest.raises(ValueError, match="conflicts with Content-Type header"):
+        SiteScript().request_spec(
+            "https://example.com/api",
+            request_method="post",
+            request_body=b"{}",
+            request_content_type="application/json",
+            headers={"Content-Type": "text/plain"},
+        )
+
+
+def test_post_request_spec_rejects_unpersistable_content_type_before_provider() -> None:
+    import pytest
+
+    for content_type in (
+        "textplain",
+        "   ",
+        "text/plain\r\nx-injected: yes",
+        "application/" + ("x" * 244),
+    ):
+        with pytest.raises(ValueError, match="Content-Type"):
+            SiteScript().request_spec(
+                "https://example.com/upload",
+                request_method="post",
+                request_body=b"payload",
+                request_content_type=content_type,
+            )
+        with pytest.raises(ValueError, match="Content-Type"):
+            ScriptRequestSpec(
+                method="post",
+                url="https://example.com/upload",
+                request_body=b"payload",
+                request_content_type=content_type,
+            )
+
+
+def test_post_request_spec_accepts_equivalent_content_types_after_normalization() -> None:
+    spec = SiteScript().request_spec(
+        "https://example.com/upload",
+        request_method="post",
+        request_body=b"--AbC123--",
+        request_content_type='MULTIPART/FORM-DATA; BOUNDARY="AbC123"',
+        headers={"Content-Type": 'multipart/form-data; boundary="AbC123"'},
+    )
+
+    assert spec.request_content_type == 'multipart/form-data; boundary="AbC123"'
+
+
+def test_site_script_fetch_uses_same_provider_pipeline_for_post_and_preserves_extra_kwargs() -> None:
+    events: list[str] = []
+
+    class Provider:
+        def capture(self, request_spec, *, requests_transport, db=None):
+            events.append(f"capture:{request_spec.method}:{request_spec.url}:{db}")
+            assert request_spec.request_body == b"a=1"
+            assert request_spec.request_content_type == "application/x-www-form-urlencoded"
+            assert request_spec.extra == {"headers": {"X-Test": "yes"}, "trace_id": "trace-1"}
+            return requests_transport(request_spec)
+
+    class Postprocessor:
+        def postprocess(self, *, request_spec, capture_result, db=None):
+            events.append(f"postprocess:{request_spec.method}:{db}")
+            capture_result.html = f"{capture_result.html}:postprocessed"
+            return capture_result
+
+    class Script(SiteScript):
+        def request_transport(self, request_spec):
+            events.append(f"transport:{request_spec.method}")
+            return _capture("transport")
+
+        def capture_providers(self):
+            return (Provider(),)
+
+        def capture_postprocessors(self):
+            return (Postprocessor(),)
+
+    result = Script().fetch(
+        "https://example.com/a",
+        db="db",
+        request_method="post",
+        request_body="a=1",
+        request_content_type="application/x-www-form-urlencoded",
+        headers={"X-Test": "yes"},
+        trace_id="trace-1",
+    )
+
+    assert result.html == "transport:postprocessed"
+    assert events == [
+        "capture:post:https://example.com/a:db",
+        "transport:post",
+        "postprocess:post:db",
+    ]
+
+
+def test_site_script_defaults_to_useful_information_capture() -> None:
+    assert SiteScript.save_useful_information_only is True
+
+
+def test_site_script_record_lookup_uses_canonical_get_identity_without_crossing_ports() -> None:
+    from sqlalchemy import create_engine
+    from sqlalchemy.orm import Session
+
+    from webarchiver.db.models import (
+        ApexDomain,
+        CrawlerScript,
+        FullDomain,
+        SiteAiPackage,
+        SiteAiRecordView,
+    )
+    from webarchiver.db.session import Base
+    from webarchiver.storage.shared import get_or_create_url
+
+    engine = create_engine("sqlite+pysqlite:///:memory:", future=True)
+    Base.metadata.create_all(engine)
+    with Session(engine) as db:
+        db.add(CrawlerScript(id=11, script_path="scripts/site_packages/example/0.py"))
+        implicit = get_or_create_url(db, "https://example.com/implicit")
+        explicit_default = get_or_create_url(
+            db,
+            "https://example.com:443/explicit",
+        )
+        get_or_create_url(db, "https://example.com:8443/implicit")
+        full_domain = db.get(FullDomain, implicit.full_domain_id)
+        apex_id = db.get(ApexDomain, full_domain.apex_domain_id).id
+        package = SiteAiPackage(
+            apex_domain_id=apex_id,
+            script_id=11,
+            apex_hostname="example.com",
+            package_path="scripts/site_packages/example",
+            package_version="v1",
+            status="approved",
+        )
+        db.add(package)
+        db.flush()
+        db.add_all(
+            [
+                SiteAiRecordView(
+                    apex_domain_id=apex_id,
+                    site_package_id=package.id,
+                    script_id=11,
+                    source_url=implicit.original_url,
+                    record_key="implicit",
+                    record_type="article",
+                    stage="production",
+                    staging_run_id="",
+                    record_json={"source_url": implicit.original_url, "title": "Implicit"},
+                ),
+                SiteAiRecordView(
+                    apex_domain_id=apex_id,
+                    site_package_id=package.id,
+                    script_id=11,
+                    source_url=explicit_default.original_url,
+                    record_key="explicit",
+                    record_type="article",
+                    stage="production",
+                    staging_run_id="",
+                    record_json={
+                        "source_url": explicit_default.original_url,
+                        "title": "Explicit",
+                    },
+                ),
+            ]
+        )
+        db.commit()
+
+        class Script(SiteScript):
+            def _apex_domain_id(self):
+                return apex_id
+
+        script = Script()
+        implicit_records = script.get_record_by_url(
+            "https://EXAMPLE.com:443/implicit",
+            db=db,
+        )
+        explicit_records = script.get_record_by_url(
+            "https://example.com/explicit",
+            db=db,
+        )
+
+        assert [record["title"] for record in implicit_records] == ["Implicit"]
+        assert [record["title"] for record in explicit_records] == ["Explicit"]
+        assert (
+            script.get_record_by_url(
+                "https://example.com:8443/implicit",
+                db=db,
+            )
+            == []
+        )
+
+    engine.dispose()
+
+
+def test_site_script_record_lookup_rejects_userinfo() -> None:
+    import pytest
+    from sqlalchemy import create_engine
+    from sqlalchemy.orm import Session
+
+    from webarchiver.db.session import Base
+
+    engine = create_engine("sqlite+pysqlite:///:memory:", future=True)
+    Base.metadata.create_all(engine)
+    with Session(engine) as db:
+        with pytest.raises(ValueError, match="userinfo"):
+            SiteScript().get_record_by_url(
+                "https://user:secret@example.com/private",
+                db=db,
+            )
+
+    engine.dispose()
+
+
+def test_post_baseline_capture_does_not_require_a_site_ai_codec(monkeypatch) -> None:
+    from types import SimpleNamespace
+
+    from sqlalchemy import create_engine
+    from sqlalchemy.orm import sessionmaker
+
+    import scripts.system.baseline_script_base as baseline_module
+    import webarchiver.db.session as db_session_module
+    import webarchiver.storage.shared as shared_storage
+    from scripts.domain.post_baseline import PostBaselineScript
+    from webarchiver.db.models import ArtifactFile, PostCapture, RequestBody
+    from webarchiver.db.session import Base
+
+    engine = create_engine("sqlite+pysqlite:///:memory:", future=True)
+    Base.metadata.create_all(engine)
+    Session = sessionmaker(bind=engine, future=True)
+    with Session() as setup:
+        setup.add(ArtifactFile(id=1, written_bytes=0))
+        setup.commit()
+
+    class PackStorage:
+        offset = 0
+
+        def put_bytes(self, data: bytes, *, db, content_hash: str, content_type: str | None):
+            _ = db, content_hash, content_type
+            type(self).offset += max(1, len(data))
+            return SimpleNamespace(file_id=1, offset=type(self).offset)
+
+    monkeypatch.setattr(shared_storage, "build_artifact_storage", lambda: PackStorage())
+    monkeypatch.setattr(baseline_module, "SessionLocal", Session)
+    monkeypatch.setattr(db_session_module, "SessionLocal", Session)
+
+    response = _capture('{"saved": true}')
+    response.content_type = "application/json"
+    response.html = None
+
+    class Provider:
+        def capture(self, request_spec, *, requests_transport, db=None):
+            _ = requests_transport, db
+            assert request_spec.method == "post"
+            return response
+
+    class Script(PostBaselineScript):
+        def capture_providers(self):
+            return (Provider(),)
+
+    result = Script().capture_url(
+        9,
+        "https://example.com/form",
+        request_method="post",
+        request_body=b"a=1",
+        request_content_type="application/x-www-form-urlencoded",
+    )
+
+    with Session() as db:
+        assert db.query(PostCapture).count() == 1
+        assert db.query(RequestBody).count() == 1
+    assert result["capture_kind"] == "post"
+    assert "record_view" not in result
+    engine.dispose()
+
+
+def test_post_capture_uses_canonical_request_body_and_shared_save_semantics(monkeypatch) -> None:
+    from types import SimpleNamespace
+
+    from sqlalchemy import create_engine
+    from sqlalchemy.orm import sessionmaker
+
+    import scripts.system.baseline_script_base as baseline_module
+    import webarchiver.db.session as db_session_module
+    import webarchiver.storage.shared as shared_storage
+    from webarchiver.db.models import Artifact, ArtifactFile, PostCapture, RequestBody, Url
+    from webarchiver.db.session import Base
+
+    engine = create_engine("sqlite+pysqlite:///:memory:", future=True)
+    Base.metadata.create_all(engine)
+    Session = sessionmaker(bind=engine, future=True)
+    with Session() as setup:
+        setup.add(ArtifactFile(id=1, written_bytes=0))
+        setup.commit()
+
+    class PackStorage:
+        def __init__(self) -> None:
+            self.offset = 0
+
+        def put_bytes(self, data: bytes, *, db, content_hash: str, content_type: str | None):
+            _ = db, content_hash, content_type
+            self.offset += max(1, len(data))
+            return SimpleNamespace(file_id=1, offset=self.offset)
+
+    monkeypatch.setattr(shared_storage, "build_artifact_storage", lambda: PackStorage())
+    monkeypatch.setattr(baseline_module, "SessionLocal", Session)
+    monkeypatch.setattr(db_session_module, "SessionLocal", Session)
+
+    response = _capture('{"title": "Saved"}')
+    response.content_type = "application/json"
+    response.html = None
+    response.text_content = '{"title": "Saved"}'
+
+    class Provider:
+        def capture(self, request_spec, *, requests_transport, db=None):
+            _ = requests_transport, db
+            assert request_spec.method == "post"
+            assert request_spec.request_body == b""
+            assert request_spec.extra == {"params": {"source": "test"}}
+            return response
+
+    class Script(SiteScript):
+        saved_request_spec = None
+
+        def capture_providers(self):
+            return (Provider(),)
+
+        def site_ai_record_view(self, *, script_id, url, capture_result, artifact_id):
+            return {
+                "source_url": url,
+                "title": "Saved",
+                "artifact_refs": {
+                    "useful_payload": {
+                        "artifact_id": artifact_id,
+                        "script_id": script_id,
+                        "kind": "site_ai_useful_artifact",
+                    }
+                },
+            }
+
+        def save_data(self, ctx, url, capture_result, *, request_spec=None):
+            self.saved_request_spec = request_spec
+            return super().save_data(
+                ctx,
+                url,
+                capture_result,
+                request_spec=request_spec,
+            )
+
+    script = Script()
+    result = script.capture_url(
+        99,
+        "https://example.com/api",
+        request_method="post",
+        request_body=b"",
+        request_content_type="application/x-www-form-urlencoded",
+        params={"source": "test"},
+    )
+
+    with Session() as db:
+        capture = db.query(PostCapture).one()
+        request_body = db.query(RequestBody).one()
+        url_row = db.query(Url).filter(Url.id == capture.url_id).one()
+
+        assert capture.request_body_id == request_body.id
+        assert url_row.request_body_id == request_body.id
+        assert capture.response_artifact_id == result["response_artifact_id"]
+        assert capture.artifact_processor_script_id == 99
+        assert db.get(Artifact, request_body.artifact_id).size_bytes == 0
+
+    assert script.saved_request_spec.method == "post"
+    assert result["capture_kind"] == "post"
+    assert result["request_body_id"] == request_body.id
+    assert result["artifact_id"] == result["response_artifact_id"]
+    assert result["record_view"]["title"] == "Saved"
+    assert "request_artifact_id" not in result
+    assert "request_content_type_code" not in result
+    engine.dispose()
+
+
+def test_capture_url_rolls_back_and_closes_session_when_provider_raises(monkeypatch) -> None:
+    import pytest
+
+    import scripts.system.baseline_script_base as baseline_module
+
+    class FakeDb:
+        def __init__(self) -> None:
+            self.rolled_back = False
+            self.closed = False
+
+        def rollback(self) -> None:
+            self.rolled_back = True
+
+        def close(self) -> None:
+            self.closed = True
+
+    db = FakeDb()
+    monkeypatch.setattr(baseline_module, "SessionLocal", lambda: db)
+
+    class Provider:
+        def capture(self, request_spec, *, requests_transport, db=None):
+            _ = request_spec, requests_transport, db
+            raise RuntimeError("capture failed")
+
+    class Script(SiteScript):
+        def capture_providers(self):
+            return (Provider(),)
+
+    with pytest.raises(RuntimeError, match="capture failed"):
+        Script().capture_url(5, "https://example.com/fail", params={"keep": "me"})
+
+    assert db.rolled_back is True
+    assert db.closed is True
+
+
+def test_save_data_persists_proxy_endpoint_id_from_capture_metadata(monkeypatch) -> None:
+    from types import SimpleNamespace
+
+    from sqlalchemy import create_engine
+    from sqlalchemy.orm import sessionmaker
+
+    import scripts.system.baseline_script_base as baseline_module
+    import webarchiver.db.session as db_session_module
+    import webarchiver.storage.shared as shared_storage
+    from webarchiver.db.models import ArtifactFile, GetCapture
+    from webarchiver.db.session import Base
+
+    engine = create_engine("sqlite+pysqlite:///:memory:", future=True)
+    Base.metadata.create_all(engine)
+    Session = sessionmaker(bind=engine, future=True)
+    with Session() as setup:
+        setup.add(ArtifactFile(id=1, written_bytes=0))
+        setup.commit()
+
+    class PackStorage:
+        def __init__(self) -> None:
+            self.offset = 0
+
+        def put_bytes(self, data: bytes, *, db, content_hash: str, content_type: str | None):
+            _ = db, content_hash, content_type
+            self.offset += max(1, len(data))
+            return SimpleNamespace(file_id=1, offset=self.offset)
+
+    monkeypatch.setattr(shared_storage, "build_artifact_storage", lambda: PackStorage())
+    monkeypatch.setattr(baseline_module, "SessionLocal", Session)
+    monkeypatch.setattr(db_session_module, "SessionLocal", Session)
+
+    proxied = _capture()
+    proxied.metadata["proxy_endpoint_id"] = 7
+    plain = _capture()
+
+    responses = [proxied, plain]
+
+    class Provider:
+        def capture(self, request_spec, *, requests_transport, db=None):
+            _ = request_spec, requests_transport, db
+            return responses.pop(0)
+
+    class Script(SiteScript):
+        save_useful_information_only = False
+
+        def capture_providers(self):
+            return (Provider(),)
+
+    Script().capture_url(9, "https://example.com/with-proxy")
+    Script().capture_url(9, "https://example.com/without-proxy")
+
+    with Session() as db:
+        captures = db.query(GetCapture).order_by(GetCapture.id).all()
+        assert [c.proxy_endpoint_id for c in captures] == [7, None]
+    engine.dispose()

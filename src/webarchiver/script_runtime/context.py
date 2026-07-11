@@ -20,6 +20,7 @@ from webarchiver.script_runtime.helpers import (
 from webarchiver.storage.shared import (
     get_or_create_apex_domain,
     get_or_create_full_domain,
+    get_or_create_request_body,
     get_or_create_url,
     ingest_discovered_url,
     store_artifact,
@@ -76,8 +77,31 @@ class ScriptContext:
     def get_or_create_full_domain(self, url: str):
         return get_or_create_full_domain(self.db, url)
 
-    def get_or_create_url(self, url: str, method_name: str = "get"):
-        return get_or_create_url(self.db, url, method_name)
+    def get_or_create_request_body(self, data: bytes, content_type: str):
+        return get_or_create_request_body(self.db, data, content_type)
+
+    def get_or_create_url(
+        self,
+        url: str,
+        method_name: str = "get",
+        request_body_id: int | None = None,
+        *,
+        request_retry_safe: bool = False,
+        idempotency_key: str | None = None,
+    ):
+        options: dict[str, object] = {
+            "request_body_id": request_body_id,
+        }
+        if request_retry_safe:
+            options["request_retry_safe"] = True
+        if idempotency_key is not None:
+            options["idempotency_key"] = idempotency_key
+        return get_or_create_url(
+            self.db,
+            url,
+            method_name,
+            **options,
+        )
 
     def ingest_discovered_url(self, url: str, method_name: str = "get"):
         return ingest_discovered_url(self.db, url, method_name)

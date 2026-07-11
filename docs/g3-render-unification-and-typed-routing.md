@@ -11,7 +11,7 @@
 
 重构前 render 有三条互不相干的代码路径，由分散的 if/else 选择：
 
-- 按 capture 回放：`render_capture(capture_kind, capture_id)` → `module.render_view(capture_id)` → `build_render_context`（读 artifact 字节）。
+- 按 capture 回放：`render_capture(capture_kind, capture_id)` → `module.render_capture(capture_kind, capture_id)` → `build_render_context`（读 artifact 字节）；仅旧 GET 脚本回退到 `module.render_view(capture_id)`。
 - 按 URL 的 site-AI：`render_site_ai_url(url)` → 包内 `render.py` 的 `render_url`（查 `SiteAiRecordView`）。
 - 通用：`render_records(record_dicts)`（纯 HTML，无 DB），仅审查预览用。
 
@@ -19,7 +19,7 @@
 
 ## 2. 目标
 
-> capture 与 render 都变成"解析谁负责这个 URL → 调它的方法"，跑在同一个多态接口上。无脚本 URL 用默认（baseline）实现；有脚本站点是 apex 文件夹下、**按 URL 类型分文件**的脚本集合，由 `router.py` 同时为 capture 和 render 做类型级路由。每条 capture 记录"哪段代码把 raw HTML 变成了 artifact"。不引入任何 hash / 不可变强制机制——代码不变性靠约定，运行内容靠 `router.py`（git 管理、可审查）决定，类型脚本 `N.py` 也进入 git 作为可审查代码，数据产出靠 capture 上的脚本号溯源。
+> capture 与 render 都变成"解析谁负责这个 URL → 调它的方法"，跑在同一个多态接口上。无脚本 URL 用默认（baseline）实现；有脚本站点是 apex 文件夹下、**按 URL 类型分文件**的脚本集合，由 `router.py` 同时为 capture 和 render 做类型级路由。每条 capture 记录"哪段代码把 raw HTML 变成了 artifact"。不引入运行时 hash 校验——运行内容靠 `router.py`（git 管理、可审查）决定，类型脚本 `N.py` 也进入 git 作为可审查代码，数据产出靠 capture 上的脚本号溯源。（后注：codec v4 已把不可变性强制到 promote 时——拒绝覆盖已存在编号产物，`package_promotion.py`；运行时仍无 hash 校验。）
 
 ---
 
@@ -56,7 +56,7 @@ site_packages/<apex_domain_id>/        # 文件夹用编号命名，编号 = ape
   contracts/…  manifest.json  notes/…   # 仍 git 管理（审查、历史）
 ```
 
-- 文件夹名 = `apex_domain_id`（数字、稳定、唯一），直接充当溯源编码里的"文件夹编号"。取代现有的 apex-命名（`safe_apex_folder` → `example.com`）。
+- 文件夹名 = `apex_domain_id`（数字、稳定、唯一），直接充当溯源编码里的"文件夹编号"。取代现有的 apex-命名作为目录名（`safe_apex_folder` 仍保留在 `package_paths.py`，仅用于 manifest 里的 hostname 清洗，不再决定目录名）。
 - `N.py`（`0.py`/`1.py`/…）每个承载一种 URL 类型的 `fetch()`/`render()`/`save_data()`/抽取/模板；是 `SiteScript` 子类，只覆盖该类型特有的部分，公共逻辑继承自 `SiteScript`。
 - `N.py` 知道自己的 `(文件夹编号, 文件编号)`：文件夹编号 = 数字父目录名，文件编号 = 文件名 `N`（可由 `__file__` 推出，类似现有 `package_dir`）。
 
@@ -67,15 +67,15 @@ site_packages/<apex_domain_id>/        # 文件夹用编号命名，编号 = ape
 - **render**（新）：`url → router → N.py → N.render_url`。即 `package_runtime` 不再加载固定 `entrypoints["render"]`，而是经 `router.route_url(url)` 找到类型文件再调其 `render_url`/`get_record_by_url`。这补上当前 capture/render 的不对称（Part A 的"固定 render 入口"被取代）。
 - `router.py` 可变 + git 管理：它是**唯一可变治理面**。改路由（升级/回滚）= 改 `router.py` 并 commit；它的内容是审查对象。
 
-### 4.3 不可变追加脚本（纯约定，无任何强制）
+### 4.3 不可变追加脚本（写作时为纯约定；后被 v4 部分强制）
 
 - 改某类型逻辑的方式 = **追加新文件**（如 `5.py`）并在 `router.py` 把该类型指过去；**绝不就地修改**已有 `N.py`。
-- **不引入任何 hash、不引入任何保证不可变的机制**。`N.py` 的"不可变 + 追加"是**约定/纪律**，不是运行时强制。
+- 写作时的决定：**不引入任何 hash、不引入任何保证不可变的机制**。**2026-06-21 起已被 codec v4 §1.1 部分取代**：promote 遇到已存在的编号产物会**拒绝覆盖**（`site_ai/package_promotion.py:169-171`），materialize 有 N.py↔N.codec.html 双射门；仍然成立的部分是——运行时不做已部署代码的 hash 校验。
 - `N.py` **进 git**：追加序列本身是历史，git diff/commit 负责审查可见性；但仍不引入 hash 或不可变强制，追加不可改只靠约定。
 
 ### 4.4 capture 溯源字段：`65536 * 文件夹编号 + 文件编号`
 
-- **复用现有字段**，不新增列：`GetCapture.artifact_processor_script_id` 与 `PostCapture.artifact_processor_script_id`（`db/models.py:186,210`）。今天它存 DB `script_id`；改为存 `65536*文件夹编号 + 文件编号`。
+- **复用现有字段**，不新增列：`GetCapture.artifact_processor_script_id` 与 `PostCapture.artifact_processor_script_id`（`db/model_captures.py`）。今天它存 DB `script_id`；改为存 `65536*文件夹编号 + 文件编号`。
 - 编码：`value = 65536*folder + file`；解码 `folder = value // 65536`、`file = value % 65536`。`file < 65536`。`value = 0` 保留给"无脚本/原始 capture"。
 - 由处理该 URL 的 `N.py` 在 `save_data` 时写入（它从 `__file__` 自知 folder/file）。
 - **字段类型迁移**：现为 32 位 `Integer`，`65536*folder` 在 `folder > ~32767` 时溢出；10⁹ apex 目标下需改 **`BigInteger`**。
@@ -125,7 +125,7 @@ site_packages/<apex_domain_id>/        # 文件夹用编号命名，编号 = ape
 - 治理面收敛到 `router.py`（+ contract/notes），审查对象更小、可 git diff。
 
 **弊 / 风险**
-- 不可变是纯约定、无强制：若有人就地改了 `0.py`，旧 capture 的脚本号会指向"内容已变"的文件 → 溯源失真。`N.py` 进 git 可让改动可审查、可追责，但不作为运行时兜底。
+- 运行时不做 hash 兜底：promote 层已拒绝覆盖编号产物（v4），但若有人绕过治理就地改了 `0.py`，旧 capture 的脚本号会指向"内容已变"的文件 → 溯源失真。`N.py` 进 git 可让改动可审查、可追责，但不作为运行时兜底。
 - 失去 git-tag 运行时保护：生产不再校验"跑的=审查的"，完全依赖 `router.py` 审查 + 约定。
 - 文件增殖：每次迭代追加文件，文件夹增长（代码体积相对 artifact 可忽略，但需 router 的"当前文件"指针，可能需要对从未批准的实验文件做清理策略）。
 - 字段迁移与编码限制：`artifact_processor_script_id` 改 `BigInteger`；`file < 65536`；打包整数不可读，需解码。

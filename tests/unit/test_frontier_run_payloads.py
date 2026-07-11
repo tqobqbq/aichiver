@@ -40,6 +40,31 @@ def test_script_execution_payload_preserves_run_next_evidence_fields() -> None:
     assert payload["rendering_policy_evidence"]["should_render"] is False
 
 
+def test_trial_script_execution_payload_namespaces_capture_id() -> None:
+    result = ScriptExecutionResult(
+        script_path="/tmp/script.py",
+        capture_id=55,
+        capture_kind="get",
+        script_id=6,
+        result={},
+        is_trial=True,
+        trial_run_id=9,
+    )
+
+    payload = frontier_run_payloads.script_execution_payload(
+        result,
+        item=_runtime_item(),
+        queue_report={"profile": "runtime-frontier-queue-selection-v1"},
+        execution_latency_ms=12,
+        strategy=DEFAULT_FRONTIER_STRATEGY,
+    )
+
+    assert payload["status"] == "trial_captured"
+    assert payload["trial_capture_id"] == 55
+    assert payload["trial_run_id"] == 9
+    assert "capture_id" not in payload
+
+
 def test_execution_latency_ms_is_never_negative() -> None:
     assert frontier_run_payloads.execution_latency_ms(started_at=10.0, finished_at=10.1234) == 123
     assert frontier_run_payloads.execution_latency_ms(started_at=10.0, finished_at=9.0) == 0

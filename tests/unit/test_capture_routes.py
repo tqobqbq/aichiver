@@ -3,6 +3,8 @@ from unittest.mock import ANY, MagicMock, patch
 from fastapi.testclient import TestClient
 
 from webarchiver.api.app import create_app
+from webarchiver.application.archive_service import ArchiveService
+from webarchiver.application.script_execution_types import TrialCapturedResult
 from webarchiver.api.routes_captures import (
     capture_debug_package,
     capture_dependency_index,
@@ -93,14 +95,20 @@ def test_list_captures_returns_items() -> None:
             "http_status": 201,
             "finished_at": None,
             "script_id": 8,
-            "request_artifact_id": 6,
+            "request_body_id": 4,
             "response_artifact_id": 9,
             "artifact_processor_script_id": 0,
             "content_type_code": 11,
         },
     )()
+    request_body = type(
+        "RequestBodyRow",
+        (),
+        {"id": 4, "artifact_id": 6, "request_content_type_code": 13},
+    )()
     db = MagicMock()
     db.query.return_value.filter.return_value.order_by.return_value.limit.return_value.all.side_effect = [[get_item], [post_item]]
+    db.get.return_value = request_body
 
     result = list_captures(db=db)
 
@@ -123,7 +131,9 @@ def test_list_captures_returns_items() -> None:
             "http_status": 201,
             "captured_at": None,
             "script_id": 8,
+            "request_body_id": 4,
             "request_artifact_id": 6,
+            "request_content_type_code": 13,
             "response_artifact_id": 9,
             "artifact_processor_script_id": 0,
             "content_type_code": 11,
@@ -163,6 +173,191 @@ def test_execute_capture_accepts_null_proxy_url_from_ui() -> None:
     assert response.status_code == 200
     assert response.json() == expected
     mock_capture.assert_called_once_with(ANY, url="https://example.com", proxy_url=None)
+
+
+def test_execute_capture_passes_post_request_identity() -> None:
+    db = MagicMock()
+    expected = {"capture_id": 10, "capture_kind": "post"}
+
+    with patch("webarchiver.api.routes_captures.service.capture_url", return_value=expected) as mock_capture:
+        result = execute_capture(
+            {
+                "url": "https://example.com/form",
+                "request_method": "POST",
+                "request_body": "a=1",
+                "request_content_type": "application/x-www-form-urlencoded",
+                "retry_safe": True,
+            },
+            db=db,
+        )
+
+    assert result == expected
+    mock_capture.assert_called_once_with(
+        db,
+        url="https://example.com/form",
+        proxy_url=None,
+        request_method="post",
+        request_body="a=1",
+        request_content_type="application/x-www-form-urlencoded",
+        retry_safe=True,
+    )
+
+
+def test_execute_capture_real_service_chain_forwards_replay_policy() -> None:
+    db = MagicMock()
+    calls: list[dict[str, object]] = []
+
+    class Execution:
+        def execute_url(self, db, *, url, **kwargs):
+            calls.append({"url": url, **kwargs})
+            return TrialCapturedResult(package_id=3, trial_run_id=4)
+
+    actual_service = ArchiveService(script_execution=Execution())
+    with patch("webarchiver.api.routes_captures.service", actual_service):
+        result = execute_capture(
+            {
+                "url": "https://example.com/form",
+                "request_method": "post",
+                "request_body": "{}",
+                "request_content_type": "application/json",
+                "retry_safe": True,
+                "idempotency_key": "operation-123",
+            },
+            db=db,
+        )
+
+    assert result["status"] == "trial_captured"
+    assert calls == [
+        {
+            "url": "https://example.com/form",
+            "request_method": "post",
+            "request_body": "{}",
+            "request_content_type": "application/json",
+            "retry_safe": True,
+            "idempotency_key": "operation-123",
+        }
+    ]
+
+
+def test_execute_capture_rejects_get_replay_policy_before_capture() -> None:
+    client = TestClient(create_app())
+
+    for replay_policy in (
+        {"retry_safe": True},
+        {"idempotency_key": "operation-123"},
+    ):
+        with patch("webarchiver.api.routes_captures.service.capture_url") as mock_capture:
+            response = client.post(
+                "/api/captures/execute",
+                json={
+                    "url": "https://example.com/form",
+                    "request_method": "get",
+                    **replay_policy,
+                },
+            )
+
+        assert response.status_code == 400
+        assert response.json()["detail"]["reason"] == "get_request_identity_conflict"
+        mock_capture.assert_not_called()
+
+
+def test_execute_capture_rejects_invalid_idempotency_key() -> None:
+    client = TestClient(create_app())
+
+    with patch("webarchiver.api.routes_captures.service.capture_url") as mock_capture:
+        response = client.post(
+            "/api/captures/execute",
+            json={
+                "url": "https://example.com/form",
+                "request_method": "post",
+                "idempotency_key": "bad\nkey",
+            },
+        )
+
+    assert response.status_code == 400
+    assert response.json()["detail"]["reason"] == "invalid_idempotency_key"
+    mock_capture.assert_not_called()
+
+
+def test_execute_capture_rejects_conflicting_method_aliases_before_capture() -> None:
+    client = TestClient(create_app())
+
+    with patch("webarchiver.api.routes_captures.service.capture_url") as mock_capture:
+        response = client.post(
+            "/api/captures/execute",
+            json={
+                "url": "https://example.com/form",
+                "request_method": "get",
+                "method": "post",
+            },
+        )
+
+    assert response.status_code == 400
+    assert response.json()["detail"]["reason"] == "conflicting_request_method"
+    mock_capture.assert_not_called()
+
+
+def test_execute_capture_rejects_get_body_or_content_type_before_capture() -> None:
+    client = TestClient(create_app())
+
+    for identity in (
+        {"request_body": "a=1"},
+        {"request_content_type": "application/json"},
+    ):
+        with patch("webarchiver.api.routes_captures.service.capture_url") as mock_capture:
+            response = client.post(
+                "/api/captures/execute",
+                json={
+                    "url": "https://example.com/form",
+                    "request_method": "get",
+                    **identity,
+                },
+            )
+
+        assert response.status_code == 400
+        assert response.json()["detail"]["reason"] == "get_request_identity_conflict"
+        mock_capture.assert_not_called()
+
+
+def test_execute_capture_rejects_non_boolean_retry_safe() -> None:
+    client = TestClient(create_app())
+
+    with patch("webarchiver.api.routes_captures.service.capture_url") as mock_capture:
+        response = client.post(
+            "/api/captures/execute",
+            json={
+                "url": "https://example.com/form",
+                "request_method": "post",
+                "retry_safe": "yes",
+            },
+        )
+
+    assert response.status_code == 400
+    assert response.json()["detail"]["reason"] == "invalid_retry_safe"
+    mock_capture.assert_not_called()
+
+
+def test_execute_capture_rejects_non_scalar_request_body() -> None:
+    client = TestClient(create_app())
+
+    response = client.post(
+        "/api/captures/execute",
+        json={
+            "url": "https://example.com/form",
+            "request_method": "post",
+            "request_body": {"a": 1},
+        },
+    )
+
+    assert response.status_code == 400
+    assert response.json() == {
+        "detail": {
+            "status": "error",
+            "error_kind": "validation_error",
+            "reason": "invalid_request_body",
+            "next_action": "fix_request",
+        }
+    }
 
 
 def test_execute_capture_returns_structured_failure_for_missing_url() -> None:
@@ -217,6 +412,55 @@ def test_get_capture_returns_payload() -> None:
         "used_session_reuse": False,
         "content_type_code": 12,
         "artifact_id": 99,
+    }
+
+
+def test_get_post_capture_returns_normalized_request_identity() -> None:
+    capture = type(
+        "PostCaptureRow",
+        (),
+        {
+            "id": 8,
+            "final_url": "https://example.com/post",
+            "http_status": 201,
+            "finished_at": None,
+            "script_id": 4,
+            "content_type_code": 14,
+            "request_body_id": 5,
+            "response_artifact_id": 101,
+        },
+    )()
+    request_body = type(
+        "RequestBodyRow",
+        (),
+        {"id": 5, "artifact_id": 100, "request_content_type_code": 13},
+    )()
+    script = type("Script", (), {"script_path": "scripts/post.py"})()
+    capture_query = MagicMock()
+    capture_query.filter.return_value.one_or_none.return_value = capture
+    script_query = MagicMock()
+    script_query.filter.return_value.one_or_none.return_value = script
+    db = MagicMock()
+    db.query.side_effect = [capture_query, script_query]
+    db.get.return_value = request_body
+
+    result = get_capture("post", 8, db=db)
+
+    assert result == {
+        "id": 8,
+        "kind": "post",
+        "final_url": "https://example.com/post",
+        "http_status": 201,
+        "captured_at": None,
+        "script_id": 4,
+        "script_path": "scripts/post.py",
+        "artifact_processor_script_id": 0,
+        "used_session_reuse": False,
+        "content_type_code": 14,
+        "request_body_id": 5,
+        "request_artifact_id": 100,
+        "request_content_type_code": 13,
+        "response_artifact_id": 101,
     }
 
 

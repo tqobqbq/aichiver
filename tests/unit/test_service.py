@@ -269,21 +269,23 @@ def test_bootstrap_uses_configured_scripts_root(tmp_path) -> None:
     create_tables_fn = MagicMock()
     ensure_codebooks_fn = MagicMock()
     ensure_seed_script_registration_fn = MagicMock()
+    ensure_default_route_script_registration_fn = MagicMock()
 
     service = ArchiveService(
         settings_provider=lambda: settings,
         create_tables_fn=create_tables_fn,
         ensure_codebooks_fn=ensure_codebooks_fn,
         ensure_seed_script_registration_fn=ensure_seed_script_registration_fn,
+        ensure_default_route_script_registration_fn=ensure_default_route_script_registration_fn,
     )
     result = service.bootstrap(db)
 
     create_tables_fn.assert_called_once_with()
     ensure_codebooks_fn.assert_called_once_with(db)
+    ensure_default_route_script_registration_fn.assert_called_once_with(db, scripts_root)
     registered_paths = [call.args[1] for call in ensure_seed_script_registration_fn.call_args_list]
     assert registered_paths == [
         str(scripts_root / "domain" / "example_com.py"),
-        str(scripts_root / "domain" / "requests_baseline.py"),
         str(scripts_root / "domain" / "playwright_baseline.py"),
         str(scripts_root / "domain" / "post_baseline.py"),
     ]

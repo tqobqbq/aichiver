@@ -32,9 +32,10 @@ def record_success(
     item: RuntimeFrontierItem,
     payload: dict[str, object],
     now: datetime,
+    state: str = "fetched",
 ) -> None:
     train_if_pending(item.url.id, payload)
-    item.url.state = "fetched"
+    item.url.state = state
     item.url.last_success_at = now
     capture_id = payload.get("capture_id")
     item.url.last_capture_id = int(capture_id) if isinstance(capture_id, int) and not isinstance(capture_id, bool) else None

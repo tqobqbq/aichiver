@@ -17,6 +17,7 @@ def _create_capture_tables(connection: object) -> None:
                 script_id INTEGER NOT NULL,
                 artifact_id INTEGER,
                 artifact_processor_script_id INTEGER NOT NULL DEFAULT 0,
+                proxy_endpoint_id INTEGER,
                 trigger_type VARCHAR(32),
                 status VARCHAR(32),
                 http_status INTEGER,
@@ -39,13 +40,13 @@ def _create_capture_tables(connection: object) -> None:
                 id INTEGER PRIMARY KEY,
                 url_id INTEGER NOT NULL,
                 script_id INTEGER NOT NULL,
-                request_artifact_id INTEGER,
+                request_body_id INTEGER NOT NULL,
                 response_artifact_id INTEGER,
                 artifact_processor_script_id INTEGER NOT NULL DEFAULT 0,
+                proxy_endpoint_id INTEGER,
                 trigger_type VARCHAR(32),
                 status VARCHAR(32),
                 http_status INTEGER,
-                request_content_type_code INTEGER,
                 content_type_code INTEGER,
                 final_url TEXT,
                 started_at DATETIME,
@@ -100,6 +101,7 @@ def test_fallback_timemap_records_apply_cursor_before_limit_across_capture_table
                     id=8,
                     url_id=1,
                     script_id=1,
+                    request_body_id=1,
                     final_url="https://example.com/page",
                     finished_at=datetime(2026, 5, 11, 9, 0, tzinfo=UTC),
                     is_deleted=False,
@@ -121,7 +123,7 @@ def test_fallback_timemap_records_apply_cursor_before_limit_across_capture_table
     ]
 
 
-def test_response_capture_for_url_selects_latest_capture_across_get_and_post() -> None:
+def test_response_capture_for_url_selects_get_and_never_replays_post_as_a_resource() -> None:
     factory = _session_factory()
     with factory() as db:
         db.add_all(
@@ -138,6 +140,7 @@ def test_response_capture_for_url_selects_latest_capture_across_get_and_post() -
                     id=4,
                     url_id=1,
                     script_id=1,
+                    request_body_id=1,
                     final_url="https://example.com/api/data.json",
                     finished_at=datetime(2026, 5, 11, 9, 20, tzinfo=UTC),
                     is_deleted=False,
@@ -153,5 +156,45 @@ def test_response_capture_for_url_selects_latest_capture_across_get_and_post() -
         )
 
     assert result is not None
-    assert getattr(result, "kind") == "post"
-    assert result.id == 4
+    assert getattr(result, "kind") == "get"
+    assert result.id == 10
+
+
+def test_response_capture_for_url_uses_canonical_http_origin_identity() -> None:
+    factory = _session_factory()
+    with factory() as db:
+        db.add_all(
+            [
+                GetCapture(
+                    id=11,
+                    url_id=1,
+                    script_id=1,
+                    final_url="HTTPS://EXAMPLE.COM:443/assets/app.js?version=1",
+                    finished_at=datetime(2026, 5, 11, 9, 0, tzinfo=UTC),
+                    is_deleted=False,
+                ),
+                GetCapture(
+                    id=12,
+                    url_id=2,
+                    script_id=1,
+                    final_url="https://example.com:8443/assets/app.js?version=1",
+                    finished_at=datetime(2026, 5, 11, 9, 10, tzinfo=UTC),
+                    is_deleted=False,
+                ),
+            ]
+        )
+        db.commit()
+
+        default_port = response_capture_for_url(
+            db,
+            "https://example.com/assets/app.js?version=1",
+        )
+        non_default_port = response_capture_for_url(
+            db,
+            "https://EXAMPLE.com:8443/assets/app.js?version=1",
+        )
+
+    assert default_port is not None
+    assert default_port.id == 11
+    assert non_default_port is not None
+    assert non_default_port.id == 12

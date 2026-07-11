@@ -48,6 +48,11 @@ def current_trial_schema() -> str | None:
     return _trial_schema_context.get()
 
 
+def configure_trial_session(session: Any, schema_name: str) -> None:
+    """Pin a trial-aware session to one validated schema on every transaction."""
+    session.info[_TRIAL_SCHEMA_INFO_KEY] = safe_sql_identifier(schema_name)
+
+
 def _trial_search_path_sql(schema_name: str):
     schema = safe_sql_identifier(schema_name)
     return text(f"SET LOCAL search_path TO {schema}")
@@ -85,8 +90,19 @@ def _apply_trial_schema_after_transaction_begin(
         connection.execute(_trial_search_path_sql(str(schema_name)))
 
 
+def _enable_sqlite_foreign_keys(dbapi_connection: Any, _connection_record: Any) -> None:
+    """Enable SQLite FK enforcement for every pooled DB-API connection."""
+    cursor = dbapi_connection.cursor()
+    try:
+        cursor.execute("PRAGMA foreign_keys=ON")
+    finally:
+        cursor.close()
+
+
 def build_session_factory(database_url: str) -> tuple[Engine, sessionmaker[TrialAwareSession]]:
     explicit_engine = create_engine(database_url, future=True)
+    if explicit_engine.dialect.name == "sqlite":
+        event.listen(explicit_engine, "connect", _enable_sqlite_foreign_keys)
     factory = sessionmaker(
         bind=explicit_engine,
         class_=TrialAwareSession,
@@ -105,7 +121,7 @@ def SessionLocal(*args, **kwargs):
     db = _SessionFactory(*args, **kwargs)
     schema_name = _trial_schema_context.get()
     if schema_name is not None:
-        db.info[_TRIAL_SCHEMA_INFO_KEY] = schema_name
+        configure_trial_session(db, schema_name)
     return db
 
 

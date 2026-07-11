@@ -1,6 +1,11 @@
 from __future__ import annotations
 
-from sqlalchemy import create_engine
+from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
+from threading import Barrier, BrokenBarrierError
+from unittest.mock import MagicMock
+
+from sqlalchemy import create_engine, select
 from sqlalchemy.orm import sessionmaker
 
 from webarchiver.db.models import ArtifactFile
@@ -85,6 +90,66 @@ def test_packfile_storage_key_parser_round_trips() -> None:
     assert parsed.file_id == 12
     assert parsed.offset == 34
     assert parsed.size_bytes == 56
+
+
+def test_local_artifact_storage_serializes_sqlite_offset_allocation_across_sessions(
+    tmp_path: Path,
+    monkeypatch,
+) -> None:
+    database_path = tmp_path / "artifacts.sqlite"
+    engine = create_engine(
+        f"sqlite+pysqlite:///{database_path}",
+        future=True,
+        connect_args={"timeout": 5},
+    )
+    ArtifactFile.__table__.create(engine)
+    factory = sessionmaker(bind=engine, future=True)
+    storage = LocalArtifactStorage(str(tmp_path / "storage"), packfile_max_bytes=1024)
+
+    with factory() as db:
+        db.add(ArtifactFile(written_bytes=0))
+        db.commit()
+
+    writers_ready = Barrier(2)
+    claims_ready = Barrier(2)
+    original_claim = storage._claim_writable_file
+
+    def delayed_claim(db, *, size_bytes: int):
+        row = original_claim(db, size_bytes=size_bytes)
+        try:
+            claims_ready.wait(timeout=0.5)
+        except BrokenBarrierError:
+            pass
+        return row
+
+    monkeypatch.setattr(storage, "_claim_writable_file", delayed_claim)
+
+    def write(payload: bytes) -> str:
+        writers_ready.wait()
+        with factory() as db:
+            stored = storage.put_bytes(payload, db=db)
+            db.commit()
+            return stored.storage_key
+
+    payloads = (b"alpha", b"beta")
+    with ThreadPoolExecutor(max_workers=2) as executor:
+        keys = tuple(executor.map(write, payloads))
+
+    assert len(set(keys)) == 2
+    assert sorted(storage.get_bytes(key) for key in keys) == sorted(payloads)
+    with factory() as db:
+        assert db.execute(select(ArtifactFile.written_bytes)).scalar_one() == sum(map(len, payloads))
+    engine.dispose()
+
+
+def test_local_artifact_storage_does_not_replace_postgresql_row_locking(tmp_path: Path) -> None:
+    storage = LocalArtifactStorage(str(tmp_path))
+    db = MagicMock()
+    db.get_bind.return_value.dialect.name = "postgresql"
+
+    storage._lock_sqlite_packfile_allocator(db)
+
+    db.execute.assert_not_called()
 
 
 def test_local_artifact_storage_backend_capability_profile_describes_packfiles(tmp_path) -> None:

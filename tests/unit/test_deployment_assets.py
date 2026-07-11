@@ -37,3 +37,18 @@ def test_web_search_placeholder_does_not_claim_body_search() -> None:
 
     assert "Search captures by URL, status, or metadata" in index_html
     assert "page text" not in index_html
+
+
+def test_repository_does_not_define_github_actions_workflows() -> None:
+    workflows = ROOT / ".github" / "workflows"
+    assert not workflows.exists(), (
+        "The repository owner forbids GitHub Actions workflows; "
+        "the productization gate runs locally (make test / make productize)."
+    )
+    if (ROOT / ".github").exists():
+        stray = [
+            str(path.relative_to(ROOT))
+            for path in (ROOT / ".github").rglob("*")
+            if path.suffix in {".yml", ".yaml"}
+        ]
+        assert stray == []

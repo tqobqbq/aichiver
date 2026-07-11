@@ -18,3 +18,4 @@ apply_schema = _SCRIPT.apply_schema
 capture_url = _SCRIPT.capture_url
 analyze_html = _SCRIPT.analyze_html
 render_view = _SCRIPT.render_view
+render_capture = _SCRIPT.render_capture

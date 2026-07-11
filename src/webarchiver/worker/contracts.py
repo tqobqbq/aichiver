@@ -15,7 +15,7 @@ class CaptureRequest:
 @dataclass(slots=True)
 class TrialCaptureRequest:
     url: str
-    package_folder_id: int
+    package_script_id: int
     script_id_by_path: dict[str, int]
     trial_schema_name: str
     trial_database_url: str

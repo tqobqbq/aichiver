@@ -12,6 +12,7 @@ agent or writing real production files.
 
 from __future__ import annotations
 
+import ast
 import os
 from pathlib import Path
 from typing import Any, Callable
@@ -37,7 +38,7 @@ DEFAULT_SELECT_PROMPT = (
     "post_captures by url_id, then query artifacts and load promising HTML/text artifacts by "
     "artifact_id. You may compare stored artifacts with pages you fetch yourself, but do not rely "
     "on a fresh network fetch as the only evidence. Return a control envelope: request_folder "
-    "(existing folder_id or a new folder) to build one, or no_write to keep default capture."
+    "(an existing package script_id or a new package) to build one, or no_write to keep default capture."
 )
 
 
@@ -60,8 +61,12 @@ def _derive_vocab_clause() -> str:
 
 DEFAULT_WRITE_PROMPT = (
     "You now have write access to your draft folder only. Author the crawler directly as numbered "
-    "Python file(s) (the primary is 0.py) that subclass scripts.system.site_script_base.SiteScript "
-    "and bind the module-level entrypoints. Write router.py defining route_url(url) -> the package-relative "
+    "Python file(s) that subclass scripts.system.site_script_base.SiteScript. For a brand-new package, "
+    "start with 0.py. For an existing target, never alter or reuse an existing numbered crawler or codec; "
+    "append a previously unused N.py plus N.codec.html as directed by the lease handoff. Each crawler must "
+    "bind at least capture_url and render_capture as module-level entrypoints; render_capture must "
+    "delegate the inherited kind-aware SiteScript.render_capture(capture_kind, capture_id). Write router.py "
+    "defining route_url(url) -> the package-relative "
     "chosen <n>.py path ('' for an unknown route). Write same-number N.codec.html beside every "
     "N.py: the annotated HTML artifact plus a meta block carrying record_schema, record_identity, semantic_policy, "
     "record_asserts for codec cross-field relations, runtime_asserts for record/render gates, failure_policy, "
@@ -173,11 +178,17 @@ def run_agent_generation(
     for path in (*scripts, *codecs, router_path):
         if not path.is_file():
             raise AgentGenerationError(f"agent finished without writing {path.name} to its draft")
+    for script_path in scripts:
+        _validate_site_script_contract(script_path)
 
     primary = register_script(db, str(scripts[0]))
+    target_script_id = primary.id if lease.target_script_id is None else lease.target_script_id
+    if isinstance(target_script_id, bool) or int(target_script_id) < 0:
+        raise AgentGenerationError("target_script_id must be a non-negative integer")
     return {
         "status": "agent_authored",
         "script_id": primary.id,
+        "target_script_id": int(target_script_id),
         "script_path": str(scripts[0]),
         "authored": {
             "scripts": [str(path) for path in scripts],
@@ -185,8 +196,50 @@ def run_agent_generation(
             "router": str(router_path),
             "supersedes": dict(artifacts.supersedes),
         },
-        "lease": {"folder_key": lease.folder_key, "draft_root": lease.draft_root},
+        "lease": {
+            "folder_key": lease.folder_key,
+            "target_script_id": int(target_script_id),
+            "draft_root": lease.draft_root,
+        },
     }
+
+
+def _validate_site_script_contract(script_path: Path) -> None:
+    try:
+        tree = ast.parse(script_path.read_text(encoding="utf-8"), filename=str(script_path))
+    except (OSError, SyntaxError, UnicodeError) as exc:
+        raise AgentGenerationError(f"invalid authored site script {script_path.name}: {exc}") from exc
+
+    subclasses_site_script = any(
+        isinstance(node, ast.ClassDef)
+        and any(
+            (isinstance(base, ast.Name) and base.id == "SiteScript")
+            or (isinstance(base, ast.Attribute) and base.attr == "SiteScript")
+            for base in node.bases
+        )
+        for node in tree.body
+    )
+    if not subclasses_site_script:
+        raise AgentGenerationError(
+            f"authored script {script_path.name} must subclass SiteScript"
+        )
+
+    exported: set[str] = set()
+    for node in tree.body:
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            exported.add(node.name)
+        elif isinstance(node, ast.Assign):
+            exported.update(
+                target.id for target in node.targets if isinstance(target, ast.Name)
+            )
+        elif isinstance(node, ast.AnnAssign) and isinstance(node.target, ast.Name):
+            exported.add(node.target.id)
+    missing = sorted({"capture_url", "render_capture"} - exported)
+    if missing:
+        raise AgentGenerationError(
+            f"authored script {script_path.name} is missing module-level entrypoint(s): "
+            + ", ".join(missing)
+        )
 
 
 def _draft_path(root: str | Path, child: str | Path) -> Path:

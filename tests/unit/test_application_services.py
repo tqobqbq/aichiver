@@ -1,3 +1,4 @@
+from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import MagicMock
 
@@ -11,6 +12,7 @@ def test_application_archive_service_supports_explicit_dependency_injection() ->
     create_tables_fn = MagicMock()
     ensure_codebooks_fn = MagicMock()
     ensure_seed_script_registration_fn = MagicMock()
+    ensure_default_route_script_registration_fn = MagicMock()
     settings_provider = MagicMock(return_value=SimpleNamespace(scripts_root="/tmp/project/scripts"))
     db = MagicMock()
 
@@ -21,14 +23,17 @@ def test_application_archive_service_supports_explicit_dependency_injection() ->
         create_tables_fn=create_tables_fn,
         ensure_codebooks_fn=ensure_codebooks_fn,
         ensure_seed_script_registration_fn=ensure_seed_script_registration_fn,
+        ensure_default_route_script_registration_fn=ensure_default_route_script_registration_fn,
     )
     result = service.bootstrap(db)
 
     create_tables_fn.assert_called_once_with()
     ensure_codebooks_fn.assert_called_once_with(db)
+    ensure_default_route_script_registration_fn.assert_called_once_with(
+        db, Path("/tmp/project/scripts")
+    )
     assert [call.args[1] for call in ensure_seed_script_registration_fn.call_args_list] == [
         "/tmp/project/scripts/domain/example_com.py",
-        "/tmp/project/scripts/domain/requests_baseline.py",
         "/tmp/project/scripts/domain/playwright_baseline.py",
         "/tmp/project/scripts/domain/post_baseline.py",
     ]

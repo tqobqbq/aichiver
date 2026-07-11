@@ -29,7 +29,7 @@ def test_review_dashboard_returns_review_note_fields(tmp_path) -> None:
         "webarchiver.api.routes_review_dashboard.service.get_script_trial_summary",
         return_value={"successful_validated_trials": 1, "can_enable_real_ddl": False},
     ):
-        result = review_dashboard(3, db)
+        result = review_dashboard(3, apex_domain_id=5, db=db)
 
     assert result["script"]["reviewed_at"] is None
     assert result["script"]["review_note"] == "checked"

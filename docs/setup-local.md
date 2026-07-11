@@ -6,7 +6,7 @@
 
 | 目标态 | 当前已落地 | 未落地 / 仍需验证 |
 |---|---|---|
-| 本机 Python + PostgreSQL 是唯一支持运行路径 | Make targets、`.env.local` 流程、Alembic final schema、local readiness/gate 已记录 | 旧数据库需要 operator 明确选择 reset、migrate 或手工 stamp |
+| 本机 Python + PostgreSQL 是唯一支持运行路径 | Make targets、`.env.local` 流程、Alembic final schema、local readiness/gate 已记录 | 已处于 `0099_final_schema` 但结构漂移的旧数据库必须先备份，再 reset/recreate；只有人工确认 schema 等价后才能 stamp |
 | 默认测试不依赖外网或 live provider | `make test` 清理 provider env；AI smoke 和 gate 是显式命令；live-network smokes 已在 `tests/integration/` 中用 `WEBARCHIVER_LIVE_SMOKE=1` 显式启用 | 第三方 live targets 仍需 operator 自行选择验证 |
 | 本地排障能快速区分 schema、secret、provider 问题 | `schema-drift-check`、readiness snapshot、AI status/smoke、productization gate 和 Operator Dashboard runtime/security 摘要已存在 | dashboard 还可继续增加更细的 package review drill-down |
 
@@ -74,6 +74,8 @@ alembic current   # 应该是 0099_final_schema
 > 增量文件已删除。已经停在旧历史 revision 的数据库不能直接用当前仓库继续增量升级；
 > 本机开发环境应先备份数据，再重建库，或在人工确认 schema 已等价后 stamp 到 0099。
 > 历史中为 PG 63 字符标识符上限做过的索引名缩短已经体现在当前 ORM / 最终 schema 中。
+>
+> `alembic current` 显示 `0099_final_schema` **不等于**实际表结构仍与当前 ORM 一致。仓库只有这一条 squashed revision；已经 stamp/执行过 0099 的数据库不会因为 0099 文件后来随 ORM 更新而再次执行，`alembic upgrade head` 此时也是 no-op。必须再运行 `make local-schema-drift-check`；只要结果不是 `ready`，就应备份后 reset/recreate。保留数据只能走人工 schema 修复并验证等价，不能靠重复执行 `alembic current` 或 `upgrade head`。
 
 ## 5. 测试基线
 
@@ -96,7 +98,7 @@ make local-schema-drift-check   # expected_revision 应该是 0099_final_schema�
 make local-readiness
 ```
 
-如果 drift check 显示的是压缩前的旧 revision，当前仓库已经不再包含从该 revision 继续升级的历史链。本机环境优先备份数据后重建库：
+如果 drift check 显示压缩前的旧 revision，或者 revision 已是 `0099_final_schema` 但 status 仍不是 `ready`，当前单 revision 仓库都没有可继续应用的增量升级。后者运行 `make local-migrate` 也不会重放 0099。本机环境应优先备份数据后重建库：
 
 ```bash
 make local-reset-schema I_UNDERSTAND_DATA_LOSS=true BOOTSTRAP=true
@@ -151,22 +153,17 @@ make ai-smoke    # 真实调一次，确认 token & quota 都可用
 
 仓库已移除 `make compose-config`、`make postgres-up`、`make app-up` 等 Docker targets。本机数据库需要由系统服务或你自己的进程管理。
 
-## 9. 本机运行验证记录
+## 9. 本机运行验证要点
 
-2026-05-26 本机验证：
+以下是本机链路验证时应确认的**持久事实**，不随单次 run 变化：
 
-- migration history 已压缩为单个最终 schema migration
-  `0099_final_schema`；新库可一次性创建当前完整表结构。
-- `make local-readiness` 可正常退出；当前状态因 4 个 active 但未 review 的脚本仍是
-  `needs_review`，不是 schema 或 AI provider 故障。
+- migration history 已压缩为单个最终 schema migration `0099_final_schema`；新库可一次性
+  创建当前完整表结构（重建库后用 `make local-schema-drift-check` 确认 status `ready`）。
+- `make local-readiness` 因 active 但未 review 的脚本会报 `needs_review`；这是治理状态，
+  不是 schema 或 AI provider 故障。
 - 搜索为 metadata-only，不维护内容正文索引表，也没有本地内容搜索重建 target。
-- `make local-run-topic ARGS="--no-seed --no-extractor --max-iterations 1 --max-seconds 30"`
-  可正常运行，frontier loop 单次 capture 成功。
-- 完整链路命令
-  `make local-run-topic ARGS="--max-iterations 3 --max-seconds 180 --extractor-top-apex 1 --extractor-min-captures 2"`
-  已跑通 seed、frontier 和 AI extractor 三阶段；生成脚本写入本机 `scripts/generated/`
-  并在 run `5` 中以 `all_trials_succeeded` 被 accepted。生成的 `.py` 是运行产物，不作为源码入库。
-- `make replay-capture ID=62 OUTPUT=.artifacts/full-run-capture-62.html` 已验证保存后的
-  capture 可回放渲染。
+- `make local-run-topic` 覆盖 seed、frontier、AI 生成三阶段；生成的路由包脚本由 CLI agent
+  直接写入受治理的包目录，是运行产物而非源码入库。
+- `make replay-capture ID=<id> OUTPUT=<path>` 验证保存后的 capture 可回放渲染。
 - robots.txt 处理已整体删除（2026-07 fast-feedback 重构的知情取舍）；准入侧的安全
   边界由 URL 硬门（本地地址/凭据/控制字符等）和 apex 状态门承担。

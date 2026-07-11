@@ -4,7 +4,7 @@ from typing import Any
 
 from sqlalchemy import inspect, text
 
-from webarchiver.db.models import Artifact, ContentTypeCode, GetCapture, PostCapture
+from webarchiver.db.models import Artifact, ContentTypeCode, GetCapture, PostCapture, RequestBody
 from webarchiver.replay.render_interpretation import _decode_with_charset_detection
 from webarchiver.site_ai.tool_queries_apex import _query_apex_urls, _query_artifacts, _query_captures
 from webarchiver.site_ai.tool_queries_support import (
@@ -153,8 +153,9 @@ def _infer_artifact_content_type(context: Any, artifact_id: int) -> str | None:
         return str(post_response[0])
     post_request = (
         context.db.query(ContentTypeCode.name)
-        .join(PostCapture, PostCapture.request_content_type_code == ContentTypeCode.id)
-        .filter(PostCapture.request_artifact_id == artifact_id)
+        .join(RequestBody, RequestBody.request_content_type_code == ContentTypeCode.id)
+        .join(PostCapture, PostCapture.request_body_id == RequestBody.id)
+        .filter(RequestBody.artifact_id == artifact_id)
         .order_by(PostCapture.id.desc())
         .first()
     )

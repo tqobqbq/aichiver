@@ -44,18 +44,40 @@ def test_script_context_trial_methods_delegate_to_script_helpers(monkeypatch) ->
 def test_script_context_uses_storage_helpers(monkeypatch) -> None:
     db = object()
     ctx = ScriptContext(db=db, script_id=7)
-    calls: list[tuple[str, tuple[object, ...]]] = []
+    calls: list[tuple[str, tuple[object, ...], dict[str, object]]] = []
 
-    monkeypatch.setattr(script_context_module, "get_or_create_apex_domain", lambda *args: calls.append(("apex", args)) or "apex-row")
-    monkeypatch.setattr(script_context_module, "get_or_create_full_domain", lambda *args: calls.append(("full", args)) or "full-row")
-    monkeypatch.setattr(script_context_module, "get_or_create_url", lambda *args: calls.append(("url", args)) or "url-row")
-    monkeypatch.setattr(script_context_module, "store_artifact", lambda *args: calls.append(("artifact", args)) or "artifact-row")
+    def fake_helper(name: str, result: str):
+        def invoke(*args, **kwargs):
+            calls.append((name, args, kwargs))
+            return result
+
+        return invoke
+
+    monkeypatch.setattr(script_context_module, "get_or_create_apex_domain", fake_helper("apex", "apex-row"))
+    monkeypatch.setattr(script_context_module, "get_or_create_full_domain", fake_helper("full", "full-row"))
+    monkeypatch.setattr(
+        script_context_module,
+        "get_or_create_request_body",
+        fake_helper("request_body", "request-body-row"),
+        raising=False,
+    )
+    monkeypatch.setattr(script_context_module, "get_or_create_url", fake_helper("url", "url-row"))
+    monkeypatch.setattr(script_context_module, "store_artifact", fake_helper("artifact", "artifact-row"))
 
     assert ctx.get_or_create_apex_domain("https://example.com") == "apex-row"
     assert ctx.get_or_create_full_domain("https://example.com") == "full-row"
-    assert ctx.get_or_create_url("https://example.com", "post") == "url-row"
+    assert ctx.get_or_create_request_body(b"data", "application/json") == "request-body-row"
+    assert ctx.get_or_create_url("https://example.com", "post", request_body_id=9) == "url-row"
     assert ctx.store_artifact(b"data", "text/html") == "artifact-row"
-    assert [name for name, _args in calls] == ["apex", "full", "url", "artifact"]
+    assert [name for name, _args, _kwargs in calls] == [
+        "apex",
+        "full",
+        "request_body",
+        "url",
+        "artifact",
+    ]
+    assert calls[2] == ("request_body", (db, b"data", "application/json"), {})
+    assert calls[3] == ("url", (db, "https://example.com", "post"), {"request_body_id": 9})
 
 
 def test_shared_storage_builds_content_addressed_artifact_key_by_namespace_and_digest() -> None:

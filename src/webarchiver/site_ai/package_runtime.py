@@ -4,8 +4,14 @@ import inspect
 from pathlib import Path
 from typing import Any
 
+from webarchiver.db.enums import ScriptStatus
 from webarchiver.script_runtime.loader import load_script_module
 from webarchiver.site_ai.contracts import RecordSummary, RenderResult
+from webarchiver.site_ai.errors import SitePackageError
+from webarchiver.site_ai.package_crawlers import (
+    manifest_crawler_for_script,
+    registered_crawler_for_manifest,
+)
 from webarchiver.site_ai.package_lineage import load_package_manifest
 
 
@@ -23,7 +29,7 @@ def package_dir_from_script_path(script_path: str | Path) -> Path:
 
 
 def get_record_by_url(package_dir: str | Path, url: str, *, db: Any | None = None, stage: str | None = None) -> list[RecordSummary]:
-    module = _load_routed_module(package_dir, url)
+    module = _load_routed_module(package_dir, url, db=db, stage=stage)
     fn = getattr(module, "get_record_by_url", None)
     if not callable(fn):
         raise SitePackageRuntimeError("routed site package script must define get_record_by_url")
@@ -34,14 +40,20 @@ def get_record_by_url(package_dir: str | Path, url: str, *, db: Any | None = Non
 
 
 def render_url(package_dir: str | Path, url: str, *, db: Any | None = None, stage: str | None = None) -> RenderResult:
-    module = _load_routed_module(package_dir, url)
+    module = _load_routed_module(package_dir, url, db=db, stage=stage)
     fn = getattr(module, "render_url", None)
     if not callable(fn):
         raise SitePackageRuntimeError("routed site package script must define render_url")
     return RenderResult.model_validate(_call_entrypoint(fn, url, db=db, stage=stage))
 
 
-def _load_routed_module(package_dir: str | Path, url: str) -> Any:
+def _load_routed_module(
+    package_dir: str | Path,
+    url: str,
+    *,
+    db: Any | None,
+    stage: str | None,
+) -> Any:
     root = Path(package_dir).expanduser().resolve(strict=False)
     manifest = load_package_manifest(root)
     router_entrypoint = manifest.entrypoints.get("router")
@@ -66,6 +78,18 @@ def _load_routed_module(package_dir: str | Path, url: str) -> Any:
         raise SitePackageRuntimeError("site package router selected a script outside the package root") from exc
     if routed_path.suffix != ".py":
         raise SitePackageRuntimeError("site package router selected a non-Python script")
+    try:
+        crawler = manifest_crawler_for_script(root, routed_path, manifest=manifest)
+        registered = (
+            registered_crawler_for_manifest(db, package_dir=root, crawler=crawler)
+            if db is not None
+            else None
+        )
+    except SitePackageError as exc:
+        raise SitePackageRuntimeError(str(exc)) from exc
+    if stage == "production" and registered is not None:
+        if registered.status != ScriptStatus.ACTIVE or not registered.is_active:
+            raise SitePackageRuntimeError("production manifest crawler is not active")
     return load_script_module(str(routed_path))
 
 

@@ -9,6 +9,7 @@ from webarchiver.db.models import ContentTypeCode, Artifact, GetCapture, PostCap
 from webarchiver.replay import memento_formats
 from webarchiver.replay.memento import memento_timemap_entry_for_capture
 from webarchiver.storage.factory import build_artifact_storage
+from webarchiver.storage.shared import persisted_url_identity
 
 
 def capture_row(db: Session, *, capture_kind: str, capture_id: int) -> object | None:
@@ -20,20 +21,40 @@ def capture_row(db: Session, *, capture_kind: str, capture_id: int) -> object | 
 
 
 def response_capture_for_url(db: Session, url: str, *, not_after: datetime | None = None) -> object | None:
-    get_query = db.query(GetCapture).filter(GetCapture.final_url == url, GetCapture.is_deleted.is_(False))
-    if not_after is not None:
-        get_query = get_query.filter(GetCapture.finished_at <= not_after)
-    get_capture = get_query.order_by(GetCapture.finished_at.desc().nullslast(), GetCapture.id.desc()).limit(1).one_or_none()
-    post_query = db.query(PostCapture).filter(PostCapture.final_url == url, PostCapture.is_deleted.is_(False))
-    if not_after is not None:
-        post_query = post_query.filter(PostCapture.finished_at <= not_after)
-    post_capture = post_query.order_by(PostCapture.finished_at.desc().nullslast(), PostCapture.id.desc()).limit(1).one_or_none()
-    candidates = [(capture, kind) for capture, kind in ((get_capture, "get"), (post_capture, "post")) if capture is not None]
-    if not candidates:
+    """Return the newest replay-safe GET response for one HTTP(S) identity.
+
+    POST responses are intentionally excluded: loading an ordinary page
+    dependency must never substitute the result of a state-changing request.
+    """
+
+    target_identity = _http_url_identity(url)
+    if target_identity is None:
         return None
-    capture, kind = max(candidates, key=lambda item: capture_lookup_sort_key(item[0], item[1]))
-    setattr(capture, "kind", kind)
-    return capture
+
+    query = db.query(GetCapture).filter(
+        GetCapture.final_url.is_not(None),
+        GetCapture.is_deleted.is_(False),
+    )
+    if not_after is not None:
+        query = query.filter(GetCapture.finished_at <= not_after)
+    candidates = query.order_by(
+        GetCapture.finished_at.desc().nullslast(),
+        GetCapture.id.desc(),
+    ).all()
+    for capture in candidates:
+        if _http_url_identity(getattr(capture, "final_url", None)) == target_identity:
+            setattr(capture, "kind", "get")
+            return capture
+    return None
+
+
+def _http_url_identity(value: object) -> tuple[str, str, str] | None:
+    if not isinstance(value, str):
+        return None
+    try:
+        return persisted_url_identity(value)
+    except ValueError:
+        return None
 
 
 def capture_lookup_sort_key(capture: object, capture_kind: str) -> tuple[int, str, int, int]:

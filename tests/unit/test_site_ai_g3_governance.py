@@ -11,7 +11,12 @@ from sqlalchemy import create_engine
 from sqlalchemy.orm import sessionmaker
 
 from webarchiver.application.script_execution import ScriptExecutionService
-from webarchiver.application.script_execution_types import ScriptExecutionResult, TrialBlockedResult, TrialExecutionError
+from webarchiver.application.script_execution_types import (
+    ScriptExecutionResult,
+    TrialBlockedResult,
+    TrialCapturedResult,
+    TrialExecutionError,
+)
 from webarchiver.db.enums import ScriptStatus
 from webarchiver.db.models import (
     ApexDomain,
@@ -125,8 +130,9 @@ def test_staging_package_runs_naturally_and_stores_record_view(db, tmp_path) -> 
     result = service.execute_url(db, "https://example.com/a")
 
     row = db.query(SiteAiRecordView).one()
-    assert result.is_trial is True
-    assert result.result["site_ai"]["stage"] == STAGING_STAGE
+    assert isinstance(result, TrialCapturedResult)
+    assert result.package_id == package.id
+    assert result.status == "trial_captured"
     assert row.stage == STAGING_STAGE
     assert row.record_json["body"] == "Body text for https://example.com/a"
     assert db.query(ApexDomain).filter(ApexDomain.id == package.apex_domain_id).one().route_script_id == 0
@@ -139,7 +145,9 @@ def test_staging_package_routes_relative_script_against_package_root(db, tmp_pat
     result = service.execute_url(db, "https://example.com/a")
 
     row = db.query(SiteAiRecordView).one()
-    assert result.result["site_ai"]["stage"] == STAGING_STAGE
+    assert isinstance(result, TrialCapturedResult)
+    assert result.package_id == package.id
+    assert row.stage == STAGING_STAGE
     assert row.script_id == script.id
     assert row.record_json["title"] == "Title"
 
@@ -502,6 +510,75 @@ def test_kadoa_uses_routed_candidate_codec_schema_not_package_scalar(db, tmp_pat
     assert_historical_acceptance(db, package=candidate)
 
 
+def test_generation_signal_treats_approved_route_zero_package_as_already_routed(db) -> None:
+    apex = ApexDomain(
+        apex_hostname="example.com",
+        status="active",
+        route_script_id=0,
+        success_count=11,
+    )
+    db.add(apex)
+    db.flush()
+    db.add(
+        SiteAiPackage(
+            apex_domain_id=apex.id,
+            script_id=None,
+            apex_hostname="example.com",
+            package_path="/tmp/site_packages/0",
+            status="approved",
+        )
+    )
+    db.commit()
+
+    signal = SiteAiCrawlerGenerationService().generation_signal(db, apex)
+
+    assert signal.eligible is False
+    assert signal.reason == "already_routed"
+    assert signal.route_script_id == 0
+
+
+def test_generation_signal_does_not_treat_nonzero_route_id_as_package_state(db) -> None:
+    apex = ApexDomain(
+        apex_hostname="example.com",
+        status="active",
+        route_script_id=17,
+        success_count=11,
+    )
+    db.add(apex)
+    db.commit()
+
+    signal = SiteAiCrawlerGenerationService().generation_signal(db, apex)
+
+    assert signal.eligible is True
+    assert signal.reason == "generation_score_threshold"
+    assert signal.route_script_id == 17
+
+
+def test_generation_workflow_skips_route_zero_with_production_package(db) -> None:
+    apex = ApexDomain(apex_hostname="example.com", status="active", route_script_id=0)
+    db.add(apex)
+    db.flush()
+    db.add(
+        SiteAiPackage(
+            apex_domain_id=apex.id,
+            script_id=None,
+            apex_hostname="example.com",
+            package_path="/tmp/site_packages/0",
+            status="finalized",
+        )
+    )
+    db.commit()
+
+    def unexpected_agent_generation(*args, **kwargs):
+        raise AssertionError("production package must block generation")
+
+    service = SiteAiCrawlerGenerationService(agent_generation_fn=unexpected_agent_generation)
+    result = service.generate_for_apex(db, apex, _generation_signal())
+
+    assert result == {"status": "skipped", "reason": "already_routed", "apex_domain_id": apex.id}
+    assert apex.site_ai_generation_attempt_count == 0
+
+
 def test_generation_attempt_count_blocks_until_next_score_threshold(db) -> None:
     apex = ApexDomain(
         apex_hostname="example.com",
@@ -594,6 +671,171 @@ def test_approve_candidate_promotes_records_and_enables_production_render(db, tm
     assert apex.route_script_id == script.id
     assert db.query(SiteAiRecordView).filter(SiteAiRecordView.stage == PRODUCTION_STAGE).count() == 10
     assert "Body text for https://example.com/a" in rendered.html
+
+
+def test_approve_candidate_restores_existing_package_tree_when_git_approval_fails(db, tmp_path, monkeypatch) -> None:
+    apex = ApexDomain(apex_hostname="example.com", status="active", route_script_id=0)
+    db.add(apex)
+    db.flush()
+    staging = tmp_path / "review" / "candidate"
+    staging.mkdir(parents=True)
+    candidate_script_path = staging / "1.py"
+    candidate_script_path.write_text("# appended candidate\n", encoding="utf-8")
+    (staging / "1.codec.html").write_text("<script>candidate codec</script>\n", encoding="utf-8")
+    (staging / "router.py").write_text("def route_url(url):\n    return '1.py'\n", encoding="utf-8")
+    script = CrawlerScript(script_path=str(candidate_script_path), status=ScriptStatus.TRIAL, is_active=False)
+    db.add(script)
+    db.flush()
+    manifest = SiteAiPackageManifest(
+        apex_hostname="example.com",
+        apex_domain_id=apex.id,
+        script_id=script.id,
+        status="candidate",
+        crawlers=[{"script_id": script.id, "script": "1.py", "codec": "1.codec.html", "supersedes": 0}],
+    )
+    (staging / "manifest.json").write_text(
+        json.dumps(manifest.model_dump(mode="json"), sort_keys=True),
+        encoding="utf-8",
+    )
+    package = SiteAiPackage(
+        apex_domain_id=apex.id,
+        script_id=script.id,
+        apex_hostname="example.com",
+        package_path=str(staging),
+        package_version="candidate",
+        status="candidate",
+        staging_run_id="git-failure",
+        manifest_json=manifest.model_dump(mode="json"),
+        contract_json=_template_meta(),
+    )
+    db.add(package)
+    db.flush()
+    db.add(
+        SiteAiRecordView(
+            apex_domain_id=apex.id,
+            site_package_id=package.id,
+            script_id=script.id,
+            source_url="https://example.com/a",
+            record_key="https://example.com/a",
+            record_type="article",
+            stage=STAGING_STAGE,
+            staging_run_id=package.staging_run_id,
+            record_json={"source_url": "https://example.com/a", "title": "Title", "body": "Body"},
+        )
+    )
+    db.flush()
+
+    production = tmp_path / "scripts_root" / "site_packages" / str(script.id)
+    production.mkdir(parents=True)
+    (production / "0.py").write_bytes(b"# original crawler\n")
+    (production / "0.codec.html").write_bytes(b"<script>original codec</script>\n")
+    (production / "router.py").write_bytes(b"def route_url(url):\n    return '0.py'\n")
+    (production / "manifest.json").write_text(
+        json.dumps(
+            SiteAiPackageManifest(
+                apex_hostname="example.com",
+                apex_domain_id=apex.id,
+                script_id=script.id,
+                status="approved",
+                crawlers=[{"script_id": 0, "script": "0.py", "codec": "0.codec.html"}],
+            ).model_dump(mode="json"),
+            sort_keys=True,
+        ),
+        encoding="utf-8",
+    )
+
+    def tree_bytes(root: Path) -> dict[str, bytes]:
+        return {
+            str(path.relative_to(root)): path.read_bytes()
+            for path in sorted(root.rglob("*"))
+            if path.is_file()
+        }
+
+    before = tree_bytes(production)
+    monkeypatch.setattr("webarchiver.site_ai.package_governance.assert_historical_acceptance", lambda *_args, **_kwargs: None)
+    monkeypatch.setattr("webarchiver.site_ai.package_governance.promote_staging_records", lambda *_args, **_kwargs: 1)
+    monkeypatch.setattr(
+        "webarchiver.site_ai.package_governance.snapshot_candidate_package",
+        lambda **_kwargs: {"managed": True, "commit": None, "reason": "commit_failed"},
+    )
+
+    with pytest.raises(ValueError, match="cannot be approved without a Git commit"):
+        approve_candidate_package(db, package_id=package.id)
+
+    assert tree_bytes(production) == before
+    assert not (production / "1.py").exists()
+    assert not (production / "1.codec.html").exists()
+    assert package.package_path == str(staging)
+    assert script.script_path == str(candidate_script_path)
+
+
+def test_approve_route_zero_activates_registered_manifest_crawler(db, tmp_path, monkeypatch) -> None:
+    apex = ApexDomain(apex_hostname="example.com", status="active", route_script_id=0)
+    db.add(apex)
+    db.flush()
+    staging = tmp_path / "review" / "route-zero"
+    staging.mkdir(parents=True)
+    crawler_path = staging / "1.py"
+    crawler_path.write_text("# route-zero candidate\n", encoding="utf-8")
+    (staging / "1.codec.html").write_text("<script>candidate codec</script>\n", encoding="utf-8")
+    (staging / "router.py").write_text("def route_url(url):\n    return '1.py'\n", encoding="utf-8")
+    crawler = CrawlerScript(script_path=str(crawler_path), status=ScriptStatus.TRIAL, is_active=False)
+    db.add(crawler)
+    db.flush()
+    manifest = SiteAiPackageManifest(
+        apex_hostname="example.com",
+        apex_domain_id=apex.id,
+        script_id=0,
+        status="candidate",
+        crawlers=[{"script_id": crawler.id, "script": "1.py", "codec": "1.codec.html"}],
+    )
+    (staging / "manifest.json").write_text(
+        json.dumps(manifest.model_dump(mode="json"), sort_keys=True),
+        encoding="utf-8",
+    )
+    package = SiteAiPackage(
+        apex_domain_id=apex.id,
+        script_id=0,
+        apex_hostname="example.com",
+        package_path=str(staging),
+        package_version="candidate",
+        status="candidate",
+        staging_run_id="route-zero-approval",
+        manifest_json=manifest.model_dump(mode="json"),
+        contract_json=_template_meta(),
+    )
+    db.add(package)
+    db.flush()
+    db.add(
+        SiteAiRecordView(
+            apex_domain_id=apex.id,
+            site_package_id=package.id,
+            script_id=crawler.id,
+            source_url="https://example.com/a",
+            record_key="https://example.com/a",
+            record_type="article",
+            stage=STAGING_STAGE,
+            staging_run_id=package.staging_run_id,
+            record_json={"source_url": "https://example.com/a", "title": "Title", "body": "Body"},
+        )
+    )
+    db.flush()
+    monkeypatch.setattr("webarchiver.site_ai.package_governance.assert_historical_acceptance", lambda *_args, **_kwargs: None)
+    monkeypatch.setattr("webarchiver.site_ai.package_governance.promote_staging_records", lambda *_args, **_kwargs: 1)
+    monkeypatch.setattr(
+        "webarchiver.site_ai.package_governance.snapshot_candidate_package",
+        lambda **_kwargs: {"managed": False, "commit": None, "reason": "test"},
+    )
+
+    approved = approve_candidate_package(db, package_id=package.id, require_git_commit=False)
+
+    db.refresh(apex)
+    db.refresh(crawler)
+    assert approved.status == "approved"
+    assert apex.route_script_id == 0
+    assert crawler.status == ScriptStatus.ACTIVE
+    assert crawler.is_active is True
+    assert crawler.script_path == str(tmp_path / "scripts_root" / "site_packages" / "0" / "1.py")
 
 
 def test_approve_candidate_rejects_historical_record_coverage_loss(db, tmp_path, monkeypatch) -> None:
@@ -827,6 +1069,7 @@ def test_approve_candidate_allows_declared_schema_migration(db, tmp_path, monkey
     candidate_dir = tmp_path / ".site_ai_staging" / str(apex.id)
     old_dir.mkdir(parents=True)
     candidate_dir.mkdir(parents=True)
+    new_script.script_path = str(candidate_dir / "0.py")
     for directory in (old_dir, candidate_dir):
         (directory / "0.py").write_text("", encoding="utf-8")
         (directory / "router.py").write_text(f"def route_url(url):\n    return {str(directory / '0.py')!r}\n", encoding="utf-8")
@@ -834,6 +1077,17 @@ def test_approve_candidate_allows_declared_schema_migration(db, tmp_path, monkey
             json.dumps(SiteAiPackageManifest(apex_hostname="example.com", apex_domain_id=apex.id, script_id=new_script.id).model_dump(mode="json")),
             encoding="utf-8",
         )
+    (candidate_dir / "manifest.json").write_text(
+        json.dumps(
+            SiteAiPackageManifest(
+                apex_hostname="example.com",
+                apex_domain_id=apex.id,
+                script_id=new_script.id,
+                crawlers=[{"script_id": new_script.id, "script": "0.py", "codec": "0.codec.html"}],
+            ).model_dump(mode="json")
+        ),
+        encoding="utf-8",
+    )
     (old_dir / "0.codec.html").write_text(
         to_codec_html(Template(parts=["<main><h1>", Hole(field="title"), "</h1></main>"])),
         encoding="utf-8",
@@ -954,8 +1208,16 @@ def test_approve_candidate_reextracts_historical_artifact_with_candidate_codec(d
     (candidate_dir / "0.py").write_text("# candidate\n", encoding="utf-8")
     codec = Template(parts=["<main><h1>", Hole(field="title"), "</h1><article>", Hole(field="body"), "</article></main>"])
     (candidate_dir / "0.codec.html").write_text(to_codec_html(codec), encoding="utf-8")
+    new_script.script_path = str(candidate_dir / "0.py")
     (candidate_dir / "manifest.json").write_text(
-        json.dumps(SiteAiPackageManifest(apex_hostname="example.com", apex_domain_id=apex.id, script_id=new_script.id).model_dump(mode="json")),
+        json.dumps(
+            SiteAiPackageManifest(
+                apex_hostname="example.com",
+                apex_domain_id=apex.id,
+                script_id=new_script.id,
+                crawlers=[{"script_id": new_script.id, "script": "0.py", "codec": "0.codec.html"}],
+            ).model_dump(mode="json")
+        ),
         encoding="utf-8",
     )
     candidate = SiteAiPackage(
@@ -1054,6 +1316,7 @@ def test_approve_candidate_scopes_historical_acceptance_to_superseded_crawler(db
         to_codec_html(Template(parts=["<main><h1>", Hole(field="title"), "</h1><article>", Hole(field="body"), "</article></main>"])),
         encoding="utf-8",
     )
+    new_script.script_path = str(candidate_dir / "0.py")
     manifest = SiteAiPackageManifest(
         apex_hostname="example.com",
         apex_domain_id=apex.id,
@@ -1796,6 +2059,17 @@ def _create_site_ai_package(db, tmp_path: Path) -> tuple[SiteAiPackage, CrawlerS
     script = CrawlerScript(script_path=str(crawler_path), status=ScriptStatus.TRIAL, is_active=False)
     db.add(script)
     db.flush()
+    manifest = SiteAiPackageManifest(
+        apex_hostname="example.com",
+        apex_domain_id=apex.id,
+        script_id=script.id,
+        package_version="test-v1",
+        crawlers=[{"script_id": script.id, "script": "0.py", "codec": "0.codec.html"}],
+    )
+    (package_dir / "manifest.json").write_text(
+        json.dumps(manifest.model_dump(mode="json"), sort_keys=True),
+        encoding="utf-8",
+    )
     package = SiteAiPackage(
         apex_domain_id=apex.id,
         script_id=script.id,

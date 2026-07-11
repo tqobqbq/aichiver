@@ -7,7 +7,7 @@ import json
 from webarchiver.capture.base import CaptureResult, is_html_content_type
 from webarchiver.db.enums import CaptureStatus, TopicTermStatus, TriggerType
 from webarchiver.db.codebooks import content_type_codes
-from webarchiver.db.models import GetCapture, TopicScorerVersion, TopicTermCandidate, Url
+from webarchiver.db.models import GetCapture, PostCapture, TopicScorerVersion, TopicTermCandidate, Url
 from webarchiver.db.session import SessionLocal
 from webarchiver.candidate_discovery.pipeline import DiscoveredUrlIngestor
 from webarchiver.extract.readable_text import readability_signal, readable_text_preview
@@ -28,7 +28,7 @@ class SaveResult:
 
     storage_kind records where the useful data landed so the platform and the
     script's render() agree on how to read it back:
-      - "capture_artifact": GetCapture + Artifact (default; raw or useful JSON)
+      - "capture_artifact": GET/POST capture + response Artifact (raw or useful JSON)
       - "artifact_only": Artifact stored without a record_view row
       - "custom_table": rows written to a script-owned table
       - "none": nothing persisted (e.g. URL-dedupe-only scripts)
@@ -37,6 +37,7 @@ class SaveResult:
     capture_id: int | None
     artifact_id: int | None
     storage_kind: str
+    request_body_id: int | None = None
     record_view: dict | None = None
     saved_records: list[dict] | None = None
     assert_html: str | None = None
@@ -121,8 +122,41 @@ class BaselineCrawlerScript:
 
         return CaptureOrchestrator().capture(url, requests_transport=self.capture_transport, db=db)
 
-    def save_data(self, ctx: ScriptContext, url: str, capture_result: CaptureResult) -> SaveResult:
-        url_row = ctx.get_or_create_url(url, method_name="get")
+    def save_data(
+        self,
+        ctx: ScriptContext,
+        url: str,
+        capture_result: CaptureResult,
+        *,
+        request_spec=None,
+    ) -> SaveResult:
+        capture_kind = str(getattr(request_spec, "method", "get")).lower()
+        request_body_id = None
+        if capture_kind == "post":
+            request_body = ctx.get_or_create_request_body(
+                getattr(request_spec, "request_body", b""),
+                getattr(request_spec, "request_content_type", None)
+                or "application/x-www-form-urlencoded",
+            )
+            request_body_id = request_body.id
+            url_row = ctx.get_or_create_url(
+                url,
+                method_name="post",
+                request_body_id=request_body_id,
+                request_retry_safe=bool(
+                    getattr(request_spec, "retry_safe", False)
+                ),
+                idempotency_key=getattr(
+                    request_spec,
+                    "idempotency_key",
+                    None,
+                ),
+            )
+        elif capture_kind == "get":
+            url_row = ctx.get_or_create_url(url, method_name="get")
+        else:
+            raise ValueError(f"unsupported capture kind: {capture_kind}")
+
         response_bytes, artifact_content_type, artifact_processor_script_id = self.artifact_payload(
             script_id=ctx.script_id,
             url=url,
@@ -136,25 +170,34 @@ class BaselineCrawlerScript:
             artifact_id=artifact.id,
         )
         captured_at = datetime.now(UTC)
-        capture = GetCapture(
-                url_id=url_row.id,
-                script_id=ctx.script_id,
-                artifact_id=artifact.id,
-                artifact_processor_script_id=artifact_processor_script_id,
-                trigger_type=TriggerType.SEED,
-                status=_escalation_capture_status(capture_result),
-                http_status=capture_result.status_code,
-                content_type_code=_capture_content_type_code(ctx.db, artifact_content_type),
-                final_url=capture_result.final_url,
-                started_at=captured_at,
-                finished_at=captured_at,
-        )
+        capture_kwargs = {
+            "url_id": url_row.id,
+            "script_id": ctx.script_id,
+            "artifact_processor_script_id": artifact_processor_script_id,
+            "trigger_type": TriggerType.SEED,
+            "status": _escalation_capture_status(capture_result),
+            "http_status": capture_result.status_code,
+            "content_type_code": _capture_content_type_code(ctx.db, artifact_content_type),
+            "proxy_endpoint_id": _capture_proxy_endpoint_id(capture_result),
+            "final_url": capture_result.final_url,
+            "started_at": captured_at,
+            "finished_at": captured_at,
+        }
+        if capture_kind == "post":
+            capture = PostCapture(
+                request_body_id=request_body_id,
+                response_artifact_id=artifact.id,
+                **capture_kwargs,
+            )
+        else:
+            capture = GetCapture(artifact_id=artifact.id, **capture_kwargs)
         ctx.db.add(capture)
         ctx.db.flush()
         return SaveResult(
             capture_id=capture.id,
             artifact_id=artifact.id,
             storage_kind="capture_artifact",
+            request_body_id=request_body_id,
             record_view=site_ai_record,
             assert_html=capture_result.html or "",
             extra={
@@ -190,10 +233,25 @@ class BaselineCrawlerScript:
         return discovered
 
     def capture_url(self, script_id: int, url: str, **kwargs) -> dict:
+        _ = kwargs
+        return self._capture_request(script_id=script_id, url=url)
+
+    def _capture_request(self, *, script_id: int, url: str, request_spec=None) -> dict:
+        capture_kind = str(getattr(request_spec, "method", "get")).lower()
         db = SessionLocal()
         try:
             ctx = ScriptContext(db=db, script_id=script_id)
-            capture_result = self.fetch(url, db=db)
+            if request_spec is None:
+                capture_result = self.fetch(url, db=db)
+                save = self.save_data(ctx, url, capture_result)
+            else:
+                capture_result = self.fetch_request(request_spec, db=db)
+                save = self.save_data(
+                    ctx,
+                    url,
+                    capture_result,
+                    request_spec=request_spec,
+                )
             is_html = is_html_capture(capture_result)
             page_topic_score = None
             if is_html:
@@ -201,16 +259,13 @@ class BaselineCrawlerScript:
                     capture_result.html or capture_result.text_content or "",
                     self._load_topic_profile_or_none(db),
                 )
-            save = self.save_data(ctx, url, capture_result)
-            # Non-HTML responses only store bytes: no parsing, no link
-            # discovery, no topic scoring, no training.
             discovered = (
                 self.discover_urls(ctx, url, capture_result, page_topic_score=page_topic_score or 0)
                 if is_html
                 else []
             )
             ctx.record_trial(
-                capture_kind="get",
+                capture_kind=capture_kind,
                 capture_id=save.capture_id,
                 success=True,
                 self_validation_passed=bool(save.extra.get("self_validation_passed")),
@@ -220,6 +275,7 @@ class BaselineCrawlerScript:
                     "content_type": save.extra.get("artifact_content_type"),
                     "source_content_type": save.extra.get("source_content_type"),
                     "artifact_processor_script_id": save.extra.get("artifact_processor_script_id"),
+                    "request_body_id": save.request_body_id,
                     "discovered_count": len(discovered),
                 },
             )
@@ -231,12 +287,15 @@ class BaselineCrawlerScript:
                     apex_domain.success_count = (apex_domain.success_count or 0) + 1
             db.commit()
             result = {
-                "capture_kind": "get",
+                "capture_kind": capture_kind,
                 "capture_id": save.capture_id,
                 "artifact_id": save.artifact_id,
                 "discovered_count": len(discovered),
                 "content_type": capture_result.content_type,
             }
+            if capture_kind == "post":
+                result["request_body_id"] = save.request_body_id
+                result["response_artifact_id"] = save.artifact_id
             if page_topic_score is not None:
                 result["page_topic_score"] = page_topic_score
             escalation = capture_result.metadata.get("escalation") if isinstance(capture_result.metadata, dict) else None
@@ -245,14 +304,17 @@ class BaselineCrawlerScript:
             if save.record_view is not None:
                 result["record_view"] = save.record_view
                 result["_site_ai_assert_html"] = save.assert_html or ""
-                if isinstance(save.extra.get("codec_assert"), dict):
-                    result["_site_ai_codec_assert"] = save.extra["codec_assert"]
+            if save.saved_records is not None:
+                result["saved_records"] = save.saved_records
             if save.storage_kind != "capture_artifact":
                 result["_site_ai_storage_kind"] = save.storage_kind
                 result["_site_ai_assert_html"] = save.assert_html or ""
-                if isinstance(save.extra.get("codec_assert"), dict):
-                    result["_site_ai_codec_assert"] = save.extra["codec_assert"]
+            if isinstance(save.extra.get("codec_assert"), dict):
+                result["_site_ai_codec_assert"] = save.extra["codec_assert"]
             return result
+        except Exception:
+            db.rollback()
+            raise
         finally:
             db.close()
 
@@ -268,6 +330,25 @@ class BaselineCrawlerScript:
             if message is not None:
                 return self._wrap_shell(self._render_pre(message))
 
+            return self._render_view_from_context(context)
+        finally:
+            db.close()
+
+    def render_capture(self, capture_kind: str, capture_id: int) -> str:
+        normalized_kind = capture_kind.strip().lower()
+        if normalized_kind == "get":
+            return self.render_view(capture_id)
+
+        db = SessionLocal()
+        try:
+            context = build_render_context(
+                db,
+                capture_id,
+                capture_kind=normalized_kind,
+            )
+            message = render_context_message(context)
+            if message is not None:
+                return self._wrap_shell(self._render_pre(message))
             return self._render_view_from_context(context)
         finally:
             db.close()
@@ -411,11 +492,17 @@ class BaselineCrawlerScript:
         )
 
     def _source_page_topic_score(self, db, source_url: str) -> int:
-        source_url_id = self._url_id_for_original_url(db, source_url)
-        if source_url_id is None or db is None or not hasattr(db, "query"):
+        if db is None or not hasattr(db, "query"):
             return 0
         try:
-            url_row = db.query(Url).filter(Url.id == source_url_id).one_or_none()
+            url_row = (
+                db.query(Url)
+                .filter(
+                    Url.original_url == source_url,
+                    Url.is_deleted.is_(False),
+                )
+                .one_or_none()
+            )
         except Exception:
             return 0
         if url_row is None:
@@ -428,12 +515,13 @@ class BaselineCrawlerScript:
     def _url_id_for_original_url(self, db, url: str) -> int | None:
         if db is None or not hasattr(db, "query"):
             return None
+
+        from webarchiver.storage.shared import find_get_url_by_identity
+
         try:
-            url_row = (
-                db.query(Url)
-                .filter(Url.original_url == url, Url.is_deleted.is_(False))
-                .one_or_none()
-            )
+            url_row = find_get_url_by_identity(db, url)
+        except ValueError:
+            raise
         except Exception:
             return None
         if url_row is None:
@@ -544,6 +632,12 @@ def _capture_content_type_code(db, content_type: str | None) -> int | None:
     if hasattr(db, "query"):
         return content_type_codes.get_or_create(db, content_type or "application/octet-stream")
     return None
+
+
+def _capture_proxy_endpoint_id(capture_result) -> int | None:
+    metadata = getattr(capture_result, "metadata", None)
+    proxy_endpoint_id = metadata.get("proxy_endpoint_id") if isinstance(metadata, dict) else None
+    return proxy_endpoint_id if isinstance(proxy_endpoint_id, int) else None
 
 
 _ESCALATION_CAPTURE_STATUS = {

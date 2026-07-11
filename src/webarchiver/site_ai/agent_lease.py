@@ -48,15 +48,15 @@ class FolderRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     choice: Literal["existing", "new", "package", "apex"]
-    folder_id: int | None = None
+    script_id: int | None = None
     new_folder_name: str | None = None
     package_id: int | None = None
     apex_domain_id: int | None = None
 
     @model_validator(mode="after")
     def _check(self) -> "FolderRequest":
-        if self.choice == "existing" and not (isinstance(self.folder_id, int) and self.folder_id > 0):
-            raise ValueError("existing folder choice requires a positive folder_id")
+        if self.choice == "existing" and not (isinstance(self.script_id, int) and self.script_id >= 0):
+            raise ValueError("existing package choice requires a non-negative script_id")
         if self.choice == "new" and not (self.new_folder_name or "").strip():
             raise ValueError("new folder choice requires new_folder_name")
         if self.choice == "package" and not (isinstance(self.package_id, int) and self.package_id > 0):
@@ -71,7 +71,7 @@ class FinishArtifacts(BaseModel):
 
     model_config = ConfigDict(extra="forbid")
 
-    scripts: list[str] = Field(min_length=1)  # numbered .py files, primary (0.py) first
+    scripts: list[str] = Field(min_length=1)  # newly authored numbered .py files, primary candidate first
     codecs: list[str] = Field(min_length=1)   # same-number N.codec.html files, paired with scripts
     router: str  # router.py defining route_url(url) -> package-relative chosen <n>.py
     supersedes: dict[str, int] = Field(default_factory=dict)  # new N.py/stem/codec -> previous script_id
@@ -84,8 +84,8 @@ class FinishArtifacts(BaseModel):
             label = str(key or "").strip()
             if not label:
                 raise ValueError("supersedes keys must be script names, stems, or codec names")
-            if isinstance(script_id, bool) or int(script_id) <= 0:
-                raise ValueError("supersedes values must be positive script ids")
+            if isinstance(script_id, bool) or int(script_id) < 0:
+                raise ValueError("supersedes values must be non-negative script ids")
             out[label] = int(script_id)
         return out
 
@@ -130,6 +130,7 @@ class Lease:
     apex_hostname: str
     folder_key: str
     draft_root: str
+    target_script_id: int | None = None
     agent_provider: str = "codex"
     state: LeaseState = LeaseState.REQUESTED
     created_at: datetime = field(default_factory=lambda: datetime.now(UTC))

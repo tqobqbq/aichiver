@@ -13,7 +13,7 @@
 |---|---|---|
 | 单 URL capture 能保存证据并只用本地数据 replay | `archive-url`、artifact storage、GET/POST capture、charset-aware render、replay-capture 已接通；`tests/integration/test_capture_replay_search_smoke.py` 覆盖本机 capture → storage → replay → metadata search | replay QA 和 storage health 仍可继续扩展诊断 |
 | 归档面不承诺 WARC/WACZ 或正文搜索 | capture manifest、dependency/readiness、metadata-only search 已对齐 | replay QA 和 storage health 仍可继续扩展诊断 |
-| 无 governed selection 时使用稳定 baseline | requests baseline 默认路径、Playwright/POST 可通过脚本或治理路径使用 | 需要 JS 的站点仍应通过 route package/Playwright 治理路径显式接入 |
+| 无专用 governed selection 时使用稳定默认包 | `site_packages/0/router.py → 0.py` 同时支持 GET/POST；浏览器能力走 provider/orchestrator | 需要 JS 的站点仍应通过 provider 或专用 route package 显式接入 |
 
 ## 入口
 
@@ -39,8 +39,8 @@ make archive-url URL='http://zentan.web.fc2.com/menu.html' \
   "url": "http://zentan.web.fc2.com/menu.html",
   "capture_id": 11,
   "capture_kind": "get",
-  "script_id": 2,
-  "script_path": ".../scripts/domain/requests_baseline.py",
+  "script_id": 0,
+  "script_path": ".../scripts/site_packages/0/0.py",
   "result": {
     "artifact_id": 6,
     "capture_id": 11,
@@ -50,7 +50,7 @@ make archive-url URL='http://zentan.web.fc2.com/menu.html' \
 }
 ```
 
-随后 `.artifacts/zentan.html` 会保存 `render_view(capture_id)` 的输出（Shift_JIS
+随后 `.artifacts/zentan.html` 会保存 `render_capture(capture_kind, capture_id)` 的输出（Shift_JIS
 站点会被正确解码，参见 §charset detection）。
 
 ### 重新渲染已归档 capture
@@ -71,12 +71,12 @@ make replay-capture KIND=get ID=11 OUTPUT=.artifacts/zentan-replay.html
 ## 运行时路径
 
 ```
-ArchiveService.capture_url(db, url)        (application/archive_service.py:87)
-  └─ ScriptExecutionService.execute_url    (application/script_execution.py:101)
-     ├─ 1. apex 命中 route_packages → governed route + trial 流程
-     └─ 2. 无 governed selection → 已注册 scripts/domain/requests_baseline.py
-        └─ webarchiver.capture.requests_capture.fetch_url(url)
-           └─ httpx GET → CaptureResult{raw_bytes, status_code, headers, html?}
+ArchiveService.capture_url(db, url)        (application/archive_service.py:96)
+  └─ ScriptExecutionService.execute_url    (application/script_execution.py:71)
+     ├─ 1. apex 命中专用 route package → governed route + trial 流程
+     └─ 2. 无专用 selection → scripts/site_packages/0/router.py → 0.py
+        └─ SiteScript provider/orchestrator → method-aware transport
+           └─ httpx GET/POST → CaptureResult{raw_bytes, status_code, headers, html?}
         ↓
    BaselineCrawlerScript.capture_url
       ├─ 写 urls / apex_domains / full_domains
@@ -121,12 +121,10 @@ ArchiveService.capture_url(db, url)        (application/archive_service.py:87)
 
 ## 已知遗留 / 不在 G1 范围
 
-- 浏览器扩展提交路径（`web/extension/`）没有重新接通；G1 限于 CLI/HTTP 主链路。
-- POST 表单/认证抓取走 `domain/post_baseline.py`，G1 用的是 requests baseline。
-- Playwright 渲染路径（需要 JS 的页面）需 `playwright install chromium`，已经装
-  好；无治理选择的默认执行固定使用已注册 requests baseline。要切到 Playwright，
-  应通过 route package 治理路径让该 apex 选择 Playwright 脚本。
-- route package 治理路径仍按 `application/script_execution.py:101` 的逻辑工作，
+- 浏览器扩展提交路径（根目录 `extension/`，当前仅 human handoff）没有重新接通；G1 限于 CLI/HTTP 主链路。
+- 默认 `0.py` 同时支持 GET/POST；认证、captcha、Cloudflare 与浏览器升级位于 provider/orchestrator 边界。
+- Playwright 渲染路径（需要 JS 的页面）需 `playwright install chromium`；需要浏览器时应由 provider 或专用 route package 显式升级。
+- route package 治理路径仍按 `application/script_execution.py` 中 execute_url 的默认路由回退逻辑工作，
   G1 没有改动。
 
 ## 下一步

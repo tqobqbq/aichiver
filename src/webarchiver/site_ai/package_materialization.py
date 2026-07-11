@@ -31,7 +31,7 @@ from webarchiver.site_ai.package_io import (
 )
 from webarchiver.site_ai.package_lineage import artifact_stem, load_package_manifest
 from webarchiver.site_ai.package_paths import (
-    positive_apex_domain_id,
+    nonnegative_script_id,
     safe_apex_folder,
     site_package_dir,
     site_packages_root,
@@ -47,6 +47,7 @@ def materialize_site_package(
     db: Session,
     *,
     script_id: int,
+    target_script_id: int | None = None,
     scripts: list[str],
     codecs: list[str],
     router_path: str,
@@ -67,7 +68,10 @@ def materialize_site_package(
     if not codecs:
         raise SitePackageError("at least one authored codec is required")
 
-    package_dir = _materialization_dir(apex_domain_id, root=root)
+    resolved_target_script_id = nonnegative_script_id(
+        script_id if target_script_id is None else target_script_id
+    )
+    package_dir = _materialization_dir(resolved_target_script_id, root=root)
     ensure_package_dirs(package_dir)
     script_sources = _script_sources(scripts)
     codec_sources = authored_codec_sources(script_sources, codecs)
@@ -87,6 +91,7 @@ def materialize_site_package(
             codec_source=codec_sources[source_path.stem],
             apex_hostname=apex_hostname,
             round_trip_samples_by_codec=round_trip_samples_by_codec,
+            target_script_id=resolved_target_script_id,
             is_primary=index == 0,
         )
         codec_rel = codec_relative_for_script(source_path.name)
@@ -108,8 +113,8 @@ def materialize_site_package(
         )
         templates_by_stem[source_path.stem] = codec_template
 
-    _infer_crawler_supersedes(package_dir, apex_domain_id, crawler_manifest)
-    primary_script_id = int(route_scripts[0]["script_id"])
+    _infer_crawler_supersedes(package_dir, resolved_target_script_id, crawler_manifest)
+    new_crawler_script_id = int(route_scripts[0]["script_id"])
     write_text(package_dir / "router.py", Path(router_path).read_text(encoding="utf-8"))
     assert_numbered_bijection(package_dir)
     governance_template = _governance_template_for_materialize(crawler_manifest, templates_by_stem)
@@ -119,7 +124,7 @@ def materialize_site_package(
     manifest = SiteAiPackageManifest(
         apex_hostname=apex_hostname,
         apex_domain_id=apex_domain_id,
-        script_id=primary_script_id,
+        script_id=resolved_target_script_id,
         crawlers=crawler_manifest,
         status="staging",
         entrypoints={"router": "router.py"},
@@ -135,7 +140,7 @@ def materialize_site_package(
             db,
             apex_domain_id=apex_domain_id,
             apex_hostname=safe_apex_folder(apex_hostname),
-            script_id=primary_script_id,
+            script_id=resolved_target_script_id,
             package_dir=package_dir,
             manifest=manifest,
             template_meta=governance_template.meta,
@@ -143,10 +148,10 @@ def materialize_site_package(
         )
         db.flush()
     return {
-        "script_id": primary_script_id,
+        "script_id": new_crawler_script_id,
+        "target_script_id": resolved_target_script_id,
         "site_package_id": site_package.id if site_package is not None else None,
         "trial_run_id": trial_run.id if trial_run is not None else None,
-        "folder_id": apex_domain_id,
         "package_kind": "site_ai_apex_package",
         "apex_hostname": safe_apex_folder(apex_hostname),
         "folder_path": str(package_dir),
@@ -159,15 +164,15 @@ def materialize_site_package(
     }
 
 
-def _materialization_dir(apex_domain_id: int, *, root: Path | None) -> Path:
+def _materialization_dir(script_id: int, *, root: Path | None) -> Path:
     if root is not None:
         try:
             assert_no_symlinks(root, label="site package root")
-            package_dir = resolve_under(root, str(positive_apex_domain_id(apex_domain_id)), label="site package dir")
+            package_dir = resolve_under(root, str(nonnegative_script_id(script_id)), label="site package dir")
         except PathSafetyError as exc:
             raise SitePackageError(str(exc)) from exc
     else:
-        package_dir = site_package_dir(apex_domain_id).resolve(strict=False)
+        package_dir = site_package_dir(script_id).resolve(strict=False)
     try:
         assert_no_symlinks(package_dir, label="site package")
     except PathSafetyError as exc:
@@ -194,12 +199,18 @@ def _materialize_crawler(
     codec_source: Path,
     apex_hostname: str,
     round_trip_samples_by_codec: dict[str, list[dict | str]] | None,
+    target_script_id: int,
     is_primary: bool,
 ) -> tuple[CrawlerScript, Template]:
     try:
         dest = resolve_under(package_dir, source_path.name, label="package script")
     except PathSafetyError as exc:
         raise SitePackageError(str(exc)) from exc
+    _assert_append_only_name(
+        target_script_id=target_script_id,
+        relative_path=Path(source_path.name),
+        staged_path=dest,
+    )
     write_text(dest, source_path.read_text(encoding="utf-8"))
     row = primary_script if is_primary else _script_for_path(db, str(dest))
     if is_primary:
@@ -217,8 +228,27 @@ def _materialize_crawler(
     if not samples:
         raise SitePackageError(f"missing round-trip samples for {codec_rel}")
     validate_codec_round_trip_samples(codec_plan, samples, label=str(codec_rel))
-    write_text(package_dir / codec_rel, codec_html)
+    codec_dest = package_dir / codec_rel
+    _assert_append_only_name(
+        target_script_id=target_script_id,
+        relative_path=codec_rel,
+        staged_path=codec_dest,
+    )
+    write_text(codec_dest, codec_html)
     return row, codec_template
+
+
+def _assert_append_only_name(
+    *,
+    target_script_id: int,
+    relative_path: Path,
+    staged_path: Path,
+) -> None:
+    production_path = site_package_dir(target_script_id) / relative_path
+    if staged_path.exists() or production_path.exists():
+        raise SitePackageError(
+            f"numbered crawler artifact already exists; choose an unused number: {relative_path}"
+        )
 
 
 def _ensure_package_assets(package_dir: Path) -> None:
@@ -234,7 +264,7 @@ def _ensure_package_assets(package_dir: Path) -> None:
 
 def _infer_crawler_supersedes(
     package_dir: Path,
-    apex_domain_id: int,
+    target_script_id: int,
     crawlers: list[CrawlerArtifactManifest],
 ) -> None:
     if len(crawlers) != 1 or crawlers[0].supersedes is not None:
@@ -242,7 +272,7 @@ def _infer_crawler_supersedes(
     staging_root = staging_packages_root().resolve(strict=False)
     if not path_is_under(package_dir.resolve(strict=False), staging_root):
         return
-    manifest_path = site_package_dir(apex_domain_id) / "manifest.json"
+    manifest_path = site_package_dir(target_script_id) / "manifest.json"
     if not manifest_path.is_file():
         return
     production = load_package_manifest(manifest_path.parent)

@@ -14,7 +14,7 @@ annotated holes, followed by an inert JSON contract block:
 - `Template.parts` is an ordered list of literal HTML strings and `Hole` values.
 - Literal strings are fixed anchors. A literal `{{` in site content is escaped as `\{{`.
 - The same template renders records forward and extracts records backward from a page.
-- `assert_extract()` reports one of `ok`, `drift`, `extract_incomplete`, `route_mismatch`, or `unrouted`.
+- `assert_extract()` reports one of `ok`, `drift`, `extract_incomplete`, `route_mismatch`, or `unrouted`; oneof holes additionally report `no_form_matched` sub-drift and a root-level `no_form_anchor` route check.
 - Extraction is anchor-based over canonicalized HTML and returns residual quality metrics.
 
 ## Hole Markers
@@ -25,6 +25,7 @@ annotated holes, followed by an inert JSON contract block:
 | `{{{field}}}` | Rich HTML value |
 | `{{#each field}}...{{/each}}` | Repeated item template |
 | `{{#if field}}...{{/if}}` | Optional block |
+| `{{#oneof field}}{{#form name}}...{{/form}}...{{/oneof}}` | Mutually-exclusive sub-form variants for one hole; drift is reported per sub-form and the record carries `{"form": name, ...}` |
 | `{{@volatile:field}}` | Per-page volatile value |
 | `{{@default:field}}` | Render from contract defaults, not extracted |
 | `{{@opaque:field}}` | Assert boundary only, ignore subtree |

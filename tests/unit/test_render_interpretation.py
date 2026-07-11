@@ -5,7 +5,7 @@ from datetime import UTC, datetime
 from types import SimpleNamespace
 
 from scripts.system.baseline_script_base import BaselineCrawlerScript
-from webarchiver.db.models import ContentTypeCode, Artifact, GetCapture
+from webarchiver.db.models import ContentTypeCode, Artifact, GetCapture, PostCapture
 from webarchiver.replay.render_context import RenderContext, RenderContextArtifactMissing, RenderContextNotFound
 from webarchiver.replay.render_interpretation import build_render_context
 
@@ -36,9 +36,10 @@ class _FakeQuery:
 
 
 class _FakeSession:
-    def __init__(self, *, captures=(), artifacts=(), content_type_codes=()) -> None:
+    def __init__(self, *, captures=(), post_captures=(), artifacts=(), content_type_codes=()) -> None:
         self._rows_by_model = {
             GetCapture: _as_rows(captures),
+            PostCapture: _as_rows(post_captures),
             Artifact: _as_rows(artifacts),
             ContentTypeCode: _as_rows(content_type_codes),
         }
@@ -126,6 +127,26 @@ def _make_capture(
     )
 
 
+def _make_post_capture(
+    *,
+    capture_id: int = 12,
+    response_artifact_id: int | None = 56,
+    final_url: str | None = "https://example.com/api",
+    finished_at: datetime | None = None,
+    content_type_code: int | None = None,
+    is_deleted: bool = False,
+):
+    return SimpleNamespace(
+        id=capture_id,
+        response_artifact_id=response_artifact_id,
+        request_body_id=45,
+        final_url=final_url,
+        finished_at=finished_at,
+        content_type_code=content_type_code,
+        is_deleted=is_deleted,
+    )
+
+
 def _make_artifact(
     *,
     artifact_id: int = 34,
@@ -199,6 +220,42 @@ def test_render_context_fields_are_minimal_and_explicit() -> None:
     assert context.decode_ok is True
     assert context.is_html_like is True
     assert context.provenance_label == "render_view[get]"
+
+
+def test_build_post_render_context_reads_response_artifact_not_same_id_get(monkeypatch) -> None:
+    get_capture = _make_capture(capture_id=12, artifact_id=34)
+    post_capture = _make_post_capture(
+        capture_id=12,
+        response_artifact_id=56,
+        finished_at=datetime(2026, 4, 15, 12, 0, tzinfo=UTC),
+        content_type_code=81,
+    )
+    get_artifact = _make_artifact(artifact_id=34, storage_path="get-artifacts/get.html")
+    response_artifact = _make_artifact(artifact_id=56, storage_path="post-artifacts/response.html")
+    storage = _FakeArtifactStorage(
+        {
+            get_artifact.storage_path: b"<html><body>wrong GET</body></html>",
+            response_artifact.storage_path: b"<html><body>POST response</body></html>",
+        }
+    )
+    db_session = _FakeSession(
+        captures=[get_capture],
+        post_captures=[post_capture],
+        artifacts=[get_artifact, response_artifact],
+        content_type_codes=[_make_content_type_code(code_id=81, name="text/html")],
+    )
+    monkeypatch.setattr("webarchiver.replay.render_interpretation.build_artifact_storage", lambda: storage)
+
+    context = build_render_context(db_session, capture_id=12, capture_kind="post")
+
+    assert isinstance(context, RenderContext)
+    assert storage.requested_keys == [response_artifact.storage_path]
+    assert context.capture_kind == "post"
+    assert context.artifact_id == response_artifact.id
+    assert context.decoded_html_or_text == "<html><body>POST response</body></html>"
+    # POST request identity is independent from transport/session provenance.
+    assert context.session_reuse_flag is False
+    assert context.provenance_label == "render_view[post]"
 
 
 def test_build_render_context_reads_artifact_via_storage_and_prefers_persisted_content_type(monkeypatch) -> None:

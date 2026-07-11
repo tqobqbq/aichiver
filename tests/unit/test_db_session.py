@@ -1,3 +1,5 @@
+from pathlib import Path
+
 from webarchiver.db.session import TrialAwareSession, build_session_factory
 
 
@@ -13,4 +15,17 @@ def test_build_session_factory_uses_explicit_database_url() -> None:
             assert db.expire_on_commit is False
     finally:
         db.close()
+        engine.dispose()
+
+
+def test_build_session_factory_enables_sqlite_foreign_keys_on_every_connection(tmp_path: Path) -> None:
+    engine, _factory = build_session_factory(f"sqlite+pysqlite:///{tmp_path / 'foreign-keys.sqlite'}")
+    first = engine.connect()
+    second = engine.connect()
+    try:
+        assert first.exec_driver_sql("PRAGMA foreign_keys").scalar_one() == 1
+        assert second.exec_driver_sql("PRAGMA foreign_keys").scalar_one() == 1
+    finally:
+        second.close()
+        first.close()
         engine.dispose()

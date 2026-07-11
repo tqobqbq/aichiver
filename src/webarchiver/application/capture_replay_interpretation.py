@@ -5,9 +5,11 @@ from urllib.parse import urlsplit
 
 from sqlalchemy.orm import Session
 
-from webarchiver.db.models import GetCapture, PostCapture
+from webarchiver.db.models import GetCapture
+from webarchiver.http_content_type import content_type_media_type
 from webarchiver.replay.dependency_index import build_dependency_index
 from webarchiver.storage.factory import build_artifact_storage
+from webarchiver.storage.shared import persisted_url_identity
 
 
 def build_capture_replay_interpretation(db: Session, manifest: dict[str, object]) -> dict[str, object]:
@@ -72,17 +74,7 @@ def resolve_artifact_content_type(*, artifact: dict[str, object], capture: dict[
 
 
 def normalize_content_type_name(value: object) -> str | None:
-    if not isinstance(value, str):
-        return None
-    normalized = value.split(";", 1)[0].strip().lower()
-    return normalized or None
-
-
-def normalize_content_type_header(value: object) -> str | None:
-    if not isinstance(value, str):
-        return None
-    normalized = value.strip().lower()
-    return normalized or None
+    return content_type_media_type(value)
 
 
 def _dependency_qa(db: Session, dependency_indexes: list[dict[str, object]]) -> dict[str, object]:
@@ -108,7 +100,9 @@ def _dependency_qa(db: Session, dependency_indexes: list[dict[str, object]]) -> 
 
     archived_urls = _archived_final_urls(db) if dependencies else set()
     missing_dependencies = [
-        dependency for dependency in dependencies if dependency["resolved_url"] not in archived_urls
+        dependency
+        for dependency in dependencies
+        if _http_url_identity(dependency["resolved_url"]) not in archived_urls
     ]
     archived_dependency_count = len(dependencies) - len(missing_dependencies)
     return {
@@ -151,14 +145,22 @@ def _missing_dependencies_by_source(missing_dependencies: list[dict[str, object]
     ]
 
 
-def _archived_final_urls(db: Session) -> set[str]:
-    urls: set[str] = set()
-    for model in (GetCapture, PostCapture):
-        for row in db.query(model).filter(model.is_deleted.is_(False)).all():
-            final_url = getattr(row, "final_url", None)
-            if isinstance(final_url, str) and final_url:
-                urls.add(final_url)
-    return urls
+def _archived_final_urls(db: Session) -> set[tuple[str, str, str]]:
+    identities: set[tuple[str, str, str]] = set()
+    for row in db.query(GetCapture).filter(GetCapture.is_deleted.is_(False)).all():
+        identity = _http_url_identity(getattr(row, "final_url", None))
+        if identity is not None:
+            identities.add(identity)
+    return identities
+
+
+def _http_url_identity(value: object) -> tuple[str, str, str] | None:
+    if not isinstance(value, str):
+        return None
+    try:
+        return persisted_url_identity(value)
+    except ValueError:
+        return None
 
 
 def _content_type_from_storage_path(storage_path: str) -> str | None:

@@ -11,6 +11,7 @@ from webarchiver.site_ai.generation_inputs import (
     apex_for_generation_request,
     apex_id_from_capture_result,
     pending_site_ai_package as find_pending_site_ai_package,
+    production_site_ai_package as find_production_site_ai_package,
     is_trial_or_blocked_result,
 )
 from webarchiver.site_ai.generation_workflow import (
@@ -95,6 +96,7 @@ class SiteAiCrawlerGenerationService:
 
     def generation_signal(self, db: Session, apex: ApexDomain) -> ApexGenerationSignal:
         route_script_id = route_script_id_for_apex(apex)
+        production_site_ai_package = find_production_site_ai_package(db, apex_domain_id=apex.id)
         pending_site_ai_package = find_pending_site_ai_package(db, apex_domain_id=apex.id)
         success_count = int(apex.success_count or 0)
         failure_count = int(apex.failure_count or 0)
@@ -115,7 +117,7 @@ class SiteAiCrawlerGenerationService:
                 route_script_id=route_script_id,
             )
 
-        if route_script_id:
+        if production_site_ai_package is not None:
             return _signal(eligible=False, reason="already_routed", trigger=None)
         if pending_site_ai_package is not None:
             return _signal(eligible=False, reason=f"site_ai_package_{pending_site_ai_package.status}", trigger=None)

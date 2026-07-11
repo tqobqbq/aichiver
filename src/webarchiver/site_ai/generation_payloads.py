@@ -7,8 +7,8 @@ from webarchiver.site_ai.errors import SitePackageError
 from webarchiver.site_ai.package_paths import site_package_dir
 
 
-def refusal_package_dir(apex_domain_id: int) -> Path:
-    path = site_package_dir(apex_domain_id)
+def refusal_package_dir(script_id: int) -> Path:
+    path = site_package_dir(script_id)
     (path / "reviews").mkdir(parents=True, exist_ok=True)
     return path
 
@@ -53,12 +53,12 @@ def crawler_supersedes(authored: dict[str, object]) -> dict[str, int]:
         if not label:
             raise SitePackageError("crawler supersedes keys must be non-empty script names, stems, or codec names")
         if isinstance(value, bool):
-            raise SitePackageError("crawler supersedes values must be positive script ids")
+            raise SitePackageError("crawler supersedes values must be non-negative script ids")
         try:
             script_id = int(value)
         except (TypeError, ValueError) as exc:
-            raise SitePackageError("crawler supersedes values must be positive script ids") from exc
-        if script_id <= 0:
-            raise SitePackageError("crawler supersedes values must be positive script ids")
+            raise SitePackageError("crawler supersedes values must be non-negative script ids") from exc
+        if script_id < 0:
+            raise SitePackageError("crawler supersedes values must be non-negative script ids")
         out[label] = script_id
     return out

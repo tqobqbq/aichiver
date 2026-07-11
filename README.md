@@ -9,7 +9,7 @@ WebArchiver 的目标不是做一个通用抓取脚本集合，而是做一个�
 - 以 PostgreSQL 作为系统记录源
 - 由 AI 生成脚本或受治理路由包决定唯一主 payload；数据库只保存 `payload_storage_key`、hash、size、类型和最小调度/评分元数据
 - 以动态脚本或路由包承载领域特化抓取逻辑
-- 以 `render_view(capture_id)` 作为唯一渲染面
+- 以 `render_capture(capture_kind, capture_id)` 作为唯一、无歧义的 capture 回放面；`render_view(capture_id)` 仅保留为 GET 兼容 hook
 - 以 AI 分析和生成脚本作为增量能力，而不是旁路工具
 
 ## 当前仓库状态
@@ -74,11 +74,10 @@ discovered URLs by topic relevance. Operators can review uncertain pages through
 2. `docs/architecture.md`
 3. `docs/persistence-principles.md`
 4. `docs/repository-structure.md`
-5. `docs/implementation-plan.md`
-6. `docs/2026-05-28-three-mainline-simplification-log.md`
-7. `docs/current-state-and-architecture-debt.md`
-8. `docs/productization-readiness.md`
-9. `docs/security.md`、`docs/rollout.md`、`docs/script-authoring.md`、`docs/setup-local.md`
+5. `docs/2026-05-28-three-mainline-simplification-log.md`
+6. `docs/current-state-and-architecture-debt.md`
+7. `docs/productization-readiness.md`
+8. `docs/security.md`、`docs/rollout.md`、`docs/script-authoring.md`、`docs/setup-local.md`
 
 ## 文档判定规则
 
@@ -93,7 +92,6 @@ discovered URLs by topic relevance. Operators can review uncertain pages through
 2. `docs/architecture.md`
 3. `docs/persistence-principles.md`
 4. `docs/repository-structure.md`
-5. `docs/implementation-plan.md`
 
 ## 代码结构摘要
 
@@ -133,6 +131,6 @@ discovered URLs by topic relevance. Operators can review uncertain pages through
 ## 现阶段最重要的事实
 
 - 已挂载 API 以 `src/webarchiver/api/app.py` 为准，不以“文件存在”作为接口存在的判断。
-- 受治理的 route package 是域名专用执行主路径；无治理选择时直接使用已注册的 `domain/requests_baseline.py`。顶层 `scripts/router.py` 已删除。
+- apex 的 `route_script_id` 选择受治理 route package；默认值 `0` 执行已注册的 `scripts/site_packages/0/router.py → 0.py`。`0` 是合法、可修改的 `script_id`，不会回退到 `domain/requests_baseline.py`；顶层 `scripts/router.py` 已删除。
 - `db/models.py` 当前并未映射初始迁移中的身份与工作区表（这些表已决策移除）。
 - `script_routes` 相关表与 runtime 已退休，主文档不再把它视为未来默认路由真相。

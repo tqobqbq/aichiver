@@ -119,7 +119,6 @@ def script_execution_payload(
         "profile": RUN_NEXT_PROFILE,
         "source": RUN_NEXT_SOURCE,
         "status": status,
-        "capture_id": result.capture_id,
         "capture_kind": result.capture_kind,
         "script_id": result.script_id,
         "script_path": result.script_path,
@@ -127,6 +126,10 @@ def script_execution_payload(
         "runtime_frontier_queue": queue_report,
         "limitations": list(RUN_NEXT_LIMITATIONS),
     }
+    if result.is_trial:
+        payload["trial_capture_id"] = result.capture_id
+    else:
+        payload["capture_id"] = result.capture_id
     if result.trial_run_id is not None:
         payload["trial_run_id"] = result.trial_run_id
     payload.update(frontier_capture_result_evidence.capture_result_evidence(result.result))

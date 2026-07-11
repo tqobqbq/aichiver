@@ -1,67 +1,48 @@
-# Browser Extension Design
+# Browser Extension: Current Reality and Future Plan
 
-## Goals
+## 当前现实（2026-07）
 
-The browser extension supports two primary flows:
-- single-page capture
-- time-window capture
+浏览器扩展目前**只承担 human handoff**：operator 用它轮询 `GET /api/handoff/next`，人工解开 Cloudflare/captcha/登录挑战后，把 cookies 回传给后端（`extension/README.md`、`api/routes_human_handoff.py`）。认证使用 `human_handoff_token`（`settings.py`）。
 
-It also acts as the preferred import path for authenticated session materials.
+代码状态端点是权威事实源，`api/routes_plugin.py` 明确报告：
 
-## Browser target
+- `stable_capabilities: ["human_handoff"]`
+- `browser_ingest_supported: false`
+- `offline_queue_supported: false`
 
-v1 targets Chromium-based browsers first:
-- Chrome
-- Edge
-- other Chromium-compatible browsers where practical
+数据库中没有 browser session / navigation-event 表，也没有 capture-ingest 或 session-import 端点。
 
-## Single-page capture
+安全边界见 `docs/security.md`（会话复用模型一节区分了已实现与远期部分）。
 
-The extension should collect:
-- URL
-- title
-- page HTML/DOM capture
-- visible links if available
-- optional screenshot metadata
+---
 
-This payload is sent to the backend and then handled by the routed crawler script.
+## 远期方案（未实现，非一期承诺）
 
-## Time-window capture
+以下为保留的产品方向，实现前不应被文档或集成方当作现有能力。
 
-The extension should record:
-- navigation events
-- active tab URL changes
-- periodic DOM captures for active pages
-- timestamps and session identifiers
+### Single-page capture（远期）
 
-The backend stores this in browser session tables and can promote important pages into normal script-driven captures.
+扩展收集 URL、title、页面 HTML/DOM capture、可见链接、可选截图元数据,payload 发送到后端并由 routed crawler script 处理。
 
-## Offline support
+### Time-window capture（远期）
 
-v1 requires local buffering when the browser is temporarily offline.
+扩展记录 navigation events、active tab URL 变化、周期性 DOM capture、时间戳与会话标识;后端存入 browser session 表,并可把重要页面晋升为常规脚本 capture。
 
-Expected behavior:
-- queue unsent events locally
-- replay them in order on reconnect
-- mark upload state to avoid duplicates
+### Offline buffering（远期）
 
-## Auth model
+浏览器暂时离线时本地排队未发送事件,重连后按序重放,并标记上传状态避免重复。
 
-The extension authenticates with a plugin token tied to:
-- plugin client instance
+### Session import（远期）
 
-## Session import
+认证抓取的会话材料导入通道:
 
-For authenticated crawling, the extension is the preferred import path for session materials.
+- 只采集最小必要浏览器状态
+- operator 显式控制允许的域名/子域名（白名单）
+- 加密上传会话材料
+- 支持吊销与过期
 
-Requirements:
-- capture the minimal necessary browser state
-- let the operator explicitly control allowed domains/subdomains
-- upload encrypted session material to the backend
-- support revocation and expiry
+安全边界:allowlist 外禁止会话复用;导入与复用全程审计;敏感数据与普通抓取状态分离。
 
-## Security boundaries
+### 目标浏览器（远期）
 
-- no session reuse outside operator-approved allowlists
-- all imports and reuses are audited
-- sensitive data is treated separately from ordinary crawl state
+v1 优先 Chromium 系（Chrome、Edge 及其他兼容浏览器）。

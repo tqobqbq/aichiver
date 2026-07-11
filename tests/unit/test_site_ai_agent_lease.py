@@ -58,11 +58,16 @@ def test_control_envelope_requires_payload_for_action() -> None:
     assert ok.action == "finish"
 
 
-def test_finish_artifacts_accepts_positive_supersedes_mapping() -> None:
-    artifacts = FinishArtifacts(scripts=["1.py"], codecs=["1.codec.html"], router="router.py", supersedes={"1.py": 42})
-    assert artifacts.supersedes == {"1.py": 42}
+def test_finish_artifacts_accepts_non_negative_supersedes_mapping() -> None:
+    artifacts = FinishArtifacts(
+        scripts=["1.py"],
+        codecs=["1.codec.html"],
+        router="router.py",
+        supersedes={"1.py": 0},
+    )
+    assert artifacts.supersedes == {"1.py": 0}
     with pytest.raises(ValidationError):
-        FinishArtifacts(scripts=["1.py"], codecs=["1.codec.html"], router="router.py", supersedes={"1.py": 0})
+        FinishArtifacts(scripts=["1.py"], codecs=["1.codec.html"], router="router.py", supersedes={"1.py": -1})
 
 
 def test_folder_request_validates_choice_payload() -> None:
@@ -74,7 +79,7 @@ def test_folder_request_validates_choice_payload() -> None:
         FolderRequest(choice="package")
     with pytest.raises(ValidationError):
         FolderRequest(choice="apex")
-    assert FolderRequest(choice="existing", folder_id=5).folder_id == 5
+    assert FolderRequest(choice="existing", script_id=5).script_id == 5
     assert FolderRequest(choice="package", package_id=7).package_id == 7
     assert FolderRequest(choice="apex", apex_domain_id=9).apex_domain_id == 9
 
@@ -167,7 +172,7 @@ class _FakeAgent:
 
 
 def _existing_validator(request: FolderRequest) -> ResolvedTarget:
-    return ResolvedTarget(folder_key=f"existing-{request.folder_id}", source_dir=None)
+    return ResolvedTarget(folder_key=f"existing-{request.script_id}", source_dir=None, target_script_id=request.script_id)
 
 
 def _supervisor(tmp_path, agent, validator) -> SiteAiAgentSupervisor:
@@ -186,7 +191,7 @@ def _supervisor(tmp_path, agent, validator) -> SiteAiAgentSupervisor:
 def test_supervisor_select_grant_write_finish_approve(tmp_path) -> None:
     agent = _FakeAgent(
         [
-            ControlEnvelope(phase="select", action="request_folder", reason="pick", folder=FolderRequest(choice="existing", folder_id=123)),
+            ControlEnvelope(phase="select", action="request_folder", reason="pick", folder=FolderRequest(choice="existing", script_id=123)),
             ControlEnvelope(phase="write", action="finish", reason="done", artifacts=_ARTIFACTS),
         ]
     )
@@ -257,7 +262,7 @@ def test_supervisor_grant_is_fail_closed(tmp_path) -> None:
 
     agent = _FakeAgent([])
     sup = _supervisor(tmp_path, agent, _reject)
-    envelope = ControlEnvelope(phase="select", action="request_folder", reason="x", folder=FolderRequest(choice="existing", folder_id=999))
+    envelope = ControlEnvelope(phase="select", action="request_folder", reason="x", folder=FolderRequest(choice="existing", script_id=999))
 
     with pytest.raises(TargetValidationError):
         sup.grant(envelope)
@@ -267,7 +272,7 @@ def test_supervisor_grant_is_fail_closed(tmp_path) -> None:
 
 def test_supervisor_discard_removes_draft(tmp_path) -> None:
     agent = _FakeAgent(
-        [ControlEnvelope(phase="select", action="request_folder", reason="pick", folder=FolderRequest(choice="existing", folder_id=5))]
+        [ControlEnvelope(phase="select", action="request_folder", reason="pick", folder=FolderRequest(choice="existing", script_id=5))]
     )
     sup = _supervisor(tmp_path, agent, _existing_validator)
     lease = sup.grant(sup.select(prompt="explore"))
@@ -280,13 +285,13 @@ def test_supervisor_discard_removes_draft(tmp_path) -> None:
 
 def test_supervisor_switch_revokes_old_and_grants_new(tmp_path) -> None:
     agent = _FakeAgent(
-        [ControlEnvelope(phase="select", action="request_folder", reason="pick", folder=FolderRequest(choice="existing", folder_id=1))]
+        [ControlEnvelope(phase="select", action="request_folder", reason="pick", folder=FolderRequest(choice="existing", script_id=1))]
     )
     sup = _supervisor(tmp_path, agent, _existing_validator)
     first = sup.grant(sup.select(prompt="explore"))
 
     switch_envelope = ControlEnvelope(
-        phase="write", action="request_switch", reason="wrong family", switch_target=FolderRequest(choice="existing", folder_id=2)
+        phase="write", action="request_switch", reason="wrong family", switch_target=FolderRequest(choice="existing", script_id=2)
     )
     second = sup.switch(switch_envelope)
 
@@ -298,7 +303,7 @@ def test_supervisor_switch_revokes_old_and_grants_new(tmp_path) -> None:
 def test_supervisor_finish_releases_folder_lock(tmp_path) -> None:
     agent = _FakeAgent(
         [
-            ControlEnvelope(phase="select", action="request_folder", reason="pick", folder=FolderRequest(choice="existing", folder_id=123)),
+            ControlEnvelope(phase="select", action="request_folder", reason="pick", folder=FolderRequest(choice="existing", script_id=123)),
             ControlEnvelope(phase="write", action="finish", reason="done", artifacts=_ARTIFACTS),
         ]
     )
@@ -315,7 +320,7 @@ def test_supervisor_finish_releases_folder_lock(tmp_path) -> None:
 
 def test_supervisor_switch_discards_old_draft_and_resets_session(tmp_path) -> None:
     agent = _FakeAgent(
-        [ControlEnvelope(phase="select", action="request_folder", reason="pick", folder=FolderRequest(choice="existing", folder_id=1))]
+        [ControlEnvelope(phase="select", action="request_folder", reason="pick", folder=FolderRequest(choice="existing", script_id=1))]
     )
     sup = _supervisor(tmp_path, agent, _existing_validator)
     first = sup.grant(sup.select(prompt="explore"))
@@ -324,7 +329,7 @@ def test_supervisor_switch_discards_old_draft_and_resets_session(tmp_path) -> No
 
     second = sup.switch(
         ControlEnvelope(
-            phase="write", action="request_switch", reason="x", switch_target=FolderRequest(choice="existing", folder_id=2)
+            phase="write", action="request_switch", reason="x", switch_target=FolderRequest(choice="existing", script_id=2)
         )
     )
 
@@ -338,7 +343,7 @@ def test_supervisor_switch_discards_old_draft_and_resets_session(tmp_path) -> No
 def test_drive_session_writes_timestamped_audit_and_run_outputs(tmp_path) -> None:
     agent = _FakeAgent(
         [
-            ControlEnvelope(phase="select", action="request_folder", reason="pick", folder=FolderRequest(choice="existing", folder_id=7)),
+            ControlEnvelope(phase="select", action="request_folder", reason="pick", folder=FolderRequest(choice="existing", script_id=7)),
             ControlEnvelope(phase="write", action="finish", reason="done", artifacts=_ARTIFACTS),
         ]
     )
@@ -390,8 +395,8 @@ def test_drive_session_finishes_after_grant(tmp_path) -> None:
 def test_drive_session_handles_one_switch_then_finish(tmp_path) -> None:
     agent = _FakeAgent(
         [
-            ControlEnvelope(phase="select", action="request_folder", reason="pick", folder=FolderRequest(choice="existing", folder_id=1)),
-            ControlEnvelope(phase="write", action="request_switch", reason="wrong family", switch_target=FolderRequest(choice="existing", folder_id=2)),
+            ControlEnvelope(phase="select", action="request_folder", reason="pick", folder=FolderRequest(choice="existing", script_id=1)),
+            ControlEnvelope(phase="write", action="request_switch", reason="wrong family", switch_target=FolderRequest(choice="existing", script_id=2)),
             ControlEnvelope(phase="write", action="finish", reason="done", artifacts=_ARTIFACTS),
         ]
     )
@@ -402,10 +407,10 @@ def test_drive_session_handles_one_switch_then_finish(tmp_path) -> None:
 
 
 def test_drive_session_enforces_max_switches(tmp_path) -> None:
-    switch = ControlEnvelope(phase="write", action="request_switch", reason="again", switch_target=FolderRequest(choice="existing", folder_id=2))
+    switch = ControlEnvelope(phase="write", action="request_switch", reason="again", switch_target=FolderRequest(choice="existing", script_id=2))
     agent = _FakeAgent(
         [
-            ControlEnvelope(phase="select", action="request_folder", reason="pick", folder=FolderRequest(choice="existing", folder_id=1)),
+            ControlEnvelope(phase="select", action="request_folder", reason="pick", folder=FolderRequest(choice="existing", script_id=1)),
             switch,
             switch,
         ]
@@ -425,10 +430,10 @@ def test_active_folder_locks_lists_locked_keys(tmp_path) -> None:
 
 def test_validator_rejects_folder_locked_by_another_run() -> None:
     validator = build_db_target_validator(
-        MagicMock(), apex_domain_id=1, script_root="/x", locked_folder_keys=frozenset({"existing-5"})
+        MagicMock(), apex_domain_id=1, script_root="/x", locked_folder_keys=frozenset({"script-5"})
     )
     with pytest.raises(TargetValidationError, match="locked by another run"):
-        validator(FolderRequest(choice="existing", folder_id=5))
+        validator(FolderRequest(choice="existing", script_id=5))
 
 
 def test_validator_quota_rejects_when_at_capacity() -> None:
@@ -441,14 +446,14 @@ def test_validator_quota_rejects_when_at_capacity() -> None:
 
 def test_drive_session_repicks_after_refused_folder(tmp_path) -> None:
     def validator(request: FolderRequest) -> ResolvedTarget:
-        if request.folder_id == 1:
+        if request.script_id == 1:
             raise TargetValidationError("folder 1 is not owned by this apex")
-        return ResolvedTarget(folder_key=f"existing-{request.folder_id}", source_dir=None)
+        return ResolvedTarget(folder_key=f"existing-{request.script_id}", source_dir=None, target_script_id=request.script_id)
 
     agent = _FakeAgent(
         [
-            ControlEnvelope(phase="select", action="request_folder", reason="first", folder=FolderRequest(choice="existing", folder_id=1)),
-            ControlEnvelope(phase="select", action="request_folder", reason="second", folder=FolderRequest(choice="existing", folder_id=2)),
+            ControlEnvelope(phase="select", action="request_folder", reason="first", folder=FolderRequest(choice="existing", script_id=1)),
+            ControlEnvelope(phase="select", action="request_folder", reason="second", folder=FolderRequest(choice="existing", script_id=2)),
             ControlEnvelope(phase="write", action="finish", reason="done", artifacts=_ARTIFACTS),
         ]
     )
@@ -468,7 +473,7 @@ def test_drive_session_fails_after_exhausting_repicks(tmp_path) -> None:
 
     agent = _FakeAgent(
         [
-            ControlEnvelope(phase="select", action="request_folder", reason=str(i), folder=FolderRequest(choice="existing", folder_id=i))
+            ControlEnvelope(phase="select", action="request_folder", reason=str(i), folder=FolderRequest(choice="existing", script_id=i))
             for i in (1, 2, 3)
         ]
     )
@@ -482,7 +487,7 @@ def test_drive_session_fails_after_exhausting_repicks(tmp_path) -> None:
 def test_select_gives_apex_and_mcp_and_write_carries_handoff(tmp_path) -> None:
     agent = _FakeAgent(
         [
-            ControlEnvelope(phase="select", action="request_folder", reason="pick", folder=FolderRequest(choice="existing", folder_id=5)),
+            ControlEnvelope(phase="select", action="request_folder", reason="pick", folder=FolderRequest(choice="existing", script_id=5)),
             ControlEnvelope(phase="write", action="finish", reason="done", artifacts=_ARTIFACTS),
         ]
     )

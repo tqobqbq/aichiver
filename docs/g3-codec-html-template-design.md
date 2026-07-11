@@ -2,8 +2,10 @@
 
 状态:设计规格 v4(2026-06-11,v3 经第二轮 5 路深审后修订)
 取代:`docs/g3-html-codec-contract-design.md`(提案,本文吸收其 opaque/assert-depth、JSON-path assert、extract_incomplete、编译缓存等机制并落到现有引擎);`docs/g3-template-wrapper-render-extraction-design.md` 的序列化格式部分(.hbs+sidecar 双文件方案废弃)
-不取代:`g3-template-tree-induction-spec.md` 与 wrapper 设计中的归纳算法部分(继续有效,按 §6 修订)
+归纳算法沿革:token-diff 归纳算法源自已删除的 induction-spec / wrapper 两代设计文档,现行算法以本文 §6 与 `template_tree/induce.py` 为准
 实现载体:**就地演进 `src/webarchiver/site_ai/template_tree/`,不新建 `html_codec/` 模块**
+
+> **2026-07 取代注**:本文 §3.5"启发式只提议 volatile 标注"与 §6-⑦"关系发现自动提议"已被 `docs/g3-multiform-derive-zero-drift-design.md` 计划 F(归纳去提议化)取代——归纳不再写任何 volatile/关系提议,volatile 与派生关系由 LLM 基于只读工具 `profile_codec_holes` / `scan_codec_relations` 自行决定;{{#oneof}}/{{#form}} 多形态语法亦于 2026-07-07 加入,规格见同文。其余章节仍为现行权威规格。
 
 > v4 修订(第二轮深审,3 blocker + 7 should-fix):①**深度索引原语**——R8 的"零结构单遍"对 opaque-skip / assert-depth=structure|self / scope 唯一性 / 嵌套迭代器是不可实现的(都是树概念),改用每页一次 O(n) 的深度/偏移索引(非 DOM、非逐记录重解析,§5.0),R8 诚实表述为"分词+深度索引一遍 + 锚点切分一遍"(§5.2);②**残差代数**——残差跨度必须不相交、由最粗区域独占;JSON 载体=单一残差区域、其洞 record-only(只提取不渲染)、载体内 volatile 仅断言无独立 delta(§4.2/§4.3);③**promote 强制不可变**——现行 promote 是 flat rglob 覆盖、无强制,改为拒绝覆盖已存在编号产物 + materialize 加双射门(N.py↔N.codec.html)+ manifest 记 supersedes 血缘(§1.4/§7.3);④补:跨字段相等断言原语(§3.3)、per-crawler 迁移(§9.1)、codec 保留/GC(§5.5)、规范形↔原文边界规则(§4.1)、删 §1.1 例子里的 url_patterns/page_required_selectors(§1.1)、若干 cite 订正。
 > v3 决策(owner):①codec 与 N.py 绑定,命名 `N.codec.html`,**与 N.py 同为不可变追加式**;②`<pre>` 加入不折叠空白保护集(§4.1)。
@@ -205,7 +207,7 @@ ok | drift | route_mismatch | extract_incomplete | unrouted | error
 
 `{{@opaque}}`/档 2/档 4 的渲染展开策略:`{{@default:name}}`(从配置 `defaults` 表取——可为字面或一段存在 codec 文件内的样本快照,是"不存 per-capture raw"的唯一例外,作用域限 codec 文件自身)、空、或样本默认快照。预览渲染(§7.2)用之;**这些区段不参与 capture 期残差与 round-trip 等式**(§4.2 掩码)。
 
-### 3.5 volatile 三态(D3,审查修订)
+### 3.5 volatile 三态(D3,审查修订;**提议机制已被 multiform 计划 F 取代**,见文首取代注)
 
 每页随机值(nonce/csrf/build id/时间戳)既非常量(不能 assert 值)也非数据(不值得存):标注 `{{@volatile:name}}`,**assert 存在 + 位置 + 形状**(`volatiles` 表:`type` = string|number,`charset`/`min_len`/`max_len` 或数值 range/digits)。值不 assert、默认不入 record。
 
@@ -320,7 +322,7 @@ match + assert_extract(plan, page, idx) ->   # 第二遍前向锚点切分:
 4. **迭代器判定加跨页证据**:单页连续 ≥3(现行)之外,增"单页连续 ≥2 且跨页计数不一致"路径(修"每页 1~2 项列表退化成 opt 洞、提取返回 None"的静默丢数据);LLM 可用 `data-wa--min-count` 手工指定;item 前导锚 hoist(§4.4);
 5. **volatile 只提议不删除**(§3.5);
 6. **JSON 不变/可变切分接回管线**:`embedded.align()`(现死代码,仅 `test_template_tree_wrapper.py:68` 调)在归纳期对载体 JSON 跑结构化切分,产"常量路径=断言、变化路径=带类型洞"(§4.3),自动探测解码链。**注意 `embedded.match`(`induce.py:295`)/`parse_named`/`flatten`(`extract.py:43-45`)是活代码,迁移中须继续工作**;
-7. **关系发现**(§3.3):洞间恒等/可派生关系自动提议;
+7. **关系发现**(§3.3):~~洞间恒等/可派生关系自动提议~~(已被计划 F 取代:改为只读工具 `scan_codec_relations`,LLM 决定);
 8. **whitespace 恒常性判定与 §4.1 对齐**:跨页文本比较在规范形上做(现行 strip-比较但记第一页原文,改为记规范形 + 残差);
 9. 归纳输出直接是 `codec.html`(`to_codec_html`),洞名带可读临时名待 LLM 改名/标注。
 

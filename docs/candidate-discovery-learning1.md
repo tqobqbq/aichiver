@@ -34,7 +34,7 @@ source page captured (仅 HTML 响应)
 - `candidate_discovery/hard_filters.py`：normalize、tracking/session 参数剔除、安全硬门与软惩罚、`is_asset_url` 后缀启发。
 - `candidate_discovery/frontier_gate.py`：domain status（banned/paused）admission。
 - `candidate_discovery/rule_scorer.py`：主题相关分 + 发现分 − 惩罚，`clamp_score` 收敛到 0-100。
-- `candidate_discovery/features.py`：固定维度 hashed sparse feature vector（`SparseFeatureVector = tuple[int, ...]`）。
+- `candidate_discovery/features.py`：固定维度 hashed sparse feature vector（`SparseFeatureVector` 类型定义在 `candidate_discovery/types.py`）。
 - `ai/online_model.py`：Hashed FTRL 单内存副本；`save`/`load` 走 WAFT 二进制单文件，超参不匹配即弃用重训。
 - `candidate_discovery/fast_feedback.py`：k=1 加权蓄水池选样 + 进程内 `FAST_LANE`。
 - `candidate_discovery/pending.py`：只存 fast-feedback 的 `x`，受 `max_pending_training_features`、`pending_training_per_domain`、`pending_training_ttl_seconds` 限制。

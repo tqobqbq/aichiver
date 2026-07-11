@@ -17,7 +17,7 @@ class RoutePackageManifestError(RuntimeError):
 class RoutePackageManifest:
     manifest_version: int
     package_kind: str
-    folder_id: int
+    script_id: int
     entrypoints: dict[str, str]
     capabilities: list[str]
     apex_domain_id: int | None = None
@@ -27,7 +27,7 @@ def ensure_default_manifest(
     package_dir: Path,
     *,
     apex_domain_id: int,
-    folder_id: int,
+    script_id: int,
 ) -> RoutePackageManifest:
     package_dir.mkdir(parents=True, exist_ok=True)
     manifest_path = package_dir / MANIFEST_FILENAME
@@ -36,7 +36,7 @@ def ensure_default_manifest(
             "manifest_version": 1,
             "package_kind": "route_package",
             "apex_domain_id": apex_domain_id,
-            "folder_id": folder_id,
+            "script_id": script_id,
             "entrypoints": {"router": "router.py"},
             "capabilities": ["route_url"],
         }
@@ -44,15 +44,15 @@ def ensure_default_manifest(
             json.dumps(payload, indent=2, sort_keys=True) + "\n",
             encoding="utf-8",
         )
-    return load_manifest(package_dir, expected_folder_id=folder_id)
+    return load_manifest(package_dir, expected_script_id=script_id)
 
 
-def load_manifest(package_dir: Path, *, expected_folder_id: int | None = None) -> RoutePackageManifest:
+def load_manifest(package_dir: Path, *, expected_script_id: int | None = None) -> RoutePackageManifest:
     manifest_path = package_dir / MANIFEST_FILENAME
-    folder_label = expected_folder_id if expected_folder_id is not None else package_dir.name
+    script_label = expected_script_id if expected_script_id is not None else package_dir.name
     if not manifest_path.exists():
         raise RoutePackageManifestError(
-            f"route package manifest does not exist: scripts/{folder_label}/{MANIFEST_FILENAME}"
+            f"route package manifest does not exist: scripts/site_packages/{script_label}/{MANIFEST_FILENAME}"
         )
 
     try:
@@ -63,8 +63,8 @@ def load_manifest(package_dir: Path, *, expected_folder_id: int | None = None) -
         raise RoutePackageManifestError("route package manifest must be a JSON object")
 
     manifest = _manifest_from_payload(payload)
-    if expected_folder_id is not None and manifest.folder_id != expected_folder_id:
-        raise RoutePackageManifestError("manifest folder_id does not match route package folder_id")
+    if expected_script_id is not None and manifest.script_id != expected_script_id:
+        raise RoutePackageManifestError("manifest script_id does not match route package script_id")
     if manifest.manifest_version != 1:
         raise RoutePackageManifestError("manifest_version must be 1")
     if manifest.package_kind != "route_package":
@@ -85,9 +85,9 @@ def _manifest_from_payload(payload: dict[str, Any]) -> RoutePackageManifest:
         raise RoutePackageManifestError("capabilities must be a list of strings")
     try:
         manifest_version = int(payload["manifest_version"])
-        folder_id = int(payload["folder_id"])
+        script_id = _non_negative_script_id(payload["script_id"])
     except (KeyError, TypeError, ValueError) as exc:
-        raise RoutePackageManifestError("manifest_version and folder_id are required integers") from exc
+        raise RoutePackageManifestError("manifest_version and script_id are required integers") from exc
 
     apex_domain_id = payload.get("apex_domain_id")
     if apex_domain_id is not None:
@@ -100,7 +100,16 @@ def _manifest_from_payload(payload: dict[str, Any]) -> RoutePackageManifest:
         manifest_version=manifest_version,
         package_kind=str(payload.get("package_kind", "")),
         apex_domain_id=apex_domain_id,
-        folder_id=folder_id,
+        script_id=script_id,
         entrypoints={str(key): str(value) for key, value in entrypoints.items()},
         capabilities=list(capabilities),
     )
+
+
+def _non_negative_script_id(value: object) -> int:
+    if isinstance(value, bool):
+        raise ValueError("script_id must be an integer")
+    script_id = int(value)
+    if script_id < 0:
+        raise ValueError("script_id must be non-negative")
+    return script_id

@@ -23,10 +23,9 @@
 2. `docs/requirements-and-framework.md`
 3. `docs/architecture.md`
 4. 本文
-5. `docs/implementation-plan.md`
-6. `docs/current-state-and-architecture-debt.md`
-7. 领域文档，例如 `docs/security.md`、`docs/rollout.md`、`docs/graph-boundary.md`、`docs/script-authoring.md`、`docs/script-runtime-capabilities.md`、`docs/setup-local.md`、`docs/g3-external-ai-crawler-research.md`、`docs/template-tree-codec-contract-reference.md`、`docs/worker-isolation-matrix.md`
-8. `docs/2026-05-28-three-mainline-simplification-log.md`（三主线简化决策与执行历史）
+5. `docs/current-state-and-architecture-debt.md`
+6. 领域文档，例如 `docs/security.md`、`docs/rollout.md`、`docs/graph-boundary.md`、`docs/script-authoring.md`、`docs/script-runtime-capabilities.md`、`docs/setup-local.md`、`docs/g3-external-ai-crawler-research.md`、`docs/template-tree-codec-contract-reference.md`、`docs/worker-isolation-matrix.md`
+7. `docs/2026-05-28-three-mainline-simplification-log.md`（三主线简化决策与执行历史）
 
 如果代码与前几项主文档冲突，优先视为实现债务。
 
@@ -61,17 +60,25 @@ WebArchiver 当前目标不是“把所有抓取逻辑收进平台”，而是�
 - `frontier_runtime_queue.py`
 - `frontier_run_payloads.py`
 - `frontier_run_state.py`
-- `frontier_attempt_audit.py`
+- `frontier_decision_audit.py`
 - `frontier_feedback.py`
+- `frontier_capture_result_evidence.py`
+- `frontier_content_signature.py`
+- `frontier_projection_policy.py`
+- `frontier_projection_summary.py`
+- `frontier_revisit_policy.py`
+- `frontier_run_policy_evidence.py`
 - `readiness.py`
+- `script_doctor.py`
+- `worker_preflight.py`
+- `config_validation.py`
+- `failure_payloads.py`
 - `artifact_storage_inventory.py`
 - `artifact_storage_health.py`
 - `artifact_storage_cleanup.py`
 - `artifact_storage_repair.py`
 - `storage_lifecycle.py`
 - `topic_active_learning.py`
-- `topic_frontier_learning.py`
-- `topic_frontier_learning_payloads.py`
 - `topic_learning.py`
 - `generated_benchmark_payloads.py`
 - `generated_benchmark_examples.py`
@@ -101,6 +108,8 @@ CLI 边界，只承载 parser、输出脱敏、gate/smoke 与通知 webhook 配�
 - `background.py` — background maintenance daemon CLI adapter
 - `output.py` — JSON 输出脱敏和 session close/commit/rollback helpers
 - `notifications.py` — webhook readiness/profile helpers
+- `operator_commands.py` — productization gate、storage audit 等 operator 命令实现
+- `workflow_commands.py` — `run-topic` 等三阶段工作流命令实现
 
 ### `src/webarchiver/db/`
 
@@ -110,7 +119,7 @@ CLI 边界，只承载 parser、输出脱敏、gate/smoke 与通知 webhook 配�
 - `models.py` — ORM 聚合入口，确保所有领域模型一次性注册进 `Base.metadata`
 - `model_codes.py` — codebook、crawler script 和 script trial 表
 - `model_captures.py` — artifact、GET/POST capture 和 replay URL key index 表
-- `model_frontier.py` — URL/domain、frontier attempt、topic review/scorer 表
+- `model_frontier.py` — URL/domain 与 topic review/scorer 表（frontier 状态列直接在 `urls` 上）
 - `model_site_ai.py` — apex、site-ai package/record、proxy/session/credential/handoff 表
 - `enums.py`、`codebooks.py`、`session.py`、`schema_status.py`、`bootstrap.py`
 
@@ -139,12 +148,12 @@ trial 包的 restricted subprocess runtime，负责：
 
 共享 crawl policy 原语，负责：
 
-- frontier heuristics
-- frontier strategy descriptors
-- domain identity helpers
-- retry / revisit policy helpers
-- URL identity helpers
-- recrawl helpers
+- `path_heuristics.py` — frontier path heuristics
+- `frontier_strategy.py` — frontier strategy descriptors
+- `domain_identity.py` — domain identity helpers
+- `url_identity.py` — URL identity helpers
+
+retry / revisit 投影策略位于 `application/frontier_revisit_policy.py`，不在本目录。
 
 平台共享调度属于这里，领域特有抓取策略仍属于 trusted package。
 
@@ -155,7 +164,9 @@ trial 包的 restricted subprocess runtime，负责：
 - `link_features.py` — 链接特征提取
 - `topic_profile.py` — topic profile config model / loader
 - `topic_terms.py` — topic term normalization / matching
-- `page_value.py` — 页面价值评估
+- `topic_link_scorer.py`、`topic_page_scorer.py` — 链接/页面主题评分
+- `topic_scorer_versions.py` — scorer 参数版本
+- `scale.py` — 0-100 分数钳制
 
 后续 frontier 增强时，这一目录的评分信号可能扩展为 frontier decision scorer。
 
@@ -178,10 +189,13 @@ Topic frontier 的候选发现、过滤、评分和在线学习接入热路径�
 
 跨主线复用的 LLM / ML 接口和模型边界：
 
-- `base.py`、`codex_config.py`、`providers/` — AI provider 协议、配置解析和具体 provider
-- `prompts.py`、`generated_spec.py`、`generated_policy.py` — LLM prompt / typed output schema / AI 生成能力策略
-- `domain_analysis.py`、`script_generator.py`、`site_structure.py` — AI 生成流程使用的输入分析和 provider 调用适配
+- `cli_runtime.py` — CLI agent 运行环境（fail-closed 的 sandbox provider / DSN / env 管控）
+- `prompts.py` — 保留的 production review prompt
+- `generated_policy.py` — AI 生成能力策略
+- `response_cache.py`、`errors.py` — provider 响应缓存与错误类型
 - `online_model.py` — 主线二候选发现使用的 Hashed logistic/FTRL expected-reward model
+
+历史 HTTP provider 栈（`base.py`、`codex_config.py`、`generated_spec.py`、`domain_analysis.py`、`script_generator.py`、`site_structure.py`、`providers/claude.py`）已随 CLI-agent 重构删除；生成一律走 `site_ai/agent_generation.py` 的 CLI agent loop。
 
 这里不写 apex 路由、脚本包物化、trial/staging、数据库注册等主线三生命周期逻辑；这些由 `site_ai` 承接。
 
@@ -222,6 +236,11 @@ HTTP 参数校验和数据库查询留在 `api/routes_replay.py`；可测试、�
 - `script_generation.py` — 生成脚本文件与注册 helper
 - `service.py`、`policy.py`、`routing.py` — apex 触发和路由，service 只保留轻量编排
 - `contracts.py`、`site_packages.py`、`generation_inputs.py`、`generation_payloads.py`、`generation_workflow.py`、`package_governance.py`、`review_governance.py`、`autonomy.py`、`package_paths.py`、`package_lineage.py`、`package_io.py`、`package_materialization.py`、`round_trip_samples.py`、`agent_run_config.py`、`package_promotion.py`、`package_crawlers.py`、`package_migration.py`、`trial_governance.py`、`codec_governance.py`、`codec_governance_meta.py`、`codec_governance_validation.py`、`codec_loader.py`、`codec_source_cache.py`、`historical_acceptance.py`、`execution.py`、`package_runtime.py`、`runtime_assertions.py`、`execution_assertions.py`、`tool_catalog.py`、`tool_queries_support.py`、`tool_queries_apex.py`、`tool_queries_sql.py`、`tool_codec.py`、`tools.py` — apex 包契约、薄 API 汇总、生成输入解析/生成 payload 原语、生成/重写闭环、生成拒绝与 package 级治理、review 与 autonomy 规则、路径/lineage/io/物化/历史样本分配/agent 运行边界/promote/crawler/migration 原语、trial package 查询/运行状态、codec governance 门面、codec meta 推导、codec 合约校验、codec 加载与热路径缓存、历史 record 重放验收、站点 AI 执行编排、渲染入口、运行时断言、执行期 codec/artifact 断言和 MCP 工具面
+
+- `agent_generation.py`、`agent_supervisor.py`、`agent_lease.py`、`agent_run.py`、`agent_targets.py`、`agent_db_role.py`、`agent_codex.py`、`agent_claude.py` — CLI agent 生成闭环：租约/控制信封、supervisor 状态机、仓库外运行边界、受限 DB 角色与 codex/claude 传输
+- `mcp_server.py`、`mcp_meta.py` — stdio MCP 服务器与工具元数据（只读证据 + codec 计算工具面）
+- `production_review.py`、`records.py`、`review_assets.py`、`governance.py`、`gitops.py`、`kadoa_gate.py`、`discovery.py`、`preflight.py`、`path_safety.py`、`script_identity.py`、`errors.py` — 上线后 finalize 审查、staging record 晋升、审查资产、治理门面、git 快照/对比、历史验收门、生成目标发现、预检、路径安全与脚本编号约束
+- `template_tree/` — codec.html 模板引擎（归纳/断言/抽取/渲染/派生）；规格见 `docs/g3-codec-html-template-design.md` 与速查 `docs/template-tree-codec-contract-reference.md`
 
 `site_ai` 可以调用 `src/webarchiver/ai/` 的 LLM/ML 接口，但 `ai` 不应反向依赖 `site_ai`。
 
@@ -286,7 +305,7 @@ HTTP 参数校验和数据库查询留在 `api/routes_replay.py`；可测试、�
 - `scripts/domain/`：基线和手写脚本
 - `scripts/generated/`：AI 生成脚本的本机输出目录（仓库只保留 `__init__.py`，生成的 `.py` 不入库）
 - `scripts/system/`：脚本共享基类和契约
-- `scripts/<folder_id>/`：本机生成/创建的受治理 route package 目录，包含轻量 `manifest.json` 与 `router.py`；仓库不再提交示例 folder-id package
+- `scripts/site_packages/<script_id>/`：本机生成/创建的受治理 route package 目录，包含轻量 `manifest.json` 与 `router.py`；仓库不再提交示例 package
 
 动态加载脚本应继续留在这里，而不是回迁到 `src/`。
 
@@ -349,19 +368,15 @@ HTTP 参数校验和数据库查询留在 `api/routes_replay.py`；可测试、�
 
 ## 当前结构短板
 
-### 1. 根级模块仍然偏平
+### 1. 根级模块边界需持续守住
 
-`application/` 已经是规范编排边界；根级 orchestration facade 已删除，剩余根级模块应继续按职责迁移或裁剪。
+根级 `src/webarchiver/*.py` 已收敛到 `settings.py`、`paths.py`、`http_content_type.py`、`request_replay.py`、`main.py`；这不再是债务，但新代码不应重新扩大该层，`application/` 是规范编排边界。
 
-### 2. 旧 router 流与 governed route package 流并存
+### 2. 路由真相已收敛，防止旧路径回流
 
-这是当前过渡期最主要的认知负担之一。新路由投资应优先放在 route package 控制面，而不是继续放大旧路径。
+DB-backed `script_routes`、顶层 router map 与 `/api/router` 均已删除；新路由投资只放在 route package 控制面（apex `route_script_id` + 默认包 `0`）。兼容层不再保留。
 
-### 3. 迁移层、ORM、主文档尚未完全对齐
-
-例如身份、工作区、令牌相关表在 Alembic 初始迁移中存在，但 ORM 主模型文件并未完整覆盖。
-
-### 4. API “存在文件”与“已挂载”仍需明确区分
+### 3. API “存在文件”与“已挂载”仍需明确区分
 
 例如：
 
@@ -371,9 +386,37 @@ HTTP 参数校验和数据库查询留在 `api/routes_replay.py`；可测试、�
 
 因此文档和实现计划都必须以 `api/app.py` 的 mounted surface 为准。
 
-### 5. 动态脚本契约仍然偏软
+### 4. 动态脚本契约仍然偏软
 
 route package 目录已有轻量 `manifest.json` 元数据契约，用于声明 `router.py` entrypoint 与 `route_url` capability。它还不是完整 reviewed route-rule 对象，常规 crawler script 的 hook 契约也仍然主要依赖名称约定。任何新 hook 或新能力都应同步更新文档、模板、runtime helper 和测试。
+
+## 非协商约束
+
+以下约束由既有实现计划沉淀而来，后续实现前必须遵守：
+
+### 文档优先级
+
+- 顶层主文档描述目标态和架构契约
+- `docs/current-state-and-architecture-debt.md` 描述现实偏差
+- 代码与主文档冲突时，默认记为实现债务
+
+### 编排边界
+
+- 新服务编排优先走 `src/webarchiver/application/`
+- API 层通过 `src/webarchiver/api/runtime.py` 共享组装
+- 不再新增新的根级 orchestration 模块
+
+### 治理边界
+
+- route package review / trial / activate / rollback 继续集中在 `route_packages/`
+- trial isolation 继续以 worker + restricted DB role 为主线
+- 不把 trial 包直接纳入 trusted 主进程路径
+
+### 脚本边界
+
+- 动态脚本继续留在 `scripts/`
+- 脚本运行契约经 `ScriptContext`、script base class、runtime helper 暴露
+- 新能力不能只改运行时，不改文档与模板
 
 ## 未来清理规则
 

@@ -14,7 +14,12 @@ from webarchiver.application.script_execution_types import (
     TrialExecutionError,
 )
 from webarchiver.capture.proxy_context import use_capture_proxy
-from webarchiver.db.bootstrap import create_tables, ensure_codebooks, ensure_seed_script_registration
+from webarchiver.db.bootstrap import (
+    create_tables,
+    ensure_codebooks,
+    ensure_default_route_script_registration,
+    ensure_seed_script_registration,
+)
 from webarchiver.db.models import Artifact, GetCapture, PostCapture
 from webarchiver.extract.readable_text import READABLE_TEXT_EXTRACTION_DESCRIPTOR, readability_signal
 from webarchiver.replay.urlkey_index import upsert_replay_urlkey_capture_index
@@ -60,6 +65,7 @@ class ArchiveService:
         create_tables_fn: Callable[[], None] = create_tables,
         ensure_codebooks_fn: Callable[[Session], None] = ensure_codebooks,
         ensure_seed_script_registration_fn: Callable[[Session, str], Any] = ensure_seed_script_registration,
+        ensure_default_route_script_registration_fn: Callable[[Session, str | Path], Any] = ensure_default_route_script_registration,
         site_ai_generation: SiteAiCrawlerGenerationService | None = None,
         site_ai_generation_policy: SiteAiGenerationPolicy = default_site_ai_generation_policy,
     ) -> None:
@@ -69,6 +75,7 @@ class ArchiveService:
         self._create_tables = create_tables_fn
         self._ensure_codebooks = ensure_codebooks_fn
         self._ensure_seed_script_registration = ensure_seed_script_registration_fn
+        self._ensure_default_route_script_registration = ensure_default_route_script_registration_fn
         self.site_ai_generation = site_ai_generation or SiteAiCrawlerGenerationService()
         self._site_ai_generation_policy = site_ai_generation_policy
 
@@ -76,20 +83,42 @@ class ArchiveService:
         self._create_tables()
         self._ensure_codebooks(db)
         scripts_root = Path(self._settings_provider().scripts_root)
+        self._ensure_default_route_script_registration(db, scripts_root)
         seed_paths = [
             str(scripts_root / "domain" / "example_com.py"),
-            str(scripts_root / "domain" / "requests_baseline.py"),
             str(scripts_root / "domain" / "playwright_baseline.py"),
             str(scripts_root / "domain" / "post_baseline.py"),
         ]
         for script_path in seed_paths:
             self._ensure_seed_script_registration(db, script_path)
-        return {"seed_script_count": len(seed_paths)}
+        return {"seed_script_count": len(seed_paths) + 1}
 
-    def capture_url(self, db: Session, url: str, *, proxy_url: str | None = None) -> dict[str, object]:
+    def capture_url(
+        self,
+        db: Session,
+        url: str,
+        *,
+        proxy_url: str | None = None,
+        request_method: str | None = None,
+        request_body: object | None = None,
+        request_content_type: str | None = None,
+        retry_safe: bool | None = None,
+        idempotency_key: str | None = None,
+    ) -> dict[str, object]:
         try:
             with use_capture_proxy(proxy_url):
-                result = self.script_execution.execute_url(db, url=url)
+                capture_extra: dict[str, object] = {}
+                if request_method is not None:
+                    capture_extra["request_method"] = request_method
+                if request_body is not None:
+                    capture_extra["request_body"] = request_body
+                if request_content_type is not None:
+                    capture_extra["request_content_type"] = request_content_type
+                if retry_safe is not None:
+                    capture_extra["retry_safe"] = retry_safe
+                if idempotency_key is not None:
+                    capture_extra["idempotency_key"] = idempotency_key
+                result = self.script_execution.execute_url(db, url=url, **capture_extra)
         except TrialExecutionError as exc:
             return failure_payload(
                 status="trial_failed",

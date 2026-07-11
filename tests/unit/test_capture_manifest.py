@@ -149,6 +149,7 @@ def _create_revisit_profile_sqlite_tables(connection) -> None:
                 script_id INTEGER,
                 artifact_id INTEGER,
                 artifact_processor_script_id INTEGER NOT NULL DEFAULT 0,
+                proxy_endpoint_id INTEGER,
                 trigger_type VARCHAR(32),
                 status VARCHAR(32),
                 http_status INTEGER,
@@ -167,17 +168,28 @@ def _create_revisit_profile_sqlite_tables(connection) -> None:
     connection.execute(
         text(
             """
+            CREATE TABLE request_bodies (
+                id INTEGER PRIMARY KEY,
+                artifact_id INTEGER NOT NULL,
+                request_content_type_code INTEGER NOT NULL
+            )
+            """
+        )
+    )
+    connection.execute(
+        text(
+            """
             CREATE TABLE post_captures (
                 id INTEGER PRIMARY KEY,
                 url_id INTEGER,
                 script_id INTEGER,
-                request_artifact_id INTEGER,
+                request_body_id INTEGER NOT NULL,
                 response_artifact_id INTEGER,
                 artifact_processor_script_id INTEGER NOT NULL DEFAULT 0,
+                proxy_endpoint_id INTEGER,
                 trigger_type VARCHAR(32),
                 status VARCHAR(32),
                 http_status INTEGER,
-                request_content_type_code INTEGER,
                 content_type_code INTEGER,
                 final_url TEXT,
                 started_at DATETIME,
@@ -513,7 +525,7 @@ def test_build_capture_manifest_returns_get_capture_evidence() -> None:
             "status": "completed",
             "http_status": 200,
             "content_type_code": 12,
-            "content_type": "text/html; charset=utf-8",
+            "content_type": "text/html; charset=\"utf-8\"",
             "started_at": None,
             "finished_at": "2026-05-11T09:30:00+00:00",
             "used_session_reuse": False,
@@ -962,7 +974,7 @@ def test_build_capture_manifest_returns_post_request_and_response_artifacts() ->
         id=8,
         url_id=5,
         script_id=4,
-        request_artifact_id=11,
+        request_body_id=21,
         response_artifact_id=12,
         trigger_type=SimpleNamespace(value="manual"),
         status=SimpleNamespace(value="completed"),
@@ -974,6 +986,11 @@ def test_build_capture_manifest_returns_post_request_and_response_artifacts() ->
         is_deleted=False,
     )
     url = SimpleNamespace(id=5, original_url="https://example.com/form")
+    request_body = SimpleNamespace(
+        id=21,
+        artifact_id=11,
+        request_content_type_code=14,
+    )
     request_artifact = SimpleNamespace(
         id=11,
         storage_path="post-artifacts/request.json",
@@ -990,21 +1007,29 @@ def test_build_capture_manifest_returns_post_request_and_response_artifacts() ->
         content_type_code=13,
         is_deleted=False,
     )
-    content_type = SimpleNamespace(id=13, name="text/html")
+    response_content_type = SimpleNamespace(id=13, name="text/html")
+    request_content_type = SimpleNamespace(
+        id=14,
+        name='multipart/form-data; boundary="AaB03X"',
+    )
     db = MagicMock()
     db.query.side_effect = [
         _query_returning(capture),
         _query_returning(url),
+        _query_returning(request_body),
         _query_returning(request_artifact),
         _query_returning(response_artifact),
-        _query_returning(None),
-        _query_returning(content_type),
-        _query_returning(None),
+        _query_returning(response_content_type),
+        _query_returning(request_content_type),
     ]
 
     result = build_capture_manifest(db, capture_kind="post", capture_id=8)
 
-    assert result["capture"]["used_session_reuse"] is True
+    # A persisted POST body does not prove that cookies or a browser session were reused.
+    assert result["capture"]["used_session_reuse"] is False
+    assert result["capture"]["request_body_id"] == 21
+    assert result["capture"]["request_content_type_code"] == 14
+    assert result["capture"]["request_content_type"] == 'multipart/form-data; boundary="AaB03X"'
     assert result["artifacts"] == [
         {
             "role": "request",
