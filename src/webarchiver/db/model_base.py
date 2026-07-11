@@ -2,7 +2,7 @@ from __future__ import annotations
 
 from datetime import datetime
 
-from sqlalchemy import Boolean, DateTime, JSON, func
+from sqlalchemy import BigInteger, Boolean, DateTime, Integer, JSON, func
 from sqlalchemy.dialects.postgresql import JSONB as PostgreSQLJSONB
 from sqlalchemy.orm import DeclarativeBase, Mapped, Session, mapped_column
 
@@ -16,6 +16,10 @@ class TrialAwareSession(Session):
 
 
 JSONB = JSON().with_variant(PostgreSQLJSONB(), "postgresql")
+
+# All ids are 64-bit: the archive targets 10^9 urls / 10^11 captures, far past
+# int4. SQLite needs the Integer variant so autoincrement rowid aliasing works.
+BigIntPk = BigInteger().with_variant(Integer(), "sqlite")
 
 
 class TimestampMixin:

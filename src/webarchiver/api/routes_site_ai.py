@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 from fastapi import APIRouter, Depends
-from fastapi.responses import HTMLResponse
+from fastapi.responses import HTMLResponse, Response
 from sqlalchemy.orm import Session
 
 from webarchiver.api.deps import db_session
@@ -229,6 +229,21 @@ def render_site_ai_url(url: str, db: Session = Depends(db_session)) -> dict[str,
 @router.get("/render/html", response_class=HTMLResponse)
 def render_site_ai_url_html(url: str, db: Session = Depends(db_session)) -> str:
     return str(render_site_ai_url(url, db=db)["html"])
+
+
+@router.get("/render/resource")
+def render_routed_resource(url: str, db: Session = Depends(db_session)) -> Response:
+    normalized_url = _required_url(url)
+    try:
+        result = service.render_routed_resource(db, url=normalized_url)
+    except ScriptNotFoundError as exc:
+        _raise_not_found("site_ai_route_not_found", exc)
+    return Response(
+        content=result.body,
+        status_code=result.status_code,
+        media_type=result.content_type,
+        headers=dict(result.headers),
+    )
 
 
 def _required_url(value: object) -> str:

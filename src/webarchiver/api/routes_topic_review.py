@@ -4,7 +4,8 @@ from fastapi import APIRouter, Depends, HTTPException
 from sqlalchemy.orm import Session
 
 from webarchiver.api.deps import db_session
-from webarchiver.api.runtime import topic_learning_service, topic_review_service
+from webarchiver.api.runtime import topic_review_service
+from webarchiver.application import topic_active_learning
 from webarchiver.db.enums import TopicPageLabel, TopicTermStatus
 
 router = APIRouter(prefix="/api/topic-review", tags=["topic-review"])
@@ -15,14 +16,6 @@ def _required_int(value: object, *, field_name: str) -> int:
         return int(value)
     except (TypeError, ValueError) as exc:
         raise HTTPException(status_code=400, detail=f"{field_name} must be an integer") from exc
-
-
-def _optional_bool(value: object, *, field_name: str, default: bool) -> bool:
-    if value is None:
-        return default
-    if isinstance(value, bool):
-        return value
-    raise HTTPException(status_code=400, detail=f"{field_name} must be a boolean")
 
 
 @router.get("/queue")
@@ -110,35 +103,7 @@ def snapshot_training_examples(
 ) -> dict[str, object]:
     body = payload or {}
     limit = _required_int(body.get("limit", 100), field_name="limit")
-    raw_scorer_version = body.get("scorer_version")
-    scorer_version = str(raw_scorer_version).strip() if raw_scorer_version is not None else None
-    return topic_review_service.create_training_dataset_snapshot(
-        db,
-        limit=limit,
-        scorer_version=scorer_version,
-    )
-
-
-@router.post("/scorer-versions/train")
-def train_scorer_version(
-    payload: dict[str, object] | None = None,
-    db: Session = Depends(db_session),
-) -> dict[str, object]:
-    body = payload or {}
-    limit = _required_int(body.get("limit", 100), field_name="limit")
-    raw_base_scorer_version = body.get("base_scorer_version")
-    base_scorer_version = str(raw_base_scorer_version).strip() if raw_base_scorer_version is not None else None
-    return topic_learning_service.train_scorer_version(
-        db,
-        limit=limit,
-        auto_activate=_optional_bool(body.get("auto_activate"), field_name="auto_activate", default=True),
-        base_scorer_version=base_scorer_version,
-    )
-
-
-@router.get("/scorer-versions")
-def scorer_versions(limit: int = 50, db: Session = Depends(db_session)) -> dict[str, object]:
-    return {"items": topic_learning_service.list_scorer_versions(db, limit=limit)}
+    return topic_review_service.create_training_dataset_snapshot(db, limit=limit)
 
 
 @router.get("/active-learning-candidates")
@@ -148,28 +113,10 @@ def active_learning_candidates(
     db: Session = Depends(db_session),
 ) -> dict[str, object]:
     try:
-        return topic_learning_service.select_topic_active_learning_candidates(
+        return topic_active_learning.select_candidates(
             db,
             limit=limit,
             candidate_pool_limit=candidate_pool_limit,
         )
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
-
-
-@router.post("/scorer-versions/{scorer_version_id}/activate")
-def activate_scorer_version(
-    scorer_version_id: int,
-    payload: dict[str, object] | None = None,
-    db: Session = Depends(db_session),
-) -> dict[str, object]:
-    body = payload or {}
-    reviewer = str(body.get("reviewer")).strip() or None if body.get("reviewer") is not None else None
-    row = topic_learning_service.activate_scorer_version(
-        db,
-        scorer_version_id=scorer_version_id,
-        reviewer=reviewer,
-    )
-    if row is None:
-        raise HTTPException(status_code=404, detail="scorer version not found")
-    return row

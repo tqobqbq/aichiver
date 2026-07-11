@@ -66,7 +66,6 @@ def test_app_routes_expose_current_frontier_surface() -> None:
     assert "/api/frontier/runtime-queue" in paths
     assert "/api/frontier/run-next" in paths
     assert "/api/frontier/seen-filter-key" in paths
-    assert "/api/frontier/next-decision" in paths
     assert "/api/frontier/{frontier_id}/suppress" in paths
 
 

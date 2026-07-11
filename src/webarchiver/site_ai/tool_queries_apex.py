@@ -2,7 +2,7 @@ from __future__ import annotations
 
 from typing import Any
 
-from webarchiver.db.models import Artifact, ContentTypeCode, FullDomain, GetCapture, Url
+from webarchiver.db.models import Artifact, ContentTypeCode, FullDomain, GetCapture, GetUrl
 from webarchiver.replay.render_interpretation import _decode_with_charset_detection
 from webarchiver.site_ai.review_assets import read_global_assets, read_package_assets
 from webarchiver.site_ai.tool_queries_support import _bounded_int, _required_int
@@ -12,18 +12,18 @@ def _query_apex_urls(context: Any, arguments: dict[str, object]) -> dict[str, ob
     limit = _bounded_int(arguments.get("limit"), default=25, minimum=1, maximum=100)
     offset = _bounded_int(arguments.get("offset"), default=0, maximum=100_000)
     rows = (
-        context.db.query(Url)
-        .join(FullDomain, FullDomain.id == Url.full_domain_id)
-        .filter(FullDomain.apex_domain_id == context.apex_domain_id, Url.is_deleted.is_(False))
-        .order_by(Url.id.asc())
+        context.db.query(GetUrl)
+        .join(FullDomain, FullDomain.id == GetUrl.full_domain_id)
+        .filter(FullDomain.apex_domain_id == context.apex_domain_id, GetUrl.is_deleted.is_(False))
+        .order_by(GetUrl.id.asc())
         .offset(offset)
         .limit(limit)
         .all()
     )
     total = (
-        context.db.query(Url)
-        .join(FullDomain, FullDomain.id == Url.full_domain_id)
-        .filter(FullDomain.apex_domain_id == context.apex_domain_id, Url.is_deleted.is_(False))
+        context.db.query(GetUrl)
+        .join(FullDomain, FullDomain.id == GetUrl.full_domain_id)
+        .filter(FullDomain.apex_domain_id == context.apex_domain_id, GetUrl.is_deleted.is_(False))
         .count()
     )
     return {
@@ -47,22 +47,22 @@ def _query_apex_urls(context: Any, arguments: dict[str, object]) -> dict[str, ob
 
 def _count_apex_evidence(context: Any) -> dict[str, object]:
     url_count = (
-        context.db.query(Url)
-        .join(FullDomain, FullDomain.id == Url.full_domain_id)
-        .filter(FullDomain.apex_domain_id == context.apex_domain_id, Url.is_deleted.is_(False))
+        context.db.query(GetUrl)
+        .join(FullDomain, FullDomain.id == GetUrl.full_domain_id)
+        .filter(FullDomain.apex_domain_id == context.apex_domain_id, GetUrl.is_deleted.is_(False))
         .count()
     )
     capture_count = (
         context.db.query(GetCapture)
-        .join(Url, Url.id == GetCapture.url_id)
-        .join(FullDomain, FullDomain.id == Url.full_domain_id)
+        .join(GetUrl, GetUrl.id == GetCapture.url_id)
+        .join(FullDomain, FullDomain.id == GetUrl.full_domain_id)
         .filter(FullDomain.apex_domain_id == context.apex_domain_id, GetCapture.is_deleted.is_(False))
         .count()
     )
     successful_capture_count = (
         context.db.query(GetCapture)
-        .join(Url, Url.id == GetCapture.url_id)
-        .join(FullDomain, FullDomain.id == Url.full_domain_id)
+        .join(GetUrl, GetUrl.id == GetCapture.url_id)
+        .join(FullDomain, FullDomain.id == GetUrl.full_domain_id)
         .filter(
             FullDomain.apex_domain_id == context.apex_domain_id,
             GetCapture.is_deleted.is_(False),
@@ -84,9 +84,9 @@ def _query_captures(context: Any, arguments: dict[str, object]) -> dict[str, obj
     limit = _bounded_int(arguments.get("limit"), default=10, minimum=1, maximum=50)
     offset = _bounded_int(arguments.get("offset"), default=0, maximum=100_000)
     rows = (
-        context.db.query(GetCapture, Url, ContentTypeCode.name)
-        .join(Url, Url.id == GetCapture.url_id)
-        .join(FullDomain, FullDomain.id == Url.full_domain_id)
+        context.db.query(GetCapture, GetUrl, ContentTypeCode.name)
+        .join(GetUrl, GetUrl.id == GetCapture.url_id)
+        .join(FullDomain, FullDomain.id == GetUrl.full_domain_id)
         .outerjoin(ContentTypeCode, ContentTypeCode.id == GetCapture.content_type_code)
         .filter(FullDomain.apex_domain_id == context.apex_domain_id, GetCapture.is_deleted.is_(False))
         .order_by(GetCapture.id.asc())
@@ -115,9 +115,9 @@ def _query_artifacts(context: Any, arguments: dict[str, object]) -> dict[str, ob
     limit = _bounded_int(arguments.get("limit"), default=10, minimum=1, maximum=50)
     offset = _bounded_int(arguments.get("offset"), default=0, maximum=100_000)
     rows = (
-        context.db.query(GetCapture, Url, Artifact)
-        .join(Url, Url.id == GetCapture.url_id)
-        .join(FullDomain, FullDomain.id == Url.full_domain_id)
+        context.db.query(GetCapture, GetUrl, Artifact)
+        .join(GetUrl, GetUrl.id == GetCapture.url_id)
+        .join(FullDomain, FullDomain.id == GetUrl.full_domain_id)
         .join(Artifact, Artifact.id == GetCapture.artifact_id)
         .filter(
             FullDomain.apex_domain_id == context.apex_domain_id,
@@ -151,9 +151,9 @@ def _query_artifacts(context: Any, arguments: dict[str, object]) -> dict[str, ob
 def _fetch_capture_summary(context: Any, arguments: dict[str, object]) -> dict[str, object]:
     capture_id = _required_int(arguments.get("capture_id"), "capture_id")
     row = (
-        context.db.query(GetCapture, Url, ContentTypeCode.name)
-        .join(Url, Url.id == GetCapture.url_id)
-        .join(FullDomain, FullDomain.id == Url.full_domain_id)
+        context.db.query(GetCapture, GetUrl, ContentTypeCode.name)
+        .join(GetUrl, GetUrl.id == GetCapture.url_id)
+        .join(FullDomain, FullDomain.id == GetUrl.full_domain_id)
         .outerjoin(ContentTypeCode, ContentTypeCode.id == GetCapture.content_type_code)
         .filter(
             FullDomain.apex_domain_id == context.apex_domain_id,

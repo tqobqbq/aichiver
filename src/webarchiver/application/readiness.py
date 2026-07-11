@@ -8,7 +8,6 @@ from sqlalchemy import func
 from sqlalchemy.orm import Session
 
 from webarchiver.ai.cli_runtime import build_sandbox_provider_status
-from webarchiver.application.frontier import FrontierRunner
 from webarchiver.application.storage_lifecycle import build_artifact_storage_health
 from webarchiver.application.worker_preflight import build_worker_preflight
 from webarchiver.capture.escalation.adapters import solver_statuses
@@ -17,6 +16,7 @@ from webarchiver.capture.escalation.proxy_pool import build_proxy_pool_status
 from webarchiver.db.models import (
     CrawlerScript,
     GetCapture,
+    GetUrl,
     PostCapture,
     ScriptTrial,
 )
@@ -24,7 +24,6 @@ from webarchiver.db.schema_status import build_schema_status
 from webarchiver.script_runtime.helpers import meets_trial_gate
 from webarchiver.settings import DEFAULT_SECRET_KEY, Settings, get_settings
 
-_SCHEDULER_STATUSES = ("queued", "blocked", "retry", "revisit")
 _GOVERNANCE_STATUSES = ("trial", "validated", "active")
 _PLACEHOLDER_SECRET_KEYS = {
     DEFAULT_SECRET_KEY,
@@ -44,7 +43,7 @@ def _compute_readiness_summary(
     local_readiness_mode: bool = False,
 ) -> dict[str, object]:
     required_check_names = (
-        "scheduler_projection_available",
+        "scheduler_frontier_available",
         "governance_trial_surface_available",
         "governance_active_selection_visible",
         "metadata_search_visible",
@@ -57,7 +56,7 @@ def _compute_readiness_summary(
         checks[check_name]
 
     critical_missing_messages = {
-        "scheduler_projection_available": "frontier projection is unavailable",
+        "scheduler_frontier_available": "frontier is unavailable",
         "governance_trial_surface_available": "trial evidence is not visible",
         "governance_active_selection_visible": "active script selection is not visible",
         "metadata_search_visible": "metadata search visibility is unavailable",
@@ -95,7 +94,7 @@ def _compute_readiness_summary(
         }
 
     ready_reasons = [
-        "frontier projection is available",
+        "frontier is available",
         "trial evidence is visible",
         "active scripts are visible through stable governance state",
         "route package selection is visible",
@@ -167,7 +166,6 @@ def build_readiness_snapshot(db: Session, *, settings: Settings | None = None) -
             },
         }
 
-    projected_items = FrontierRunner().project_frontier(db, limit=500, include_suppressed=True)
     ai_provider = build_ai_provider_status()
     solver_adapters = solver_statuses(settings)
     sandbox_provider = build_sandbox_provider_status()
@@ -177,25 +175,20 @@ def build_readiness_snapshot(db: Session, *, settings: Settings | None = None) -
     credential_encryption = build_credential_encryption_status(db, settings)
     operator_surfaces = _operator_surfaces()
 
-    scheduler_status_counts = {status: 0 for status in _SCHEDULER_STATUSES}
-    # Only hints actually observed appear: the producer vocabulary lives in
-    # path_heuristics/projection code and zero-seeding it here always drifts.
-    suppression_counts: Counter[str] = Counter()
-
-    for item in projected_items:
-        if item.status in scheduler_status_counts:
-            scheduler_status_counts[item.status] += 1
-
-        suppression_hint = item.hints.suppression_hint
-        if suppression_hint is not None:
-            suppression_counts[suppression_hint] += 1
-
+    frontier_total = db.query(GetUrl).filter(GetUrl.is_deleted.is_(False)).count()
+    suppression_counts = Counter(
+        reason
+        for (reason,) in (
+            db.query(GetUrl.suppression_reason)
+            .filter(GetUrl.is_deleted.is_(False), GetUrl.suppression_reason.is_not(None))
+            .all()
+        )
+    )
     scheduler = {
-        "frontier_item_count": len(projected_items),
-        "status_counts": scheduler_status_counts,
+        "frontier_item_count": frontier_total,
+        "eligible_count": frontier_total - sum(suppression_counts.values()),
         "suppression_counts": dict(suppression_counts),
-        "projection_available": True,
-        "durable_queue_enabled": False,
+        "available": True,
     }
 
     script_rows = db.query(CrawlerScript).order_by(CrawlerScript.id.asc()).all()
@@ -256,7 +249,7 @@ def build_readiness_snapshot(db: Session, *, settings: Settings | None = None) -
     }
     search = _build_search_readiness(db)
     checks = {
-        "scheduler_projection_available": scheduler["projection_available"],
+        "scheduler_frontier_available": scheduler["available"],
         "governance_trial_surface_available": governance["trial_surface_available"],
         "governance_active_selection_visible": governance["active_selection_visible"],
         "metadata_search_visible": search["metadata_search_visible"],

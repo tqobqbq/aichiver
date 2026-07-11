@@ -16,21 +16,20 @@ EXPECTED_TABLES = {
     "crawler_scripts",
     "full_domains",
     "get_captures",
-    "pending_human_challenges",
+    "get_urls",
     "post_captures",
+    "post_urls",
     "proxy_endpoints",
     "replay_urlkey_capture_index",
     "request_bodies",
-    "request_method_codes",
     "scheme_codes",
     "script_trials",
     "site_ai_packages",
     "site_ai_record_views",
     "site_ai_trial_runs",
+    "sweep_state",
     "topic_page_labels",
-    "topic_scorer_versions",
     "topic_term_candidates",
-    "urls",
 }
 
 
@@ -41,7 +40,7 @@ def test_final_schema_is_tight_and_has_no_deleted_tables() -> None:
 
 
 def test_codebooks_and_replay_urlkey_index_stay_persisted() -> None:
-    for table_name in ("scheme_codes", "request_method_codes", "content_type_codes"):
+    for table_name in ("scheme_codes", "content_type_codes"):
         table = Base.metadata.tables[table_name]
         assert {"id", "name", "created_at"}.issubset(table.c.keys())
         assert any(index.name == f"ix_{table_name}_name" for index in table.indexes)
@@ -79,18 +78,15 @@ def test_direct_frontier_state_tables_have_current_columns_only() -> None:
     }
 
 
-def test_urls_table_carries_the_whole_frontier_state() -> None:
-    table = Base.metadata.tables["urls"]
+def test_get_urls_table_carries_the_whole_sweep_frontier_state() -> None:
+    table = Base.metadata.tables["get_urls"]
 
     assert {
         "id",
         "full_domain_id",
         "scheme_code",
-        "method_code",
-        "request_body_id",
         "path",
         "original_url",
-        "state",
         "score",
         "topic_score",
         "uncertainty",
@@ -105,7 +101,10 @@ def test_urls_table_carries_the_whole_frontier_state() -> None:
         "last_error_kind",
         "consecutive_failures",
     }.issubset(table.c.keys())
-    assert any(index.name == "ix_urls_state_score" for index in table.indexes)
+    assert "state" not in table.c
+    assert "method_code" not in table.c
+    assert "request_body_id" not in table.c
+    assert any(index.name == "ix_get_urls_sweep" for index in table.indexes)
 
 
 def test_site_ai_final_g3_tables_exist() -> None:

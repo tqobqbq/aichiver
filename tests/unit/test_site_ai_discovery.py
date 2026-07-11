@@ -47,11 +47,11 @@ def test_apex_of():
 
 
 def test_site_script_discover_and_receive_methods():
-    from scripts.system.site_script_base import SiteScript
+    from scripts.system.script_base import ScriptBase
 
-    s = SiteScript()
+    s = ScriptBase()
     assert "https://x/p" in s.discover_urls('<a href="/p">x</a>', "https://x/")
-    assert s.receive_url("https://x/p", apex="x")["kind"] == "html"
+    assert s.receive_url("https://x/p", apex="x").resource_kind == "html"
 
 
 def test_generated_template_binds_discover_and_receive():

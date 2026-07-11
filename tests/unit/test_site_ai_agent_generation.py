@@ -29,10 +29,12 @@ class _AuthoringAgent:
         self.router = router
         self.supersedes = dict(supersedes or {})
         self.script_source = script_source or (
-            "from scripts.system.site_script_base import SiteScript\n"
-            "class GeneratedScript(SiteScript):\n    pass\n"
+            "from scripts.system.script_base import ScriptBase\n"
+            "class GeneratedScript(ScriptBase):\n    pass\n"
             "_SCRIPT = GeneratedScript()\n"
+            "receive_url = _SCRIPT.receive_url\n"
             "capture_url = _SCRIPT.capture_url\n"
+            "render_url = _SCRIPT.render_url\n"
             "render_capture = _SCRIPT.render_capture\n"
         )
 
@@ -119,9 +121,10 @@ def test_existing_target_handoff_requires_next_unused_append_only_pair(tmp_path)
 def test_generated_script_contract_requires_kind_aware_render_entrypoint(tmp_path) -> None:
     assert "render_capture" in DEFAULT_WRITE_PROMPT
     missing_render = (
-        "from scripts.system.site_script_base import SiteScript\n"
-        "class GeneratedScript(SiteScript):\n    pass\n"
+        "from scripts.system.script_base import ScriptBase\n"
+        "class GeneratedScript(ScriptBase):\n    pass\n"
         "_SCRIPT = GeneratedScript()\n"
+        "receive_url = _SCRIPT.receive_url\n"
         "capture_url = _SCRIPT.capture_url\n"
     )
 

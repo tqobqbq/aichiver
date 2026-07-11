@@ -17,7 +17,6 @@ from webarchiver.candidate_discovery.rule_scorer import score_candidate
 from webarchiver.candidate_discovery.types import UrlCandidate
 from webarchiver.parsing.links import extract_links
 from webarchiver.scoring.scale import clamp_score
-from webarchiver.scoring.topic_link_scorer import TopicScorerParameters
 from webarchiver.scoring.topic_profile import TopicProfile
 
 
@@ -54,7 +53,6 @@ class DiscoveredUrlIngestor:
         source_url: str,
         html: str,
         topic_profile: TopicProfile | None,
-        scorer_parameters: TopicScorerParameters,
         source_page_score: int,
     ) -> DiscoveryIngestResult:
         if not html:
@@ -67,7 +65,6 @@ class DiscoveredUrlIngestor:
         scored = self._score_candidates(
             candidates,
             topic_profile=topic_profile,
-            scorer_parameters=scorer_parameters,
             source_page_score=source_page_score,
         )
         admitted = self._admit(ctx, scored)
@@ -157,7 +154,6 @@ class DiscoveredUrlIngestor:
         candidates: list[UrlCandidate],
         *,
         topic_profile: TopicProfile | None,
-        scorer_parameters: TopicScorerParameters,
         source_page_score: int,
     ) -> list[UrlCandidate]:
         scored: list[UrlCandidate] = []
@@ -174,7 +170,6 @@ class DiscoveredUrlIngestor:
                 candidate = score_candidate(
                     candidate,
                     topic_profile=topic_profile,
-                    scorer_parameters=scorer_parameters,
                     source_page_score=source_page_score,
                 )
                 candidate.score.ml_score = predict_expected_reward(candidate.score.feature_vector)
@@ -219,6 +214,9 @@ class DiscoveredUrlIngestor:
                 candidate.admission_reason = "probability-not-selected"
             elif self._ingest_admitted(ctx, candidate, admitted, probabilistic=True):
                 quota -= 1
+        flush = getattr(ctx, "flush_discovered_urls", None)
+        if callable(flush) and admitted:
+            flush(admitted)
         return admitted
 
     def _ingest_admitted(
@@ -235,7 +233,7 @@ class DiscoveredUrlIngestor:
         if not eligible_for_frontier(ctx, candidate.url):
             candidate.admission_reason = "domain-gate"
             return False
-        url_row = ctx.ingest_discovered_url(candidate.url, method_name="get")
+        url_row = ctx.ingest_discovered_url(candidate.url)
         url_id = getattr(url_row, "id", None)
         if url_id is None:
             candidate.admission_reason = "ingest-skipped"

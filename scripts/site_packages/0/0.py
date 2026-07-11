@@ -2,10 +2,10 @@ from __future__ import annotations
 
 from pathlib import Path as _Path
 
-from scripts.system.site_script_base import SiteScript
+from scripts.system.script_base import ScriptBase
 
 
-class DefaultRouteScript(SiteScript):
+class DefaultRouteScript(ScriptBase):
     package_dir = str(_Path(__file__).resolve().parent)
     script_provenance_path = str(_Path(__file__).resolve())
     script_tables = ["default_route_records"]
@@ -14,6 +14,7 @@ class DefaultRouteScript(SiteScript):
 
 _SCRIPT = DefaultRouteScript()
 
+run = _SCRIPT.run
 simulate_schema = _SCRIPT.simulate_schema
 apply_schema = _SCRIPT.apply_schema
 capture_url = _SCRIPT.capture_url

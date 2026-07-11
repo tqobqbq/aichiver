@@ -5,7 +5,7 @@ from typing import Any, Callable
 
 from sqlalchemy.orm import Session
 
-from webarchiver.db.models import Artifact, ContentTypeCode, FullDomain, GetCapture, Url
+from webarchiver.db.models import Artifact, ContentTypeCode, FullDomain, GetCapture, GetUrl
 from webarchiver.replay.render_interpretation import _decode_with_charset_detection
 from webarchiver.script_runtime.loader import load_script_module
 from webarchiver.site_ai.errors import SitePackageError
@@ -58,9 +58,9 @@ def historical_html_samples_for_apex(
         raise SitePackageError("artifact storage is unavailable for materialize round-trip samples")
 
     rows = (
-        db.query(GetCapture, Url, Artifact, ContentTypeCode.name)
-        .join(Url, Url.id == GetCapture.url_id)
-        .join(FullDomain, FullDomain.id == Url.full_domain_id)
+        db.query(GetCapture, GetUrl, Artifact, ContentTypeCode.name)
+        .join(GetUrl, GetUrl.id == GetCapture.url_id)
+        .join(FullDomain, FullDomain.id == GetUrl.full_domain_id)
         .join(Artifact, Artifact.id == GetCapture.artifact_id)
         .outerjoin(ContentTypeCode, ContentTypeCode.id == GetCapture.content_type_code)
         .filter(

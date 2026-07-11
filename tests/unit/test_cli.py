@@ -1516,9 +1516,11 @@ def test_main_frontier_loop_runs_direct_projection_iteration_and_closes_session(
     ), patch("webarchiver.cli.workflow_commands.SessionLocal", session_factory), patch("webarchiver.main.archive_service", archive_service):
         main()
 
-    session_factory.assert_called_once_with()
+    # one session per iteration plus one for the final outcome flush
+    assert session_factory.call_count == 2
     archive_service.run_next_frontier.assert_called_once_with(db)
-    db.close.assert_called_once_with()
+    archive_service.frontier_runner.flush.assert_called_once_with(db)
+    assert db.close.call_count == 2
     assert json.loads(capsys.readouterr().out) == {
         "elapsed_seconds": 0.0,
         "iterations": 1,

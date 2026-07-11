@@ -186,7 +186,6 @@ def test_execute_capture_passes_post_request_identity() -> None:
                 "request_method": "POST",
                 "request_body": "a=1",
                 "request_content_type": "application/x-www-form-urlencoded",
-                "retry_safe": True,
             },
             db=db,
         )
@@ -199,11 +198,10 @@ def test_execute_capture_passes_post_request_identity() -> None:
         request_method="post",
         request_body="a=1",
         request_content_type="application/x-www-form-urlencoded",
-        retry_safe=True,
     )
 
 
-def test_execute_capture_real_service_chain_forwards_replay_policy() -> None:
+def test_execute_capture_real_service_chain_forwards_request_identity() -> None:
     db = MagicMock()
     calls: list[dict[str, object]] = []
 
@@ -220,8 +218,6 @@ def test_execute_capture_real_service_chain_forwards_replay_policy() -> None:
                 "request_method": "post",
                 "request_body": "{}",
                 "request_content_type": "application/json",
-                "retry_safe": True,
-                "idempotency_key": "operation-123",
             },
             db=db,
         )
@@ -233,50 +229,8 @@ def test_execute_capture_real_service_chain_forwards_replay_policy() -> None:
             "request_method": "post",
             "request_body": "{}",
             "request_content_type": "application/json",
-            "retry_safe": True,
-            "idempotency_key": "operation-123",
         }
     ]
-
-
-def test_execute_capture_rejects_get_replay_policy_before_capture() -> None:
-    client = TestClient(create_app())
-
-    for replay_policy in (
-        {"retry_safe": True},
-        {"idempotency_key": "operation-123"},
-    ):
-        with patch("webarchiver.api.routes_captures.service.capture_url") as mock_capture:
-            response = client.post(
-                "/api/captures/execute",
-                json={
-                    "url": "https://example.com/form",
-                    "request_method": "get",
-                    **replay_policy,
-                },
-            )
-
-        assert response.status_code == 400
-        assert response.json()["detail"]["reason"] == "get_request_identity_conflict"
-        mock_capture.assert_not_called()
-
-
-def test_execute_capture_rejects_invalid_idempotency_key() -> None:
-    client = TestClient(create_app())
-
-    with patch("webarchiver.api.routes_captures.service.capture_url") as mock_capture:
-        response = client.post(
-            "/api/captures/execute",
-            json={
-                "url": "https://example.com/form",
-                "request_method": "post",
-                "idempotency_key": "bad\nkey",
-            },
-        )
-
-    assert response.status_code == 400
-    assert response.json()["detail"]["reason"] == "invalid_idempotency_key"
-    mock_capture.assert_not_called()
 
 
 def test_execute_capture_rejects_conflicting_method_aliases_before_capture() -> None:
@@ -317,24 +271,6 @@ def test_execute_capture_rejects_get_body_or_content_type_before_capture() -> No
         assert response.status_code == 400
         assert response.json()["detail"]["reason"] == "get_request_identity_conflict"
         mock_capture.assert_not_called()
-
-
-def test_execute_capture_rejects_non_boolean_retry_safe() -> None:
-    client = TestClient(create_app())
-
-    with patch("webarchiver.api.routes_captures.service.capture_url") as mock_capture:
-        response = client.post(
-            "/api/captures/execute",
-            json={
-                "url": "https://example.com/form",
-                "request_method": "post",
-                "retry_safe": "yes",
-            },
-        )
-
-    assert response.status_code == 400
-    assert response.json()["detail"]["reason"] == "invalid_retry_safe"
-    mock_capture.assert_not_called()
 
 
 def test_execute_capture_rejects_non_scalar_request_body() -> None:

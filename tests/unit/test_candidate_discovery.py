@@ -11,7 +11,6 @@ from webarchiver.candidate_discovery.pending import PENDING_TRAINING_FEATURES, P
 from webarchiver.candidate_discovery.pipeline import DiscoveredUrlIngestor, admit_probability
 from webarchiver.candidate_discovery.types import CandidateScore, UrlCandidate
 from webarchiver.scoring.topic_profile import TopicProfile, TopicSeedUrl
-from webarchiver.scoring.topic_scorer_versions import DEFAULT_TOPIC_SCORER_PARAMETERS
 
 
 def _policy(**overrides):
@@ -261,7 +260,6 @@ def test_ingest_html_links_admits_scores_and_selects_fast_feedback() -> None:
         source_url="https://example.com/start",
         html='<main><a href="/topic/maria">Maria-sama ga Miteru</a></main><img src="/logo.png">',
         topic_profile=_profile(),
-        scorer_parameters=DEFAULT_TOPIC_SCORER_PARAMETERS,
         source_page_score=80,
     )
     assert ("https://example.com/topic/maria", "get") in ctx.ingested
@@ -286,7 +284,6 @@ def test_ingest_html_links_deduplicates_canonical_variants() -> None:
         source_url="https://example.com/start",
         html='<a href="/page?utm_source=a">One</a><a href="/page">Two</a>',
         topic_profile=None,
-        scorer_parameters=DEFAULT_TOPIC_SCORER_PARAMETERS,
         source_page_score=80,
     )
     assert len(result.discovered) <= 1
@@ -317,7 +314,6 @@ def test_diagnostics_show_admission_stage() -> None:
         source_url="https://example.com/start",
         html='<a href="/login">Login</a><a href="/topic/x">X</a>',
         topic_profile=None,
-        scorer_parameters=DEFAULT_TOPIC_SCORER_PARAMETERS,
         source_page_score=50,
     )
     blocked = next(item for item in result.diagnostics if item["url"].endswith("/login"))
@@ -382,7 +378,6 @@ def test_full_fast_lane_means_no_pending_features_are_cached() -> None:
         source_url="https://example.com/start",
         html='<a href="/topic/a">A</a>',
         topic_profile=None,
-        scorer_parameters=DEFAULT_TOPIC_SCORER_PARAMETERS,
         source_page_score=80,
     )
 

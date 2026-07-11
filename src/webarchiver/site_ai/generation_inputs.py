@@ -2,7 +2,7 @@ from __future__ import annotations
 
 from sqlalchemy.orm import Session
 
-from webarchiver.db.models import ApexDomain, FullDomain, GetCapture, PostCapture, SiteAiPackage, Url
+from webarchiver.db.models import ApexDomain, FullDomain, GetCapture, PostCapture, SiteAiPackage, GetUrl
 from webarchiver.route_packages.lifecycle import PRODUCTION_PACKAGE_STATUSES
 from webarchiver.scheduler.domain_identity import extract_apex_domain
 
@@ -44,8 +44,8 @@ def apex_id_for_url_id(db: Session, url_id: int | None) -> int | None:
         return None
     row = (
         db.query(FullDomain.apex_domain_id)
-        .join(Url, Url.full_domain_id == FullDomain.id)
-        .filter(Url.id == url_id)
+        .join(GetUrl, GetUrl.full_domain_id == FullDomain.id)
+        .filter(GetUrl.id == url_id)
         .one_or_none()
     )
     return int(row[0]) if row is not None else None

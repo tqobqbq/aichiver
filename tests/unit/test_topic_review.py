@@ -2,13 +2,13 @@ from __future__ import annotations
 
 from webarchiver.application.topic_review import TopicReviewService
 from webarchiver.db.enums import TopicPageLabel, TopicTermStatus
-from webarchiver.db.models import TopicPageLabelRecord, TopicTermCandidate, Url
+from webarchiver.db.models import GetUrl, TopicPageLabelRecord, TopicTermCandidate
 
 
 def test_mine_term_candidates_uses_labeled_pages() -> None:
     url = _url(10, "https://example.com/maria-sama/yumi", path="/maria-sama/yumi", topic_score=80)
     label = TopicPageLabelRecord(url_id=10, label=TopicPageLabel.STRONG)
-    db = _Db({(Url, TopicPageLabelRecord): [(url, label)], (TopicTermCandidate,): []})
+    db = _Db({(GetUrl, TopicPageLabelRecord): [(url, label)], (TopicTermCandidate,): []})
 
     result = TopicReviewService().mine_term_candidates(db, limit=5)
 
@@ -20,9 +20,9 @@ def test_mine_term_candidates_uses_labeled_pages() -> None:
 
 def test_review_queue_serializes_reviewable_candidates() -> None:
     url = _url(10, "https://example.com/topic", path="/topic", topic_score=80, uncertainty=20, score=70)
-    suppressed = _url(11, "https://example.com/spam", path="/spam", topic_score=90, state="suppressed")
+    suppressed = _url(11, "https://example.com/spam", path="/spam", topic_score=90)
     suppressed.suppression_reason = "review-irrelevant"
-    db = _Db({(Url, TopicPageLabelRecord): [(url, None), (suppressed, None)]})
+    db = _Db({(GetUrl, TopicPageLabelRecord): [(url, None), (suppressed, None)]})
 
     result = TopicReviewService().review_queue(db, limit=5)
 
@@ -30,7 +30,6 @@ def test_review_queue_serializes_reviewable_candidates() -> None:
         {
             "url_id": 10,
             "url": "https://example.com/topic",
-            "state": "queued",
             "topic_hit_score": 80,
             "topic_uncertainty_score": 20,
             "priority_score": 70,
@@ -39,17 +38,15 @@ def test_review_queue_serializes_reviewable_candidates() -> None:
     ]
 
 
-def test_record_page_label_applies_label_to_url_state_and_scores() -> None:
+def test_record_page_label_applies_label_to_url_suppression_and_scores() -> None:
     url = _url(10, "https://example.com/topic", path="/topic", topic_score=80, uncertainty=20, score=70)
-    db = _Db({(Url,): [url]})
+    db = _Db({(GetUrl,): [url]})
     service = TopicReviewService()
 
     service.record_page_label(db, url_id=10, label=TopicPageLabel.IRRELEVANT, reviewer="alice", evidence=None)
-    assert url.state == "suppressed"
     assert url.suppression_reason == "review-irrelevant"
 
     service.record_page_label(db, url_id=10, label=TopicPageLabel.STRONG, reviewer="alice", evidence=None)
-    assert url.state == "queued"
     assert url.suppression_reason is None
     assert (url.score, url.topic_score, url.uncertainty) == (100, 100, 0)
 
@@ -67,17 +64,14 @@ def _url(
     topic_score: int = 0,
     uncertainty: int = 100,
     score: int = 0,
-    state: str = "queued",
-) -> Url:
-    return Url(
+) -> GetUrl:
+    return GetUrl(
         id=url_id,
         original_url=original_url,
         scheme_code=2,
-        method_code=1,
         full_domain_id=1,
         path=path,
         is_deleted=False,
-        state=state,
         score=score,
         topic_score=topic_score,
         uncertainty=uncertainty,

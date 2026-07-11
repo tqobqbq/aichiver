@@ -3,7 +3,7 @@ from __future__ import annotations
 from sqlalchemy.orm import Session
 
 from webarchiver.application.capture_replay_interpretation import build_capture_replay_interpretation
-from webarchiver.db.models import Artifact, ContentTypeCode, GetCapture, PostCapture, RequestBody, Url
+from webarchiver.db.models import Artifact, ContentTypeCode, GetCapture, GetUrl, PostCapture, PostUrl, RequestBody
 from webarchiver.http_content_type import normalize_content_type_header
 from webarchiver.replay.memento import memento_descriptor_for_capture
 
@@ -17,7 +17,7 @@ def build_capture_manifest(db: Session, *, capture_kind: str, capture_id: int) -
         capture = _capture_row(db, GetCapture, capture_id)
         if capture is None:
             return None
-        url = _url_row(db, capture.url_id)
+        url = _url_row(db, GetUrl, capture.url_id)
         request_body = None
         artifacts = [
             _artifact_manifest(
@@ -32,7 +32,7 @@ def build_capture_manifest(db: Session, *, capture_kind: str, capture_id: int) -
         capture = _capture_row(db, PostCapture, capture_id)
         if capture is None:
             return None
-        url = _url_row(db, capture.url_id)
+        url = _url_row(db, PostUrl, capture.url_id)
         request_body = _request_body_row(db, capture.request_body_id)
         artifacts = [
             _artifact_manifest(
@@ -145,8 +145,8 @@ def _artifact_row(db: Session, model: type, artifact_id: int | None) -> object |
     return db.query(model).filter(model.id == artifact_id, model.is_deleted.is_(False)).one_or_none()
 
 
-def _url_row(db: Session, url_id: int) -> object | None:
-    return db.query(Url).filter(Url.id == url_id, Url.is_deleted.is_(False)).one_or_none()
+def _url_row(db: Session, model: type, url_id: int) -> object | None:
+    return db.query(model).filter(model.id == url_id, model.is_deleted.is_(False)).one_or_none()
 
 
 def _request_body_row(db: Session, request_body_id: int) -> object | None:
@@ -160,7 +160,7 @@ def _topic_relevance_metadata(url: object | None) -> dict[str, object] | None:
         "topic_score": getattr(url, "topic_score", 0),
         "uncertainty_score": getattr(url, "uncertainty", 100),
         "priority_score": getattr(url, "score", 0),
-        "source": "urls",
+        "source": "get_urls",
     }
 
 

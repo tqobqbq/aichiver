@@ -10,7 +10,7 @@ from webarchiver.db.models import (
     ApexDomain,
     CrawlerScript,
     GetCapture,
-    PendingHumanChallenge,
+    GetUrl,
     PostCapture,
     ScriptTrial,
     SiteAiPackage,
@@ -31,12 +31,6 @@ _RUNTIME_SURFACE_KEYS = (
 )
 _RUNTIME_BAD_STATUSES = {"error", "not_configured", "not_ready", "unsupported"}
 _RUNTIME_WARN_STATUSES = {"degraded", "needs_attention", "needs_review", "unknown", "warning"}
-
-
-def _serialize_reason_tags(reason_tags: tuple[str, ...]) -> str | None:
-    if not reason_tags:
-        return None
-    return ",".join(reason_tags)
 
 
 def _isoformat(value: object) -> str | None:
@@ -65,7 +59,13 @@ def system_overview(db: Session = Depends(db_session)) -> dict[str, object]:
     all_scripts = db.query(CrawlerScript).all()
     recent_scripts = db.query(CrawlerScript).order_by(CrawlerScript.id.desc()).limit(10).all()
     recent_domains = db.query(ApexDomain).order_by(ApexDomain.id.desc()).limit(10).all()
-    recent_frontier = service.frontier_runner.project_frontier(db, limit=10, include_suppressed=False)
+    recent_frontier = (
+        db.query(GetUrl)
+        .filter(GetUrl.is_deleted.is_(False), GetUrl.suppression_reason.is_(None))
+        .order_by(GetUrl.id.desc())
+        .limit(10)
+        .all()
+    )
     recent_trials = db.query(ScriptTrial).order_by(ScriptTrial.id.desc()).limit(10).all()
     governance = {
         "active_script_count": sum(1 for row in all_scripts if row.is_active),
@@ -75,7 +75,7 @@ def system_overview(db: Session = Depends(db_session)) -> dict[str, object]:
         "counts": {
             "scripts": db.query(CrawlerScript).count(),
             "apex_domains": db.query(ApexDomain).count(),
-            "frontier_items": len(recent_frontier),
+            "frontier_items": db.query(GetUrl).filter(GetUrl.is_deleted.is_(False)).count(),
             "get_captures": db.query(GetCapture).count(),
             "post_captures": db.query(PostCapture).count(),
         },
@@ -100,12 +100,12 @@ def system_overview(db: Session = Depends(db_session)) -> dict[str, object]:
             ],
             "frontier": [
                 {
-                    "id": row.frontier_id,
-                    "url_id": row.url.id,
-                    "status": row.status,
-                    "state": row.url.state,
-                    "consecutive_failures": row.url.consecutive_failures,
-                    "reason": _serialize_reason_tags(row.hints.reason_tags),
+                    "id": row.id,
+                    "url_id": row.id,
+                    "url": row.original_url,
+                    "topic_score": row.topic_score,
+                    "last_error_kind": row.last_error_kind,
+                    "consecutive_failures": row.consecutive_failures,
                 }
                 for row in recent_frontier
             ],
@@ -128,23 +128,15 @@ def system_overview(db: Session = Depends(db_session)) -> dict[str, object]:
 @router.get("/operator")
 def operator_dashboard(db: Session = Depends(db_session)) -> dict[str, object]:
     readiness = build_readiness_snapshot(db)
-    projected = service.frontier_runner.project_frontier(db, limit=100, include_suppressed=True)
     return {
         "schema": _operator_schema(readiness),
         "readiness": _operator_readiness(readiness),
         "runtime": _operator_runtime(readiness),
         "frontier": {
-            "queue": _frontier_queue_summary(projected),
+            "queue": _frontier_queue_summary(db),
             "runtime_queue": service.frontier_runner.runtime_frontier_queue_status(),
         },
         "site_ai": _site_ai_operator_summary(db.query(SiteAiPackage).order_by(SiteAiPackage.id.desc()).limit(12).all()),
-        "handoff": _handoff_operator_summary(
-            db.query(PendingHumanChallenge)
-            .filter(PendingHumanChallenge.status.in_(("pending", "claimed")))
-            .order_by(PendingHumanChallenge.created_at.asc(), PendingHumanChallenge.id.asc())
-            .limit(12)
-            .all()
-        ),
     }
 
 
@@ -300,35 +292,24 @@ def _join_detail(*parts: object) -> str:
     return " / ".join(str(part) for part in parts if part not in (None, ""))
 
 
-def _frontier_queue_summary(items: list[object]) -> dict[str, object]:
-    status_counts: dict[str, int] = {}
-    for item in items:
-        status = str(getattr(item, "status", "unknown") or "unknown")
-        status_counts[status] = status_counts.get(status, 0) + 1
-    return {
-        "total": len(items),
-        "eligible": sum(1 for item in items if _frontier_item_ready(item)),
-        "status_counts": dict(sorted(status_counts.items())),
-        "items": [
-            {
-                "url_id": item.url.id,
-                "status": item.status,
-                "priority": item.hints.priority_hint,
-                "reason": _serialize_reason_tags(item.hints.reason_tags),
-                "consecutive_failures": item.url.consecutive_failures,
-            }
-            for item in items[:8]
-        ],
-    }
-
-
-def _frontier_item_ready(item: object) -> bool:
-    hints = getattr(item, "hints", None)
-    return (
-        getattr(item, "status", None) in {"queued", "retry", "revisit"}
-        and getattr(item, "eligible_by_domain", False) is True
-        and getattr(hints, "suppression_hint", None) is None
+def _frontier_queue_summary(db: Session) -> dict[str, object]:
+    total = db.query(GetUrl).filter(GetUrl.is_deleted.is_(False)).count()
+    suppressed = (
+        db.query(GetUrl)
+        .filter(GetUrl.is_deleted.is_(False), GetUrl.suppression_reason.is_not(None))
+        .count()
     )
+    failed = (
+        db.query(GetUrl)
+        .filter(GetUrl.is_deleted.is_(False), GetUrl.last_error_kind.is_not(None))
+        .count()
+    )
+    return {
+        "total": total,
+        "eligible": total - suppressed,
+        "suppressed": suppressed,
+        "failed": failed,
+    }
 
 
 def _site_ai_operator_summary(rows: list[SiteAiPackage]) -> dict[str, object]:
@@ -351,23 +332,3 @@ def _site_ai_operator_summary(rows: list[SiteAiPackage]) -> dict[str, object]:
         ],
     }
 
-
-def _handoff_operator_summary(rows: list[PendingHumanChallenge]) -> dict[str, object]:
-    status_counts: dict[str, int] = {}
-    for row in rows:
-        status_counts[row.status] = status_counts.get(row.status, 0) + 1
-    return {
-        "pending_count": len(rows),
-        "status_counts": dict(sorted(status_counts.items())),
-        "items": [
-            {
-                "id": row.id,
-                "apex_domain_id": row.apex_domain_id,
-                "challenge_kind": row.challenge_kind,
-                "status": row.status,
-                "claimed_at": _isoformat(row.claimed_at),
-                "expires_at": _isoformat(row.expires_at),
-            }
-            for row in rows[:8]
-        ],
-    }

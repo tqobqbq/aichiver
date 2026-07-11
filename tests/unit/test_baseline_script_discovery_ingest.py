@@ -10,9 +10,8 @@ from webarchiver.capture.base import CaptureResult
 from webarchiver.candidate_discovery.config import policy_from_json
 from webarchiver.candidate_discovery.pipeline import DiscoveredUrlIngestor
 from webarchiver.db.enums import TopicTermStatus
-from webarchiver.db.models import TopicScorerVersion, TopicTermCandidate, Url
+from webarchiver.db.models import GetUrl, TopicTermCandidate
 from webarchiver.scoring.topic_profile import TopicProfile, TopicSeedUrl
-from webarchiver.scoring.topic_scorer_versions import DEFAULT_TOPIC_SCORER_PARAMETERS
 
 _WORKTREE_ROOT = Path(__file__).resolve().parents[2]
 _SCRIPT_PATH = _WORKTREE_ROOT / "scripts" / "system" / "baseline_script_base.py"
@@ -274,7 +273,7 @@ def test_record_discovered_urls_scores_topic_links_above_plain_links(monkeypatch
     assert topic["uncertainty_score"] < plain["uncertainty_score"]
 
 
-# --- database-backed profile + scorer parameters ---------------------------------
+# --- database-backed profile ------------------------------------------------------
 
 
 def test_merge_database_approved_terms_extends_profile() -> None:
@@ -296,41 +295,18 @@ def test_merge_database_approved_terms_extends_profile() -> None:
     assert script._merge_database_approved_terms(_profile(), None).approved_terms == ()
 
 
-def test_active_topic_scorer_parameters_prefers_active_db_version() -> None:
-    module = _load_baseline_module()
-    script = _script(module)
-    db = _FakeDb(
-        {
-            TopicScorerVersion: [
-                TopicScorerVersion(
-                    version="topic-link-rule-v1-learned-7",
-                    status="active",
-                    scorer_kind="rule_weighted_topic_link",
-                    weights_json={"anchor_match": 60},
-                    thresholds_json={"strong": 70},
-                )
-            ]
-        }
-    )
-
-    assert script._active_topic_scorer_parameters(db).version == "topic-link-rule-v1-learned-7"
-    assert script._active_topic_scorer_parameters(_FakeDb()) is DEFAULT_TOPIC_SCORER_PARAMETERS
-    assert script._active_topic_scorer_parameters(None) is DEFAULT_TOPIC_SCORER_PARAMETERS
-
-
 def test_source_page_topic_score_reads_url_row() -> None:
     module = _load_baseline_module()
     script = _script(module)
-    source_url = Url(
+    source_url = GetUrl(
         id=42,
         full_domain_id=1,
         scheme_code=1,
-        method_code=1,
         path="/source",
         original_url="https://example.com/source",
         topic_score=80,
     )
-    db = _FakeDb({Url: [source_url]})
+    db = _FakeDb({GetUrl: [source_url]})
 
     assert script._source_page_topic_score(db, "https://example.com/source") == 80
     assert script._source_page_topic_score(_FakeDb(), "https://example.com/missing") == 0

@@ -22,7 +22,7 @@ from webarchiver.db.models import (
     GetCapture,
     SiteAiPackage,
     SiteAiRecordView,
-    Url,
+    GetUrl,
 )
 from webarchiver.db.session import Base
 from webarchiver.site_ai.agent_lease import ControlEnvelope, FinishArtifacts, FolderRequest
@@ -283,7 +283,7 @@ def _add_html_capture_for_apex(db, apex: ApexDomain, html: str, *, url: str, con
         db.add(full_domain)
         db.flush()
     path = "/" + url.split("://", 1)[-1].split("/", 1)[1]
-    url_row = Url(full_domain_id=full_domain.id, scheme_code=2, method_code=1, path=path, original_url=url)
+    url_row = GetUrl(full_domain_id=full_domain.id, scheme_code=2, path=path, original_url=url)
     db.add(url_row)
     db.flush()
     db.add(GetCapture(url_id=url_row.id, script_id=0, artifact_id=artifact.id, http_status=200, final_url=url))

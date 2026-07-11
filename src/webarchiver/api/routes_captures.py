@@ -14,7 +14,6 @@ from webarchiver.application.capture_manifest import (
 )
 from webarchiver.application.capture_revisit_profile import capture_revisit_candidate_profile
 from webarchiver.db.models import CrawlerScript, GetCapture, PostCapture, RequestBody
-from webarchiver.request_replay import normalize_idempotency_key
 
 router = APIRouter(prefix="/api/captures", tags=["captures"])
 service = archive_service
@@ -90,30 +89,8 @@ def execute_capture(payload: dict[str, object], db: Session = Depends(db_session
     request_content_type = _optional_content_type(
         payload.get("request_content_type")
     )
-    has_retry_safe = "retry_safe" in payload
-    retry_safe = payload.get("retry_safe")
-    if has_retry_safe and not isinstance(retry_safe, bool):
-        raise_http_failure(
-            400,
-            error_kind="validation_error",
-            reason="invalid_retry_safe",
-            next_action="fix_request",
-        )
-
-    has_idempotency_key = "idempotency_key" in payload
-    idempotency_key = (
-        _optional_idempotency_key(payload.get("idempotency_key"))
-        if has_idempotency_key
-        else None
-    )
-
     effective_method = request_method or ("post" if has_request_body else "get")
-    if effective_method == "get" and (
-        has_request_body
-        or request_content_type is not None
-        or has_retry_safe
-        or has_idempotency_key
-    ):
+    if effective_method == "get" and (has_request_body or request_content_type is not None):
         raise_http_failure(
             400,
             error_kind="validation_error",
@@ -124,10 +101,6 @@ def execute_capture(payload: dict[str, object], db: Session = Depends(db_session
         options["request_body"] = request_body
     if request_content_type is not None:
         options["request_content_type"] = request_content_type
-    if has_retry_safe:
-        options["retry_safe"] = retry_safe
-    if has_idempotency_key:
-        options["idempotency_key"] = idempotency_key
     return service.capture_url(db, url=url, **options)
 
 
@@ -173,27 +146,6 @@ def _optional_content_type(value: object) -> str | None:
     if not isinstance(value, str):
         raise_http_failure(400, error_kind="validation_error", reason="invalid_request_content_type", next_action="fix_request")
     return value.strip() or None
-
-
-def _optional_idempotency_key(value: object) -> str:
-    try:
-        normalized = normalize_idempotency_key(value)
-    except (TypeError, ValueError) as exc:
-        raise_http_failure(
-            400,
-            error_kind="validation_error",
-            reason="invalid_idempotency_key",
-            next_action="fix_request",
-            exc=exc,
-        )
-    if normalized is None:
-        raise_http_failure(
-            400,
-            error_kind="validation_error",
-            reason="invalid_idempotency_key",
-            next_action="fix_request",
-        )
-    return normalized
 
 
 def _optional_proxy_url(value: object) -> str | None:

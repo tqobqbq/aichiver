@@ -116,55 +116,72 @@ def test_request_body_and_url_identity_schema_is_canonical_and_cross_dialect() -
         assert index.dialect_options["postgresql"]["where"] is not None
         assert index.dialect_options["sqlite"]["where"] is not None
 
-    url_table = models.Base.metadata.tables["urls"]
-    assert url_table.c.request_body_id.nullable is True
-    assert url_table.c.request_retry_safe.nullable is False
-    assert url_table.c.idempotency_key.nullable is True
-    assert {foreign_key.target_fullname for foreign_key in url_table.c.request_body_id.foreign_keys} == {
-        "request_bodies.id"
-    }
-    unique_indexes = [index for index in url_table.indexes if index.unique]
-    assert {tuple(column.name for column in index.columns) for index in unique_indexes} == {
-        ("full_domain_id", "scheme_code", "method_code", "path"),
-        (
-            "full_domain_id",
-            "scheme_code",
-            "method_code",
-            "path",
-            "request_body_id",
-            "request_retry_safe",
-        ),
-        (
-            "full_domain_id",
-            "scheme_code",
-            "method_code",
-            "path",
-            "request_body_id",
-            "idempotency_key",
-        ),
-    }
-    for index in unique_indexes:
-        assert index.dialect_options["postgresql"]["where"] is not None
-        assert index.dialect_options["sqlite"]["where"] is not None
+    assert "urls" not in models.Base.metadata.tables
+    assert "request_method_codes" not in models.Base.metadata.tables
 
-    assert any(
-        tuple(column.name for column in constraint.columns) == ("id", "request_body_id")
-        for constraint in url_table.constraints
+    get_url_table = models.Base.metadata.tables["get_urls"]
+    for retired_column in ("method_code", "request_body_id", "request_retry_safe", "idempotency_key", "state"):
+        assert retired_column not in get_url_table.c
+    assert {str(foreign_key.target_fullname) for foreign_key in get_url_table.foreign_keys} == {
+        "full_domains.id",
+        "scheme_codes.id",
+    }
+    get_url_unique_constraints = {
+        constraint.name: tuple(column.name for column in constraint.columns)
+        for constraint in get_url_table.constraints
         if isinstance(constraint, UniqueConstraint)
-    )
+    }
+    assert get_url_unique_constraints == {
+        "uq_get_urls_identity": ("full_domain_id", "scheme_code", "path"),
+    }
+    assert not [index for index in get_url_table.indexes if index.unique]
+
+    post_url_table = models.Base.metadata.tables["post_urls"]
+    assert set(post_url_table.c.keys()) == {
+        "id",
+        "full_domain_id",
+        "scheme_code",
+        "path",
+        "request_content_type_code",
+        "original_url",
+        "created_at",
+        "updated_at",
+        "deleted_at",
+        "is_deleted",
+    }
+    assert post_url_table.c.request_content_type_code.nullable is False
+    assert {str(foreign_key.target_fullname) for foreign_key in post_url_table.foreign_keys} == {
+        "full_domains.id",
+        "scheme_codes.id",
+        "content_type_codes.id",
+    }
+    post_url_unique_constraints = {
+        constraint.name: tuple(column.name for column in constraint.columns)
+        for constraint in post_url_table.constraints
+        if isinstance(constraint, UniqueConstraint)
+    }
+    assert post_url_unique_constraints == {
+        "uq_post_urls_identity": ("full_domain_id", "scheme_code", "path", "request_content_type_code"),
+    }
 
     post_capture_table = models.Base.metadata.tables["post_captures"]
     assert post_capture_table.c.request_body_id.nullable is False
     assert "request_artifact_id" not in post_capture_table.c
     assert "request_content_type_code" not in post_capture_table.c
+    assert {str(foreign_key.target_fullname) for foreign_key in post_capture_table.c.url_id.foreign_keys} == {
+        "post_urls.id"
+    }
+    assert {
+        str(foreign_key.target_fullname) for foreign_key in post_capture_table.c.request_body_id.foreign_keys
+    } == {"request_bodies.id"}
     assert any(
         tuple(column.name for column in index.columns) == ("request_body_id", "url_id")
         for index in post_capture_table.indexes
     )
-    assert any(
-        tuple(column.name for column in constraint.columns) == ("url_id", "request_body_id")
-        and tuple(element.target_fullname for element in constraint.elements)
-        == ("urls.id", "urls.request_body_id")
+    # The request body is endpoint-independent now: no composite FK ties
+    # (url_id, request_body_id) back to the url row.
+    assert all(
+        len(constraint.columns) == 1
         for constraint in post_capture_table.constraints
         if isinstance(constraint, ForeignKeyConstraint)
     )
@@ -289,22 +306,27 @@ def test_get_or_create_helpers_recover_from_concurrent_unique_conflicts(
         recovered_body = shared_storage.get_or_create_request_body(db, payload, "application/json")
     assert recovered_body.id == request_body.id
 
-    url = shared_storage.get_or_create_url(
+    get_url = shared_storage.get_or_create_url(db, "https://example.com/items")
+    db.commit()
+    with monkeypatch.context() as scoped:
+        _hide_first_query_result(scoped, db, models.GetUrl)
+        recovered_get_url = shared_storage.get_or_create_url(db, "https://example.com/items")
+    assert recovered_get_url.id == get_url.id
+
+    post_url = shared_storage.get_or_create_post_url(
         db,
         "https://example.com/items",
-        "post",
-        request_body_id=request_body.id,
+        request_content_type="application/json",
     )
     db.commit()
     with monkeypatch.context() as scoped:
-        _hide_first_query_result(scoped, db, models.Url)
-        recovered_url = shared_storage.get_or_create_url(
+        _hide_first_query_result(scoped, db, models.PostUrl)
+        recovered_post_url = shared_storage.get_or_create_post_url(
             db,
             "https://example.com/items",
-            "post",
-            request_body_id=request_body.id,
+            request_content_type="application/json",
         )
-    assert recovered_url.id == url.id
+    assert recovered_post_url.id == post_url.id
 
 
 def test_root_and_subdomain_full_domain_identity_is_unique_and_race_safe(
@@ -379,158 +401,45 @@ def test_response_content_type_codebook_accepts_normalized_values_longer_than_re
     assert len(stored_name) > 255
 
 
-def test_get_or_create_url_enforces_method_body_combinations_and_partial_uniqueness(request_identity_db) -> None:
+def test_get_and_post_url_identity_is_unique_at_the_database_level(request_identity_db) -> None:
     db, _storage = request_identity_db
-    request_body = shared_storage.get_or_create_request_body(db, b"", "application/json")
-    other_request_body = shared_storage.get_or_create_request_body(db, b"{}", "application/json")
 
     get_url = shared_storage.get_or_create_url(db, "https://example.com/items?page=1")
-    same_get_url = shared_storage.get_or_create_url(db, "https://example.com/items?page=1", "GET")
-    post_url = shared_storage.get_or_create_url(
+    same_get_url = shared_storage.get_or_create_url(db, "https://example.com/items?page=1")
+    post_url = shared_storage.get_or_create_post_url(
         db,
         "https://example.com/items?page=1",
-        "POST",
-        request_body_id=request_body.id,
+        request_content_type="application/json",
     )
-    same_post_url = shared_storage.get_or_create_url(
+    same_post_url = shared_storage.get_or_create_post_url(
         db,
         "https://example.com/items?page=1",
-        "post",
-        request_body_id=request_body.id,
-    )
-    other_post_url = shared_storage.get_or_create_url(
-        db,
-        "https://example.com/items?page=1",
-        "post",
-        request_body_id=other_request_body.id,
+        request_content_type=" Application/JSON ",
     )
 
     assert same_get_url.id == get_url.id
     assert same_post_url.id == post_url.id
-    assert post_url.id != get_url.id
-    assert other_post_url.id != post_url.id
-    assert get_url.request_body_id is None
-    assert post_url.request_body_id == request_body.id
-
-    with pytest.raises(ValueError, match="GET"):
-        shared_storage.get_or_create_url(
-            db,
-            "https://example.com/items?page=2",
-            "get",
-            request_body_id=request_body.id,
-        )
-    with pytest.raises(ValueError, match="POST"):
-        shared_storage.get_or_create_url(db, "https://example.com/items?page=2", "post")
-
     db.commit()
-    get_identity = {
-        "full_domain_id": get_url.full_domain_id,
-        "scheme_code": get_url.scheme_code,
-        "method_code": get_url.method_code,
-        "path": get_url.path,
-    }
-    post_identity = {
-        "full_domain_id": post_url.full_domain_id,
-        "scheme_code": post_url.scheme_code,
-        "method_code": post_url.method_code,
-        "path": post_url.path,
-        "request_body_id": post_url.request_body_id,
-    }
-
-    db.add(models.Url(**get_identity, original_url=get_url.original_url, request_body_id=None))
-    with pytest.raises(IntegrityError):
-        db.flush()
-    db.rollback()
-
-    db.add(models.Url(**post_identity, original_url=post_url.original_url))
-    with pytest.raises(IntegrityError):
-        db.flush()
-    db.rollback()
-
-
-def test_post_url_identity_includes_replay_policy_and_idempotency_key(request_identity_db) -> None:
-    db, _storage = request_identity_db
-    body = shared_storage.get_or_create_request_body(db, b"{}", "application/json")
-
-    unsafe = shared_storage.get_or_create_url(
-        db,
-        "https://example.com/commit",
-        "post",
-        request_body_id=body.id,
-    )
-    explicit_safe = shared_storage.get_or_create_url(
-        db,
-        "https://example.com/commit",
-        "post",
-        request_body_id=body.id,
-        request_retry_safe=True,
-    )
-    keyed_first = shared_storage.get_or_create_url(
-        db,
-        "https://example.com/commit",
-        "post",
-        request_body_id=body.id,
-        idempotency_key="operation-1",
-    )
-    keyed_same = shared_storage.get_or_create_url(
-        db,
-        "https://example.com/commit",
-        "post",
-        request_body_id=body.id,
-        idempotency_key="operation-1",
-    )
-    keyed_other = shared_storage.get_or_create_url(
-        db,
-        "https://example.com/commit",
-        "post",
-        request_body_id=body.id,
-        idempotency_key="operation-2",
-    )
-
-    assert len({unsafe.id, explicit_safe.id, keyed_first.id, keyed_other.id}) == 4
-    assert keyed_same.id == keyed_first.id
-    assert unsafe.request_retry_safe is False
-    assert explicit_safe.request_retry_safe is True
-    assert keyed_first.request_retry_safe is True
-    assert keyed_first.idempotency_key == "operation-1"
-
-    with pytest.raises(ValueError, match="GET request cannot"):
-        shared_storage.get_or_create_url(
-            db,
-            "https://example.com/commit",
-            "get",
-            request_retry_safe=True,
-        )
-    with pytest.raises(ValueError, match="control characters"):
-        shared_storage.get_or_create_url(
-            db,
-            "https://example.com/commit",
-            "post",
-            request_body_id=body.id,
-            idempotency_key="bad\rkey",
-        )
-
-
-def test_post_capture_request_body_must_match_url_request_identity(request_identity_db) -> None:
-    db, _storage = request_identity_db
-    first_body = shared_storage.get_or_create_request_body(db, b'{"page": 1}', "application/json")
-    other_body = shared_storage.get_or_create_request_body(db, b'{"page": 2}', "application/json")
-    url = shared_storage.get_or_create_url(
-        db,
-        "https://example.com/items",
-        "post",
-        request_body_id=first_body.id,
-    )
 
     db.add(
-        models.PostCapture(
-            url_id=url.id,
-            script_id=1,
-            request_body_id=other_body.id,
-            response_artifact_id=None,
-            content_type_code=None,
-            final_url="https://example.com/items",
-            is_deleted=False,
+        models.GetUrl(
+            full_domain_id=get_url.full_domain_id,
+            scheme_code=get_url.scheme_code,
+            path=get_url.path,
+            original_url=get_url.original_url,
+        )
+    )
+    with pytest.raises(IntegrityError):
+        db.flush()
+    db.rollback()
+
+    db.add(
+        models.PostUrl(
+            full_domain_id=post_url.full_domain_id,
+            scheme_code=post_url.scheme_code,
+            path=post_url.path,
+            request_content_type_code=post_url.request_content_type_code,
+            original_url=post_url.original_url,
         )
     )
     with pytest.raises(IntegrityError):
@@ -541,15 +450,14 @@ def test_post_capture_request_body_must_match_url_request_identity(request_ident
 def test_request_artifact_content_type_is_inferred_through_request_body(request_identity_db) -> None:
     db, _storage = request_identity_db
     request_body = shared_storage.get_or_create_request_body(db, b'{"page": 1}', "application/json")
-    url = shared_storage.get_or_create_url(
+    post_url = shared_storage.get_or_create_post_url(
         db,
         "https://example.com/items",
-        "post",
-        request_body_id=request_body.id,
+        request_content_type="application/json",
     )
     db.add(
         models.PostCapture(
-            url_id=url.id,
+            url_id=post_url.id,
             script_id=1,
             request_body_id=request_body.id,
             response_artifact_id=None,
@@ -563,9 +471,8 @@ def test_request_artifact_content_type_is_inferred_through_request_body(request_
     assert _infer_artifact_content_type(SimpleNamespace(db=db), request_body.artifact_id) == "application/json"
 
 
-def test_url_identity_distinguishes_non_default_ports_for_get_and_post(request_identity_db) -> None:
+def test_url_identity_distinguishes_non_default_ports_and_post_content_types(request_identity_db) -> None:
     db, _storage = request_identity_db
-    request_body = shared_storage.get_or_create_request_body(db, b'{"page": 1}', "application/json")
 
     implicit_https = shared_storage.get_or_create_url(db, "https://example.com/items?page=1")
     explicit_https_default = shared_storage.get_or_create_url(db, "https://example.com:443/items?page=1")
@@ -575,40 +482,46 @@ def test_url_identity_distinguishes_non_default_ports_for_get_and_post(request_i
     explicit_http_default = shared_storage.get_or_create_url(db, "http://example.com:80/items?page=1")
     alternate_http = shared_storage.get_or_create_url(db, "http://example.com:8080/items?page=1")
 
-    implicit_post = shared_storage.get_or_create_url(
+    json_post = shared_storage.get_or_create_post_url(
         db,
         "https://example.com/items?page=1",
-        "post",
-        request_body_id=request_body.id,
+        request_content_type="application/json",
     )
-    explicit_default_post = shared_storage.get_or_create_url(
+    explicit_default_json_post = shared_storage.get_or_create_post_url(
         db,
         "https://example.com:443/items?page=1",
-        "post",
-        request_body_id=request_body.id,
+        request_content_type="application/json",
     )
-    alternate_post = shared_storage.get_or_create_url(
+    form_post = shared_storage.get_or_create_post_url(
+        db,
+        "https://example.com/items?page=1",
+        request_content_type="application/x-www-form-urlencoded",
+    )
+    alternate_port_json_post = shared_storage.get_or_create_post_url(
         db,
         "https://example.com:8443/items?page=1",
-        "post",
-        request_body_id=request_body.id,
+        request_content_type="application/json",
     )
 
     assert explicit_https_default.id == implicit_https.id
     assert explicit_http_default.id == implicit_http.id
-    assert explicit_default_post.id == implicit_post.id
     assert len({implicit_https.id, alternate_https.id, other_https_port.id}) == 3
     assert alternate_http.id != implicit_http.id
-    assert alternate_post.id != implicit_post.id
+    assert explicit_default_json_post.id == json_post.id
+    assert form_post.id != json_post.id
+    assert alternate_port_json_post.id != json_post.id
     assert implicit_https.path == "/items?page=1"
     assert alternate_https.path == "@port=8443:/items?page=1"
-    assert alternate_post.path == "@port=8443:/items?page=1"
+    assert alternate_port_json_post.path == "@port=8443:/items?page=1"
 
     db.commit()
     db.expire_all()
-    assert db.get(models.Url, alternate_https.id).original_url == "https://example.com:8443/items?page=1"
-    assert db.get(models.Url, other_https_port.id).original_url == "https://example.com:9443/items?page=1"
-    assert db.get(models.Url, alternate_post.id).original_url == "https://example.com:8443/items?page=1"
+    assert db.get(models.GetUrl, alternate_https.id).original_url == "https://example.com:8443/items?page=1"
+    assert db.get(models.GetUrl, other_https_port.id).original_url == "https://example.com:9443/items?page=1"
+    assert (
+        db.get(models.PostUrl, alternate_port_json_post.id).original_url
+        == "https://example.com:8443/items?page=1"
+    )
 
 
 def test_find_get_url_by_identity_matches_default_ports_and_host_case(request_identity_db) -> None:
@@ -666,37 +579,6 @@ def test_get_or_create_url_revives_soft_deleted_identity_chain(request_identity_
     assert shared_storage.find_get_url_by_identity(db, target).id == revived.id
 
 
-def test_reviving_unsafe_post_url_preserves_terminal_frontier_state(request_identity_db) -> None:
-    db, _storage = request_identity_db
-    request_body = shared_storage.get_or_create_request_body(
-        db,
-        b"charge=1",
-        "application/x-www-form-urlencoded",
-    )
-    url_row = shared_storage.get_or_create_url(
-        db,
-        "https://example.com/charge",
-        "post",
-        request_body_id=request_body.id,
-    )
-    url_row.state = "post_completed"
-    url_row.is_deleted = True
-    url_row.deleted_at = datetime.now(UTC)
-    db.commit()
-
-    revived = shared_storage.get_or_create_url(
-        db,
-        "https://example.com/charge",
-        "post",
-        request_body_id=request_body.id,
-    )
-
-    assert revived.id == url_row.id
-    assert revived.is_deleted is False
-    assert revived.deleted_at is None
-    assert revived.state == "post_completed"
-
-
 def test_find_get_url_by_identity_keeps_non_default_ports_separate(request_identity_db) -> None:
     db, _storage = request_identity_db
 
@@ -720,10 +602,10 @@ def test_find_get_url_by_identity_is_read_only_and_rejects_userinfo(request_iden
     db, _storage = request_identity_db
     models_to_count = (
         models.SchemeCode,
-        models.RequestMethodCode,
         models.ApexDomain,
         models.FullDomain,
-        models.Url,
+        models.GetUrl,
+        models.PostUrl,
     )
     before = {model: db.query(model).count() for model in models_to_count}
 
@@ -743,51 +625,48 @@ def test_find_get_url_by_identity_is_read_only_and_rejects_userinfo(request_iden
     assert {model: db.query(model).count() for model in models_to_count} == before
 
 
-def test_url_ingress_rejects_unsupported_transport_method_and_body_combinations(request_identity_db) -> None:
+def test_url_ingress_rejects_unsupported_transport_and_malformed_urls(request_identity_db) -> None:
     db, _storage = request_identity_db
-    request_body = shared_storage.get_or_create_request_body(db, b"{}", "application/json")
 
     with pytest.raises(ValueError, match="http or https"):
         shared_storage.get_or_create_url(db, "ftp://example.com/archive")
-    with pytest.raises(ValueError, match="GET or POST"):
-        shared_storage.get_or_create_url(db, "https://example.com/archive", "delete")
     with pytest.raises(ValueError, match="hostname"):
         shared_storage.get_or_create_url(db, "https:///archive")
     with pytest.raises(ValueError, match="port"):
         shared_storage.get_or_create_url(db, "https://example.com:99999/archive")
     with pytest.raises(ValueError, match="userinfo"):
         shared_storage.get_or_create_url(db, "https://user:secret@example.com/archive")
-    with pytest.raises(ValueError, match="GET"):
-        shared_storage.ingest_discovered_url(
-            db,
-            "https://example.com/archive",
-            "get",
-            request_body_id=request_body.id,
-        )
-    with pytest.raises(ValueError, match="POST"):
-        shared_storage.ingest_discovered_url(db, "https://example.com/archive", "post")
+    with pytest.raises(ValueError, match="non-empty string"):
+        shared_storage.get_or_create_url(db, "")
+    with pytest.raises(ValueError, match="whitespace or control characters"):
+        shared_storage.get_or_create_url(db, " https://example.com/archive")
+    with pytest.raises(ValueError, match="whitespace or control characters"):
+        shared_storage.get_or_create_url(db, "https://example.com/archive\n")
+    with pytest.raises(ValueError, match="whitespace or control characters"):
+        shared_storage.get_or_create_url(db, "https://example.com/arch\tive")
     with pytest.raises(ValueError, match="http or https"):
         shared_storage.ingest_discovered_url(db, "ftp://example.com/archive")
-    with pytest.raises(ValueError, match="GET or POST"):
-        shared_storage.ingest_discovered_url(db, "https://example.com/archive", "delete")
+    with pytest.raises(ValueError, match="http or https"):
+        shared_storage.get_or_create_post_url(
+            db,
+            "ftp://example.com/archive",
+            request_content_type="application/json",
+        )
+    with pytest.raises(ValueError, match="content type must not be empty"):
+        shared_storage.get_or_create_post_url(db, "https://example.com/archive", request_content_type="")
 
     assert db.query(models.SchemeCode).count() == 0
-    assert db.query(models.RequestMethodCode).count() == 0
     assert db.query(models.ApexDomain).count() == 0
     assert db.query(models.FullDomain).count() == 0
-    assert db.query(models.Url).count() == 0
+    assert db.query(models.GetUrl).count() == 0
+    assert db.query(models.PostUrl).count() == 0
 
-    post = shared_storage.ingest_discovered_url(
-        db,
-        "https://example.com:8443/archive",
-        "post",
-        request_body_id=request_body.id,
-    )
-    assert post.original_url == "https://example.com:8443/archive"
-    assert post.path == "@port=8443:/archive"
-    assert post.request_body_id == request_body.id
-    assert post.first_seen_at is not None
-    assert post.last_seen_at is not None
+    discovered = shared_storage.ingest_discovered_url(db, "https://example.com:8443/archive")
+    assert isinstance(discovered, models.GetUrl)
+    assert discovered.original_url == "https://example.com:8443/archive"
+    assert discovered.path == "@port=8443:/archive"
+    assert discovered.first_seen_at is not None
+    assert discovered.last_seen_at is not None
 
 
 class _DialectDb:

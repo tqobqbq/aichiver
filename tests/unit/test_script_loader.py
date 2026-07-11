@@ -40,6 +40,7 @@ def test_load_script_module_attaches_invalid_contract_report_for_non_script(tmp_
         "contract_kind": "unknown",
         "path": str(script.resolve(strict=False)),
         "hooks": {
+            "run": False,
             "simulate_schema": False,
             "apply_schema": False,
             "capture_url": False,

@@ -52,22 +52,11 @@ WebArchiver 当前目标不是“把所有抓取逻辑收进平台”，而是�
 - `capture_revisit_profile.py`
 - `script_execution.py`
 - `script_execution_types.py`
-- `frontier.py`
-- `frontier_types.py`
-- `frontier_projection_builder.py`
-- `frontier_projection_service.py`
-- `frontier_repository.py`
-- `frontier_runtime_queue.py`
-- `frontier_run_payloads.py`
-- `frontier_run_state.py`
-- `frontier_decision_audit.py`
+- `frontier.py` — sweep 驱动的抓取 runner（fast lane + 结果记账）
+- `sweep_frontier.py` — 轮转扫描调度：完成水位游标 + 轮次屏障
 - `frontier_feedback.py`
 - `frontier_capture_result_evidence.py`
 - `frontier_content_signature.py`
-- `frontier_projection_policy.py`
-- `frontier_projection_summary.py`
-- `frontier_revisit_policy.py`
-- `frontier_run_policy_evidence.py`
 - `readiness.py`
 - `script_doctor.py`
 - `worker_preflight.py`
@@ -79,13 +68,11 @@ WebArchiver 当前目标不是“把所有抓取逻辑收进平台”，而是�
 - `artifact_storage_repair.py`
 - `storage_lifecycle.py`
 - `topic_active_learning.py`
-- `topic_learning.py`
 - `generated_benchmark_payloads.py`
 - `generated_benchmark_examples.py`
 - `generated_benchmark_quality.py`
 - `generated_benchmarks.py` — historical facade for benchmark case scoring
 - `topic_review_payloads.py`
-- `topic_scorer_training.py`
 - `topic_review.py`
 
 ### `src/webarchiver/api/`
@@ -120,7 +107,7 @@ CLI 边界，只承载 parser、输出脱敏、gate/smoke 与通知 webhook 配�
 - `model_codes.py` — codebook、crawler script 和 script trial 表
 - `model_captures.py` — artifact、GET/POST capture 和 replay URL key index 表
 - `model_frontier.py` — URL/domain 与 topic review/scorer 表（frontier 状态列直接在 `urls` 上）
-- `model_site_ai.py` — apex、site-ai package/record、proxy/session/credential/handoff 表
+- `model_site_ai.py` — apex、site-ai package/record、proxy/session/credential 表
 - `enums.py`、`codebooks.py`、`session.py`、`schema_status.py`、`bootstrap.py`
 
 这里不承载业务编排；schema reset/drift 检查属于 `schema_status.py`，迁移真相仍由当前 final schema 与 ORM metadata 共同约束。
@@ -148,8 +135,6 @@ trial 包的 restricted subprocess runtime，负责：
 
 共享 crawl policy 原语，负责：
 
-- `path_heuristics.py` — frontier path heuristics
-- `frontier_strategy.py` — frontier strategy descriptors
 - `domain_identity.py` — domain identity helpers
 - `url_identity.py` — URL identity helpers
 
@@ -165,7 +150,6 @@ retry / revisit 投影策略位于 `application/frontier_revisit_policy.py`，�
 - `topic_profile.py` — topic profile config model / loader
 - `topic_terms.py` — topic term normalization / matching
 - `topic_link_scorer.py`、`topic_page_scorer.py` — 链接/页面主题评分
-- `topic_scorer_versions.py` — scorer 参数版本
 - `scale.py` — 0-100 分数钳制
 
 后续 frontier 增强时，这一目录的评分信号可能扩展为 frontier decision scorer。
@@ -270,7 +254,7 @@ HTTP 参数校验和数据库查询留在 `api/routes_replay.py`；可测试、�
 
 ### `src/webarchiver/ingest/`
 
-浏览器扩展 ingest 尚未落地，空包边界已删除。当前浏览器扩展只承载 human handoff；不要把它描述为完整单页采集/离线队列 ingest。
+浏览器扩展 ingest 尚未落地，空包边界已删除。不要把浏览器扩展描述为完整单页采集/离线队列 ingest。
 
 - `extension_ingest.py` 仍未实现
 
@@ -335,8 +319,7 @@ HTTP 参数校验和数据库查询留在 `api/routes_replay.py`；可测试、�
 - `src/webarchiver/application/archive_service.py`
 - `src/webarchiver/application/script_execution.py`
 - `src/webarchiver/application/frontier.py`
-- `src/webarchiver/application/frontier_runtime_queue.py`
-- `src/webarchiver/application/frontier_run_state.py`
+- `src/webarchiver/application/sweep_frontier.py`
 - `src/webarchiver/site_ai/generation_workflow.py`
 - `src/webarchiver/site_ai/script_generation.py`
 - `src/webarchiver/application/storage_lifecycle.py`
@@ -370,7 +353,7 @@ HTTP 参数校验和数据库查询留在 `api/routes_replay.py`；可测试、�
 
 ### 1. 根级模块边界需持续守住
 
-根级 `src/webarchiver/*.py` 已收敛到 `settings.py`、`paths.py`、`http_content_type.py`、`request_replay.py`、`main.py`；这不再是债务，但新代码不应重新扩大该层，`application/` 是规范编排边界。
+根级 `src/webarchiver/*.py` 已收敛到 `settings.py`、`paths.py`、`http_content_type.py`、`main.py`；这不再是债务，但新代码不应重新扩大该层，`application/` 是规范编排边界。
 
 ### 2. 路由真相已收敛，防止旧路径回流
 

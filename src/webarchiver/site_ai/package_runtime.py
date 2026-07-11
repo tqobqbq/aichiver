@@ -5,7 +5,10 @@ from pathlib import Path
 from typing import Any
 
 from webarchiver.db.enums import ScriptStatus
+from webarchiver.script_runtime.binding import ScriptRuntime, bind_runtime
+from webarchiver.script_runtime.loader import get_script_root
 from webarchiver.script_runtime.loader import load_script_module
+from webarchiver.script_runtime.routing import RouteResolver
 from webarchiver.site_ai.contracts import RecordSummary, RenderResult
 from webarchiver.site_ai.errors import SitePackageError
 from webarchiver.site_ai.package_crawlers import (
@@ -29,22 +32,24 @@ def package_dir_from_script_path(script_path: str | Path) -> Path:
 
 
 def get_record_by_url(package_dir: str | Path, url: str, *, db: Any | None = None, stage: str | None = None) -> list[RecordSummary]:
-    module = _load_routed_module(package_dir, url, db=db, stage=stage)
+    module, registered, routed_path = _load_routed_module(package_dir, url, db=db, stage=stage)
     fn = getattr(module, "get_record_by_url", None)
     if not callable(fn):
         raise SitePackageRuntimeError("routed site package script must define get_record_by_url")
-    payload = _call_entrypoint(fn, url, db=db, stage=stage)
+    payload = _call_bound(fn, url, db=db, stage=stage, registered=registered, routed_path=routed_path)
     if not isinstance(payload, list):
         raise SitePackageRuntimeError("get_record_by_url must return a list")
     return [RecordSummary.model_validate(item) for item in payload]
 
 
 def render_url(package_dir: str | Path, url: str, *, db: Any | None = None, stage: str | None = None) -> RenderResult:
-    module = _load_routed_module(package_dir, url, db=db, stage=stage)
+    module, registered, routed_path = _load_routed_module(package_dir, url, db=db, stage=stage)
     fn = getattr(module, "render_url", None)
     if not callable(fn):
         raise SitePackageRuntimeError("routed site package script must define render_url")
-    return RenderResult.model_validate(_call_entrypoint(fn, url, db=db, stage=stage))
+    return RenderResult.model_validate(
+        _call_bound(fn, url, db=db, stage=stage, registered=registered, routed_path=routed_path)
+    )
 
 
 def _load_routed_module(
@@ -53,7 +58,7 @@ def _load_routed_module(
     *,
     db: Any | None,
     stage: str | None,
-) -> Any:
+) -> tuple[Any, Any | None, Path]:
     root = Path(package_dir).expanduser().resolve(strict=False)
     manifest = load_package_manifest(root)
     router_entrypoint = manifest.entrypoints.get("router")
@@ -90,7 +95,7 @@ def _load_routed_module(
     if stage == "production" and registered is not None:
         if registered.status != ScriptStatus.ACTIVE or not registered.is_active:
             raise SitePackageRuntimeError("production manifest crawler is not active")
-    return load_script_module(str(routed_path))
+    return load_script_module(str(routed_path)), registered, routed_path
 
 
 def _resolve_routed_script_path(root: Path, script_path: str) -> Path:
@@ -109,3 +114,26 @@ def _call_entrypoint(fn: Any, value: str, *, db: Any | None, stage: str | None) 
     if stage is not None and "stage" in parameters:
         kwargs["stage"] = stage
     return fn(value, **kwargs)
+
+
+def _call_bound(
+    fn: Any,
+    value: str,
+    *,
+    db: Any | None,
+    stage: str | None,
+    registered: Any | None,
+    routed_path: Path,
+) -> Any:
+    if db is None or registered is None:
+        return _call_entrypoint(fn, value, db=db, stage=stage)
+    root = get_script_root()
+    runtime = ScriptRuntime(
+        db=db,
+        script_id=int(registered.id),
+        script_path=str(routed_path),
+        scripts_root=root,
+        route_resolver=RouteResolver(root),
+    )
+    with bind_runtime(runtime):
+        return _call_entrypoint(fn, value, db=db, stage=stage)

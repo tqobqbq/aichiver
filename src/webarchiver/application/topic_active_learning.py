@@ -5,14 +5,12 @@ from collections import Counter
 
 from sqlalchemy.orm import Session
 
-from webarchiver.application.frontier_projection_policy import OVERRIDE_URL_STATES
-from webarchiver.db.models import TopicPageLabelRecord, Url
+from webarchiver.db.models import TopicPageLabelRecord, GetUrl
 
 
 def select_candidates(
     db: Session,
     *,
-    active_scorer_version: str,
     limit: int = 100,
     candidate_pool_limit: int = 1000,
 ) -> dict[str, object]:
@@ -23,16 +21,16 @@ def select_candidates(
     bounded_limit = min(limit, 1000)
     bounded_pool_limit = min(max(candidate_pool_limit, bounded_limit), 10_000)
     rows = (
-        db.query(Url)
+        db.query(GetUrl)
         .filter(
-            Url.is_deleted.is_(False),
-            Url.state.notin_(OVERRIDE_URL_STATES),
+            GetUrl.is_deleted.is_(False),
+            GetUrl.suppression_reason.is_(None),
         )
         .order_by(
-            Url.uncertainty.desc(),
-            Url.topic_score.desc(),
-            Url.score.desc(),
-            Url.id.asc(),
+            GetUrl.uncertainty.desc(),
+            GetUrl.topic_score.desc(),
+            GetUrl.score.desc(),
+            GetUrl.id.asc(),
         )
         .limit(bounded_pool_limit)
         .all()
@@ -42,7 +40,7 @@ def select_candidates(
         candidate
         for url in rows
         if url.id not in labeled_url_ids
-        and (candidate := _candidate(url, active_scorer_version=active_scorer_version)) is not None
+        and (candidate := _candidate(url)) is not None
     ]
     candidates.sort(key=lambda item: (-int(item["review_priority"]), int(item["url_id"])))
     selected = candidates[:bounded_limit]
@@ -50,7 +48,6 @@ def select_candidates(
     return {
         "profile": "river-vowpal-inspired-topic-active-learning-candidate-selection-v1",
         "source": "urls",
-        "active_scorer_version": active_scorer_version,
         "limit": bounded_limit,
         "candidate_pool_limit": bounded_pool_limit,
         "candidate_pool_count": len(rows),
@@ -80,7 +77,7 @@ def topic_score_bucket(topic_score: int) -> str:
     return "80-100"
 
 
-def _labeled_url_ids(db: Session, rows: list[Url]) -> set[int]:
+def _labeled_url_ids(db: Session, rows: list[GetUrl]) -> set[int]:
     url_ids = sorted({int(url.id) for url in rows})
     if not url_ids:
         return set()
@@ -88,7 +85,7 @@ def _labeled_url_ids(db: Session, rows: list[Url]) -> set[int]:
     return {int(label.url_id) for label in labels if isinstance(getattr(label, "url_id", None), int)}
 
 
-def _candidate(url: Url, *, active_scorer_version: str) -> dict[str, object] | None:
+def _candidate(url: GetUrl) -> dict[str, object] | None:
     topic_score = _bounded_int(url.topic_score, minimum=0, maximum=100)
     uncertainty_score = _bounded_int(url.uncertainty, minimum=0, maximum=100)
     priority_score = _bounded_int(url.score, minimum=0, maximum=100)
@@ -103,7 +100,6 @@ def _candidate(url: Url, *, active_scorer_version: str) -> dict[str, object] | N
         "priority_score": priority_score,
         "sample_reason": "uncertain_topic_score",
         "review_priority": int(priority_score + uncertainty_score + boundary_bonus),
-        "scorer_version": active_scorer_version,
         "topic_bucket": topic_score_bucket(topic_score),
         "url_digest64": hashlib.sha256(original_url.encode("utf-8")).hexdigest()[:16],
     }

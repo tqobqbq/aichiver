@@ -1,7 +1,8 @@
 from __future__ import annotations
 
+from datetime import UTC, datetime
 from types import SimpleNamespace
-from unittest.mock import MagicMock, patch
+from unittest.mock import MagicMock
 
 from webarchiver.api.routes_executions import execution_trace, frontier_trace
 
@@ -10,41 +11,33 @@ def test_execution_trace_route_exists() -> None:
     assert callable(execution_trace)
 
 
-def test_frontier_trace_serializes_url_fetch_summary_from_runtime_projection() -> None:
-    projected_child = SimpleNamespace(
-        frontier_id=21,
-        url=SimpleNamespace(
-            id=21,
-            original_url="https://example.com/thread/1",
-            state="fetched",
-            last_capture_id=8,
-            last_http_status=None,
-            last_error_kind=None,
-            consecutive_failures=0,
-            last_attempted_at=None,
-            last_success_at=None,
-        ),
-        hints=SimpleNamespace(reason_tags=("content", "new-candidate")),
-        status="queued",
+def test_frontier_trace_serializes_recent_attempts() -> None:
+    attempted_at = datetime(2026, 7, 10, 12, 0, tzinfo=UTC)
+    row = SimpleNamespace(
+        id=21,
+        original_url="https://example.com/thread/1",
+        last_attempted_at=attempted_at,
+        last_error_kind=None,
+        last_capture_id=8,
+        consecutive_failures=0,
+        suppression_reason=None,
     )
     db = MagicMock()
+    db.query.return_value.filter.return_value.order_by.return_value.limit.return_value.all.return_value = [row]
 
-    with patch(
-        "webarchiver.api.routes_executions.service.frontier_runner.project_frontier",
-        return_value=[projected_child],
-    ):
-        result = frontier_trace(db=db)
+    result = frontier_trace(db=db)
 
     assert result == {
         "items": [
             {
                 "id": 21,
                 "url_id": 21,
-                "status": "queued",
-                "state": "fetched",
+                "url": "https://example.com/thread/1",
+                "last_attempted_at": attempted_at.isoformat(),
+                "last_error_kind": None,
                 "last_capture_id": 8,
                 "consecutive_failures": 0,
-                "reason": "content,new-candidate",
+                "suppression_reason": None,
             }
         ]
     }

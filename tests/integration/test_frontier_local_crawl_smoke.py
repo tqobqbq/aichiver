@@ -19,7 +19,7 @@ from webarchiver.candidate_discovery.config import cached_url_filter_policy
 from webarchiver.candidate_discovery.fast_feedback import FAST_LANE
 from webarchiver.candidate_discovery.pending import PendingTrainingFeatureCache
 from webarchiver.cli.workflow_commands import run_topic
-from webarchiver.db.models import GetCapture, Url
+from webarchiver.db.models import GetCapture, GetUrl
 from webarchiver.db.session import Base
 from webarchiver.settings import Settings, get_settings
 
@@ -68,7 +68,7 @@ def _configure(monkeypatch, tmp_path, *, seed_url: str) -> Settings:
     FAST_LANE.clear()
     pending = PendingTrainingFeatureCache(policy=policy)
     monkeypatch.setattr("webarchiver.candidate_discovery.pipeline.PENDING_TRAINING_FEATURES", pending)
-    monkeypatch.setattr("webarchiver.application.frontier_run_state.PENDING_TRAINING_FEATURES", pending)
+    monkeypatch.setattr("webarchiver.application.frontier.PENDING_TRAINING_FEATURES", pending)
     return settings
 
 
@@ -98,8 +98,8 @@ def test_frontier_small_local_crawl_admits_trains_and_fetches(tmp_path, monkeypa
             # seed page is HTML: scored at page level and its one link admitted
             assert seed_capture["result"]["discovered_count"] == 1
             assert seed_capture["result"]["page_topic_score"] >= 40
-            candidate = db.query(Url).filter(Url.original_url == candidate_url).one()
-            assert candidate.state == "queued"
+            candidate = db.query(GetUrl).filter(GetUrl.original_url == candidate_url).one()
+            assert candidate.last_attempted_at is None
             assert candidate.topic_score >= 70
             assert candidate.score >= 60
             assert candidate.uncertainty <= 30
@@ -108,17 +108,17 @@ def test_frontier_small_local_crawl_admits_trains_and_fetches(tmp_path, monkeypa
             assert run is not None
             assert run["status"] == "captured"
             assert run["capture_kind"] == "get"
-            assert run["source"] == "runtime_frontier_queue"
-            # the seed capture pushed the admitted link into the fast lane
-            assert run["runtime_frontier_queue"]["selected_source"] == "fast_lane"
+            assert run["url"] == candidate_url
             assert run["discovered_count"] == 0
             # article body is on-topic HTML -> pending feature trained with full reward
             assert run["page_topic_score"] >= 70
             assert run["candidate_learning"]["trained"] is True
             assert run["candidate_learning"]["reward"] == 1.0
 
+            service.frontier_runner.flush(db)
             db.refresh(candidate)
-            assert candidate.state == "fetched"
+            assert candidate.last_success_at is not None
+            assert candidate.last_error_kind is None
             assert candidate.last_capture_id == run["capture_id"]
             assert candidate.consecutive_failures == 0
             assert db.query(GetCapture).filter(GetCapture.final_url == candidate_url).count() == 1

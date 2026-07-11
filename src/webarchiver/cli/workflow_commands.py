@@ -87,7 +87,7 @@ def run_replay_capture(args: object, *, archive_service: object) -> None:
 
 
 _RESET_URLS_SQL = (
-    "UPDATE urls SET state='queued', score=0, topic_score=0, uncertainty=100, "
+    "UPDATE get_urls SET score=0, topic_score=0, uncertainty=100, "
     "content_signature=NULL, suppression_reason=NULL, last_attempted_at=NULL, "
     "last_success_at=NULL, last_capture_id=NULL, last_http_status=NULL, "
     "last_error_kind=NULL, consecutive_failures=0"
@@ -102,7 +102,7 @@ def run_seed_topic(args: object, *, archive_service: object) -> None:
         with SessionLocal() as db:
             db.execute(sa_text(_RESET_URLS_SQL))
             db.commit()
-        print(f"# reset urls frontier columns before seeding topic={profile.canonical_name!r}")
+        print(f"# reset get_urls frontier columns before seeding topic={profile.canonical_name!r}")
     seeded: list[dict[str, object]] = []
     for seed in profile.seed_urls:
         with SessionLocal() as db:
@@ -121,6 +121,11 @@ def run_seed_topic(args: object, *, archive_service: object) -> None:
 
 def run_frontier_loop(args: object, *, archive_service: object) -> None:
     from webarchiver.ai.online_model import save_model
+
+    workers = int(getattr(args, "workers", 0) or 0)
+    if workers > 0:
+        _run_frontier_pool(args, archive_service=archive_service, workers=workers)
+        return
 
     started = time.monotonic()
     iter_count = 0
@@ -165,6 +170,7 @@ def run_frontier_loop(args: object, *, archive_service: object) -> None:
                 f"# iter {iter_count} elapsed={int(elapsed)}s status_counts={dict(sorted(status_counts.items()))}",
                 flush=True,
             )
+    _flush_frontier(archive_service)
     save_model()
     print(
         json.dumps(
@@ -180,19 +186,56 @@ def run_frontier_loop(args: object, *, archive_service: object) -> None:
     )
 
 
+def _flush_frontier(archive_service: object) -> None:
+    """Persist buffered sweep outcomes before the loop returns."""
+    db = SessionLocal()
+    try:
+        archive_service.frontier_runner.flush(db)
+    finally:
+        _close_session(db)
+
+
+def _run_frontier_pool(args: object, *, archive_service: object, workers: int) -> None:
+    from webarchiver.ai.online_model import save_model
+    from webarchiver.application.crawl_pool import CrawlPool
+
+    settings = get_settings()
+    pool = CrawlPool(
+        archive_service.frontier_runner,
+        workers=workers,
+        min_interval_seconds=settings.crawl_apex_min_interval_seconds,
+        jitter_seconds=settings.crawl_apex_interval_jitter_seconds,
+    )
+    evidence = pool.crawl(
+        max_seconds=getattr(args, "max_seconds"),
+        max_iterations=getattr(args, "max_iterations"),
+    )
+    save_model()
+    print(json.dumps(evidence, indent=2, sort_keys=True))
+
+
 def run_topic_summary() -> None:
     from webarchiver.scoring.topic_profile import load_topic_profile
 
     profile = load_topic_profile(get_settings())
     with SessionLocal() as db:
-        urls_count = db.execute(sa_text("SELECT count(*) FROM urls")).scalar() or 0
+        urls_count = db.execute(sa_text("SELECT count(*) FROM get_urls")).scalar() or 0
         captures_count = db.execute(sa_text("SELECT count(*) FROM get_captures WHERE is_deleted=false")).scalar() or 0
-        status_rows = db.execute(sa_text("SELECT state, count(*) FROM urls GROUP BY state ORDER BY count(*) DESC")).all()
-        score_rows = db.execute(sa_text("SELECT (topic_score / 10) * 10 AS bucket, count(*) FROM urls GROUP BY bucket ORDER BY bucket DESC")).all()
+        attempt_rows = db.execute(
+            sa_text(
+                "SELECT CASE "
+                "WHEN suppression_reason IS NOT NULL THEN 'suppressed' "
+                "WHEN last_error_kind IS NOT NULL THEN 'failed' "
+                "WHEN last_success_at IS NOT NULL THEN 'fetched' "
+                "ELSE 'pending' END AS bucket, count(*) "
+                "FROM get_urls GROUP BY bucket ORDER BY count(*) DESC"
+            )
+        ).all()
+        score_rows = db.execute(sa_text("SELECT (topic_score / 10) * 10 AS bucket, count(*) FROM get_urls GROUP BY bucket ORDER BY bucket DESC")).all()
         domain_rows = db.execute(
             sa_text(
                 "SELECT ad.apex_hostname, count(*) "
-                "FROM urls u "
+                "FROM get_urls u "
                 "JOIN full_domains fd ON fd.id = u.full_domain_id "
                 "JOIN apex_domains ad ON ad.id = fd.apex_domain_id "
                 "GROUP BY ad.apex_hostname ORDER BY count(*) DESC LIMIT 10"
@@ -207,7 +250,7 @@ def run_topic_summary() -> None:
                     "urls": int(urls_count),
                     "get_captures": int(captures_count),
                 },
-                "url_states": {str(row[0]): int(row[1]) for row in status_rows},
+                "url_attempt_buckets": {str(row[0]): int(row[1]) for row in attempt_rows},
                 "topic_score_buckets": [{"bucket_low": int(row[0]), "count": int(row[1])} for row in score_rows],
                 "top_apex_domains": [{"apex": str(row[0]), "count": int(row[1])} for row in domain_rows],
             },
@@ -284,6 +327,7 @@ def run_topic(args: object, *, archive_service: object) -> None:
         "elapsed_seconds": round(time.monotonic() - loop_started, 1),
         "status_counts": status_counts,
     }
+    _flush_frontier(archive_service)
     save_model()
 
     extractor_results: list[dict[str, object]] = []
@@ -319,8 +363,8 @@ def run_topic(args: object, *, archive_service: object) -> None:
     with SessionLocal() as db:
         totals = db.execute(
             sa_text(
-                "SELECT (SELECT count(*) FROM urls) urls, "
-                "(SELECT count(*) FROM urls WHERE state='fetched') fetched_urls, "
+                "SELECT (SELECT count(*) FROM get_urls) urls, "
+                "(SELECT count(*) FROM get_urls WHERE last_success_at IS NOT NULL) fetched_urls, "
                 "(SELECT count(*) FROM get_captures WHERE is_deleted=false) captures, "
                 "(SELECT count(*) FROM crawler_scripts) scripts "
             )

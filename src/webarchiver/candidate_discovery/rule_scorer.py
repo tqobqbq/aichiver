@@ -4,7 +4,7 @@ from webarchiver.candidate_discovery.features import hashed_feature_vector
 from webarchiver.candidate_discovery.types import CandidateScore, UrlCandidate
 from webarchiver.scoring.link_features import compute_features
 from webarchiver.scoring.scale import clamp_score
-from webarchiver.scoring.topic_link_scorer import TopicScorerParameters, score_topic_link_with_parameters
+from webarchiver.scoring.topic_link_scorer import score_topic_link
 from webarchiver.scoring.topic_profile import TopicProfile
 
 
@@ -22,7 +22,6 @@ def score_candidate(
     candidate: UrlCandidate,
     *,
     topic_profile: TopicProfile | None,
-    scorer_parameters: TopicScorerParameters,
     source_page_score: int,
 ) -> UrlCandidate:
     relevance = 0
@@ -38,7 +37,7 @@ def score_candidate(
             dom_region=candidate.dom_region,
             source_page_score=source_page_score,
         )
-        topic_score = score_topic_link_with_parameters(topic_profile, link_features, scorer_parameters)
+        topic_score = score_topic_link(topic_profile, link_features)
         relevance = topic_score.hit_score
         uncertainty = topic_score.uncertainty_score
         breakdown = dict(topic_score.breakdown)

@@ -9,12 +9,13 @@ def test_render_script_template_contains_class_name() -> None:
         module_capture_transport='webarchiver.capture.requests_capture.fetch_url',
         script_tables=['generated_records'],
     )
-    assert 'from scripts.system.site_script_base import SiteScript' in content
-    assert 'class MyGeneratedScript(SiteScript)' in content
+    assert 'from scripts.system.script_base import ScriptBase' in content
+    assert 'class MyGeneratedScript(ScriptBase)' in content
     assert 'generated_records' in content
     assert 'save_useful_information_only = True' in content
     assert 'package_dir = str(_Path(__file__).resolve().parent)' in content
     assert 'render_capture = _SCRIPT.render_capture' in content
+    assert 'run = _SCRIPT.run' in content
     assert 'render_record' not in content
 
 

@@ -5,14 +5,14 @@ from datetime import datetime
 from sqlalchemy import Boolean, DateTime, ForeignKey, Index, Integer, String, Text, UniqueConstraint
 from sqlalchemy.orm import Mapped, mapped_column
 
-from webarchiver.db.model_base import Base, JSONB, SoftDeleteMixin, TimestampMixin
+from webarchiver.db.model_base import Base, BigIntPk, JSONB, SoftDeleteMixin, TimestampMixin
 
 
 class ApexDomain(TimestampMixin, SoftDeleteMixin, Base):
     __tablename__ = "apex_domains"
     __table_args__ = (UniqueConstraint("apex_hostname", name="uq_apex_domain_host"),)
 
-    id: Mapped[int] = mapped_column(primary_key=True)
+    id: Mapped[int] = mapped_column(BigIntPk, primary_key=True)
     apex_hostname: Mapped[str] = mapped_column(String(255), index=True)
     status: Mapped[str] = mapped_column(String(50), default="active")
     seen_http: Mapped[bool] = mapped_column(Boolean, default=False)
@@ -32,7 +32,7 @@ class SiteAiPackage(TimestampMixin, Base):
         Index("ix_site_ai_packages_script", "script_id"),
     )
 
-    id: Mapped[int] = mapped_column(primary_key=True)
+    id: Mapped[int] = mapped_column(BigIntPk, primary_key=True)
     apex_domain_id: Mapped[int] = mapped_column(ForeignKey("apex_domains.id"), nullable=False, index=True)
     script_id: Mapped[int | None] = mapped_column(ForeignKey("crawler_scripts.id"), nullable=True)
     apex_hostname: Mapped[str] = mapped_column(String(255), nullable=False)
@@ -59,7 +59,7 @@ class SiteAiTrialRun(TimestampMixin, Base):
     __tablename__ = "site_ai_trial_runs"
     __table_args__ = (Index("ix_site_ai_trial_runs_package_status", "site_package_id", "status"),)
 
-    id: Mapped[int] = mapped_column(primary_key=True)
+    id: Mapped[int] = mapped_column(BigIntPk, primary_key=True)
     site_package_id: Mapped[int] = mapped_column(ForeignKey("site_ai_packages.id"), nullable=False, index=True)
     apex_domain_id: Mapped[int] = mapped_column(ForeignKey("apex_domains.id"), nullable=False, index=True)
     script_id: Mapped[int | None] = mapped_column(ForeignKey("crawler_scripts.id"), nullable=True)
@@ -92,7 +92,7 @@ class SiteAiRecordView(TimestampMixin, SoftDeleteMixin, Base):
         Index("ix_site_ai_records_package_stage", "site_package_id", "stage"),
     )
 
-    id: Mapped[int] = mapped_column(primary_key=True)
+    id: Mapped[int] = mapped_column(BigIntPk, primary_key=True)
     apex_domain_id: Mapped[int] = mapped_column(ForeignKey("apex_domains.id"), nullable=False, index=True)
     site_package_id: Mapped[int] = mapped_column(ForeignKey("site_ai_packages.id"), nullable=False, index=True)
     script_id: Mapped[int | None] = mapped_column(ForeignKey("crawler_scripts.id"), nullable=True)
@@ -109,7 +109,7 @@ class ProxyEndpoint(TimestampMixin, SoftDeleteMixin, Base):
     __tablename__ = "proxy_endpoints"
     __table_args__ = (UniqueConstraint("proxy_url", name="uq_proxy_endpoints_url"),)
 
-    id: Mapped[int] = mapped_column(primary_key=True)
+    id: Mapped[int] = mapped_column(BigIntPk, primary_key=True)
     proxy_url: Mapped[str] = mapped_column(String(500), nullable=False)
     label: Mapped[str | None] = mapped_column(String(120), nullable=True)
     enabled: Mapped[bool] = mapped_column(Boolean, default=True, nullable=False)
@@ -126,7 +126,7 @@ class ApexSession(TimestampMixin, Base):
     __tablename__ = "apex_sessions"
     __table_args__ = (UniqueConstraint("apex_domain_id", name="uq_apex_sessions_apex"),)
 
-    id: Mapped[int] = mapped_column(primary_key=True)
+    id: Mapped[int] = mapped_column(BigIntPk, primary_key=True)
     apex_domain_id: Mapped[int] = mapped_column(ForeignKey("apex_domains.id"), index=True, nullable=False)
     cookies_json: Mapped[dict | None] = mapped_column(JSONB, nullable=True)
     sticky_proxy_id: Mapped[int | None] = mapped_column(ForeignKey("proxy_endpoints.id"), nullable=True)
@@ -142,7 +142,7 @@ class ApexCredential(TimestampMixin, SoftDeleteMixin, Base):
     __tablename__ = "apex_credentials"
     __table_args__ = (UniqueConstraint("apex_domain_id", "is_deleted", name="uq_apex_credentials_apex"),)
 
-    id: Mapped[int] = mapped_column(primary_key=True)
+    id: Mapped[int] = mapped_column(BigIntPk, primary_key=True)
     apex_domain_id: Mapped[int] = mapped_column(ForeignKey("apex_domains.id"), index=True, nullable=False)
     login_url: Mapped[str] = mapped_column(Text, nullable=False)
     login_kind: Mapped[str] = mapped_column(String(16), default="form_post", nullable=False)
@@ -153,22 +153,3 @@ class ApexCredential(TimestampMixin, SoftDeleteMixin, Base):
     secret_enc: Mapped[str] = mapped_column(Text, nullable=False)
     success_markers_json: Mapped[dict | None] = mapped_column(JSONB, nullable=True)
 
-
-class PendingHumanChallenge(TimestampMixin, Base):
-    __tablename__ = "pending_human_challenges"
-    __table_args__ = (
-        Index("ix_pending_human_status_created", "status", "created_at"),
-        Index("ix_pending_human_apex", "apex_domain_id"),
-    )
-
-    id: Mapped[int] = mapped_column(primary_key=True)
-    url_id: Mapped[int] = mapped_column(ForeignKey("urls.id"), index=True, nullable=False)
-    apex_domain_id: Mapped[int] = mapped_column(ForeignKey("apex_domains.id"), index=True, nullable=False)
-    challenge_kind: Mapped[str] = mapped_column(String(24), default="unknown", nullable=False)
-    status: Mapped[str] = mapped_column(String(16), default="pending", nullable=False)
-    claim_token: Mapped[str | None] = mapped_column(String(64), nullable=True)
-    final_url: Mapped[str | None] = mapped_column(Text, nullable=True)
-    detail_json: Mapped[dict | None] = mapped_column(JSONB, nullable=True)
-    claimed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
-    solved_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
-    expires_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)

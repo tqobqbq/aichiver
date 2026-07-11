@@ -75,13 +75,7 @@ def test_repository_structure_doc_marks_canonical_entrypoints_and_transition_deb
     assert "capture_replay_interpretation.py" in structure
     assert "capture_revisit_profile.py" in structure
     assert "script_execution_types.py" in structure
-    assert "frontier_projection_builder.py" in structure
-    assert "frontier_projection_service.py" in structure
-    assert "frontier_repository.py" in structure
-    assert "frontier_runtime_queue.py" in structure
-    assert "frontier_run_payloads.py" in structure
-    assert "frontier_run_state.py" in structure
-    assert "frontier_decision_audit.py" in structure
+    assert "sweep_frontier.py" in structure
     assert "frontier_feedback.py" in structure
     assert "artifact_storage_inventory.py" in structure
     assert "artifact_storage_health.py" in structure
@@ -93,7 +87,6 @@ def test_repository_structure_doc_marks_canonical_entrypoints_and_transition_deb
     assert "generated_benchmark_quality.py" in structure
     assert "generated_benchmarks.py" in structure
     assert "topic_review_payloads.py" in structure
-    assert "topic_scorer_training.py" in structure
     assert "src/webarchiver/route_packages/" in structure
     assert "lifecycle.py" in structure
     assert "generation_inputs.py" in structure

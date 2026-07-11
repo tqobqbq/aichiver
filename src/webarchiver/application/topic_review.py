@@ -5,8 +5,7 @@ from datetime import UTC, datetime
 from sqlalchemy.orm import Session
 
 from webarchiver.db.enums import TopicPageLabel, TopicTermStatus
-from webarchiver.db.models import TopicPageLabelRecord, TopicScorerVersion, TopicTermCandidate, Url
-from webarchiver.scoring.topic_link_scorer import TOPIC_LINK_SCORER_VERSION
+from webarchiver.db.models import TopicPageLabelRecord, TopicTermCandidate, GetUrl
 from webarchiver.application.topic_review_payloads import (
     LABEL_STUDIO_IMPORT_PROFILE,
     candidate_terms_from_url,
@@ -31,18 +30,18 @@ from webarchiver.application.topic_review_payloads import (
 class TopicReviewService:
     def review_queue(self, db: Session, *, limit: int = 25) -> list[dict[str, object]]:
         rows = (
-            db.query(Url, TopicPageLabelRecord)
-            .outerjoin(TopicPageLabelRecord, TopicPageLabelRecord.url_id == Url.id)
+            db.query(GetUrl, TopicPageLabelRecord)
+            .outerjoin(TopicPageLabelRecord, TopicPageLabelRecord.url_id == GetUrl.id)
             .filter(
-                Url.is_deleted.is_(False),
+                GetUrl.is_deleted.is_(False),
                 TopicPageLabelRecord.id.is_(None),
-                Url.suppression_reason.is_(None),
+                GetUrl.suppression_reason.is_(None),
             )
             .order_by(
-                Url.topic_score.desc(),
-                Url.uncertainty.desc(),
-                Url.score.desc(),
-                Url.id.asc(),
+                GetUrl.topic_score.desc(),
+                GetUrl.uncertainty.desc(),
+                GetUrl.score.desc(),
+                GetUrl.id.asc(),
             )
             .limit(max(limit * 5, limit))
             .all()
@@ -63,14 +62,12 @@ class TopicReviewService:
         return candidates[:limit]
 
     def export_label_studio_tasks(self, db: Session, *, limit: int = 25) -> dict[str, object]:
-        scorer_version = self._normalize_scorer_version_for_db(db, scorer_version=None)
         items_probe = self.review_queue(db, limit=limit + 1)
         items = items_probe[:limit]
-        tasks = [label_studio_task(item, scorer_version=scorer_version) for item in items]
+        tasks = [label_studio_task(item) for item in items]
         return {
             "profile": "label-studio-inspired-topic-review-task-export-v1",
             "source": "urls_review_queue",
-            "scorer_version": scorer_version,
             "task_count": len(tasks),
             "task_limit": limit,
             "task_truncated": len(items_probe) > limit,
@@ -164,8 +161,8 @@ class TopicReviewService:
 
     def mine_term_candidates(self, db: Session, *, limit: int = 50) -> list[dict[str, object]]:
         rows = (
-            db.query(Url, TopicPageLabelRecord)
-            .join(TopicPageLabelRecord, TopicPageLabelRecord.url_id == Url.id)
+            db.query(GetUrl, TopicPageLabelRecord)
+            .join(TopicPageLabelRecord, TopicPageLabelRecord.url_id == GetUrl.id)
             .filter(TopicPageLabelRecord.label.in_((TopicPageLabel.STRONG, TopicPageLabel.IRRELEVANT)))
             .limit(max(limit * 20, limit))
             .all()
@@ -229,74 +226,36 @@ class TopicReviewService:
         db: Session,
         *,
         limit: int = 100,
-        scorer_version: str | None = None,
     ) -> list[dict[str, object]]:
-        scorer_version = self._normalize_scorer_version_for_db(db, scorer_version=scorer_version)
         rows = (
-            db.query(TopicPageLabelRecord, Url)
-            .join(Url, Url.id == TopicPageLabelRecord.url_id)
-            .filter(Url.is_deleted.is_(False))
+            db.query(TopicPageLabelRecord, GetUrl)
+            .join(GetUrl, GetUrl.id == TopicPageLabelRecord.url_id)
+            .filter(GetUrl.is_deleted.is_(False))
             .order_by(TopicPageLabelRecord.created_at.desc(), TopicPageLabelRecord.id.desc())
             .limit(limit)
             .all()
         )
-        return [
-            serialize_training_example(label, url, scorer_version=scorer_version)
-            for label, url in rows
-        ]
+        return [serialize_training_example(label, url) for label, url in rows]
 
     def create_training_dataset_snapshot(
         self,
         db: Session,
         *,
         limit: int = 100,
-        scorer_version: str | None = None,
     ) -> dict[str, object]:
-        scorer_version = self._normalize_scorer_version_for_db(db, scorer_version=scorer_version)
-        examples = self.export_training_examples(db, limit=limit, scorer_version=scorer_version)
-        evaluation_report = training_dataset_evaluation_report(
-            examples,
-            scorer_version=scorer_version,
-        )
+        examples = self.export_training_examples(db, limit=limit)
         return {
-            "scorer_version": scorer_version,
-            "evaluation_report": evaluation_report,
+            "evaluation_report": training_dataset_evaluation_report(examples),
             "examples": examples,
         }
 
-    def _normalize_scorer_version_for_db(self, db: Session | None, *, scorer_version: str | None) -> str:
-        value = (scorer_version or TOPIC_LINK_SCORER_VERSION).strip()
-        if scorer_version is None and db is not None:
-            value = self._active_topic_scorer_version(db)
-        return value or TOPIC_LINK_SCORER_VERSION
-
-    def _active_topic_scorer_version(self, db: Session) -> str:
-        try:
-            row = (
-                db.query(TopicScorerVersion)
-                .filter(
-                    TopicScorerVersion.scorer_kind == "rule_weighted_topic_link",
-                    TopicScorerVersion.status == "active",
-                )
-                .order_by(TopicScorerVersion.activated_at.desc(), TopicScorerVersion.id.desc())
-                .first()
-            )
-        except Exception:
-            return TOPIC_LINK_SCORER_VERSION
-        if isinstance(row, TopicScorerVersion) and row.version:
-            return row.version
-        return TOPIC_LINK_SCORER_VERSION
-
     def _apply_page_label_to_url(self, db: Session, *, url_id: int, label: TopicPageLabel) -> None:
-        url = db.query(Url).filter(Url.id == url_id).one_or_none()
+        url = db.query(GetUrl).filter(GetUrl.id == url_id).one_or_none()
         if url is None:
             return
         if label == TopicPageLabel.IRRELEVANT:
-            url.state = "suppressed"
             url.suppression_reason = "review-irrelevant"
             return
-        if url.state in {"suppressed", "retired"}:
-            url.state = "queued"
         url.suppression_reason = None
         if label == TopicPageLabel.STRONG:
             url.score = 100

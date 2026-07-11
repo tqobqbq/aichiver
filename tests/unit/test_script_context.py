@@ -62,22 +62,36 @@ def test_script_context_uses_storage_helpers(monkeypatch) -> None:
         raising=False,
     )
     monkeypatch.setattr(script_context_module, "get_or_create_url", fake_helper("url", "url-row"))
+    monkeypatch.setattr(script_context_module, "get_or_create_post_url", fake_helper("post_url", "post-url-row"))
     monkeypatch.setattr(script_context_module, "store_artifact", fake_helper("artifact", "artifact-row"))
 
     assert ctx.get_or_create_apex_domain("https://example.com") == "apex-row"
     assert ctx.get_or_create_full_domain("https://example.com") == "full-row"
     assert ctx.get_or_create_request_body(b"data", "application/json") == "request-body-row"
-    assert ctx.get_or_create_url("https://example.com", "post", request_body_id=9) == "url-row"
+    assert ctx.get_or_create_url("https://example.com") == "url-row"
+    assert (
+        ctx.get_or_create_post_url(
+            "https://example.com",
+            request_content_type="application/json",
+        )
+        == "post-url-row"
+    )
     assert ctx.store_artifact(b"data", "text/html") == "artifact-row"
     assert [name for name, _args, _kwargs in calls] == [
         "apex",
         "full",
         "request_body",
         "url",
+        "post_url",
         "artifact",
     ]
     assert calls[2] == ("request_body", (db, b"data", "application/json"), {})
-    assert calls[3] == ("url", (db, "https://example.com", "post"), {"request_body_id": 9})
+    assert calls[3] == ("url", (db, "https://example.com"), {})
+    assert calls[4] == (
+        "post_url",
+        (db, "https://example.com"),
+        {"request_content_type": "application/json"},
+    )
 
 
 def test_shared_storage_builds_content_addressed_artifact_key_by_namespace_and_digest() -> None:

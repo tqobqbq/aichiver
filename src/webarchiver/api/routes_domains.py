@@ -4,7 +4,7 @@ from fastapi import APIRouter, Depends, HTTPException
 from sqlalchemy.orm import Session
 
 from webarchiver.api.deps import db_session
-from webarchiver.db.models import ApexDomain, CrawlerScript, FullDomain, GetCapture, PostCapture, Url
+from webarchiver.db.models import ApexDomain, CrawlerScript, FullDomain, GetCapture, PostCapture, GetUrl
 from webarchiver.scheduler.url_identity import public_suffix_identity_profile
 
 router = APIRouter(prefix="/api/domains", tags=["domains"])
@@ -59,7 +59,7 @@ def list_domain_captures(apex_domain_id: int, db: Session = Depends(db_session))
     if apex is None:
         raise HTTPException(status_code=404, detail="apex domain not found")
     full_domain_ids = [row.id for row in db.query(FullDomain).filter(FullDomain.apex_domain_id == apex_domain_id).all()]
-    url_ids = [row.id for row in db.query(Url).filter(Url.full_domain_id.in_(full_domain_ids)).all()] if full_domain_ids else []
+    url_ids = [row.id for row in db.query(GetUrl).filter(GetUrl.full_domain_id.in_(full_domain_ids)).all()] if full_domain_ids else []
     get_captures = db.query(GetCapture).filter(GetCapture.url_id.in_(url_ids)).order_by(GetCapture.id.desc()).limit(50).all() if url_ids else []
     post_captures = db.query(PostCapture).filter(PostCapture.url_id.in_(url_ids)).order_by(PostCapture.id.desc()).limit(50).all() if url_ids else []
     script_ids = sorted({item.script_id for item in get_captures} | {item.script_id for item in post_captures})

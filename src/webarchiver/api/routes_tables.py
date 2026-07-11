@@ -4,7 +4,7 @@ from fastapi import APIRouter, Depends, HTTPException, Query
 from sqlalchemy.orm import Session
 
 from webarchiver.api.deps import db_session
-from webarchiver.db.models import GetCapture, PostCapture, Url
+from webarchiver.db.models import GetCapture, PostCapture, GetUrl
 
 router = APIRouter(prefix="/api/tables", tags=["tables"])
 
@@ -42,7 +42,7 @@ def _capture_rows(db: Session, limit: int) -> list[dict[str, object]]:
 
 
 def _frontier_url_rows(db: Session, limit: int) -> list[dict[str, object]]:
-    rows = db.query(Url).filter(Url.is_deleted.is_(False)).order_by(Url.id.desc()).limit(limit).all()
+    rows = db.query(GetUrl).filter(GetUrl.is_deleted.is_(False)).order_by(GetUrl.id.desc()).limit(limit).all()
     return [
         {
             "id": row.id,

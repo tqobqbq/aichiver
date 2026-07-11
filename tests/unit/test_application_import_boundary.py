@@ -10,7 +10,7 @@ ROOT = Path(__file__).resolve().parents[2]
 PRIMARY_ORCHESTRATION_TESTS = {
     "tests/unit/test_service.py": "from webarchiver.application.archive_service import ArchiveService",
     "tests/unit/test_script_service.py": "from webarchiver.application.script_execution import ScriptExecutionService",
-    "tests/unit/test_frontier_runner.py": "from webarchiver.application.frontier import FrontierRunner",
+    "tests/unit/test_sweep_frontier.py": "from webarchiver.application.sweep_frontier import SweepFrontier",
 }
 
 FORBIDDEN_PRIMARY_TEST_IMPORTS = (
@@ -54,9 +54,6 @@ def test_api_route_modules_prefer_shared_api_runtime_and_readiness_uses_applicat
     generated_scripts_route = _read("src/webarchiver/api/routes_generated_scripts.py")
     assert "from webarchiver.api.runtime import" in generated_scripts_route
     assert "generated_script_file_service" in generated_scripts_route
-    assert "from webarchiver.application.frontier import FrontierRunner" in _read(
-        "src/webarchiver/application/readiness.py"
-    )
     assert not (ROOT / "src/webarchiver/api/routes_workspaces.py").exists()
 
 
@@ -149,4 +146,4 @@ def test_ai_package_does_not_import_site_ai_mainline() -> None:
 def test_mainline_two_online_model_lives_in_ai_package() -> None:
     assert (ROOT / "src/webarchiver/ai/online_model.py").exists()
     assert not (ROOT / "src/webarchiver/candidate_discovery/online_model.py").exists()
-    assert "from webarchiver.ai.online_model import" in _read("src/webarchiver/application/frontier_run_state.py")
+    assert "from webarchiver.ai.online_model import" in _read("src/webarchiver/application/frontier.py")

@@ -7,16 +7,14 @@ import json
 from webarchiver.capture.base import CaptureResult, is_html_content_type
 from webarchiver.db.enums import CaptureStatus, TopicTermStatus, TriggerType
 from webarchiver.db.codebooks import content_type_codes
-from webarchiver.db.models import GetCapture, PostCapture, TopicScorerVersion, TopicTermCandidate, Url
+from webarchiver.db.models import GetCapture, GetUrl, PostCapture, TopicTermCandidate
 from webarchiver.db.session import SessionLocal
 from webarchiver.candidate_discovery.pipeline import DiscoveredUrlIngestor
 from webarchiver.extract.readable_text import readability_signal, readable_text_preview
 from webarchiver.parsing.html import parse_html
 from webarchiver.replay.render_context import RenderContext, render_context_message
 from webarchiver.replay.render_interpretation import build_render_context
-from webarchiver.scoring.topic_link_scorer import TOPIC_LINK_SCORER_VERSION, TopicScorerParameters
 from webarchiver.scoring.topic_page_scorer import score_topic_page
-from webarchiver.scoring.topic_scorer_versions import DEFAULT_TOPIC_SCORER_PARAMETERS, scorer_parameters_from_json
 from webarchiver.script_runtime.context import ScriptContext
 from webarchiver.settings import get_settings
 from webarchiver.scoring.topic_profile import TopicProfile, load_topic_profile
@@ -37,6 +35,7 @@ class SaveResult:
     capture_id: int | None
     artifact_id: int | None
     storage_kind: str
+    url_id: int | None = None
     request_body_id: int | None = None
     record_view: dict | None = None
     saved_records: list[dict] | None = None
@@ -52,7 +51,7 @@ def is_html_capture(capture_result: object) -> bool:
     return bool(getattr(capture_result, "html", None))
 
 
-class BaselineCrawlerScript:
+class CapturePipeline:
     script_tables = ["baseline_records"]
     save_useful_information_only = False
 
@@ -133,27 +132,18 @@ class BaselineCrawlerScript:
         capture_kind = str(getattr(request_spec, "method", "get")).lower()
         request_body_id = None
         if capture_kind == "post":
+            request_content_type = (
+                getattr(request_spec, "request_content_type", None)
+                or "application/x-www-form-urlencoded"
+            )
             request_body = ctx.get_or_create_request_body(
                 getattr(request_spec, "request_body", b""),
-                getattr(request_spec, "request_content_type", None)
-                or "application/x-www-form-urlencoded",
+                request_content_type,
             )
             request_body_id = request_body.id
-            url_row = ctx.get_or_create_url(
-                url,
-                method_name="post",
-                request_body_id=request_body_id,
-                request_retry_safe=bool(
-                    getattr(request_spec, "retry_safe", False)
-                ),
-                idempotency_key=getattr(
-                    request_spec,
-                    "idempotency_key",
-                    None,
-                ),
-            )
+            url_row = ctx.get_or_create_post_url(url, request_content_type=request_content_type)
         elif capture_kind == "get":
-            url_row = ctx.get_or_create_url(url, method_name="get")
+            url_row = ctx.get_or_create_url(url)
         else:
             raise ValueError(f"unsupported capture kind: {capture_kind}")
 
@@ -197,6 +187,7 @@ class BaselineCrawlerScript:
             capture_id=capture.id,
             artifact_id=artifact.id,
             storage_kind="capture_artifact",
+            url_id=url_row.id,
             request_body_id=request_body_id,
             record_view=site_ai_record,
             assert_html=capture_result.html or "",
@@ -238,7 +229,12 @@ class BaselineCrawlerScript:
 
     def _capture_request(self, *, script_id: int, url: str, request_spec=None) -> dict:
         capture_kind = str(getattr(request_spec, "method", "get")).lower()
-        db = SessionLocal()
+        runtime = _current_runtime_or_none(script_id)
+        owns_session = runtime is None
+        db = SessionLocal() if owns_session else runtime.db
+        nested = runtime is not None and runtime.transaction_depth > 0
+        pool_checkpoint = runtime.url_pool.checkpoint() if nested else None
+        savepoint = db.begin_nested() if nested else None
         try:
             ctx = ScriptContext(db=db, script_id=script_id)
             if request_spec is None:
@@ -264,10 +260,11 @@ class BaselineCrawlerScript:
                 if is_html
                 else []
             )
+            capture_succeeded = _capture_succeeded(capture_result)
             ctx.record_trial(
                 capture_kind=capture_kind,
                 capture_id=save.capture_id,
-                success=True,
+                success=capture_succeeded,
                 self_validation_passed=bool(save.extra.get("self_validation_passed")),
                 validation_report_json={
                     "raw_present": bool(save.extra.get("self_validation_passed")),
@@ -284,8 +281,24 @@ class BaselineCrawlerScript:
                 apex_domain = ctx.get_or_create_apex_domain(capture_result.final_url or url)
                 if apex_domain is not None:
                     apex_domain.crawl_count = (apex_domain.crawl_count or 0) + 1
-                    apex_domain.success_count = (apex_domain.success_count or 0) + 1
-            db.commit()
+                    if capture_succeeded:
+                        apex_domain.success_count = (apex_domain.success_count or 0) + 1
+                    else:
+                        apex_domain.failure_count = (apex_domain.failure_count or 0) + 1
+            if runtime is not None:
+                runtime.url_pool.flush(db)
+            self._record_url_capture_state(
+                db,
+                save=save,
+                capture_kind=capture_kind,
+                capture_result=capture_result,
+            )
+            if runtime is not None:
+                runtime.url_pool.invalidate(url)
+            if savepoint is not None:
+                savepoint.commit()
+            elif owns_session or runtime.transaction_depth == 0:
+                db.commit()
             result = {
                 "capture_kind": capture_kind,
                 "capture_id": save.capture_id,
@@ -313,10 +326,49 @@ class BaselineCrawlerScript:
                 result["_site_ai_codec_assert"] = save.extra["codec_assert"]
             return result
         except Exception:
-            db.rollback()
+            if savepoint is not None:
+                savepoint.rollback()
+                runtime.url_pool.restore(pool_checkpoint)
+            else:
+                db.rollback()
+            if runtime is not None and savepoint is None:
+                runtime.url_pool.clear()
             raise
         finally:
-            db.close()
+            if owns_session:
+                db.close()
+
+    def _record_url_capture_state(
+        self,
+        db,
+        *,
+        save: SaveResult,
+        capture_kind: str,
+        capture_result: CaptureResult,
+    ) -> None:
+        if capture_kind != "get" or save.url_id is None or not hasattr(db, "get"):
+            return
+        row = db.get(GetUrl, save.url_id)
+        if row is None:
+            return
+        now = datetime.now(UTC)
+        row.last_attempted_at = now
+        row.last_capture_id = save.capture_id
+        row.last_http_status = capture_result.status_code
+        escalation = (
+            capture_result.metadata.get("escalation")
+            if isinstance(capture_result.metadata, dict)
+            else None
+        )
+        outcome = escalation.get("outcome") if isinstance(escalation, dict) else None
+        successful = _capture_succeeded(capture_result)
+        if successful:
+            row.last_success_at = now
+            row.last_error_kind = None
+            row.consecutive_failures = 0
+        else:
+            row.last_error_kind = str(outcome or f"http_{capture_result.status_code or 0}")
+            row.consecutive_failures = int(row.consecutive_failures or 0) + 1
 
     def analyze_html(self, script_id: int, capture_kind: str, capture_id: int) -> dict:
         _ = script_id
@@ -440,13 +492,11 @@ class BaselineCrawlerScript:
         if not html:
             return []
         topic_profile = self._load_topic_profile_or_none(getattr(ctx, "db", None))
-        scorer_parameters = self._active_topic_scorer_parameters(getattr(ctx, "db", None))
         result = self._discovered_url_ingestor().ingest_html_links(
             ctx,
             source_url=source_url,
             html=html,
             topic_profile=topic_profile,
-            scorer_parameters=scorer_parameters,
             source_page_score=source_page_score,
         )
         return result.discovered
@@ -496,10 +546,10 @@ class BaselineCrawlerScript:
             return 0
         try:
             url_row = (
-                db.query(Url)
+                db.query(GetUrl)
                 .filter(
-                    Url.original_url == source_url,
-                    Url.is_deleted.is_(False),
+                    GetUrl.original_url == source_url,
+                    GetUrl.is_deleted.is_(False),
                 )
                 .one_or_none()
             )
@@ -530,31 +580,6 @@ class BaselineCrawlerScript:
             return int(getattr(url_row, "id"))
         except (TypeError, ValueError):
             return None
-
-    def _active_topic_scorer_parameters(self, db) -> TopicScorerParameters:
-        if db is None or not hasattr(db, "query"):
-            return DEFAULT_TOPIC_SCORER_PARAMETERS
-        try:
-            row = (
-                db.query(TopicScorerVersion)
-                .filter(
-                    TopicScorerVersion.scorer_kind == "rule_weighted_topic_link",
-                    TopicScorerVersion.status == "active",
-                )
-                .order_by(TopicScorerVersion.activated_at.desc(), TopicScorerVersion.id.desc())
-                .first()
-            )
-        except Exception:
-            return DEFAULT_TOPIC_SCORER_PARAMETERS
-        if row is None:
-            return DEFAULT_TOPIC_SCORER_PARAMETERS
-        return scorer_parameters_from_json(
-            {
-                "version": getattr(row, "version", TOPIC_LINK_SCORER_VERSION),
-                "weights": getattr(row, "weights_json", None) or {},
-                "thresholds": getattr(row, "thresholds_json", None) or {},
-            }
-        )
 
     def _record_network_discovered_urls(
         self,
@@ -641,7 +666,6 @@ def _capture_proxy_endpoint_id(capture_result) -> int | None:
 
 
 _ESCALATION_CAPTURE_STATUS = {
-    "pending_human": CaptureStatus.PENDING_HUMAN,
     "blocked": CaptureStatus.BLOCKED,
     "challenged": CaptureStatus.CHALLENGED,
 }
@@ -683,3 +707,32 @@ def _body_selector(html_or_text: str) -> str | None:
         if node is not None and node.text(separator=" ", strip=True):
             return selector
     return None
+
+
+def _current_runtime_or_none(script_id: int):
+    try:
+        from webarchiver.script_runtime.binding import current_runtime
+
+        runtime = current_runtime()
+    except RuntimeError:
+        return None
+    return runtime if runtime.script_id == script_id else None
+
+
+def _capture_succeeded(capture_result: CaptureResult) -> bool:
+    escalation = (
+        capture_result.metadata.get("escalation")
+        if isinstance(capture_result.metadata, dict)
+        else None
+    )
+    outcome = escalation.get("outcome") if isinstance(escalation, dict) else None
+    return outcome not in {"challenge", "blocked"} and (
+        capture_result.status_code is None
+        or 200 <= capture_result.status_code < 400
+    )
+
+
+BaselineCrawlerScript = CapturePipeline
+
+
+__all__ = ["BaselineCrawlerScript", "CapturePipeline", "SaveResult", "is_html_capture"]

@@ -4,7 +4,7 @@ import re
 
 from sqlalchemy.orm import Session
 
-from webarchiver.db.models import GetCapture, PostCapture, Url
+from webarchiver.db.models import GetCapture, PostCapture, GetUrl
 from webarchiver.search.query import SearchFilters
 
 _SEARCH_SNIPPET_CONTEXT_BEFORE = 60
@@ -26,14 +26,14 @@ def _value_text(value: object) -> str | None:
     return str(enum_value)
 
 
-def _url_rows_by_id(db: Session, rows: list[object]) -> dict[int, Url]:
+def _url_rows_by_id(db: Session, rows: list[object]) -> dict[int, GetUrl]:
     url_ids = {row.url_id for row in rows if getattr(row, "url_id", None) is not None}
     if not url_ids:
         return {}
-    return {row.id: row for row in db.query(Url).filter(Url.id.in_(url_ids)).all()}
+    return {row.id: row for row in db.query(GetUrl).filter(GetUrl.id.in_(url_ids)).all()}
 
 
-def _search_fields(*, row: object, url_row: Url | None) -> list[tuple[str, str]]:
+def _search_fields(*, row: object, url_row: GetUrl | None) -> list[tuple[str, str]]:
     fields = [
         ("final_url", _value_text(getattr(row, "final_url", None))),
         ("http_status", _value_text(getattr(row, "http_status", None))),
@@ -244,7 +244,7 @@ def _matches_row_filters(
     row: object,
     *,
     kind: str,
-    url_row: Url | None,
+    url_row: GetUrl | None,
     filters: SearchFilters,
 ) -> bool:
     if filters.capture_kind and kind != filters.capture_kind:

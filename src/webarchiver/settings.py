@@ -48,10 +48,18 @@ class Settings(BaseSettings):
     max_link_candidates_per_page: int = 500
     frontier_model_path: str = "data/frontier-model.waft"
     frontier_model_save_every_updates: int = Field(default=200, gt=0)
-    frontier_claim_ttl_seconds: float = Field(default=300.0, gt=0)
+    crawl_workers: int = Field(default=4, gt=0)
+    crawl_apex_min_interval_seconds: float = Field(default=2.0, ge=0)
+    crawl_apex_interval_jitter_seconds: float = Field(default=1.0, ge=0)
     default_request_timeout_seconds: float = 20.0
     default_playwright_timeout_seconds: float = 30.0
     route_cache_ttl_seconds: float = 5.0
+    script_url_buffer_max_rows: int = Field(default=256, gt=0)
+    script_url_buffer_max_bytes: int = Field(default=1024 * 1024, gt=0)
+    script_url_buffer_max_delay_ms: int = Field(default=100, gt=0)
+    script_url_read_cache_entries: int = Field(default=2048, gt=0)
+    script_url_read_cache_max_bytes: int = Field(default=1024 * 1024, gt=0)
+    script_url_read_cache_ttl_seconds: float = Field(default=1.0, gt=0)
     worker_max_processes: int = Field(default=2, gt=0)
     worker_capture_timeout_seconds: float = Field(default=30.0, gt=0)
     worker_apply_schema_timeout_seconds: float = Field(default=30.0, gt=0)
@@ -67,9 +75,6 @@ class Settings(BaseSettings):
     default_user_agent: str | None = None
     proxy_pool_enabled: bool = False
     proxy_cooldown_seconds: float = Field(default=300.0, ge=0)
-    human_handoff_enabled: bool = True
-    human_handoff_token: str | None = None
-    human_handoff_claim_ttl_seconds: float = Field(default=900.0, gt=0)
     credential_encryption_key: str | None = None
     flaresolverr_endpoint: str | None = None
     twocaptcha_api_key: str | None = None

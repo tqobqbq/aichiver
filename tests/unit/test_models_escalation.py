@@ -8,9 +8,7 @@ from webarchiver.db.models import (
     ApexCredential,
     ApexDomain,
     ApexSession,
-    PendingHumanChallenge,
     ProxyEndpoint,
-    Url,
 )
 from webarchiver.db.session import Base
 
@@ -24,7 +22,7 @@ def _memory_session():
 def test_escalation_tables_are_created() -> None:
     _, engine = _memory_session()
     names = set(inspect(engine).get_table_names())
-    assert {"apex_sessions", "apex_credentials", "proxy_endpoints", "pending_human_challenges"} <= names
+    assert {"apex_sessions", "apex_credentials", "proxy_endpoints"} <= names
     engine.dispose()
 
 
@@ -53,21 +51,11 @@ def test_apex_session_round_trip() -> None:
         engine.dispose()
 
 
-def test_pending_human_challenge_and_credential_round_trip() -> None:
+def test_credential_round_trip() -> None:
     db, engine = _memory_session()
     try:
         db.add(ApexDomain(apex_hostname="example.com"))
-        db.add(Url(full_domain_id=1, scheme_code=1, method_code=1, path="/", original_url="https://example.com/"))
         db.flush()
-        db.add(
-            PendingHumanChallenge(
-                url_id=1,
-                apex_domain_id=1,
-                challenge_kind="turnstile",
-                status="pending",
-                final_url="https://example.com/",
-            )
-        )
         db.add(
             ApexCredential(
                 apex_domain_id=1,
@@ -77,7 +65,6 @@ def test_pending_human_challenge_and_credential_round_trip() -> None:
             )
         )
         db.commit()
-        assert db.query(PendingHumanChallenge).one().challenge_kind == "turnstile"
         assert db.query(ApexCredential).one().secret_enc == "gAAAA-secret"
     finally:
         db.close()
@@ -87,4 +74,3 @@ def test_pending_human_challenge_and_credential_round_trip() -> None:
 def test_capture_status_has_escalation_values() -> None:
     assert CaptureStatus.CHALLENGED.value == "challenged"
     assert CaptureStatus.BLOCKED.value == "blocked"
-    assert CaptureStatus.PENDING_HUMAN.value == "pending_human"

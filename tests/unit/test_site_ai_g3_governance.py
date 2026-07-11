@@ -28,7 +28,7 @@ from webarchiver.db.models import (
     SiteAiPackage,
     SiteAiRecordView,
     SiteAiTrialRun,
-    Url,
+    GetUrl,
 )
 from webarchiver.db.session import Base
 from webarchiver.site_ai.policy import ApexGenerationSignal
@@ -1993,10 +1993,9 @@ def _add_html_capture_for_apex(
         db.flush()
     after_scheme = url.split("://", 1)[-1]
     path = "/" + after_scheme.split("/", 1)[1] if "/" in after_scheme else "/"
-    url_row = Url(
+    url_row = GetUrl(
         full_domain_id=full_domain.id,
         scheme_code=2,
-        method_code=1,
         path=path,
         original_url=url,
     )

@@ -2,15 +2,18 @@
 
 Starting from the apex's learned ``tier_floor`` it fetches, inspects the result,
 and either accepts it or escalates: log in, pass a Cloudflare/captcha challenge
-(via the configured solver, else a browser, else a human), or render in a
-browser. Everything learned — cookies, sticky proxy, auth state, the tier floor —
-is persisted back to the apex session. All DB work runs in the caller's session
-and is wrapped so escalation can never break a capture.
+(via the configured solver, else a browser), or render in a browser. Everything
+learned — cookies, sticky proxy, auth state, the tier floor — is persisted back
+to the apex session. All DB work runs in the caller's session and is wrapped so
+escalation can never break a capture.
+
+GET is replayable, so the ladder may rotate proxies, log in, solve, and escalate
+to a browser. POST is fire-once: it is dispatched exactly once and never
+replayed — a transport failure raises ``UnsafePostReplayError`` and a challenge
+stops the ladder with the first response preserved.
 """
 
 from __future__ import annotations
-
-from collections.abc import Mapping
 
 from sqlalchemy.orm import Session
 
@@ -28,7 +31,6 @@ from webarchiver.capture.escalation.detect import (
     detect_login_required,
     detect_needs_browser,
 )
-from webarchiver.capture.escalation.handoff import park_challenge
 from webarchiver.capture.escalation.login import attempt_login
 from webarchiver.capture.escalation.proxy_pool import ProxyPool
 from webarchiver.capture.escalation.session import ApexSessionState, ApexSessionStore
@@ -65,10 +67,10 @@ class CaptureOrchestrator:
         """Run one request spec (or a legacy URL string) through the ladder."""
 
         # Trial packages may write only to their cloned capture schema. The
-        # escalation ladder depends on production-only session, proxy,
-        # credential, and human-challenge tables; reading or copying those
-        # records would both break isolation and expose production secrets.
-        # Execute exactly one plain request transport in a trial instead.
+        # escalation ladder depends on production-only session, proxy, and
+        # credential tables; reading or copying those records would both break
+        # isolation and expose production secrets. Execute exactly one plain
+        # request transport in a trial instead.
         if (
             current_trial_schema() is not None
             or not self.settings.escalation_enabled
@@ -102,21 +104,21 @@ class CaptureOrchestrator:
         outcome = "blocked"
         challenge_kind = ""
         result: CaptureResult | None = None
-        retry_safe = _capture_request_retry_safe(request)
+        replayable = _capture_request_replayable(request)
         replay_suppressed = False
 
         for _ in range(self.settings.escalation_max_tiers):
             try:
                 result = self._fetch(tier, request, requests_transport, state, proxy_url, user_agent)
             except Exception as exc:
-                # A non-idempotent POST has an unknown remote outcome after a
-                # transport exception. Rotating a proxy or tier would risk
-                # issuing the write twice, so fail closed after one dispatch.
-                if not retry_safe:
+                # A POST has an unknown remote outcome after a transport
+                # exception. Rotating a proxy or tier would risk issuing the
+                # write twice, so fail closed after one dispatch.
+                if not replayable:
                     if proxy_id is not None:
                         pool.report_failure(proxy_id)
                     raise UnsafePostReplayError(
-                        "unsafe POST transport failed and will not be retried"
+                        "POST transport failed and will not be retried"
                     ) from exc
 
                 # Transport/proxy failure: cool down the proxy and fail over to
@@ -145,9 +147,9 @@ class CaptureOrchestrator:
                 break
 
             # Solvers, login, proxy rotation, and a browser tier all require a
-            # second request. Preserve the first response and park/block an
-            # unsafe POST instead of replaying it.
-            if not retry_safe and (
+            # second request. Preserve the first response and block a POST
+            # instead of replaying it.
+            if not replayable and (
                 needs_login
                 or cf.detected
                 or captcha.detected
@@ -203,9 +205,6 @@ class CaptureOrchestrator:
         try:
             self._record_learning(state, outcome)
             final = self._finalize(
-                db,
-                url,
-                apex_id,
                 state,
                 result,
                 outcome,
@@ -228,9 +227,9 @@ class CaptureOrchestrator:
         try:
             return requests_transport(request)
         except Exception as exc:
-            if not _capture_request_retry_safe(request):
+            if not _capture_request_replayable(request):
                 raise UnsafePostReplayError(
-                    "unsafe POST transport failed and will not be retried"
+                    "POST transport failed and will not be retried"
                 ) from exc
             raise
 
@@ -319,9 +318,6 @@ class CaptureOrchestrator:
 
     def _finalize(
         self,
-        db,
-        url,
-        apex_id,
         state,
         result,
         outcome,
@@ -331,26 +327,11 @@ class CaptureOrchestrator:
     ) -> str | None:
         if outcome == "success":
             return None
-        if outcome == "challenge" and self.settings.human_handoff_enabled:
-            if challenge_kind == "login":
-                state.flags["requires_login"] = True
-            park_challenge(
-                db,
-                url=url,
-                apex_domain_id=apex_id,
-                challenge_kind=challenge_kind or "unknown",
-                final_url=getattr(result, "final_url", None),
-            )
-            self._tag(
-                result,
-                "pending_human",
-                challenge_kind,
-                replay_suppressed=replay_suppressed,
-            )
-            return "pending_human"
+        if outcome == "challenge" and challenge_kind == "login":
+            state.flags["requires_login"] = True
         self._tag(
             result,
-            "blocked",
+            outcome if outcome == "challenge" else "blocked",
             challenge_kind,
             replay_suppressed=replay_suppressed,
         )
@@ -376,26 +357,10 @@ class CaptureOrchestrator:
             }
 
 
-def _capture_request_retry_safe(request: object) -> bool:
-    method = _capture_request_method(request)
-    if method == "get":
-        return True
-    if method != "post":
-        return False
-    if getattr(request, "retry_safe", False) is True:
-        return True
-    extra = getattr(request, "extra", None)
-    if not isinstance(extra, Mapping):
-        return False
-    headers = extra.get("headers")
-    if not isinstance(headers, Mapping):
-        return False
-    return any(
-        str(name).casefold() == "idempotency-key"
-        and isinstance(value, str)
-        and value.strip() != ""
-        for name, value in headers.items()
-    )
+def _capture_request_replayable(request: object) -> bool:
+    """Only GET may be re-dispatched; POST is fire-once per invocation."""
+
+    return _capture_request_method(request) == "get"
 
 
 def _capture_request_method(request: object) -> str:

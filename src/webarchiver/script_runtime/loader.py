@@ -14,6 +14,7 @@ SCRIPT_ROOT = DEFAULT_SCRIPTS_ROOT
 _CACHE_LOCK = threading.RLock()
 _MODULE_CACHE: dict[tuple[str, int, int], ModuleType] = {}
 _KNOWN_HOOKS = (
+    "run",
     "simulate_schema",
     "apply_schema",
     "capture_url",

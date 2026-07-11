@@ -63,8 +63,7 @@ class _FakeScriptContext:
         self.ensured: list[tuple[str, object]] = []
         self.written: list[tuple[str, list[dict]]] = []
 
-    def get_or_create_url(self, url: str, *, method_name: str):
-        _ = method_name
+    def get_or_create_url(self, url: str):
         return SimpleNamespace(id=1, url=url)
 
     def store_artifact(self, payload: bytes, content_type: str):

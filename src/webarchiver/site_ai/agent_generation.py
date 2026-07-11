@@ -61,11 +61,11 @@ def _derive_vocab_clause() -> str:
 
 DEFAULT_WRITE_PROMPT = (
     "You now have write access to your draft folder only. Author the crawler directly as numbered "
-    "Python file(s) that subclass scripts.system.site_script_base.SiteScript. For a brand-new package, "
+    "Python file(s) that subclass scripts.system.script_base.ScriptBase. For a brand-new package, "
     "start with 0.py. For an existing target, never alter or reuse an existing numbered crawler or codec; "
     "append a previously unused N.py plus N.codec.html as directed by the lease handoff. Each crawler must "
-    "bind at least capture_url and render_capture as module-level entrypoints; render_capture must "
-    "delegate the inherited kind-aware SiteScript.render_capture(capture_kind, capture_id). Write router.py "
+    "bind receive_url, capture_url, render_url, and render_capture as module-level entrypoints; render_capture must "
+    "delegate the inherited kind-aware ScriptBase.render_capture(capture_kind, capture_id). Write router.py "
     "defining route_url(url) -> the package-relative "
     "chosen <n>.py path ('' for an unknown route). Write same-number N.codec.html beside every "
     "N.py: the annotated HTML artifact plus a meta block carrying record_schema, record_identity, semantic_policy, "
@@ -74,7 +74,8 @@ DEFAULT_WRITE_PROMPT = (
     "anchors are the page-structure contract. " + _derive_vocab_clause() + " On rewrites, include "
     "artifacts.supersedes mapping each new/replacement N.py filename (or stem) to the previous crawler "
     "script_id it replaces; leave it empty only for brand-new crawlers. Keep using query_table and "
-    "fetch_artifact_content for read-only evidence while authoring. When done, return a control envelope "
+    "fetch_artifact_content for read-only evidence while authoring. For cross-route work call the stable "
+    "webarchiver.script_api functions; never import another numbered crawler directly. When done, return a control envelope "
     "with action=finish and artifacts={scripts:[...], codecs:[...], router:'router.py', supersedes:{...}}."
 )
 
@@ -210,18 +211,18 @@ def _validate_site_script_contract(script_path: Path) -> None:
     except (OSError, SyntaxError, UnicodeError) as exc:
         raise AgentGenerationError(f"invalid authored site script {script_path.name}: {exc}") from exc
 
-    subclasses_site_script = any(
+    subclasses_script_base = any(
         isinstance(node, ast.ClassDef)
         and any(
-            (isinstance(base, ast.Name) and base.id == "SiteScript")
-            or (isinstance(base, ast.Attribute) and base.attr == "SiteScript")
+            (isinstance(base, ast.Name) and base.id == "ScriptBase")
+            or (isinstance(base, ast.Attribute) and base.attr == "ScriptBase")
             for base in node.bases
         )
         for node in tree.body
     )
-    if not subclasses_site_script:
+    if not subclasses_script_base:
         raise AgentGenerationError(
-            f"authored script {script_path.name} must subclass SiteScript"
+            f"authored script {script_path.name} must subclass ScriptBase"
         )
 
     exported: set[str] = set()
@@ -234,7 +235,7 @@ def _validate_site_script_contract(script_path: Path) -> None:
             )
         elif isinstance(node, ast.AnnAssign) and isinstance(node.target, ast.Name):
             exported.add(node.target.id)
-    missing = sorted({"capture_url", "render_capture"} - exported)
+    missing = sorted({"receive_url", "capture_url", "render_url", "render_capture"} - exported)
     if missing:
         raise AgentGenerationError(
             f"authored script {script_path.name} is missing module-level entrypoint(s): "

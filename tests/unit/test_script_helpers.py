@@ -40,18 +40,14 @@ class _FakeCodebook:
 def test_codebook_helpers_pass_db_session_to_db_codebooks(monkeypatch) -> None:
     db = object()
     scheme_codebook = _FakeCodebook(11)
-    method_codebook = _FakeCodebook(12)
     content_type_codebook = _FakeCodebook(13)
     monkeypatch.setattr(script_helpers, "scheme_codes", scheme_codebook)
-    monkeypatch.setattr(script_helpers, "request_method_codes", method_codebook)
     monkeypatch.setattr(script_helpers, "content_type_codes", content_type_codebook)
 
     assert script_helpers.get_or_create_scheme_code(db, "https") == 11
-    assert script_helpers.get_or_create_method_code(db, "post") == 12
     assert script_helpers.get_or_create_content_type_code(db, "text/html") == 13
 
     assert scheme_codebook.calls == [(db, "https")]
-    assert method_codebook.calls == [(db, "post")]
     assert content_type_codebook.calls == [(db, "text/html")]
 
 

@@ -1,9 +1,9 @@
 """Fetch-escalation / anti-bot pipeline (g5).
 
 One escalation pipeline keyed by apex domain: cookie reuse, auto-login, a proxy
-pool, runtime browser escalation, Cloudflare/captcha handling, and a human
-handoff. The public entry point is :class:`CaptureOrchestrator`; capture scripts
-reach it through ``BaselineCrawlerScript.fetch``.
+pool, runtime browser escalation, and Cloudflare/captcha handling. The public
+entry point is :class:`CaptureOrchestrator`; capture scripts reach it through
+``BaselineCrawlerScript.fetch``.
 """
 
 from __future__ import annotations

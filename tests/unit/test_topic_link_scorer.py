@@ -1,10 +1,10 @@
 from webarchiver.scoring.link_features import compute_features
 from webarchiver.scoring.topic_link_scorer import (
+    DEFAULT_TOPIC_SCORER_PARAMETERS,
     TopicScorerParameters,
     score_topic_link,
     score_topic_link_with_parameters,
 )
-from webarchiver.scoring.topic_scorer_versions import DEFAULT_TOPIC_SCORER_PARAMETERS, scorer_parameters_from_json
 from webarchiver.scoring.topic_terms import any_term_matches
 from webarchiver.scoring.topic_profile import TopicProfile, TopicSeedUrl
 
@@ -239,32 +239,6 @@ def test_parameterized_scorer_reproduces_default_rule_version() -> None:
     assert parameterized == legacy
 
 
-def test_scorer_parameters_from_json_bounds_weight_values() -> None:
-    params = scorer_parameters_from_json(
-        {
-            "weights": {
-                "anchor_match": 999,
-                "footer_penalty": -999,
-            },
-            "thresholds": {
-                "strong": 150,
-                "weak": -1,
-            },
-        }
-    )
-
-    assert params.weights["anchor_match"] == 100
-    assert params.weights["footer_penalty"] == -100
-    assert params.thresholds["strong"] == 100
-    assert params.thresholds["weak"] == 0
-
-
-def test_scorer_parameters_from_json_bounds_source_page_bonus_cap_to_nonnegative() -> None:
-    params = scorer_parameters_from_json({"weights": {"source_page_bonus_cap": -5}})
-
-    assert params.weights["source_page_bonus_cap"] == 0
-
-
 def test_default_scorer_does_not_apply_trap_penalty_for_rule_v1() -> None:
     profile = TopicProfile(
         canonical_name="Maria-sama ga Miteru",
@@ -315,7 +289,6 @@ def test_custom_parameters_change_score_breakdown() -> None:
         anchor_text="マリみて",
     )
     params = TopicScorerParameters(
-        version="custom",
         weights={**DEFAULT_TOPIC_SCORER_PARAMETERS.weights, "anchor_match": 55},
         thresholds=DEFAULT_TOPIC_SCORER_PARAMETERS.thresholds,
     )

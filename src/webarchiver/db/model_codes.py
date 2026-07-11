@@ -2,11 +2,11 @@ from __future__ import annotations
 
 from datetime import datetime
 
-from sqlalchemy import Boolean, DateTime, Enum, ForeignKey, Integer, String, Text
+from sqlalchemy import Boolean, DateTime, Enum, ForeignKey, Text
 from sqlalchemy.orm import Mapped, mapped_column
 
 from webarchiver.db.enums import DdlMode, ScriptStatus
-from webarchiver.db.model_base import Base, CreatedOnlyMixin, JSONB
+from webarchiver.db.model_base import Base, BigIntPk, CreatedOnlyMixin, JSONB
 
 
 def _enum_values(enum_cls: type) -> list[str]:
@@ -16,21 +16,14 @@ def _enum_values(enum_cls: type) -> list[str]:
 class SchemeCode(CreatedOnlyMixin, Base):
     __tablename__ = "scheme_codes"
 
-    id: Mapped[int] = mapped_column(primary_key=True)
-    name: Mapped[str] = mapped_column(String(32), unique=True, index=True)
-
-
-class RequestMethodCode(CreatedOnlyMixin, Base):
-    __tablename__ = "request_method_codes"
-
-    id: Mapped[int] = mapped_column(primary_key=True)
-    name: Mapped[str] = mapped_column(String(32), unique=True, index=True)
+    id: Mapped[int] = mapped_column(BigIntPk, primary_key=True)
+    name: Mapped[str] = mapped_column(Text, unique=True, index=True)
 
 
 class ContentTypeCode(CreatedOnlyMixin, Base):
     __tablename__ = "content_type_codes"
 
-    id: Mapped[int] = mapped_column(primary_key=True)
+    id: Mapped[int] = mapped_column(BigIntPk, primary_key=True)
     # Response Content-Type headers are remote data and can legitimately exceed
     # the request-side 255-character validation bound.
     name: Mapped[str] = mapped_column(Text, unique=True, index=True)
@@ -39,7 +32,7 @@ class ContentTypeCode(CreatedOnlyMixin, Base):
 class CrawlerScript(CreatedOnlyMixin, Base):
     __tablename__ = "crawler_scripts"
 
-    id: Mapped[int] = mapped_column(primary_key=True)
+    id: Mapped[int] = mapped_column(BigIntPk, primary_key=True)
     script_path: Mapped[str] = mapped_column(Text, unique=True, index=True)
     status: Mapped[ScriptStatus] = mapped_column(
         Enum(ScriptStatus, name="script_status", values_callable=_enum_values),
@@ -53,10 +46,10 @@ class CrawlerScript(CreatedOnlyMixin, Base):
 class ScriptTrial(CreatedOnlyMixin, Base):
     __tablename__ = "script_trials"
 
-    id: Mapped[int] = mapped_column(primary_key=True)
+    id: Mapped[int] = mapped_column(BigIntPk, primary_key=True)
     script_id: Mapped[int] = mapped_column(ForeignKey("crawler_scripts.id"), index=True)
-    capture_kind: Mapped[str] = mapped_column(String(16), nullable=False)
-    capture_id: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    capture_kind: Mapped[str] = mapped_column(Text, nullable=False)
+    capture_id: Mapped[int | None] = mapped_column(BigIntPk, nullable=True)
     ddl_mode: Mapped[DdlMode] = mapped_column(
         Enum(DdlMode, name="ddl_mode", values_callable=_enum_values),
         default=DdlMode.SIMULATE,

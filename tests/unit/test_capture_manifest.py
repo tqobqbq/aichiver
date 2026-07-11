@@ -590,7 +590,7 @@ def test_build_capture_manifest_returns_get_capture_evidence() -> None:
 
 
 def test_build_capture_manifest_includes_topic_relevance_metadata() -> None:
-    from webarchiver.db.models import ContentTypeCode, Artifact, GetCapture, Url
+    from webarchiver.db.models import ContentTypeCode, Artifact, GetCapture, GetUrl
 
     finished_at = datetime(2026, 5, 11, 9, 30, tzinfo=UTC)
     capture = SimpleNamespace(
@@ -614,7 +614,6 @@ def test_build_capture_manifest_includes_topic_relevance_metadata() -> None:
         topic_score=82,
         uncertainty=18,
         score=70,
-        state="fetched",
     )
     artifact = SimpleNamespace(
         id=99,
@@ -628,7 +627,7 @@ def test_build_capture_manifest_includes_topic_relevance_metadata() -> None:
     db = _ModelDb(
         {
             GetCapture: _ModelQuery(one=capture),
-            Url: _ModelQuery(one=url),
+            GetUrl: _ModelQuery(one=url),
             Artifact: _ModelQuery(one=artifact),
             ContentTypeCode: _ModelQuery(one=content_type),
         }
@@ -641,7 +640,7 @@ def test_build_capture_manifest_includes_topic_relevance_metadata() -> None:
         "topic_score": 82,
         "uncertainty_score": 18,
         "priority_score": 70,
-        "source": "urls",
+        "source": "get_urls",
     }
 
 
@@ -709,7 +708,7 @@ def test_build_capture_debug_package_wraps_manifest_with_file_inventory() -> Non
 
 
 def test_build_capture_debug_package_includes_response_dependency_index_for_html_artifact() -> None:
-    from webarchiver.db.models import ContentTypeCode, Artifact, GetCapture, PostCapture, Url
+    from webarchiver.db.models import ContentTypeCode, Artifact, GetCapture, PostCapture, GetUrl
 
     capture = SimpleNamespace(
         id=7,
@@ -738,7 +737,7 @@ def test_build_capture_debug_package_includes_response_dependency_index_for_html
     db = _ModelDb(
         {
             GetCapture: _ModelQuery(one=capture, rows=[capture]),
-            Url: _ModelQuery(one=url),
+            GetUrl: _ModelQuery(one=url),
             Artifact: _ModelQuery(one=artifact),
             PostCapture: _ModelQuery(rows=[]),
             ContentTypeCode: _ModelQuery(one=content_type),
@@ -785,7 +784,7 @@ def test_build_capture_debug_package_includes_response_dependency_index_for_html
 
 
 def test_build_capture_debug_package_uses_content_type_code_before_storage_path_suffix() -> None:
-    from webarchiver.db.models import ContentTypeCode, Artifact, GetCapture, PostCapture, Url
+    from webarchiver.db.models import ContentTypeCode, Artifact, GetCapture, PostCapture, GetUrl
 
     capture = SimpleNamespace(
         id=7,
@@ -815,7 +814,7 @@ def test_build_capture_debug_package_uses_content_type_code_before_storage_path_
     db = _ModelDb(
         {
             GetCapture: _ModelQuery(one=capture, rows=[capture]),
-            Url: _ModelQuery(one=url),
+            GetUrl: _ModelQuery(one=url),
             Artifact: _ModelQuery(one=artifact),
             PostCapture: _ModelQuery(rows=[]),
             ContentTypeCode: _ModelQuery(one=content_type),
@@ -841,7 +840,7 @@ def test_build_capture_debug_package_uses_content_type_code_before_storage_path_
 
 
 def test_build_capture_debug_package_reports_missing_dependency_qa() -> None:
-    from webarchiver.db.models import ContentTypeCode, Artifact, GetCapture, PostCapture, Url
+    from webarchiver.db.models import ContentTypeCode, Artifact, GetCapture, PostCapture, GetUrl
 
     capture = SimpleNamespace(
         id=7,
@@ -877,7 +876,7 @@ def test_build_capture_debug_package_reports_missing_dependency_qa() -> None:
                     SimpleNamespace(final_url="https://example.com/app.css"),
                 ],
             ),
-            Url: _ModelQuery(one=url),
+            GetUrl: _ModelQuery(one=url),
             Artifact: _ModelQuery(one=artifact),
             PostCapture: _ModelQuery(rows=[]),
             ContentTypeCode: _ModelQuery(one=content_type),
@@ -909,7 +908,7 @@ def test_build_capture_debug_package_reports_missing_dependency_qa() -> None:
 
 
 def test_build_capture_dependency_index_returns_replay_interpretation_only() -> None:
-    from webarchiver.db.models import ContentTypeCode, Artifact, GetCapture, PostCapture, Url
+    from webarchiver.db.models import ContentTypeCode, Artifact, GetCapture, PostCapture, GetUrl
 
     capture = SimpleNamespace(
         id=7,
@@ -938,7 +937,7 @@ def test_build_capture_dependency_index_returns_replay_interpretation_only() -> 
     db = _ModelDb(
         {
             GetCapture: _ModelQuery(one=capture, rows=[capture]),
-            Url: _ModelQuery(one=url),
+            GetUrl: _ModelQuery(one=url),
             Artifact: _ModelQuery(one=artifact),
             PostCapture: _ModelQuery(rows=[]),
             ContentTypeCode: _ModelQuery(one=content_type),

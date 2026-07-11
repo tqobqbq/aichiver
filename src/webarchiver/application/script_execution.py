@@ -9,23 +9,17 @@ from sqlalchemy.orm import Session
 from webarchiver.db.bootstrap import ensure_default_route_script_registration
 from webarchiver.db.models import (
     ApexDomain,
-    Artifact,
-    ContentTypeCode,
     CrawlerScript,
     GetCapture,
+    GetUrl,
     PostCapture,
-    RequestBody,
-    RequestMethodCode,
-    Url,
 )
 from webarchiver.scheduler.domain_identity import extract_apex_domain
+from webarchiver.script_runtime.binding import ScriptRuntime, bind_runtime
+from webarchiver.script_runtime.contracts import ResourceResponse
 from webarchiver.script_runtime.loader import ScriptNotFoundError, get_script_root, load_script_module
+from webarchiver.script_runtime.routing import RouteResolver
 from webarchiver.settings import get_settings
-from webarchiver.request_replay import (
-    idempotency_key_from_headers,
-    merge_idempotency_key_header,
-    normalize_idempotency_key,
-)
 from webarchiver.application.script_execution_types import (
     ScriptExecutionResult,
     TrialBlockedResult,
@@ -39,7 +33,7 @@ from webarchiver.site_ai.execution import (
     render_stage_for_no_script,
     render_site_ai_url as render_site_ai_url_via_package,
 )
-from webarchiver.site_ai.routing import DEFAULT_ROUTE_SCRIPT_ID, normalize_route_script_id, route_script_id_for_apex
+from webarchiver.site_ai.routing import DEFAULT_ROUTE_SCRIPT_ID, route_script_id_for_apex
 from webarchiver.storage.factory import build_artifact_storage
 from webarchiver.storage.shared import persisted_url_identity
 from webarchiver.worker.contracts import CaptureRequest
@@ -77,12 +71,7 @@ class ScriptExecutionService:
         **capture_kwargs: object,
     ) -> ScriptExecutionResult | TrialBlockedResult | TrialCapturedResult:
         if url_id is not None:
-            capture_kwargs = self._restore_frontier_request_identity(
-                db,
-                url=url,
-                url_id=url_id,
-                capture_kwargs=capture_kwargs,
-            )
+            self._verify_frontier_url_identity(db, url=url, url_id=url_id)
         apex = self._extract_apex_domain(url)
         apex_row = db.query(ApexDomain).filter(ApexDomain.apex_hostname == apex).one_or_none()
         if apex_row is not None:
@@ -101,95 +90,19 @@ class ScriptExecutionService:
         route_script_id = route_script_id_for_apex(apex_row) if apex_row is not None else DEFAULT_ROUTE_SCRIPT_ID
         return self.execute_route_folder(db, url=url, route_script_id=route_script_id, **capture_kwargs)
 
-    def _restore_frontier_request_identity(
-        self,
-        db: Session,
-        *,
-        url: str,
-        url_id: int,
-        capture_kwargs: dict[str, object],
-    ) -> dict[str, object]:
+    @staticmethod
+    def _verify_frontier_url_identity(db: Session, *, url: str, url_id: int) -> None:
+        """Frontier rows are GET-only; the caller's URL must match the row."""
+
         frontier_url = (
-            db.query(Url)
-            .filter(Url.id == url_id, Url.is_deleted.is_(False))
+            db.query(GetUrl)
+            .filter(GetUrl.id == url_id, GetUrl.is_deleted.is_(False))
             .one_or_none()
         )
         if frontier_url is None:
             raise ScriptNotFoundError(f"Frontier URL not found: {url_id}")
-        if persisted_url_identity(url) != persisted_url_identity(
-            frontier_url.original_url
-        ):
+        if persisted_url_identity(url) != persisted_url_identity(frontier_url.original_url):
             raise ValueError("requested URL conflicts with persisted frontier URL")
-        method = db.get(RequestMethodCode, frontier_url.method_code)
-        if method is None or method.name not in {"get", "post"}:
-            raise ScriptNotFoundError(f"Unsupported request method for frontier URL: {url_id}")
-
-        restored: dict[str, object] = {"request_method": method.name}
-        persisted_retry_safe = bool(
-            getattr(frontier_url, "request_retry_safe", False)
-        )
-        persisted_idempotency_key = normalize_idempotency_key(
-            getattr(frontier_url, "idempotency_key", None)
-        )
-        if method.name == "get":
-            if frontier_url.request_body_id is not None:
-                raise ScriptNotFoundError(f"GET frontier URL has a request body: {url_id}")
-            if persisted_retry_safe or persisted_idempotency_key is not None:
-                raise ScriptNotFoundError(
-                    f"GET frontier URL has a replay policy: {url_id}"
-                )
-        else:
-            if frontier_url.request_body_id is None:
-                raise ScriptNotFoundError(f"POST frontier URL has no request body: {url_id}")
-            if persisted_idempotency_key is not None and not persisted_retry_safe:
-                raise ScriptNotFoundError(
-                    f"POST frontier URL key is not retry-safe: {url_id}"
-                )
-            request_body = db.get(RequestBody, frontier_url.request_body_id)
-            if request_body is None:
-                raise ScriptNotFoundError(f"Request body not found for frontier URL: {url_id}")
-            artifact = (
-                db.query(Artifact)
-                .filter(
-                    Artifact.id == request_body.artifact_id,
-                    Artifact.is_deleted.is_(False),
-                )
-                .one_or_none()
-            )
-            content_type = db.get(ContentTypeCode, request_body.request_content_type_code)
-            if artifact is None or content_type is None:
-                raise ScriptNotFoundError(f"Request body dependencies missing for frontier URL: {url_id}")
-            restored.update(
-                request_body=self._artifact_storage_factory().get_bytes(artifact.storage_path),
-                request_content_type=content_type.name,
-            )
-            if persisted_retry_safe:
-                restored["retry_safe"] = True
-            if persisted_idempotency_key is not None:
-                restored["idempotency_key"] = persisted_idempotency_key
-
-        merged = dict(capture_kwargs)
-        provided_key = normalize_idempotency_key(merged.get("idempotency_key"))
-        provided_header_key = idempotency_key_from_headers(
-            merged.get("headers")
-        )
-        for candidate in (provided_key, provided_header_key):
-            if candidate is not None and candidate != persisted_idempotency_key:
-                raise ValueError(
-                    "Idempotency-Key conflicts with persisted frontier request identity"
-                )
-        if persisted_idempotency_key is not None:
-            merged["headers"] = merge_idempotency_key_header(
-                merged.get("headers"),
-                persisted_idempotency_key,
-            )
-
-        for key, value in restored.items():
-            if key in merged and merged[key] is not None:
-                if _normalized_request_value(key, merged[key]) != _normalized_request_value(key, value):
-                    raise ValueError(f"{key} conflicts with persisted frontier request identity")
-            merged[key] = value
-        return merged
 
     def _site_ai_execution(self) -> SiteAiExecutionService:
         return SiteAiExecutionService(
@@ -207,16 +120,12 @@ class ScriptExecutionService:
         route_script_id: int,
         **capture_kwargs: object,
     ) -> ScriptExecutionResult:
-        script, routed_path = self._registered_routed_script(
-            db,
-            url=url,
-            route_script_id=route_script_id,
-        )
+        routed = self._route_resolver().resolve(db, url, route_script_id=route_script_id)
         return self.execute_with_script(
             db,
             url=url,
-            script_id=int(script.id),
-            script_path=str(routed_path),
+            script_id=routed.script_id,
+            script_path=str(routed.script_path),
             **capture_kwargs,
         )
 
@@ -227,40 +136,20 @@ class ScriptExecutionService:
         url: str,
         route_script_id: int,
     ) -> tuple[CrawlerScript, Path]:
-        routed_path = self._routed_script_path(route_script_id, url)
-        script = db.query(CrawlerScript).filter(CrawlerScript.script_path == str(routed_path)).one_or_none()
-        canonical_default_path = (
-            self._get_script_root() / "site_packages" / str(DEFAULT_ROUTE_SCRIPT_ID) / "0.py"
-        ).resolve(strict=False)
-        if (
-            script is None
-            and normalize_route_script_id(route_script_id) == DEFAULT_ROUTE_SCRIPT_ID
-            and routed_path == canonical_default_path
-        ):
-            script = ensure_default_route_script_registration(db, self._get_script_root())
-        if script is None:
-            raise ScriptNotFoundError(f"Script not registered for routed path: {routed_path}")
-        return script, routed_path
+        routed = self._route_resolver().resolve(db, url, route_script_id=route_script_id)
+        script = db.query(CrawlerScript).filter(CrawlerScript.id == routed.script_id).one()
+        return script, routed.script_path
 
     def _routed_script_path(self, route_script_id: int, url: str) -> Path:
-        package_root = (self._get_script_root() / "site_packages" / str(normalize_route_script_id(route_script_id))).resolve(strict=False)
-        router_path = package_root / "router.py"
-        router = self._load_script_module(str(router_path))
-        route_url = getattr(router, "route_url", None)
-        if not callable(route_url):
-            raise ScriptNotFoundError(f"Route folder {route_script_id} router.py must define route_url")
-        selected = route_url(url)
-        if not isinstance(selected, str) or not selected.strip():
-            raise ScriptNotFoundError(f"Route folder {route_script_id} did not select a script")
-        raw = Path(selected).expanduser()
-        routed_path = raw.resolve(strict=False) if raw.is_absolute() else (package_root / raw).resolve(strict=False)
-        try:
-            routed_path.relative_to(package_root)
-        except ValueError as exc:
-            raise ScriptNotFoundError("Route folder selected script outside package") from exc
-        if routed_path.suffix != ".py":
-            raise ScriptNotFoundError("Route folder selected non-Python script")
-        return routed_path
+        return self._route_resolver().resolve_path(url, route_script_id)
+
+    def _route_resolver(self) -> RouteResolver:
+        return RouteResolver(
+            self._get_script_root(),
+            module_loader=self._load_script_module,
+            default_script_registrar=ensure_default_route_script_registration,
+            cache_ttl_seconds=self._settings_provider().route_cache_ttl_seconds,
+        )
 
     def execute_with_script(
         self,
@@ -289,7 +178,11 @@ class ScriptExecutionService:
                 extra=capture_kwargs,
             )
         module = self._load_script_module(script_path)
-        result = module.capture_url(script_id=script_id, url=url, **capture_kwargs)
+        runtime = self._runtime(db, script_id=script_id, script_path=script_path)
+        with bind_runtime(runtime):
+            result = module.capture_url(script_id=script_id, url=url, **capture_kwargs)
+            if runtime.url_pool.flush(db):
+                db.commit()
         capture_kind = result.get("capture_kind")
         capture_id = result.get("capture_id")
         if not capture_kind or capture_id is None:
@@ -353,16 +246,18 @@ class ScriptExecutionService:
             raise ScriptNotFoundError(f"Script not found for capture: {normalized_kind}:{capture_id}")
         module = self._load_script_module(script.script_path)
         render_capture = getattr(module, "render_capture", None)
-        if callable(render_capture):
-            return render_capture(normalized_kind, capture_id)
-        if normalized_kind == "post":
-            raise ScriptNotFoundError(
-                f"Script does not expose kind-aware render_capture for POST: {script.script_path}"
-            )
-        render_view = getattr(module, "render_view", None)
-        if not callable(render_view):
-            raise ScriptNotFoundError(f"Script does not expose a GET render hook: {script.script_path}")
-        return render_view(capture_id)
+        runtime = self._runtime(db, script_id=int(script.id), script_path=script.script_path)
+        with bind_runtime(runtime):
+            if callable(render_capture):
+                return render_capture(normalized_kind, capture_id)
+            if normalized_kind == "post":
+                raise ScriptNotFoundError(
+                    f"Script does not expose kind-aware render_capture for POST: {script.script_path}"
+                )
+            render_view = getattr(module, "render_view", None)
+            if not callable(render_view):
+                raise ScriptNotFoundError(f"Script does not expose a GET render hook: {script.script_path}")
+            return render_view(capture_id)
 
     def render(self, db: Session, *, url: str) -> RenderResult:
         """Permissive per-URL render (primary interface)."""
@@ -374,32 +269,50 @@ class ScriptExecutionService:
     def render_site_ai_url(self, db: Session, *, url: str) -> RenderResult:
         return render_site_ai_url_via_package(db, url=url, extract_apex_domain_fn=self._extract_apex_domain)
 
+    def render_routed_resource(self, db: Session, *, url: str) -> ResourceResponse:
+        routed = self._route_resolver().resolve(db, url)
+        render = getattr(routed.module, "render_url", None)
+        if not callable(render):
+            raise ScriptNotFoundError("routed script must define render_url")
+        runtime = self._runtime(
+            db,
+            script_id=routed.script_id,
+            script_path=str(routed.script_path),
+        )
+        with bind_runtime(runtime):
+            return ResourceResponse.coerce(_call_render(render, url, db=db, stage="production"))
+
     def _render_no_script(self, db: Session, *, url: str) -> RenderResult:
         apex = self._extract_apex_domain(url)
         apex_row = db.query(ApexDomain).filter(ApexDomain.apex_hostname == apex).one_or_none()
         route_script_id = route_script_id_for_apex(apex_row) if apex_row is not None else DEFAULT_ROUTE_SCRIPT_ID
-        _script, routed_path = self._registered_routed_script(
-            db,
-            url=url,
-            route_script_id=route_script_id,
-        )
-        module = self._load_script_module(str(routed_path))
+        routed = self._route_resolver().resolve(db, url, route_script_id=route_script_id)
+        module = routed.module
         render_fn = getattr(module, "render", None) or getattr(module, "render_url", None)
         if not callable(render_fn):
             raise ScriptNotFoundError("routed script must define render or render_url")
-        result = _call_render(render_fn, url, db=db if isinstance(db, Session) else None, stage=render_stage_for_no_script())
+        runtime = self._runtime(
+            db,
+            script_id=routed.script_id,
+            script_path=str(routed.script_path),
+        )
+        with bind_runtime(runtime):
+            result = _call_render(
+                render_fn,
+                url,
+                db=db if isinstance(db, Session) else None,
+                stage=render_stage_for_no_script(),
+            )
         return result if isinstance(result, RenderResult) else RenderResult.model_validate(result)
 
-
-def _normalized_request_value(key: str, value: object) -> object:
-    if key in {"request_method", "request_content_type"}:
-        return str(value).strip().lower()
-    if key == "request_body":
-        if isinstance(value, str):
-            return value.encode("utf-8")
-        if isinstance(value, bytearray):
-            return bytes(value)
-    return value
+    def _runtime(self, db: Session, *, script_id: int, script_path: str) -> ScriptRuntime:
+        return ScriptRuntime(
+            db=db,
+            script_id=script_id,
+            script_path=script_path,
+            scripts_root=self._get_script_root(),
+            route_resolver=self._route_resolver(),
+        )
 
 
 def _call_render(fn: Any, url: str, *, db: Session | None, stage: str) -> Any:

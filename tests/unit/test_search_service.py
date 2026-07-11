@@ -3,7 +3,7 @@ from __future__ import annotations
 from datetime import UTC, datetime
 from types import SimpleNamespace
 
-from webarchiver.db.models import GetCapture, PostCapture, Url
+from webarchiver.db.models import GetCapture, GetUrl, PostCapture
 from webarchiver.search.query import SearchFilters
 from webarchiver.search.service import search_captures, summarize_search_facets
 
@@ -43,7 +43,7 @@ def test_search_captures_uses_capture_and_url_metadata() -> None:
         http_status=200,
         status=SimpleNamespace(value="completed"),
     )
-    db = _FakeDb({GetCapture: [get_capture], PostCapture: [], Url: []})
+    db = _FakeDb({GetCapture: [get_capture], PostCapture: [], GetUrl: []})
 
     result = search_captures(db, "thread")
 
@@ -86,7 +86,7 @@ def test_search_captures_does_not_search_response_body() -> None:
         http_status=200,
         status=SimpleNamespace(value="completed"),
     )
-    db = _FakeDb({GetCapture: [get_capture], PostCapture: [], Url: []})
+    db = _FakeDb({GetCapture: [get_capture], PostCapture: [], GetUrl: []})
 
     assert search_captures(db, "needle phrase") == []
 
@@ -106,7 +106,7 @@ def test_search_captures_can_match_url_execution_error_state() -> None:
         last_http_status=503,
         last_error_kind="TimeoutError",
     )
-    db = _FakeDb({GetCapture: [get_capture], PostCapture: [], Url: [url]})
+    db = _FakeDb({GetCapture: [get_capture], PostCapture: [], GetUrl: [url]})
 
     result = search_captures(db, "timeout")
 
@@ -132,7 +132,7 @@ def test_search_captures_filters_metadata_results() -> None:
         http_status=201,
         status=SimpleNamespace(value="completed"),
     )
-    db = _FakeDb({GetCapture: [get_capture], PostCapture: [post_capture], Url: []})
+    db = _FakeDb({GetCapture: [get_capture], PostCapture: [post_capture], GetUrl: []})
 
     result = search_captures(db, "example", filters=SearchFilters(capture_kind="post"))
 

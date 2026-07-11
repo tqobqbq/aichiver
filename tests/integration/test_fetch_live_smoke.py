@@ -14,7 +14,6 @@ from webarchiver.capture.escalation.orchestrator import CaptureOrchestrator
 from webarchiver.capture.escalation.session import ApexSessionStore
 from webarchiver.capture.playwright_capture import capture_with_playwright
 from webarchiver.capture.requests_capture import fetch_url
-from webarchiver.db.models import PendingHumanChallenge
 from webarchiver.db.session import Base
 from webarchiver.settings import Settings
 from webarchiver.storage.shared import get_or_create_apex_domain
@@ -80,7 +79,7 @@ def test_playwright_capture_renders_local_static_site(monkeypatch, local_site: s
     assert any(request["url"] == f"{local_site}/app" for request in result.metadata["network_requests"])
 
 
-def test_escalation_smoke_parks_simulated_cloudflare(db, local_site: str) -> None:
+def test_escalation_smoke_tags_simulated_cloudflare(db, local_site: str) -> None:
     orchestrator = CaptureOrchestrator(
         settings=Settings(default_request_timeout_seconds=2, default_playwright_timeout_seconds=2),
         browser_transport=fetch_url,
@@ -88,13 +87,10 @@ def test_escalation_smoke_parks_simulated_cloudflare(db, local_site: str) -> Non
 
     result = orchestrator.capture(f"{local_site}/cloudflare", requests_transport=fetch_url, db=db)
 
-    assert result.metadata["escalation"] == {"outcome": "pending_human", "challenge_kind": "cloudflare"}
-    parked = db.query(PendingHumanChallenge).one()
-    assert parked.challenge_kind == "cloudflare"
-    assert parked.status == "pending"
+    assert result.metadata["escalation"] == {"outcome": "challenge", "challenge_kind": "cloudflare"}
 
 
-def test_escalation_smoke_parks_simulated_captcha(db, local_site: str) -> None:
+def test_escalation_smoke_tags_simulated_captcha(db, local_site: str) -> None:
     orchestrator = CaptureOrchestrator(
         settings=Settings(default_request_timeout_seconds=2, default_playwright_timeout_seconds=2),
         browser_transport=fetch_url,
@@ -102,10 +98,7 @@ def test_escalation_smoke_parks_simulated_captcha(db, local_site: str) -> None:
 
     result = orchestrator.capture(f"{local_site}/captcha", requests_transport=fetch_url, db=db)
 
-    assert result.metadata["escalation"] == {"outcome": "pending_human", "challenge_kind": "recaptcha"}
-    parked = db.query(PendingHumanChallenge).one()
-    assert parked.challenge_kind == "recaptcha"
-    assert parked.status == "pending"
+    assert result.metadata["escalation"] == {"outcome": "challenge", "challenge_kind": "recaptcha"}
 
 
 def test_escalation_smoke_logs_in_to_local_form(db, local_site: str) -> None:

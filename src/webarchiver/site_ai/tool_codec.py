@@ -2,7 +2,7 @@ from __future__ import annotations
 
 from typing import Any
 
-from webarchiver.db.models import Artifact, ContentTypeCode, FullDomain, GetCapture, Url
+from webarchiver.db.models import Artifact, ContentTypeCode, FullDomain, GetCapture, GetUrl
 from webarchiver.replay.render_interpretation import _decode_with_charset_detection
 from webarchiver.site_ai.template_tree.tool import (
     assert_codec,
@@ -73,9 +73,9 @@ def _apex_html_samples(context: Any, limit: int) -> list[dict[str, str]]:
     if context.storage is None:
         return []
     rows = (
-        context.db.query(GetCapture, Url, ContentTypeCode.name)
-        .join(Url, Url.id == GetCapture.url_id)
-        .join(FullDomain, FullDomain.id == Url.full_domain_id)
+        context.db.query(GetCapture, GetUrl, ContentTypeCode.name)
+        .join(GetUrl, GetUrl.id == GetCapture.url_id)
+        .join(FullDomain, FullDomain.id == GetUrl.full_domain_id)
         .outerjoin(ContentTypeCode, ContentTypeCode.id == GetCapture.content_type_code)
         .filter(
             FullDomain.apex_domain_id == context.apex_domain_id,
@@ -104,8 +104,8 @@ def _apex_html_samples(context: Any, limit: int) -> list[dict[str, str]]:
 def _capture_html(context: Any, capture_id: int) -> str | None:
     row = (
         context.db.query(GetCapture, ContentTypeCode.name)
-        .join(FullDomain, FullDomain.id == Url.full_domain_id)
-        .join(Url, Url.id == GetCapture.url_id)
+        .join(FullDomain, FullDomain.id == GetUrl.full_domain_id)
+        .join(GetUrl, GetUrl.id == GetCapture.url_id)
         .outerjoin(ContentTypeCode, ContentTypeCode.id == GetCapture.content_type_code)
         .filter(
             FullDomain.apex_domain_id == context.apex_domain_id,

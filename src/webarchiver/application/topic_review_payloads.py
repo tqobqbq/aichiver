@@ -2,8 +2,6 @@ from __future__ import annotations
 
 import re
 
-from webarchiver.application.frontier_projection_policy import OVERRIDE_URL_STATES
-
 
 HIGH_TOPIC_THRESHOLD = 50
 UNCERTAIN_TOPIC_THRESHOLD = 50
@@ -14,9 +12,7 @@ LABEL_STUDIO_IMPORT_PROFILE = "label-studio-inspired-topic-review-annotation-imp
 def is_reviewable_url(url: object) -> bool:
     if getattr(url, "is_deleted", False):
         return False
-    if getattr(url, "suppression_reason", None):
-        return False
-    return str(getattr(url, "state", "") or "") not in OVERRIDE_URL_STATES
+    return not getattr(url, "suppression_reason", None)
 
 
 def serialize_review_candidate(url: object) -> dict[str, object]:
@@ -25,7 +21,6 @@ def serialize_review_candidate(url: object) -> dict[str, object]:
     return {
         "url_id": getattr(url, "id"),
         "url": getattr(url, "original_url"),
-        "state": getattr(url, "state"),
         "topic_hit_score": topic_score,
         "topic_uncertainty_score": uncertainty_score,
         "priority_score": int(getattr(url, "score", 0) or 0),
@@ -41,7 +36,7 @@ def review_reason(*, topic_score: int, uncertainty_score: int) -> str:
     return "frontier-candidate"
 
 
-def label_studio_task(item: dict[str, object], *, scorer_version: str) -> dict[str, object]:
+def label_studio_task(item: dict[str, object]) -> dict[str, object]:
     url_id = int(item["url_id"])
     topic_hit_score = int(item.get("topic_hit_score") or 0)
     suggested_label = "strong" if topic_hit_score >= HIGH_TOPIC_THRESHOLD else "weak"
@@ -54,7 +49,6 @@ def label_studio_task(item: dict[str, object], *, scorer_version: str) -> dict[s
         },
         "predictions": [
             {
-                "model_version": scorer_version,
                 "score": round(max(0, min(topic_hit_score, 100)) / 100, 2),
                 "result": [
                     {
@@ -67,7 +61,6 @@ def label_studio_task(item: dict[str, object], *, scorer_version: str) -> dict[s
             }
         ],
         "meta": {
-            "state": item.get("state"),
             "topic_hit_score": topic_hit_score,
             "topic_uncertainty_score": int(item.get("topic_uncertainty_score") or 0),
             "priority_score": int(item.get("priority_score") or 0),
@@ -149,12 +142,7 @@ def label_studio_review_reason(task: dict[str, object]) -> str | None:
     return None
 
 
-def serialize_training_example(
-    label: object,
-    url: object,
-    *,
-    scorer_version: str,
-) -> dict[str, object]:
+def serialize_training_example(label: object, url: object) -> dict[str, object]:
     label_value = getattr(getattr(label, "label", None), "value", getattr(label, "label", None))
     return {
         "url_id": getattr(label, "url_id"),
@@ -162,27 +150,21 @@ def serialize_training_example(
         "label": str(label_value),
         "reviewer": getattr(label, "reviewer", None),
         "evidence": getattr(label, "evidence_json", None) or {},
-        "features": training_features(url, scorer_version=scorer_version),
+        "features": training_features(url),
     }
 
 
-def training_features(url: object | None, *, scorer_version: str) -> dict[str, object]:
+def training_features(url: object | None) -> dict[str, object]:
     if url is None:
-        return {"scorer_version": scorer_version}
+        return {}
     return {
         "topic_hit_score": int(getattr(url, "topic_score", 0) or 0),
         "topic_uncertainty_score": int(getattr(url, "uncertainty", 0) or 0),
         "priority_score": int(getattr(url, "score", 0) or 0),
-        "state": getattr(url, "state", None),
-        "scorer_version": scorer_version,
     }
 
 
-def training_dataset_evaluation_report(
-    examples: list[dict[str, object]],
-    *,
-    scorer_version: str,
-) -> dict[str, object]:
+def training_dataset_evaluation_report(examples: list[dict[str, object]]) -> dict[str, object]:
     label_counts: dict[str, int] = {}
     hit_score_totals: dict[str, int] = {}
     uncertainty_score_totals: dict[str, int] = {}
@@ -201,7 +183,6 @@ def training_dataset_evaluation_report(
         "label_counts": dict(sorted(label_counts.items())),
         "average_topic_hit_score_by_label": _averages_by_label(hit_score_totals, label_counts),
         "average_topic_uncertainty_score_by_label": _averages_by_label(uncertainty_score_totals, label_counts),
-        "scorer_version": scorer_version,
     }
 
 

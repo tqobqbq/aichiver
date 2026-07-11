@@ -102,8 +102,6 @@ class ArchiveService:
         request_method: str | None = None,
         request_body: object | None = None,
         request_content_type: str | None = None,
-        retry_safe: bool | None = None,
-        idempotency_key: str | None = None,
     ) -> dict[str, object]:
         try:
             with use_capture_proxy(proxy_url):
@@ -114,10 +112,6 @@ class ArchiveService:
                     capture_extra["request_body"] = request_body
                 if request_content_type is not None:
                     capture_extra["request_content_type"] = request_content_type
-                if retry_safe is not None:
-                    capture_extra["retry_safe"] = retry_safe
-                if idempotency_key is not None:
-                    capture_extra["idempotency_key"] = idempotency_key
                 result = self.script_execution.execute_url(db, url=url, **capture_extra)
         except TrialExecutionError as exc:
             return failure_payload(
@@ -183,6 +177,9 @@ class ArchiveService:
     def render_site_ai_url(self, db: Session, *, url: str) -> dict[str, object]:
         result = self.script_execution.render_site_ai_url(db, url=url)
         return result.model_dump(mode="json", exclude_none=True)
+
+    def render_routed_resource(self, db: Session, *, url: str):
+        return self.script_execution.render_routed_resource(db, url=url)
 
     def run_next_frontier(
         self,

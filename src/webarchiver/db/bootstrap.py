@@ -4,7 +4,7 @@ from pathlib import Path
 
 from sqlalchemy.orm import Session
 
-from webarchiver.db.codebooks import request_method_codes, scheme_codes
+from webarchiver.db.codebooks import scheme_codes
 from webarchiver.db.enums import ScriptStatus
 from webarchiver.db.models import CrawlerScript
 from webarchiver.db.session import Base, engine
@@ -18,8 +18,6 @@ def create_tables() -> None:
 def ensure_codebooks(db: Session) -> None:
     scheme_codes.get_or_create(db, "http")
     scheme_codes.get_or_create(db, "https")
-    request_method_codes.get_or_create(db, "get")
-    request_method_codes.get_or_create(db, "post")
     db.commit()
 
 

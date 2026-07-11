@@ -5,16 +5,10 @@ from sqlalchemy.orm import Session
 
 from webarchiver.api.deps import db_session
 from webarchiver.api.runtime import archive_service
-from webarchiver.db.models import GetCapture, PostCapture, ScriptTrial
+from webarchiver.db.models import GetCapture, GetUrl, PostCapture, ScriptTrial
 
 router = APIRouter(prefix="/api/executions", tags=["executions"])
 service = archive_service
-
-
-def _serialize_reason_tags(reason_tags: tuple[str, ...]) -> str | None:
-    if not reason_tags:
-        return None
-    return ",".join(reason_tags)
 
 
 @router.get("/recent")
@@ -62,17 +56,24 @@ def recent_executions(db: Session = Depends(db_session)) -> dict[str, object]:
 
 @router.get("/frontier-trace")
 def frontier_trace(db: Session = Depends(db_session)) -> dict[str, list]:
-    rows = service.frontier_runner.project_frontier(db, limit=50, include_suppressed=True)
+    rows = (
+        db.query(GetUrl)
+        .filter(GetUrl.is_deleted.is_(False), GetUrl.last_attempted_at.is_not(None))
+        .order_by(GetUrl.last_attempted_at.desc())
+        .limit(50)
+        .all()
+    )
     return {
         "items": [
             {
-                "id": row.frontier_id,
-                "url_id": row.url.id,
-                "status": row.status,
-                "state": row.url.state,
-                "last_capture_id": row.url.last_capture_id,
-                "consecutive_failures": row.url.consecutive_failures,
-                "reason": _serialize_reason_tags(row.hints.reason_tags),
+                "id": row.id,
+                "url_id": row.id,
+                "url": row.original_url,
+                "last_attempted_at": row.last_attempted_at.isoformat() if row.last_attempted_at else None,
+                "last_error_kind": row.last_error_kind,
+                "last_capture_id": row.last_capture_id,
+                "consecutive_failures": row.consecutive_failures,
+                "suppression_reason": row.suppression_reason,
             }
             for row in rows
         ]

@@ -2,7 +2,7 @@ from __future__ import annotations
 
 from webarchiver.application.topic_active_learning import select_candidates, topic_score_bucket
 from webarchiver.db.enums import TopicPageLabel
-from webarchiver.db.models import TopicPageLabelRecord, Url
+from webarchiver.db.models import GetUrl, TopicPageLabelRecord
 
 
 def test_select_candidates_filters_labeled_urls_and_keeps_payload_compact() -> None:
@@ -12,12 +12,12 @@ def test_select_candidates_filters_labeled_urls_and_keeps_payload_compact() -> N
     confident = _url(4, "https://example.com/confident", topic_score=95, uncertainty=10, score=90)
     db = _Db(
         {
-            (Url,): [uncertain, boundary, labeled, confident],
+            (GetUrl,): [uncertain, boundary, labeled, confident],
             (TopicPageLabelRecord,): [TopicPageLabelRecord(url_id=3, label=TopicPageLabel.STRONG)],
         }
     )
 
-    result = select_candidates(db, active_scorer_version="topic-link-rule-v1", limit=2, candidate_pool_limit=10)
+    result = select_candidates(db, limit=2, candidate_pool_limit=10)
 
     assert result["source"] == "urls"
     assert result["returned_count"] == 2
@@ -25,7 +25,7 @@ def test_select_candidates_filters_labeled_urls_and_keeps_payload_compact() -> N
     assert [item["url_id"] for item in result["items"]] == [1, 2]
     assert result["reason_counts"] == {"uncertain_topic_score": 2}
     assert "https://" not in str(result)
-    assert db.queries == [(Url,), (TopicPageLabelRecord,)]
+    assert db.queries == [(GetUrl,), (TopicPageLabelRecord,)]
 
 
 def test_topic_score_bucket_is_stable() -> None:
@@ -38,16 +38,14 @@ def test_topic_score_bucket_is_stable() -> None:
     ]
 
 
-def _url(url_id: int, original_url: str, *, topic_score: int, uncertainty: int, score: int) -> Url:
-    return Url(
+def _url(url_id: int, original_url: str, *, topic_score: int, uncertainty: int, score: int) -> GetUrl:
+    return GetUrl(
         id=url_id,
         original_url=original_url,
         scheme_code=2,
-        method_code=1,
         full_domain_id=1,
         path="/",
         is_deleted=False,
-        state="queued",
         score=score,
         topic_score=topic_score,
         uncertainty=uncertainty,

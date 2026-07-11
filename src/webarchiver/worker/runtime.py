@@ -5,8 +5,10 @@ from pathlib import Path
 from sqlalchemy.orm import Session
 
 from webarchiver.db.models import CrawlerScript
-from webarchiver.db.session import bind_trial_schema, reset_trial_schema
+from webarchiver.db.session import SessionLocal, bind_trial_schema, reset_trial_schema
+from webarchiver.script_runtime.binding import ScriptRuntime, bind_runtime
 from webarchiver.script_runtime.loader import ScriptNotFoundError, get_script_root, load_script_module
+from webarchiver.script_runtime.routing import RouteResolver
 from webarchiver.worker.contracts import ApplySchemaRequest, CaptureRequest, TrialCaptureRequest, WorkerResult
 
 
@@ -26,11 +28,21 @@ def run_capture(db: Session, request: CaptureRequest) -> WorkerResult:
         script = db.query(CrawlerScript).filter(CrawlerScript.id == request.script_id).one()
         module = load_script_module(script.script_path)
         capture_fn = getattr(module, "capture_url")
-        result = capture_fn(
+        runtime = ScriptRuntime(
+            db=db,
             script_id=request.script_id,
-            url=request.url,
-            **filtered_extra,
+            script_path=script.script_path,
+            scripts_root=get_script_root(),
+            route_resolver=RouteResolver(get_script_root()),
         )
+        with bind_runtime(runtime):
+            result = capture_fn(
+                script_id=request.script_id,
+                url=request.url,
+                **filtered_extra,
+            )
+            if runtime.url_pool.flush(db):
+                db.commit()
         return WorkerResult(ok=True, payload=result)
     except Exception as exc:
         return WorkerResult(ok=False, error=str(exc))
@@ -39,8 +51,10 @@ def run_capture(db: Session, request: CaptureRequest) -> WorkerResult:
 def run_trial_capture(request: TrialCaptureRequest) -> WorkerResult:
     filtered_extra = {k: v for k, v in request.extra.items() if k not in _CAPTURE_RESERVED_KEYS}
     token = None
+    db = None
     try:
         token = bind_trial_schema(request.trial_schema_name)
+        db = SessionLocal()
         package_root = (get_script_root() / "site_packages" / str(request.package_script_id)).resolve(strict=False)
         router_path = str(package_root / "router.py")
         router = load_script_module(router_path)
@@ -57,16 +71,28 @@ def run_trial_capture(request: TrialCaptureRequest) -> WorkerResult:
         script_id = request.script_id_by_path[script_path]
         module = load_script_module(script_path)
         capture_fn = getattr(module, "capture_url")
-        result = capture_fn(
+        runtime = ScriptRuntime(
+            db=db,
             script_id=script_id,
-            url=request.url,
-            **filtered_extra,
+            script_path=script_path,
+            scripts_root=get_script_root(),
+            route_resolver=RouteResolver(get_script_root()),
         )
+        with bind_runtime(runtime):
+            result = capture_fn(
+                script_id=script_id,
+                url=request.url,
+                **filtered_extra,
+            )
+            if runtime.url_pool.flush(db):
+                db.commit()
         _validate_capture_identity(result)
         return WorkerResult(ok=True, payload={})
     except Exception:
         return WorkerResult(ok=False, error="trial capture failed")
     finally:
+        if db is not None:
+            db.close()
         if token is not None:
             reset_trial_schema(token)
 

@@ -11,7 +11,55 @@ def test_overview_route_exists() -> None:
     assert callable(operator_dashboard)
 
 
-def test_system_overview_uses_runtime_frontier_projection_counts_and_recent_items() -> None:
+class _QueryStub:
+    def __init__(self, rows=None, count_value: int = 0, recent_rows=None):
+        self.rows = rows or []
+        self.recent_rows = recent_rows if recent_rows is not None else self.rows
+        self.count_value = count_value
+        self._limited = False
+
+    def filter(self, *_args, **_kwargs):
+        return self
+
+    def order_by(self, *_args, **_kwargs):
+        return self
+
+    def limit(self, _value: int):
+        self._limited = True
+        return self
+
+    def all(self):
+        return self.recent_rows if self._limited else self.rows
+
+    def count(self):
+        return self.count_value
+
+
+def _overview_db(*, scripts=(), recent_scripts=None, domains=(), frontier=(), trials=(), counts=None):
+    counts = counts or {}
+
+    def query(model):
+        name = model.__name__
+        if name == "CrawlerScript":
+            return _QueryStub(
+                rows=list(scripts),
+                recent_rows=list(recent_scripts) if recent_scripts is not None else list(scripts),
+                count_value=counts.get("CrawlerScript", len(scripts)),
+            )
+        if name == "ApexDomain":
+            return _QueryStub(rows=list(domains), count_value=counts.get("ApexDomain", len(domains)))
+        if name == "GetUrl":
+            return _QueryStub(rows=list(frontier), count_value=counts.get("GetUrl", len(frontier)))
+        if name == "ScriptTrial":
+            return _QueryStub(rows=list(trials))
+        return _QueryStub(count_value=counts.get(name, 0))
+
+    db = MagicMock()
+    db.query.side_effect = query
+    return db
+
+
+def test_system_overview_reports_frontier_counts_and_recent_items() -> None:
     script_row = SimpleNamespace(
         id=5,
         script_path="/scripts/example.py",
@@ -32,60 +80,28 @@ def test_system_overview_uses_runtime_frontier_projection_counts_and_recent_item
         self_validation_passed=True,
         created_at=None,
     )
-    projected = SimpleNamespace(
-        frontier_id=12,
-        url=SimpleNamespace(id=12, state="queued", consecutive_failures=0),
-        hints=SimpleNamespace(reason_tags=("content", "new-candidate")),
-        status="queued",
+    frontier_row = SimpleNamespace(
+        id=12,
+        original_url="https://example.com/a",
+        topic_score=80,
+        last_error_kind=None,
+        consecutive_failures=0,
+    )
+    db = _overview_db(
+        scripts=[script_row],
+        domains=[domain_row],
+        frontier=[frontier_row],
+        trials=[trial_row],
+        counts={"CrawlerScript": 3, "ApexDomain": 4, "GetUrl": 12, "GetCapture": 5, "PostCapture": 6},
     )
 
-    counts = {
-        "CrawlerScript": 3,
-        "ApexDomain": 4,
-        "GetCapture": 5,
-        "PostCapture": 6,
-        "DomainRoutePackage": 0,
-        "RoutePackageTrialRun": 0,
-    }
-    recents = {
-        "CrawlerScript": [script_row],
-        "ApexDomain": [domain_row],
-        "ScriptTrial": [trial_row],
-        "DomainRoutePackage": [],
-        "RoutePackageTrialRun": [],
-    }
-
-    class QueryStub:
-        def __init__(self, model_name: str):
-            self.model_name = model_name
-
-        def order_by(self, *_args, **_kwargs):
-            return self
-
-        def limit(self, value: int):
-            self._limit = value
-            return self
-
-        def all(self):
-            return recents.get(self.model_name, [])
-
-        def count(self):
-            return counts[self.model_name]
-
-    db = MagicMock()
-    db.query.side_effect = lambda model: QueryStub(model.__name__)
-
-    with patch(
-        "webarchiver.api.routes_overview.service.frontier_runner.project_frontier",
-        return_value=[projected],
-    ) as mock_project:
-        result = system_overview(db=db)
+    result = system_overview(db=db)
 
     assert result == {
         "counts": {
             "scripts": 3,
             "apex_domains": 4,
-            "frontier_items": 1,
+            "frontier_items": 12,
             "get_captures": 5,
             "post_captures": 6,
         },
@@ -110,10 +126,10 @@ def test_system_overview_uses_runtime_frontier_projection_counts_and_recent_item
                 {
                     "id": 12,
                     "url_id": 12,
-                    "status": "queued",
-                    "state": "queued",
+                    "url": "https://example.com/a",
+                    "topic_score": 80,
+                    "last_error_kind": None,
                     "consecutive_failures": 0,
-                    "reason": "content,new-candidate",
                 }
             ],
             "trials": [
@@ -136,7 +152,6 @@ def test_system_overview_uses_runtime_frontier_projection_counts_and_recent_item
             },
         },
     }
-    mock_project.assert_called_once_with(db, limit=10, include_suppressed=False)
 
 
 def test_system_overview_limits_recent_scripts_but_summarizes_all_scripts_for_governance() -> None:
@@ -153,50 +168,13 @@ def test_system_overview_limits_recent_scripts_but_summarizes_all_scripts_for_go
         SimpleNamespace(id=2, script_path="/scripts/2.py", status=SimpleNamespace(value="trial"), is_active=False),
         SimpleNamespace(id=1, script_path="/scripts/1.py", status=SimpleNamespace(value="validated"), is_active=True),
     ]
+    db = _overview_db(
+        scripts=all_scripts,
+        recent_scripts=recent_scripts,
+        counts={"CrawlerScript": len(all_scripts)},
+    )
 
-    counts = {
-        "CrawlerScript": len(all_scripts),
-        "ApexDomain": 0,
-        "GetCapture": 0,
-        "PostCapture": 0,
-        "DomainRoutePackage": 0,
-        "RoutePackageTrialRun": 0,
-    }
-    recents = {
-        "ApexDomain": [],
-        "ScriptTrial": [],
-        "DomainRoutePackage": [],
-        "RoutePackageTrialRun": [],
-    }
-
-    class QueryStub:
-        def __init__(self, model_name: str):
-            self.model_name = model_name
-            self._limit: int | None = None
-
-        def order_by(self, *_args, **_kwargs):
-            return self
-
-        def limit(self, value: int):
-            self._limit = value
-            return self
-
-        def all(self):
-            if self.model_name == "CrawlerScript":
-                return recent_scripts if self._limit == 10 else all_scripts
-            return recents.get(self.model_name, [])
-
-        def count(self):
-            return counts[self.model_name]
-
-    db = MagicMock()
-    db.query.side_effect = lambda model: QueryStub(model.__name__)
-
-    with patch(
-        "webarchiver.api.routes_overview.service.frontier_runner.project_frontier",
-        return_value=[],
-    ):
-        result = system_overview(db=db)
+    result = system_overview(db=db)
 
     assert result["counts"]["scripts"] == 12
     assert [row["id"] for row in result["recent"]["scripts"]] == [12, 11, 10, 9, 8, 7, 6, 5, 4, 3]
@@ -217,47 +195,9 @@ def test_system_overview_includes_script_status_summary() -> None:
         SimpleNamespace(id=2, script_path="/scripts/b.py", status=SimpleNamespace(value="validated"), is_active=False),
         SimpleNamespace(id=3, script_path="/scripts/c.py", status=SimpleNamespace(value="active"), is_active=True),
     ]
+    db = _overview_db(scripts=script_rows, counts={"CrawlerScript": 3})
 
-    counts = {
-        "CrawlerScript": 3,
-        "ApexDomain": 0,
-        "GetCapture": 0,
-        "PostCapture": 0,
-        "DomainRoutePackage": 0,
-        "RoutePackageTrialRun": 0,
-    }
-    recents = {
-        "CrawlerScript": script_rows,
-        "ApexDomain": [],
-        "ScriptTrial": [],
-        "DomainRoutePackage": [],
-        "RoutePackageTrialRun": [],
-    }
-
-    class QueryStub:
-        def __init__(self, model_name: str):
-            self.model_name = model_name
-
-        def order_by(self, *_args, **_kwargs):
-            return self
-
-        def limit(self, _value: int):
-            return self
-
-        def all(self):
-            return recents.get(self.model_name, [])
-
-        def count(self):
-            return counts[self.model_name]
-
-    db = MagicMock()
-    db.query.side_effect = lambda model: QueryStub(model.__name__)
-
-    with patch(
-        "webarchiver.api.routes_overview.service.frontier_runner.project_frontier",
-        return_value=[],
-    ):
-        result = system_overview(db=db)
+    result = system_overview(db=db)
 
     assert result["governance"] == {
         "active_script_count": 1,
@@ -270,12 +210,6 @@ def test_system_overview_includes_script_status_summary() -> None:
 
 
 def test_operator_dashboard_summarizes_operator_surfaces() -> None:
-    projected = SimpleNamespace(
-        url=SimpleNamespace(id=31, state="queued", consecutive_failures=0),
-        hints=SimpleNamespace(priority_hint=88, reason_tags=("topic",), suppression_hint=None),
-        status="queued",
-        eligible_by_domain=True,
-    )
     package = SimpleNamespace(
         id=6,
         apex_hostname="example.com",
@@ -284,38 +218,17 @@ def test_operator_dashboard_summarizes_operator_surfaces() -> None:
         production_success_count=0,
         reviewed_at=None,
     )
-    handoff = SimpleNamespace(
-        id=8,
-        apex_domain_id=2,
-        challenge_kind="cloudflare",
-        status="pending",
-        claimed_at=None,
-        expires_at=None,
-    )
 
-    class QueryStub:
-        def __init__(self, rows):
-            self.rows = rows
-
-        def filter(self, *_args, **_kwargs):
-            return self
-
-        def order_by(self, *_args, **_kwargs):
-            return self
-
-        def limit(self, _value):
-            return self
-
-        def all(self):
-            return self.rows
+    def query(model):
+        name = model.__name__
+        if name == "SiteAiPackage":
+            return _QueryStub(rows=[package])
+        if name == "GetUrl":
+            return _QueryStub(count_value=3)
+        return _QueryStub()
 
     db = MagicMock()
-    db.query.side_effect = lambda model: QueryStub(
-        {
-            "SiteAiPackage": [package],
-            "PendingHumanChallenge": [handoff],
-        }.get(model.__name__, [])
-    )
+    db.query.side_effect = query
     readiness = {
         "db_schema": {
             "status": "ready",
@@ -326,7 +239,7 @@ def test_operator_dashboard_summarizes_operator_surfaces() -> None:
         },
         "readiness_summary": {
             "status": "ready",
-            "reasons": ["frontier projection is available"],
+            "reasons": ["frontier is available"],
             "checks": {"db_schema_ready": True},
         },
         "ai_provider": {
@@ -380,10 +293,9 @@ def test_operator_dashboard_summarizes_operator_surfaces() -> None:
 
     with (
         patch("webarchiver.api.routes_overview.build_readiness_snapshot", return_value=readiness),
-        patch("webarchiver.api.routes_overview.service.frontier_runner.project_frontier", return_value=[projected]),
         patch(
             "webarchiver.api.routes_overview.service.frontier_runner.runtime_frontier_queue_status",
-            return_value={"queue_size": 1, "durable": False},
+            return_value={"queue_size": 1, "round_number": 2},
         ),
     ):
         result = operator_dashboard(db=db)
@@ -405,9 +317,7 @@ def test_operator_dashboard_summarizes_operator_surfaces() -> None:
     assert runtime_items["Solver adapters"]["secondary"] == "cloudflare off / captcha off / 0 configured"
     assert runtime_items["Proxy pool"]["secondary"] == "0 available / 0 enabled / 0 total / proxy_pool_disabled"
     assert runtime_items["Credential encryption"]["secondary"] == "0 stored / no_credentials_stored"
-    assert result["frontier"]["queue"]["eligible"] == 1
-    assert result["frontier"]["queue"]["items"][0]["consecutive_failures"] == 0
-    assert result["frontier"]["runtime_queue"] == {"queue_size": 1, "durable": False}
+    assert result["frontier"]["queue"] == {"total": 3, "eligible": 0, "suppressed": 3, "failed": 3}
+    assert result["frontier"]["runtime_queue"] == {"queue_size": 1, "round_number": 2}
     assert result["site_ai"]["status_counts"] == {"candidate": 1}
-    assert result["handoff"]["pending_count"] == 1
-    assert result["handoff"]["status_counts"] == {"pending": 1}
+    assert "handoff" not in result

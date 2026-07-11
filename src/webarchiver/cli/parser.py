@@ -107,7 +107,7 @@ def build_parser() -> argparse.ArgumentParser:
     seed_topic_parser.add_argument(
         "--reset",
         action="store_true",
-        help="Reset urls frontier columns (state/scores) before seeding",
+        help="Reset get_urls frontier columns (scores/attempt stamps) before seeding",
     )
     frontier_loop_parser = subparsers.add_parser(
         "frontier-loop",
@@ -118,6 +118,12 @@ def build_parser() -> argparse.ArgumentParser:
         type=int,
         default=200,
         help="Stop after this many successful run_next() calls (default 200)",
+    )
+    frontier_loop_parser.add_argument(
+        "--workers",
+        type=int,
+        default=0,
+        help="Crawl with a thread pool of N workers (apex-serial + politeness); 0 = single-threaded loop",
     )
     frontier_loop_parser.add_argument(
         "--max-seconds",
@@ -160,7 +166,7 @@ def build_parser() -> argparse.ArgumentParser:
     run_topic_parser.add_argument(
         "--reset",
         action="store_true",
-        help="Reset urls frontier columns (state/scores) before seeding",
+        help="Reset get_urls frontier columns (scores/attempt stamps) before seeding",
     )
     run_topic_parser.add_argument(
         "--no-seed",

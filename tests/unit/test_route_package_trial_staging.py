@@ -108,30 +108,35 @@ def test_create_trial_schema_adds_all_idempotent_clone_foreign_keys() -> None:
             "(request_content_type_code)",
             "trial_pkg_12_run_34.content_type_codes (id)",
         ),
-        "fk_trial_urls_full_domain": (
-            "trial_pkg_12_run_34.urls",
+        "fk_trial_get_urls_full_domain": (
+            "trial_pkg_12_run_34.get_urls",
             "(full_domain_id)",
             "trial_pkg_12_run_34.full_domains (id)",
         ),
-        "fk_trial_urls_scheme_code": (
-            "trial_pkg_12_run_34.urls",
+        "fk_trial_get_urls_scheme_code": (
+            "trial_pkg_12_run_34.get_urls",
             "(scheme_code)",
             "trial_pkg_12_run_34.scheme_codes (id)",
         ),
-        "fk_trial_urls_method_code": (
-            "trial_pkg_12_run_34.urls",
-            "(method_code)",
-            "trial_pkg_12_run_34.request_method_codes (id)",
+        "fk_trial_post_urls_full_domain": (
+            "trial_pkg_12_run_34.post_urls",
+            "(full_domain_id)",
+            "trial_pkg_12_run_34.full_domains (id)",
         ),
-        "fk_trial_urls_request_body": (
-            "trial_pkg_12_run_34.urls",
-            "(request_body_id)",
-            "trial_pkg_12_run_34.request_bodies (id)",
+        "fk_trial_post_urls_scheme_code": (
+            "trial_pkg_12_run_34.post_urls",
+            "(scheme_code)",
+            "trial_pkg_12_run_34.scheme_codes (id)",
+        ),
+        "fk_trial_post_urls_content_type": (
+            "trial_pkg_12_run_34.post_urls",
+            "(request_content_type_code)",
+            "trial_pkg_12_run_34.content_type_codes (id)",
         ),
         "fk_trial_get_captures_url": (
             "trial_pkg_12_run_34.get_captures",
             "(url_id)",
-            "trial_pkg_12_run_34.urls (id)",
+            "trial_pkg_12_run_34.get_urls (id)",
         ),
         "fk_trial_get_captures_artifact": (
             "trial_pkg_12_run_34.get_captures",
@@ -146,7 +151,7 @@ def test_create_trial_schema_adds_all_idempotent_clone_foreign_keys() -> None:
         "fk_trial_post_captures_url": (
             "trial_pkg_12_run_34.post_captures",
             "(url_id)",
-            "trial_pkg_12_run_34.urls (id)",
+            "trial_pkg_12_run_34.post_urls (id)",
         ),
         "fk_trial_post_captures_request_body": (
             "trial_pkg_12_run_34.post_captures",
@@ -162,11 +167,6 @@ def test_create_trial_schema_adds_all_idempotent_clone_foreign_keys() -> None:
             "trial_pkg_12_run_34.post_captures",
             "(content_type_code)",
             "trial_pkg_12_run_34.content_type_codes (id)",
-        ),
-        "fk_trial_post_captures_url_request_body": (
-            "trial_pkg_12_run_34.post_captures",
-            "(url_id, request_body_id)",
-            "trial_pkg_12_run_34.urls (id, request_body_id)",
         ),
     }
     for constraint, (table, local_columns, target) in expected_constraints.items():
@@ -236,12 +236,15 @@ def test_grant_trial_schema_access_rejects_unsafe_role_name_before_sql_execution
 
 def test_core_trial_tables_include_script_writable_platform_tables() -> None:
     assert "scheme_codes" in CORE_TRIAL_TABLES
-    assert "request_method_codes" in CORE_TRIAL_TABLES
     assert "content_type_codes" in CORE_TRIAL_TABLES
     assert "script_trials" in CORE_TRIAL_TABLES
     assert "request_bodies" in CORE_TRIAL_TABLES
+    assert "get_urls" in CORE_TRIAL_TABLES
+    assert "post_urls" in CORE_TRIAL_TABLES
+    assert "urls" not in CORE_TRIAL_TABLES
+    assert "request_method_codes" not in CORE_TRIAL_TABLES
     assert CORE_TRIAL_TABLES.index("artifacts") < CORE_TRIAL_TABLES.index("request_bodies")
-    assert CORE_TRIAL_TABLES.index("request_bodies") < CORE_TRIAL_TABLES.index("urls")
+    assert CORE_TRIAL_TABLES.index("request_bodies") < CORE_TRIAL_TABLES.index("get_urls")
 
 
 def test_trial_execution_context_uses_isolated_session_and_commits_success() -> None:

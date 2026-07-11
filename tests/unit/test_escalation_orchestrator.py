@@ -6,7 +6,7 @@ from sqlalchemy.orm import sessionmaker
 from webarchiver.capture.base import CaptureResult
 from webarchiver.capture.escalation.orchestrator import CaptureOrchestrator
 from webarchiver.capture.escalation.session import ApexSessionStore
-from webarchiver.db.models import ApexDomain, PendingHumanChallenge
+from webarchiver.db.models import ApexDomain
 from webarchiver.db.session import Base
 from webarchiver.settings import Settings
 from webarchiver.storage.shared import get_or_create_apex_domain
@@ -75,16 +75,23 @@ def test_post_request_spec_is_preserved_through_requests_tier() -> None:
 
 
 def test_post_request_spec_is_preserved_through_browser_tier() -> None:
+    """tier_floor=browser dispatches a POST exactly once, via capture_request."""
     from scripts.system.site_script_base import ScriptRequestSpec
 
     db, engine = _db()
     try:
+        apex_id = _apex_id(db)
+        store = ApexSessionStore(db)
+        state = store.load(apex_id)
+        state.tier_floor = "browser"
+        store.save(state)
+        db.commit()
+
         spec = ScriptRequestSpec(
             method="post",
             url="https://example.com/api",
             request_body=b"a=1",
             request_content_type="application/x-www-form-urlencoded",
-            retry_safe=True,
         )
         seen = []
 
@@ -99,7 +106,9 @@ def test_post_request_spec_is_preserved_through_browser_tier() -> None:
         orch = CaptureOrchestrator(settings=Settings(), browser_transport=Browser())
         out = orch.capture(
             spec,
-            requests_transport=lambda request: _result(html='<div id="root"></div>'),
+            requests_transport=lambda request: (_ for _ in ()).throw(
+                AssertionError("browser tier must not call requests transport")
+            ),
             db=db,
         )
 
@@ -145,95 +154,42 @@ def test_unsafe_post_never_replays_when_requests_result_needs_browser() -> None:
         engine.dispose()
 
 
-def test_retry_safe_post_browser_escalation_fails_closed_without_request_transport() -> None:
+def test_browser_tier_post_fails_closed_without_capture_request_support() -> None:
     import pytest
+
+    from webarchiver.capture.escalation.orchestrator import UnsafePostReplayError
 
     from scripts.system.site_script_base import ScriptRequestSpec
 
     db, engine = _db()
     try:
+        apex_id = _apex_id(db)
+        store = ApexSessionStore(db)
+        state = store.load(apex_id)
+        state.tier_floor = "browser"
+        store.save(state)
+        db.commit()
+
         spec = ScriptRequestSpec(
             method="post",
             url="https://example.com/api",
             request_body=b"a=1",
             request_content_type="application/x-www-form-urlencoded",
-            retry_safe=True,
         )
         orch = CaptureOrchestrator(
             settings=Settings(),
             browser_transport=lambda url: _result(),
         )
 
-        with pytest.raises(RuntimeError, match="does not support POST request specs"):
+        # The fire-once guard cannot know whether the failure happened before
+        # or after dispatch, so even a config error fails closed.
+        with pytest.raises(UnsafePostReplayError, match="will not be retried") as excinfo:
             orch.capture(
                 spec,
                 requests_transport=lambda request: _result(html='<div id="root"></div>'),
                 db=db,
             )
-    finally:
-        db.close()
-        engine.dispose()
-
-
-def test_nonempty_idempotency_key_allows_post_escalation_case_insensitively() -> None:
-    from scripts.system.site_script_base import ScriptRequestSpec
-
-    db, engine = _db()
-    try:
-        spec = ScriptRequestSpec(
-            method="post",
-            url="https://example.com/api",
-            request_body=b"{}",
-            request_content_type="application/json",
-            extra={"headers": {"iDeMpOtEnCy-KeY": " request-123 "}},
-        )
-        request_calls = []
-        browser_calls = []
-
-        class Browser:
-            def __call__(self, url):
-                raise AssertionError(f"POST must remain a POST request: {url}")
-
-            def capture_request(self, request):
-                browser_calls.append(request)
-                return _result()
-
-        out = CaptureOrchestrator(
-            settings=Settings(),
-            browser_transport=Browser(),
-        ).capture(
-            spec,
-            requests_transport=lambda request: request_calls.append(request) or _result(html='<div id="root"></div>'),
-            db=db,
-        )
-
-        assert out.status_code == 200
-        assert request_calls == [spec]
-        assert browser_calls == [spec]
-    finally:
-        db.close()
-        engine.dispose()
-
-
-def test_empty_idempotency_key_does_not_allow_post_replay() -> None:
-    from scripts.system.site_script_base import ScriptRequestSpec
-
-    db, engine = _db()
-    try:
-        spec = ScriptRequestSpec(
-            method="post",
-            url="https://example.com/api",
-            extra={"headers": {"Idempotency-Key": "   "}},
-        )
-        calls = []
-        out = CaptureOrchestrator(settings=Settings()).capture(
-            spec,
-            requests_transport=lambda request: calls.append(request) or _result(html='<div id="root"></div>'),
-            db=db,
-        )
-
-        assert calls == [spec]
-        assert out.metadata["escalation"]["replay_suppressed"] is True
+        assert "does not support POST request specs" in str(excinfo.value.__cause__)
     finally:
         db.close()
         engine.dispose()
@@ -313,41 +269,27 @@ def test_empty_shell_escalates_to_browser_and_pins_tier_floor() -> None:
         db.close(); engine.dispose()
 
 
-def test_unsolvable_cloudflare_parks_for_human() -> None:
+def test_unsolvable_cloudflare_tags_challenge() -> None:
     db, engine = _db()
     try:
         cf = _result(status=503, html="<title>Just a moment...</title><div id='challenge-platform'></div>",
                      headers={"server": "cloudflare", "content-type": "text/html"})
         orch = CaptureOrchestrator(settings=Settings(), browser_transport=lambda u: cf)
         out = orch.capture("https://example.com/", requests_transport=lambda u: cf, db=db)
-        assert out.metadata["escalation"]["outcome"] == "pending_human"
+        assert out.metadata["escalation"]["outcome"] == "challenge"
         assert out.metadata["escalation"]["challenge_kind"] == "cloudflare"
-        parked = db.query(PendingHumanChallenge).one()
-        assert parked.status == "pending" and parked.challenge_kind == "cloudflare"
     finally:
         db.close(); engine.dispose()
 
 
-def test_recaptcha_without_solver_parks_for_human() -> None:
+def test_recaptcha_without_solver_tags_challenge() -> None:
     db, engine = _db()
     try:
         page = _result(html='<form><div class="g-recaptcha" data-sitekey="k"></div></form>')
         orch = CaptureOrchestrator(settings=Settings(), browser_transport=lambda u: page)
         out = orch.capture("https://example.com/", requests_transport=lambda u: page, db=db)
+        assert out.metadata["escalation"]["outcome"] == "challenge"
         assert out.metadata["escalation"]["challenge_kind"] == "recaptcha"
-        assert db.query(PendingHumanChallenge).one().challenge_kind == "recaptcha"
-    finally:
-        db.close(); engine.dispose()
-
-
-def test_challenge_blocks_without_parking_when_handoff_disabled() -> None:
-    db, engine = _db()
-    try:
-        cf = _result(status=503, html="just a moment", headers={"server": "cloudflare", "content-type": "text/html"})
-        orch = CaptureOrchestrator(settings=Settings(human_handoff_enabled=False), browser_transport=lambda u: cf)
-        out = orch.capture("https://example.com/", requests_transport=lambda u: cf, db=db)
-        assert out.metadata["escalation"]["outcome"] == "blocked"
-        assert db.query(PendingHumanChallenge).count() == 0
     finally:
         db.close(); engine.dispose()
 

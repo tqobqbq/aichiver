@@ -7,24 +7,24 @@ from urllib.parse import SplitResult, urlsplit
 import xxhash
 from sqlalchemy import text
 
-from webarchiver.db.codebooks import content_type_codes, request_method_codes, scheme_codes
+from webarchiver.db.codebooks import content_type_codes, scheme_codes
 from webarchiver.db.concurrency import add_or_get_on_conflict
 from webarchiver.db.models import (
     Artifact,
     ApexDomain,
     FullDomain,
+    GetUrl,
+    PostUrl,
     RequestBody,
-    RequestMethodCode,
     SchemeCode,
-    Url,
 )
-from webarchiver.http_content_type import normalize_request_content_type_header
-from webarchiver.request_replay import normalize_idempotency_key
+from webarchiver.http_content_type import (
+    normalize_request_content_type_header,
+)
 from webarchiver.scheduler.domain_identity import extract_domain_parts
 from webarchiver.storage.factory import build_artifact_storage
 
 
-_ALLOWED_REQUEST_METHODS = frozenset({"get", "post"})
 _DEFAULT_PORT_BY_SCHEME = {"http": 80, "https": 443}
 _NON_DEFAULT_PORT_PATH_PREFIX = "@port="
 
@@ -35,7 +35,7 @@ def path_with_query(url: str) -> str:
     Existing/default-port URLs keep their historical /path?query form. A
     non-default origin port is prefixed outside the valid path-abempty
     namespace, so it cannot collide with a default-port request target while
-    remaining compatible with the existing urls.path column.
+    remaining compatible with the existing path column.
     """
 
     return _identity_path(_validated_http_url(url))
@@ -89,44 +89,6 @@ def _validated_http_url(url: str) -> SplitResult:
         raise ValueError("URL userinfo is not supported; persist credentials separately")
     _ = port
     return parts
-
-
-def _validated_request_method(method_name: str) -> str:
-    normalized = method_name.strip().lower() if isinstance(method_name, str) else ""
-    if normalized not in _ALLOWED_REQUEST_METHODS:
-        raise ValueError("request method must be GET or POST")
-    return normalized
-
-
-def _validate_request_body_identity(method_name: str, request_body_id: int | None) -> None:
-    if request_body_id is not None and (
-        isinstance(request_body_id, bool) or not isinstance(request_body_id, int) or request_body_id < 1
-    ):
-        raise ValueError("request_body_id must be a positive integer")
-    if method_name == "get" and request_body_id is not None:
-        raise ValueError("GET URL identity must not include a request body")
-    if method_name == "post" and request_body_id is None:
-        raise ValueError("POST URL identity requires a request body")
-
-
-def _validated_request_replay_policy(
-    method_name: str,
-    *,
-    request_retry_safe: bool,
-    idempotency_key: object,
-) -> tuple[bool, str | None]:
-    if not isinstance(request_retry_safe, bool):
-        raise TypeError("request_retry_safe must be a boolean")
-    normalized_key = normalize_idempotency_key(idempotency_key)
-    if idempotency_key is not None and normalized_key is None:
-        raise ValueError("Idempotency-Key must not be empty")
-    if method_name == "get":
-        if request_retry_safe:
-            raise ValueError("GET request cannot be marked retry-safe")
-        if normalized_key is not None:
-            raise ValueError("GET request cannot include an idempotency key")
-        return False, None
-    return request_retry_safe or normalized_key is not None, normalized_key
 
 
 def _revive_soft_deleted(row):
@@ -209,7 +171,7 @@ def get_or_create_request_body(db, data: bytes, content_type: str) -> RequestBod
     return row
 
 
-def find_get_url_by_identity(db, url: str) -> Url | None:
+def find_get_url_by_identity(db, url: str) -> GetUrl | None:
     """Find an existing canonical GET identity without creating or updating rows."""
 
     parts = _validated_http_url(url)
@@ -247,63 +209,36 @@ def find_get_url_by_identity(db, url: str) -> Url | None:
             .filter(SchemeCode.name == parts.scheme.lower())
             .one_or_none()
         )
-        method_code = (
-            db.query(RequestMethodCode)
-            .filter(RequestMethodCode.name == "get")
-            .one_or_none()
-        )
-        if scheme_code is None or method_code is None:
+        if scheme_code is None:
             return None
 
         return (
-            db.query(Url)
+            db.query(GetUrl)
             .filter(
-                Url.full_domain_id == full_domain.id,
-                Url.scheme_code == scheme_code.id,
-                Url.method_code == method_code.id,
-                Url.path == _identity_path(parts),
-                Url.request_body_id.is_(None),
-                Url.is_deleted.is_(False),
+                GetUrl.full_domain_id == full_domain.id,
+                GetUrl.scheme_code == scheme_code.id,
+                GetUrl.path == _identity_path(parts),
+                GetUrl.is_deleted.is_(False),
             )
             .one_or_none()
         )
 
 
-def get_or_create_url(
-    db,
-    url: str,
-    method_name: str = "get",
-    request_body_id: int | None = None,
-    *,
-    request_retry_safe: bool = False,
-    idempotency_key: str | None = None,
-) -> Url:
-    parts = _validated_http_url(url)
-    normalized_method = _validated_request_method(method_name)
-    _validate_request_body_identity(normalized_method, request_body_id)
-    normalized_retry_safe, normalized_idempotency_key = (
-        _validated_request_replay_policy(
-            normalized_method,
-            request_retry_safe=request_retry_safe,
-            idempotency_key=idempotency_key,
-        )
-    )
+def get_or_create_url(db, url: str) -> GetUrl:
+    """Get-or-create the canonical GET row for an HTTP(S) URL."""
 
+    parts = _validated_http_url(url)
     full_domain = get_or_create_full_domain(db, url=url)
     scheme_code = scheme_codes.get_or_create(db, parts.scheme.lower())
-    method_code = request_method_codes.get_or_create(db, normalized_method)
     path = _identity_path(parts)
+
     def lookup():
         return (
-            db.query(Url)
+            db.query(GetUrl)
             .filter(
-                Url.full_domain_id == full_domain.id,
-                Url.scheme_code == scheme_code,
-                Url.method_code == method_code,
-                Url.path == path,
-                Url.request_body_id == request_body_id,
-                Url.request_retry_safe == normalized_retry_safe,
-                Url.idempotency_key == normalized_idempotency_key,
+                GetUrl.full_domain_id == full_domain.id,
+                GetUrl.scheme_code == scheme_code,
+                GetUrl.path == path,
             )
             .one_or_none()
         )
@@ -312,13 +247,9 @@ def get_or_create_url(
     if row is None:
         row = add_or_get_on_conflict(
             db,
-            Url(
+            GetUrl(
                 full_domain_id=full_domain.id,
                 scheme_code=scheme_code,
-                method_code=method_code,
-                request_body_id=request_body_id,
-                request_retry_safe=normalized_retry_safe,
-                idempotency_key=normalized_idempotency_key,
                 path=path,
                 original_url=url,
             ),
@@ -327,13 +258,48 @@ def get_or_create_url(
     return _revive_soft_deleted(row)
 
 
-def ingest_discovered_url(
-    db,
-    url: str,
-    method_name: str = "get",
-    request_body_id: int | None = None,
-) -> Url:
-    row = get_or_create_url(db, url, method_name, request_body_id=request_body_id)
+def get_or_create_post_url(db, url: str, *, request_content_type: str) -> PostUrl:
+    """Get-or-create the POST endpoint row (endpoint identity, no body)."""
+
+    parts = _validated_http_url(url)
+    normalized_content_type = normalize_request_content_type_header(request_content_type)
+    if not normalized_content_type:
+        raise ValueError("POST endpoint content type must not be empty")
+    full_domain = get_or_create_full_domain(db, url=url)
+    scheme_code = scheme_codes.get_or_create(db, parts.scheme.lower())
+    content_type_code = content_type_codes.get_or_create(db, normalized_content_type)
+    path = _identity_path(parts)
+
+    def lookup():
+        return (
+            db.query(PostUrl)
+            .filter(
+                PostUrl.full_domain_id == full_domain.id,
+                PostUrl.scheme_code == scheme_code,
+                PostUrl.path == path,
+                PostUrl.request_content_type_code == content_type_code,
+            )
+            .one_or_none()
+        )
+
+    row = lookup()
+    if row is None:
+        row = add_or_get_on_conflict(
+            db,
+            PostUrl(
+                full_domain_id=full_domain.id,
+                scheme_code=scheme_code,
+                path=path,
+                request_content_type_code=content_type_code,
+                original_url=url,
+            ),
+            lookup,
+        )
+    return _revive_soft_deleted(row)
+
+
+def ingest_discovered_url(db, url: str) -> GetUrl:
+    row = get_or_create_url(db, url)
     now = datetime.now(UTC)
     if row.first_seen_at is None:
         row.first_seen_at = now

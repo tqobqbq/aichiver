@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+from types import SimpleNamespace
 from typing import Any, Mapping, Sequence
 
 from sqlalchemy.orm import Session
@@ -13,13 +14,13 @@ from webarchiver.script_runtime.helpers import (
     can_enable_real_ddl,
     get_script_trial_summary,
     get_or_create_content_type_code,
-    get_or_create_method_code,
     get_or_create_scheme_code,
     record_script_trial,
 )
 from webarchiver.storage.shared import (
     get_or_create_apex_domain,
     get_or_create_full_domain,
+    get_or_create_post_url,
     get_or_create_request_body,
     get_or_create_url,
     ingest_discovered_url,
@@ -65,9 +66,6 @@ class ScriptContext:
     def scheme_code(self, value: str) -> int:
         return get_or_create_scheme_code(self.db, value)
 
-    def method_code(self, value: str) -> int:
-        return get_or_create_method_code(self.db, value)
-
     def content_type_code(self, value: str) -> int:
         return get_or_create_content_type_code(self.db, value)
 
@@ -80,31 +78,48 @@ class ScriptContext:
     def get_or_create_request_body(self, data: bytes, content_type: str):
         return get_or_create_request_body(self.db, data, content_type)
 
-    def get_or_create_url(
-        self,
-        url: str,
-        method_name: str = "get",
-        request_body_id: int | None = None,
-        *,
-        request_retry_safe: bool = False,
-        idempotency_key: str | None = None,
-    ):
-        options: dict[str, object] = {
-            "request_body_id": request_body_id,
-        }
-        if request_retry_safe:
-            options["request_retry_safe"] = True
-        if idempotency_key is not None:
-            options["idempotency_key"] = idempotency_key
-        return get_or_create_url(
-            self.db,
-            url,
-            method_name,
-            **options,
+    def get_or_create_url(self, url: str):
+        return get_or_create_url(self.db, url)
+
+    def get_or_create_post_url(self, url: str, *, request_content_type: str):
+        return get_or_create_post_url(self.db, url, request_content_type=request_content_type)
+
+    def ingest_discovered_url(self, url: str):
+        try:
+            from webarchiver.script_api import submit_url
+
+            result = submit_url(url)
+        except RuntimeError:
+            return ingest_discovered_url(self.db, url)
+        return SimpleNamespace(
+            id=-1 if result.accepted else None,
+            score=0,
+            topic_score=0,
+            uncertainty=100,
         )
 
-    def ingest_discovered_url(self, url: str, method_name: str = "get"):
-        return ingest_discovered_url(self.db, url, method_name)
+    def flush_discovered_urls(self, candidates) -> None:
+        try:
+            from webarchiver.script_api import flush_database_writes
+            from webarchiver.script_runtime.binding import current_runtime
+            from webarchiver.storage.shared import persisted_url_identity
+            runtime = current_runtime()
+            for candidate in candidates:
+                runtime.url_pool.submit(
+                    runtime.db,
+                    candidate.url,
+                    score=candidate.score.priority_score,
+                    topic_score=candidate.score.relevance_score,
+                    uncertainty=candidate.score.uncertainty_score,
+                )
+            ids = flush_database_writes()
+        except RuntimeError:
+            return
+        for candidate in candidates:
+            candidate.url_id = ids.get(persisted_url_identity(candidate.url))
+
+    def ingest_discovered_url_immediately(self, url: str):
+        return ingest_discovered_url(self.db, url)
 
     def store_artifact(self, data: bytes, content_type: str | None):
         return store_artifact(self.db, data, content_type)

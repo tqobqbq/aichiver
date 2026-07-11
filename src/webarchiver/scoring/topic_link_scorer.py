@@ -8,7 +8,6 @@ from webarchiver.scoring.topic_terms import any_term_matches
 from webarchiver.scoring.topic_profile import TopicProfile
 
 
-TOPIC_LINK_SCORER_VERSION = "topic-link-rule-v1"
 BOILERPLATE_CONTEXT_REGIONS = {"nav", "aside", "sidebar", "related", "comment"}
 
 
@@ -22,14 +21,32 @@ class TopicLinkScore:
 
 @dataclass(frozen=True, slots=True)
 class TopicScorerParameters:
-    version: str
     weights: dict[str, int]
     thresholds: dict[str, int]
 
 
-def score_topic_link(profile: TopicProfile, features: LinkFeatures) -> TopicLinkScore:
-    from webarchiver.scoring.topic_scorer_versions import DEFAULT_TOPIC_SCORER_PARAMETERS
+DEFAULT_TOPIC_SCORER_PARAMETERS = TopicScorerParameters(
+    weights={
+        "anchor_match": 40,
+        "surrounding_text_match": 25,
+        "url_token_match": 20,
+        "approved_term_match": 10,
+        "main_region_bonus": 10,
+        "footer_penalty": -20,
+        "boilerplate_region_penalty": -15,
+        "negative_term_penalty": -35,
+        "source_page_bonus_cap": 15,
+        "trap_penalty": 0,
+    },
+    thresholds={
+        "strong": 70,
+        "weak": 35,
+        "irrelevant": 20,
+    },
+)
 
+
+def score_topic_link(profile: TopicProfile, features: LinkFeatures) -> TopicLinkScore:
     return score_topic_link_with_parameters(profile, features, DEFAULT_TOPIC_SCORER_PARAMETERS)
 
 

@@ -116,7 +116,7 @@ def test_topic_review_active_learning_candidates_endpoint_returns_compact_candid
         return expected
 
     monkeypatch.setattr(
-        "webarchiver.api.routes_topic_review.topic_learning_service.select_topic_active_learning_candidates",
+        "webarchiver.api.routes_topic_review.topic_active_learning.select_candidates",
         fake_candidates,
     )
 
@@ -133,7 +133,7 @@ def test_topic_review_active_learning_candidates_endpoint_rejects_invalid_inputs
         raise ValueError("limit must be >= 1")
 
     monkeypatch.setattr(
-        "webarchiver.api.routes_topic_review.topic_learning_service.select_topic_active_learning_candidates",
+        "webarchiver.api.routes_topic_review.topic_active_learning.select_candidates",
         fake_candidates,
     )
 
@@ -288,12 +288,11 @@ def test_topic_review_training_examples_export_rejects_invalid_limit() -> None:
     assert response.json() == {"detail": "limit must be an integer"}
 
 
-def test_topic_review_training_examples_snapshot_endpoint_returns_versioned_report(monkeypatch) -> None:
+def test_topic_review_training_examples_snapshot_endpoint_returns_report(monkeypatch) -> None:
     client = TestClient(app)
 
-    def fake_snapshot(db, *, limit=100, scorer_version=None):
+    def fake_snapshot(db, *, limit=100):
         return {
-            "scorer_version": scorer_version,
             "evaluation_report": {"example_count": 2, "limit": limit},
             "examples": [{"url_id": 11, "label": "strong"}],
         }
@@ -305,12 +304,11 @@ def test_topic_review_training_examples_snapshot_endpoint_returns_versioned_repo
 
     response = client.post(
         "/api/topic-review/training-examples/snapshot",
-        json={"limit": 25, "scorer_version": "topic-link-rule-v2"},
+        json={"limit": 25},
     )
 
     assert response.status_code == 200
     assert response.json() == {
-        "scorer_version": "topic-link-rule-v2",
         "evaluation_report": {"example_count": 2, "limit": 25},
         "examples": [{"url_id": 11, "label": "strong"}],
     }
@@ -325,90 +323,3 @@ def test_topic_review_training_examples_snapshot_rejects_invalid_limit() -> None
     assert response.json() == {"detail": "limit must be an integer"}
 
 
-def test_topic_review_scorer_version_train_delegates_to_topic_learning_service(monkeypatch) -> None:
-    client = TestClient(app)
-
-    def fake_train(db, *, limit, auto_activate, base_scorer_version):
-        assert limit == 25
-        assert auto_activate is False
-        assert base_scorer_version == "topic-link-rule-v1"
-        return {
-            "profile": "topic-scorer-training-result-v1",
-            "status": "rejected",
-            "base_scorer_version": base_scorer_version,
-            "auto_activation_decision": {"activated": False},
-        }
-
-    monkeypatch.setattr(
-        "webarchiver.api.routes_topic_review.topic_learning_service.train_scorer_version",
-        fake_train,
-    )
-
-    response = client.post(
-        "/api/topic-review/scorer-versions/train",
-        json={"limit": 25, "auto_activate": False, "base_scorer_version": "topic-link-rule-v1"},
-    )
-
-    assert response.status_code == 200
-    assert response.json() == {
-        "profile": "topic-scorer-training-result-v1",
-        "status": "rejected",
-        "base_scorer_version": "topic-link-rule-v1",
-        "auto_activation_decision": {"activated": False},
-    }
-
-
-def test_topic_review_scorer_version_train_rejects_string_auto_activate() -> None:
-    client = TestClient(app, raise_server_exceptions=False)
-
-    response = client.post("/api/topic-review/scorer-versions/train", json={"auto_activate": "false"})
-
-    assert response.status_code == 400
-    assert response.json() == {"detail": "auto_activate must be a boolean"}
-
-
-def test_topic_review_scorer_versions_endpoint_returns_items_from_topic_learning_service(monkeypatch) -> None:
-    client = TestClient(app)
-
-    monkeypatch.setattr(
-        "webarchiver.api.routes_topic_review.topic_learning_service.list_scorer_versions",
-        lambda db, limit=50: [{"id": 3, "version": "topic-link-rule-v2", "status": "active", "limit": limit}],
-    )
-
-    response = client.get("/api/topic-review/scorer-versions")
-
-    assert response.status_code == 200
-    assert response.json() == {"items": [{"id": 3, "version": "topic-link-rule-v2", "status": "active", "limit": 50}]}
-
-
-def test_topic_review_scorer_version_activate_delegates_to_topic_learning_service(monkeypatch) -> None:
-    client = TestClient(app)
-
-    def fake_activate(db, *, scorer_version_id, reviewer):
-        assert scorer_version_id == 5
-        assert reviewer == "alice"
-        return {"id": 5, "version": "topic-link-rule-v2", "status": "active"}
-
-    monkeypatch.setattr(
-        "webarchiver.api.routes_topic_review.topic_learning_service.activate_scorer_version",
-        fake_activate,
-    )
-
-    response = client.post("/api/topic-review/scorer-versions/5/activate", json={"reviewer": "alice"})
-
-    assert response.status_code == 200
-    assert response.json() == {"id": 5, "version": "topic-link-rule-v2", "status": "active"}
-
-
-def test_topic_review_scorer_version_activate_returns_404_for_missing_version(monkeypatch) -> None:
-    client = TestClient(app, raise_server_exceptions=False)
-
-    monkeypatch.setattr(
-        "webarchiver.api.routes_topic_review.topic_learning_service.activate_scorer_version",
-        lambda db, *, scorer_version_id, reviewer: None,
-    )
-
-    response = client.post("/api/topic-review/scorer-versions/5/activate", json={"reviewer": "alice"})
-
-    assert response.status_code == 404
-    assert response.json() == {"detail": "scorer version not found"}

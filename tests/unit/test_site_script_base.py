@@ -27,14 +27,23 @@ def test_site_script_request_spec_distinguishes_get_and_post_identity_inputs() -
         request_body="a=1",
         request_content_type="application/x-www-form-urlencoded",
     )
+    implied_post_spec = script.request_spec(
+        "https://example.com/a",
+        request_body=b"a=1",
+    )
 
     assert get_spec.method == "get"
     assert get_spec.request_body == b""
+    assert get_spec.request_content_type is None
     assert post_spec.method == "post"
     assert post_spec.request_body == b"a=1"
     assert post_spec.request_content_type == "application/x-www-form-urlencoded"
-    assert get_spec.retry_safe is False
-    assert post_spec.retry_safe is False
+    # A request body alone implies POST; the content type defaults into the identity.
+    assert implied_post_spec.method == "post"
+    assert implied_post_spec.request_content_type == "application/x-www-form-urlencoded"
+    # POST is fire-once: the spec carries no retry/idempotency machinery.
+    assert not hasattr(post_spec, "retry_safe")
+    assert not hasattr(post_spec, "idempotency_key")
 
 
 def test_request_spec_rejects_url_userinfo_before_capture() -> None:
@@ -73,82 +82,11 @@ def test_get_request_spec_rejects_body_and_content_type() -> None:
             request_method="get",
             request_content_type="application/json",
         )
-
-
-def test_post_request_spec_persists_and_sends_idempotency_key() -> None:
-    spec = SiteScript().request_spec(
-        "https://example.com/api",
-        request_method="post",
-        request_body=b"{}",
-        request_content_type="application/json",
-        idempotency_key="operation-123",
-        headers={"X-Trace": "trace-1"},
-    )
-
-    assert spec.retry_safe is True
-    assert spec.idempotency_key == "operation-123"
-    assert spec.extra["headers"] == {
-        "X-Trace": "trace-1",
-        "Idempotency-Key": "operation-123",
-    }
-
-
-def test_request_spec_rejects_get_replay_policy() -> None:
-    import pytest
-
-    with pytest.raises(ValueError, match="GET request cannot be marked retry-safe"):
+    with pytest.raises(ValueError, match="GET request cannot include a request content type"):
         SiteScript().request_spec(
             "https://example.com/api",
             request_method="get",
-            retry_safe=True,
-        )
-    with pytest.raises(ValueError, match="GET request cannot include an idempotency key"):
-        SiteScript().request_spec(
-            "https://example.com/api",
-            request_method="get",
-            idempotency_key="operation-123",
-        )
-
-
-def test_request_spec_rejects_invalid_or_conflicting_idempotency_key() -> None:
-    import pytest
-
-    with pytest.raises(ValueError, match="control characters"):
-        SiteScript().request_spec(
-            "https://example.com/api",
-            request_method="post",
-            idempotency_key="bad\nkey",
-        )
-    with pytest.raises(ValueError, match="conflicting Idempotency-Key"):
-        SiteScript().request_spec(
-            "https://example.com/api",
-            request_method="post",
-            idempotency_key="operation-1",
-            headers={"idempotency-key": "operation-2"},
-        )
-
-
-def test_post_request_spec_accepts_explicit_retry_safety() -> None:
-    spec = SiteScript().request_spec(
-        "https://example.com/api",
-        request_method="post",
-        request_body=b"{}",
-        request_content_type="application/json",
-        retry_safe=True,
-    )
-
-    assert spec.retry_safe is True
-    assert "retry_safe" not in spec.extra
-
-
-def test_request_spec_rejects_non_boolean_retry_safety() -> None:
-    import pytest
-
-    with pytest.raises(TypeError, match="retry_safe must be a boolean"):
-        SiteScript().request_spec(
-            "https://example.com/api",
-            request_method="post",
-            retry_safe="yes",
+            headers={"Content-TYPE": "application/json"},
         )
 
 
@@ -450,7 +388,7 @@ def test_post_capture_uses_canonical_request_body_and_shared_save_semantics(monk
     import scripts.system.baseline_script_base as baseline_module
     import webarchiver.db.session as db_session_module
     import webarchiver.storage.shared as shared_storage
-    from webarchiver.db.models import Artifact, ArtifactFile, PostCapture, RequestBody, Url
+    from webarchiver.db.models import Artifact, ArtifactFile, PostCapture, PostUrl, RequestBody
     from webarchiver.db.session import Base
 
     engine = create_engine("sqlite+pysqlite:///:memory:", future=True)
@@ -527,15 +465,20 @@ def test_post_capture_uses_canonical_request_body_and_shared_save_semantics(monk
     with Session() as db:
         capture = db.query(PostCapture).one()
         request_body = db.query(RequestBody).one()
-        url_row = db.query(Url).filter(Url.id == capture.url_id).one()
+        url_row = db.query(PostUrl).filter(PostUrl.id == capture.url_id).one()
 
         assert capture.request_body_id == request_body.id
-        assert url_row.request_body_id == request_body.id
+        # POST endpoint identity carries the request content type, not the body.
+        assert url_row.request_content_type_code == request_body.request_content_type_code
         assert capture.response_artifact_id == result["response_artifact_id"]
         assert capture.artifact_processor_script_id == 99
         assert db.get(Artifact, request_body.artifact_id).size_bytes == 0
+        # POST is fire-once: no retry/idempotency machinery on the persisted rows.
+        assert not hasattr(capture, "retry_safe")
+        assert not hasattr(capture, "idempotency_key")
 
     assert script.saved_request_spec.method == "post"
+    assert not hasattr(script.saved_request_spec, "retry_safe")
     assert result["capture_kind"] == "post"
     assert result["request_body_id"] == request_body.id
     assert result["artifact_id"] == result["response_artifact_id"]

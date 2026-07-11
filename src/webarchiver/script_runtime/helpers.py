@@ -7,7 +7,7 @@ from pathlib import Path
 from sqlalchemy import desc, func
 from sqlalchemy.orm import Session
 
-from webarchiver.db.codebooks import content_type_codes, request_method_codes, scheme_codes
+from webarchiver.db.codebooks import content_type_codes, scheme_codes
 from webarchiver.db.enums import DdlMode, ScriptStatus
 from webarchiver.db.models import CrawlerScript, ScriptTrial
 
@@ -28,10 +28,6 @@ SCRIPT_METADATA_FIELDS = (
 
 def get_or_create_scheme_code(db: Session, value: str) -> int:
     return scheme_codes.get_or_create(db, value)
-
-
-def get_or_create_method_code(db: Session, value: str) -> int:
-    return request_method_codes.get_or_create(db, value)
 
 
 def get_or_create_content_type_code(db: Session, value: str) -> int:

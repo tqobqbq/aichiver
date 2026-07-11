@@ -9,7 +9,7 @@ router = APIRouter(prefix="/api/plugin", tags=["plugin"])
 def plugin_status() -> dict[str, object]:
     return {
         "plugin": "ready",
-        "stable_capabilities": ["human_handoff"],
+        "stable_capabilities": [],
         "experimental_capabilities": [],
         "offline_queue_supported": False,
         "browser_ingest_supported": False,
