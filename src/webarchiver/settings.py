@@ -51,6 +51,7 @@ class Settings(BaseSettings):
     crawl_workers: int = Field(default=4, gt=0)
     crawl_apex_min_interval_seconds: float = Field(default=2.0, ge=0)
     crawl_apex_interval_jitter_seconds: float = Field(default=1.0, ge=0)
+    sweep_min_round_interval_seconds: float = Field(default=60.0, ge=0)
     default_request_timeout_seconds: float = 20.0
     default_playwright_timeout_seconds: float = 30.0
     route_cache_ttl_seconds: float = 5.0

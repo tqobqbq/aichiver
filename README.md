@@ -27,7 +27,7 @@ WebArchiver 的目标不是做一个通用抓取脚本集合，而是做一个�
 系统应当支持：
 
 - 通过多种采集方式归档页面
-- 以 topic frontier 状态、运行时投影和调度尝试为基础迭代发现高价值 URL
+- 以轮转扫描(sweep)按发现序遍历 `get_urls`、用准入分在发现阶段过滤入口、支持无限轮次重访的方式迭代发现高价值 URL
 - 使用脚本持久化领域特定结果
 - 使用 AI 分析已抓取页面并生成新脚本
 - 让 AI 生成的路由包先试运行，再经人工审核晋升为受信任包
@@ -52,8 +52,7 @@ discovered URLs by topic relevance. Operators can review uncertain pages through
 
 - 脚本优先的抓取与持久化
 - 路由包试运行与治理式上线
-- 以 `topic_frontier_states` 为基础并继续成熟化的迭代调度
-- 浏览器扩展单页采集与时间窗口采集
+- 以 `get_urls` 轮转扫描(sweep 轮次 + 完成水位)为基础、准入分只在发现时过滤的迭代调度
 - requests / Playwright / POST 基线脚本
 
 ## 核心技术栈

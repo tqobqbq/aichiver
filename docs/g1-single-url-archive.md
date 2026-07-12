@@ -79,10 +79,10 @@ ArchiveService.capture_url(db, url)        (application/archive_service.py:96)
            └─ httpx GET/POST → CaptureResult{raw_bytes, status_code, headers, html?}
         ↓
    BaselineCrawlerScript.capture_url
-      ├─ 写 urls / apex_domains / full_domains
+      ├─ 写 get_urls / post_urls / apex_domains / full_domains
       ├─ 写 artifacts (payload 落到本地 packfile artifact storage)
       ├─ 写 get_captures (含 final_url, http_status, content_type_code)
-      ├─ 抽链经概率准入直接写 urls 行（分数落列，无独立 frontier 表）
+      ├─ 抽链经概率准入攒批批量写 get_urls 行（分数落列，无独立 frontier 表）
       └─ upsert_replay_urlkey_capture_index
 ```
 
@@ -121,7 +121,7 @@ ArchiveService.capture_url(db, url)        (application/archive_service.py:96)
 
 ## 已知遗留 / 不在 G1 范围
 
-- 浏览器扩展提交路径（根目录 `extension/`，当前仅 human handoff）没有重新接通；G1 限于 CLI/HTTP 主链路。
+- 浏览器扩展已整体删除（连同 human handoff 链路，见 2026-07-10 GET/POST 分离重构）；G1 限于 CLI/HTTP 主链路。
 - 默认 `0.py` 同时支持 GET/POST；认证、captcha、Cloudflare 与浏览器升级位于 provider/orchestrator 边界。
 - Playwright 渲染路径（需要 JS 的页面）需 `playwright install chromium`；需要浏览器时应由 provider 或专用 route package 显式升级。
 - route package 治理路径仍按 `application/script_execution.py` 中 execute_url 的默认路由回退逻辑工作，

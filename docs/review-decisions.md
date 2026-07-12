@@ -20,6 +20,8 @@ This document tracks major architecture corrections and the reasons behind the c
   - `method_code`
   - `path` including query and excluding fragment
   - `request_body_id`, `request_retry_safe`, and exact `idempotency_key` when applicable (POST)
+
+  > **2026-07-10 取代注**：以上两条已被 GET/POST 分离方案取代（`docs/2026-07-10-get-post-split-and-sweep-frontier-design.md` D1/D4/D5）：`urls` 单表拆为 `get_urls` / `post_urls`；`method_code` 由表名承载；`request_retry_safe`/`idempotency_key` 随 POST fire-once 删除，POST 身份收敛为端点级 `(full_domain_id, scheme_code, path, request_content_type_code)`，请求体只记录在 `post_captures` 上。
 - Captures are split into:
   - `get_captures`
   - `post_captures`
@@ -28,6 +30,8 @@ This document tracks major architecture corrections and the reasons behind the c
   - `artifacts`
 - A GET capture has one response artifact.
 - A POST request body is normalized as `RequestBody(artifact_id, request_content_type_code)`; POST URL identity additionally includes its immutable replay policy and exact Idempotency-Key. Each POST capture references that request body plus one response artifact.
+
+  > **2026-07-10 取代注**：POST URL 身份不再包含 replay policy / Idempotency-Key（`docs/2026-07-10-get-post-split-and-sweep-frontier-design.md` D4/D5）：POST 为 fire-once，`post_urls` 身份是端点级四元组，实际请求体（含 Content-Type）随 `RequestBody` 记录在每条 `post_captures` 上。
 - Duplicate artifacts are reused using `(size, hash)`.
 - `render_capture(capture_kind, capture_id)` is the only unambiguous capture replay surface; `render_view(capture_id)` is a GET compatibility hook.
 - Scripts initially simulate DDL.

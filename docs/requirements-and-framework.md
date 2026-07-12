@@ -12,7 +12,7 @@
 | 目标态 | 当前已落地 | 未落地 / 仍需验证 |
 |---|---|---|
 | Python-first 归档平台，以 PostgreSQL 和对象存储式 artifact 为核心 | ORM/final schema、artifact storage、capture/replay、metadata-only search、schema drift gate 已存在 | productization gate 当前仍受本机 `WEBARCHIVER_SECRET_KEY` 等环境项阻塞 |
-| 采集方式覆盖 requests、Playwright、POST 与治理后的站点脚本 | baseline requests、Playwright fallback metadata、POST baseline、capability policy、route package trial 路径已接通 | 浏览器扩展采集不在一期承诺；当前扩展只做 human handoff |
+| 采集方式覆盖 requests、Playwright、POST 与治理后的站点脚本 | baseline requests、Playwright fallback metadata、POST baseline、capability policy、route package trial 路径已接通 | 浏览器扩展采集不在一期承诺；扩展已整体删除 |
 | AI 生成站点脚本经过 trial、评估、审核再进入可信路径 | `site_ai/` 生成、materialize、trial、review governance 和 AI smoke surface 已存在；site-ai dry-run smoke 与 Operator Dashboard 已落地 | 真实 LLM / 第三方站点的长链路仍需 operator 验证 |
 
 ## 文档角色
@@ -55,10 +55,10 @@ WebArchiver 是一个 Python-first 的归档抓取系统，目标上更接近“
 
 - requests / httpx 风格采集
 - Playwright 采集
-- 浏览器扩展单页采集（**远期目标，未实现**：当前扩展只承担 human handoff，见 `docs/plugin.md`）
+- 浏览器扩展单页采集（**远期目标，未实现**：扩展已整体删除，见 `docs/plugin.md`）
 - 浏览器扩展时间窗口采集（**远期目标，未实现**，同上）
 
-这些方式共享一套平台治理、持久化和渲染契约，但各自可以有不同的 transport 行为。浏览器扩展采集不属于一期承诺。
+这些方式共享一套平台治理、持久化和渲染契约，但各自可以有不同的 transport 行为。浏览器扩展采集不属于一期承诺，扩展代码已删除。
 
 ## AI 脚本生成职责
 
@@ -94,7 +94,7 @@ AI 在本项目中不是单纯做摘要或结构化抽取，而是直接参与�
 - AI 生成脚本如确实需要建立站点专用表，应只保存索引、状态、统计、关系、payload 指针和必要治理元数据；不把大正文、完整结构化结果或网页模板内容内联到表里。
 - 对重复框架噪声的抑制属于 AI 脚本和保存策略的一部分；是否保存完整模板框架由脚本策略决定
 - GET capture 使用 GET artifact 保存响应体
-- POST 请求体规范化为 `RequestBody(artifact_id, request_content_type_code)`，URL 与 POST capture 引用同一 `request_body_id`；URL 还持久化不可静默升级的 `request_retry_safe` 与精确 `idempotency_key`，响应体使用独立 artifact
+- POST 请求体规范化为 `RequestBody(artifact_id, request_content_type_code)`（内容寻址，同一表单体复用一行），由 `post_captures.request_body_id` 引用——请求体记录在 capture 上，不在 URL 上；`post_urls` 只承载端点身份，响应体使用独立 artifact
 - artifact 复用键为 `(size, hash)`
 
 ## 域名与 URL 模型
@@ -106,14 +106,13 @@ AI 在本项目中不是单纯做摘要或结构化抽取，而是直接参与�
   - `full_domains`
 - `full_domains` 指向 `apex_domains`
 - apex 域名的 `subdomain` 为 `NULL`
-- 统一使用一张 `urls` 表
-- URL 唯一性基于：
+- GET 与 POST 分离为两张表：`get_urls`（轮转扫描的唯一对象，目标 10^9 行的巨表，保持最窄）与 `post_urls`（端点注册表，无调度语义）
+- `get_urls` 唯一性基于：
   - `full_domain_id`
   - `scheme_code`
-  - `method_code`
   - `path`
-  - 非空时的 `request_body_id`、`request_retry_safe` 与精确 `idempotency_key`（POST）
-- `path` 包含 query，不包含 fragment
+- `post_urls` 唯一性多一列端点方言 `request_content_type_code`（form vs JSON）；不含 request_body_id/调度列
+- `path` 包含 query，不包含 fragment；HTTP 方法由表名承载，无 `method_code` 码表
 
 ## 脚本与路由模型
 
@@ -156,30 +155,32 @@ route package trial 写入通过隔离 trial schema 承载；晋升后的脚本�
 
 ## Frontier 与调度模型
 
-调度模型先服务“当前单 topic frontier”。“可恢复、可审计、可学习”已由 g2 fast-feedback 重构落地（durable inflight lease、urls 单表事实、FTRL 在线学习）；剩余的调度控制面增强（pacing、公平性）是远期目标。
+调度模型先服务“当前单 topic frontier”。“可恢复、可审计、可学习”已由 2026-07-10 GET/POST 分离 + 轮转扫描重构落地（完成水位 cursor 崩溃恢复、`get_urls` 单表事实、FTRL 在线学习）；per-apex 串行 + 最小间隔礼貌层已随线程池爬取重建。
 
 当前边界：
 
-- `urls` 表是唯一 frontier 持久化表：身份四元组、最新抓取摘要（最近尝试/成功/capture/HTTP/error、连续失败数），加 frontier 列——`state`（queued/inflight/fetched/failed/pending_human/post_completed/suppressed/retired）、`score`、`topic_score`、`uncertainty`、`content_signature`、`suppression_reason`。
+- `get_urls` 表是唯一 frontier 持久化表：身份三元组（full_domain_id/scheme_code/path）、最新抓取摘要（最近尝试/成功/capture/HTTP/error、连续失败数），加 frontier 列——`score`、`topic_score`、`uncertainty`、`content_signature`、`suppression_reason` 与 seen 时间戳。没有 state 状态机，也没有 claim 租约。
+- `post_urls` 是端点注册表（身份含 request_content_type_code），无任何调度语义；POST 由脚本在 capture 会话中 fire-once 显式发起，请求体记录在 `post_captures.request_body_id` 上。
+- `sweep_state` 是单行调度 meta 表（完成水位 cursor、sweep_started_at、round_number），与完成攒批同事务更新。
 - `apex_domains` 表保留域名身份和健康摘要：域名状态、成功/失败计数、crawl count 和人工备注。
 - FTRL 在线模型是单个磁盘 WAFT 权重文件（原子写、单写者、可丢失重学）。
 
-`urls` 不是执行队列表。运行时由 `FrontierRunner` 从 URL 与域名行计算当前投影，把可执行 URL id 批量补进进程内堆，fast-feedback lane 优先；`run_next()` 取 URL id 后在当前 DB session 重新解析 item 并复查可执行性。`retry`/`revisit` 是投影期从最新抓取摘要推导的状态；等待、公平性、分组、短期 pacing 和 worker 协调都不落盘。
+`get_urls` 不是执行队列表。运行时由 `SweepFrontier` 做轮转游标扫描：按 id 升序补批，轮次判据 `last_attempted_at < sweep_started_at`，不排序（topic_score 只在发现时准入过滤），fast-feedback lane 优先出队并按相同门槛重新校验。互斥由进程内锁 + 单爬取进程契约承担；失败即完成，本轮不重试；完成事实攒批批量刷库并与完成水位同事务推进；轮次切换有屏障。等待、公平性、分组、per-apex 礼貌间隔和 worker 协调都不落盘（进程内存）。
 
 下一阶段需要补齐：
 
-- 更完整的学习画像：从 urls 列、topic labels 和 scorer-version metadata 生成 reward / ranking / drift 视图
-- runtime pacing / 域级礼貌层（**明确远期目标**：g2 重构已删除 robots/rate_limits 礼貌层，“待真实需求出现再建”；实现时以进程内状态派生，不创建持久控制表）
-- 人工审查后的 compact metadata 写回：审查证据归属到 label 或 scorer version，不新增 standalone learning-event 表
+- 更完整的学习画像：从 get_urls 列和 topic labels 生成 reward / ranking / drift 视图
+- 可选的离线重试命令（按 error kind/时间窗清 last_attempted_at，让失败行本轮即重新可选）
+- 人工审查后的 compact metadata 写回：审查证据归属到 label 或产生该事实的 row，不新增 standalone learning-event 表
 
 基本原则：
 
-- 让脚本发现新 URL 并写入 `urls` 表
-- 平台调度层负责通用重试、重访、抑制（域级公平性/pacing 属远期目标），短期执行控制保留在内存中
+- 让脚本发现新 URL 并写入 `get_urls` 表（攒批批量 INSERT，冲突忽略）
+- 平台调度层负责通用重访轮次、失败退避与抑制（per-apex 串行 + 礼貌间隔在进程内存），短期执行控制保留在内存中
 - 领域特定抓取策略仍然留在 trusted package 中
 - 平台调度层提供共享宿主级策略，而不是接管全部领域策略
-- 低风险的调度学习、scorer 参数和优先级调整可以自动生效，但必须把证据记录在产生该事实的 row 上，后续允许追加审查 metadata
-- 已审查的学习证据保留在 label、urls 列或 scorer version 上，不维护独立 append-only event 表
+- 低风险的调度学习、scorer 参数和优先级调整可以自动生效，但必须把证据记录在产生该事实的 row 上，后续允许追加审查 metadata；scorer 权重/阈值是代码常量，不再有 scorer 版本表
+- 已审查的学习证据保留在 label 或 get_urls 列上，不维护独立 append-only event 表
 - 新脚本、新 DDL、capability policy 扩权和高风险执行逻辑仍然需要 trial、review 和 promotion
 
 ## 当前已确认的框架边界
@@ -199,9 +200,10 @@ route package trial 写入通过隔离 trial schema 承载；晋升后的脚本�
 - FastAPI 应用
 - PostgreSQL
 - artifact storage
-- 浏览器扩展客户端
 - route package control plane
 - restricted trial worker
+
+（浏览器扩展客户端已整体删除，不再是运行面。）
 
 ## 使用本文时的判定原则
 

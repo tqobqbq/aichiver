@@ -301,3 +301,45 @@ def test_sweep_outcome_batched_updates_only_touch_their_columns(pool_db) -> None
         assert row.last_success_at is not None
     finally:
         db.close()
+
+
+def test_crawl_pool_survives_a_crashed_worker_and_settles_its_selection(pool_db) -> None:
+    """An error that escapes run_selected must not abort the loop or leave the
+    selection stuck against the round barrier."""
+    _seed(pool_db, apexes=1, per_apex=2)
+    calls = {"count": 0}
+
+    class Exec:
+        @staticmethod
+        def execute_url(db, *, url, url_id):
+            calls["count"] += 1
+            if calls["count"] == 1:
+                return "unsupported-result-type"  # run_selected raises RuntimeError
+            capture = GetCapture(url_id=url_id, script_id=0, artifact_id=0, http_status=200)
+            db.add(capture)
+            db.flush()
+            from webarchiver.application.script_execution_types import ScriptExecutionResult
+
+            return ScriptExecutionResult(
+                script_path="scripts/route/0/0.py",
+                script_id=0,
+                capture_id=capture.id,
+                capture_kind="get",
+                result={"status": "ok"},
+            )
+
+    runner = FrontierRunner(script_execution=Exec(), flush_every=1000)
+    pool = CrawlPool(
+        runner,
+        workers=1,
+        min_interval_seconds=0.0,
+        jitter_seconds=0.0,
+        session_factory=pool_db,
+        idle_sleep_seconds=0.005,
+    )
+
+    evidence = pool.crawl(max_seconds=10.0, max_iterations=2)
+
+    assert evidence["status_counts"].get("worker_error") == 1
+    assert evidence["status_counts"].get("captured") == 1
+    assert runner.sweep.status()["selected_count"] == 0  # crashed selection settled

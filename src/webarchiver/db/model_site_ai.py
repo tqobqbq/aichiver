@@ -21,7 +21,7 @@ class ApexDomain(TimestampMixin, SoftDeleteMixin, Base):
     success_count: Mapped[int] = mapped_column(Integer, default=0)
     failure_count: Mapped[int] = mapped_column(Integer, default=0)
     site_ai_generation_attempt_count: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
-    route_script_id: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
+    route_script_id: Mapped[int] = mapped_column(BigIntPk, default=0, nullable=False)
     notes_json: Mapped[dict | None] = mapped_column(JSONB, nullable=True)
 
 

@@ -2,11 +2,12 @@
 
 ## 当前现实（2026-07）
 
-浏览器扩展目前**只承担 human handoff**：operator 用它轮询 `GET /api/handoff/next`，人工解开 Cloudflare/captcha/登录挑战后，把 cookies 回传给后端（`extension/README.md`、`api/routes_human_handoff.py`）。认证使用 `human_handoff_token`（`settings.py`）。
+浏览器扩展已整体删除。它此前唯一承担的 human handoff 通道（operator 轮询 `/api/handoff/next`、人工解挑战后回传 cookies）随 POST fire-once 重构一并移除（`docs/2026-07-10-get-post-split-and-sweep-frontier-design.md` §5）：`extension/` 目录、`api/routes_human_handoff.py` 与 `human_handoff_token` 设置均不复存在。
 
-代码状态端点是权威事实源，`api/routes_plugin.py` 明确报告：
+当前插件面只是一个空占位。代码状态端点是权威事实源，`api/routes_plugin.py` 明确报告：
 
-- `stable_capabilities: ["human_handoff"]`
+- `stable_capabilities: []`
+- `experimental_capabilities: []`
 - `browser_ingest_supported: false`
 - `offline_queue_supported: false`
 
@@ -18,7 +19,7 @@
 
 ## 远期方案（未实现，非一期承诺）
 
-以下为保留的产品方向，实现前不应被文档或集成方当作现有能力。
+以下为保留的产品方向，实现前不应被文档或集成方当作现有能力；若重启浏览器扩展，也将从零开始实现（无可复用的 handoff 扩展代码）。
 
 ### Single-page capture（远期）
 

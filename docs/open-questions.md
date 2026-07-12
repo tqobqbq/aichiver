@@ -15,7 +15,7 @@
 ## B. 调度与礼貌层（明确远期目标）
 
 - **runtime pacing / 域级礼貌层 / 公平性**：g2 重构删除了 robots/sitemaps/rate_limits（零调用方的虚构礼貌层），决策为"待真实需求出现再建"。保留为远期目标；实现时以进程内状态派生，不建持久控制表（`docs/requirements-and-framework.md` Frontier 节）。
-- **recrawl 信号级联**：利用 WebSub / IndexNow / sitemap lastmod 等站方信号驱动重抓，作为主线二 frontier 的候选来源；当前只有 `application/frontier_revisit_policy.py` 启发式（`docs/g3-external-ai-crawler-research.md` E.2）。
+- **recrawl 信号级联**：利用 WebSub / IndexNow / sitemap lastmod 等站方信号驱动重抓，作为主线二 frontier 的候选来源；当前重访完全由 sweep 的轮次语义承担（每轮对每条 `get_urls` 至少尝试一次，`last_attempted_at` 早于本轮起点即到期），没有信号驱动的定向重抓（`docs/g3-external-ai-crawler-research.md` E.2、`docs/2026-07-10-get-post-split-and-sweep-frontier-design.md` §4）。
 
 ## C. 候选发现学习信号（源自已删除的 candidate-discovery-learning.md 中仍有效的目标）
 
@@ -41,5 +41,5 @@
 
 ## F. 采集面（明确远期目标，非一期承诺）
 
-- **浏览器扩展单页采集 / 时间窗口采集 / 离线缓冲**：当前扩展只承担 human handoff（`routes_plugin.py` 明确报告 `browser_ingest_supported=False`）；方案见 `docs/plugin.md`。
+- **浏览器扩展单页采集 / 时间窗口采集 / 离线缓冲**：浏览器扩展已整体删除（原先只承担 human handoff，该通道随 2026-07-10 POST fire-once 重构移除；`routes_plugin.py` 现报告 `stable_capabilities=[]`、`browser_ingest_supported=False`）；方案见 `docs/plugin.md`。
 - **加密会话导入 + 域名白名单 + 吊销/过期**：`docs/security.md` 会话复用模型的未实现部分，依赖上一条的扩展采集通道。

@@ -40,9 +40,18 @@ class FrontierRunner:
         script_execution: ScriptExecutionService | None = None,
         batch_size: int = 100,
         flush_every: int = 50,
+        min_round_interval_seconds: float | None = None,
     ) -> None:
+        if min_round_interval_seconds is None:
+            from webarchiver.settings import get_settings
+
+            min_round_interval_seconds = get_settings().sweep_min_round_interval_seconds
         self.script_execution = script_execution or ScriptExecutionService()
-        self.sweep = SweepFrontier(batch_size=batch_size, flush_every=flush_every)
+        self.sweep = SweepFrontier(
+            batch_size=batch_size,
+            flush_every=flush_every,
+            min_round_interval_seconds=min_round_interval_seconds,
+        )
 
     def runtime_frontier_queue_status(self) -> dict[str, object]:
         return self.sweep.status()
@@ -58,7 +67,17 @@ class FrontierRunner:
         selected = self.select_next(db)
         if selected is None:
             return None
-        return self.run_selected(db, selected)
+        try:
+            return self.run_selected(db, selected)
+        except Exception:
+            # run_selected records every URL outcome itself; reaching here
+            # means recording was pre-empted (e.g. the rollback raised).
+            # Settle the selection non-durably so the barrier cannot jam.
+            self.sweep.record_outcome(
+                db,
+                SweepOutcome(url_id=selected.url_id, attempted_at=datetime.now(UTC), durable=False),
+            )
+            raise
 
     def select_next(self, db: Session) -> SweepItem | None:
         """Pop the next eligible item (fast lane first, then the sweep)."""
@@ -154,28 +173,47 @@ class FrontierRunner:
             return payload
 
         capture_id = result.capture_id if isinstance(result.capture_id, int) else None
-        self._record_success(db, selected, run_now, result_dict=payload, capture_id=capture_id)
         if not result.is_trial:
+            # Index before settling the outcome: once the watermark says this
+            # URL is done, its replay index row must already be durable.
             upsert_replay_urlkey_capture_index(
                 db,
                 capture_kind=str(result.capture_kind),
                 capture_id=int(result.capture_id),
             )
+        self._record_success(
+            db,
+            selected,
+            run_now,
+            result_dict=payload,
+            capture_id=capture_id,
+            signature=frontier_content_signature.content_signature(result_dict),
+        )
         return payload
 
     # -- internals ----------------------------------------------------------
 
     @staticmethod
     def _fast_lane_item(db: Session, url_id: int) -> SweepItem | None:
-        """Re-validate a fast-lane id against the same gates as the sweep refill."""
+        """Re-validate a fast-lane id against the same gates as the sweep refill.
 
-        row = db.get(GetUrl, url_id)
+        The row is force-refreshed: with ``expire_on_commit=False`` the
+        long-lived selection session may hold a stale identity-map copy, and
+        an operator suppression must win over the fast lane.
+        """
+
+        row = db.query(GetUrl).filter(GetUrl.id == url_id).populate_existing().one_or_none()
         if row is None or row.is_deleted or row.suppression_reason is not None:
             return None
         full_domain = db.get(FullDomain, row.full_domain_id)
         if full_domain is None:
             return None
-        apex = db.get(ApexDomain, full_domain.apex_domain_id)
+        apex = (
+            db.query(ApexDomain)
+            .filter(ApexDomain.id == full_domain.apex_domain_id)
+            .populate_existing()
+            .one_or_none()
+        )
         if apex is None or apex.status in ("paused", "banned"):
             return None
         return SweepItem(
@@ -193,11 +231,10 @@ class FrontierRunner:
         *,
         result_dict: dict[str, object] | None,
         capture_id: int | None,
+        signature: str | None = None,
     ) -> None:
-        signature = None
         if result_dict is not None:
             _train_if_pending(selected.url_id, result_dict)
-            signature = frontier_content_signature.content_signature(result_dict)
         else:
             PENDING_TRAINING_FEATURES.discard(selected.url_id)
         self.sweep.record_outcome(
@@ -229,7 +266,13 @@ class FrontierRunner:
 
 
 def _escalation_outcome(result: dict[str, object]) -> str | None:
-    outcome = result.get("_site_ai_escalation_outcome") or result.get("escalation_outcome")
+    """Escalation lands nested: scripts copy the orchestrator's metadata to
+    ``result["escalation"] = {"outcome": ...}`` (baseline_script_base)."""
+
+    escalation = result.get("escalation")
+    if not isinstance(escalation, dict):
+        return None
+    outcome = escalation.get("outcome")
     return str(outcome) if outcome else None
 
 

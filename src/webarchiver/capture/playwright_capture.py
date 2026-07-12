@@ -24,7 +24,7 @@ def capture_with_playwright(
     shape) seeds the browser context so a per-apex session — cookies *and*
     localStorage — carries over; the post-navigation state is returned in
     ``metadata["storage_state"]``. ``user_agent`` pins the UA so cookies stay
-    valid across the requests/browser tiers and any human handoff.
+    valid across the requests/browser tiers.
     """
 
     try:

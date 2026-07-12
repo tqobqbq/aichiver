@@ -11,7 +11,7 @@
 | 目标态 | 当前已落地 | 未落地 / 仍需验证 |
 |---|---|---|
 | route package 先 trial，再凭 evidence 晋升或拒绝 | lifecycle 状态机图、失败转移表、review/activate/freeze/refuse/autonomy/finalize 转移和测试已存在 | selected promotion 和更细 rollout policy 仍是后续阶段 |
-| 失败版本可回滚且不污染正式 capture 统计 | trial success/failure 不直接更新正式 URL/domain counters；rollback 写状态和 note；Operator Dashboard 已集中展示 package review 和 pending handoff | selected promotion 和更细 rollout policy 仍是后续阶段 |
+| 失败版本可回滚且不污染正式 capture 统计 | trial success/failure 不直接更新正式 URL/domain counters；rollback 写状态和 note；Operator Dashboard 已集中展示 package review 状态 | selected promotion 和更细 rollout policy 仍是后续阶段 |
 | 治理逻辑保持轻量，不拆出未使用的大型 registry | 通用状态转移在 `route_packages/lifecycle.py`，site-ai 专用治理留在 `site_ai/` | 未来出现第二消费者时再提升抽象层 |
 
 ## Package trust promotion

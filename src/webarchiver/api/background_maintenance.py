@@ -1,7 +1,8 @@
 """Small optional background tasks for runtime-only scheduling.
 
-This loop fills the process-local frontier queue so operators can keep a
-lightweight health signal without materializing scheduler state.
+The frontier probe snapshots the process-local sweep status each tick so
+operators keep a lightweight health signal; the sweep itself refills on
+demand inside the crawl process and needs no background driver.
 """
 
 from __future__ import annotations
@@ -19,8 +20,7 @@ from sqlalchemy import text
 
 logger = logging.getLogger(__name__)
 
-_DEFAULT_RUNTIME_FRONTIER_QUEUE_REFILL_INTERVAL_SECONDS = 5.0
-_DEFAULT_RUNTIME_FRONTIER_QUEUE_REFILL_SIZE = 500
+_DEFAULT_FRONTIER_PROBE_INTERVAL_SECONDS = 5.0
 _DEFAULT_SITE_AI_CRAWLER_ARTIFACT_GC_INTERVAL_SECONDS = 3600.0
 _DEFAULT_SITE_AI_CRAWLER_ARTIFACT_GC_KEEP = 1
 
@@ -30,21 +30,15 @@ class BackgroundMaintenanceConfig:
     """Configuration for the in-process background task loop."""
 
     enabled: bool = False
-    runtime_frontier_queue_refill_interval_seconds: float = _DEFAULT_RUNTIME_FRONTIER_QUEUE_REFILL_INTERVAL_SECONDS
-    runtime_frontier_queue_refill_size: int = _DEFAULT_RUNTIME_FRONTIER_QUEUE_REFILL_SIZE
+    frontier_probe_interval_seconds: float = _DEFAULT_FRONTIER_PROBE_INTERVAL_SECONDS
     site_ai_crawler_artifact_gc_enabled: bool = False
     site_ai_crawler_artifact_gc_interval_seconds: float = _DEFAULT_SITE_AI_CRAWLER_ARTIFACT_GC_INTERVAL_SECONDS
     site_ai_crawler_artifact_gc_keep: int = _DEFAULT_SITE_AI_CRAWLER_ARTIFACT_GC_KEEP
     advisory_locks_enabled: bool = False
 
     def __post_init__(self) -> None:
-        if self.runtime_frontier_queue_refill_interval_seconds <= 0:
-            raise ValueError("runtime_frontier_queue_refill_interval_seconds must be > 0")
-        if (
-            isinstance(self.runtime_frontier_queue_refill_size, bool)
-            or self.runtime_frontier_queue_refill_size < 1
-        ):
-            raise ValueError("runtime_frontier_queue_refill_size must be >= 1")
+        if self.frontier_probe_interval_seconds <= 0:
+            raise ValueError("frontier_probe_interval_seconds must be > 0")
         if self.site_ai_crawler_artifact_gc_interval_seconds <= 0:
             raise ValueError("site_ai_crawler_artifact_gc_interval_seconds must be > 0")
         if (
@@ -118,18 +112,15 @@ class BackgroundMaintenanceService:
         }
 
     def tick_runtime_frontier_queue(self) -> None:
-        """Run one synchronous runtime frontier queue refill."""
+        """Snapshot the process-local sweep status (health probe)."""
 
-        def refill(session: Any) -> None:
-            self._frontier_runner.refill_runtime_frontier_queue(
-                session,
-                min_size=self._config.runtime_frontier_queue_refill_size,
-            )
+        def probe(_session: Any) -> Any:
+            return self._frontier_runner.runtime_frontier_queue_status()
 
         self._tick(
             status=self._runtime_frontier_queue_status,
             lock_key="background-maintenance:runtime-frontier-queue",
-            work=refill,
+            work=probe,
             log_label="runtime frontier queue",
         )
 
@@ -286,7 +277,7 @@ class BackgroundMaintenanceService:
 
     async def _runtime_frontier_queue_loop(self) -> None:
         assert self._stop_event is not None
-        interval = self._config.runtime_frontier_queue_refill_interval_seconds
+        interval = self._config.frontier_probe_interval_seconds
         while not self._stop_event.is_set():
             await asyncio.to_thread(self.tick_runtime_frontier_queue)
             try:
@@ -330,13 +321,9 @@ def build_default_background_maintenance_service() -> BackgroundMaintenanceServi
         session_factory=SessionLocal,
         config=BackgroundMaintenanceConfig(
             enabled=_env_bool("WEBARCHIVER_BACKGROUND_MAINTENANCE_ENABLED"),
-            runtime_frontier_queue_refill_interval_seconds=_env_float(
-                "WEBARCHIVER_RUNTIME_FRONTIER_QUEUE_REFILL_INTERVAL_SECONDS",
-                default=_DEFAULT_RUNTIME_FRONTIER_QUEUE_REFILL_INTERVAL_SECONDS,
-            ),
-            runtime_frontier_queue_refill_size=_env_int(
-                "WEBARCHIVER_RUNTIME_FRONTIER_QUEUE_REFILL_SIZE",
-                default=_DEFAULT_RUNTIME_FRONTIER_QUEUE_REFILL_SIZE,
+            frontier_probe_interval_seconds=_env_float(
+                "WEBARCHIVER_FRONTIER_PROBE_INTERVAL_SECONDS",
+                default=_DEFAULT_FRONTIER_PROBE_INTERVAL_SECONDS,
             ),
             site_ai_crawler_artifact_gc_enabled=_env_bool("WEBARCHIVER_SITE_AI_CRAWLER_ARTIFACT_GC_ENABLED"),
             site_ai_crawler_artifact_gc_interval_seconds=_env_float(

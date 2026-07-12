@@ -36,8 +36,8 @@ python3 -m webarchiver.main run-topic \
 |---|---|---|
 | `--max-seconds` | 600 | frontier loop 阶段的时间预算（秒） |
 | `--max-iterations` | 100 | frontier loop 阶段的成功迭代数上限 |
-| `--reset` | off | 进 seed 之前先把 `urls` 的 frontier 列复位（state=queued、分数归零、抓取摘要清空） |
-| `--no-seed` | off | 跳过 seed-topic 阶段（假定 `urls` 已经有待跑数据） |
+| `--reset` | off | 进 seed 之前先把 `get_urls` 的 frontier 列复位（分数归默认值、抓取摘要清空；无 state 列） |
+| `--no-seed` | off | 跳过 seed-topic 阶段（假定 `get_urls` 已经有待跑数据） |
 | `--no-extractor` | off | 跳过 AI 抽取脚本生成阶段 |
 | `--extractor-top-apex` | 2 | frontier loop 后最多扫描前 K 个 apex 的 site_ai 生成条件 |
 | `--extractor-min-captures` | 2 | 旧参数；当前自动生成以 site_ai 固定阈值为准 |
@@ -45,17 +45,18 @@ python3 -m webarchiver.main run-topic \
 ## 三阶段流水线
 
 ```
-Phase 1  seed                 (可选 --reset 复位 urls 的 frontier 列)
+Phase 1  seed                 (可选 --reset 复位 get_urls 的 frontier 列)
   └─ 对每个 topic.seed_urls[].url 调 ArchiveService.capture_url
-     └─ 写 urls / get_captures / artifacts,链接经概率准入直接落在 urls 行上
+     └─ 写 get_urls / get_captures / artifacts,链接经概率准入直接落在 get_urls 行上
 
 Phase 2  frontier_loop
   └─ archive_service.run_next_frontier(db)  循环：
-     ├─ fast lane 优先,不足时用 URL/domain 批量计算 runtime projection 补充进程内堆
-     ├─ 从进程内队列取 URL id，并在当前 session 重新解析可执行项
+     ├─ fast lane 优先,不足时轮转扫描（sweep）按 id 升序游标从 get_urls 补批
+     │  （轮次判据 last_attempted_at < sweep_started_at,无投影、无排序）
+     ├─ 从进程内队列 pop 一条 SweepItem（纯值,fast lane 项按相同门槛重新校验）
      ├─ 调 ScriptExecutionService.execute_url 抓页;HTML 才抽链/打分/训练
-     └─ 把 state/分数/抓取摘要直接写回 url 行
-  └─ 任一终止条件触发后退出（退出时 FTRL 权重落盘一次）：
+     └─ 完成事实进攒批缓冲,批量刷回 get_urls 行（与完成水位 cursor 同事务）
+  └─ 任一终止条件触发后退出（退出时攒批刷库 + FTRL 权重落盘一次）：
      stop_reason ∈ {max_seconds, max_iterations, queue_exhausted}
 
 Phase 3  extractor_generation  (可选 --no-extractor)
@@ -116,7 +117,7 @@ python3 -m webarchiver.main run-topic --no-seed \
 - Phase 3 用第一条 2xx capture 当 sample，没做"挑代表性 sample" — 对 baka-tsuki 这种
   又长又复杂的 wiki 是个隐患（被 zentan/wato 这类轻量首页覆盖）。生产用要选 sample
   时考虑 HTML 体量、`topic_score`、链接密度等。
-- 编号站点脚本统一继承 `SiteScript`，默认走平台 `CaptureOrchestrator`；普通请求先走 requests，检测到挑战后可经 provider 升级到 browser、Cloudflare/captcha、login、proxy 或 human handoff。POST 升级必须由支持完整 request spec 的 browser provider 处理，否则 fail closed，不能静默降级成 GET。
+- 编号站点脚本统一继承 `SiteScript`，默认走平台 `CaptureOrchestrator`；普通请求先走 requests，检测到挑战后可经 provider 升级到 browser、Cloudflare/captcha、login 或 proxy。POST 是 fire-once：框架永不自动重试单次调用，transport 失败即 `UnsafePostReplayError`、遇挑战保留首个响应并阻塞（不静默降级成 GET，也无人工兜底队列）。
 - 没有 daemon 模式 — run-topic 退出就结束。下一步要做长跑：在外层用 systemd / supervisor
   或者 `while true; do webarchiver run-topic --no-seed; sleep N; done` 包一层。
 - frontier_attempts=46 / get_captures=57：iter 数和 attempts 数对不上，因为旧 G1/G2

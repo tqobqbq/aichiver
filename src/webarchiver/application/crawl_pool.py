@@ -19,6 +19,7 @@ one hot apex cannot stall the scan for everyone else.
 
 from __future__ import annotations
 
+import logging
 import random
 import time
 from concurrent.futures import FIRST_COMPLETED, Future, ThreadPoolExecutor, wait
@@ -28,6 +29,8 @@ from threading import Lock
 from webarchiver.application.frontier import FrontierRunner
 from webarchiver.application.sweep_frontier import SweepItem, SweepOutcome
 from webarchiver.db.session import SessionLocal
+
+logger = logging.getLogger(__name__)
 
 
 class ApexThrottle:
@@ -135,70 +138,93 @@ class CrawlPool:
         deferred: list[SweepItem] = []
         deferred_cap = self.workers * 2
         selection_db = self._session_factory()
+
+        def settle(future: Future, item: SweepItem) -> None:
+            nonlocal completed
+            completed += 1
+            try:
+                payload = future.result()
+            except Exception:  # worker died past run_selected's guards
+                status_counts["worker_error"] = status_counts.get("worker_error", 0) + 1
+                logger.exception("crawl worker failed for %s", item.url)
+                try:
+                    self._requeue_unattempted(selection_db, item)
+                except Exception:  # settled in memory; only the flush failed
+                    logger.exception("settle flush failed for %s", item.url)
+                return
+            outcome = str(payload.get("status") or "ran")
+            status_counts[outcome] = status_counts.get(outcome, 0) + 1
+            if on_result is not None:
+                on_result(payload)
+
         try:
             with ThreadPoolExecutor(max_workers=self.workers) as executor:
                 futures: dict[Future, SweepItem] = {}
-                while True:
-                    if time.monotonic() >= deadline:
-                        stop_reason = "max_seconds"
-                        break
-                    if max_iterations is not None and dispatched >= max_iterations:
-                        stop_reason = "max_iterations"
-                        break
-
-                    launched = self._dispatch(executor, futures, deferred)
-
-                    while (
-                        len(futures) < self.workers
-                        and len(deferred) < deferred_cap
-                        and (max_iterations is None or dispatched + launched < max_iterations)
-                    ):
-                        item = self.runner.select_next(selection_db)
-                        if item is None:
+                try:
+                    while True:
+                        if time.monotonic() >= deadline:
+                            stop_reason = "max_seconds"
                             break
-                        if self.throttle.try_acquire(item.apex_id):
-                            futures[executor.submit(self._execute, item)] = item
-                            launched += 1
-                        else:
-                            deferred.append(item)
+                        if max_iterations is not None and dispatched >= max_iterations:
+                            stop_reason = "max_iterations"
+                            break
 
-                    dispatched += launched
-                    if not futures:
-                        if launched == 0 and not deferred:
-                            idle_streak += 1
-                            if idle_streak >= 3:
-                                stop_reason = "queue_exhausted"
+                        launched = self._dispatch(
+                            executor,
+                            futures,
+                            deferred,
+                            budget=None if max_iterations is None else max_iterations - dispatched,
+                        )
+
+                        while (
+                            len(futures) < self.workers
+                            and len(deferred) < deferred_cap
+                            and (max_iterations is None or dispatched + launched < max_iterations)
+                        ):
+                            item = self.runner.select_next(selection_db)
+                            if item is None:
                                 break
-                        time.sleep(self._idle_sleep_seconds)
-                        continue
-                    idle_streak = 0
+                            if self.throttle.try_acquire(item.apex_id):
+                                futures[executor.submit(self._execute, item)] = item
+                                launched += 1
+                            else:
+                                deferred.append(item)
 
-                    done, _pending = wait(
-                        futures, timeout=self._idle_sleep_seconds, return_when=FIRST_COMPLETED
-                    )
-                    for future in done:
-                        futures.pop(future)
-                        completed += 1
-                        payload = future.result()
-                        outcome = str(payload.get("status") or "ran")
-                        status_counts[outcome] = status_counts.get(outcome, 0) + 1
-                        if on_result is not None:
-                            on_result(payload)
+                        dispatched += launched
+                        if not futures:
+                            if launched == 0 and not deferred:
+                                idle_streak += 1
+                                if idle_streak >= 3:
+                                    stop_reason = "queue_exhausted"
+                                    break
+                            time.sleep(self._idle_sleep_seconds)
+                            continue
+                        idle_streak = 0
 
-                # Budget hit: wait out in-flight work, then settle deferred
-                # selections as un-attempted so the barrier can release.
-                for future, item in list(futures.items()):
-                    payload = future.result()
-                    completed += 1
-                    outcome = str(payload.get("status") or "ran")
-                    status_counts[outcome] = status_counts.get(outcome, 0) + 1
-                    if on_result is not None:
-                        on_result(payload)
-                for item in deferred:
-                    self._requeue_unattempted(selection_db, item)
-            self.runner.flush(selection_db)
+                        done, _pending = wait(
+                            futures, timeout=self._idle_sleep_seconds, return_when=FIRST_COMPLETED
+                        )
+                        for future in done:
+                            settle(future, futures.pop(future))
+                finally:
+                    # Loop exit — budget, exhaustion, or an unexpected raise:
+                    # wait out in-flight work and settle every selection, so
+                    # nothing stays wedged against the round barrier.
+                    for future, item in list(futures.items()):
+                        settle(future, item)
+                    futures.clear()
+                    for item in deferred:
+                        try:
+                            self._requeue_unattempted(selection_db, item)
+                        except Exception:  # settled in memory; only the flush failed
+                            logger.exception("deferred settle flush failed for %s", item.url)
+                    deferred.clear()
         finally:
-            selection_db.close()
+            # Exit safety net (§7): buffered outcomes survive even an abort.
+            try:
+                self.runner.flush(selection_db)
+            finally:
+                selection_db.close()
         return {
             "profile": "crawl-pool-run-v1",
             "stop_reason": stop_reason,
@@ -217,11 +243,17 @@ class CrawlPool:
         executor: ThreadPoolExecutor,
         futures: dict[Future, SweepItem],
         deferred: list[SweepItem],
+        *,
+        budget: int | None,
     ) -> int:
         launched = 0
         still_waiting: list[SweepItem] = []
         for item in deferred:
-            if len(futures) < self.workers and self.throttle.try_acquire(item.apex_id):
+            if (
+                len(futures) < self.workers
+                and (budget is None or launched < budget)
+                and self.throttle.try_acquire(item.apex_id)
+            ):
                 futures[executor.submit(self._execute, item)] = item
                 launched += 1
             else:

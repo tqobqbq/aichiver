@@ -68,7 +68,7 @@ def _readiness(tags: list[Any]) -> str:
     tag_values = {str(tag) for tag in tags}
     if tag_values & {"readiness", "review-dashboard"}:
         return "operator"
-    if tag_values & {"plugin", "human-handoff"}:
+    if tag_values & {"plugin"}:
         return "experimental"
     if tag_values & {"auth"}:
         return "internal"

@@ -1,5 +1,7 @@
 # Fetch-Escalation / Anti-Bot Pipeline — Design
 
+> **2026-07-11 取代注**：human handoff tier（capability #6 的人工兜底）、`PendingHumanChallenge`、`/api/handoff/*` 路由与浏览器扩展已随 POST fire-once 重构整体删除（`docs/2026-07-10-get-post-split-and-sweep-frontier-design.md` §5）。升级链路无法通过时以 `blocked` 结果收尾；POST 为 fire-once（只发一次、失败不自动重放）。下文对 handoff 的描述仅作历史保留。
+
 - **Date:** 2026-06-05
 - **Status:** Implemented (unit-tested; gaps from the first audit closed — see
   *Resolution* and *Honest limitations* at the end).

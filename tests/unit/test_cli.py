@@ -341,6 +341,7 @@ def test_parser_includes_frontier_loop_command() -> None:
     assert args.max_seconds == 5
     assert args.progress_every == 1
     assert args.idle_sleep_seconds == 0.25
+    assert args.workers is None  # default resolves to settings.crawl_workers
 
 
 
@@ -1494,7 +1495,7 @@ def test_main_artifact_storage_missing_reference_repair_prints_summary(capsys) -
 
 
 
-def test_main_frontier_loop_runs_direct_projection_iteration_and_closes_session(capsys) -> None:
+def test_main_frontier_loop_runs_single_threaded_iteration_and_closes_session(capsys) -> None:
     db = MagicMock()
     session_factory = MagicMock(return_value=db)
     archive_service = MagicMock()
@@ -1506,6 +1507,8 @@ def test_main_frontier_loop_runs_direct_projection_iteration_and_closes_session(
         [
             "webarchiver",
             "frontier-loop",
+            "--workers",
+            "0",
             "--max-iterations",
             "1",
             "--max-seconds",

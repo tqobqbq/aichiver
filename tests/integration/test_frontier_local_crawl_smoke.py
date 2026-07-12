@@ -158,7 +158,9 @@ def test_run_topic_local_smoke_runs_seed_and_frontier_loop(tmp_path, monkeypatch
             assert payload["phases"]["frontier_loop"]["status_counts"] == {"captured": 1}
             assert payload["phases"]["extractor_generation"] == {"skipped": True, "reason": "no_extractor_flag"}
             assert payload["totals"]["urls"] >= 2
-            assert payload["totals"]["fetched_urls"] == 1
+            # both the seed (stamped by its direct capture) and the frontier
+            # candidate carry last_success_at — facts, not queue state
+            assert payload["totals"]["fetched_urls"] == 2
             assert payload["totals"]["get_captures"] >= 2
             assert saved == [True]
         finally:

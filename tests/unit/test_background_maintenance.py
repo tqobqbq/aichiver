@@ -8,29 +8,29 @@ from webarchiver.api.background_maintenance import BackgroundMaintenanceConfig, 
 
 
 def test_background_maintenance_config_validates_probe_limits() -> None:
-    with pytest.raises(ValueError, match="runtime_frontier_queue_refill_size"):
-        BackgroundMaintenanceConfig(runtime_frontier_queue_refill_size=0)
+    with pytest.raises(ValueError, match="frontier_probe_interval_seconds"):
+        BackgroundMaintenanceConfig(frontier_probe_interval_seconds=0)
     with pytest.raises(ValueError, match="site_ai_crawler_artifact_gc_keep"):
         BackgroundMaintenanceConfig(site_ai_crawler_artifact_gc_keep=-1)
 
 
-def test_tick_runtime_frontier_queue_refills_process_local_queue_and_closes_session() -> None:
+def test_tick_runtime_frontier_queue_probes_sweep_status_and_closes_session() -> None:
     runner = _Runner()
     session = _Session()
     service = BackgroundMaintenanceService(
         frontier_runner=runner,
         session_factory=lambda: session,
-        config=BackgroundMaintenanceConfig(runtime_frontier_queue_refill_size=25),
+        config=BackgroundMaintenanceConfig(),
     )
 
     service.tick_runtime_frontier_queue()
 
-    assert runner.refill_calls == [(session, 25)]
+    assert runner.status_calls == 1
     assert session.closed is True
     snapshot = service.status_snapshot()
     assert snapshot["runtime_frontier_queue"]["tick_count"] == 1
     assert snapshot["runtime_frontier_queue"]["last_error"] is None
-    assert snapshot["runtime_frontier_queue"]["last_result"] is None
+    assert snapshot["runtime_frontier_queue"]["last_result"] == {"profile": "sweep-frontier-status-v1"}
 
 
 def test_tick_site_ai_crawler_artifact_gc_prunes_superseded_lineage(tmp_path, monkeypatch) -> None:
@@ -77,11 +77,11 @@ def test_tick_site_ai_crawler_artifact_gc_prunes_superseded_lineage(tmp_path, mo
 
 class _Runner:
     def __init__(self) -> None:
-        self.refill_calls = []
+        self.status_calls = 0
 
-    def refill_runtime_frontier_queue(self, session, *, min_size):
-        self.refill_calls.append((session, min_size))
-        return {"queue_size_after": min_size}
+    def runtime_frontier_queue_status(self):
+        self.status_calls += 1
+        return {"profile": "sweep-frontier-status-v1"}
 
 
 class _Session:

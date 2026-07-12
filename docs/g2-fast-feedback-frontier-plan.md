@@ -1,5 +1,7 @@
 # G2 主线二:高性能极简 fast-feedback 主题 frontier 方案(v2 定稿)
 
+> **2026-07-11 取代注**:本方案中的 urls 单表 + `state` 状态机 DDL、CAS claim 租约与 `RuntimeFrontierQueue` 投影队列已被 2026-07-10 GET/POST 分离 + 轮转扫描方案取代(`docs/2026-07-10-get-post-split-and-sweep-frontier-design.md`):`get_urls`/`post_urls` 两表、无 state/claim、sweep 完成水位 + 轮次屏障、单进程线程池。概率准入、fast lane、WAFT 模型文件等其余定稿内容仍有效。
+
 最后更新:2026-07-06(施工落地后的 as-built 修正)
 
 v1(2026-06-27)经代码逐条核查后修订为本 v2。v2 的每条"现状"描述均以 `文件:行号` 为准;所有开放决策已于 2026-07-02/03 拍板,本文即施工依据。
@@ -365,7 +367,7 @@ max_pending_probe_features / max_pending_per_domain / pending_ttl_seconds  # 改
      application/frontier_run_policy_evidence.py
      scheduler/frontier_strategy.py             # robots_policy 块及序列化
 测试:test_candidate_discovery / test_frontier_runner / test_frontier_run_payloads 相关断言
-文档:g2-topic-frontier-loop.md、candidate-discovery-learning.md(随实现更新)
+文档:g2-topic-frontier-loop.md、candidate-discovery-learning1.md(随实现更新)
 ```
 
 行为损失(知情):robots 的 crawl-delay/request-rate 提示消失。实施修正:`scheduler/rate_limits.py` 也一并删除——审计发现它零调用方,从未真正限速;保留只会假装有礼貌层。

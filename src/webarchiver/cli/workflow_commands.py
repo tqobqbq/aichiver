@@ -122,10 +122,34 @@ def run_seed_topic(args: object, *, archive_service: object) -> None:
 def run_frontier_loop(args: object, *, archive_service: object) -> None:
     from webarchiver.ai.online_model import save_model
 
-    workers = int(getattr(args, "workers", 0) or 0)
+    workers_arg = getattr(args, "workers", None)
+    workers = get_settings().crawl_workers if workers_arg is None else int(workers_arg)
     if workers > 0:
         _run_frontier_pool(args, archive_service=archive_service, workers=workers)
         return
+
+    summary = _frontier_loop(
+        archive_service,
+        max_seconds=getattr(args, "max_seconds"),
+        max_iterations=getattr(args, "max_iterations"),
+        idle_sleep_seconds=getattr(args, "idle_sleep_seconds"),
+        progress_every=getattr(args, "progress_every"),
+    )
+    _flush_frontier(archive_service)
+    save_model()
+    print(json.dumps(summary, indent=2, sort_keys=True))
+
+
+def _frontier_loop(
+    archive_service: object,
+    *,
+    max_seconds: float,
+    max_iterations: int,
+    idle_sleep_seconds: float,
+    progress_every: int,
+    label: str = "iter",
+) -> dict[str, object]:
+    """Single-threaded run_next loop shared by frontier-loop and run-topic."""
 
     started = time.monotonic()
     iter_count = 0
@@ -134,10 +158,10 @@ def run_frontier_loop(args: object, *, archive_service: object) -> None:
     last_log = started
     while True:
         elapsed = time.monotonic() - started
-        if elapsed >= getattr(args, "max_seconds"):
+        if elapsed >= max_seconds:
             stop_reason = "max_seconds"
             break
-        if iter_count >= getattr(args, "max_iterations"):
+        if iter_count >= max_iterations:
             stop_reason = "max_iterations"
             break
         db = SessionLocal()
@@ -146,9 +170,8 @@ def run_frontier_loop(args: object, *, archive_service: object) -> None:
         except Exception as exc:
             status_counts["exception"] = status_counts.get("exception", 0) + 1
             db.rollback()
-            print(f"# iter {iter_count}: exception {type(exc).__name__}: {exc}", flush=True)
-            db.close()
-            time.sleep(getattr(args, "idle_sleep_seconds"))
+            print(f"# {label} {iter_count}: {type(exc).__name__}: {str(exc)[:200]}", flush=True)
+            time.sleep(idle_sleep_seconds)
             continue
         finally:
             _close_session(db)
@@ -159,31 +182,23 @@ def run_frontier_loop(args: object, *, archive_service: object) -> None:
             if idle_streak >= 3:
                 stop_reason = "queue_exhausted"
                 break
-            time.sleep(getattr(args, "idle_sleep_seconds"))
+            time.sleep(idle_sleep_seconds)
             continue
         idle_streak = 0
         outcome = str(result.get("status") or result.get("outcome") or "ran")
         status_counts[outcome] = status_counts.get(outcome, 0) + 1
-        if iter_count % getattr(args, "progress_every") == 0 or (time.monotonic() - last_log) > 15:
+        if iter_count % progress_every == 0 or (time.monotonic() - last_log) > 15:
             last_log = time.monotonic()
             print(
-                f"# iter {iter_count} elapsed={int(elapsed)}s status_counts={dict(sorted(status_counts.items()))}",
+                f"# {label} {iter_count} elapsed={int(elapsed)}s status_counts={dict(sorted(status_counts.items()))}",
                 flush=True,
             )
-    _flush_frontier(archive_service)
-    save_model()
-    print(
-        json.dumps(
-            {
-                "stop_reason": stop_reason,
-                "iterations": iter_count,
-                "elapsed_seconds": round(time.monotonic() - started, 1),
-                "status_counts": status_counts,
-            },
-            indent=2,
-            sort_keys=True,
-        )
-    )
+    return {
+        "stop_reason": stop_reason,
+        "iterations": iter_count,
+        "elapsed_seconds": round(time.monotonic() - started, 1),
+        "status_counts": status_counts,
+    }
 
 
 def _flush_frontier(archive_service: object) -> None:
@@ -283,50 +298,14 @@ def run_topic(args: object, *, archive_service: object) -> None:
             seeded.append({**seed.metadata(), "capture_id": result.get("capture_id"), "discovered": (result.get("result") or {}).get("discovered_count")})
         phases["seed"] = {"reset": getattr(args, "reset"), "count": len(seeded), "seeds": seeded}
 
-    loop_started = time.monotonic()
-    iter_count = 0
-    status_counts: dict[str, int] = {}
-    idle_streak = 0
-    while True:
-        elapsed = time.monotonic() - loop_started
-        if elapsed >= getattr(args, "max_seconds"):
-            stop_reason = "max_seconds"
-            break
-        if iter_count >= getattr(args, "max_iterations"):
-            stop_reason = "max_iterations"
-            break
-        db = SessionLocal()
-        try:
-            result = archive_service.run_next_frontier(db)
-        except Exception as exc:
-            status_counts["exception"] = status_counts.get("exception", 0) + 1
-            db.rollback()
-            _close_session(db)
-            print(f"# run-topic loop iter {iter_count}: {type(exc).__name__}: {str(exc)[:120]}", flush=True)
-            time.sleep(1.0)
-            continue
-        finally:
-            _close_session(db)
-        iter_count += 1
-        if result is None:
-            idle_streak += 1
-            status_counts["no_candidates"] = status_counts.get("no_candidates", 0) + 1
-            if idle_streak >= 3:
-                stop_reason = "queue_exhausted"
-                break
-            time.sleep(1.0)
-            continue
-        idle_streak = 0
-        outcome = str(result.get("status") or result.get("outcome") or "ran")
-        status_counts[outcome] = status_counts.get(outcome, 0) + 1
-        if iter_count % 10 == 0:
-            print(f"# run-topic loop iter {iter_count} elapsed={int(elapsed)}s status={dict(sorted(status_counts.items()))}", flush=True)
-    phases["frontier_loop"] = {
-        "stop_reason": stop_reason,
-        "iterations": iter_count,
-        "elapsed_seconds": round(time.monotonic() - loop_started, 1),
-        "status_counts": status_counts,
-    }
+    phases["frontier_loop"] = _frontier_loop(
+        archive_service,
+        max_seconds=getattr(args, "max_seconds"),
+        max_iterations=getattr(args, "max_iterations"),
+        idle_sleep_seconds=1.0,
+        progress_every=10,
+        label="run-topic loop iter",
+    )
     _flush_frontier(archive_service)
     save_model()
 

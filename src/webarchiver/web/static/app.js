@@ -267,44 +267,44 @@ const renderOperatorDashboard = (payload) => {
   const queue = frontier.queue || {};
   text('operator-frontier-status', `${queue.eligible ?? 0} ready`);
   setStatusClass('operator-frontier-status', (queue.eligible ?? 0) > 0 ? 'ready' : 'info');
-  renderList('operator-frontier-list', queue.items || [], 'No frontier queue items', (row) => [
-    `URL #${row.url_id}`,
-    `${row.status} / priority ${row.priority ?? 0} / attempts ${row.attempt_count ?? 0}`,
-  ]);
+  renderList('operator-frontier-list', [
+    { primary: 'Total', secondary: `${queue.total ?? 0}` },
+    { primary: 'Eligible', secondary: `${queue.eligible ?? 0}` },
+    { primary: 'Suppressed', secondary: `${queue.suppressed ?? 0}` },
+    { primary: 'Failed', secondary: `${queue.failed ?? 0}` },
+  ], 'No frontier queue counts', (row) => [row.primary, row.secondary]);
 
-  const attempts = frontier.latest_attempts || [];
-  text('operator-attempt-status', `${attempts.length} shown`);
-  renderList('operator-attempt-list', attempts, 'No frontier attempts', (row) => [
-    `Attempt #${row.id}`,
-    row.capture_kind && row.capture_id
-      ? `${row.status} / ${row.capture_kind} #${row.capture_id}`
-      : `${row.status}${row.error_kind ? ` / ${row.error_kind}` : ''}`,
-  ]);
+  const sweep = frontier.runtime_queue || {};
+  text('operator-sweep-status', `round ${sweep.round_number ?? 0}`);
+  setStatusClass('operator-sweep-status', (sweep.queue_size ?? 0) > 0 ? 'ready' : 'info');
+  renderList('operator-sweep-list', [
+    { primary: 'Round', secondary: `${sweep.round_number ?? 0}` },
+    { primary: 'Watermark', secondary: `${sweep.watermark ?? 0} / scan ${sweep.scan_id ?? 0}` },
+    { primary: 'Queue size', secondary: `${sweep.queue_size ?? 0}` },
+    { primary: 'Selected', secondary: `${sweep.selected_count ?? 0}` },
+    { primary: 'Unflushed', secondary: `${sweep.unflushed_outcomes ?? 0}` },
+  ], 'Sweep status unavailable', (row) => [row.primary, row.secondary]);
 
   const siteAi = payload.site_ai || {};
-  const handoff = payload.handoff || {};
-  text('operator-package-status', `${siteAi.total ?? 0} packages / ${handoff.pending_count ?? 0} handoff`);
-  setStatusClass('operator-package-status', (handoff.pending_count ?? 0) > 0 ? 'needs_review' : 'info');
+  text('operator-package-status', `${siteAi.total ?? 0} packages`);
+  setStatusClass('operator-package-status', (siteAi.total ?? 0) > 0 ? 'ready' : 'info');
   const packageRows = (siteAi.packages || []).map((row) => ({
     primary: `${row.apex_hostname || 'apex'} #${row.id}`,
     secondary: `${row.status} / trial ${row.consecutive_successes ?? 0} / prod ${row.production_success_count ?? 0}`,
   }));
-  const handoffRows = (handoff.items || []).map((row) => ({
-    primary: `Handoff #${row.id}`,
-    secondary: `${row.challenge_kind} / ${row.status}`,
-  }));
-  renderList('operator-package-list', [...handoffRows, ...packageRows], 'No package or handoff items', (row) => [row.primary, row.secondary]);
+  renderList('operator-package-list', packageRows, 'No package items', (row) => [row.primary, row.secondary]);
 };
 
 const renderFrontierSummary = (payload) => {
   const eligible = payload.eligible_count ?? 0;
-  const blocked = payload.blocked_count ?? 0;
+  const failed = payload.failed_count ?? 0;
   const suppressed = payload.suppressed_count ?? 0;
   const total = payload.total_count ?? 0;
+  const sweep = payload.sweep || {};
   text('frontier-status', `${eligible} ready`);
-  setStatusClass('frontier-status', eligible > 0 ? 'ready' : blocked > 0 ? 'needs_review' : 'info');
-  const release = payload.next_eligible_at ? ` / next ${new Date(payload.next_eligible_at).toLocaleString()}` : '';
-  text('frontier-detail', `${total} total / ${blocked} blocked / ${suppressed} suppressed${release}`);
+  setStatusClass('frontier-status', eligible > 0 ? 'ready' : failed > 0 ? 'needs_review' : 'info');
+  const round = ` / sweep round ${sweep.round_number ?? 0}`;
+  text('frontier-detail', `${total} total / ${failed} failed / ${suppressed} suppressed${round}`);
 };
 
 const renderGeneratedScripts = (payload) => {
@@ -567,9 +567,9 @@ const boot = async () => {
     text('operator-frontier-status', 'Unavailable');
     setStatusClass('operator-frontier-status', 'error');
     renderList('operator-frontier-list', [], 'Frontier data unavailable', () => ['', '']);
-    text('operator-attempt-status', 'Unavailable');
-    setStatusClass('operator-attempt-status', 'error');
-    renderList('operator-attempt-list', [], 'Attempt data unavailable', () => ['', '']);
+    text('operator-sweep-status', 'Unavailable');
+    setStatusClass('operator-sweep-status', 'error');
+    renderList('operator-sweep-list', [], 'Sweep data unavailable', () => ['', '']);
     text('operator-package-status', 'Unavailable');
     setStatusClass('operator-package-status', 'error');
     renderList('operator-package-list', [], 'Package data unavailable', () => ['', '']);

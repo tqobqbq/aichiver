@@ -29,10 +29,9 @@ def test_architecture_describes_platform_kernel_and_script_packages() -> None:
     assert "template generation injects default capability_policy" in architecture
     assert "capability_policy must be allowed" in architecture
     assert "allowed generated-script transport" in architecture
-    assert "进程内 URL id 队列" in architecture
-    assert "runtime projection/keyset batches" in architecture
-    assert "`urls` 是唯一 frontier 持久化表" in architecture
-    assert "执行控制表" in architecture
+    assert "轮转扫描" in architecture
+    assert "完成水位" in architecture
+    assert "`get_urls`" in architecture
 
 
 def test_security_describes_trial_to_trusted_generated_packages() -> None:

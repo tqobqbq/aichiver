@@ -151,7 +151,6 @@ def test_status_summaries_reflect_landed_smoke_and_dashboard_surfaces() -> None:
         "docs/setup-local.md": ["WEBARCHIVER_LIVE_SMOKE=1", "Operator Dashboard"],
         "docs/requirements-and-framework.md": ["site-ai dry-run smoke", "Operator Dashboard"],
         "docs/rollout.md": ["Operator Dashboard 已集中展示"],
-        "docs/security.md": ["extension JS smoke 已落地"],
     }
     stale_phrases = [
         "capture → storage → replay → search 还缺本机端到端 smoke",

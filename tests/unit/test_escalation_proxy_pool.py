@@ -5,8 +5,12 @@ from datetime import UTC, datetime, timedelta
 from sqlalchemy import create_engine
 from sqlalchemy.orm import sessionmaker
 
-from webarchiver.capture.escalation.proxy_pool import ProxyPool
-from webarchiver.capture.escalation.proxy_pool import build_proxy_pool_status
+from webarchiver.capture.escalation.proxy_pool import (
+    ProxyPool,
+    build_proxy_pool_status,
+    clear_proxy_endpoint_cache,
+    proxy_endpoint_cache_info,
+)
 from webarchiver.capture.escalation.session import ApexSessionState
 from webarchiver.db.models import ProxyEndpoint
 from webarchiver.db.session import Base
@@ -136,5 +140,43 @@ def test_proxy_pool_status_reports_operational_state() -> None:
         assert enabled["dead_count"] == 1
         assert disabled["status"] == "disabled"
         assert disabled["reason"] == "proxy_pool_disabled"
+    finally:
+        db.close(); engine.dispose()
+
+
+def test_selection_uses_cached_candidates_within_ttl() -> None:
+    db, engine = _db()
+    try:
+        _seed(db, ("http://p1", 100))
+        pool = ProxyPool(db, _enabled_settings())
+        assert pool.select_for_apex(ApexSessionState(apex_domain_id=1)) is not None
+        info = proxy_endpoint_cache_info()
+        assert info["profile"] == "webarchiver-proxy-endpoint-cache-v1"
+        assert info["cached_entries"] == 1
+
+        # a brand-new endpoint is invisible until the TTL refresh...
+        _seed(db, ("http://p2", 999))
+        chosen = pool.select_for_apex(ApexSessionState(apex_domain_id=2))
+        assert chosen.proxy_url == "http://p1"
+
+        # ...but appears after the cache is cleared (TTL expiry equivalent)
+        clear_proxy_endpoint_cache()
+        rediscovered = pool.select_for_apex(ApexSessionState(apex_domain_id=3))
+        assert rediscovered.proxy_url == "http://p2"
+    finally:
+        db.close(); engine.dispose()
+
+
+def test_own_failure_cooldown_bypasses_cache_staleness() -> None:
+    """The pool's own mutations update cached candidates immediately."""
+    db, engine = _db()
+    try:
+        _seed(db, ("http://p1", 100))
+        pool = ProxyPool(db, _enabled_settings())
+        now = datetime(2026, 1, 1, tzinfo=UTC)
+        proxy = pool.select_for_apex(ApexSessionState(apex_domain_id=1), now=now)
+        pool.report_failure(proxy.id, now=now)
+        # same-process selection sees the cooldown without waiting out the TTL
+        assert pool.select_for_apex(ApexSessionState(apex_domain_id=2), now=now + timedelta(seconds=10)) is None
     finally:
         db.close(); engine.dispose()

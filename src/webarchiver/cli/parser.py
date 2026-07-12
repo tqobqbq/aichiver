@@ -122,8 +122,11 @@ def build_parser() -> argparse.ArgumentParser:
     frontier_loop_parser.add_argument(
         "--workers",
         type=int,
-        default=0,
-        help="Crawl with a thread pool of N workers (apex-serial + politeness); 0 = single-threaded loop",
+        default=None,
+        help=(
+            "Crawl with a thread pool of N workers (apex-serial + politeness); "
+            "0 = single-threaded loop (default: WEBARCHIVER_CRAWL_WORKERS)"
+        ),
     )
     frontier_loop_parser.add_argument(
         "--max-seconds",

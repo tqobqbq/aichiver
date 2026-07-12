@@ -7,7 +7,7 @@
 | 目标态 | 当前已落地 | 未落地 / 仍需验证 |
 |---|---|---|
 | 三主线共享同一平台内核，脚本或 route package 承载站点逻辑 | `application/`、`api/runtime*.py`、`site_ai/`、`route_packages/lifecycle.py` 已按边界拆分；capture/replay/search、frontier、run-topic 和 site-ai dry-run 均有本机 opt-in smoke | 真实浏览器扩展环境和第三方 live targets 仍需 operator 验证 |
-| 只保存归档证据和可审查事实，不恢复超配持久队列 | capture、artifact、replay URL key、urls 上的 frontier 状态列、topic state、route package governance 已是主要事实源；discovery pipeline 已输出 stepwise diagnostics | 更丰富的 operator 分析视图仍可继续补强 |
+| 只保存归档证据和可审查事实，不恢复超配持久队列 | capture、artifact、replay URL key、`get_urls` 的 frontier 事实列、topic state、route package governance 已是主要事实源；discovery pipeline 已输出 stepwise diagnostics | 更丰富的 operator 分析视图仍可继续补强 |
 | trial 包先隔离试跑，再审查晋升为 trusted | worker subprocess、trial schema、role isolation preflight、lifecycle 决策层已存在；外层 sandbox 选择器已 fail-closed，当前只支持 `none` | 更强 OS/container sandbox 仍是未来独立 runtime boundary，不是当前运行前提 |
 
 ## 三条主线
@@ -27,7 +27,7 @@ WebArchiver 维持两类明显不同的代码边界：
 
 ## 主线一：网页保存
 
-`ArchiveService.capture_url()` 通过脚本或 route package 抓取，保存 `urls`、`request_bodies`、`artifact_files`/`artifacts`、`get_captures`/`post_captures`；唯一、无歧义的 capture 回放面是 `render_capture(capture_kind, capture_id)`，`render_view(capture_id)` 仅作为旧 GET 脚本兼容入口。
+`ArchiveService.capture_url()` 通过脚本或 route package 抓取，保存 `get_urls`/`post_urls`、`request_bodies`、`artifact_files`/`artifacts`、`get_captures`/`post_captures`；唯一、无歧义的 capture 回放面是 `render_capture(capture_kind, capture_id)`，`render_view(capture_id)` 仅作为旧 GET 脚本兼容入口。
 
 - **能力策略**：生成脚本受 `capability_policy` 约束——template generation injects default capability_policy；运行时 capability_policy must be allowed，即仅 allowed generated-script transport（requests / playwright / post 基线）可用，越权传输被拒。
 - **保存证据**：capture 写入后产生 `capture_completed` 事件证据；用户已明确决定不提供 WARC/WACZ 导出，平台不暴露 `.warc`、`.wacz` 或 WACZ 完整性视图，只保留内部 capture manifest、dependency index、render/replay 与 payload reuse 证据。
@@ -38,15 +38,18 @@ WebArchiver 维持两类明显不同的代码边界：
 
 ## 主线二：主题 frontier 调度
 
-`FrontierRunner.run_next()` 消费进程内 URL id 队列；队列从 `urls` 和域名行的 runtime projection/keyset batches 补充，fast-feedback lane 里刚准入的 URL 优先。执行前会在当前 DB session 重新解析 URL id 并重算可执行性，然后原子提交 durable `inflight` claim，随后调用脚本执行，再把结果直接写回 `urls` 行（state、抓取摘要、content signature）。调度排序与等待仍是进程内计算，不再物化为独立执行控制表（域级 pacing/公平性属远期目标，当前无此代码）。
+`FrontierRunner.run_next()` 消费轮转扫描（sweep）调度器 `SweepFrontier`（`application/sweep_frontier.py`）：`get_urls` 是 frontier 持久化表，选取按 id 升序游标扫描补批（`id > scan_id`，轮次判据 `last_attempted_at IS NULL OR last_attempted_at < sweep_started_at`），不做优先级排序——topic_score 只在发现时的概率准入过滤入口。fast-feedback lane 里刚准入的 URL 优先出队（出队时按与补批相同的门槛重新校验）。执行结果不再逐条写回：完成事实（last_attempted_at、last_error_kind 等）进内存攒批缓冲，按条数/时间上限用 executemany 批量 UPDATE 刷库（postgres 上该会话 `synchronous_commit=off`）。没有 state 状态机、没有 claim 租约；互斥由进程内锁承担，运行契约是同一数据库同时只跑一个爬取进程。
 
 调度审计与学习的当前语义：
 
-- **运行队列**：`RuntimeFrontierQueue`（`application/frontier_runtime_queue.py`）是进程本地内存结构，只保存 URL id、keyset 游标、inflight id 和 fast lane；队列本身不跨进程复用，但每次网络执行前会在 `urls` 上以旧 state/attempt 时间做 CAS，原子提交 `state=inflight + last_attempted_at` durable claim。GET 与 replay-safe POST 的过期 claim 可恢复；unsafe POST 的过期未知结果转人工。网络期间不持有 claim transaction 或 claim row lock，执行读路径仍可能 autobegin 独立 transaction。
-- **状态边界**：`urls` 是唯一 frontier 持久化表——GET 身份四元组；POST identity 还包含 `request_body_id`、`request_retry_safe` 与精确 `idempotency_key`。表中同时保存 `state`（含 `inflight`、unsafe POST 终态 `post_completed`）、评分、content signature、suppression reason 和最新抓取摘要；`retry`/`revisit` 等派生状态由运行时投影重新计算。
-- **执行事实**：执行历史只有日志与 capture 行；成功 capture 会同步更新 URL 摘要，并为非 trial capture 写入 `replay_urlkey_capture_index`。
+- **轮转扫描与完成水位**：位置状态分两层——内存 `scan_id` 是扫描前沿，领先推进不持久化；持久化 cursor（`sweep_state` 单行 meta 表：cursor、sweep_started_at、round_number）是**完成水位**，仅当其之下所有已选取项的结果都已刷库时才推进，且与完成攒批在同一事务中更新。崩溃重启从水位重扫，已刷库的完成项被轮次判据自然过滤；语义 = 每轮对每 URL 至少尝试一次，重复上限一个攒批窗口。
+- **轮次屏障**：扫描到表尾不立即开新轮——先排空队列、等待全部在飞选取结束、最终刷库，才单事务写入 `cursor=0, sweep_started_at=now()` 翻转轮次（轮次快于 `sweep_min_round_interval_seconds` 时在边界空转，防小表紧循环重爬）。失败即完成：失败同样写 `last_attempted_at`（+error kind），本轮不重试，下轮自然再试。
+- **状态边界**：`get_urls` 只记事实，无 state 列——身份三元组（full_domain_id, scheme_code, path）唯一，加评分（score/topic_score/uncertainty）、content_signature、suppression_reason、seen/attempt/success 时间戳与最新抓取摘要（last_capture_id/last_http_status/last_error_kind/consecutive_failures）。`post_urls` 是端点注册表（身份多一列 request_content_type_code），无任何调度语义：POST 由站点脚本在 capture 会话中显式发起（fire-once，框架永不自动重试），请求体记录在 `post_captures.request_body_id` 上。
+- **并发与礼貌**：`CrawlPool`（`application/crawl_pool.py`）单进程线程池；同一 apex 同时至多一个在飞请求（保护 ApexSessionState 读-改-写），叠加 per-apex 最小间隔 + 抖动的内存 `next_allowed_at` 礼貌限速（串行 ≠ 限速，二者缺一不可）。选取留在协调线程，执行分发到 worker（各持独立 session）。
+- **执行事实**：执行历史只有日志与 capture 行；成功 capture 经攒批更新 URL 摘要，并为非 trial capture 写入 `replay_urlkey_capture_index`。发现链接经 `script_runtime/url_pool.py` 攒批后批量 `INSERT ... ON CONFLICT DO NOTHING` 入 `get_urls`。
+- **进程内缓存**：编码本 name↔id 双 dict 缓存提交后发布（`db/codebooks.py`，按 trial schema 分桶，rollback 不留幽灵 id）；apex 域名解析短 TTL 缓存（`candidate_discovery/frontier_gate.py`）；proxy endpoint 列表短 TTL 缓存（`capture/escalation/proxy_pool.py`）。只缓存普通值，绝不缓存 ORM 实例。
 - **在线学习**：每页至多一条 fast-feedback URL 进入进程内 pending cache；抓取回来确实是 HTML 时按页面主题分训练 FTRL，模型持久化为单个 WAFT 权重文件。
-- **观测边界**：后台维护只做进程内 runtime queue refill，不维护内部持久队列、AI 生成脚本调度扫描或内部告警状态机。
+- **观测边界**：后台维护只做进程内 sweep 状态探针快照（另有可选的 site-ai crawler artifact GC），不维护内部持久队列、AI 生成脚本调度扫描或内部告警状态机。
 
 ## 主线三：AI 站点爬虫生成
 

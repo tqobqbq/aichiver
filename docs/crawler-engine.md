@@ -16,7 +16,7 @@ The immediate priority is a clear execution boundary between:
 1. The main program receives a URL.
 2. 平台从 apex 行读取 `route_script_id`；专用包由包内 router 选脚本，没有专用选择时使用有效默认包 `site_packages/0/router.py → 0.py`。
 3. The script crawls and persists its own capture and artifact data through controlled helpers.
-4. The script may insert discovered URLs into the `urls` table.
+4. The script may insert discovered URLs into the `get_urls` table.
 5. The main program records trial state and gate information.
 6. Rendering later uses the kind-aware `render_capture(capture_kind, capture_id)` entrypoint.
 7. The frontier runner can later consume queued URLs and feed them back through the same routed execution path.
@@ -34,7 +34,7 @@ It is responsible for:
 - enforcing DDL gating
 - keeping auditability
 - exposing execution and render APIs
-- retaining scheduling state on the `urls` table
+- retaining scheduling facts on the `get_urls` table
 - consuming queued work through a frontier runner
 
 It is not responsible for:
@@ -57,7 +57,7 @@ Scripts may:
 - crawl with GET or POST
 - persist their captures and artifacts
 - discover new URLs
-- write discovered URL candidates to the `urls` table
+- write discovered URL candidates to the `get_urls` table
 - render the stored result later by `capture_id`
 
 ## Legacy explicit scripts
@@ -89,16 +89,22 @@ Use two tables:
 For apex hosts, `subdomain = NULL`.
 
 ### URLs
-Use a single `urls` table.
+GET and POST are split into two tables.
 
-A URL row is unique by:
+A `get_urls` row is unique by:
 - `full_domain_id`
 - `scheme_code`
-- `method_code`
 - `path`
-- `request_body_id`, `request_retry_safe`, and exact `idempotency_key` when applicable (POST)
 
-`path` includes query and excludes fragment.
+A `post_urls` row is an endpoint registry entry (endpoint dialect, no request
+body and no scheduling columns), unique by:
+- `full_domain_id`
+- `scheme_code`
+- `path`
+- `request_content_type_code`
+
+`path` includes query and excludes fragment. The HTTP method is carried by the
+table name; there is no `method_code` codebook.
 
 ## Capture and artifact model
 
@@ -111,19 +117,24 @@ A URL row is unique by:
 - one `post_capture` referencing the same `request_body`
 - one response `artifact`
 
-POST is non-replayable by default. The escalation ladder may automatically retry
-or change transport only when the request spec explicitly sets
-`retry_safe=True` or carries a validated `Idempotency-Key` header. The
-frontier persists that replay policy and the exact key as part of POST URL
-identity, so a recovered safe request sends the same key. Different keys (or a
-different explicit replay policy) produce different URL rows.
-
-An unsafe POST has one dispatched network attempt. Success becomes terminal
-`post_completed`; a blocked, failed, or stale unknown-outcome lease becomes
-`pending_human`. A safe POST may retry or recover an expired lease. HTTP
+POST is fire-once. A crawler script fires each POST explicitly during a GET
+capture session (paging, search forms); it is never queued, retried, or leased.
+The framework guarantees only that a single invocation is never auto-retried:
+after a transport exception the ladder raises instead of re-dispatching, and a
+challenge that would need a second request blocks with the first response
+preserved. Endpoint identity is `(full_domain_id, scheme_code, path,
+request_content_type_code)`; the exact request body lives on the
+`post_capture` (via `request_body_id`), not on `post_urls`, so the same endpoint
+called with different bodies produces several `post_captures` rows. HTTP
 redirects are never followed automatically for POST, including
 301/302/303/307/308; the 3xx response returns to the caller for an explicit,
 origin-aware decision. GET remains retry-safe and continues to follow redirects.
+
+Because the parent GET page is re-visited every sweep round, a script may re-fire
+the same POST endpoint each round; endpoint-level idempotency is a usage contract
+("POST only for read-semantic endpoints"), not a framework guarantee. A script
+that needs endpoint dedup should query existing `post_captures` itself
+(the `(request_body_id, url_id)` index is provided).
 
 ### Deduplication
 Artifacts are deduplicated by `(size, hash)`.
@@ -155,7 +166,8 @@ Gate rules:
 
 ## Queue model
 
-Scheduling state is carried directly on the `urls` table rather than in a separate frontier queue table. The `urls` table stores:
+Scheduling facts are carried directly on the `get_urls` table rather than in a
+separate frontier queue table. The `get_urls` table stores:
 
 - `last_attempted_at`
 - `last_success_at`
@@ -164,25 +176,34 @@ Scheduling state is carried directly on the `urls` table rather than in a separa
 - `last_error_kind`
 - `consecutive_failures`
 
-`FrontierRunner` projects candidate URLs from the `urls` table and domain rows (retry/revisit states are derived from the URL row's own fetch summary columns), applying path heuristics and runtime policy checks to determine eligibility. Executable URL ids are batched into a process-local queue; execution reloads the URL id in the current session before running.
+(plus admission scores `score`/`topic_score`/`uncertainty`,
+`content_signature`, `suppression_reason`, and `first_seen_at`/`last_seen_at`.)
 
-The authoritative (Chinese) statement of the lease/state semantics below is
+Scheduling is a rotating cursor sweep (`SweepFrontier`,
+`src/webarchiver/application/sweep_frontier.py`). Refill batches read
+`get_urls` in id order past the in-memory `scan_id` frontier, keeping only
+rows whose `last_attempted_at` is NULL or predates `sweep_started_at`; there
+is no priority ordering — `topic_score` gates admission at discovery time.
+Selected items are plain values popped by `FrontierRunner` (fast lane first,
+re-validated against the same gates).
+
+The authoritative (Chinese) statement of the sweep semantics below is
 `docs/g2-topic-frontier-loop.md`; this section restates it for script authors.
 
-Before network I/O, the runner uses compare-and-swap to change the selected URL
-to `state=inflight`, writes `last_attempted_at`, and commits the claim-write
-transaction. Fresh leases are excluded from candidate projection across
-processes. An expired GET or replay-safe POST lease is eligible again after
-`frontier_claim_ttl_seconds` (default 300 seconds); an expired unsafe POST is
-parked for manual review instead. Success, failure, human-parking, and
-trial-blocked paths all replace `inflight` with their terminal or retryable
-state. No claim transaction or claim row lock is held across the network, though
-execution may autobegin a separate read transaction and retain its connection.
-
-Lease expiry currently compares worker wall clocks, so multi-host deployments
-must maintain clock synchronization and set the TTL above expected skew. This
-cannot cause an unsafe POST replay because unsafe leases are never
-auto-recovered; safe POST recovery retains the same Idempotency-Key.
+There is no state machine and no claim lease. Mutual exclusion is
+process-local (run one crawl process per database); nothing is written before
+network I/O. Outcomes are buffered facts: success clears `last_error_kind` and
+stamps `last_success_at`, failure stamps `last_attempted_at` plus an error
+kind and increments `consecutive_failures` — failure is completion for the
+round, and the row is naturally due again next round. Buffered outcomes flush
+as batched `executemany` UPDATEs under count/time caps (with
+`synchronous_commit = off` on PostgreSQL), in the same transaction that
+advances the persisted completion-watermark cursor in the single-row
+`sweep_state` table. Restart rescans from the watermark; re-attempts after a
+crash are bounded by one flush window. A round only rolls over through a
+barrier (queue drained, no outstanding selection, outcomes flushed), and
+concurrency is a threadpool with per-apex serial dispatch plus a per-apex
+politeness interval (`application/crawl_pool.py`).
 
 This preserves room for future iterative formulas without forcing the formula into v1 immediately.
 

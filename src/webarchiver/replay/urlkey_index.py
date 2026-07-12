@@ -70,12 +70,24 @@ def upsert_replay_urlkey_capture_index(
     capture_kind: str,
     capture_id: int,
 ) -> ReplayUrlkeyCaptureIndex | None:
+    """Index one committed capture; the row rides its own commit.
+
+    Callers invoke this after the capture's own commit, from sessions that
+    close without committing (crawl workers, API dependencies) — without the
+    commit here the index row would be rolled back and silently lost.
+    """
+
     nested = db.begin_nested()
     try:
         row = _upsert_replay_urlkey_capture_index(db, capture_kind=capture_kind, capture_id=capture_id)
         nested.commit()
     except SQLAlchemyError:
         nested.rollback()
+        return None
+    try:
+        db.commit()
+    except SQLAlchemyError:
+        db.rollback()
         return None
     return row
 

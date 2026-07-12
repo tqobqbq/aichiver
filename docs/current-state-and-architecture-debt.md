@@ -168,41 +168,42 @@
 - 根级 orchestration facade 已删除；旧 Python import alias 不再作为兼容目标。
 - 当前 API 现实以 `src/webarchiver/api/app.py` 为准。
 
-## 6. Frontier 执行状态已收敛到 urls 单表 + 进程内队列
+## 6. Frontier 执行已收敛到 get_urls + 轮转扫描 + 线程池
 
 ### 目标结构
 
-Frontier 调度运行时从 `urls` 和 domain rows 投影候选 URL，并把可执行 URL id 放进进程内队列（fast-feedback lane 优先）。短期选择、等待、公平性和 worker 协调不落盘；执行结果直接写回 `urls` 行（state、抓取摘要、content signature），执行历史只有 capture 行和日志。
+Frontier 调度按发现序轮转扫描 `get_urls`(sweep):补批查询在 `id > scan_id` 读到期行(`last_attempted_at` 为 NULL 或早于本轮 `sweep_started_at`),把可执行项(fast-feedback lane 优先)放进进程内队列。互斥不落盘,由"单爬取进程 + 进程内锁"承担,没有 `state` 状态机、没有 claim 租约。执行结果作为事实攒批回写 `get_urls` 行(`last_attempted_at`/`last_error_kind`/抓取摘要/content signature),并与持久化 `cursor`(连续完成水位)在同一事务推进;执行历史只有 capture 行和日志。轮次切换有屏障:排空队列 + 刷库后才翻转 `sweep_started_at` 开新轮。
 
 ### 当前实现
 
-- `FrontierRunner` 用 keyset projection 补进程内 URL id 堆；`run_next()` 先消费 fast lane、再弹堆顶，重新解析当前 session 的 item 并复查可执行性
-- `topic_frontier_states` 与 `frontier_attempts` 表已删除；urls 增加 state/score/topic_score/uncertainty/content_signature/suppression_reason 列
-- `TopicLearningService` / active-learning / review 全部直接读 urls 列与 topic labels
-- robots/sitemaps/rate_limits 模块已删除（零调用方的虚构礼貌层）；安全边界由 URL 硬门与 apex 状态门承担
-- 在线学习:每页至多 1 条 fast-feedback URL 的特征短暂驻留进程内 pending cache，抓回 HTML 后按页面主题分训练 FTRL，权重持久化为单个 WAFT 文件
-- `application/frontier_records.py`、frontier attempt cold-export / hot-row-delete / full-fidelity restore 的 public API 与相应 background maintenance ticks 已删除；旧 fake-row 形状不再保留
-- frontier 观测只保留当前投影、分页投影、进程内 runtime queue 状态和 run-next 即时证据；学习证据从 urls 列、topic labels 与 scorer-version metadata 读取，内部持久执行控制面和 standalone learning-event 表不保留
-- Wayback-like 主线保留 capture list/execute/get/manifest/dependency-index/render 和 payload reuse candidate；用户已明确不要 WARC/WACZ 导出，因此不提供 export.warc、export.wacz 或 WACZ integrity route
-- 历史超配控制面已成批删除且不应回流：preservation event log、search/AI notification lifecycle、站点级 AI crawler registry / payload store / LSH 相似度 / selector patch 控制面、schedule worker / planner / recorder、AI billing reconciliation、benchmark dataset 表族（`generated_script_benchmark_datasets` 等）。已删除表名只作为 schema/test 词汇出现，runtime 不返回其兼容契约；AI 生成后的持久事实只使用 script registration、script trials、captures、route packages 和 artifacts
-- selector drift 的真实修复闭环走 production_review：包累计 10 次成功试跑触发 finalize 审查（`PRODUCTION_FINALIZE_THRESHOLD`），决策为 continue / freeze_and_rewrite / request_human_review / update_notes，由此驱动冻结重写；不会维护站点 crawler 侧 standalone selector patch 控制面
-- AI crawler 评估保留 inline `benchmark_cases`，用于字段级 expected values 和 useful-content quality；生成入口（CLI agent loop）把生成与评估证据作为即时结果返回，不再有 run service、run route、run dataclass 或 fake persistence
+- `SweepFrontier`(`application/sweep_frontier.py`)维护内存 `scan_id` 前沿与单行 `sweep_state`(`cursor` 完成水位 + `sweep_started_at` + `round_number`);`FrontierRunner.run_next()` 先消费 fast lane(`_fast_lane_item` 对同一 `get_urls` 行与 apex 状态门重新校验),再弹 sweep 下一项
+- `urls` 单表已拆为 `get_urls` / `post_urls`(`db/model_frontier.py`);`get_urls` 带 score/topic_score/uncertainty/content_signature/suppression_reason 与 attempt/success 时间戳,无 state 列、无 claim 列;所有 id 列为 BIGINT
+- 并发是单进程 + 线程池(`application/crawl_pool.py`):选取在协调线程串行进行,执行 fan-out 到 worker(各持独立 Session);同一 apex 至多一个在飞请求 + per-apex 最小间隔(`ApexThrottle`)同时生效;完成结果攒批回写
+- `topic_frontier_states` / `frontier_attempts` / `topic_scorer_versions` 表与 `TopicLearningService`、`topic_scorer_training.py`、`frontier_projection_service.py`、`frontier_revisit_policy.py`、`RuntimeFrontierQueue` 均已删除;topic review / active-learning 直接读 `get_urls` 列与 topic labels(`application/topic_review.py`、`topic_active_learning.py`)
+- scorer 版本机制删除:规则打分权重/阈值回归代码常量,FTRL 权重持久化为单个 WAFT 文件,没有 scorer-version 元数据表或盖章查询;`/api/topic-review/scorer-versions*` 路由已下线
+- POST fire-once:`retry_safe`/`idempotency_key`/`pending_human` 状态、`claim_url`、`park_expired_unsafe_post_claims`、人工兜底 dashboard/API 与 `request_method_codes` 码表均已删除
+- robots/sitemaps/rate_limits 模块已删除(零调用方的虚构礼貌层);真实礼貌层由 `crawl_pool` 的 per-apex 最小间隔重建,安全边界由 URL 硬门与 apex 状态门承担
+- 在线学习:每页至多 1 条 fast-feedback URL 的特征短暂驻留进程内 pending cache,抓回 HTML 后按页面主题分训练 FTRL,权重持久化为单个 WAFT 文件
+- Wayback-like 主线保留 capture list/execute/get/manifest/dependency-index/render 和 payload reuse candidate;用户已明确不要 WARC/WACZ 导出,因此不提供 export.warc、export.wacz 或 WACZ integrity route
+- 历史超配控制面已成批删除且不应回流:preservation event log、search/AI notification lifecycle、站点级 AI crawler registry / payload store / LSH 相似度 / selector patch 控制面、schedule worker / planner / recorder、AI billing reconciliation、benchmark dataset 表族(`generated_script_benchmark_datasets` 等)。已删除表名只作为 schema/test 词汇出现,runtime 不返回其兼容契约;AI 生成后的持久事实只使用 script registration、script trials、captures、route packages 和 artifacts
+- selector drift 的真实修复闭环走 production_review:包累计 10 次成功试跑触发 finalize 审查(`PRODUCTION_FINALIZE_THRESHOLD`),决策为 continue / freeze_and_rewrite / request_human_review / update_notes,由此驱动冻结重写;不会维护站点 crawler 侧 standalone selector patch 控制面
+- AI crawler 评估保留 inline `benchmark_cases`,用于字段级 expected values 和 useful-content quality;生成入口(CLI agent loop)把生成与评估证据作为即时结果返回,不再有 run service、run route、run dataclass 或 fake persistence
 - 当前 artifact storage 运行面保留 `audit_artifact_storage()`、`cleanup_orphan_artifacts()` 和 `repair_missing_artifact_storage_references()`
-- 用户已明确要求不追求旧数据兼容，过往数据可以删除；`webarchiver.db.models` 不再 re-export 已删除表旧类名，`webarchiver.db.compat` 等兼容模块已删除
+- 用户已明确要求不追求旧数据兼容,过往数据可以删除;`webarchiver.db.models` 不再 re-export 已删除表旧类名,`webarchiver.db.compat` 等兼容模块已删除
 
 ### 偏差说明
 
-旧表名不应继续出现在当前 code、tests 或 active docs 中；runtime source 不应返回已删除 schema 的兼容契约。
+旧表名(`urls`/`topic_frontier_states`/`frontier_attempts`/`topic_scorer_versions`/`request_method_codes`)与旧调度概念(state 状态机、claim 租约、runtime projection、runtime-frontier-queue 投影)不应继续出现在当前 code、tests 或 active docs 中;runtime source 不应返回已删除 schema 的兼容契约。
 
 ### 对后续实现的影响
 
-- 新运行证据不要写回临时协调表；run-next 的选择证据是即时响应数据,持久事实是更新后的 urls 行与 capture 行
-- 新迁移不要重新创建 frontier 执行控制表
+- 新运行证据不要写回临时协调表;run-next 的选择证据是即时响应数据,持久事实是更新后的 `get_urls` 行与 capture 行,以及 `sweep_state` 水位
+- 新迁移不要重新创建 frontier 执行控制表,也不要重新引入 url state / claim 列
 - capacity plan / distribution plan 文档不要把 transient coordination 当成 durable hot table
 - 后续清理必须避免新增已删除 schema 的 runtime response
 
 ### 建议收敛顺序
 
-1. 新代码只使用进程内 runtime queue 和 runtime projection；选择/执行证据是即时响应数据与 capture 行，不新增审计表
-2. 把旧执行控制面测试迁到当前投影和 route surface
+1. 新代码只使用进程内 sweep 队列 + fast lane;选择/执行证据是即时响应数据与 capture 行,不新增审计表
+2. 把旧执行控制面测试迁到当前 sweep 与 route surface
 3. 继续保持 frontier 公共面小而直接

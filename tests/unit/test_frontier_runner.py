@@ -68,7 +68,11 @@ def _capture_result(db, url_row: GetUrl, *, result: dict | None = None) -> Scrip
 
 
 def _runner(execute) -> FrontierRunner:
-    return FrontierRunner(script_execution=SimpleNamespace(execute_url=execute), flush_every=1)
+    return FrontierRunner(
+        script_execution=SimpleNamespace(execute_url=execute),
+        flush_every=1,
+        min_round_interval_seconds=0.0,  # tests cross round boundaries at will
+    )
 
 
 def test_run_next_captures_and_stamps_success(db) -> None:
@@ -84,6 +88,21 @@ def test_run_next_captures_and_stamps_success(db) -> None:
     assert row.last_success_at is not None
     assert row.last_capture_id is not None
     assert row.last_error_kind is None
+
+
+def test_content_signature_comes_from_the_script_result(db) -> None:
+    """content_hash lives at the script result's top level, below the payload wrapper."""
+    (row,) = _seed(db)
+    runner = _runner(
+        lambda session, *, url, url_id: _capture_result(
+            db, row, result={"status": "ok", "content_hash": "hash-of-body"}
+        )
+    )
+
+    runner.run_next(db)
+
+    db.refresh(row)
+    assert row.content_signature == "hash-of-body"
 
 
 def test_run_next_returns_none_at_round_boundary_when_frontier_is_empty(db) -> None:
@@ -155,9 +174,11 @@ def test_trial_captured_result_counts_as_success(db) -> None:
 
 def test_challenge_blocked_capture_is_recorded_as_failure(db) -> None:
     (row,) = _seed(db)
+    # The nested shape is the real producer contract (baseline_script_base
+    # copies orchestrator metadata to result["escalation"]).
     runner = _runner(
         lambda session, *, url, url_id: _capture_result(
-            db, row, result={"escalation_outcome": "challenge"}
+            db, row, result={"escalation": {"outcome": "challenge", "tier": "requests"}}
         )
     )
 
@@ -210,3 +231,37 @@ def test_runtime_queue_status_and_clear(db) -> None:
     FAST_LANE.push(123)
     runner.clear_runtime_frontier_queue()
     assert FAST_LANE.pop() is None
+
+
+def test_replay_urlkey_index_row_survives_a_session_close_without_commit(db) -> None:
+    """Crawl sessions close without committing; the index upsert must ride
+    its own commit or the row is rolled back and replay lookup goes blind."""
+    from datetime import UTC, datetime
+
+    from webarchiver.db.models import ReplayUrlkeyCaptureIndex
+
+    (row,) = _seed(db)
+
+    def execute(session, *, url, url_id):
+        capture = GetCapture(
+            url_id=url_id,
+            script_id=0,
+            artifact_id=0,
+            http_status=200,
+            final_url=row.original_url,
+            finished_at=datetime.now(UTC),
+        )
+        db.add(capture)
+        db.flush()
+        return ScriptExecutionResult(
+            script_path="scripts/route/0/0.py",
+            script_id=0,
+            capture_id=capture.id,
+            capture_kind="get",
+            result={"status": "ok"},
+        )
+
+    _runner(execute).run_next(db)
+    db.rollback()  # simulate the caller closing the session without commit
+
+    assert db.query(ReplayUrlkeyCaptureIndex).count() == 1

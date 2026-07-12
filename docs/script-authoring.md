@@ -99,7 +99,7 @@ When generated-script samples include stored HTML or text, the platform adds det
 - trial recording（`record_trial`）
 - DDL gate 状态（`can_enable_real_ddl`）
 - trial summary（`trial_summary`）
-- codebook 访问（`scheme_code`、`method_code`、`content_type_code`）
+- codebook 访问（`scheme_code`、`content_type_code`）
 - domain / URL upsert（`get_or_create_apex_domain`、`get_or_create_full_domain`、`get_or_create_url`）
 - URL 发现写入（`ingest_discovered_url`）
 - artifact 持久化（`store_artifact`）
@@ -150,9 +150,9 @@ Reviewed and promoted packages 会走正常 trusted execution path，而不再�
 
 ### SiteScript 默认抓取与反爬 hook
 
-AI / route package 里的编号脚本默认继承 `scripts.system.site_script_base.SiteScript`。这个基类统一承载站点脚本的默认抓取能力：`fetch()` 走平台 `CaptureOrchestrator`，先 requests，再按检测结果进入 browser、Cloudflare/captcha 外部 solver、login、proxy 或 human handoff。站点脚本不应直接写死 2captcha、Capsolver、FlareSolverr 或 Playwright 调用；需要定制时优先覆盖 provider seam——`capture_settings()`、`capture_orchestrator()`、`capture_providers()`、`capture_postprocessors()`（`scripts/system/site_script_base.py`），而不是复制整条升级链路。solver/浏览器/登录逻辑一律在升级链路内部的 provider 接口后面（`capture/escalation/`），SiteScript 不暴露 per-solver 覆写 hook。
+AI / route package 里的编号脚本默认继承 `scripts.system.site_script_base.SiteScript`。这个基类统一承载站点脚本的默认抓取能力：`fetch()` 走平台 `CaptureOrchestrator`，先 requests，再按检测结果进入 browser、Cloudflare/captcha 外部 solver、login 或 proxy tier；升级链路无法通过时以 `blocked` 结果收尾（没有人工 handoff tier）。站点脚本不应直接写死 2captcha、Capsolver、FlareSolverr 或 Playwright 调用；需要定制时优先覆盖 provider seam——`capture_settings()`、`capture_orchestrator()`、`capture_providers()`、`capture_postprocessors()`（`scripts/system/site_script_base.py`），而不是复制整条升级链路。solver/浏览器/登录逻辑一律在升级链路内部的 provider 接口后面（`capture/escalation/`），SiteScript 不暴露 per-solver 覆写 hook。
 
-Cloudflare、captcha、login、browser-needed 的检测与求解都发生在 orchestrator 内部（`capture/escalation/detect.py`、`adapters.py`）；普通抓取一律调用 `fetch()`，orchestrator 会同时维护 apex cookies、proxy state 与 human handoff，并把实际使用的代理写进 capture 行（`proxy_endpoint_id`，NULL=无代理）。
+Cloudflare、captcha、login、browser-needed 的检测与求解都发生在 orchestrator 内部（`capture/escalation/detect.py`、`adapters.py`）；普通抓取一律调用 `fetch()`，orchestrator 会同时维护 apex cookies 与 proxy state，并把实际使用的代理写进 capture 行（`proxy_endpoint_id`，NULL=无代理）。GET 可重放，链路可轮换代理/登录/求解/升级浏览器；POST 是 fire-once，只发一次、不自动重放，挑战会以第一响应收尾停在 `blocked`。
 
 ## 脚本模板
 
@@ -197,7 +197,7 @@ artifact 复用键为 `(size, hash)`。
 - `href`
 - `src`
 
-当作发现到的新 URL，并通过 `ScriptContext.ingest_discovered_url()` 写入 `urls` 表。
+当作发现到的新 URL，并通过 `ScriptContext.ingest_discovered_url()` 写入 `get_urls` 表。
 
 ## AI 生成脚本建议
 

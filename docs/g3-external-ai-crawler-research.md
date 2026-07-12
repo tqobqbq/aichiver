@@ -472,7 +472,7 @@ diff `<lastmod>`（及 Atom `atom:updated`/`atom:id`）对比上次状态；只�
 | recrawl policy 状态机 | **缺口** | 无 recrawl 触发/状态机；建议按 E.2 信号级联实现，且复用主线二 frontier |
 | 自动 selector 晋升/relocation | **缺口（有意保守）** | 漂移只产证据 + 喂修复，不自动改 active；符合“AI 修复须重进 trial 治理”的纪律 |
 
-**据此修订“近期下一步”**（2026-07 注：第 1–3 条引用的 GeneratedSpecV1/selector_artifacts 结构已删除，作废；第 4 条 recrawl 信号级联**保留为明确远期目标**——利用 WebSub/IndexNow/sitemap lastmod 等站方信号驱动重抓，作为主线二 frontier 的候选来源，当前只有 `frontier_revisit_policy.py` 启发式）：
+**据此修订“近期下一步”**（2026-07 注：第 1–3 条引用的 GeneratedSpecV1/selector_artifacts 结构已删除，作废；第 4 条 recrawl 信号级联**保留为明确远期目标**——利用 WebSub/IndexNow/sitemap lastmod 等站方信号驱动重抓，作为主线二 frontier 的候选来源，当前重访由 sweep 轮次语义承担——每轮对每条 `get_urls` 至少尝试一次，无信号驱动的定向重抓，`frontier_revisit_policy.py` 已删除，见 `docs/2026-07-10-get-post-split-and-sweep-frontier-design.md` §4）：
 
 1. 把 `content_view` 落成确定性 stage（C.1）：对样本/试跑 capture 跑 Resiliparse 主内容 + `isProbablyReaderable()`，把
    `useful_content_ratio` / `template_noise_ratio` 作为真实计算值喂给已有的 `benchmark_quality` 评分，而不只当修复文本。

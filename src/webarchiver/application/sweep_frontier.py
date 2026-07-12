@@ -25,10 +25,11 @@ lock, not in row leases.
 
 from __future__ import annotations
 
+import time
 from dataclasses import dataclass
 from datetime import UTC, datetime
 
-from sqlalchemy import bindparam, func, update
+from sqlalchemy import bindparam, func, text, update
 from sqlalchemy.orm import Session
 from threading import RLock
 
@@ -94,17 +95,32 @@ _FAILURE_UPDATE = (
 
 
 class SweepFrontier:
-    def __init__(self, *, batch_size: int = 100, flush_every: int = 50) -> None:
+    def __init__(
+        self,
+        *,
+        batch_size: int = 100,
+        flush_every: int = 50,
+        flush_interval_seconds: float = 15.0,
+        min_round_interval_seconds: float = 0.0,
+    ) -> None:
         if isinstance(batch_size, bool) or batch_size < 1:
             raise ValueError("batch_size must be >= 1")
         if isinstance(flush_every, bool) or flush_every < 1:
             raise ValueError("flush_every must be >= 1")
+        if flush_interval_seconds <= 0:
+            raise ValueError("flush_interval_seconds must be > 0")
+        if min_round_interval_seconds < 0:
+            raise ValueError("min_round_interval_seconds must be >= 0")
         self.batch_size = batch_size
         self.flush_every = flush_every
+        self.flush_interval_seconds = float(flush_interval_seconds)
+        self.min_round_interval_seconds = float(min_round_interval_seconds)
         self._lock = RLock()
         self._queue: list[SweepItem] = []
         self._selected: set[int] = set()
         self._outcomes: list[SweepOutcome] = []
+        self._oldest_outcome_at: float | None = None
+        self._round_started_monotonic = 0.0
         self._scan_id = 0
         self._watermark = 0
         self._round_number = 1
@@ -127,28 +143,51 @@ class SweepFrontier:
             if not self._queue:
                 self._refill(db)
             if not self._queue:
-                if not self._selected:
+                if not self._selected and self._round_interval_elapsed():
                     self._rollover(db)
                 return None
             item = self._queue.pop(0)
             self._selected.add(item.url_id)
             return item
 
+    def _round_interval_elapsed(self) -> bool:
+        """A round faster than the minimum interval idles at the boundary
+        instead of rolling over — keeps tiny tables from re-crawling in a
+        tight loop (§4 knob; per-apex politeness still bounds request rate)."""
+
+        if not self.min_round_interval_seconds:
+            return True
+        return time.monotonic() - self._round_started_monotonic >= self.min_round_interval_seconds
+
     def record_outcome(self, db: Session, outcome: SweepOutcome) -> None:
-        """Buffer a completed attempt; flush when the buffer fills."""
+        """Buffer a completed attempt; flush on the count or age cap."""
 
         with self._lock:
             self._selected.discard(outcome.url_id)
             self._outcomes.append(outcome)
-            if len(self._outcomes) >= self.flush_every:
+            if self._oldest_outcome_at is None:
+                self._oldest_outcome_at = time.monotonic()
+            if (
+                len(self._outcomes) >= self.flush_every
+                or time.monotonic() - self._oldest_outcome_at >= self.flush_interval_seconds
+            ):
                 self.flush(db)
 
     def flush(self, db: Session) -> int:
-        """Write buffered outcomes and advance the watermark in one commit."""
+        """Write buffered outcomes and advance the watermark in one commit.
+
+        The commit is fact recording, not coordination: on PostgreSQL it can
+        skip the WAL-fsync wait (``SET LOCAL synchronous_commit = off``). A
+        crash loses at most the last flush window, and because the watermark
+        moves in this same transaction the loss stays consistent — restart
+        simply re-attempts those URLs.
+        """
 
         with self._lock:
             if not self._outcomes:
                 return 0
+            if db.get_bind().dialect.name == "postgresql":
+                db.execute(text("SET LOCAL synchronous_commit = off"))
             successes = []
             failures = []
             for outcome in self._outcomes:
@@ -178,16 +217,26 @@ class SweepFrontier:
             if failures:
                 db.execute(_FAILURE_UPDATE, failures)
             db.expire_all()  # rows were updated below the ORM: drop stale identity-map state
-            flushed = len(self._outcomes)
-            self._outcomes.clear()
             # Watermark = highest id with nothing unsettled at or below it.
             # Unsettled = still queued locally or selected-but-unrecorded;
             # the scan frontier itself is settled once both are empty.
             pending_ids = [item.url_id for item in self._queue]
             pending_ids.extend(self._selected)
-            self._watermark = min(pending_ids) - 1 if pending_ids else self._scan_id
-            self._persist_state(db)
-            db.commit()
+            watermark = min(pending_ids) - 1 if pending_ids else self._scan_id
+            self._persist_state(db, cursor=watermark)
+            try:
+                db.commit()
+            except Exception:
+                # Memory moves only after the commit: on failure the outcomes
+                # stay buffered (the batch re-runs verbatim on the next flush)
+                # and the in-memory watermark stays honest. Roll back so the
+                # session is immediately reusable for that retry.
+                db.rollback()
+                raise
+            flushed = len(self._outcomes)
+            self._outcomes.clear()
+            self._oldest_outcome_at = None
+            self._watermark = watermark
             return flushed
 
     def status(self) -> dict[str, object]:
@@ -206,6 +255,8 @@ class SweepFrontier:
                 "unflushed_outcomes": len(self._outcomes),
                 "batch_size": self.batch_size,
                 "flush_every": self.flush_every,
+                "flush_interval_seconds": self.flush_interval_seconds,
+                "min_round_interval_seconds": self.min_round_interval_seconds,
             }
 
     def clear(self) -> None:
@@ -215,6 +266,7 @@ class SweepFrontier:
             self._queue.clear()
             self._selected.clear()
             self._outcomes.clear()
+            self._oldest_outcome_at = None
             self._scan_id = 0
             self._watermark = 0
             self._round_number = 1
@@ -235,6 +287,7 @@ class SweepFrontier:
         self._scan_id = state.cursor
         self._round_number = state.round_number
         self._sweep_started_at = _as_utc(state.sweep_started_at) or datetime.now(UTC)
+        self._round_started_monotonic = time.monotonic()
         self._loaded = True
 
     def _refill(self, db: Session) -> None:
@@ -273,17 +326,18 @@ class SweepFrontier:
         self.flush(db)
         self._round_number += 1
         self._sweep_started_at = datetime.now(UTC)
+        self._round_started_monotonic = time.monotonic()
         self._scan_id = 0
         self._watermark = 0
-        self._persist_state(db)
+        self._persist_state(db, cursor=0)
         db.commit()
 
-    def _persist_state(self, db: Session) -> None:
+    def _persist_state(self, db: Session, *, cursor: int) -> None:
         state = db.get(SweepState, 1)
         if state is None:
             state = SweepState(id=1)
             db.add(state)
-        state.cursor = self._watermark
+        state.cursor = cursor
         state.sweep_started_at = self._sweep_started_at
         state.round_number = self._round_number
 

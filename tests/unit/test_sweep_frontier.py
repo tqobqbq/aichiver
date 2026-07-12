@@ -225,3 +225,46 @@ def test_constructor_rejects_non_positive_tuning() -> None:
         SweepFrontier(batch_size=0)
     with pytest.raises(ValueError):
         SweepFrontier(flush_every=0)
+    with pytest.raises(ValueError):
+        SweepFrontier(flush_interval_seconds=0)
+
+
+def test_outcome_age_triggers_flush_before_count_cap(db, monkeypatch) -> None:
+    """Design §7: 攒批 flush 由条数/时间双上限触发."""
+    rows = _seed_urls(db, 2)
+    sweep = SweepFrontier(batch_size=10, flush_every=100, flush_interval_seconds=15.0)
+    clock = {"now": 1000.0}
+    monkeypatch.setattr("webarchiver.application.sweep_frontier.time.monotonic", lambda: clock["now"])
+
+    first = sweep.next_url(db)
+    sweep.record_outcome(db, SweepOutcome(url_id=first.url_id, attempted_at=datetime.now(UTC)))
+    assert sweep.status()["unflushed_outcomes"] == 1  # count cap far away, age young
+
+    clock["now"] += 20.0
+    second = sweep.next_url(db)
+    sweep.record_outcome(db, SweepOutcome(url_id=second.url_id, attempted_at=datetime.now(UTC)))
+    assert sweep.status()["unflushed_outcomes"] == 0  # age cap flushed both
+    assert db.get(GetUrl, rows[0].id).last_attempted_at is not None
+
+
+def test_failed_flush_commit_keeps_outcomes_buffered_and_watermark_honest(db, monkeypatch) -> None:
+    """A dropped commit must not lose the batch or advance the watermark:
+    the outcomes re-run verbatim on the next flush."""
+    rows = _seed_urls(db, 1)
+    sweep = SweepFrontier(batch_size=10, flush_every=100)
+    item = sweep.next_url(db)
+    sweep.record_outcome(db, SweepOutcome(url_id=item.url_id, attempted_at=datetime.now(UTC)))
+    watermark_before = sweep.status()["watermark"]
+
+    original_commit = db.commit
+    monkeypatch.setattr(db, "commit", lambda: (_ for _ in ()).throw(RuntimeError("connection lost")))
+    with pytest.raises(RuntimeError):
+        sweep.flush(db)
+
+    assert sweep.status()["unflushed_outcomes"] == 1
+    assert sweep.status()["watermark"] == watermark_before
+
+    monkeypatch.setattr(db, "commit", original_commit)
+    assert sweep.flush(db) == 1
+    assert db.get(GetUrl, rows[0].id).last_attempted_at is not None
+    assert db.get(SweepState, 1).cursor == rows[0].id

@@ -104,6 +104,7 @@ def test_archive_service_capture_url_with_script_can_include_readability_signal(
         begin_nested=lambda: _NestedTx(),
         add=lambda row: None,
         flush=lambda: None,
+        commit=lambda: None,  # the index upsert rides its own commit
     )
     script_execution = MagicMock()
     script_execution.execute_with_script.return_value = SimpleNamespace(

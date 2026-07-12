@@ -42,8 +42,6 @@ _ALLOWED_ERROR_KINDS = {
 }
 
 _ALLOWED_NEXT_ACTIONS = {
-    "claim_handoff",
-    "configure_handoff",
     "fix_request",
     "inspect_logs",
     "no_action",
