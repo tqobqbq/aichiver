@@ -32,6 +32,7 @@ class UrlFilterPolicy:
     page_admit_safety_limit: int
     asset_cost_penalty: int
     fast_feedback_probability: float
+    fast_feedback_uncertainty_weighting: bool
     max_pending_training_features: int
     pending_training_per_domain: int
     pending_training_ttl_seconds: int
@@ -71,6 +72,7 @@ def policy_from_json(payload: dict[str, Any]) -> UrlFilterPolicy:
         page_admit_safety_limit=_positive_int(payload, "page_admit_safety_limit", 300),
         asset_cost_penalty=_nonnegative_int(payload, "asset_cost_penalty", 10),
         fast_feedback_probability=_probability(payload, "fast_feedback_probability", 0.9),
+        fast_feedback_uncertainty_weighting=_bool(payload, "fast_feedback_uncertainty_weighting", False),
         max_pending_training_features=_positive_int(payload, "max_pending_training_features", 1024),
         pending_training_per_domain=_positive_int(payload, "pending_training_per_domain", 16),
         pending_training_ttl_seconds=_positive_int(payload, "pending_training_ttl_seconds", 300),
@@ -80,6 +82,11 @@ def policy_from_json(payload: dict[str, Any]) -> UrlFilterPolicy:
 def _str(payload: dict[str, Any], key: str, fallback: str) -> str:
     value = payload.get(key)
     return value.strip() if isinstance(value, str) and value.strip() else fallback
+
+
+def _bool(payload: dict[str, Any], key: str, fallback: bool) -> bool:
+    value = payload.get(key)
+    return value if isinstance(value, bool) else fallback
 
 
 def _str_list(payload: dict[str, Any], key: str, fallback: list[str] | None = None) -> list[str]:

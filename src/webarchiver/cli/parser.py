@@ -150,6 +150,22 @@ def build_parser() -> argparse.ArgumentParser:
         "topic-summary",
         help="Print frontier topology and topic score distribution for the active topic profile",
     )
+    mine_terms_parser = subparsers.add_parser(
+        "mine-topic-terms-content",
+        help="Offline: mine contrastive topic-term candidates from captured page text into the review queue",
+    )
+    mine_terms_parser.add_argument(
+        "--per-corpus-limit",
+        type=int,
+        default=2000,
+        help="Max pages sampled per corpus (positive/background) per run (default 2000)",
+    )
+    mine_terms_parser.add_argument(
+        "--top-k",
+        type=int,
+        default=100,
+        help="Max new candidate terms to propose this run (default 100)",
+    )
     run_topic_parser = subparsers.add_parser(
         "run-topic",
         help="Integrated entrypoint: seed-topic + frontier-loop + auto generate-extractor for top apex domains",

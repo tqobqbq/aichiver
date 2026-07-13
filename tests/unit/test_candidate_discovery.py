@@ -332,10 +332,14 @@ def test_diagnostics_show_admission_stage() -> None:
 # --- fast feedback -------------------------------------------------------------
 
 
-def _admitted(url: str, url_id: int, priority: int) -> UrlCandidate:
+def _admitted(url: str, url_id: int, priority: int, uncertainty: int = 100) -> UrlCandidate:
     candidate = _candidate(url)
     candidate.url_id = url_id
-    candidate.score = CandidateScore(priority_score=priority, feature_vector=(1, 2, 3))
+    candidate.score = CandidateScore(
+        priority_score=priority,
+        uncertainty_score=uncertainty,
+        feature_vector=(1, 2, 3),
+    )
     return candidate
 
 
@@ -351,6 +355,34 @@ def test_choose_fast_feedback_respects_probability_gate() -> None:
     policy = _policy(fast_feedback_probability=0.5)
     candidate = _admitted("https://example.com/x", 1, 50)
     assert choose_fast_feedback([candidate], policy=policy, rng=_FixedRandom(0.9)) is None
+
+
+def test_uncertainty_weighting_defaults_off_and_ignores_uncertainty() -> None:
+    policy = _policy(fast_feedback_probability=1.0)
+    assert policy.fast_feedback_uncertainty_weighting is False
+    from webarchiver.candidate_discovery.fast_feedback import fast_feedback_weight
+
+    # off: weight is priority only, uncertainty makes no difference
+    assert fast_feedback_weight(_admitted("u", 1, 40, uncertainty=0), policy=policy) == 40.0
+    assert fast_feedback_weight(_admitted("u", 1, 40, uncertainty=100), policy=policy) == 40.0
+
+
+def test_uncertainty_weighting_on_biases_toward_uncertain_candidates() -> None:
+    from webarchiver.candidate_discovery.fast_feedback import fast_feedback_weight
+
+    policy = _policy(fast_feedback_probability=1.0, fast_feedback_uncertainty_weighting=True)
+    certain = _admitted("c", 1, 40, uncertainty=0)
+    uncertain = _admitted("u", 2, 40, uncertainty=100)
+
+    assert fast_feedback_weight(certain, policy=policy) == 40.0
+    assert fast_feedback_weight(uncertain, policy=policy) == 80.0
+
+
+def test_uncertainty_weighting_weight_floor_holds() -> None:
+    from webarchiver.candidate_discovery.fast_feedback import fast_feedback_weight
+
+    policy = _policy(fast_feedback_probability=1.0, fast_feedback_uncertainty_weighting=True)
+    assert fast_feedback_weight(_admitted("z", 1, 0, uncertainty=0), policy=policy) == 1.0
 
 
 def test_fast_lane_push_pop_and_duplicate_rejection() -> None:
@@ -428,3 +460,53 @@ def test_policy_accepts_zero_floor() -> None:
     # floor 0 is a legitimate band edge: every accepted URL gets some probability
     policy = _policy(admit_threshold=50, admit_floor=0)
     assert policy.admit_floor == 0
+
+
+# --- hashed features ---------------------------------------------------------
+
+
+def test_hashed_feature_vector_includes_text_channel_tokens_and_apex() -> None:
+    from webarchiver.candidate_discovery.features import _hash_name, hashed_feature_vector
+
+    candidate = _candidate(
+        "https://forum.example.co.uk/post/1",
+        anchor_text="Next Page",
+        surrounding_text="more Maria articles",
+        title_text="Full Article Title",
+    )
+    vector = set(hashed_feature_vector(candidate))
+
+    assert _hash_name("anchor_token=next") in vector
+    assert _hash_name("anchor_token=page") in vector
+    assert _hash_name("context_token=maria") in vector
+    assert _hash_name("title_token=article") in vector
+    assert _hash_name("apex=example.co.uk") in vector
+
+
+def test_hashed_feature_vector_cjk_anchor_is_single_token() -> None:
+    from webarchiver.candidate_discovery.features import _hash_name, hashed_feature_vector
+
+    candidate = _candidate("https://example.com/p", anchor_text="下一页")
+    vector = set(hashed_feature_vector(candidate))
+
+    assert _hash_name("anchor_token=下一页") in vector
+
+
+def test_hashed_feature_vector_caps_text_tokens_per_channel() -> None:
+    from webarchiver.candidate_discovery.features import _hash_name, hashed_feature_vector
+
+    words = " ".join(f"word{i}" for i in range(20))
+    candidate = _candidate("https://example.com/p", anchor_text=words)
+    vector = set(hashed_feature_vector(candidate))
+
+    present = sum(1 for i in range(20) if _hash_name(f"anchor_token=word{i}") in vector)
+    assert present == 8
+
+
+def test_hashed_feature_vector_absent_text_adds_no_channel_features() -> None:
+    from webarchiver.candidate_discovery.features import hashed_feature_vector
+
+    bare = _candidate("https://example.com/p")
+    with_text = _candidate("https://example.com/p", anchor_text="maria")
+
+    assert set(hashed_feature_vector(bare)) < set(hashed_feature_vector(with_text))

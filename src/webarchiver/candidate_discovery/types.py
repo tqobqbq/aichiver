@@ -31,6 +31,7 @@ class UrlCandidate:
     raw_value: str
     anchor_text: str | None = None
     surrounding_text: str | None = None
+    title_text: str | None = None
     dom_region: str | None = None
     rel: str | None = None
     canonical_key: str | None = None

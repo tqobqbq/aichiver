@@ -18,6 +18,7 @@ class ExtractedLink:
     surrounding_text: str | None
     dom_region: str
     rel: str | None
+    title_text: str | None = None
 
 
 MAX_SURROUNDING_TEXT_LENGTH = 500
@@ -236,6 +237,7 @@ def extract_links(base_url: str, html: str) -> list[ExtractedLink]:
                 surrounding_text=_surrounding_text(node),
                 dom_region=_dom_region(node),
                 rel=_normalized_or_none(node.attributes.get("rel")),
+                title_text=_normalized_or_none(node.attributes.get("title")) or _normalized_or_none(node.attributes.get("aria-label")),
             )
         )
     return links

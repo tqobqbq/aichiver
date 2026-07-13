@@ -10,7 +10,7 @@ from webarchiver.db.codebooks import content_type_codes
 from webarchiver.db.models import GetCapture, GetUrl, PostCapture, TopicTermCandidate
 from webarchiver.db.session import SessionLocal
 from webarchiver.candidate_discovery.pipeline import DiscoveredUrlIngestor
-from webarchiver.extract.readable_text import readability_signal, readable_text_preview
+from webarchiver.extract.readable_text import page_quality_evidence, readability_signal, readable_text_preview
 from webarchiver.parsing.html import parse_html
 from webarchiver.replay.render_context import RenderContext, render_context_message
 from webarchiver.replay.render_interpretation import build_render_context
@@ -250,11 +250,14 @@ class CapturePipeline:
                 )
             is_html = is_html_capture(capture_result)
             page_topic_score = None
+            page_quality = None
             if is_html:
+                source_html = capture_result.html or capture_result.text_content or ""
                 page_topic_score = score_topic_page(
-                    capture_result.html or capture_result.text_content or "",
+                    source_html,
                     self._load_topic_profile_or_none(db),
                 )
+                page_quality = page_quality_evidence(readability_signal(source_html))
             discovered = (
                 self.discover_urls(ctx, url, capture_result, page_topic_score=page_topic_score or 0)
                 if is_html
@@ -311,6 +314,10 @@ class CapturePipeline:
                 result["response_artifact_id"] = save.artifact_id
             if page_topic_score is not None:
                 result["page_topic_score"] = page_topic_score
+            if page_quality is not None:
+                result["page_quality"] = page_quality
+            if is_html:
+                result["relevant_child_count"] = _relevant_child_count(discovered)
             escalation = capture_result.metadata.get("escalation") if isinstance(capture_result.metadata, dict) else None
             if escalation:
                 result["escalation"] = escalation
@@ -730,6 +737,26 @@ def _capture_succeeded(capture_result: CaptureResult) -> bool:
         capture_result.status_code is None
         or 200 <= capture_result.status_code < 400
     )
+
+
+_HUB_RELEVANT_CHILD_TOPIC_SCORE = 40
+
+
+def _relevant_child_count(discovered: list[dict[str, object]]) -> int:
+    """Admitted children whose rule-only topic score clears the weak band.
+
+    Feeds the frontier's expander credit (graft C): a hub page that itself
+    reads off-topic still earns bounded reward when it surfaced relevant
+    links. Uses the discovered dict's `topic_score` (= candidate rule
+    relevance_score, never ml_score) so the model cannot inflate its own
+    reward through this channel.
+    """
+    count = 0
+    for item in discovered:
+        score = item.get("topic_score")
+        if isinstance(score, int) and not isinstance(score, bool) and score >= _HUB_RELEVANT_CHILD_TOPIC_SCORE:
+            count += 1
+    return count
 
 
 BaselineCrawlerScript = CapturePipeline

@@ -6,9 +6,11 @@ import re
 from urllib.parse import parse_qsl, urlsplit
 
 from webarchiver.candidate_discovery.types import SparseFeatureVector, UrlCandidate
+from webarchiver.scheduler.domain_identity import extract_apex_domain
 
 
 HASH_DIM = 2**22
+_TEXT_TOKENS_PER_CHANNEL = 8
 
 
 def hashed_feature_vector(candidate: UrlCandidate, *, source_page_score: int = 0) -> SparseFeatureVector:
@@ -26,8 +28,16 @@ def hashed_feature_vector(candidate: UrlCandidate, *, source_page_score: int = 0
     suffix = _suffix(path)
     if suffix:
         names.add(f"suffix={suffix}")
+    apex = extract_apex_domain(candidate.url)
+    if apex:
+        names.add(f"apex={apex}")
     names.update(f"path_token={token}" for token in _path_tokens(path)[:12])
     names.update(f"query_key={key}" for key in query_keys[:12])
+    # Feature-name prefix doubles as the occurrence channel: the same word in
+    # anchor vs title vs path hashes to distinct ids and learns its own weight.
+    names.update(f"anchor_token={token}" for token in _text_tokens(candidate.anchor_text))
+    names.update(f"context_token={token}" for token in _text_tokens(candidate.surrounding_text))
+    names.update(f"title_token={token}" for token in _text_tokens(candidate.title_text))
     names.update(f"penalty={reason}" for reason in candidate.penalty_reasons)
     names.update(
         f"matched={signal}"
@@ -44,6 +54,13 @@ def _hash_name(name: str) -> int:
 
 def _path_tokens(path: str) -> list[str]:
     return [token for token in re.split(r"[\W_]+", path.lower()) if token]
+
+
+def _text_tokens(text: str | None) -> list[str]:
+    if not text:
+        return []
+    tokens = [token for token in re.split(r"[\W_]+", text.casefold()) if token]
+    return tokens[:_TEXT_TOKENS_PER_CHANNEL]
 
 
 def _suffix(path: str) -> str | None:

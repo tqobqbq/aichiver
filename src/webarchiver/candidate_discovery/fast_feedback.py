@@ -10,6 +10,19 @@ from webarchiver.candidate_discovery.hard_filters import is_asset_url
 from webarchiver.candidate_discovery.types import UrlCandidate
 
 
+def fast_feedback_weight(candidate: UrlCandidate, *, policy: UrlFilterPolicy) -> float:
+    """Reservoir weight for one admitted candidate.
+
+    Floor 1.0 keeps probabilistically-admitted low-score URLs reachable. With
+    uncertainty weighting on (graft P4, default off), the weight is scaled by
+    ``1 + uncertainty/100`` so the fixed per-page training budget skews toward
+    the candidates the model is least sure about (active learning)."""
+    weight = max(1.0, float(candidate.score.priority_score))
+    if policy.fast_feedback_uncertainty_weighting:
+        weight *= 1.0 + max(0, candidate.score.uncertainty_score) / 100.0
+    return weight
+
+
 def choose_fast_feedback(
     admitted: Iterable[UrlCandidate],
     *,
@@ -31,7 +44,7 @@ def choose_fast_feedback(
             continue
         if is_asset_url(candidate.url, policy):
             continue
-        weight = max(1.0, float(candidate.score.priority_score))
+        weight = fast_feedback_weight(candidate, policy=policy)
         total += weight
         if rng.random() < weight / total:
             selected = candidate

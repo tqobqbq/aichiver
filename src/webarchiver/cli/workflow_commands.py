@@ -276,6 +276,20 @@ def run_topic_summary() -> None:
     )
 
 
+def run_mine_topic_terms_content(args: object) -> None:
+    from webarchiver.application.topic_term_mining import mine_topic_terms_from_content
+    from webarchiver.scoring.term_mining import TermMiningParameters
+
+    params = TermMiningParameters(top_k=int(getattr(args, "top_k", 100) or 100))
+    with SessionLocal() as db:
+        evidence = mine_topic_terms_from_content(
+            db,
+            parameters=params,
+            per_corpus_limit=int(getattr(args, "per_corpus_limit", 2000) or 2000),
+        )
+    print(json.dumps(evidence, indent=2, sort_keys=True, default=str))
+
+
 def run_topic(args: object, *, archive_service: object) -> None:
     from webarchiver.ai.online_model import save_model
     from webarchiver.scoring.topic_profile import load_topic_profile

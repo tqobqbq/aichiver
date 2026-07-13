@@ -17,6 +17,12 @@ def capture_result_evidence(result: dict | None) -> dict[str, object]:
     content_type = result.get("content_type")
     if isinstance(content_type, str) and content_type:
         evidence["content_type"] = content_type
+    page_quality = result.get("page_quality")
+    if isinstance(page_quality, dict):
+        evidence["page_quality"] = page_quality
+    relevant_child_count = result.get("relevant_child_count")
+    if isinstance(relevant_child_count, int) and not isinstance(relevant_child_count, bool):
+        evidence["relevant_child_count"] = relevant_child_count
     discovered_count = discovered_count_from_result(result)
     summary: dict[str, object] = {}
     status = result.get("status")

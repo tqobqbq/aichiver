@@ -36,7 +36,7 @@ DEFAULT_TOPIC_SCORER_PARAMETERS = TopicScorerParameters(
         "boilerplate_region_penalty": -15,
         "negative_term_penalty": -35,
         "source_page_bonus_cap": 15,
-        "trap_penalty": 0,
+        "trap_penalty": -25,
     },
     thresholds={
         "strong": 70,

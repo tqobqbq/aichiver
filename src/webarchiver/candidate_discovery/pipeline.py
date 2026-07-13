@@ -124,6 +124,7 @@ class DiscoveredUrlIngestor:
                     raw_value=link.raw_href,
                     anchor_text=link.anchor_text,
                     surrounding_text=link.surrounding_text,
+                    title_text=link.title_text,
                     dom_region=link.dom_region,
                     rel=link.rel,
                 )

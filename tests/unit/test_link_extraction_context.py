@@ -236,3 +236,27 @@ def test_compute_features_defaults_for_context_fields() -> None:
     assert features.surrounding_text is None
     assert features.dom_region is None
     assert features.source_page_score == 0
+
+
+def test_extract_links_captures_title_and_aria_label() -> None:
+    html = """
+    <main>
+      <p><a href="/a" title="Full Article Title">read</a>
+         <a href="/b" aria-label="Open profile page">icon</a>
+         <a href="/c">plain</a></p>
+    </main>
+    """
+
+    links = extract_links("https://example.com/", html)
+
+    assert links[0].title_text == "Full Article Title"
+    assert links[1].title_text == "Open profile page"
+    assert links[2].title_text is None
+
+
+def test_extract_links_title_wins_over_aria_label() -> None:
+    html = '<p><a href="/a" title="Title Attr" aria-label="Aria Attr">x</a></p>'
+
+    links = extract_links("https://example.com/", html)
+
+    assert links[0].title_text == "Title Attr"

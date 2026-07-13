@@ -76,6 +76,7 @@ def test_score_topic_link_exposes_reproducible_feature_log() -> None:
             "surrounding_text_match",
             "boilerplate_region_penalty",
             "source_page_bonus",
+            "trap_penalty",
         ],
     }
 
@@ -239,7 +240,7 @@ def test_parameterized_scorer_reproduces_default_rule_version() -> None:
     assert parameterized == legacy
 
 
-def test_default_scorer_does_not_apply_trap_penalty_for_rule_v1() -> None:
+def test_default_scorer_applies_trap_penalty() -> None:
     profile = TopicProfile(
         canonical_name="Maria-sama ga Miteru",
         aliases=("マリみて",),
@@ -257,8 +258,8 @@ def test_default_scorer_does_not_apply_trap_penalty_for_rule_v1() -> None:
     result = score_topic_link(profile, features)
 
     assert result.breakdown["anchor_match"] == 40
-    assert result.breakdown["trap_penalty"] == 0
-    assert result.hit_score == 40
+    assert result.breakdown["trap_penalty"] == -25
+    assert result.hit_score == 15
 
 
 def test_compute_features_flags_repeated_query_parameter_traps() -> None:

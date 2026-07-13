@@ -17,7 +17,10 @@ from webarchiver.ai.online_model import update_expected_reward
 from webarchiver.application import frontier_capture_result_evidence
 from webarchiver.application import frontier_content_signature
 from webarchiver.application.failure_payloads import exception_error_kind
-from webarchiver.application.frontier_feedback import training_reward
+from webarchiver.application.frontier_feedback import (
+    CONTENT_SIGNATURE_WINDOW,
+    shaped_training_reward,
+)
 from webarchiver.application.script_execution import ScriptExecutionService
 from webarchiver.application.script_execution_types import (
     ScriptExecutionResult,
@@ -233,8 +236,11 @@ class FrontierRunner:
         capture_id: int | None,
         signature: str | None = None,
     ) -> None:
+        # Register every successful capture's signature, not just trained
+        # ones, so a mirror of any recently seen page is caught.
+        duplicate = CONTENT_SIGNATURE_WINDOW.seen_from_other_url(signature, url_id=selected.url_id)
         if result_dict is not None:
-            _train_if_pending(selected.url_id, result_dict)
+            _train_if_pending(selected.url_id, result_dict, duplicate=duplicate)
         else:
             PENDING_TRAINING_FEATURES.discard(selected.url_id)
         self.sweep.record_outcome(
@@ -276,7 +282,7 @@ def _escalation_outcome(result: dict[str, object]) -> str | None:
     return str(outcome) if outcome else None
 
 
-def _train_if_pending(url_id: int, payload: dict[str, object]) -> None:
+def _train_if_pending(url_id: int, payload: dict[str, object], *, duplicate: bool = False) -> None:
     """The only training entry point: pending hit + HTML page score, else drop.
 
     The gate is hard: the payload must carry both `page_topic_score` and an
@@ -293,12 +299,18 @@ def _train_if_pending(url_id: int, payload: dict[str, object]) -> None:
     content_type = payload.get("content_type")
     if not isinstance(content_type, str) or not is_html_content_type(content_type):
         return
-    reward = training_reward(page_topic_score)
+    reward, components = shaped_training_reward(
+        page_topic_score=page_topic_score,
+        page_quality=payload.get("page_quality"),
+        relevant_child_count=payload.get("relevant_child_count"),
+        duplicate=duplicate,
+    )
     payload["candidate_learning"] = {
-        "profile": "fast-feedback-training-v1",
+        "profile": "fast-feedback-training-v2",
         "trained": True,
         "page_topic_score": page_topic_score,
         "reward": reward,
+        **components,
     }
     update_expected_reward(pending.x, reward)
 

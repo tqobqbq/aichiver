@@ -35,6 +35,25 @@ def readable_text_preview(value: str) -> str:
     return text or value
 
 
+def page_quality_evidence(readability_signal_result: object) -> dict[str, object] | None:
+    """Compact page-quality subset of a readability_signal, carried on the
+    capture result so frontier reward shaping (graft P2) can discount noisy
+    or unreadable term-stuffed pages without re-parsing HTML."""
+    if not isinstance(readability_signal_result, dict):
+        return None
+    evidence: dict[str, object] = {"profile": "readable-page-quality-v1"}
+    readable = readability_signal_result.get("is_probably_readable")
+    if isinstance(readable, bool):
+        evidence["is_probably_readable"] = readable
+    ratio = readability_signal_result.get("template_noise_ratio")
+    if isinstance(ratio, (int, float)) and not isinstance(ratio, bool):
+        evidence["template_noise_ratio"] = float(ratio)
+    block_count = readability_signal_result.get("content_block_count")
+    if isinstance(block_count, int) and not isinstance(block_count, bool):
+        evidence["content_block_count"] = block_count
+    return evidence if len(evidence) > 1 else None
+
+
 def readability_signal(value: str) -> dict[str, object]:
     if "<" not in value or ">" not in value:
         text = " ".join(value.split())

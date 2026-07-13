@@ -113,7 +113,11 @@ def test_frontier_small_local_crawl_admits_trains_and_fetches(tmp_path, monkeypa
             # article body is on-topic HTML -> pending feature trained with full reward
             assert run["page_topic_score"] >= 70
             assert run["candidate_learning"]["trained"] is True
+            assert run["candidate_learning"]["profile"] == "fast-feedback-training-v2"
             assert run["candidate_learning"]["reward"] == 1.0
+            # readable article keeps full quality factor and is not a duplicate
+            assert run["candidate_learning"]["quality_factor"] == 1.0
+            assert run["candidate_learning"]["duplicate"] is False
 
             service.frontier_runner.flush(db)
             db.refresh(candidate)
