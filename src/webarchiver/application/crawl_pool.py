@@ -1,106 +1,45 @@
-"""Threadpool crawl loop: apex-serial, politeness-gated, batched writes.
+"""Threadpool crawl loop: politeness-gated selection, batched writes.
 
 Design (docs/2026-07-10-get-post-split-and-sweep-frontier-design.md §6):
 network waits and C-extension work release the GIL, so one process with a
-thread pool gets 2–4 cores of effective parallelism. Two per-apex rules are
-enforced together and are NOT interchangeable:
+thread pool gets 2–4 cores of effective parallelism.
 
-- Serial: at most one in-flight request per apex — protects the read-modify-
-  write ApexSessionState (tier floor, cookies, UA) from thread races.
-- Politeness: a minimum interval between request *starts* per apex, tracked
-  in memory as ``next_allowed_at`` (completion time + interval + jitter).
-  Serial alone is not rate limiting — concurrency 1 can still hammer a host.
-
-Selection stays on the coordinating thread (the sweep is one shared, locked
-structure); execution fans out to workers, each opening its own session.
-Items whose apex is busy or not yet due wait in a bounded deferred list so
-one hot apex cannot stall the scan for everyone else.
+Politeness itself lives at the fetch choke point (capture/politeness.py):
+every network path — sweep workers, nested routed captures, plan runs —
+crosses ``CaptureOrchestrator.capture``, which holds the apex's serial slot
+and paces sends there. This pool only *peeks* the shared throttle
+(``would_admit``) to avoid parking a worker on an apex that is busy or not yet
+due; items that would block wait in a bounded deferred list so one hot apex
+cannot stall the scan for everyone else. Selection stays on the coordinating
+thread (the sweep is one shared, locked structure); execution fans out to
+workers, each opening its own session.
 """
 
 from __future__ import annotations
 
 import logging
-import random
 import time
 from concurrent.futures import FIRST_COMPLETED, Future, ThreadPoolExecutor, wait
 from datetime import UTC, datetime
-from threading import Lock
 
 from webarchiver.application.frontier import FrontierRunner
 from webarchiver.application.sweep_frontier import SweepItem, SweepOutcome
+from webarchiver.capture.politeness import ApexThrottle, apex_throttle, configure_apex_throttle
 from webarchiver.db.session import SessionLocal
 
 logger = logging.getLogger(__name__)
 
 
-class ApexThrottle:
-    """Per-apex serial + min-interval gate, process-local and lock-protected."""
-
-    def __init__(
-        self,
-        *,
-        min_interval_seconds: float,
-        jitter_seconds: float = 0.0,
-        rng: random.Random | None = None,
-        clock=time.monotonic,
-    ) -> None:
-        if min_interval_seconds < 0 or jitter_seconds < 0:
-            raise ValueError("politeness intervals must be >= 0")
-        self.min_interval_seconds = float(min_interval_seconds)
-        self.jitter_seconds = float(jitter_seconds)
-        self._rng = rng or random.Random()
-        self._clock = clock
-        self._lock = Lock()
-        self._in_flight: set[int] = set()
-        self._next_allowed_at: dict[int, float] = {}
-
-    def try_acquire(self, apex_id: int) -> bool:
-        now = self._clock()
-        with self._lock:
-            if apex_id in self._in_flight:
-                return False
-            if now < self._next_allowed_at.get(apex_id, 0.0):
-                return False
-            self._in_flight.add(apex_id)
-            return True
-
-    def release(self, apex_id: int) -> None:
-        """Completion stamps the politeness window for the apex's next start."""
-
-        now = self._clock()
-        pause = self.min_interval_seconds + (
-            self._rng.uniform(0.0, self.jitter_seconds) if self.jitter_seconds else 0.0
-        )
-        with self._lock:
-            self._in_flight.discard(apex_id)
-            self._next_allowed_at[apex_id] = now + pause
-            if len(self._next_allowed_at) > 100_000:
-                self._next_allowed_at = {
-                    apex: due for apex, due in self._next_allowed_at.items() if due > now
-                }
-
-    def status(self) -> dict[str, object]:
-        with self._lock:
-            return {
-                "profile": "apex-throttle-status-v1",
-                "source": "process_local_memory",
-                "in_flight_count": len(self._in_flight),
-                "tracked_apex_count": len(self._next_allowed_at),
-                "min_interval_seconds": self.min_interval_seconds,
-                "jitter_seconds": self.jitter_seconds,
-            }
-
-
 class CrawlPool:
-    """Coordinate select → throttle → execute over a worker pool."""
+    """Coordinate select → admit-peek → execute over a worker pool."""
 
     def __init__(
         self,
         runner: FrontierRunner,
         *,
         workers: int = 4,
-        min_interval_seconds: float = 2.0,
-        jitter_seconds: float = 1.0,
+        min_interval_seconds: float | None = None,
+        jitter_seconds: float | None = None,
         session_factory=SessionLocal,
         throttle: ApexThrottle | None = None,
         idle_sleep_seconds: float = 0.05,
@@ -109,9 +48,15 @@ class CrawlPool:
             raise ValueError("workers must be >= 1")
         self.runner = runner
         self.workers = workers
-        self.throttle = throttle or ApexThrottle(
-            min_interval_seconds=min_interval_seconds, jitter_seconds=jitter_seconds
-        )
+        if throttle is not None:
+            self.throttle = throttle
+        elif min_interval_seconds is not None:
+            self.throttle = configure_apex_throttle(
+                min_interval_seconds=min_interval_seconds,
+                jitter_seconds=jitter_seconds or 0.0,
+            )
+        else:
+            self.throttle = apex_throttle()
         self._session_factory = session_factory
         self._idle_sleep_seconds = idle_sleep_seconds
 
@@ -137,11 +82,16 @@ class CrawlPool:
         stop_reason = "max_seconds"
         deferred: list[SweepItem] = []
         deferred_cap = self.workers * 2
+        # Dispatch bookkeeping, not politeness: one in-flight item per apex so
+        # a same-apex submission never parks a worker on the fetch-side serial
+        # slot. Coordinator-thread only.
+        busy_apexes: set[str] = set()
         selection_db = self._session_factory()
 
         def settle(future: Future, item: SweepItem) -> None:
             nonlocal completed
             completed += 1
+            busy_apexes.discard(item.apex_key)
             try:
                 payload = future.result()
             except Exception:  # worker died past run_selected's guards
@@ -157,6 +107,13 @@ class CrawlPool:
             if on_result is not None:
                 on_result(payload)
 
+        def admit(item: SweepItem) -> bool:
+            return item.apex_key not in busy_apexes and self.throttle.would_admit(item.apex_key)
+
+        def submit(executor: ThreadPoolExecutor, futures: dict[Future, SweepItem], item: SweepItem) -> None:
+            busy_apexes.add(item.apex_key)
+            futures[executor.submit(self._execute, item)] = item
+
         try:
             with ThreadPoolExecutor(max_workers=self.workers) as executor:
                 futures: dict[Future, SweepItem] = {}
@@ -169,12 +126,20 @@ class CrawlPool:
                             stop_reason = "max_iterations"
                             break
 
-                        launched = self._dispatch(
-                            executor,
-                            futures,
-                            deferred,
-                            budget=None if max_iterations is None else max_iterations - dispatched,
-                        )
+                        launched = 0
+                        still_waiting: list[SweepItem] = []
+                        for item in deferred:
+                            budget = None if max_iterations is None else max_iterations - dispatched
+                            if (
+                                len(futures) < self.workers
+                                and (budget is None or launched < budget)
+                                and admit(item)
+                            ):
+                                submit(executor, futures, item)
+                                launched += 1
+                            else:
+                                still_waiting.append(item)
+                        deferred[:] = still_waiting
 
                         while (
                             len(futures) < self.workers
@@ -184,8 +149,8 @@ class CrawlPool:
                             item = self.runner.select_next(selection_db)
                             if item is None:
                                 break
-                            if self.throttle.try_acquire(item.apex_id):
-                                futures[executor.submit(self._execute, item)] = item
+                            if admit(item):
+                                submit(executor, futures, item)
                                 launched += 1
                             else:
                                 deferred.append(item)
@@ -238,35 +203,11 @@ class CrawlPool:
 
     # -- internals ----------------------------------------------------------
 
-    def _dispatch(
-        self,
-        executor: ThreadPoolExecutor,
-        futures: dict[Future, SweepItem],
-        deferred: list[SweepItem],
-        *,
-        budget: int | None,
-    ) -> int:
-        launched = 0
-        still_waiting: list[SweepItem] = []
-        for item in deferred:
-            if (
-                len(futures) < self.workers
-                and (budget is None or launched < budget)
-                and self.throttle.try_acquire(item.apex_id)
-            ):
-                futures[executor.submit(self._execute, item)] = item
-                launched += 1
-            else:
-                still_waiting.append(item)
-        deferred[:] = still_waiting
-        return launched
-
     def _execute(self, item: SweepItem) -> dict[str, object]:
         db = self._session_factory()
         try:
             return self.runner.run_selected(db, item)
         finally:
-            self.throttle.release(item.apex_id)
             db.close()
 
     def _requeue_unattempted(self, db, item: SweepItem) -> None:

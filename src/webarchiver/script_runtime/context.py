@@ -9,7 +9,13 @@ from sqlalchemy.orm import Session
 from webarchiver.db.enums import DdlMode
 from webarchiver.db.models import CrawlerScript
 from webarchiver.db.session import current_trial_schema
-from webarchiver.script_runtime.custom_tables import ensure_custom_table, write_custom_rows
+from webarchiver.script_runtime.custom_tables import (
+    delete_custom_rows,
+    ensure_custom_table,
+    select_custom_rows,
+    update_custom_rows,
+    write_custom_rows,
+)
 from webarchiver.script_runtime.helpers import (
     can_enable_real_ddl,
     get_script_trial_summary,
@@ -47,6 +53,35 @@ class ScriptContext:
 
     def write_custom_rows(self, name: str, rows: Sequence[Mapping[str, Any]]) -> dict[str, object]:
         return write_custom_rows(self.db, script_id=self.script_id, name=name, rows=rows)
+
+    def select_custom_rows(
+        self,
+        name: str,
+        *,
+        where: Mapping[str, Any] | None = None,
+        order_by: str | None = None,
+        descending: bool = False,
+        limit: int | None = None,
+    ) -> list[dict[str, Any]]:
+        return select_custom_rows(
+            self.db,
+            script_id=self.script_id,
+            name=name,
+            where=where,
+            order_by=order_by,
+            descending=descending,
+            limit=limit,
+        )
+
+    def update_custom_rows(
+        self, name: str, *, values: Mapping[str, Any], where: Mapping[str, Any]
+    ) -> dict[str, object]:
+        return update_custom_rows(
+            self.db, script_id=self.script_id, name=name, values=values, where=where
+        )
+
+    def delete_custom_rows(self, name: str, *, where: Mapping[str, Any]) -> dict[str, object]:
+        return delete_custom_rows(self.db, script_id=self.script_id, name=name, where=where)
 
     def trial_summary(self) -> dict[str, object]:
         return get_script_trial_summary(self.db, self.script_id)

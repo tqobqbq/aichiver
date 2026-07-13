@@ -34,6 +34,7 @@ from webarchiver.candidate_discovery.pending import PENDING_TRAINING_FEATURES
 from webarchiver.capture.base import is_html_content_type
 from webarchiver.db.models import ApexDomain, FullDomain, GetUrl
 from webarchiver.replay.urlkey_index import upsert_replay_urlkey_capture_index
+from webarchiver.scheduler.domain_identity import extract_apex_domain
 
 
 class FrontierRunner:
@@ -224,6 +225,7 @@ class FrontierRunner:
             url=row.original_url,
             apex_id=apex.id,
             topic_score=row.topic_score,
+            apex_key=extract_apex_domain(row.original_url) or "",
         )
 
     def _record_success(

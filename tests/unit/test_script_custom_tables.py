@@ -8,8 +8,12 @@ from webarchiver.db.session import Base, bind_trial_schema, reset_trial_schema
 from webarchiver.script_runtime.custom_tables import (
     CustomTableError,
     _authorize_ddl,
+    _where_clause,
+    delete_custom_rows,
     ensure_custom_table,
     preview_custom_table_ddl,
+    select_custom_rows,
+    update_custom_rows,
     write_custom_rows,
 )
 
@@ -52,6 +56,61 @@ def test_write_custom_rows_skipped_on_non_postgres(db) -> None:
     result = write_custom_rows(db, script_id=1, name="my_table", rows=[{"title": "x"}])
     assert result["status"] == "skipped"
     assert result["reason"] == "postgresql_required"
+
+
+def test_select_custom_rows_empty_on_non_postgres(db) -> None:
+    assert select_custom_rows(db, script_id=1, name="my_table") == []
+
+
+def test_update_and_delete_skipped_on_non_postgres(db) -> None:
+    updated = update_custom_rows(
+        db, script_id=1, name="my_table", values={"title": "y"}, where={"id": 1}
+    )
+    deleted = delete_custom_rows(db, script_id=1, name="my_table", where={"id": 1})
+    assert updated["status"] == "skipped"
+    assert deleted["status"] == "skipped"
+
+
+def test_where_clause_builds_parameterized_conjunction() -> None:
+    condition, params = _where_clause({"status": "new", "score": (">=", 5)})
+    assert condition == ' WHERE "status" = :w_status AND "score" >= :w_score'
+    assert params == {"w_status": "new", "w_score": 5}
+
+
+def test_where_clause_accepts_list_conditions() -> None:
+    condition, params = _where_clause({"title": ["like", "%kw%"]})
+    assert condition == ' WHERE "title" LIKE :w_title'
+    assert params == {"w_title": "%kw%"}
+
+
+def test_where_clause_rejects_unsupported_operator() -> None:
+    with pytest.raises(CustomTableError):
+        _where_clause({"status": ("in", [1, 2])})
+
+
+def test_where_clause_rejects_unsafe_column() -> None:
+    with pytest.raises(ValueError):
+        _where_clause({"a; drop table x": 1})
+
+
+def test_update_requires_where_condition(db) -> None:
+    with pytest.raises(CustomTableError):
+        update_custom_rows(db, script_id=1, name="t", values={"a": 1}, where={})
+
+
+def test_update_rejects_id_assignment(db) -> None:
+    with pytest.raises(CustomTableError):
+        update_custom_rows(db, script_id=1, name="t", values={"id": 9}, where={"a": 1})
+
+
+def test_update_requires_values(db) -> None:
+    with pytest.raises(CustomTableError):
+        update_custom_rows(db, script_id=1, name="t", values={}, where={"a": 1})
+
+
+def test_delete_requires_where_condition(db) -> None:
+    with pytest.raises(CustomTableError):
+        delete_custom_rows(db, script_id=1, name="t", where={})
 
 
 def test_validation_rejects_unsafe_table_name(db) -> None:

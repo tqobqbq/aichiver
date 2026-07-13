@@ -122,6 +122,118 @@ def write_custom_rows(
     return {**payload, "status": "written", "written": written}
 
 
+# Comparison operators scripts may use in `where` conditions. Values are always
+# bound parameters; only the operator token itself reaches the SQL text.
+ALLOWED_WHERE_OPS = {"=", "!=", "<", "<=", ">", ">=", "like"}
+
+
+def select_custom_rows(
+    db: Session,
+    *,
+    script_id: int,
+    name: str,
+    where: Mapping[str, Any] | None = None,
+    order_by: str | None = None,
+    descending: bool = False,
+    limit: int | None = None,
+) -> list[dict[str, Any]]:
+    table = _validate_table_name(name)
+    if not _is_postgres(db):
+        return []
+    condition, params = _where_clause(where)
+    sql = f'SELECT * FROM {_quote(table)}{condition}'
+    if order_by is not None:
+        direction = " DESC" if descending else ""
+        sql += f' ORDER BY {_quote(safe_sql_identifier(str(order_by)))}{direction}'
+    if limit is not None:
+        params["_limit"] = max(0, int(limit))
+        sql += " LIMIT :_limit"
+    result = db.execute(text(sql), params)
+    return [dict(row) for row in result.mappings()]
+
+
+def update_custom_rows(
+    db: Session,
+    *,
+    script_id: int,
+    name: str,
+    values: Mapping[str, Any],
+    where: Mapping[str, Any],
+) -> dict[str, object]:
+    table = _validate_table_name(name)
+    if not isinstance(values, Mapping) or not values:
+        raise CustomTableError("update requires at least one column value")
+    assignments: list[str] = []
+    params: dict[str, Any] = {}
+    for key, value in values.items():
+        column = safe_sql_identifier(str(key))
+        if column == "id":
+            raise CustomTableError("column 'id' cannot be updated")
+        params[f"set_{column}"] = value
+        assignments.append(f'{_quote(column)} = :set_{column}')
+    condition, where_params = _where_clause(where, required=True)
+    params.update(where_params)
+    payload: dict[str, object] = {
+        "profile": "site-ai-script-custom-table-update-v1",
+        "table": table,
+    }
+    if not _is_postgres(db):
+        return {**payload, "status": "skipped", "reason": "postgresql_required"}
+    result = db.execute(
+        text(f'UPDATE {_quote(table)} SET {", ".join(assignments)}{condition}'), params
+    )
+    return {**payload, "status": "updated", "updated": result.rowcount}
+
+
+def delete_custom_rows(
+    db: Session,
+    *,
+    script_id: int,
+    name: str,
+    where: Mapping[str, Any],
+) -> dict[str, object]:
+    table = _validate_table_name(name)
+    condition, params = _where_clause(where, required=True)
+    payload: dict[str, object] = {
+        "profile": "site-ai-script-custom-table-delete-v1",
+        "table": table,
+    }
+    if not _is_postgres(db):
+        return {**payload, "status": "skipped", "reason": "postgresql_required"}
+    result = db.execute(text(f'DELETE FROM {_quote(table)}{condition}'), params)
+    return {**payload, "status": "deleted", "deleted": result.rowcount}
+
+
+def _where_clause(
+    where: Mapping[str, Any] | None,
+    *,
+    required: bool = False,
+) -> tuple[str, dict[str, Any]]:
+    """Build a parameterized AND conjunction from {column: value | (op, value)}.
+
+    Update/delete require a non-empty condition so a script cannot touch a
+    whole table by omission.
+    """
+    if not where:
+        if required:
+            raise CustomTableError("update/delete require a non-empty where condition")
+        return "", {}
+    parts: list[str] = []
+    params: dict[str, Any] = {}
+    for key, condition in where.items():
+        column = safe_sql_identifier(str(key))
+        if isinstance(condition, (tuple, list)) and len(condition) == 2:
+            op, value = condition
+        else:
+            op, value = "=", condition
+        op = str(op).strip().lower()
+        if op not in ALLOWED_WHERE_OPS:
+            raise CustomTableError(f"unsupported where operator: {op!r}")
+        params[f"w_{column}"] = value
+        parts.append(f'{_quote(column)} {op.upper()} :w_{column}')
+    return " WHERE " + " AND ".join(parts), params
+
+
 def _authorize_ddl(db: Session, script_id: int) -> dict[str, object]:
     if current_trial_schema() is not None:
         return {"allowed": True, "mode": "trial_sandbox", "reason": "trial_sandbox"}

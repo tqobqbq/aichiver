@@ -35,8 +35,10 @@ from webarchiver.capture.escalation.login import attempt_login
 from webarchiver.capture.escalation.proxy_pool import ProxyPool
 from webarchiver.capture.escalation.session import ApexSessionState, ApexSessionStore
 from webarchiver.capture.playwright_capture import capture_with_playwright
+from webarchiver.capture.politeness import apex_throttle
 from webarchiver.capture.proxy_context import use_capture_session
 from webarchiver.db.session import current_trial_schema
+from webarchiver.scheduler.domain_identity import extract_apex_domain
 from webarchiver.settings import Settings, get_settings
 from webarchiver.storage.shared import get_or_create_apex_domain
 
@@ -64,24 +66,36 @@ class CaptureOrchestrator:
         self.captcha_solver = captcha_solver
 
     def capture(self, request, *, requests_transport, db=None) -> CaptureResult:
-        """Run one request spec (or a legacy URL string) through the ladder."""
+        """Run one request spec (or a legacy URL string) through the ladder.
 
-        # Trial packages may write only to their cloned capture schema. The
-        # escalation ladder depends on production-only session, proxy, and
-        # credential tables; reading or copying those records would both break
-        # isolation and expose production secrets. Execute exactly one plain
-        # request transport in a trial instead.
-        if (
-            current_trial_schema() is not None
-            or not self.settings.escalation_enabled
-            or not isinstance(db, Session)
-        ):
-            return self._single_requests_fetch(request, requests_transport)
-        return self._run(db, request, requests_transport)
+        Politeness lives here — the one choke point every network path
+        crosses (sweep workers, nested routed captures, plan runs): the
+        apex's serial slot is held for the run and every send is paced.
+        """
+
+        apex_key = extract_apex_domain(_capture_request_url(request)) or ""
+        throttle = apex_throttle()
+        with throttle.session(apex_key):
+            # Trial packages may write only to their cloned capture schema. The
+            # escalation ladder depends on production-only session, proxy, and
+            # credential tables; reading or copying those records would both break
+            # isolation and expose production secrets. Execute exactly one plain
+            # request transport in a trial instead.
+            if (
+                current_trial_schema() is not None
+                or not self.settings.escalation_enabled
+                or not isinstance(db, Session)
+            ):
+                throttle.wait_turn(apex_key)
+                try:
+                    return self._single_requests_fetch(request, requests_transport)
+                finally:
+                    throttle.stamp(apex_key)
+            return self._run(db, request, requests_transport, throttle, apex_key)
 
     # --- ladder -----------------------------------------------------------
 
-    def _run(self, db, request, requests_transport) -> CaptureResult:
+    def _run(self, db, request, requests_transport, throttle, apex_key) -> CaptureResult:
         url = _capture_request_url(request)
         apex = get_or_create_apex_domain(db, url)
         if apex is None:
@@ -108,9 +122,11 @@ class CaptureOrchestrator:
         replay_suppressed = False
 
         for _ in range(self.settings.escalation_max_tiers):
+            throttle.wait_turn(apex_key)
             try:
                 result = self._fetch(tier, request, requests_transport, state, proxy_url, user_agent)
             except Exception as exc:
+                throttle.stamp(apex_key)
                 # A POST has an unknown remote outcome after a transport
                 # exception. Rotating a proxy or tier would risk issuing the
                 # write twice, so fail closed after one dispatch.
@@ -132,6 +148,7 @@ class CaptureOrchestrator:
                         continue
                 raise
 
+            throttle.stamp(apex_key)
             self._absorb_cookies(state, result)
             cf = detect_cloudflare(result)
             captcha = detect_captcha(result)

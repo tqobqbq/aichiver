@@ -34,16 +34,23 @@ from sqlalchemy.orm import Session
 from threading import RLock
 
 from webarchiver.db.models import ApexDomain, FullDomain, GetUrl, SweepState
+from webarchiver.scheduler.domain_identity import extract_apex_domain
 
 
 @dataclass(frozen=True, slots=True)
 class SweepItem:
-    """One selected URL, detached from any session."""
+    """One selected URL, detached from any session.
+
+    ``apex_key`` is the apex hostname — the politeness key shared with the
+    fetch choke point (capture/politeness.py), precomputed at selection so
+    dispatch peeks never re-parse the URL.
+    """
 
     url_id: int
     url: str
     apex_id: int
     topic_score: int | None = None
+    apex_key: str = ""
 
 
 @dataclass(frozen=True, slots=True)
@@ -309,7 +316,13 @@ class SweepFrontier:
         if rows:
             self._scan_id = rows[-1][0]
             self._queue.extend(
-                SweepItem(url_id=row[0], url=row[1], apex_id=row[2], topic_score=row[3])
+                SweepItem(
+                    url_id=row[0],
+                    url=row[1],
+                    apex_id=row[2],
+                    topic_score=row[3],
+                    apex_key=extract_apex_domain(row[1]) or "",
+                )
                 for row in rows
             )
         else:

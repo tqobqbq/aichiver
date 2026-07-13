@@ -1,4 +1,4 @@
-"""Threadpool crawl: apex-serial + politeness interval + batched settle."""
+"""Threadpool crawl dispatch + the shared politeness throttle."""
 
 from __future__ import annotations
 
@@ -10,10 +10,11 @@ import pytest
 from sqlalchemy import create_engine
 from sqlalchemy.orm import sessionmaker
 
-from webarchiver.application.crawl_pool import ApexThrottle, CrawlPool
+from webarchiver.application.crawl_pool import CrawlPool
 from webarchiver.application.frontier import FrontierRunner
 from webarchiver.application.sweep_frontier import SweepItem, SweepOutcome
 from webarchiver.candidate_discovery.fast_feedback import FAST_LANE
+from webarchiver.capture.politeness import ApexThrottle
 from webarchiver.db.models import ApexDomain, FullDomain, GetCapture, GetUrl
 from webarchiver.db.session import Base
 
@@ -26,28 +27,65 @@ class _FakeClock:
         return self.now
 
 
-def test_throttle_is_serial_per_apex() -> None:
+def test_throttle_session_is_serial_per_apex() -> None:
     throttle = ApexThrottle(min_interval_seconds=0.0)
-    assert throttle.try_acquire(1) is True
-    assert throttle.try_acquire(1) is False  # same apex: one in flight
-    assert throttle.try_acquire(2) is True  # other apexes unaffected
-    throttle.release(1)
-    assert throttle.try_acquire(1) is True
+    entered = threading.Event()
+    released = threading.Event()
+    second_ran = threading.Event()
+
+    def holder() -> None:
+        with throttle.session("a.com"):
+            entered.set()
+            released.wait(timeout=5.0)
+
+    def contender() -> None:
+        with throttle.session("a.com"):
+            second_ran.set()
+
+    first = threading.Thread(target=holder)
+    second = threading.Thread(target=contender)
+    first.start()
+    entered.wait(timeout=5.0)
+    second.start()
+    time.sleep(0.05)
+    assert not second_ran.is_set()  # same apex: blocked while held
+    released.set()
+    first.join(timeout=5.0)
+    second.join(timeout=5.0)
+    assert second_ran.is_set()
 
 
-def test_throttle_enforces_min_interval_after_completion() -> None:
+def test_throttle_would_admit_reflects_slot_and_interval() -> None:
     clock = _FakeClock()
-    throttle = ApexThrottle(min_interval_seconds=5.0, clock=clock)
-    assert throttle.try_acquire(1) is True
-    clock.now += 1.0
-    throttle.release(1)
-
-    # serial slot is free, but the politeness window has not elapsed
-    assert throttle.try_acquire(1) is False
+    throttle = ApexThrottle(min_interval_seconds=5.0, clock=clock, sleep=lambda _s: None)
+    assert throttle.would_admit("a.com") is True
+    with throttle.session("a.com"):
+        assert throttle.would_admit("a.com") is False  # slot held
+        assert throttle.would_admit("b.com") is True  # other apexes unaffected
+        throttle.stamp("a.com")
+    # slot free, but the politeness window has not elapsed
+    assert throttle.would_admit("a.com") is False
     clock.now += 4.9
-    assert throttle.try_acquire(1) is False
+    assert throttle.would_admit("a.com") is False
     clock.now += 0.2
-    assert throttle.try_acquire(1) is True
+    assert throttle.would_admit("a.com") is True
+
+
+def test_throttle_wait_turn_sleeps_out_the_interval() -> None:
+    clock = _FakeClock()
+    slept: list[float] = []
+
+    def fake_sleep(seconds: float) -> None:
+        slept.append(seconds)
+        clock.now += seconds
+
+    throttle = ApexThrottle(min_interval_seconds=3.0, clock=clock, sleep=fake_sleep)
+    throttle.stamp("a.com")
+    throttle.wait_turn("a.com")
+    assert sum(slept) == pytest.approx(3.0)
+    slept.clear()
+    throttle.wait_turn("a.com")  # already due: no sleep
+    assert slept == []
 
 
 def test_throttle_jitter_extends_the_window_within_bounds() -> None:
@@ -58,13 +96,14 @@ def test_throttle_jitter_extends_the_window_within_bounds() -> None:
         def uniform(low: float, high: float) -> float:
             return high
 
-    throttle = ApexThrottle(min_interval_seconds=2.0, jitter_seconds=3.0, rng=FixedRng(), clock=clock)
-    throttle.try_acquire(7)
-    throttle.release(7)
+    throttle = ApexThrottle(
+        min_interval_seconds=2.0, jitter_seconds=3.0, rng=FixedRng(), clock=clock
+    )
+    throttle.stamp("x.com")
     clock.now += 4.9  # < 2 + 3
-    assert throttle.try_acquire(7) is False
+    assert throttle.would_admit("x.com") is False
     clock.now += 0.2
-    assert throttle.try_acquire(7) is True
+    assert throttle.would_admit("x.com") is True
 
 
 def test_throttle_rejects_negative_intervals() -> None:
@@ -74,11 +113,11 @@ def test_throttle_rejects_negative_intervals() -> None:
 
 def test_throttle_status_shape() -> None:
     throttle = ApexThrottle(min_interval_seconds=1.5, jitter_seconds=0.5)
-    throttle.try_acquire(1)
-    status = throttle.status()
-    assert status["profile"] == "apex-throttle-status-v1"
-    assert status["in_flight_count"] == 1
-    assert status["min_interval_seconds"] == 1.5
+    with throttle.session("a.com"):
+        status = throttle.status()
+        assert status["profile"] == "apex-throttle-status-v1"
+        assert status["in_flight_count"] == 1
+        assert status["min_interval_seconds"] == 1.5
 
 
 @pytest.fixture()
@@ -118,57 +157,58 @@ def _seed(factory, *, apexes: int, per_apex: int) -> list[SweepItem]:
                 )
                 db.add(row)
                 db.flush()
-                items.append(SweepItem(url_id=row.id, url=row.original_url, apex_id=apex.id))
+                items.append(
+                    SweepItem(
+                        url_id=row.id,
+                        url=row.original_url,
+                        apex_id=apex.id,
+                        apex_key=f"apex{apex_index}.com",
+                    )
+                )
         db.commit()
     finally:
         db.close()
     return items
 
 
-def _runner_recording(factory, concurrent_by_apex: dict[int, int], errors: list[str]):
-    """A FrontierRunner whose execution records per-apex concurrency."""
+def _capture_result(db, url_id: int):
+    capture = GetCapture(url_id=url_id, script_id=0, artifact_id=0, http_status=200)
+    db.add(capture)
+    db.flush()
+    from webarchiver.application.script_execution_types import ScriptExecutionResult
+
+    return ScriptExecutionResult(
+        script_path="scripts/route/0/0.py",
+        script_id=0,
+        capture_id=capture.id,
+        capture_kind="get",
+        result={"status": "ok"},
+    )
+
+
+def test_crawl_pool_executes_everything_with_apex_serial_dispatch(pool_db) -> None:
+    _seed(pool_db, apexes=3, per_apex=4)
     lock = threading.Lock()
-    active: dict[int, int] = {}
+    active: dict[str, int] = {}
+    concurrent_by_apex: dict[str, int] = {}
 
     class Exec:
         @staticmethod
         def execute_url(db, *, url, url_id):
-            apex_id = int(url.split("apex")[1].split(".")[0])
+            apex = url.split("//")[1].split("/")[0]
             with lock:
-                active[apex_id] = active.get(apex_id, 0) + 1
-                concurrent_by_apex[apex_id] = max(
-                    concurrent_by_apex.get(apex_id, 0), active[apex_id]
-                )
+                active[apex] = active.get(apex, 0) + 1
+                concurrent_by_apex[apex] = max(concurrent_by_apex.get(apex, 0), active[apex])
             time.sleep(0.01)
             with lock:
-                active[apex_id] -= 1
-            capture = GetCapture(url_id=url_id, script_id=0, artifact_id=0, http_status=200)
-            db.add(capture)
-            db.flush()
-            from webarchiver.application.script_execution_types import ScriptExecutionResult
-
-            return ScriptExecutionResult(
-                script_path="scripts/route/0/0.py",
-                script_id=0,
-                capture_id=capture.id,
-                capture_kind="get",
-                result={"status": "ok"},
-            )
+                active[apex] -= 1
+            return _capture_result(db, url_id)
 
     runner = FrontierRunner(script_execution=Exec(), flush_every=1000)
-    _ = errors
-    return runner
-
-
-def test_crawl_pool_executes_everything_with_apex_serial_guarantee(pool_db) -> None:
-    _seed(pool_db, apexes=3, per_apex=4)
-    concurrent_by_apex: dict[int, int] = {}
-    runner = _runner_recording(pool_db, concurrent_by_apex, [])
     pool = CrawlPool(
         runner,
         workers=4,
-        min_interval_seconds=0.0,
-        jitter_seconds=0.0,
+        throttle=ApexThrottle(min_interval_seconds=0.0),
         session_factory=pool_db,
         idle_sleep_seconds=0.005,
     )
@@ -179,7 +219,7 @@ def test_crawl_pool_executes_everything_with_apex_serial_guarantee(pool_db) -> N
     assert evidence["profile"] == "crawl-pool-run-v1"
     assert evidence["status_counts"] == {"captured": 12}
     assert evidence["completed"] == 12
-    # apex-serial: no apex ever had two requests in flight
+    # apex-serial dispatch: no apex ever had two requests in flight
     assert concurrent_by_apex and all(peak == 1 for peak in concurrent_by_apex.values())
 
     db = pool_db()
@@ -190,77 +230,36 @@ def test_crawl_pool_executes_everything_with_apex_serial_guarantee(pool_db) -> N
         db.close()
 
 
-def test_crawl_pool_politeness_defers_same_apex_starts(pool_db) -> None:
-    _seed(pool_db, apexes=1, per_apex=3)
-    starts: list[float] = []
-    lock = threading.Lock()
-
-    class Exec:
-        @staticmethod
-        def execute_url(db, *, url, url_id):
-            with lock:
-                starts.append(time.monotonic())
-            capture = GetCapture(url_id=url_id, script_id=0, artifact_id=0, http_status=200)
-            db.add(capture)
-            db.flush()
-            from webarchiver.application.script_execution_types import ScriptExecutionResult
-
-            return ScriptExecutionResult(
-                script_path="scripts/route/0/0.py",
-                script_id=0,
-                capture_id=capture.id,
-                capture_kind="get",
-                result={"status": "ok"},
-            )
-
-    runner = FrontierRunner(script_execution=Exec(), flush_every=1000)
-    pool = CrawlPool(
-        runner,
-        workers=3,
-        min_interval_seconds=0.1,
-        jitter_seconds=0.0,
-        session_factory=pool_db,
-        idle_sleep_seconds=0.005,
-    )
-
-    evidence = pool.crawl(max_seconds=30.0, max_iterations=3)
-
-    assert evidence["status_counts"] == {"captured": 3}
-    gaps = [second - first for first, second in zip(sorted(starts), sorted(starts)[1:])]
-    assert all(gap >= 0.09 for gap in gaps), gaps  # min interval between same-apex starts
-
-
-def test_crawl_pool_settles_deferred_items_without_stamping(pool_db) -> None:
-    """Items selected but never attempted (budget hit) release the barrier
-    without recording an attempt, so the next round re-selects them."""
+def test_crawl_pool_defers_apex_not_yet_due(pool_db) -> None:
+    """An apex inside its politeness window is deferred, not dispatched —
+    the pool peeks the shared throttle rather than parking a worker on it."""
     _seed(pool_db, apexes=1, per_apex=2)
 
     class Exec:
         @staticmethod
         def execute_url(db, *, url, url_id):
-            capture = GetCapture(url_id=url_id, script_id=0, artifact_id=0, http_status=200)
-            db.add(capture)
-            db.flush()
-            from webarchiver.application.script_execution_types import ScriptExecutionResult
-
-            return ScriptExecutionResult(
-                script_path="scripts/route/0/0.py",
-                script_id=0,
-                capture_id=capture.id,
-                capture_kind="get",
-                result={"status": "ok"},
-            )
+            return _capture_result(db, url_id)
 
     runner = FrontierRunner(script_execution=Exec(), flush_every=1000)
-    # Huge politeness interval: the second same-apex item can never start.
+    throttle = ApexThrottle(min_interval_seconds=3600.0)
     pool = CrawlPool(
         runner,
         workers=2,
-        min_interval_seconds=3600.0,
-        jitter_seconds=0.0,
+        throttle=throttle,
         session_factory=pool_db,
         idle_sleep_seconds=0.005,
     )
+    # The first execution stamps the apex (as the fetch primitive would);
+    # the second item then sits behind the hour-long window.
+    original = pool._execute
+
+    def execute_and_stamp(item):
+        try:
+            return original(item)
+        finally:
+            throttle.stamp(item.apex_key)
+
+    pool._execute = execute_and_stamp
 
     evidence = pool.crawl(max_seconds=0.5)
 
@@ -315,25 +314,13 @@ def test_crawl_pool_survives_a_crashed_worker_and_settles_its_selection(pool_db)
             calls["count"] += 1
             if calls["count"] == 1:
                 return "unsupported-result-type"  # run_selected raises RuntimeError
-            capture = GetCapture(url_id=url_id, script_id=0, artifact_id=0, http_status=200)
-            db.add(capture)
-            db.flush()
-            from webarchiver.application.script_execution_types import ScriptExecutionResult
-
-            return ScriptExecutionResult(
-                script_path="scripts/route/0/0.py",
-                script_id=0,
-                capture_id=capture.id,
-                capture_kind="get",
-                result={"status": "ok"},
-            )
+            return _capture_result(db, url_id)
 
     runner = FrontierRunner(script_execution=Exec(), flush_every=1000)
     pool = CrawlPool(
         runner,
         workers=1,
-        min_interval_seconds=0.0,
-        jitter_seconds=0.0,
+        throttle=ApexThrottle(min_interval_seconds=0.0),
         session_factory=pool_db,
         idle_sleep_seconds=0.005,
     )
