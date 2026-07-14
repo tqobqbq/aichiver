@@ -19,7 +19,7 @@ def test_post_baseline_uses_the_single_site_script_contract_without_codec_storag
     from scripts.system.site_script_base import SiteScript
 
     assert issubclass(PostBaselineCrawlerScript, SiteScript)
-    assert PostBaselineCrawlerScript.save_useful_information_only is False
+    assert PostBaselineCrawlerScript.codec_records is False
 
 
 def test_all_route_modules_expose_kind_aware_render_capture() -> None:
@@ -42,7 +42,7 @@ def test_generated_style_script_artifact_payload_keeps_useful_text_not_template_
     from webarchiver.capture.base import CaptureResult
 
     class GeneratedStyleScript(BaselineCrawlerScript):
-        save_useful_information_only = True
+        codec_records = True
         extraction_schema = {"record_type": "article", "fields": [], "key_fields": []}
         generated_spec_save_policy = {"useful_information": ["article body"], "template_noise": ["nav"]}
 
@@ -388,7 +388,7 @@ def test_baseline_capture_fetches_network_resource_again_without_pending_cache(m
     monkeypatch.setattr("scripts.system.baseline_script_base.ScriptContext", FakeContext)
     result = Script().capture_url(9, "https://cdn.example.com/app.js")
 
-    assert result["capture_kind"] == "get"
-    assert result["artifact_id"] == 34
+    assert result.kind == "get"
+    assert result.result["artifact_id"] == 34
     assert FakeContext.artifact_bytes == b"console.log('refetched')"
     assert session_factory.db.committed is True

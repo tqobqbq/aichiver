@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-from dataclasses import dataclass, field
 from datetime import UTC, datetime
 import json
 
@@ -15,32 +14,10 @@ from webarchiver.parsing.html import parse_html
 from webarchiver.replay.render_context import RenderContext, render_context_message
 from webarchiver.replay.render_interpretation import build_render_context
 from webarchiver.scoring.topic_page_scorer import score_topic_page
+from webarchiver.script_runtime.binding import RecordedCapture
 from webarchiver.script_runtime.context import ScriptContext
 from webarchiver.settings import get_settings
 from webarchiver.scoring.topic_profile import TopicProfile, load_topic_profile
-
-
-@dataclass(slots=True)
-class SaveResult:
-    """Outcome of a script's save_data step.
-
-    storage_kind records where the useful data landed so the platform and the
-    script's render() agree on how to read it back:
-      - "capture_artifact": GET/POST capture + response Artifact (raw or useful JSON)
-      - "artifact_only": Artifact stored without a record_view row
-      - "custom_table": rows written to a script-owned table
-      - "none": nothing persisted (e.g. URL-dedupe-only scripts)
-    """
-
-    capture_id: int | None
-    artifact_id: int | None
-    storage_kind: str
-    url_id: int | None = None
-    request_body_id: int | None = None
-    record_view: dict | None = None
-    saved_records: list[dict] | None = None
-    assert_html: str | None = None
-    extra: dict = field(default_factory=dict)
 
 
 def is_html_capture(capture_result: object) -> bool:
@@ -52,8 +29,19 @@ def is_html_capture(capture_result: object) -> bool:
 
 
 class CapturePipeline:
+    """Platform capture primitives, composed by scripts.
+
+    ``standard_capture`` is the convenience that reproduces the common
+    fetch → store → discover flow in one call; a script that wants finer
+    control calls ``fetch`` and ``store_capture`` directly, or skips storage
+    entirely (a listing page that only follows links to content-page scripts).
+    Every store records a ``RecordedCapture`` on the bound runtime, which is
+    the platform's own channel for the capture outcome — the script's return
+    value is free for script-to-script communication.
+    """
+
     script_tables = ["baseline_records"]
-    save_useful_information_only = False
+    codec_records = False
 
     def _discovered_url_ingestor(self) -> DiscoveredUrlIngestor:
         return DiscoveredUrlIngestor()
@@ -95,7 +83,7 @@ class CapturePipeline:
         capture_result: CaptureResult,
     ) -> tuple[bytes, str, int]:
         response_bytes = capture_result.raw_bytes or (capture_result.html or capture_result.text_content or "").encode("utf-8")
-        if not self.save_useful_information_only or not is_html_capture(capture_result):
+        if not self.codec_records or not is_html_capture(capture_result):
             fallback = "text/html" if is_html_capture(capture_result) else "application/octet-stream"
             return response_bytes, capture_result.content_type or fallback, 0
 
@@ -121,14 +109,21 @@ class CapturePipeline:
 
         return CaptureOrchestrator().capture(url, requests_transport=self.capture_transport, db=db)
 
-    def save_data(
+    def store_capture(
         self,
         ctx: ScriptContext,
         url: str,
         capture_result: CaptureResult,
         *,
         request_spec=None,
-    ) -> SaveResult:
+    ) -> RecordedCapture:
+        """Persist one capture (url row + artifact + capture row) and record it.
+
+        Returns a RecordedCapture carrying the platform's view of the store —
+        capture kind/id, the codec record_view (when this script extracts
+        records), and the evidence the frontier reads.
+        """
+
         capture_kind = str(getattr(request_spec, "method", "get")).lower()
         request_body_id = None
         if capture_kind == "post":
@@ -153,7 +148,7 @@ class CapturePipeline:
             capture_result=capture_result,
         )
         artifact = ctx.store_artifact(response_bytes, artifact_content_type)
-        site_ai_record = self.site_ai_record_view(
+        record_view = self.site_ai_record_view(
             script_id=ctx.script_id,
             url=url,
             capture_result=capture_result,
@@ -183,22 +178,33 @@ class CapturePipeline:
             capture = GetCapture(artifact_id=artifact.id, **capture_kwargs)
         ctx.db.add(capture)
         ctx.db.flush()
-        return SaveResult(
-            capture_id=capture.id,
-            artifact_id=artifact.id,
-            storage_kind="capture_artifact",
-            url_id=url_row.id,
-            request_body_id=request_body_id,
-            record_view=site_ai_record,
-            assert_html=capture_result.html or "",
-            extra={
-                "self_validation_passed": bool(response_bytes),
-                "status_code": capture_result.status_code,
-                "artifact_content_type": artifact_content_type,
-                "source_content_type": capture_result.content_type,
-                "artifact_processor_script_id": artifact_processor_script_id,
-            },
-        )
+
+        result: dict[str, object] = {
+            "capture_kind": capture_kind,
+            "capture_id": capture.id,
+            "artifact_id": artifact.id,
+            "content_type": capture_result.content_type,
+            "url_id": url_row.id,
+            "_self_validation_passed": bool(response_bytes),
+            "_status_code": capture_result.status_code,
+            "_artifact_content_type": artifact_content_type,
+            "_source_content_type": capture_result.content_type,
+            "_artifact_processor_script_id": artifact_processor_script_id,
+        }
+        if capture_kind == "post":
+            result["request_body_id"] = request_body_id
+            result["response_artifact_id"] = artifact.id
+        if record_view is not None:
+            result["record_view"] = record_view
+            result["_site_ai_assert_html"] = capture_result.html or ""
+        codec_assert = getattr(self, "_last_codec_assert", None)
+        if isinstance(codec_assert, dict):
+            result["_site_ai_codec_assert"] = codec_assert
+        recorded = RecordedCapture(kind=capture_kind, id=capture.id, result=result, record_view=record_view)
+        runtime = _current_runtime_or_none(ctx.script_id)
+        if runtime is not None:
+            runtime.record_capture(recorded)
+        return recorded
 
     def discover_urls(
         self,
@@ -223,12 +229,21 @@ class CapturePipeline:
         )
         return discovered
 
-    def capture_url(self, script_id: int, url: str, **kwargs) -> dict:
+    def capture_url(self, script_id: int, url: str, **kwargs) -> object:
         _ = kwargs
-        return self._capture_request(script_id=script_id, url=url)
+        return self.standard_capture(url, script_id=script_id)
 
-    def _capture_request(self, *, script_id: int, url: str, request_spec=None) -> dict:
+    def standard_capture(self, url: str, *, script_id: int, request_spec=None) -> RecordedCapture:
+        """Fetch, store, and discover in one call — the common capture flow.
+
+        Records the capture on the runtime and returns it, so a caller (e.g. a
+        listing-page script) can read the extracted record. Nested captures
+        (script routed from script) open a savepoint so a child failure cannot
+        roll back the parent.
+        """
+
         capture_kind = str(getattr(request_spec, "method", "get")).lower()
+        self._last_codec_assert = None
         runtime = _current_runtime_or_none(script_id)
         owns_session = runtime is None
         db = SessionLocal() if owns_session else runtime.db
@@ -239,24 +254,17 @@ class CapturePipeline:
             ctx = ScriptContext(db=db, script_id=script_id)
             if request_spec is None:
                 capture_result = self.fetch(url, db=db)
-                save = self.save_data(ctx, url, capture_result)
+                recorded = self.store_capture(ctx, url, capture_result)
             else:
                 capture_result = self.fetch_request(request_spec, db=db)
-                save = self.save_data(
-                    ctx,
-                    url,
-                    capture_result,
-                    request_spec=request_spec,
-                )
+                recorded = self.store_capture(ctx, url, capture_result, request_spec=request_spec)
+            result = recorded.result
             is_html = is_html_capture(capture_result)
             page_topic_score = None
             page_quality = None
             if is_html:
                 source_html = capture_result.html or capture_result.text_content or ""
-                page_topic_score = score_topic_page(
-                    source_html,
-                    self._load_topic_profile_or_none(db),
-                )
+                page_topic_score = score_topic_page(source_html, self._load_topic_profile_or_none(db))
                 page_quality = page_quality_evidence(readability_signal(source_html))
             discovered = (
                 self.discover_urls(ctx, url, capture_result, page_topic_score=page_topic_score or 0)
@@ -266,16 +274,16 @@ class CapturePipeline:
             capture_succeeded = _capture_succeeded(capture_result)
             ctx.record_trial(
                 capture_kind=capture_kind,
-                capture_id=save.capture_id,
+                capture_id=recorded.id,
                 success=capture_succeeded,
-                self_validation_passed=bool(save.extra.get("self_validation_passed")),
+                self_validation_passed=bool(result.get("_self_validation_passed")),
                 validation_report_json={
-                    "raw_present": bool(save.extra.get("self_validation_passed")),
-                    "status_code": save.extra.get("status_code"),
-                    "content_type": save.extra.get("artifact_content_type"),
-                    "source_content_type": save.extra.get("source_content_type"),
-                    "artifact_processor_script_id": save.extra.get("artifact_processor_script_id"),
-                    "request_body_id": save.request_body_id,
+                    "raw_present": bool(result.get("_self_validation_passed")),
+                    "status_code": result.get("_status_code"),
+                    "content_type": result.get("_artifact_content_type"),
+                    "source_content_type": result.get("_source_content_type"),
+                    "artifact_processor_script_id": result.get("_artifact_processor_script_id"),
+                    "request_body_id": result.get("request_body_id"),
                     "discovered_count": len(discovered),
                 },
             )
@@ -291,10 +299,8 @@ class CapturePipeline:
             if runtime is not None:
                 runtime.url_pool.flush(db)
             self._record_url_capture_state(
-                db,
-                save=save,
-                capture_kind=capture_kind,
-                capture_result=capture_result,
+                db, url_id=result.get("url_id"), capture_kind=capture_kind,
+                capture_id=recorded.id, capture_result=capture_result,
             )
             if runtime is not None:
                 runtime.url_pool.invalidate(url)
@@ -302,16 +308,7 @@ class CapturePipeline:
                 savepoint.commit()
             elif owns_session or runtime.transaction_depth == 0:
                 db.commit()
-            result = {
-                "capture_kind": capture_kind,
-                "capture_id": save.capture_id,
-                "artifact_id": save.artifact_id,
-                "discovered_count": len(discovered),
-                "content_type": capture_result.content_type,
-            }
-            if capture_kind == "post":
-                result["request_body_id"] = save.request_body_id
-                result["response_artifact_id"] = save.artifact_id
+            result["discovered_count"] = len(discovered)
             if page_topic_score is not None:
                 result["page_topic_score"] = page_topic_score
             if page_quality is not None:
@@ -321,17 +318,7 @@ class CapturePipeline:
             escalation = capture_result.metadata.get("escalation") if isinstance(capture_result.metadata, dict) else None
             if escalation:
                 result["escalation"] = escalation
-            if save.record_view is not None:
-                result["record_view"] = save.record_view
-                result["_site_ai_assert_html"] = save.assert_html or ""
-            if save.saved_records is not None:
-                result["saved_records"] = save.saved_records
-            if save.storage_kind != "capture_artifact":
-                result["_site_ai_storage_kind"] = save.storage_kind
-                result["_site_ai_assert_html"] = save.assert_html or ""
-            if isinstance(save.extra.get("codec_assert"), dict):
-                result["_site_ai_codec_assert"] = save.extra["codec_assert"]
-            return result
+            return recorded
         except Exception:
             if savepoint is not None:
                 savepoint.rollback()
@@ -349,18 +336,19 @@ class CapturePipeline:
         self,
         db,
         *,
-        save: SaveResult,
+        url_id: int | None,
         capture_kind: str,
+        capture_id: int | None,
         capture_result: CaptureResult,
     ) -> None:
-        if capture_kind != "get" or save.url_id is None or not hasattr(db, "get"):
+        if capture_kind != "get" or url_id is None or not hasattr(db, "get"):
             return
-        row = db.get(GetUrl, save.url_id)
+        row = db.get(GetUrl, url_id)
         if row is None:
             return
         now = datetime.now(UTC)
         row.last_attempted_at = now
-        row.last_capture_id = save.capture_id
+        row.last_capture_id = capture_id
         row.last_http_status = capture_result.status_code
         escalation = (
             capture_result.metadata.get("escalation")
@@ -612,7 +600,7 @@ class CapturePipeline:
         capture_result: CaptureResult,
         artifact_id: int,
     ) -> dict[str, object] | None:
-        if not self.save_useful_information_only:
+        if not self.codec_records:
             return None
         source_url = capture_result.final_url or url
         source_text = capture_result.html or capture_result.text_content or (capture_result.raw_bytes or b"").decode("utf-8", errors="ignore")
@@ -762,4 +750,4 @@ def _relevant_child_count(discovered: list[dict[str, object]]) -> int:
 BaselineCrawlerScript = CapturePipeline
 
 
-__all__ = ["BaselineCrawlerScript", "CapturePipeline", "SaveResult", "is_html_capture"]
+__all__ = ["BaselineCrawlerScript", "CapturePipeline", "is_html_capture"]

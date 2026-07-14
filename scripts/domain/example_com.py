@@ -8,7 +8,7 @@ from scripts.system.script_base import ScriptBase
 
 class ExampleComScript(ScriptBase):
     script_tables = ["example_com_records"]
-    save_useful_information_only = False
+    codec_records = False
 
     def capture_transport(self, url: str):
         return fetch_url(url)

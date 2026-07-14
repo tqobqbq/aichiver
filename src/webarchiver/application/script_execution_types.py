@@ -5,9 +5,18 @@ from dataclasses import dataclass, field
 
 @dataclass(slots=True)
 class ScriptExecutionResult:
+    """Platform view of one script execution.
+
+    ``capture_kind``/``capture_id`` identify the frame's primary stored
+    capture, read from the runtime's RecordedCapture channel — a script that
+    stores nothing leaves them None. ``result`` is the platform-side evidence
+    dict for that capture; the script's own return value is script-to-script
+    communication and is not carried here.
+    """
+
     script_path: str
-    capture_id: int
-    capture_kind: str
+    capture_id: int | None
+    capture_kind: str | None
     script_id: int
     result: dict | None = None
     is_trial: bool = False

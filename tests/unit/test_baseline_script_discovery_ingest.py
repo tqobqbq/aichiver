@@ -142,7 +142,7 @@ def test_is_html_capture_routes_on_response_content_type() -> None:
 def test_artifact_payload_stores_non_html_as_raw_bytes_even_in_useful_mode() -> None:
     module = _load_baseline_module()
     script = _script(module)
-    script.save_useful_information_only = True
+    script.codec_records = True
 
     png = CaptureResult(request_url="u", content_type="image/png", raw_bytes=b"\x89PNG-bytes")
     payload, content_type, processor_script_id = script.artifact_payload(script_id=5, url="u", capture_result=png)

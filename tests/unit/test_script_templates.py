@@ -12,7 +12,7 @@ def test_render_script_template_contains_class_name() -> None:
     assert 'from scripts.system.script_base import ScriptBase' in content
     assert 'class MyGeneratedScript(ScriptBase)' in content
     assert 'generated_records' in content
-    assert 'save_useful_information_only = True' in content
+    assert 'codec_records = True' in content
     assert 'package_dir = str(_Path(__file__).resolve().parent)' in content
     assert 'render_capture = _SCRIPT.render_capture' in content
     assert 'run = _SCRIPT.run' in content

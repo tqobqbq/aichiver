@@ -9,7 +9,7 @@ class DefaultRouteScript(ScriptBase):
     package_dir = str(_Path(__file__).resolve().parent)
     script_provenance_path = str(_Path(__file__).resolve())
     script_tables = ["default_route_records"]
-    save_useful_information_only = False
+    codec_records = False
 
 
 _SCRIPT = DefaultRouteScript()

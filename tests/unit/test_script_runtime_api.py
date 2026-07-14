@@ -163,7 +163,7 @@ def test_failed_nested_capture_restores_parent_url_buffer() -> None:
     engine, db = _db()
 
     class FailingScript(ScriptBase):
-        save_useful_information_only = False
+        codec_records = False
 
         def capture_providers(self):
             return ()

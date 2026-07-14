@@ -8,7 +8,7 @@ from scripts.system.script_base import ScriptBase
 class PostBaselineCrawlerScript(ScriptBase):
     """Keep complete POST responses instead of codec-derived records."""
 
-    save_useful_information_only = False
+    codec_records = False
 
 
 _SCRIPT = PostBaselineCrawlerScript()

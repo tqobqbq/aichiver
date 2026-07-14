@@ -180,19 +180,33 @@ class ScriptExecutionService:
         module = self._load_script_module(script_path)
         runtime = self._runtime(db, script_id=script_id, script_path=script_path)
         with bind_runtime(runtime):
-            result = module.capture_url(script_id=script_id, url=url, **capture_kwargs)
+            returned = module.capture_url(script_id=script_id, url=url, **capture_kwargs)
             if runtime.url_pool.flush(db):
                 db.commit()
-        capture_kind = result.get("capture_kind")
-        capture_id = result.get("capture_id")
-        if not capture_kind or capture_id is None:
-            raise ScriptNotFoundError("Script did not return required capture_id and capture_kind")
+        # The capture outcome comes from the platform's own channel — the
+        # RecordedCapture the store primitive left on the runtime. The
+        # script's return value stays free-form (script-to-script data);
+        # legacy dict returns are read as a fallback so externally authored
+        # modules that never call the store primitive keep working.
+        recorded = runtime.primary_capture()
+        if recorded is not None:
+            capture_kind: str | None = recorded.kind
+            capture_id: int | None = recorded.id
+            evidence = recorded.result
+        elif isinstance(returned, dict) and returned.get("capture_id") is not None:
+            capture_kind = str(returned.get("capture_kind") or "get")
+            capture_id = int(returned["capture_id"])  # legacy module contract
+            evidence = returned
+        else:
+            capture_kind = None
+            capture_id = None
+            evidence = {}
         return ScriptExecutionResult(
             script_path=module.__file__ or "",
-            capture_id=int(capture_id),
-            capture_kind=str(capture_kind),
+            capture_id=capture_id,
+            capture_kind=capture_kind,
             script_id=script_id,
-            result=result,
+            result=evidence,
             is_trial=is_trial,
             trial_run_id=trial_run_id,
         )
@@ -218,12 +232,10 @@ class ScriptExecutionService:
         result = worker_result.payload or {}
         capture_kind = result.get("capture_kind")
         capture_id = result.get("capture_id")
-        if not capture_kind or capture_id is None:
-            raise ScriptNotFoundError("Script did not return required capture_id and capture_kind")
         return ScriptExecutionResult(
             script_path=script_path,
-            capture_id=int(capture_id),
-            capture_kind=str(capture_kind),
+            capture_id=int(capture_id) if capture_id is not None else None,
+            capture_kind=str(capture_kind) if capture_kind else None,
             script_id=script_id,
             result=result,
             is_trial=is_trial,

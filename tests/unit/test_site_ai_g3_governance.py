@@ -1936,7 +1936,6 @@ def _custom_table_service_for_package(crawler_path: Path, *, db=None) -> ScriptE
             return {
                 "capture_kind": "get",
                 "capture_id": capture_id,
-                "_site_ai_storage_kind": "custom_table",
                 "_site_ai_assert_html": html,
             }
 
@@ -1949,8 +1948,11 @@ def _custom_table_service_for_package(crawler_path: Path, *, db=None) -> ScriptE
     )
 
 
-def test_custom_table_storage_skips_record_view_and_still_trials(db, tmp_path) -> None:
+def test_self_storing_contract_skips_record_view_and_still_trials(db, tmp_path) -> None:
     package, _script, _router_path, crawler_path = _create_site_ai_package(db, tmp_path)
+    template = _template()
+    template.meta["record_identity"] = {"url_to_record_cardinality": "none"}
+    (crawler_path.parent / "0.codec.html").write_text(to_codec_html(template), encoding="utf-8")
     service = _custom_table_service_for_package(crawler_path, db=db)
 
     for index in range(10):

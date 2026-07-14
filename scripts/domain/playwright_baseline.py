@@ -6,7 +6,7 @@ from scripts.system.script_base import ScriptBase
 
 class PlaywrightBaselineScript(ScriptBase):
     script_tables = ["playwright_baseline_records"]
-    save_useful_information_only = False
+    codec_records = False
 
     def capture_transport(self, url: str):
         return capture_with_playwright(url)

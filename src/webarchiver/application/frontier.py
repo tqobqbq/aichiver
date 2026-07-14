@@ -177,13 +177,14 @@ class FrontierRunner:
             return payload
 
         capture_id = result.capture_id if isinstance(result.capture_id, int) else None
-        if not result.is_trial:
+        if not result.is_trial and capture_id is not None:
             # Index before settling the outcome: once the watermark says this
-            # URL is done, its replay index row must already be durable.
+            # URL is done, its replay index row must already be durable. A
+            # capture that stored nothing (capture_id is None) has no index row.
             upsert_replay_urlkey_capture_index(
                 db,
                 capture_kind=str(result.capture_kind),
-                capture_id=int(result.capture_id),
+                capture_id=capture_id,
             )
         self._record_success(
             db,

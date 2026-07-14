@@ -200,8 +200,8 @@ def test_site_script_fetch_uses_same_provider_pipeline_for_post_and_preserves_ex
     ]
 
 
-def test_site_script_defaults_to_useful_information_capture() -> None:
-    assert SiteScript.save_useful_information_only is True
+def test_site_script_defaults_to_codec_record_extraction() -> None:
+    assert SiteScript.codec_records is True
 
 
 def test_site_script_record_lookup_uses_canonical_get_identity_without_crossing_ports() -> None:
@@ -374,8 +374,8 @@ def test_post_baseline_capture_does_not_require_a_site_ai_codec(monkeypatch) -> 
     with Session() as db:
         assert db.query(PostCapture).count() == 1
         assert db.query(RequestBody).count() == 1
-    assert result["capture_kind"] == "post"
-    assert "record_view" not in result
+    assert result.kind == "post"
+    assert result.record_view is None
     engine.dispose()
 
 
@@ -443,9 +443,9 @@ def test_post_capture_uses_canonical_request_body_and_shared_save_semantics(monk
                 },
             }
 
-        def save_data(self, ctx, url, capture_result, *, request_spec=None):
+        def store_capture(self, ctx, url, capture_result, *, request_spec=None):
             self.saved_request_spec = request_spec
-            return super().save_data(
+            return super().store_capture(
                 ctx,
                 url,
                 capture_result,
@@ -470,7 +470,7 @@ def test_post_capture_uses_canonical_request_body_and_shared_save_semantics(monk
         assert capture.request_body_id == request_body.id
         # POST endpoint identity carries the request content type, not the body.
         assert url_row.request_content_type_code == request_body.request_content_type_code
-        assert capture.response_artifact_id == result["response_artifact_id"]
+        assert capture.response_artifact_id == result.result["response_artifact_id"]
         assert capture.artifact_processor_script_id == 99
         assert db.get(Artifact, request_body.artifact_id).size_bytes == 0
         # POST is fire-once: no retry/idempotency machinery on the persisted rows.
@@ -479,12 +479,12 @@ def test_post_capture_uses_canonical_request_body_and_shared_save_semantics(monk
 
     assert script.saved_request_spec.method == "post"
     assert not hasattr(script.saved_request_spec, "retry_safe")
-    assert result["capture_kind"] == "post"
-    assert result["request_body_id"] == request_body.id
-    assert result["artifact_id"] == result["response_artifact_id"]
-    assert result["record_view"]["title"] == "Saved"
-    assert "request_artifact_id" not in result
-    assert "request_content_type_code" not in result
+    assert result.kind == "post"
+    assert result.result["request_body_id"] == request_body.id
+    assert result.result["artifact_id"] == result.result["response_artifact_id"]
+    assert result.record_view["title"] == "Saved"
+    assert "request_artifact_id" not in result.result
+    assert "request_content_type_code" not in result.result
     engine.dispose()
 
 
@@ -523,7 +523,7 @@ def test_capture_url_rolls_back_and_closes_session_when_provider_raises(monkeypa
     assert db.closed is True
 
 
-def test_save_data_persists_proxy_endpoint_id_from_capture_metadata(monkeypatch) -> None:
+def test_store_capture_persists_proxy_endpoint_id_from_capture_metadata(monkeypatch) -> None:
     from types import SimpleNamespace
 
     from sqlalchemy import create_engine
@@ -567,7 +567,7 @@ def test_save_data_persists_proxy_endpoint_id_from_capture_metadata(monkeypatch)
             return responses.pop(0)
 
     class Script(SiteScript):
-        save_useful_information_only = False
+        codec_records = False
 
         def capture_providers(self):
             return (Provider(),)

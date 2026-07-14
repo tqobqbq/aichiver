@@ -13,6 +13,23 @@ from webarchiver.settings import get_settings
 
 
 @dataclass(slots=True)
+class RecordedCapture:
+    """One platform-stored capture, observed at the store primitive.
+
+    The platform's own channel for "what did this script frame capture":
+    execute_with_script and site_ai execution read it from the runtime
+    instead of parsing the script's (free-form) return value. ``result`` is
+    the platform-side evidence dict (capture identity, content type,
+    discovery counts, codec assert, escalation outcome).
+    """
+
+    kind: str
+    id: int
+    result: dict = field(default_factory=dict)
+    record_view: dict | None = None
+
+
+@dataclass(slots=True)
 class ScriptRuntime:
     db: Session
     script_id: int
@@ -23,6 +40,7 @@ class ScriptRuntime:
     call_stack: tuple[tuple[str, str, str], ...] = ()
     max_route_depth: int = 16
     transaction_depth: int = 0
+    captures: list[RecordedCapture] = field(default_factory=list)
 
     def child(self, *, script_id: int, script_path: str, action: str, url: str) -> "ScriptRuntime":
         frame = (action, url, script_path)
@@ -36,7 +54,14 @@ class ScriptRuntime:
             script_path=script_path,
             call_stack=(*self.call_stack, frame),
             transaction_depth=self.transaction_depth + 1,
+            captures=[],  # per-frame sink: a child's captures are its own
         )
+
+    def record_capture(self, capture: RecordedCapture) -> None:
+        self.captures.append(capture)
+
+    def primary_capture(self) -> RecordedCapture | None:
+        return self.captures[-1] if self.captures else None
 
 
 _CURRENT_RUNTIME: ContextVar[ScriptRuntime | None] = ContextVar(
@@ -73,4 +98,4 @@ def _default_url_pool() -> UrlOperationPool:
     )
 
 
-__all__ = ["ScriptRuntime", "bind_runtime", "current_runtime"]
+__all__ = ["RecordedCapture", "ScriptRuntime", "bind_runtime", "current_runtime"]

@@ -6,7 +6,7 @@ from scripts.system.script_base import ScriptBase
 
 class RequestsBaselineScript(ScriptBase):
     script_tables = ["requests_baseline_records"]
-    save_useful_information_only = False
+    codec_records = False
 
     def capture_transport(self, url: str):
         return fetch_url(url)

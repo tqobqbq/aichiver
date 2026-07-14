@@ -36,6 +36,18 @@ def default_site_ai_generation_policy(payload: dict[str, object], url: str | Non
     return True
 
 
+def _index_capture_for_replay(db: Session, result: Any) -> None:
+    """Index a stored capture for URL-key replay.
+
+    A script may store nothing (``capture_id`` is None); there is no capture
+    row to index in that case, so indexing is skipped.
+    """
+    if isinstance(result.capture_id, int) and result.capture_kind:
+        upsert_replay_urlkey_capture_index(
+            db, capture_kind=str(result.capture_kind), capture_id=result.capture_id
+        )
+
+
 def _capture_result_payload(url: str, result: Any) -> dict[str, object]:
     payload = {
         "url": url,
@@ -144,7 +156,7 @@ class ArchiveService:
                 "package_id": result.package_id,
                 "trial_run_id": result.trial_run_id,
             }
-        upsert_replay_urlkey_capture_index(db, capture_kind=str(result.capture_kind), capture_id=int(result.capture_id))
+        _index_capture_for_replay(db, result)
         payload = _capture_result_payload(url, result)
         self._attach_site_ai_generation(db, payload, url=url)
         return payload
@@ -159,13 +171,13 @@ class ArchiveService:
         include_readability_signal: bool = False,
     ) -> dict[str, object]:
         result = self.script_execution.execute_with_script(db, url=url, script_id=script_id, use_worker=use_worker)
-        upsert_replay_urlkey_capture_index(db, capture_kind=str(result.capture_kind), capture_id=int(result.capture_id))
+        _index_capture_for_replay(db, result)
         payload = _capture_result_payload(url, result)
-        if include_readability_signal:
+        if include_readability_signal and isinstance(result.capture_id, int) and result.capture_kind:
             readable_text_extraction = _capture_readable_text_extraction(
                 db,
                 capture_kind=str(result.capture_kind),
-                capture_id=int(result.capture_id),
+                capture_id=result.capture_id,
             )
             if readable_text_extraction is not None:
                 payload["readable_text_extraction"] = readable_text_extraction

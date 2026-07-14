@@ -4,8 +4,9 @@ from collections.abc import Mapping
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
 
-from scripts.system.baseline_script_base import CapturePipeline
+from scripts.system.baseline_script_base import CapturePipeline, _current_runtime_or_none
 from webarchiver.http_content_type import normalize_request_content_type_header
+from webarchiver.script_runtime.binding import RecordedCapture
 from webarchiver.script_runtime.contracts import (
     CaptureDecision,
     ResourceResponse,
@@ -64,31 +65,29 @@ class ScriptRequestSpec:
 class ScriptBase(CapturePipeline):
     """Single public base for routed scripts.
 
-    Capture still flows through BaselineCrawlerScript (fetch -> save_data ->
-    discover_urls); a subclass selects where useful data lands via the
-    SaveResult.storage_kind returned from save_data. Render is overridden to be
-    record-backed: it reads the platform-stored record_view rows for this apex
-    and renders them through the single records.render_records path, so the
-    package render and the review/query render emit identical HTML.
+    The platform provides capture primitives (fetch, store_capture,
+    discover_urls, table_* via script_api) and ``standard_capture`` composes
+    them for the common case; capture_url defaults to that composition and a
+    subclass may override it freely — its return value is script-to-script
+    communication, not a platform contract. The platform reads capture
+    outcomes from the runtime's RecordedCapture channel. Render is
+    record-backed: it reads the platform-stored record_view rows for this
+    apex and renders them through the single records.render_records path, so
+    the package render and the review/query render emit identical HTML.
 
-    The platform routes receive, capture and render through package router.py, then
-    loads the routed numbered module and calls its module-level capture_url,
-    render_url, or get_record_by_url entrypoint. The generated module binds
-    those names to a ScriptBase instance whose package_dir points at the apex
-    package root so the manifest (apex_domain_id, package_version) is reachable.
+    The platform routes receive, capture and render through package router.py,
+    then loads the routed numbered module and calls its module-level
+    capture_url, render_url, or get_record_by_url entrypoint. The generated
+    module binds those names to a ScriptBase instance whose package_dir points
+    at the apex package root so the manifest is reachable.
     """
 
     package_dir: str | None = None
 
-    # Storage strategy a subclass opts into:
-    #   "capture_artifact" (default) -> capture + response Artifact + platform record_view
-    #   "artifact_only"              -> capture + response Artifact, no record_view row
-    #   "custom_table"               -> capture anchor + codec-derived rows in a script-owned table
-    storage_kind: str = "capture_artifact"
-    custom_table_name: str | None = None
-    custom_table_columns: dict = {}
+    # Codec-driven record extraction: ON for generated site packages (each
+    # N.py owns a same-number N.codec.html), OFF for raw-response baselines.
+    codec_records: bool = True
     _last_codec_assert: dict | None = None
-    save_useful_information_only = True
     html_capture_ttl_seconds = 300
     asset_capture_ttl_seconds = 3600
     failure_backoff_base_seconds = 60
@@ -248,7 +247,7 @@ class ScriptBase(CapturePipeline):
                 result = updated
         return result
 
-    def capture_url(self, script_id: int, url: str, **kwargs) -> dict:
+    def capture_url(self, script_id: int, url: str, **kwargs) -> object:
         request_spec = self.request_spec(url, **kwargs)
         if request_spec.method == "get":
             decision = self.decide_capture(
@@ -261,18 +260,25 @@ class ScriptBase(CapturePipeline):
                     raise RuntimeError(
                         f"capture decision {decision.action} requires an existing capture"
                     )
-                return {
-                    "capture_kind": "get",
-                    "capture_id": decision.capture_id,
-                    "capture_action": decision.action,
-                    "capture_reason": decision.reason,
-                    "reused": decision.action == "reuse",
-                }
-        return self._capture_request(
-            script_id=script_id,
-            url=url,
-            request_spec=request_spec,
+                return self._record_reused_capture(script_id, decision)
+        return self.standard_capture(url, script_id=script_id, request_spec=request_spec)
+
+    def _record_reused_capture(self, script_id: int, decision) -> RecordedCapture:
+        recorded = RecordedCapture(
+            kind="get",
+            id=decision.capture_id,
+            result={
+                "capture_kind": "get",
+                "capture_id": decision.capture_id,
+                "capture_action": decision.action,
+                "capture_reason": decision.reason,
+                "reused": decision.action == "reuse",
+            },
         )
+        runtime = _current_runtime_or_none(script_id)
+        if runtime is not None:
+            runtime.record_capture(recorded)
+        return recorded
 
     def url_state(self, url: str) -> UrlState | None:
         try:
@@ -328,7 +334,7 @@ class ScriptBase(CapturePipeline):
         )
 
     def _codec_record_view(self, *, script_id, url, capture_result, artifact_id):
-        if not self.save_useful_information_only:
+        if not self.codec_records:
             return None
         self._last_codec_assert = None
         from webarchiver.site_ai.template_tree import assert_extract
@@ -384,59 +390,20 @@ class ScriptBase(CapturePipeline):
             url=url,
             capture_result=capture_result,
         )
-        if self.save_useful_information_only:
+        if self.codec_records:
             processor_id = script_id
         return payload, content_type, processor_id
-
-    def save_data(self, ctx, url, capture_result, *, request_spec=None):
-        self._last_codec_assert = None
-        result = super().save_data(
-            ctx,
-            url,
-            capture_result,
-            request_spec=request_spec,
-        )
-        if self._last_codec_assert is not None:
-            result.extra = {**result.extra, "codec_assert": self._last_codec_assert}
-        if self.storage_kind == "custom_table" and self.custom_table_name:
-            ensure = ctx.ensure_custom_table(self.custom_table_name, self.custom_table_columns)
-            rows = list(self.custom_table_rows(url, capture_result, result.record_view or {}))
-            write = ctx.write_custom_rows(self.custom_table_name, rows)
-            result.storage_kind = "custom_table"
-            result.saved_records = rows
-            result.record_view = None
-            result.extra = {
-                **result.extra,
-                "custom_table": {
-                    "name": self.custom_table_name,
-                    "ensure": ensure.get("status"),
-                    "write": write.get("status"),
-                },
-            }
-        elif self.storage_kind == "artifact_only":
-            result.storage_kind = "artifact_only"
-            result.record_view = None
-        return result
-
-    def custom_table_rows(self, url, capture_result, codec_record: dict) -> list[dict]:
-        """Rows to write to a script-owned table, derived from the routed codec record."""
-        _ = url, capture_result
-        columns = _custom_table_column_names(self.custom_table_columns)
-        row = {field: codec_record[field] for field in columns if field in codec_record}
-        return [row] if row else []
 
     def render(self, url: str, *, db=None, stage: str = "production") -> "object":
         from webarchiver.site_ai.contracts import RenderResult
 
-        if not self.save_useful_information_only:
+        if not self.codec_records:
             return super().render(url, db=db, stage=stage)
         return RenderResult.model_validate(self.render_url(url, db=db, stage=stage))
 
     def render_url(self, url: str, *, db=None, stage: str = "production") -> dict:
-        if not self.save_useful_information_only:
+        if not self.codec_records:
             return self.render_resource(url, db=db).to_dict()
-        if self.storage_kind == "custom_table" and self.custom_table_name:
-            return self._with_db(db, lambda session: self._render_custom_table(session))
         return self._with_db(db, lambda session: self._render_rows(self._query_url(session, url, stage=stage)))
 
     def render_resource(self, url: str, *, db=None) -> ResourceResponse:
@@ -507,32 +474,6 @@ class ScriptBase(CapturePipeline):
     def render_raw(self, url: str, body: bytes, *, content_type: str, capture) -> bytes:
         _ = url, content_type, capture
         return body
-
-    def _render_custom_table(self, session) -> dict:
-        from webarchiver.site_ai.records import render_records
-
-        rows = self._read_custom_table_rows(session)
-        manifest = self._manifest()
-        return render_records(
-            rows,
-            record_type=str(self.custom_table_name),
-            script_version=getattr(manifest, "package_version", None),
-        )
-
-    def _read_custom_table_rows(self, session) -> list[dict]:
-        from sqlalchemy import text
-
-        from webarchiver.db.identifiers import safe_sql_identifier
-
-        bind = session.get_bind()
-        if bind is None or bind.dialect.name != "postgresql" or not self.custom_table_name:
-            return []
-        try:
-            table = safe_sql_identifier(self.custom_table_name)
-            result = session.execute(text(f'SELECT * FROM "{table}" ORDER BY id ASC LIMIT 100'))
-            return [dict(row) for row in result.mappings().all()]
-        except Exception:
-            return []
 
     def get_record_by_url(self, url: str, *, db=None, stage: str = "production") -> list[dict]:
         return self._with_db(db, lambda session: [self._record_summary(row) for row in self._query_url(session, url, stage=stage)])
@@ -690,14 +631,6 @@ def _codec_quality(payload: dict) -> dict[str, object]:
     quality = payload.get("quality") if isinstance(payload.get("quality"), dict) else {}
     residual_breakdown = payload.get("residual_breakdown") if isinstance(payload.get("residual_breakdown"), dict) else {}
     return {**quality, **residual_breakdown}
-
-
-def _custom_table_column_names(columns: object) -> list[str]:
-    if isinstance(columns, dict):
-        return [str(name) for name in columns]
-    if isinstance(columns, (list, tuple)):
-        return [str(item[0]) for item in columns if isinstance(item, (list, tuple)) and item]
-    return []
 
 
 def _optional_request_method(value: object) -> str | None:

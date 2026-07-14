@@ -65,7 +65,7 @@ def test_run_capture_success(monkeypatch) -> None:
 
     def capture_url(**kwargs: object) -> dict[str, object]:
         captured.append(kwargs)
-        return {"capture": "ok"}
+        return {"capture_kind": "get", "capture_id": 17}
 
     monkeypatch.setattr(
         "webarchiver.worker.runtime.load_script_module",
@@ -76,8 +76,27 @@ def test_run_capture_success(monkeypatch) -> None:
     result = run_capture(session, request)
 
     assert result.ok
-    assert result.payload == {"capture": "ok"}
+    # Legacy dict returns still cross the process boundary as the payload.
+    assert result.payload == {"capture_kind": "get", "capture_id": 17}
     assert captured[0]["custom"] == "value"
+
+
+def test_run_capture_free_form_return_yields_empty_payload(monkeypatch) -> None:
+    """A script that stores nothing returns free-form data; the platform
+    reads outcomes from the RecordedCapture channel, so the payload is empty."""
+
+    def capture_url(**kwargs: object) -> dict[str, object]:
+        return {"capture": "ok"}
+
+    monkeypatch.setattr(
+        "webarchiver.worker.runtime.load_script_module",
+        lambda path: SimpleNamespace(capture_url=capture_url),
+    )
+    session = SessionMock(script=_make_script())
+    result = run_capture(session, CaptureRequest(url="https://example.com", script_id=3))
+
+    assert result.ok
+    assert result.payload == {}
 
 
 def test_run_capture_reserved_keys_filtered(monkeypatch) -> None:

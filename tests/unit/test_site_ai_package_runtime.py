@@ -184,56 +184,6 @@ def test_package_runtime_renders_via_site_script_extractor_entrypoint(tmp_path) 
         engine.dispose()
 
 
-def test_site_script_custom_table_render_is_dialect_safe_on_sqlite(tmp_path) -> None:
-    from sqlalchemy import create_engine
-    from sqlalchemy.orm import sessionmaker
-
-    from scripts.system.site_script_base import SiteScript
-    from webarchiver.db.session import Base
-
-    pkg_dir = tmp_path / "site_packages" / "ct.com"
-    pkg_dir.mkdir(parents=True)
-    (pkg_dir / "manifest.json").write_text(
-        json.dumps(
-            {
-                "manifest_version": 1,
-                "package_kind": "site_ai_apex_package",
-                "apex_hostname": "ct.com",
-                "apex_domain_id": 9,
-                "status": "approved",
-                "package_version": "v1",
-                "entrypoints": {
-                    "router": "router.py",
-                    "assertions": "assertions.py",
-                },
-            }
-        ),
-        encoding="utf-8",
-    )
-
-    class CustomTableScript(SiteScript):
-        package_dir = str(pkg_dir)
-        storage_kind = "custom_table"
-        custom_table_name = "ct_rows"
-        custom_table_columns = {"title": "text"}
-
-        def capture_transport(self, url):
-            raise NotImplementedError
-
-    engine = create_engine("sqlite+pysqlite:///:memory:", future=True)
-    Base.metadata.create_all(engine)
-    Session = sessionmaker(bind=engine, future=True)
-    db = Session()
-    try:
-        rendered = CustomTableScript().render("https://ct.com/a", db=db)
-        # Postgres custom table is absent on sqlite, but render stays safe + non-empty.
-        assert rendered.html
-        assert rendered.record_type == "ct_rows"
-    finally:
-        db.close()
-        engine.dispose()
-
-
 def test_site_script_artifact_payload_uses_real_crawler_script_id(tmp_path) -> None:
     from scripts.system.site_script_base import SiteScript
     from webarchiver.capture.base import CaptureResult
@@ -244,7 +194,7 @@ def test_site_script_artifact_payload_uses_real_crawler_script_id(tmp_path) -> N
 
     class NumberedScript(SiteScript):
         script_provenance_path = str(script_path)
-        save_useful_information_only = True
+        codec_records = True
 
         def capture_transport(self, url):
             raise NotImplementedError

@@ -15,6 +15,20 @@ from webarchiver.worker.contracts import ApplySchemaRequest, CaptureRequest, Tri
 _CAPTURE_RESERVED_KEYS = {"script_id", "url"}
 
 
+def _capture_payload(runtime: ScriptRuntime, returned: object) -> dict:
+    """The capture outcome crosses the worker process boundary as a dict.
+
+    Preference order matches execute_with_script: the runtime's RecordedCapture
+    channel first, then a legacy dict return, else empty (stored nothing).
+    """
+    recorded = runtime.primary_capture()
+    if recorded is not None:
+        return dict(recorded.result)
+    if isinstance(returned, dict) and returned.get("capture_id") is not None:
+        return returned
+    return {}
+
+
 def _validate_capture_identity(result: object) -> None:
     if not isinstance(result, dict):
         raise ValueError("trial capture returned invalid result")
@@ -36,14 +50,14 @@ def run_capture(db: Session, request: CaptureRequest) -> WorkerResult:
             route_resolver=RouteResolver(get_script_root()),
         )
         with bind_runtime(runtime):
-            result = capture_fn(
+            returned = capture_fn(
                 script_id=request.script_id,
                 url=request.url,
                 **filtered_extra,
             )
             if runtime.url_pool.flush(db):
                 db.commit()
-        return WorkerResult(ok=True, payload=result)
+        return WorkerResult(ok=True, payload=_capture_payload(runtime, returned))
     except Exception as exc:
         return WorkerResult(ok=False, error=str(exc))
 
@@ -79,14 +93,14 @@ def run_trial_capture(request: TrialCaptureRequest) -> WorkerResult:
             route_resolver=RouteResolver(get_script_root()),
         )
         with bind_runtime(runtime):
-            result = capture_fn(
+            returned = capture_fn(
                 script_id=script_id,
                 url=request.url,
                 **filtered_extra,
             )
             if runtime.url_pool.flush(db):
                 db.commit()
-        _validate_capture_identity(result)
+        _validate_capture_identity(_capture_payload(runtime, returned))
         return WorkerResult(ok=True, payload={})
     except Exception:
         return WorkerResult(ok=False, error="trial capture failed")

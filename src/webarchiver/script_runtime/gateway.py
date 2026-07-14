@@ -93,7 +93,7 @@ class RoutedUrlGateway:
     def flush(self) -> dict[tuple[str, str, str], int]:
         return self.runtime.url_pool.flush(self.runtime.db)
 
-    def dispatch_capture(self, url: str, **kwargs: object) -> dict:
+    def dispatch_capture(self, url: str, **kwargs: object) -> object:
         routed = self.runtime.route_resolver.resolve(self.runtime.db, url)
         child = self.runtime.child(
             script_id=routed.script_id,

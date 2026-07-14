@@ -31,7 +31,7 @@ def _script(pkg: Path) -> SiteScript:
     s = SiteScript()
     s.package_dir = str(pkg)
     s.script_provenance_path = str(pkg / "0.py")
-    s.save_useful_information_only = True
+    s.codec_records = True
     return s
 
 
@@ -299,40 +299,6 @@ def test_site_script_requires_a_routed_codec_instead_of_legacy_extraction(tmp_pa
 
     assert exc.value.failure_kind == "structure_assert_fail"
     assert exc.value.evidence["status"] == "codec_missing"
-
-
-def test_custom_table_storage_writes_rows_from_codec_record(tmp_path):
-    from webarchiver.capture.base import CaptureResult
-
-    pkg = _codec_package(tmp_path)
-    script = _script(pkg)
-    script.storage_kind = "custom_table"
-    script.custom_table_name = "products"
-    script.custom_table_columns = {"source_url": "text", "h1": "text", "price": "text"}
-    ctx = _FakeScriptContext(script_id=9)
-
-    result = script.save_data(
-        ctx,
-        "https://shop.example/p/4",
-        CaptureResult(
-            request_url="https://shop.example/p/4",
-            final_url="https://shop.example/p/4",
-            status_code=200,
-            content_type="text/html",
-            html=_shop(4),
-        ),
-    )
-
-    assert result.storage_kind == "custom_table"
-    assert result.record_view is None
-    assert result.saved_records == [{
-        "source_url": "https://shop.example/p/4",
-        "h1": "Item 4",
-        "price": "$14.00",
-    }]
-    assert ctx.ensured == [("products", {"source_url": "text", "h1": "text", "price": "text"})]
-    assert ctx.written == [("products", result.saved_records)]
-    assert result.extra["codec_assert"]["status"] == "ok"
 
 
 def test_derive_codec_meta_preserves_codec_contract_fields():

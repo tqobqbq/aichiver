@@ -24,7 +24,10 @@ def flush_database_writes() -> dict[tuple[str, str, str], int]:
     return _urls().flush()
 
 
-def capture_routed_url(url: str, **kwargs: object) -> dict:
+def capture_routed_url(url: str, **kwargs: object) -> object:
+    """Dispatch a capture through router.py; returns the routed script's
+    free-form return value (the platform reads outcomes from the runtime's
+    RecordedCapture channel, not from this value)."""
     return _urls().dispatch_capture(url, **kwargs)
 
 

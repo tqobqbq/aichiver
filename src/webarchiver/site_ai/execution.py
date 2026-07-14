@@ -399,7 +399,6 @@ def _validated_site_ai_records(
     payload = dict(result.result or {})
     assert_html = payload.pop("_site_ai_assert_html", None)
     codec_assert = payload.pop("_site_ai_codec_assert", None)
-    storage_kind = str(payload.pop("_site_ai_storage_kind", "capture_artifact") or "capture_artifact")
     result.result = payload
     platform_codec_assert = execution_assertions.assert_codec_capture(
         db,
@@ -413,7 +412,9 @@ def _validated_site_ai_records(
         fallback_html=assert_html if isinstance(assert_html, str) else None,
     )
     codec_assert = platform_codec_assert or codec_assert
-    if storage_kind != "capture_artifact":
+    if contract.record_identity.url_to_record_cardinality == "none":
+        # Self-storing crawler: it persists into its own tables, so the
+        # platform validates by rendering the URL back out of that storage.
         render_site_package_url(package.package_path, url, db=db, stage=stage)
         return [], False, ()
     records = record_views_from_result(payload, url=url)
@@ -425,7 +426,7 @@ def _validated_site_ai_records(
             url=url,
             script_id=script_id,
         )
-    if not records and contract.record_identity.url_to_record_cardinality != "none":
+    if not records:
         raise SiteAiAssertionError(
             "site AI script produced no record_view rows",
             failure_kind="record_assert_fail",
