@@ -177,44 +177,6 @@ def record_site_ai_production_review(
         _raise_validation("invalid_site_ai_production_review", exc)
 
 
-@router.post("/packages/{package_id}/autonomy/approve")
-def approve_site_ai_autonomy(
-    package_id: int,
-    payload: dict[str, object] | None = None,
-    db: Session = Depends(db_session),
-) -> dict[str, object]:
-    try:
-        return review_service.approve_autonomy(db, package_id=package_id, review_note=_review_note(payload))
-    except LookupError as exc:
-        _raise_not_found("site_ai_package_not_found", exc)
-    except ValueError as exc:
-        _raise_conflict("site_ai_autonomy_not_approvable", exc)
-
-
-@router.post("/packages/{package_id}/autonomy/check-storage")
-def check_site_ai_autonomy_storage(
-    package_id: int,
-    db: Session = Depends(db_session),
-) -> dict[str, object]:
-    try:
-        return review_service.check_autonomy_storage(db, package_id=package_id)
-    except LookupError as exc:
-        _raise_not_found("site_ai_package_not_found", exc)
-
-
-@router.post("/packages/{package_id}/autonomy/run-once")
-def run_site_ai_autonomy_once(
-    package_id: int,
-    db: Session = Depends(db_session),
-) -> dict[str, object]:
-    try:
-        return review_service.run_autonomy_once(db, package_id=package_id)
-    except LookupError as exc:
-        _raise_not_found("site_ai_package_not_found", exc)
-    except ValueError as exc:
-        _raise_validation("invalid_site_ai_autonomy_run", exc)
-
-
 @router.get("/render")
 def render_site_ai_url(url: str, db: Session = Depends(db_session)) -> dict[str, object]:
     normalized_url = _required_url(url)

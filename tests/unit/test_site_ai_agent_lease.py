@@ -70,6 +70,20 @@ def test_finish_artifacts_accepts_non_negative_supersedes_mapping() -> None:
         FinishArtifacts(scripts=["1.py"], codecs=["1.codec.html"], router="router.py", supersedes={"1.py": -1})
 
 
+def test_finish_artifacts_validates_declared_plans() -> None:
+    artifacts = FinishArtifacts(
+        scripts=["1.py"],
+        codecs=["1.codec.html"],
+        router="router.py",
+        plans={"plans.py:full": None, "plans.py:incremental": 86400},
+    )
+    assert artifacts.plans == {"plans.py:full": None, "plans.py:incremental": 86400}
+    with pytest.raises(ValidationError):
+        FinishArtifacts(scripts=["1.py"], codecs=["1.codec.html"], router="router.py", plans={"not-an-entry": 60})
+    with pytest.raises(ValidationError):
+        FinishArtifacts(scripts=["1.py"], codecs=["1.codec.html"], router="router.py", plans={"plans.py:full": 0})
+
+
 def test_folder_request_validates_choice_payload() -> None:
     with pytest.raises(ValidationError):
         FolderRequest(choice="existing")

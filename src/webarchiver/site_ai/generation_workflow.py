@@ -6,7 +6,7 @@ from typing import Any, Callable
 from sqlalchemy.orm import Session
 
 from webarchiver.application.failure_payloads import exception_error_kind, failure_payload
-from webarchiver.db.models import ApexDomain, SiteAiPackage
+from webarchiver.db.models import ApexDomain, CrawlPlan, SiteAiPackage
 from webarchiver.site_ai.agent_run_config import (
     agent_max_draft_bytes,
     agent_max_switches,
@@ -174,7 +174,11 @@ def rewrite_frozen_package(
         raise ValueError("site AI package must be frozen before rewrite")
 
     apex = db.query(ApexDomain).filter(ApexDomain.id == package.apex_domain_id).one()
-    rewrite_context = build_rewrite_context(package, instruction=instruction)
+    rewrite_context = build_rewrite_context(
+        package,
+        instruction=instruction,
+        degraded_plans=_degraded_plans(db, package),
+    )
     generation_result = agent_generation_fn(
         db,
         apex=apex,
@@ -223,6 +227,28 @@ def rewrite_frozen_package(
     }
 
 
+def _degraded_plans(db: Session, package: SiteAiPackage) -> list[dict[str, object]]:
+    """Degraded crawl plans of the previous package — the active-crawl repair
+    signal the rewrite agent should address (D7)."""
+    if package.script_id is None:
+        return []
+    rows = (
+        db.query(CrawlPlan)
+        .filter(CrawlPlan.route_script_id == int(package.script_id), CrawlPlan.status == "degraded")
+        .order_by(CrawlPlan.entrypoint.asc())
+        .all()
+    )
+    return [
+        {
+            "entrypoint": row.entrypoint,
+            "interval_seconds": row.interval_seconds,
+            "consecutive_failures": row.consecutive_failures,
+            "last_error": row.last_error,
+        }
+        for row in rows
+    ]
+
+
 def _materialize_generation_result(
     db: Session,
     *,
@@ -262,6 +288,8 @@ def _materialize_generation_result(
         root=review_root,
         round_trip_samples_by_codec=round_trip_samples,
         crawler_supersedes=crawler_supersedes(authored),
+        plans_module_path=str(authored["plans_module"]) if authored.get("plans_module") else None,
+        plans=authored.get("plans") if isinstance(authored.get("plans"), dict) else None,
     )
     return script_id, folder
 

@@ -5,6 +5,7 @@ from uuid import uuid4
 
 from sqlalchemy.orm import Session
 
+from webarchiver.application.crawl_plans import pause_plans
 from webarchiver.application.failure_payloads import exception_error_kind
 from webarchiver.db.models import ApexDomain, SiteAiPackage, SiteAiTrialRun
 from webarchiver.route_packages.lifecycle import (
@@ -163,6 +164,8 @@ def freeze_package_for_failure(
 ) -> SiteAiPackage:
     freeze_package(package, failure_summary=compact_failure_evidence(failure, rewrite_failures=package.rewrite_failures))
     _pause_apex(db, apex_domain_id=package.apex_domain_id)
+    if package.script_id is not None:
+        pause_plans(db, route_script_id=int(package.script_id))
     db.flush()
     return package
 

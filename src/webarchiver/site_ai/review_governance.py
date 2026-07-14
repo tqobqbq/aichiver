@@ -4,6 +4,7 @@ from datetime import UTC, datetime
 
 from sqlalchemy.orm import Session
 
+from webarchiver.application.crawl_plans import pause_plans
 from webarchiver.application.failure_payloads import failure_payload
 from webarchiver.db.models import ApexDomain, SiteAiPackage
 from webarchiver.route_packages.lifecycle import finalize_package, freeze_package
@@ -81,12 +82,14 @@ def record_production_review_decision(
         apex = db.query(ApexDomain).filter(ApexDomain.id == package.apex_domain_id).one_or_none()
         if apex is not None:
             apex.status = "paused"
+        if package.script_id is not None:
+            pause_plans(db, route_script_id=int(package.script_id))
         payload["git_review_snapshot"] = snapshot_candidate_package(
             package_path=package.package_path,
             apex_hostname=package.apex_hostname,
             package_id=package.id,
         )
-    elif package.status in {"approved", "autonomous", "finalized"}:
+    elif package.status in {"approved", "finalized"}:
         if normalized == "finalize":
             finalize_package(package)
             payload["action"] = "finalized"

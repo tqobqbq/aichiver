@@ -2,12 +2,6 @@ from __future__ import annotations
 
 from webarchiver.api.review_dossier import bounded_limit, package_review_payload, package_summary
 from webarchiver.db.models import SiteAiPackage
-from webarchiver.site_ai.autonomy import (
-    apply_autonomy_resources,
-    approve_autonomy as approve_autonomous_package,
-    enforce_autonomy_storage_limit,
-    run_autonomous_once,
-)
 from webarchiver.site_ai.package_governance import approve_candidate_package, reject_candidate_package
 from webarchiver.site_ai.review_assets import write_global_asset, write_package_asset
 from webarchiver.site_ai.review_governance import record_human_instruction, record_production_review_decision
@@ -119,25 +113,6 @@ class SiteAiReviewService:
         )
         db.commit()
         return self.package_review(db, package_id=package.id)
-
-    def approve_autonomy(self, db, *, package_id: int, review_note: str | None = None) -> dict[str, object]:
-        package = _package(db, package_id)
-        resource_apply = apply_autonomy_resources(db, package=package)
-        package = approve_autonomous_package(db, package_id=package_id, review_note=review_note, resource_apply=resource_apply)
-        db.commit()
-        review = self.package_review(db, package_id=package.id)
-        review["autonomy_resource_apply"] = resource_apply
-        return review
-
-    def check_autonomy_storage(self, db, *, package_id: int) -> dict[str, object]:
-        result = enforce_autonomy_storage_limit(db, package=_package(db, package_id))
-        db.commit()
-        return result
-
-    def run_autonomy_once(self, db, *, package_id: int) -> dict[str, object]:
-        result = run_autonomous_once(db, package=_package(db, package_id))
-        db.commit()
-        return result
 
 
 def _package(db, package_id: int) -> SiteAiPackage:

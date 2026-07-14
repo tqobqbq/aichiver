@@ -163,6 +163,79 @@ def test_materialize_copies_authored_files_and_dissolves_contract_into_template(
     assert (tmp_path / "site_packages" / "global_notes.md").exists()
 
 
+def test_materialize_copies_authored_plans_and_declares_manifest_plans(tmp_path) -> None:
+    authored = _author(tmp_path)
+    draft = Path(authored["scripts"][0]).parent
+    (draft / "plans.py").write_text(
+        "def full(ctx):\n    return None\n\n\ndef incremental(ctx):\n    return None\n",
+        encoding="utf-8",
+    )
+    script = SimpleNamespace(id=55, script_path=authored["scripts"][0])
+
+    materialize_site_package(
+        _mock_db(script),
+        script_id=55,
+        scripts=authored["scripts"],
+        codecs=authored["codecs"],
+        router_path=authored["router"],
+        apex_hostname="example.com",
+        apex_domain_id=8,
+        root=tmp_path / "site_packages",
+        round_trip_samples_by_codec=_round_trip_samples(),
+        plans_module_path=str(draft / "plans.py"),
+        plans={"plans.py:full": None, "plans.py:incremental": 86400},
+    )
+
+    package_dir = tmp_path / "site_packages" / "55"
+    manifest = load_package_manifest(package_dir)
+    assert (package_dir / "plans.py").exists()
+    assert {plan.entry: plan.interval_seconds for plan in manifest.plans} == {
+        "plans.py:full": None,
+        "plans.py:incremental": 86400,
+    }
+
+
+def test_materialize_rejects_plans_without_authored_module(tmp_path) -> None:
+    authored = _author(tmp_path)
+    script = SimpleNamespace(id=56, script_path=authored["scripts"][0])
+
+    with pytest.raises(SitePackageError, match="plans registrations require an authored plans.py"):
+        materialize_site_package(
+            _mock_db(script),
+            script_id=56,
+            scripts=authored["scripts"],
+            codecs=authored["codecs"],
+            router_path=authored["router"],
+            apex_hostname="example.com",
+            apex_domain_id=8,
+            root=tmp_path / "site_packages",
+            round_trip_samples_by_codec=_round_trip_samples(),
+            plans={"plans.py:full": None},
+        )
+
+
+def test_materialize_rejects_plan_entry_not_referencing_authored_module(tmp_path) -> None:
+    authored = _author(tmp_path)
+    draft = Path(authored["scripts"][0]).parent
+    (draft / "plans.py").write_text("def full(ctx):\n    return None\n", encoding="utf-8")
+    script = SimpleNamespace(id=57, script_path=authored["scripts"][0])
+
+    with pytest.raises(SitePackageError, match="does not reference the authored module"):
+        materialize_site_package(
+            _mock_db(script),
+            script_id=57,
+            scripts=authored["scripts"],
+            codecs=authored["codecs"],
+            router_path=authored["router"],
+            apex_hostname="example.com",
+            apex_domain_id=8,
+            root=tmp_path / "site_packages",
+            round_trip_samples_by_codec=_round_trip_samples(),
+            plans_module_path=str(draft / "plans.py"),
+            plans={"schedule.py:full": None},
+        )
+
+
 def test_materialize_records_explicit_multi_crawler_supersedes(tmp_path) -> None:
     draft = tmp_path / "multi-draft"
     draft.mkdir(parents=True, exist_ok=True)

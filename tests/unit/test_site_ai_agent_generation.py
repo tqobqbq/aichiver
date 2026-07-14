@@ -24,10 +24,12 @@ class _AuthoringAgent:
         router: str = "router.py",
         supersedes: dict[str, int] | None = None,
         script_source: str | None = None,
+        plans: dict[str, int | None] | None = None,
     ) -> None:
         self.write = set(write)
         self.router = router
         self.supersedes = dict(supersedes or {})
+        self.plans = dict(plans or {})
         self.script_source = script_source or (
             "from scripts.system.script_base import ScriptBase\n"
             "class GeneratedScript(ScriptBase):\n    pass\n"
@@ -53,10 +55,15 @@ class _AuthoringAgent:
             Path(cwd, "router.py").write_text("def route_url(url):\n    return ''\n", encoding="utf-8")
         if "0.codec.html" in self.write:
             Path(cwd, "0.codec.html").write_text("codec artifact\n", encoding="utf-8")
+        if "plans.py" in self.write:
+            Path(cwd, "plans.py").write_text("def incremental(ctx):\n    return None\n", encoding="utf-8")
         return AgentTurnResult(
             envelope=ControlEnvelope(
                 phase="write", action="finish", reason="done",
-                artifacts=FinishArtifacts(scripts=["0.py"], codecs=["0.codec.html"], router=self.router, supersedes=self.supersedes),
+                artifacts=FinishArtifacts(
+                    scripts=["0.py"], codecs=["0.codec.html"], router=self.router,
+                    supersedes=self.supersedes, plans=self.plans,
+                ),
             ),
             session_id="s1",
         )
@@ -135,6 +142,27 @@ def test_generated_script_contract_requires_kind_aware_render_entrypoint(tmp_pat
 def test_run_agent_generation_returns_declared_crawler_lineage(tmp_path) -> None:
     result = _run(_AuthoringAgent(supersedes={"0.py": 77}), tmp_path)
     assert result["authored"]["supersedes"] == {"0.py": 77}
+
+
+def test_run_agent_generation_returns_declared_plans_with_authored_module(tmp_path) -> None:
+    plans = {"plans.py:incremental": 86400}
+    result = _run(
+        _AuthoringAgent(write=("0.py", "0.codec.html", "router.py", "plans.py"), plans=plans),
+        tmp_path,
+    )
+    assert result["authored"]["plans"] == plans
+    assert result["authored"]["plans_module"].endswith("/plans.py")
+
+
+def test_run_agent_generation_requires_plans_module_when_plans_declared(tmp_path) -> None:
+    with pytest.raises(AgentGenerationError, match="without writing plans.py"):
+        _run(_AuthoringAgent(plans={"plans.py:incremental": 86400}), tmp_path)  # never writes plans.py
+
+
+def test_run_agent_generation_omits_plans_keys_when_none_declared(tmp_path) -> None:
+    result = _run(_AuthoringAgent(), tmp_path)
+    assert "plans" not in result["authored"]
+    assert "plans_module" not in result["authored"]
 
 
 def test_run_agent_generation_no_write_is_refusal(tmp_path) -> None:

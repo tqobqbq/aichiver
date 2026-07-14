@@ -86,24 +86,8 @@ def migrations_source() -> str:
     )
 
 
-def autonomous_daemon_source() -> str:
-    return (
-        "from __future__ import annotations\n\n"
-        "def autonomous_plan() -> dict[str, object]:\n"
-        "    return {\n"
-        "        'profile': 'site-ai-autonomous-daemon-plan-v1',\n"
-        "        'enabled': True,\n"
-        "        'requires_review_before_start': True,\n"
-        "        'owns_queue': True,\n"
-        "    }\n\n"
-        "def run_once() -> dict[str, object]:\n"
-        "    return {'status': 'idle', 'reason': 'no_autonomous_queue_item'}\n"
-    )
-
-
 __all__ = [
     "QUALITY_CASES_PATH",
-    "autonomous_daemon_source",
     "ensure_global_assets",
     "ensure_package_dirs",
     "ensure_text",

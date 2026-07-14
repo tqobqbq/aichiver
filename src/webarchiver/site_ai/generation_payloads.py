@@ -13,7 +13,12 @@ def refusal_package_dir(script_id: int) -> Path:
     return path
 
 
-def rewrite_context(package: SiteAiPackage, *, instruction: str | None) -> dict[str, object]:
+def rewrite_context(
+    package: SiteAiPackage,
+    *,
+    instruction: str | None,
+    degraded_plans: list[dict[str, object]] | None = None,
+) -> dict[str, object]:
     context = {
         "profile": "site-ai-rewrite-context-v1",
         "previous_package_id": package.id,
@@ -23,6 +28,8 @@ def rewrite_context(package: SiteAiPackage, *, instruction: str | None) -> dict[
         "change_plan": package.change_plan_json or {},
         "raw_html_included": False,
     }
+    if degraded_plans:
+        context["degraded_plans"] = degraded_plans
     if instruction is not None and instruction.strip():
         context["human_instruction"] = instruction.strip()[:1000]
     return context

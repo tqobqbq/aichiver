@@ -3,6 +3,7 @@ from pydantic import ValidationError
 
 from webarchiver.site_ai.contracts import (
     ChangePlan,
+    PlanRegistration,
     RecordSchemaContract,
     SemanticPolicyContract,
     SiteAiPackageManifest,
@@ -54,6 +55,47 @@ def test_site_ai_manifest_declares_package_freedom() -> None:
     assert manifest.entrypoints == {"router": "router.py"}
     assert manifest.storage_policy.use_custom_tables is True
     assert manifest.storage_policy.use_global_url_table is False
+
+
+def test_plan_registration_accepts_entry_and_optional_interval() -> None:
+    once = PlanRegistration(entry="plans.py:full")
+    periodic = PlanRegistration(entry="plans.py:incremental", interval_seconds=86400)
+
+    assert once.interval_seconds is None
+    assert periodic.interval_seconds == 86400
+
+
+@pytest.mark.parametrize(
+    "entry",
+    ["plans:full", "plans.py", "../plans.py:full", "plans.py:", "plans.py:2fn"],
+)
+def test_plan_registration_rejects_malformed_entry(entry: str) -> None:
+    with pytest.raises(ValidationError):
+        PlanRegistration(entry=entry)
+
+
+def test_plan_registration_rejects_non_positive_interval() -> None:
+    with pytest.raises(ValidationError):
+        PlanRegistration(entry="plans.py:incremental", interval_seconds=0)
+
+
+def test_manifest_accepts_plans_and_rejects_duplicate_entries() -> None:
+    manifest = SiteAiPackageManifest(
+        apex_hostname="example.com",
+        script_id=9,
+        plans=[
+            {"entry": "plans.py:full"},
+            {"entry": "plans.py:incremental", "interval_seconds": 3600},
+        ],
+    )
+    assert [plan.entry for plan in manifest.plans] == ["plans.py:full", "plans.py:incremental"]
+
+    with pytest.raises(ValidationError, match="plans entries must be unique"):
+        SiteAiPackageManifest(
+            apex_hostname="example.com",
+            script_id=9,
+            plans=[{"entry": "plans.py:full"}, {"entry": "plans.py:full"}],
+        )
 
 
 def test_site_ai_manifest_rejects_custom_tables_without_declarations() -> None:

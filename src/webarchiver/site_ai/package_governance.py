@@ -5,8 +5,9 @@ from pathlib import Path
 
 from sqlalchemy.orm import Session
 
+from webarchiver.application.crawl_plans import pause_plans, register_plan
 from webarchiver.db.enums import ScriptStatus
-from webarchiver.db.models import ApexDomain, SiteAiPackage, SiteAiRecordView, SiteAiTrialRun
+from webarchiver.db.models import ApexDomain, CrawlerScript, SiteAiPackage, SiteAiRecordView, SiteAiTrialRun
 from webarchiver.route_packages.lifecycle import (
     PRODUCTION_PACKAGE_STATUSES,
     REJECTABLE_PACKAGE_STATUSES,
@@ -79,25 +80,54 @@ def approve_candidate_package(
         if require_git_commit and (not git_approval.get("managed") or not git_approval.get("commit")):
             raise ValueError(f"site_ai package cannot be approved without a Git commit: {git_approval.get('reason') or git_approval.get('error') or 'commit_failed'}")
         now = datetime.now(UTC)
-        (
+        superseded = (
             db.query(SiteAiPackage)
             .filter(
                 SiteAiPackage.apex_domain_id == package.apex_domain_id,
                 SiteAiPackage.status.in_(PRODUCTION_PACKAGE_STATUSES),
                 SiteAiPackage.id != package.id,
             )
-            .update({"status": "frozen"}, synchronize_session=False)
+            .all()
         )
+        for old in superseded:
+            old.status = "frozen"
+            if old.script_id is not None and old.script_id != package.script_id:
+                pause_plans(db, route_script_id=int(old.script_id))
         approve_package(package, review_note=review_note, approved_git_commit=_git_commit(git_approval), reviewed_at=now)
         for script in scripts:
             script.reviewed_at = now
             script.review_note = review_note
             script.status = ScriptStatus.ACTIVE
             script.is_active = True
+        _register_manifest_plans(db, package=package, manifest=production_manifest, reviewed_at=now)
         apex.route_script_id = package.script_id
         apex.status = "active"
         db.flush()
     return package
+
+
+def _register_manifest_plans(db: Session, *, package: SiteAiPackage, manifest, reviewed_at: datetime) -> None:
+    """Upsert this package's manifest.plans into the scheduler (approval time).
+
+    The plans.py crawler row is activated alongside the numbered crawlers so
+    the review stamp gates its custom-table DDL like any other script.
+    """
+    if not manifest.plans:
+        return
+    plans_path = str(Path(package.package_path) / "plans.py")
+    plans_script = db.query(CrawlerScript).filter(CrawlerScript.script_path == plans_path).one_or_none()
+    if plans_script is None:
+        raise ValueError("site_ai package declares plans but plans.py is not registered")
+    plans_script.reviewed_at = reviewed_at
+    plans_script.status = ScriptStatus.ACTIVE
+    plans_script.is_active = True
+    for plan in manifest.plans:
+        register_plan(
+            db,
+            route_script_id=int(package.script_id),
+            entrypoint=plan.entry,
+            interval_seconds=plan.interval_seconds,
+        )
 
 
 def reject_candidate_package(db: Session, *, package_id: int, review_note: str | None = None) -> SiteAiPackage:

@@ -4,11 +4,11 @@ from dataclasses import dataclass
 from datetime import UTC, datetime
 from typing import Literal
 
-RoutePackageStatus = Literal["staging", "candidate", "approved", "autonomous", "finalized", "frozen", "refused"]
+RoutePackageStatus = Literal["staging", "candidate", "approved", "finalized", "frozen", "refused"]
 TrialStatus = Literal["running", "candidate", "failed"]
 AcceptanceStatus = Literal["not_evaluated", "accepted", "needs_review"]
 
-PRODUCTION_PACKAGE_STATUSES: frozenset[RoutePackageStatus] = frozenset({"approved", "autonomous", "finalized"})
+PRODUCTION_PACKAGE_STATUSES: frozenset[RoutePackageStatus] = frozenset({"approved", "finalized"})
 REJECTABLE_PACKAGE_STATUSES: frozenset[RoutePackageStatus] = frozenset({"candidate", "staging", "frozen"})
 
 

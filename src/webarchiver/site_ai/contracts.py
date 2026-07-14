@@ -5,12 +5,12 @@ from typing import Any, Literal
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
 
-PackageStatus = Literal["draft", "staging", "candidate", "approved", "finalized", "frozen", "autonomous", "refused"]
+PackageStatus = Literal["draft", "staging", "candidate", "approved", "finalized", "frozen", "refused"]
 Decision = Literal["generate", "rewrite", "refuse", "refuse_generation", "migrate", "hold_for_human"]
 _MATCH_MODES = {"exact", "normalized", "numeric", "regex"}
 
 # Package statuses whose script serves live production traffic (vs trial/staging).
-PRODUCTION_PACKAGE_STATUSES = ("approved", "autonomous", "finalized")
+PRODUCTION_PACKAGE_STATUSES = ("approved", "finalized")
 
 
 class StoragePolicy(BaseModel):
@@ -37,31 +37,30 @@ class StoragePolicy(BaseModel):
         return self
 
 
-class AutonomyPolicy(BaseModel):
+class PlanRegistration(BaseModel):
+    """One active-crawl entrypoint this package registers with the scheduler.
+
+    ``entry`` names a package-local module function ("plans.py:incremental");
+    ``interval_seconds`` is the period, None for a one-shot (full crawl).
+    Promotion upserts these into the crawl_plans table; freeze/rewrite pauses
+    them. The plan's own cursor lives in the package's custom tables.
+    """
+
     model_config = ConfigDict(extra="forbid")
 
-    enabled: bool = False
-    daemon_entrypoint: str | None = None
-    owns_queue: bool = False
-    owns_scheduler: bool = False
-    requires_review_before_start: bool = True
-    db_schema: str | None = None
-    db_role: str | None = None
-    connection_limit: int = Field(default=1, ge=1)
-    statement_timeout_ms: int = Field(default=5000, ge=100)
-    max_schema_bytes: int = Field(default=1_073_741_824, ge=1)
-    allowed_network_hosts: list[str] = Field(default_factory=list)
+    entry: str
+    interval_seconds: int | None = Field(default=None, ge=1)
 
-    @field_validator("allowed_network_hosts")
+    @field_validator("entry")
     @classmethod
-    def _normalize_hosts(cls, value: list[str]) -> list[str]:
-        return _dedupe_non_empty(value)
+    def _validate_entry(cls, value: str) -> str:
+        from webarchiver.application.crawl_plans import PlanEntrypointError, parse_entrypoint
 
-    @model_validator(mode="after")
-    def validate_daemon(self) -> "AutonomyPolicy":
-        if self.enabled and not _non_empty(self.daemon_entrypoint):
-            raise ValueError("daemon_entrypoint is required when autonomy is enabled")
-        return self
+        try:
+            parse_entrypoint(value)
+        except PlanEntrypointError as exc:
+            raise ValueError(str(exc)) from exc
+        return str(value).strip()
 
 
 class CrawlerArtifactManifest(BaseModel):
@@ -100,7 +99,7 @@ class SiteAiPackageManifest(BaseModel):
         ]
     )
     storage_policy: StoragePolicy = Field(default_factory=StoragePolicy)
-    autonomy: AutonomyPolicy = Field(default_factory=AutonomyPolicy)
+    plans: list[PlanRegistration] = Field(default_factory=list)
     trial_policy: dict[str, int] = Field(default_factory=lambda: {"required_consecutive_successes": 10, "max_rewrites": 5})
     review_policy: dict[str, object] = Field(
         default_factory=lambda: {
@@ -132,6 +131,9 @@ class SiteAiPackageManifest(BaseModel):
             raise ValueError("entrypoints.router is required")
         if self.manifest_version != 1:
             raise ValueError("manifest_version must be 1")
+        entries = [plan.entry for plan in self.plans]
+        if len(entries) != len(set(entries)):
+            raise ValueError("plans entries must be unique per package")
         return self
 
 

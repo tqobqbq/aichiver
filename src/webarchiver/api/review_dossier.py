@@ -2,8 +2,7 @@ from __future__ import annotations
 
 from sqlalchemy.orm import Session
 
-from webarchiver.db.models import SiteAiPackage, SiteAiRecordView, SiteAiTrialRun
-from webarchiver.site_ai.autonomy import autonomy_resource_plan
+from webarchiver.db.models import CrawlPlan, SiteAiPackage, SiteAiRecordView, SiteAiTrialRun
 from webarchiver.site_ai.gitops import package_diff_summary
 from webarchiver.site_ai.package_runtime import render_url as render_site_package_url
 from webarchiver.site_ai.production_review import codec_contracts_summary
@@ -28,7 +27,7 @@ def package_review_payload(db: Session, *, package: SiteAiPackage, url: str | No
         "records": [_record_payload(row) for row in rows],
         "render_preview": _render_preview(db, package=package, stage=stage, url=url, rows=rows),
         "script_behavior_summary": _script_behavior_summary(package),
-        "autonomy_resource_plan": autonomy_resource_plan(package).review_payload(),
+        "crawl_plans": _crawl_plans_payload(db, package),
         "git": _git_review_payload(db, package),
         "human_instruction": {
             "accepted_inputs": [
@@ -142,12 +141,39 @@ def _render_preview(
     )
 
 
+def _crawl_plans_payload(db: Session, package: SiteAiPackage) -> list[dict[str, object]]:
+    """Registered active-crawl plans for this package's route script.
+
+    ``status='degraded'`` rows are the repair signal the rewrite flow consumes.
+    """
+    if package.script_id is None:
+        return []
+    rows = (
+        db.query(CrawlPlan)
+        .filter(CrawlPlan.route_script_id == int(package.script_id))
+        .order_by(CrawlPlan.entrypoint.asc())
+        .all()
+    )
+    return [
+        {
+            "entrypoint": row.entrypoint,
+            "interval_seconds": row.interval_seconds,
+            "status": row.status,
+            "next_run_at": row.next_run_at.isoformat() if row.next_run_at else None,
+            "last_run_at": row.last_run_at.isoformat() if row.last_run_at else None,
+            "consecutive_failures": row.consecutive_failures,
+            "last_error": row.last_error,
+        }
+        for row in rows
+    ]
+
+
 def _git_review_payload(db: Session, package: SiteAiPackage) -> dict[str, object]:
     previous = (
         db.query(SiteAiPackage)
         .filter(
             SiteAiPackage.apex_domain_id == package.apex_domain_id,
-            SiteAiPackage.status.in_(("approved", "autonomous", "finalized", "frozen")),
+            SiteAiPackage.status.in_(("approved", "finalized", "frozen")),
             SiteAiPackage.approved_git_commit.isnot(None),
             SiteAiPackage.id != package.id,
         )
@@ -190,7 +216,7 @@ def _refusal_payload(package: SiteAiPackage) -> dict[str, object] | None:
 
 
 def _review_stage(package: SiteAiPackage) -> str:
-    return PRODUCTION_STAGE if package.status in {"approved", "autonomous", "finalized"} else STAGING_STAGE
+    return PRODUCTION_STAGE if package.status in {"approved", "finalized"} else STAGING_STAGE
 
 
 def _script_behavior_summary(package: SiteAiPackage) -> dict[str, object]:

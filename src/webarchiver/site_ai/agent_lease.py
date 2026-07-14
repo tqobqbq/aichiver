@@ -75,6 +75,7 @@ class FinishArtifacts(BaseModel):
     codecs: list[str] = Field(min_length=1)   # same-number N.codec.html files, paired with scripts
     router: str  # router.py defining route_url(url) -> package-relative chosen <n>.py
     supersedes: dict[str, int] = Field(default_factory=dict)  # new N.py/stem/codec -> previous script_id
+    plans: dict[str, int | None] = Field(default_factory=dict)  # "plans.py:fn" -> interval_seconds (None = one-shot)
 
     @field_validator("supersedes")
     @classmethod
@@ -87,6 +88,22 @@ class FinishArtifacts(BaseModel):
             if isinstance(script_id, bool) or int(script_id) < 0:
                 raise ValueError("supersedes values must be non-negative script ids")
             out[label] = int(script_id)
+        return out
+
+    @field_validator("plans")
+    @classmethod
+    def _validate_plans(cls, value: dict[str, int | None]) -> dict[str, int | None]:
+        from webarchiver.application.crawl_plans import PlanEntrypointError, parse_entrypoint
+
+        out: dict[str, int | None] = {}
+        for entry, interval in value.items():
+            try:
+                parse_entrypoint(entry)
+            except PlanEntrypointError as exc:
+                raise ValueError(str(exc)) from exc
+            if interval is not None and (isinstance(interval, bool) or int(interval) <= 0):
+                raise ValueError("plan interval_seconds must be positive or null (one-shot)")
+            out[str(entry).strip()] = None if interval is None else int(interval)
         return out
 
 

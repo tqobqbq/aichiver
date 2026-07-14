@@ -34,15 +34,21 @@ from webarchiver.db.models import CrawlerScript, CrawlPlan
 from webarchiver.script_runtime.binding import ScriptRuntime, bind_runtime
 from webarchiver.script_runtime.context import ScriptContext
 from webarchiver.script_runtime.loader import get_script_root, load_script_module
-from webarchiver.script_runtime.routing import RouteResolver
 from webarchiver.settings import get_settings
-from webarchiver.site_ai.package_paths import site_package_dir
 
 _ENTRYPOINT_RE = re.compile(r"^[A-Za-z0-9_][A-Za-z0-9_.-]*\.py:[A-Za-z_][A-Za-z0-9_]*$")
 
 
 class PlanEntrypointError(RuntimeError):
     pass
+
+
+def _default_package_dir_for(script_id: int) -> Path:
+    # Deferred: site_ai.package_paths sits above this module in the layering
+    # (site_ai governance imports register/pause from here at module import).
+    from webarchiver.site_ai.package_paths import site_package_dir
+
+    return site_package_dir(script_id)
 
 
 def parse_entrypoint(entrypoint: str) -> tuple[str, str]:
@@ -153,13 +159,13 @@ class PlanRunner:
         *,
         settings_provider: Callable[[], object] = get_settings,
         load_script_module_fn: Callable[[str], object] = load_script_module,
-        package_dir_for: Callable[[int], Path] = site_package_dir,
+        package_dir_for: Callable[[int], Path] | None = None,
         script_root_provider: Callable[[], Path] = get_script_root,
         rng: random.Random | None = None,
     ) -> None:
         self._settings = settings_provider
         self._load_script_module = load_script_module_fn
-        self._package_dir_for = package_dir_for
+        self._package_dir_for = package_dir_for or _default_package_dir_for
         self._script_root = script_root_provider
         self._rng = rng or random.Random()
 
@@ -225,6 +231,8 @@ class PlanRunner:
         fn = getattr(module, func_name, None)
         if not callable(fn):
             raise PlanEntrypointError(f"plan entrypoint function not found: {plan.entrypoint!r}")
+        from webarchiver.script_runtime.routing import RouteResolver
+
         scripts_root = self._script_root()
         runtime = ScriptRuntime(
             db=db,

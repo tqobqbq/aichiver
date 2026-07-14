@@ -57,6 +57,66 @@ def test_package_review_exposes_codec_contracts_not_retired_route_contract(tmp_p
         db.close()
 
 
+def test_package_review_reports_registered_crawl_plans(tmp_path, monkeypatch) -> None:
+    from datetime import UTC, datetime
+
+    from webarchiver.db.models import CrawlPlan
+
+    db = _db_session()
+    try:
+        package_dir = tmp_path / "site_packages" / "7"
+        _write_package(package_dir)
+        package = SiteAiPackage(
+            id=7,
+            apex_domain_id=7,
+            script_id=1,
+            apex_hostname="example.com",
+            package_path=str(package_dir),
+            package_version="test-v1",
+            status="approved",
+            manifest_json={
+                "apex_hostname": "example.com",
+                "apex_domain_id": 7,
+                "status": "approved",
+                "crawlers": [{"script_id": 1, "script": "0.py", "codec": "0.codec.html"}],
+            },
+        )
+        db.add(package)
+        db.add(
+            CrawlPlan(
+                route_script_id=1,
+                entrypoint="plans.py:incremental",
+                interval_seconds=3600,
+                status="degraded",
+                next_run_at=datetime(2026, 7, 14, tzinfo=UTC),
+                consecutive_failures=5,
+                last_error="AssertionError: ordering violated",
+            )
+        )
+        db.flush()
+        monkeypatch.setattr("webarchiver.api.review_dossier.records_for_package", lambda *args, **kwargs: [])
+        monkeypatch.setattr("webarchiver.api.review_dossier.read_package_assets", lambda _path: {})
+        monkeypatch.setattr("webarchiver.api.review_dossier.read_global_assets", lambda: {})
+        monkeypatch.setattr("webarchiver.api.review_dossier.package_diff_summary", lambda **kwargs: {})
+
+        review = SiteAiReviewService(generation_service=MagicMock()).package_review(db, package_id=7)
+
+        assert "autonomy_resource_plan" not in review
+        [plan] = review["crawl_plans"]
+        assert plan["next_run_at"].startswith("2026-07-14T00:00:00")  # sqlite drops tzinfo
+        del plan["next_run_at"]
+        assert plan == {
+            "entrypoint": "plans.py:incremental",
+            "interval_seconds": 3600,
+            "status": "degraded",
+            "last_run_at": None,
+            "consecutive_failures": 5,
+            "last_error": "AssertionError: ordering violated",
+        }
+    finally:
+        db.close()
+
+
 def _db_session():
     engine = create_engine("sqlite+pysqlite:///:memory:", future=True)
     Base.metadata.create_all(engine)

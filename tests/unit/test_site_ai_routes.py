@@ -4,16 +4,13 @@ from fastapi.testclient import TestClient
 
 from webarchiver.api.app import create_app
 from webarchiver.api.routes_site_ai import (
-    approve_site_ai_autonomy,
     approve_site_ai_package,
-    check_site_ai_autonomy_storage,
     list_site_ai_packages,
     record_site_ai_instruction,
     record_site_ai_production_review,
     render_site_ai_url,
     render_site_ai_url_html,
     request_site_ai_generation,
-    run_site_ai_autonomy_once,
     rewrite_site_ai_package,
     site_ai_package_review,
     update_site_ai_global_asset,
@@ -203,33 +200,11 @@ def test_record_site_ai_production_review_forwards_decision() -> None:
     mock_review.assert_called_once_with(db, package_id=9, decision="continue", reviewer="llm", note="ok")
 
 
-def test_approve_site_ai_autonomy_forwards_review_note() -> None:
-    db = MagicMock()
-    expected = {"package": {"status": "autonomous"}}
+def test_autonomy_routes_were_replaced_by_crawl_plans() -> None:
+    """Package autonomy (daemon entrypoint + own schema/role) was replaced by
+    registered crawl plans: manifest.plans → crawl_plans scheduler."""
+    import webarchiver.api.routes_site_ai as routes
 
-    with patch("webarchiver.api.routes_site_ai.review_service.approve_autonomy", return_value=expected) as mock_autonomy:
-        result = approve_site_ai_autonomy(9, payload={"review_note": "ok"}, db=db)
-
-    assert result == expected
-    mock_autonomy.assert_called_once_with(db, package_id=9, review_note="ok")
-
-
-def test_check_site_ai_autonomy_storage_forwards_package_id() -> None:
-    db = MagicMock()
-    expected = {"action": "continue"}
-
-    with patch("webarchiver.api.routes_site_ai.review_service.check_autonomy_storage", return_value=expected) as mock_check:
-        result = check_site_ai_autonomy_storage(9, db=db)
-
-    assert result == expected
-    mock_check.assert_called_once_with(db, package_id=9)
-
-
-def test_run_site_ai_autonomy_once_forwards_package_id() -> None:
-    db = MagicMock()
-    expected = {"status": "ran"}
-    with patch("webarchiver.api.routes_site_ai.review_service.run_autonomy_once", return_value=expected) as mock_run:
-        result = run_site_ai_autonomy_once(9, db=db)
-
-    assert result == expected
-    mock_run.assert_called_once_with(db, package_id=9)
+    assert not hasattr(routes, "approve_site_ai_autonomy")
+    assert not hasattr(routes, "check_site_ai_autonomy_storage")
+    assert not hasattr(routes, "run_site_ai_autonomy_once")

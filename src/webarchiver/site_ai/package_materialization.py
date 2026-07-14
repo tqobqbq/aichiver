@@ -4,11 +4,12 @@ from pathlib import Path
 
 from sqlalchemy.orm import Session
 
+from webarchiver.application.crawl_plans import parse_entrypoint
 from webarchiver.db.enums import ScriptStatus
 from webarchiver.db.models import CrawlerScript
 from webarchiver.site_ai.codec_governance import prepare_codec_template
 from webarchiver.site_ai.codec_loader import codec_relative_for_script
-from webarchiver.site_ai.contracts import CrawlerArtifactManifest, SiteAiPackageManifest
+from webarchiver.site_ai.contracts import CrawlerArtifactManifest, PlanRegistration, SiteAiPackageManifest
 from webarchiver.site_ai.errors import SitePackageError
 from webarchiver.site_ai.trial_governance import create_staging_package
 from webarchiver.site_ai.package_crawlers import (
@@ -20,7 +21,6 @@ from webarchiver.site_ai.package_crawlers import (
 )
 from webarchiver.site_ai.package_io import (
     QUALITY_CASES_PATH,
-    autonomous_daemon_source,
     ensure_global_assets,
     ensure_package_dirs,
     ensure_text,
@@ -56,8 +56,11 @@ def materialize_site_package(
     root: Path | None = None,
     round_trip_samples_by_codec: dict[str, list[dict | str]] | None = None,
     crawler_supersedes: dict[str, int] | None = None,
+    plans_module_path: str | None = None,
+    plans: dict[str, int | None] | None = None,
 ) -> dict[str, object]:
-    """Copy authored crawlers, codecs, and router into a staging site package."""
+    """Copy authored crawlers, codecs, router — and optionally plans.py with
+    its manifest.plans registrations — into a staging site package."""
     script = db.query(CrawlerScript).filter(CrawlerScript.id == script_id).one_or_none()
     if script is None:
         raise LookupError(f"script not found: {script_id}")
@@ -67,6 +70,8 @@ def materialize_site_package(
         raise SitePackageError("at least one authored script is required")
     if not codecs:
         raise SitePackageError("at least one authored codec is required")
+    if plans and not plans_module_path:
+        raise SitePackageError("plans registrations require an authored plans.py")
 
     resolved_target_script_id = nonnegative_script_id(
         script_id if target_script_id is None else target_script_id
@@ -116,6 +121,12 @@ def materialize_site_package(
     _infer_crawler_supersedes(package_dir, resolved_target_script_id, crawler_manifest)
     new_crawler_script_id = int(route_scripts[0]["script_id"])
     write_text(package_dir / "router.py", Path(router_path).read_text(encoding="utf-8"))
+    plan_registrations = _materialize_plans(
+        db,
+        package_dir=package_dir,
+        plans_module_path=plans_module_path,
+        plans=plans or {},
+    )
     assert_numbered_bijection(package_dir)
     governance_template = _governance_template_for_materialize(crawler_manifest, templates_by_stem)
     if governance_template is None:
@@ -126,6 +137,7 @@ def materialize_site_package(
         apex_domain_id=apex_domain_id,
         script_id=resolved_target_script_id,
         crawlers=crawler_manifest,
+        plans=plan_registrations,
         status="staging",
         entrypoints={"router": "router.py"},
     )
@@ -254,7 +266,6 @@ def _assert_append_only_name(
 def _ensure_package_assets(package_dir: Path) -> None:
     ensure_text(package_dir / QUALITY_CASES_PATH, "")
     write_text(package_dir / "scripts" / "migrations.py", migrations_source())
-    write_text(package_dir / "scripts" / "autonomous_daemon.py", autonomous_daemon_source())
     ensure_text(package_dir / "notes" / "local_notes.md", "# Local notes\n")
     ensure_text(package_dir / "notes" / "route_notes.md", "# Route notes\n")
     ensure_text(package_dir / "notes" / "known_failures.md", "# Known failures\n")
@@ -301,6 +312,40 @@ def _script_for_path(db: Session, script_path: str) -> CrawlerScript:
     db.add(row)
     db.flush()
     return row
+
+
+def _materialize_plans(
+    db: Session,
+    *,
+    package_dir: Path,
+    plans_module_path: str | None,
+    plans: dict[str, int | None],
+) -> list[PlanRegistration]:
+    """Copy plans.py into the package and register it as a crawler script.
+
+    Only builds the manifest declarations; the crawl_plans rows are upserted
+    at approval time (promotion), so a staging trial never schedules anything.
+    """
+    if not plans_module_path:
+        return []
+    source = Path(plans_module_path).expanduser().resolve(strict=False)
+    if not source.is_file():
+        raise SitePackageError(f"authored plans module not found: {plans_module_path}")
+    registrations = [
+        PlanRegistration(entry=entry, interval_seconds=interval)
+        for entry, interval in sorted(plans.items())
+    ]
+    for registration in registrations:
+        module_file, _func = parse_entrypoint(registration.entry)
+        if module_file != source.name:
+            raise SitePackageError(
+                f"plan entry {registration.entry!r} does not reference the authored module {source.name}"
+            )
+    dest = package_dir / source.name
+    write_text(dest, source.read_text(encoding="utf-8"))
+    if isinstance(db, Session):
+        _script_for_path(db, str(dest))
+    return registrations
 
 
 __all__ = ["materialize_site_package"]

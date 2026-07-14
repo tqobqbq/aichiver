@@ -73,10 +73,20 @@ DEFAULT_WRITE_PROMPT = (
     "derives, volatiles, defaults, and schema_migration. Do not add page_required_selectors; codec literal "
     "anchors are the page-structure contract. " + _derive_vocab_clause() + " On rewrites, include "
     "artifacts.supersedes mapping each new/replacement N.py filename (or stem) to the previous crawler "
-    "script_id it replaces; leave it empty only for brand-new crawlers. Keep using query_table and "
-    "fetch_artifact_content for read-only evidence while authoring. For cross-route work call the stable "
+    "script_id it replaces; leave it empty only for brand-new crawlers. "
+    "Optionally author plans.py with active-crawl entry functions (e.g. full(ctx) one-shot seed, "
+    "incremental(ctx) periodic) when you found an efficient active entry — a search/listing/archive page "
+    "worth polling. Each function takes a ScriptContext, uses platform primitives only "
+    "(webarchiver.script_api: capture_routed_url, submit_url, table_ensure/insert/select/update/delete; "
+    "never import requests/httpx/socket), persists its own cursor in a package custom table as it goes, "
+    "and lets BudgetExhausted fly out (the platform commits and continues the slice next tick). Any "
+    "efficiency shortcut must be backed by a logical assert the plan re-verifies every run in plain "
+    "Python — e.g. only reading page 1 of results requires asserting the listing is time-descending; on "
+    "violation raise so the plan records a failure instead of silently under-crawling. Declare plans in "
+    "artifacts.plans mapping 'plans.py:function' to interval_seconds (null = run once). Keep using "
+    "query_table and fetch_artifact_content for read-only evidence while authoring. For cross-route work call the stable "
     "webarchiver.script_api functions; never import another numbered crawler directly. When done, return a control envelope "
-    "with action=finish and artifacts={scripts:[...], codecs:[...], router:'router.py', supersedes:{...}}."
+    "with action=finish and artifacts={scripts:[...], codecs:[...], router:'router.py', supersedes:{...}, plans:{...}}."
 )
 
 
@@ -176,7 +186,8 @@ def run_agent_generation(
     scripts = [_draft_path(draft, name) for name in artifacts.scripts]
     codecs = [_draft_path(draft, name) for name in artifacts.codecs]
     router_path = _draft_path(draft, artifacts.router)
-    for path in (*scripts, *codecs, router_path):
+    plans_path = _draft_path(draft, "plans.py") if artifacts.plans else None
+    for path in (*scripts, *codecs, router_path, *([plans_path] if plans_path else [])):
         if not path.is_file():
             raise AgentGenerationError(f"agent finished without writing {path.name} to its draft")
     for script_path in scripts:
@@ -196,6 +207,7 @@ def run_agent_generation(
             "codecs": [str(path) for path in codecs],
             "router": str(router_path),
             "supersedes": dict(artifacts.supersedes),
+            **({"plans_module": str(plans_path), "plans": dict(artifacts.plans)} if plans_path else {}),
         },
         "lease": {
             "folder_key": lease.folder_key,
