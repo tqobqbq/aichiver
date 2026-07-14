@@ -146,6 +146,22 @@ def build_parser() -> argparse.ArgumentParser:
         default=2.0,
         help="Sleep this long when run_next returns no candidates before retrying (default 2s)",
     )
+    plan_run_parser = subparsers.add_parser(
+        "plan-run",
+        help="Run due active-crawl plan slices (manual tick / external cron fallback)",
+    )
+    plan_run_parser.add_argument(
+        "--plan-id",
+        type=int,
+        default=None,
+        help="Run this specific plan now regardless of next_run_at",
+    )
+    plan_run_parser.add_argument(
+        "--max-plans",
+        type=int,
+        default=1,
+        help="Run at most this many due plan slices (default 1)",
+    )
     subparsers.add_parser(
         "topic-summary",
         help="Print frontier topology and topic score distribution for the active topic profile",

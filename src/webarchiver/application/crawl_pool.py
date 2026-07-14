@@ -22,6 +22,7 @@ import time
 from concurrent.futures import FIRST_COMPLETED, Future, ThreadPoolExecutor, wait
 from datetime import UTC, datetime
 
+from webarchiver.application.crawl_plans import PlanRunner, due_plans
 from webarchiver.application.frontier import FrontierRunner
 from webarchiver.application.sweep_frontier import SweepItem, SweepOutcome
 from webarchiver.capture.politeness import ApexThrottle, apex_throttle, configure_apex_throttle
@@ -31,7 +32,12 @@ logger = logging.getLogger(__name__)
 
 
 class CrawlPool:
-    """Coordinate select → admit-peek → execute over a worker pool."""
+    """Coordinate select → admit-peek → execute over a worker pool.
+
+    Sweep items and due active-crawl plan slices share one executor; plans
+    get ``plan_workers`` dedicated slots (default 1) so neither side can
+    starve the other.
+    """
 
     def __init__(
         self,
@@ -43,11 +49,19 @@ class CrawlPool:
         session_factory=SessionLocal,
         throttle: ApexThrottle | None = None,
         idle_sleep_seconds: float = 0.05,
+        plan_runner: PlanRunner | None = None,
+        plan_workers: int = 0,
+        plan_poll_seconds: float = 1.0,
     ) -> None:
         if workers < 1:
             raise ValueError("workers must be >= 1")
+        if plan_workers < 0:
+            raise ValueError("plan_workers must be >= 0")
         self.runner = runner
         self.workers = workers
+        self.plan_runner = plan_runner
+        self.plan_workers = plan_workers if plan_runner is not None else 0
+        self._plan_poll_seconds = plan_poll_seconds
         if throttle is not None:
             self.throttle = throttle
         elif min_interval_seconds is not None:
@@ -76,8 +90,10 @@ class CrawlPool:
         started = time.monotonic()
         deadline = started + max_seconds
         status_counts: dict[str, int] = {}
+        plan_status_counts: dict[str, int] = {}
         dispatched = 0
         completed = 0
+        plans_dispatched = 0
         idle_streak = 0
         stop_reason = "max_seconds"
         deferred: list[SweepItem] = []
@@ -86,6 +102,8 @@ class CrawlPool:
         # a same-apex submission never parks a worker on the fetch-side serial
         # slot. Coordinator-thread only.
         busy_apexes: set[str] = set()
+        in_flight_plans: set[int] = set()
+        last_plan_poll = float("-inf")
         selection_db = self._session_factory()
 
         def settle(future: Future, item: SweepItem) -> None:
@@ -107,6 +125,35 @@ class CrawlPool:
             if on_result is not None:
                 on_result(payload)
 
+        def settle_plan(future: Future, plan_id: int) -> None:
+            in_flight_plans.discard(plan_id)
+            try:
+                outcome = future.result()
+            except Exception:  # PlanRunner.run_plan is total; only lookup can raise
+                plan_status_counts["worker_error"] = plan_status_counts.get("worker_error", 0) + 1
+                logger.exception("plan worker failed for plan %s", plan_id)
+                return
+            plan_status_counts[outcome.status] = plan_status_counts.get(outcome.status, 0) + 1
+
+        def submit_due_plans(executor: ThreadPoolExecutor, plan_futures: dict[Future, int]) -> None:
+            nonlocal last_plan_poll, plans_dispatched
+            if self.plan_workers <= 0 or len(plan_futures) >= self.plan_workers:
+                return
+            now_mono = time.monotonic()
+            if now_mono - last_plan_poll < self._plan_poll_seconds:
+                return
+            last_plan_poll = now_mono
+            due = due_plans(
+                selection_db,
+                limit=self.plan_workers - len(plan_futures),
+                exclude_ids=in_flight_plans,
+            )
+            for plan in due:
+                plan_id = int(plan.id)
+                in_flight_plans.add(plan_id)
+                plan_futures[executor.submit(self._execute_plan, plan_id)] = plan_id
+                plans_dispatched += 1
+
         def admit(item: SweepItem) -> bool:
             return item.apex_key not in busy_apexes and self.throttle.would_admit(item.apex_key)
 
@@ -115,8 +162,9 @@ class CrawlPool:
             futures[executor.submit(self._execute, item)] = item
 
         try:
-            with ThreadPoolExecutor(max_workers=self.workers) as executor:
+            with ThreadPoolExecutor(max_workers=self.workers + self.plan_workers) as executor:
                 futures: dict[Future, SweepItem] = {}
+                plan_futures: dict[Future, int] = {}
                 try:
                     while True:
                         if time.monotonic() >= deadline:
@@ -125,6 +173,8 @@ class CrawlPool:
                         if max_iterations is not None and dispatched >= max_iterations:
                             stop_reason = "max_iterations"
                             break
+
+                        submit_due_plans(executor, plan_futures)
 
                         launched = 0
                         still_waiting: list[SweepItem] = []
@@ -156,10 +206,10 @@ class CrawlPool:
                                 deferred.append(item)
 
                         dispatched += launched
-                        if not futures:
+                        if not futures and not plan_futures:
                             if launched == 0 and not deferred:
                                 idle_streak += 1
-                                if idle_streak >= 3:
+                                if idle_streak >= 3 and not self._plans_pending(selection_db):
                                     stop_reason = "queue_exhausted"
                                     break
                             time.sleep(self._idle_sleep_seconds)
@@ -167,10 +217,15 @@ class CrawlPool:
                         idle_streak = 0
 
                         done, _pending = wait(
-                            futures, timeout=self._idle_sleep_seconds, return_when=FIRST_COMPLETED
+                            {**futures, **plan_futures},
+                            timeout=self._idle_sleep_seconds,
+                            return_when=FIRST_COMPLETED,
                         )
                         for future in done:
-                            settle(future, futures.pop(future))
+                            if future in futures:
+                                settle(future, futures.pop(future))
+                            else:
+                                settle_plan(future, plan_futures.pop(future))
                 finally:
                     # Loop exit — budget, exhaustion, or an unexpected raise:
                     # wait out in-flight work and settle every selection, so
@@ -178,6 +233,9 @@ class CrawlPool:
                     for future, item in list(futures.items()):
                         settle(future, item)
                     futures.clear()
+                    for future, plan_id in list(plan_futures.items()):
+                        settle_plan(future, plan_id)
+                    plan_futures.clear()
                     for item in deferred:
                         try:
                             self._requeue_unattempted(selection_db, item)
@@ -190,7 +248,7 @@ class CrawlPool:
                 self.runner.flush(selection_db)
             finally:
                 selection_db.close()
-        return {
+        evidence: dict[str, object] = {
             "profile": "crawl-pool-run-v1",
             "stop_reason": stop_reason,
             "workers": self.workers,
@@ -200,6 +258,10 @@ class CrawlPool:
             "status_counts": dict(sorted(status_counts.items())),
             "throttle": self.throttle.status(),
         }
+        if self.plan_workers > 0:
+            evidence["plans_dispatched"] = plans_dispatched
+            evidence["plan_status_counts"] = dict(sorted(plan_status_counts.items()))
+        return evidence
 
     # -- internals ----------------------------------------------------------
 
@@ -209,6 +271,16 @@ class CrawlPool:
             return self.runner.run_selected(db, item)
         finally:
             db.close()
+
+    def _execute_plan(self, plan_id: int):
+        db = self._session_factory()
+        try:
+            return self.plan_runner.run_plan_id(db, plan_id)
+        finally:
+            db.close()
+
+    def _plans_pending(self, db) -> bool:
+        return self.plan_workers > 0 and bool(due_plans(db, limit=1))
 
     def _requeue_unattempted(self, db, item: SweepItem) -> None:
         """Release a never-attempted selection without stamping the row.

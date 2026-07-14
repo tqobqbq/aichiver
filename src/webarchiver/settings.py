@@ -52,6 +52,12 @@ class Settings(BaseSettings):
     crawl_apex_min_interval_seconds: float = Field(default=2.0, ge=0)
     crawl_apex_interval_jitter_seconds: float = Field(default=1.0, ge=0)
     sweep_min_round_interval_seconds: float = Field(default=60.0, ge=0)
+    # Active crawl plans: per-invocation slice budgets and failure handling.
+    plan_max_fetches: int = Field(default=200, gt=0)
+    plan_max_seconds: float = Field(default=300.0, gt=0)
+    plan_failure_retry_seconds: float = Field(default=3600.0, gt=0)
+    plan_degraded_after: int = Field(default=5, gt=0)
+    plan_workers: int = Field(default=1, ge=0)
     default_request_timeout_seconds: float = 20.0
     default_playwright_timeout_seconds: float = 30.0
     route_cache_ttl_seconds: float = 5.0

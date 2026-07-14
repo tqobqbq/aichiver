@@ -121,6 +121,7 @@ def run_seed_topic(args: object, *, archive_service: object) -> None:
 
 def run_frontier_loop(args: object, *, archive_service: object) -> None:
     from webarchiver.ai.online_model import save_model
+    from webarchiver.application.crawl_plans import PlanRunner
 
     workers_arg = getattr(args, "workers", None)
     workers = get_settings().crawl_workers if workers_arg is None else int(workers_arg)
@@ -134,6 +135,7 @@ def run_frontier_loop(args: object, *, archive_service: object) -> None:
         max_iterations=getattr(args, "max_iterations"),
         idle_sleep_seconds=getattr(args, "idle_sleep_seconds"),
         progress_every=getattr(args, "progress_every"),
+        plan_runner=PlanRunner(),
     )
     _flush_frontier(archive_service)
     save_model()
@@ -148,12 +150,19 @@ def _frontier_loop(
     idle_sleep_seconds: float,
     progress_every: int,
     label: str = "iter",
+    plan_runner: object | None = None,
 ) -> dict[str, object]:
-    """Single-threaded run_next loop shared by frontier-loop and run-topic."""
+    """Single-threaded run_next loop shared by frontier-loop and run-topic.
+
+    With a ``plan_runner``, idle iterations (no sweep candidate) run one due
+    active-crawl plan slice inline instead of sleeping, and the loop only
+    stops as exhausted when neither side has work.
+    """
 
     started = time.monotonic()
     iter_count = 0
     status_counts: dict[str, int] = {}
+    plan_status_counts: dict[str, int] = {}
     idle_streak = 0
     last_log = started
     while True:
@@ -177,6 +186,9 @@ def _frontier_loop(
             _close_session(db)
         iter_count += 1
         if result is None:
+            if plan_runner is not None and _run_one_due_plan(plan_runner, plan_status_counts):
+                idle_streak = 0
+                continue
             idle_streak += 1
             status_counts["no_candidates"] = status_counts.get("no_candidates", 0) + 1
             if idle_streak >= 3:
@@ -193,12 +205,24 @@ def _frontier_loop(
                 f"# {label} {iter_count} elapsed={int(elapsed)}s status_counts={dict(sorted(status_counts.items()))}",
                 flush=True,
             )
-    return {
+    summary = {
         "stop_reason": stop_reason,
         "iterations": iter_count,
         "elapsed_seconds": round(time.monotonic() - started, 1),
         "status_counts": status_counts,
     }
+    if plan_status_counts:
+        summary["plan_status_counts"] = plan_status_counts
+    return summary
+
+
+def _run_one_due_plan(plan_runner: object, plan_status_counts: dict[str, int]) -> bool:
+    with SessionLocal() as db:
+        outcome = plan_runner.run_next_due(db)
+    if outcome is None:
+        return False
+    plan_status_counts[outcome.status] = plan_status_counts.get(outcome.status, 0) + 1
+    return True
 
 
 def _flush_frontier(archive_service: object) -> None:
@@ -212,6 +236,7 @@ def _flush_frontier(archive_service: object) -> None:
 
 def _run_frontier_pool(args: object, *, archive_service: object, workers: int) -> None:
     from webarchiver.ai.online_model import save_model
+    from webarchiver.application.crawl_plans import PlanRunner
     from webarchiver.application.crawl_pool import CrawlPool
 
     settings = get_settings()
@@ -220,6 +245,8 @@ def _run_frontier_pool(args: object, *, archive_service: object, workers: int) -
         workers=workers,
         min_interval_seconds=settings.crawl_apex_min_interval_seconds,
         jitter_seconds=settings.crawl_apex_interval_jitter_seconds,
+        plan_runner=PlanRunner(),
+        plan_workers=settings.plan_workers,
     )
     evidence = pool.crawl(
         max_seconds=getattr(args, "max_seconds"),
@@ -227,6 +254,34 @@ def _run_frontier_pool(args: object, *, archive_service: object, workers: int) -
     )
     save_model()
     print(json.dumps(evidence, indent=2, sort_keys=True))
+
+
+def run_plan_run(args: object) -> None:
+    """Manual tick / external-cron fallback for active crawl plans."""
+    from dataclasses import asdict
+
+    from webarchiver.application.crawl_plans import PlanRunner
+
+    runner = PlanRunner()
+    outcomes = []
+    with SessionLocal() as db:
+        plan_id = getattr(args, "plan_id", None)
+        if plan_id is not None:
+            outcomes.append(runner.run_plan_id(db, int(plan_id)))
+        else:
+            for _ in range(max(1, int(getattr(args, "max_plans", 1)))):
+                outcome = runner.run_next_due(db)
+                if outcome is None:
+                    break
+                outcomes.append(outcome)
+    print(
+        json.dumps(
+            {"profile": "plan-run-v1", "ran": len(outcomes), "outcomes": [asdict(o) for o in outcomes]},
+            indent=2,
+            sort_keys=True,
+            default=str,
+        )
+    )
 
 
 def run_topic_summary() -> None:

@@ -13,6 +13,7 @@ EXPECTED_TABLES = {
     "artifact_files",
     "artifacts",
     "content_type_codes",
+    "crawl_plans",
     "crawler_scripts",
     "full_domains",
     "get_captures",

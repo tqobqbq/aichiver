@@ -10,6 +10,7 @@ from webarchiver.db.model_captures import (
 )
 from webarchiver.db.model_codes import ContentTypeCode, CrawlerScript, SchemeCode, ScriptTrial
 from webarchiver.db.model_frontier import (
+    CrawlPlan,
     FullDomain,
     GetUrl,
     PostUrl,

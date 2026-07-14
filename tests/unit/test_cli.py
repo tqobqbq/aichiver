@@ -344,6 +344,18 @@ def test_parser_includes_frontier_loop_command() -> None:
     assert args.workers is None  # default resolves to settings.crawl_workers
 
 
+def test_parser_includes_plan_run_command() -> None:
+    parser = build_parser()
+
+    args = parser.parse_args(["plan-run", "--max-plans", "3"])
+    assert args.command == "plan-run"
+    assert args.max_plans == 3
+    assert args.plan_id is None
+
+    args = parser.parse_args(["plan-run", "--plan-id", "42"])
+    assert args.plan_id == 42
+
+
 
 
 

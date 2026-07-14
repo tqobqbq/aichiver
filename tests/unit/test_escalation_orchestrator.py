@@ -540,3 +540,22 @@ def test_unproxied_capture_has_no_proxy_endpoint_id_in_metadata() -> None:
         assert "proxy_endpoint_id" not in out.metadata
     finally:
         db.close(); engine.dispose()
+
+
+def test_capture_charges_the_active_slice_budget_before_any_send() -> None:
+    """The orchestrator is the budget choke point: a spent plan slice raises
+    BudgetExhausted before the transport fires, so nested routed captures
+    inside a plan run are metered too."""
+    import pytest
+
+    from webarchiver.capture.budget import BudgetExhausted, slice_budget
+
+    calls: list[str] = []
+    orch = CaptureOrchestrator(settings=Settings(escalation_enabled=False))
+
+    with slice_budget(max_fetches=1):
+        orch.capture("https://example.com/", requests_transport=lambda u: calls.append(u) or _result(), db=None)
+        with pytest.raises(BudgetExhausted):
+            orch.capture("https://example.com/", requests_transport=lambda u: calls.append(u) or _result(), db=None)
+
+    assert calls == ["https://example.com/"]

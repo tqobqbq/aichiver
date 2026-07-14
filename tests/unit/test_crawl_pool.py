@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import threading
 import time
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 
 import pytest
 from sqlalchemy import create_engine
@@ -330,3 +330,140 @@ def test_crawl_pool_survives_a_crashed_worker_and_settles_its_selection(pool_db)
     assert evidence["status_counts"].get("worker_error") == 1
     assert evidence["status_counts"].get("captured") == 1
     assert runner.sweep.status()["selected_count"] == 0  # crashed selection settled
+
+
+# --- active crawl plans in the pool loop -----------------------------------------
+
+
+def _register_plan_package(factory, tmp_path, body: str) -> int:
+    from webarchiver.application.crawl_plans import register_plan
+    from webarchiver.db.models import CrawlerScript
+
+    package_dir = tmp_path / "site_packages" / "7"
+    package_dir.mkdir(parents=True, exist_ok=True)
+    (package_dir / "plans.py").write_text(body, encoding="utf-8")
+    db = factory()
+    try:
+        script = CrawlerScript(script_path=str(package_dir / "plans.py"))
+        db.add(script)
+        db.flush()
+        plan = register_plan(
+            db,
+            route_script_id=7,
+            entrypoint="plans.py:full",
+            now=datetime.now(UTC) - timedelta(seconds=1),
+        )
+        db.commit()
+        return int(plan.id)
+    finally:
+        db.close()
+
+
+def _plan_runner_for(tmp_path):
+    from types import SimpleNamespace
+
+    from webarchiver.application.crawl_plans import PlanRunner
+
+    settings = SimpleNamespace(
+        plan_max_fetches=100,
+        plan_max_seconds=300.0,
+        plan_failure_retry_seconds=3600.0,
+        plan_degraded_after=3,
+    )
+    return PlanRunner(
+        settings_provider=lambda: settings,
+        package_dir_for=lambda script_id: tmp_path / "site_packages" / "7",
+        script_root_provider=lambda: tmp_path,
+    )
+
+
+def test_crawl_pool_runs_due_plans_alongside_sweep(pool_db, tmp_path) -> None:
+    from webarchiver.db.models import CrawlPlan
+
+    _seed(pool_db, apexes=2, per_apex=1)
+    plan_id = _register_plan_package(pool_db, tmp_path, "def full(ctx):\n    pass\n")
+
+    class Exec:
+        @staticmethod
+        def execute_url(db, *, url, url_id):
+            return _capture_result(db, url_id)
+
+    runner = FrontierRunner(script_execution=Exec(), flush_every=1000)
+    pool = CrawlPool(
+        runner,
+        workers=2,
+        throttle=ApexThrottle(min_interval_seconds=0.0),
+        session_factory=pool_db,
+        idle_sleep_seconds=0.005,
+        plan_runner=_plan_runner_for(tmp_path),
+        plan_workers=1,
+        plan_poll_seconds=0.0,
+    )
+
+    evidence = pool.crawl(max_seconds=10.0, max_iterations=2)
+
+    assert evidence["status_counts"] == {"captured": 2}
+    assert evidence["plans_dispatched"] == 1
+    assert evidence["plan_status_counts"] == {"completed": 1}
+    db = pool_db()
+    try:
+        assert db.get(CrawlPlan, plan_id).status == "done"
+    finally:
+        db.close()
+
+
+def test_crawl_pool_exhaustion_waits_for_due_plans(pool_db, tmp_path) -> None:
+    """An empty sweep with a due plan must run the plan, not stop early."""
+    plan_id = _register_plan_package(pool_db, tmp_path, "def full(ctx):\n    pass\n")
+
+    class Exec:
+        @staticmethod
+        def execute_url(db, *, url, url_id):  # pragma: no cover - sweep is empty
+            raise AssertionError("no sweep items exist")
+
+    runner = FrontierRunner(script_execution=Exec(), flush_every=1000)
+    pool = CrawlPool(
+        runner,
+        workers=1,
+        throttle=ApexThrottle(min_interval_seconds=0.0),
+        session_factory=pool_db,
+        idle_sleep_seconds=0.005,
+        plan_runner=_plan_runner_for(tmp_path),
+        plan_workers=1,
+        plan_poll_seconds=0.0,
+    )
+
+    evidence = pool.crawl(max_seconds=10.0)
+
+    assert evidence["stop_reason"] == "queue_exhausted"
+    assert evidence["plan_status_counts"] == {"completed": 1}
+    from webarchiver.db.models import CrawlPlan
+
+    db = pool_db()
+    try:
+        assert db.get(CrawlPlan, plan_id).status == "done"
+    finally:
+        db.close()
+
+
+def test_crawl_pool_without_plan_runner_keeps_legacy_shape(pool_db) -> None:
+    _seed(pool_db, apexes=1, per_apex=1)
+
+    class Exec:
+        @staticmethod
+        def execute_url(db, *, url, url_id):
+            return _capture_result(db, url_id)
+
+    runner = FrontierRunner(script_execution=Exec(), flush_every=1000)
+    pool = CrawlPool(
+        runner,
+        workers=1,
+        throttle=ApexThrottle(min_interval_seconds=0.0),
+        session_factory=pool_db,
+        idle_sleep_seconds=0.005,
+    )
+
+    evidence = pool.crawl(max_seconds=10.0, max_iterations=1)
+
+    assert "plans_dispatched" not in evidence
+    assert "plan_status_counts" not in evidence

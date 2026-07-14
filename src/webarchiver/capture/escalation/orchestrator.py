@@ -18,6 +18,7 @@ from __future__ import annotations
 from sqlalchemy.orm import Session
 
 from webarchiver.capture.base import CaptureResult
+from webarchiver.capture.budget import charge_active_fetch
 from webarchiver.capture.escalation.adapters import (
     select_captcha_solver,
     select_cloudflare_solver,
@@ -68,11 +69,13 @@ class CaptureOrchestrator:
     def capture(self, request, *, requests_transport, db=None) -> CaptureResult:
         """Run one request spec (or a legacy URL string) through the ladder.
 
-        Politeness lives here — the one choke point every network path
-        crosses (sweep workers, nested routed captures, plan runs): the
-        apex's serial slot is held for the run and every send is paced.
+        Politeness and slice budgets live here — the one choke point every
+        network path crosses (sweep workers, nested routed captures, plan
+        runs): the budget is charged before any waiting, then the apex's
+        serial slot is held for the run and every send is paced.
         """
 
+        charge_active_fetch()
         apex_key = extract_apex_domain(_capture_request_url(request)) or ""
         throttle = apex_throttle()
         with throttle.session(apex_key):
