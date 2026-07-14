@@ -8,6 +8,7 @@ from webarchiver.db.codebooks import scheme_codes
 from webarchiver.db.enums import ScriptStatus
 from webarchiver.db.models import CrawlerScript
 from webarchiver.db.session import Base, engine
+from webarchiver.paths import site_package_dir_in
 from webarchiver.site_ai.routing import DEFAULT_ROUTE_SCRIPT_ID
 
 
@@ -41,7 +42,7 @@ def ensure_default_route_script_registration(db: Session, scripts_root: str | Pa
     Identity and path conflicts fail closed. In particular, a nonzero primary key
     that already owns the canonical path is never rewritten to zero.
     """
-    script_path = str(Path(scripts_root) / "site_packages" / str(DEFAULT_ROUTE_SCRIPT_ID) / "0.py")
+    script_path = str(site_package_dir_in(scripts_root, DEFAULT_ROUTE_SCRIPT_ID) / "0.py")
     row = db.query(CrawlerScript).filter(CrawlerScript.id == DEFAULT_ROUTE_SCRIPT_ID).one_or_none()
     if row is not None:
         if row.script_path != script_path:

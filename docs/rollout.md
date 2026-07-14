@@ -10,7 +10,7 @@
 
 | 目标态 | 当前已落地 | 未落地 / 仍需验证 |
 |---|---|---|
-| route package 先 trial，再凭 evidence 晋升或拒绝 | lifecycle 状态机图、失败转移表、review/activate/freeze/refuse/autonomy/finalize 转移和测试已存在 | selected promotion 和更细 rollout policy 仍是后续阶段 |
+| route package 先 trial，再凭 evidence 晋升或拒绝 | lifecycle 状态机图、失败转移表、review/activate/freeze/refuse/finalize 转移和测试已存在 | selected promotion 和更细 rollout policy 仍是后续阶段 |
 | 失败版本可回滚且不污染正式 capture 统计 | trial success/failure 不直接更新正式 URL/domain counters；rollback 写状态和 note；Operator Dashboard 已集中展示 package review 状态 | selected promotion 和更细 rollout policy 仍是后续阶段 |
 | 治理逻辑保持轻量，不拆出未使用的大型 registry | 通用状态转移在 `route_packages/lifecycle.py`，site-ai 专用治理留在 `site_ai/` | 未来出现第二消费者时再提升抽象层 |
 
@@ -56,10 +56,8 @@ stateDiagram-v2
     candidate --> refused: reject
     staging --> refused: reject
     frozen --> refused: reject or rewrite started
-    approved --> autonomous: approve autonomy
     approved --> finalized: human finalize after production review
     approved --> frozen: production review freeze / human rewrite instruction
-    autonomous --> frozen: production review freeze / human rewrite instruction
     finalized --> frozen: human rewrite instruction
 ```
 
@@ -77,8 +75,8 @@ stateDiagram-v2
 | `reject_candidate_package` | package `staging` / `candidate` / `frozen` | package `refused` | human reject | 清 staging records、丢弃 package files、恢复 apex active | `test_route_package_lifecycle.py::test_documented_package_review_transitions` |
 | `record_production_success` checkpoint | package `approved` | package `approved` + checkpoint | production success count hits threshold | 已有 checkpoint 时不重复打开 review | `test_route_package_lifecycle.py::test_documented_production_checkpoint_transitions` |
 | `record_production_review_decision(finalize)` | package `approved` | package `finalized` | LLM review 后 human finalize | 未完成 LLM review 时拒绝 finalize | `test_site_ai_g3_governance.py::test_human_finalize_decision_is_terminal` |
-| `record_production_review_decision(freeze_and_rewrite)` / human instruction | package `approved` / `autonomous` / `finalized` | package `frozen` | reviewer 要求 rewrite 或质量下降 | pause apex，保留 review evidence | `test_site_ai_g3_governance.py::test_human_instruction_freezes_package_and_records_review_history` |
-| `approve_autonomy` | package `approved` | package `autonomous` | autonomy manifest enabled + human approval | 未 approved 或 manifest 未启用时拒绝 | `test_site_ai_autonomy.py::test_approve_autonomy_transitions_approved_package` |
+| `record_production_review_decision(freeze_and_rewrite)` / human instruction | package `approved` / `finalized` | package `frozen` | reviewer 要求 rewrite 或质量下降 | pause apex，暂停已注册的 crawl plans，保留 review evidence | `test_site_ai_g3_governance.py::test_human_instruction_freezes_package_and_records_review_history` |
+| `approve_candidate_package` 注册 manifest.plans | package `candidate` | package `approved` + crawl_plans `active` | 晋升时把 `manifest.plans` upsert 进 crawl_plans 并激活 plans.py | plans.py 未注册为 CrawlerScript 时 fail-closed | `test_site_ai_g3_governance.py::test_approve_candidate_registers_manifest_plans_and_activates_plans_script` |
 | `mark_package_rewrite_started` | package `frozen` | old package `refused`, new package starts `staging` | LLM rewrite begins | 清旧 compact failure evidence，review history 记录 rewrite | `test_route_package_lifecycle.py::test_documented_package_review_transitions` |
 
 ## 验证门槛

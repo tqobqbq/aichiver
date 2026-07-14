@@ -1,6 +1,6 @@
 # 主线三 v2:控制反转 + 主动爬取计划(active crawl plans)
 
-日期:2026-07-13。状态:设计定稿,待实现。
+日期:2026-07-13。状态:已实现(2026-07-14,P1–P5 全部落地;偏差与落点见 §11 实现备注)。
 前置:docs/script-runtime.md、docs/script-authoring.md、2026-07-10 GET/POST split + sweep 设计。
 
 ## 0. 一句话
@@ -171,3 +171,17 @@ CREATE INDEX ix_crawl_plans_due ON crawl_plans (status, next_run_at);
 
 - 不做证据/台账/record_check(D3);不做每计划独立 daemon 进程;不做 OS cron 依赖(仅兜底);
 - 主动路径不喂奖励模型、不进 get_urls/sweep(D4);目录分片本期不实施(仅收口)。
+
+## 11. 实现备注(2026-07-14)
+
+落点与设计的少量偏差:
+
+- 自存储爬虫的声明从结果 magic key(`_site_ai_storage_kind`)改为 codec 合约字段
+  `record_identity.url_to_record_cardinality == "none"`,平台以 render-back 验收。
+- 遗留 dict 返回(带 `capture_id`)在 worker/execute 侧保留为 fallback 通道,
+  外部撰写、从不调用存储原语的模块继续可用;平台自己的判定只看 RecordedCapture。
+- `package_dir_for` 收口落在最低层 `paths.py`(`site_package_dir_in`/`site_packages_root_in`),
+  routing/worker/bootstrap/agent_targets/site_ai.package_paths 全部经由它;未来分片只改这两个函数。
+- 模块缓存 LRU 上限为 `settings.script_module_cache_entries`(默认 4096),
+  淘汰同时弹出 `sys.modules`,内存可真正回收。
+- crawl_plans 注册发生在晋升(approve)时而非物化时:staging 试跑永远不会排程。

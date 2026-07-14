@@ -3,15 +3,15 @@ from __future__ import annotations
 import re
 from pathlib import Path
 
+from webarchiver.paths import SITE_PACKAGES_DIRNAME, site_packages_root_in
 from webarchiver.script_runtime.loader import get_script_root
 
-SITE_PACKAGES_DIRNAME = "site_packages"
 SITE_AI_STAGING_DIRNAME = ".site_ai_staging"
 _SAFE_APEX_RE = re.compile(r"[^a-z0-9.-]+")
 
 
 def site_packages_root() -> Path:
-    return get_script_root() / SITE_PACKAGES_DIRNAME
+    return site_packages_root_in(get_script_root())
 
 
 def staging_packages_root() -> Path:

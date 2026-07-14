@@ -3,6 +3,7 @@ from __future__ import annotations
 import importlib.util
 import sys
 import threading
+from collections import OrderedDict
 from pathlib import Path
 from types import ModuleType
 from typing import Any
@@ -11,8 +12,12 @@ from webarchiver.paths import DEFAULT_SCRIPTS_ROOT
 from webarchiver.settings import get_settings
 
 SCRIPT_ROOT = DEFAULT_SCRIPTS_ROOT
+# LRU over (path, mtime_ns, size): 10^5–10^6 registered site packages live on
+# disk and are loaded only when routed to or due — the cache holds just the hot
+# working set (settings.script_module_cache_entries). Eviction also drops the
+# module from sys.modules so its memory can actually be reclaimed.
 _CACHE_LOCK = threading.RLock()
-_MODULE_CACHE: dict[tuple[str, int, int], ModuleType] = {}
+_MODULE_CACHE: OrderedDict[tuple[str, int, int], ModuleType] = OrderedDict()
 _KNOWN_HOOKS = (
     "run",
     "simulate_schema",
@@ -59,15 +64,28 @@ def load_script_module(script_path: str) -> ModuleType:
     with _CACHE_LOCK:
         cached = _MODULE_CACHE.get(key)
         if cached is not None:
+            _MODULE_CACHE.move_to_end(key)
             return cached
     module_name = f"webarchiver_script_{path.stem}_{abs(hash(key))}"
     module = _load_source_module(module_name, path)
     with _CACHE_LOCK:
         cached = _MODULE_CACHE.get(key)
         if cached is not None:
+            _MODULE_CACHE.move_to_end(key)
+            sys.modules.pop(module_name, None)
             return cached
         _MODULE_CACHE[key] = module
+        _MODULE_CACHE.move_to_end(key)
+        _evict_over_capacity()
     return module
+
+
+def _evict_over_capacity() -> None:
+    """Drop least-recently-used modules past the configured bound (caller holds the lock)."""
+    capacity = int(get_settings().script_module_cache_entries)
+    while len(_MODULE_CACHE) > capacity:
+        _evicted_key, evicted = _MODULE_CACHE.popitem(last=False)
+        sys.modules.pop(getattr(evicted, "__name__", ""), None)
 
 
 def _load_source_module(module_name: str, path: Path) -> ModuleType:

@@ -64,9 +64,6 @@
 | GET | /api/site-ai/packages/{package_id} | site-ai | stable | site_ai_package_review |
 | POST | /api/site-ai/packages/{package_id}/approve | site-ai | stable | approve_site_ai_package |
 | POST | /api/site-ai/packages/{package_id}/assets/{key} | site-ai | stable | update_site_ai_package_asset |
-| POST | /api/site-ai/packages/{package_id}/autonomy/approve | site-ai | stable | approve_site_ai_autonomy |
-| POST | /api/site-ai/packages/{package_id}/autonomy/check-storage | site-ai | stable | check_site_ai_autonomy_storage |
-| POST | /api/site-ai/packages/{package_id}/autonomy/run-once | site-ai | stable | run_site_ai_autonomy_once |
 | POST | /api/site-ai/packages/{package_id}/instructions | site-ai | stable | record_site_ai_instruction |
 | POST | /api/site-ai/packages/{package_id}/production-review | site-ai | stable | record_site_ai_production_review |
 | POST | /api/site-ai/packages/{package_id}/reject | site-ai | stable | reject_site_ai_package |

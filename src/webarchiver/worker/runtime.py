@@ -6,6 +6,7 @@ from sqlalchemy.orm import Session
 
 from webarchiver.db.models import CrawlerScript
 from webarchiver.db.session import SessionLocal, bind_trial_schema, reset_trial_schema
+from webarchiver.paths import site_package_dir_in
 from webarchiver.script_runtime.binding import ScriptRuntime, bind_runtime
 from webarchiver.script_runtime.loader import ScriptNotFoundError, get_script_root, load_script_module
 from webarchiver.script_runtime.routing import RouteResolver
@@ -69,7 +70,7 @@ def run_trial_capture(request: TrialCaptureRequest) -> WorkerResult:
     try:
         token = bind_trial_schema(request.trial_schema_name)
         db = SessionLocal()
-        package_root = (get_script_root() / "site_packages" / str(request.package_script_id)).resolve(strict=False)
+        package_root = site_package_dir_in(get_script_root(), request.package_script_id).resolve(strict=False)
         router_path = str(package_root / "router.py")
         router = load_script_module(router_path)
         routed_script_path = router.route_url(request.url)

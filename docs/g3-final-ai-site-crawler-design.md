@@ -93,7 +93,7 @@ site_packages/<apex>/
     search_page.py
     storage.py
     migrations.py
-    autonomous_daemon.py        # 可选，成熟后才需要
+  plans.py                      # 可选，主动抓取入口（full/incremental），见 §13
   templates/
     article.html
     list_page.html
@@ -612,53 +612,32 @@ continue | freeze_and_rewrite | request_human_review | update_notes
 - 等 LLM 重写并重新 trial；
 - 审查通过后恢复。
 
-如果 apex 已经进化成自治进程，自治进程也应在自己的队列中实现等价 hold，否则会绕过冻结语义。
+主动抓取计划（crawl plans）在冻结时被一并 `paused`，不会绕过冻结语义。
 
-## 13. 自治进程
+## 13. 主动抓取（已由 crawl plans 取代自治进程）
 
-> **部分实现 / 部分远期**：`run_autonomous_once` + 资源计划 + 存储上限已落地（`site_ai/autonomy.py`）；独立常驻 daemon、容器/网络隔离仍是远期目标，当前不作为运行前提。
+> **已实现（2026-07-14）**：本节原设计的"自治进程/独立 daemon"被
+> `docs/2026-07-13-mainline3-active-crawl-plans-design.md` 的 **registered crawl plans** 取代：
+> package 在 `manifest.plans` 声明 0..N 个入口（`plans.py:full` 一次性、`plans.py:incremental` 周期），
+> 晋升时注册进 `crawl_plans` 表，由抓取进程按 `(status, next_run_at)` 轮询、在切片预算下执行
+> （`BudgetExhausted` 自动续跑）。脚本没有裸网络，抓取仍走平台 fetch 咽喉点（礼貌限速在平台内）。
+> 计划失败从不冻结 apex：连续失败 → `degraded`，作为修复信号进入重写上下文。
+> 独立常驻 daemon、容器/网络隔离不再是本设计的一部分。
 
-成熟脚本可以升级成独立进程，自己维护该网站的抓取循环和主题检索。
+计划脚本可以（经由平台原语）：
 
-建议升级条件：
+- 自建表（review-gated DDL）并维护自己的游标；
+- 自己调用网站搜索页作为入口；
+- 通过 `capture_routed_url` 把内容页交回被动链路；
+- 自己决定 recrawl 周期（注册 interval）；
+- 用普通 Python 写逻辑 assert（如时间降序检查），违反即抛异常。
 
-- 已上线并稳定运行；
-- assert 失败率低；
-- 站点价值高；
-- 需要站内搜索、定期轮询、自有队列；
-- 人工或 LLM 审查批准自治。
+### 13.1 资源边界
 
-自治进程可以：
-
-- 自建队列；
-- 自建表；
-- 自己调用网站搜索；
-- 自己决定 recrawl；
-- 自己保存 record/artifact/url；
-- 自己写 notes；
-- 自己触发 LLM repair。
-
-### 13.1 最小资源隔离
-
-不要一开始做复杂治理，但需要最简单隔离：
-
-#### PostgreSQL
-
-- 每个自治 apex 独立 schema；
-- 独立 DB role；
-- role 只能访问自己的 schema；
-- connection limit；
-- statement timeout；
-- 定期检查 schema 大小，超限后冻结 apex 并交给 LLM/人工。
-
-PostgreSQL 没有特别优雅的 per-schema 硬 quota。第一版可用监控器周期检查 `pg_total_relation_size(schema)`。
-
-#### 网络
-
-- 最简单限制目标：自治脚本只能访问必要网站和必要平台接口；
-- 可用容器/网络 namespace 做隔离；
-- 初期也可以先通过平台 fetch 接口约束；
-- 如果允许脚本任意 `requests`，长期最好用容器隔离。
+- DDL 由 review stamp 门控（plans.py 与编号脚本同样注册为 CrawlerScript）；
+- 每切片预算：`plan_max_fetches` / `plan_max_seconds`；
+- 礼貌限速在平台 fetch 咽喉点强制，计划内嵌套抓取自动计费；
+- 注册时错峰抖动（`now + interval × uniform(0,1)`），百万级同周期计划不会同刻齐发。
 
 ## 14. Artifact 与 URL 策略
 

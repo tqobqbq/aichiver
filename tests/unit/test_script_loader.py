@@ -187,3 +187,49 @@ def test_load_script_module_reloads_when_file_changes(tmp_path) -> None:
     assert first is not second
     assert first.VALUE == 1
     assert second.VALUE == 2
+
+
+def test_module_cache_evicts_least_recently_used_past_bound(tmp_path, monkeypatch) -> None:
+    import sys
+    from types import SimpleNamespace
+
+    clear_script_module_cache()
+    monkeypatch.setattr(
+        "webarchiver.script_runtime.loader.get_settings",
+        lambda: SimpleNamespace(script_module_cache_entries=2),
+    )
+    scripts = []
+    for index in range(3):
+        script = tmp_path / f"s{index}.py"
+        script.write_text(f"VALUE = {index}\n", encoding="utf-8")
+        scripts.append(script)
+
+    first = load_script_module(str(scripts[0]))
+    load_script_module(str(scripts[1]))
+    load_script_module(str(scripts[0]))  # touch: s0 is now most recent, s1 is LRU
+    load_script_module(str(scripts[2]))  # over capacity -> evicts s1
+
+    assert load_script_module(str(scripts[0])) is first  # survived: recently used
+    assert first.__name__ in sys.modules
+    fresh_s1 = load_script_module(str(scripts[1]))  # was evicted -> re-executed module
+    assert fresh_s1.VALUE == 1
+
+
+def test_module_cache_eviction_releases_sys_modules_entry(tmp_path, monkeypatch) -> None:
+    import sys
+    from types import SimpleNamespace
+
+    clear_script_module_cache()
+    monkeypatch.setattr(
+        "webarchiver.script_runtime.loader.get_settings",
+        lambda: SimpleNamespace(script_module_cache_entries=1),
+    )
+    a = tmp_path / "a.py"
+    a.write_text("VALUE = 'a'\n", encoding="utf-8")
+    b = tmp_path / "b.py"
+    b.write_text("VALUE = 'b'\n", encoding="utf-8")
+
+    evicted = load_script_module(str(a))
+    load_script_module(str(b))
+
+    assert evicted.__name__ not in sys.modules

@@ -9,6 +9,7 @@ from sqlalchemy.orm import Session
 
 from webarchiver.db.bootstrap import ensure_default_route_script_registration
 from webarchiver.db.models import ApexDomain, CrawlerScript
+from webarchiver.paths import site_package_dir_in
 from webarchiver.scheduler.domain_identity import extract_apex_domain
 from webarchiver.script_runtime.loader import ScriptNotFoundError, load_script_module
 from webarchiver.script_runtime.url_pool import TimedLruCache
@@ -64,7 +65,7 @@ class RouteResolver:
 
     def resolve_path(self, url: str, route_script_id: int) -> Path:
         folder_id = normalize_route_script_id(route_script_id)
-        package_root = (self.scripts_root / "site_packages" / str(folder_id)).resolve(strict=False)
+        package_root = site_package_dir_in(self.scripts_root, folder_id).resolve(strict=False)
         router = self.module_loader(str(package_root / "router.py"))
         route_url = getattr(router, "route_url", None)
         if not callable(route_url):
@@ -109,7 +110,7 @@ class RouteResolver:
             .one_or_none()
         )
         canonical_default = (
-            self.scripts_root / "site_packages" / str(DEFAULT_ROUTE_SCRIPT_ID) / "0.py"
+            site_package_dir_in(self.scripts_root, DEFAULT_ROUTE_SCRIPT_ID) / "0.py"
         ).resolve(strict=False)
         if script is None and folder_id == DEFAULT_ROUTE_SCRIPT_ID and script_path == canonical_default:
             script = self.default_script_registrar(db, self.scripts_root)

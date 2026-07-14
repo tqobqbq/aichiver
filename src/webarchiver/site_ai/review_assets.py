@@ -4,6 +4,7 @@ import json
 from datetime import UTC, datetime
 from pathlib import Path
 
+from webarchiver.paths import site_packages_root_in
 from webarchiver.script_runtime.loader import get_script_root
 
 
@@ -12,7 +13,6 @@ GLOBAL_ASSETS = {
     "global_notes": Path("global_notes.md"),
 }
 
-SITE_PACKAGES_DIRNAME = "site_packages"
 PACKAGE_ASSETS = {
     "local_prompt": Path("prompts") / "local_prompt.md",
     "local_notes": Path("notes") / "local_notes.md",
@@ -63,7 +63,7 @@ def _read_text(path: Path) -> str:
 
 
 def _site_packages_root() -> Path:
-    return get_script_root() / SITE_PACKAGES_DIRNAME
+    return site_packages_root_in(get_script_root())
 
 
 def _write_text(path: Path, content: str) -> None:

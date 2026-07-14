@@ -8,6 +8,7 @@ from typing import Callable
 from sqlalchemy.orm import Session
 
 from webarchiver.db.models import ApexDomain, CrawlerScript, SiteAiPackage
+from webarchiver.paths import site_package_dir_in
 from webarchiver.site_ai.agent_lease import FolderRequest
 from webarchiver.site_ai.agent_supervisor import ResolvedTarget, TargetValidationError, TargetValidator
 from webarchiver.site_ai.package_paths import nonnegative_script_id
@@ -61,7 +62,7 @@ def build_db_target_validator(
             raise TargetValidationError(f"package script {script_id} has no registered script")
         if not _script_belongs_to_apex(db, apex_domain_id=apex_domain_id, script_id=script_id):
             raise TargetValidationError(f"package script {script_id} is not owned by apex {apex_domain_id}")
-        source = root / "site_packages" / str(script_id)
+        source = site_package_dir_in(root, script_id)
         return ResolvedTarget(
             folder_key=folder_key,
             source_dir=source if source.is_dir() else None,
@@ -115,7 +116,7 @@ def _apex_target(
     folder_key = script_folder_key(target_script_id)
     if folder_key in locked:
         raise TargetValidationError(f"{folder_key} is locked by another run")
-    source = script_root / "site_packages" / str(target_script_id)
+    source = site_package_dir_in(script_root, target_script_id)
     return ResolvedTarget(
         folder_key=folder_key,
         source_dir=source if source.is_dir() else None,

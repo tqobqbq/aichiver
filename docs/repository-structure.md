@@ -54,7 +54,8 @@ WebArchiver 当前目标不是“把所有抓取逻辑收进平台”，而是�
 - `script_execution_types.py`
 - `frontier.py` — sweep 驱动的抓取 runner（fast lane + 结果记账）
 - `sweep_frontier.py` — 轮转扫描调度：完成水位游标 + 轮次屏障 + 完成攒批刷库
-- `crawl_pool.py` — 线程池抓取循环：apex 串行 + per-apex 礼貌间隔
+- `crawl_pool.py` — 线程池抓取循环：apex 串行 + per-apex 礼貌间隔 + 到期 plan 混排
+- `crawl_plans.py` — 主动抓取计划：注册/暂停/到期选取 + PlanRunner 切片执行（BudgetExhausted 自动续跑,连续失败 → degraded 修复信号）
 - `frontier_feedback.py`
 - `frontier_capture_result_evidence.py`
 - `frontier_content_signature.py`
@@ -220,7 +221,7 @@ HTTP 参数校验和数据库查询留在 `api/routes_replay.py`；可测试、�
 - `generation_workflow.py` — 分析样本、生成/重写、注册、试跑、写回与 note 记录
 - `script_generation.py` — 生成脚本文件与注册 helper
 - `service.py`、`policy.py`、`routing.py` — apex 触发和路由，service 只保留轻量编排
-- `contracts.py`、`site_packages.py`、`generation_inputs.py`、`generation_payloads.py`、`generation_workflow.py`、`package_governance.py`、`review_governance.py`、`autonomy.py`、`package_paths.py`、`package_lineage.py`、`package_io.py`、`package_materialization.py`、`round_trip_samples.py`、`agent_run_config.py`、`package_promotion.py`、`package_crawlers.py`、`package_migration.py`、`trial_governance.py`、`codec_governance.py`、`codec_governance_meta.py`、`codec_governance_validation.py`、`codec_loader.py`、`codec_source_cache.py`、`historical_acceptance.py`、`execution.py`、`package_runtime.py`、`runtime_assertions.py`、`execution_assertions.py`、`tool_catalog.py`、`tool_queries_support.py`、`tool_queries_apex.py`、`tool_queries_sql.py`、`tool_codec.py`、`tools.py` — apex 包契约、薄 API 汇总、生成输入解析/生成 payload 原语、生成/重写闭环、生成拒绝与 package 级治理、review 与 autonomy 规则、路径/lineage/io/物化/历史样本分配/agent 运行边界/promote/crawler/migration 原语、trial package 查询/运行状态、codec governance 门面、codec meta 推导、codec 合约校验、codec 加载与热路径缓存、历史 record 重放验收、站点 AI 执行编排、渲染入口、运行时断言、执行期 codec/artifact 断言和 MCP 工具面
+- `contracts.py`、`site_packages.py`、`generation_inputs.py`、`generation_payloads.py`、`generation_workflow.py`、`package_governance.py`、`review_governance.py`、`package_paths.py`、`package_lineage.py`、`package_io.py`、`package_materialization.py`、`round_trip_samples.py`、`agent_run_config.py`、`package_promotion.py`、`package_crawlers.py`、`package_migration.py`、`trial_governance.py`、`codec_governance.py`、`codec_governance_meta.py`、`codec_governance_validation.py`、`codec_loader.py`、`codec_source_cache.py`、`historical_acceptance.py`、`execution.py`、`package_runtime.py`、`runtime_assertions.py`、`execution_assertions.py`、`tool_catalog.py`、`tool_queries_support.py`、`tool_queries_apex.py`、`tool_queries_sql.py`、`tool_codec.py`、`tools.py` — apex 包契约（含 `manifest.plans` 主动抓取注册）、薄 API 汇总、生成输入解析/生成 payload 原语、生成/重写闭环、生成拒绝与 package 级治理、review 规则与 crawl_plans 注册/暂停、路径/lineage/io/物化/历史样本分配/agent 运行边界/promote/crawler/migration 原语、trial package 查询/运行状态、codec governance 门面、codec meta 推导、codec 合约校验、codec 加载与热路径缓存、历史 record 重放验收、站点 AI 执行编排、渲染入口、运行时断言、执行期 codec/artifact 断言和 MCP 工具面
 
 - `agent_generation.py`、`agent_supervisor.py`、`agent_lease.py`、`agent_run.py`、`agent_targets.py`、`agent_db_role.py`、`agent_codex.py`、`agent_claude.py` — CLI agent 生成闭环：租约/控制信封、supervisor 状态机、仓库外运行边界、受限 DB 角色与 codex/claude 传输
 - `mcp_server.py`、`mcp_meta.py` — stdio MCP 服务器与工具元数据（只读证据 + codec 计算工具面）

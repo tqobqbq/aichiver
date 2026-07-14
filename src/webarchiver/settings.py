@@ -58,6 +58,9 @@ class Settings(BaseSettings):
     plan_failure_retry_seconds: float = Field(default=3600.0, gt=0)
     plan_degraded_after: int = Field(default=5, gt=0)
     plan_workers: int = Field(default=1, ge=0)
+    # 10^5–10^6 registered packages live on disk; only the hot working set of
+    # loaded script modules may stay in memory.
+    script_module_cache_entries: int = Field(default=4096, gt=0)
     default_request_timeout_seconds: float = 20.0
     default_playwright_timeout_seconds: float = 30.0
     route_cache_ttl_seconds: float = 5.0
