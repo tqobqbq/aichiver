@@ -15,6 +15,8 @@ stops the ladder with the first response preserved.
 
 from __future__ import annotations
 
+import inspect
+
 from sqlalchemy.orm import Session
 
 from webarchiver.capture.base import CaptureResult
@@ -36,10 +38,15 @@ from webarchiver.capture.escalation.login import attempt_login
 from webarchiver.capture.escalation.proxy_pool import ProxyPool
 from webarchiver.capture.escalation.session import ApexSessionState, ApexSessionStore
 from webarchiver.capture.playwright_capture import capture_with_playwright
-from webarchiver.capture.politeness import apex_throttle
+from webarchiver.capture.politeness import RateLimitDeferred, apex_throttle
 from webarchiver.capture.proxy_context import use_capture_session
+from webarchiver.capture.request_cost import (
+    request_cost_for_kind,
+    request_cost_for_url,
+    validate_request_cost,
+)
 from webarchiver.db.session import current_trial_schema
-from webarchiver.scheduler.domain_identity import extract_apex_domain
+from webarchiver.script_runtime.contracts import RateLimitDecision
 from webarchiver.settings import Settings, get_settings
 from webarchiver.storage.shared import get_or_create_apex_domain
 
@@ -59,51 +66,122 @@ class CaptureOrchestrator:
         captcha_token_transport=apply_captcha_token,
         cloudflare_solver=None,
         captcha_solver=None,
+        rate_limit_reserve=None,
     ) -> None:
         self.settings = settings or get_settings()
         self.browser_transport = browser_transport
         self.captcha_token_transport = captcha_token_transport
         self.cloudflare_solver = cloudflare_solver
         self.captcha_solver = captcha_solver
+        self.rate_limit_reserve = rate_limit_reserve or apex_throttle().reserve
 
-    def capture(self, request, *, requests_transport, db=None) -> CaptureResult:
+    def capture(
+        self,
+        request,
+        *,
+        requests_transport,
+        db=None,
+        request_kind: str | None = None,
+        request_cost: int | None = None,
+    ) -> CaptureResult:
         """Run one request spec (or a legacy URL string) through the ladder.
 
-        Politeness and slice budgets live here — the one choke point every
-        network path crosses (sweep workers, nested routed captures, plan
-        runs): the budget is charged before any waiting, then the apex's
-        serial slot is held for the run and every send is paced.
+        Passive capture paths reserve one process-local fixed-window cost
+        immediately before each ladder transport attempt. Document intent
+        costs 10 and a known non-document costs 1 unless the request provides
+        an explicit kind/cost. A denial prevents that attempt and raises
+        :class:`RateLimitDeferred`, so the frontier can put the item back into
+        its round without recording a capture failure.
+        For replayable GET, an earlier tier may already have been sent; deferral
+        and later reselection can therefore repeat that first request. POST is
+        fire-once and never advances to a second transport attempt.
         """
 
         charge_active_fetch()
-        apex_key = extract_apex_domain(_capture_request_url(request)) or ""
-        throttle = apex_throttle()
-        with throttle.session(apex_key):
-            # Trial packages may write only to their cloned capture schema. The
-            # escalation ladder depends on production-only session, proxy, and
-            # credential tables; reading or copying those records would both break
-            # isolation and expose production secrets. Execute exactly one plain
-            # request transport in a trial instead.
-            if (
-                current_trial_schema() is not None
-                or not self.settings.escalation_enabled
-                or not isinstance(db, Session)
-            ):
-                throttle.wait_turn(apex_key)
-                try:
-                    return self._single_requests_fetch(request, requests_transport)
-                finally:
-                    throttle.stamp(apex_key)
-            return self._run(db, request, requests_transport, throttle, apex_key)
+        url = _capture_request_url(request)
+        admission_cost = _capture_request_cost(
+            request,
+            url=url,
+            request_kind=request_kind,
+            request_cost=request_cost,
+        )
+        trial_bound = current_trial_schema() is not None
+        apex = None
+        if isinstance(db, Session) and not trial_bound:
+            apex = get_or_create_apex_domain(db, url)
+            if apex is not None:
+                db.flush()
+
+        # Trial packages may write only to their cloned capture schema. The
+        # escalation ladder depends on production-only session, proxy, and
+        # credential tables; reading or copying those records would both break
+        # isolation and expose production secrets. Execute exactly one plain
+        # request transport in a trial instead.
+        if (
+            trial_bound
+            or not self.settings.escalation_enabled
+            or not isinstance(db, Session)
+        ):
+            if apex is not None:
+                self._reserve_rate_limit(
+                    int(apex.id),
+                    url=url,
+                    cost=admission_cost,
+                )
+            return self._single_requests_fetch(request, requests_transport)
+        if apex is None:
+            return self._single_requests_fetch(request, requests_transport)
+        return self._run(
+            db,
+            request,
+            requests_transport,
+            apex,
+            request_cost=admission_cost,
+        )
 
     # --- ladder -----------------------------------------------------------
 
-    def _run(self, db, request, requests_transport, throttle, apex_key) -> CaptureResult:
+    def _reserve_rate_limit(
+        self,
+        apex_id: int,
+        *,
+        url: str,
+        cost: int,
+        sent_count: int = 0,
+    ) -> None:
+        decision = _call_rate_limit_reserve(
+            self.rate_limit_reserve,
+            apex_id,
+            url=url,
+            cost=cost,
+        )
+        # A routed subclass may deliberately bypass fixed-window limiting for
+        # its URL by returning True. Denials need a full decision so the
+        # scheduler receives a meaningful retry delay and cost.
+        if decision is True:
+            return
+        if decision is False:
+            raise TypeError(
+                "rate_limit_reserve must return True to allow or a "
+                "RateLimitDecision to deny"
+            )
+        if not isinstance(decision, RateLimitDecision):
+            raise TypeError(
+                "rate_limit_reserve must return True or RateLimitDecision"
+            )
+        if not decision.allowed:
+            raise RateLimitDeferred(decision, sent_count)
+
+    def _run(
+        self,
+        db,
+        request,
+        requests_transport,
+        apex,
+        *,
+        request_cost: int,
+    ) -> CaptureResult:
         url = _capture_request_url(request)
-        apex = get_or_create_apex_domain(db, url)
-        if apex is None:
-            return self._single_requests_fetch(request, requests_transport)
-        db.flush()
         apex_id = apex.id
         store = ApexSessionStore(db)
         state = store.load(apex_id)
@@ -123,13 +201,21 @@ class CaptureOrchestrator:
         result: CaptureResult | None = None
         replayable = _capture_request_replayable(request)
         replay_suppressed = False
+        sent_count = 0
 
         for _ in range(self.settings.escalation_max_tiers):
-            throttle.wait_turn(apex_key)
+            self._reserve_rate_limit(
+                int(apex_id),
+                url=url,
+                cost=request_cost,
+                sent_count=sent_count,
+            )
+            # Count attempts at the dispatch boundary: a transport exception
+            # can still mean the remote request was sent before the failure.
+            sent_count += 1
             try:
                 result = self._fetch(tier, request, requests_transport, state, proxy_url, user_agent)
             except Exception as exc:
-                throttle.stamp(apex_key)
                 # A POST has an unknown remote outcome after a transport
                 # exception. Rotating a proxy or tier would risk issuing the
                 # write twice, so fail closed after one dispatch.
@@ -151,7 +237,6 @@ class CaptureOrchestrator:
                         continue
                 raise
 
-            throttle.stamp(apex_key)
             self._absorb_cookies(state, result)
             cf = detect_cloudflare(result)
             captcha = detect_captcha(result)
@@ -377,6 +462,23 @@ class CaptureOrchestrator:
             }
 
 
+def _call_rate_limit_reserve(reserve, apex_id: int, *, url: str, cost: int):
+    """Pass URL context when supported without breaking legacy callbacks."""
+
+    try:
+        parameters = inspect.signature(reserve).parameters
+    except (TypeError, ValueError):
+        return reserve(apex_id, cost=cost)
+    accepts_kwargs = any(
+        parameter.kind is inspect.Parameter.VAR_KEYWORD
+        for parameter in parameters.values()
+    )
+    kwargs = {"cost": cost}
+    if accepts_kwargs or "url" in parameters:
+        kwargs["url"] = url
+    return reserve(apex_id, **kwargs)
+
+
 def _capture_request_replayable(request: object) -> bool:
     """Only GET may be re-dispatched; POST is fire-once per invocation."""
 
@@ -397,3 +499,29 @@ def _capture_request_url(request: object) -> str:
     if not isinstance(url, str) or not url:
         raise TypeError("capture request must be a URL string or expose a non-empty url")
     return url
+
+
+def _capture_request_cost(
+    request: object,
+    *,
+    url: str,
+    request_kind: str | None,
+    request_cost: int | None,
+) -> int:
+    explicit_cost = (
+        request_cost
+        if request_cost is not None
+        else getattr(request, "request_cost", None)
+    )
+    if explicit_cost is not None:
+        return validate_request_cost(explicit_cost)
+    explicit_kind = (
+        request_kind
+        if request_kind is not None
+        else getattr(request, "request_kind", None)
+    )
+    return (
+        request_cost_for_kind(explicit_kind)
+        if explicit_kind is not None
+        else request_cost_for_url(url)
+    )

@@ -189,6 +189,71 @@ def test_load_script_module_reloads_when_file_changes(tmp_path) -> None:
     assert second.VALUE == 2
 
 
+def test_router_atomic_replacement_is_visible_while_old_module_can_finish(tmp_path) -> None:
+    import os
+
+    from webarchiver.script_runtime.routing import RouteResolver
+
+    clear_script_module_cache()
+    package = tmp_path / "site_packages" / "7"
+    package.mkdir(parents=True)
+    router = package / "router.py"
+    first_source = "def route_url(url):\n    return '1.py'\n"
+    second_source = "def route_url(url):\n    return '2.py'\n"
+    assert len(first_source) == len(second_source)
+    fixed_ns = 1_700_000_000_000_000_000
+    router.write_text(first_source, encoding="utf-8")
+    os.utime(router, ns=(fixed_ns, fixed_ns))
+    old_module = load_script_module(str(router))
+    resolver = RouteResolver(tmp_path, cache_ttl_seconds=3600)
+
+    assert resolver.resolve_path("https://example.com/one", 7).name == "1.py"
+
+    replacement = package / ".router.py.new"
+    replacement.write_text(second_source, encoding="utf-8")
+    os.utime(replacement, ns=(fixed_ns, fixed_ns))
+    os.replace(replacement, router)
+
+    assert resolver.resolve_path("https://example.com/two", 7).name == "2.py"
+    assert old_module.route_url("https://example.com/old-frame") == "1.py"
+
+
+def test_new_router_selection_waits_for_publication_gate(tmp_path) -> None:
+    import threading
+    import time
+
+    from webarchiver.application.plan_process import (
+        begin_package_publication,
+        finish_package_publication,
+    )
+    from webarchiver.script_runtime.routing import RouteResolver
+
+    clear_script_module_cache()
+    package = tmp_path / "site_packages" / "7"
+    package.mkdir(parents=True)
+    router = package / "router.py"
+    router.write_text("def route_url(url):\n    return '1.py'\n", encoding="utf-8")
+    resolver = RouteResolver(tmp_path)
+    token = begin_package_publication(package, 7)
+    selected: list[str] = []
+    thread = threading.Thread(
+        target=lambda: selected.append(
+            resolver.resolve_path("https://example.com/new", 7).name
+        )
+    )
+    try:
+        thread.start()
+        time.sleep(0.1)
+        assert thread.is_alive()
+        router.write_text("def route_url(url):\n    return '2.py'\n", encoding="utf-8")
+    finally:
+        finish_package_publication(package, 7, token)
+    thread.join(timeout=2.0)
+
+    assert not thread.is_alive()
+    assert selected == ["2.py"]
+
+
 def test_module_cache_evicts_least_recently_used_past_bound(tmp_path, monkeypatch) -> None:
     import sys
     from types import SimpleNamespace

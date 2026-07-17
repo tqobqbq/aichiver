@@ -9,7 +9,7 @@ from sqlalchemy.orm import Session
 
 from webarchiver.db.codebooks import content_type_codes, scheme_codes
 from webarchiver.db.enums import DdlMode, ScriptStatus
-from webarchiver.db.models import CrawlerScript, ScriptTrial
+from webarchiver.db.models import CrawlerScript, ScriptTrial, SiteAiPackage
 
 
 class ScriptHelperError(RuntimeError):
@@ -44,7 +44,14 @@ def record_script_trial(
     self_validation_passed: bool,
     validation_report_json: dict | None,
     ddl_mode: DdlMode = DdlMode.SIMULATE,
+    commit: bool = True,
 ) -> ScriptTrial:
+    """Persist a trial, optionally joining the caller's transaction.
+
+    Standalone callers retain the historical commit-on-record behavior. A
+    capture pipeline passes ``commit=False`` so the trial and capture rows
+    share one transaction or nested savepoint.
+    """
     row = ScriptTrial(
         script_id=script_id,
         capture_kind=capture_kind,
@@ -55,7 +62,10 @@ def record_script_trial(
         validation_report_json=validation_report_json,
     )
     db.add(row)
-    db.commit()
+    if commit:
+        db.commit()
+    else:
+        db.flush()
     db.refresh(row)
     return row
 
@@ -104,11 +114,65 @@ def can_enable_real_ddl(db: Session, script_id: int) -> bool:
     script = db.query(CrawlerScript).filter(CrawlerScript.id == script_id).one_or_none()
     if script is None:
         raise ScriptHelperError(f"Unknown script: {script_id}")
+    # plans.py is first executed only after package approval, so it cannot
+    # accumulate independent capture trials before needing its cursor table.
+    # Do not use the basename alone as an authorization signal: an unrelated
+    # script named plans.py must still pass the normal trial gate.
+    if (
+        Path(script.script_path).name == "plans.py"
+        and script.status == ScriptStatus.ACTIVE
+        and bool(script.is_active)
+        and script.reviewed_at is not None
+        and _approved_package_declares_plan(db, script)
+    ):
+        return True
     successful_trials = count_successful_validated_trials(db, script_id)
     return meets_trial_gate(
         successful_validated_trials=successful_trials,
         reviewed_at=script.reviewed_at,
     )
+
+
+def _approved_package_declares_plan(db: Session, script: CrawlerScript) -> bool:
+    """Return whether an active plans.py belongs to an approved plan package.
+
+    ``SiteAiPackage.script_id`` identifies the package's route folder, not the
+    separate CrawlerScript row created for plans.py. The exact promoted
+    package path plus its persisted manifest therefore form the binding.
+    """
+
+    script_path = Path(script.script_path).expanduser().resolve(strict=False)
+    package_dir = script_path.parent
+    try:
+        route_script_id = int(package_dir.name)
+    except ValueError:
+        return False
+    packages = (
+        db.query(SiteAiPackage)
+        .filter(
+            SiteAiPackage.script_id == route_script_id,
+            SiteAiPackage.package_path == str(package_dir),
+            SiteAiPackage.status.in_(('approved', 'finalized')),
+            SiteAiPackage.approved_at.is_not(None),
+        )
+        .all()
+    )
+    for package in packages:
+        manifest = package.manifest_json if isinstance(package.manifest_json, dict) else {}
+        plans = manifest.get('plans')
+        if not isinstance(plans, list):
+            continue
+        for declaration in plans:
+            if not isinstance(declaration, dict):
+                continue
+            entry = declaration.get('entry')
+            if not isinstance(entry, str) or ':' not in entry:
+                continue
+            module_file, _separator, _function = entry.partition(':')
+            candidate = (package_dir / module_file).resolve(strict=False)
+            if candidate == script_path:
+                return True
+    return False
 
 
 def get_script_trial_summary(db: Session, script_id: int) -> dict[str, object]:

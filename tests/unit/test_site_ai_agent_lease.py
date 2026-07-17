@@ -1,11 +1,16 @@
 from __future__ import annotations
 
 import json
+from pathlib import Path
 
 import pytest
 from pydantic import ValidationError
 from unittest.mock import MagicMock
 
+from webarchiver.runtime_safety import (
+    SQLALCHEMY_CEXT_RUNTIME_DISABLED,
+    SQLALCHEMY_CEXT_RUNTIME_ENV,
+)
 from webarchiver.site_ai.agent_lease import (
     ControlEnvelope,
     FinishArtifacts,
@@ -14,7 +19,9 @@ from webarchiver.site_ai.agent_lease import (
     LeaseState,
     LeaseTransitionError,
     control_envelope_schema,
+    parse_control_envelope_json,
 )
+from webarchiver.site_ai.agent_draft_validation import DraftValidationError
 from webarchiver.site_ai.agent_run import AgentRun, AgentRunError
 from webarchiver.site_ai.agent_supervisor import (
     AgentTurnResult,
@@ -25,6 +32,7 @@ from webarchiver.site_ai.agent_supervisor import (
     drive_agent_session,
 )
 from webarchiver.site_ai.agent_targets import build_db_target_validator
+from webarchiver.site_ai.tool_catalog import SELECT_EVIDENCE_BOOTSTRAP_TOOL_NAME
 
 _ARTIFACTS = FinishArtifacts(scripts=["0.py"], codecs=["0.codec.html"], router="router.py")
 
@@ -56,6 +64,17 @@ def test_control_envelope_requires_payload_for_action() -> None:
         ControlEnvelope(phase="write", action="finish", reason="x")  # finish requires artifacts
     ok = ControlEnvelope(phase="write", action="finish", reason="done", artifacts=_ARTIFACTS)
     assert ok.action == "finish"
+    restart = ControlEnvelope(phase="write", action="request_restart", reason="local edit transport failed")
+    assert restart.action == "request_restart"
+    with pytest.raises(ValidationError, match="write-phase only"):
+        ControlEnvelope(phase="select", action="request_restart", reason="wrong phase")
+    with pytest.raises(ValidationError, match="payload must be empty"):
+        ControlEnvelope(
+            phase="write",
+            action="request_restart",
+            reason="bad payload",
+            risks=[],
+        )
 
 
 def test_finish_artifacts_accepts_non_negative_supersedes_mapping() -> None:
@@ -102,6 +121,83 @@ def test_control_envelope_schema_is_json_schema() -> None:
     schema = control_envelope_schema()
     assert schema["type"] == "object"
     assert "action" in schema["properties"]
+    assert schema["additionalProperties"] is False
+    assert "payload_json" in schema["required"]
+    encoded = json.dumps(schema, separators=(",", ":"))
+    assert len(encoded) < 700
+    assert "$defs" not in encoded
+    assert "anyOf" not in encoded
+
+
+def test_control_envelope_schema_can_narrow_phase_and_actions_without_nesting() -> None:
+    schema = control_envelope_schema(
+        phase="write",
+        actions=("finish",),
+    )
+
+    assert schema["properties"]["phase"]["enum"] == ["write"]
+    assert schema["properties"]["action"]["enum"] == ["finish"]
+    assert "no wrapper, summary, or risks" in schema["properties"]["payload_json"]["description"]
+    assert set(schema["properties"]) == {
+        "phase",
+        "action",
+        "reason",
+        "payload_json",
+    }
+    encoded = json.dumps(schema, separators=(",", ":"))
+    assert "$defs" not in encoded
+    assert "anyOf" not in encoded
+
+
+def test_control_envelope_scalar_wire_is_fully_validated() -> None:
+    envelope = parse_control_envelope_json(json.dumps({
+        "phase": "select",
+        "action": "request_folder",
+        "reason": "build",
+        "payload_json": json.dumps({"choice": "new", "new_folder_name": "example"}),
+    }))
+    assert envelope.folder is not None
+    assert envelope.folder.new_folder_name == "example"
+
+    with pytest.raises(ValueError, match="overrides wire"):
+        parse_control_envelope_json(json.dumps({
+            "phase": "select",
+            "action": "no_write",
+            "reason": "x",
+            "payload_json": '{"action":"finish"}',
+        }))
+
+    restart = parse_control_envelope_json(json.dumps({
+        "phase": "write",
+        "action": "request_restart",
+        "reason": "local edit transport failed",
+        "payload_json": "{}",
+    }))
+    assert restart.action == "request_restart"
+    with pytest.raises(ValueError, match="must be exactly"):
+        parse_control_envelope_json(json.dumps({
+            "phase": "write",
+            "action": "request_restart",
+            "reason": "bad payload",
+            "payload_json": '{"switch_target":{}}',
+        }))
+
+    finish_artifacts = {
+        "scripts": ["0.py"],
+        "codecs": ["0.codec.html"],
+        "router": "router.py",
+    }
+    with pytest.raises(ValueError, match="unwrapped artifacts object"):
+        parse_control_envelope_json(json.dumps({
+            "phase": "write",
+            "action": "finish",
+            "reason": "wrapped",
+            "payload_json": json.dumps({
+                "artifacts": finish_artifacts,
+                "draft_summary": "extra",
+                "risks": [],
+            }),
+        }))
 
 
 # -- run directory + draft guard ---------------------------------------------------
@@ -113,6 +209,8 @@ def test_agent_run_round_trips_inputs_outputs_and_sessions(tmp_path) -> None:
     assert json.loads(run.read_output("final.json"))["ok"] is True
     assert run.load_session("codex") == "sess-9"
     assert run.load_session("claude") is None
+    run.discard_session("codex")
+    assert run.load_session("codex") is None
 
 
 def test_create_draft_copies_source_and_discards(tmp_path) -> None:
@@ -172,17 +270,64 @@ def test_agent_run_rejects_symlink_inside_draft(tmp_path) -> None:
         run.assert_draft_within_limit("new", None)
 
 
+def test_supervisor_draft_snapshot_records_symlink_without_following(tmp_path) -> None:
+    draft = tmp_path / "draft"
+    draft.mkdir()
+    missing_outside = tmp_path / "missing-outside"
+    link = draft / "outside-link"
+    link.symlink_to(missing_outside)
+
+    snapshot = SiteAiAgentSupervisor._draft_snapshot(draft)
+
+    assert len(snapshot) == 2
+    assert snapshot[0][0:2] == (".", "dir")
+    assert snapshot[1][0:2] == ("outside-link", "symlink")
+    assert snapshot[1][3] == str(missing_outside)
+
+
 # -- supervisor orchestration ------------------------------------------------------
 class _FakeAgent:
-    def __init__(self, envelopes: list[ControlEnvelope]) -> None:
+    def __init__(
+        self,
+        envelopes: list[ControlEnvelope | Exception],
+        *,
+        session_ids: list[str] | None = None,
+        metrics: list[dict[str, object]] | None = None,
+    ) -> None:
         self.envelopes = list(envelopes)
+        self.session_ids = list(session_ids or [])
+        self.metrics = list(metrics or [])
         self.calls: list[dict[str, object]] = []
 
     def __call__(self, *, phase, sandbox, cwd, resume_session, prompt, output_schema, add_dirs=None, mcp_env=None) -> AgentTurnResult:
         self.calls.append(
-            {"phase": phase, "sandbox": sandbox, "cwd": str(cwd), "resume": resume_session, "prompt": prompt, "add_dirs": add_dirs}
+            {
+                "phase": phase,
+                "sandbox": sandbox,
+                "cwd": str(cwd),
+                "resume": resume_session,
+                "prompt": prompt,
+                "output_schema": output_schema,
+                "add_dirs": add_dirs,
+                "mcp_env": mcp_env,
+            }
         )
-        return AgentTurnResult(envelope=self.envelopes.pop(0), session_id="sess-1")
+        envelope = self.envelopes.pop(0)
+        if isinstance(envelope, Exception):
+            raise envelope
+        session_id = self.session_ids.pop(0) if self.session_ids else "sess-1"
+        metrics = self.metrics.pop(0) if self.metrics else {}
+        return AgentTurnResult(
+            envelope=envelope,
+            session_id=session_id,
+            metrics=metrics,
+        )
+
+
+class _MetricsTurnError(RuntimeError):
+    def __init__(self, message: str, *, metrics: dict[str, object] | None = None) -> None:
+        self.metrics = dict(metrics or {})
+        super().__init__(message)
 
 
 def _existing_validator(request: FolderRequest) -> ResolvedTarget:
@@ -214,6 +359,18 @@ def test_supervisor_select_grant_write_finish_approve(tmp_path) -> None:
     envelope = sup.select(prompt="explore")
     assert envelope.action == "request_folder"
     assert agent.calls[0]["sandbox"] == "read-only"
+    assert agent.calls[0]["mcp_env"]["WEBARCHIVER_SITE_AI_MCP_PHASE"] == "select"
+    assert (
+        agent.calls[0]["mcp_env"][SQLALCHEMY_CEXT_RUNTIME_ENV]
+        == SQLALCHEMY_CEXT_RUNTIME_DISABLED
+    )
+    assert agent.calls[0]["output_schema"]["properties"]["phase"]["enum"] == [
+        "select"
+    ]
+    assert agent.calls[0]["output_schema"]["properties"]["action"]["enum"] == [
+        "request_folder",
+        "no_write",
+    ]
 
     lease = sup.grant(envelope)
     assert lease.state is LeaseState.ACTIVE
@@ -221,9 +378,22 @@ def test_supervisor_select_grant_write_finish_approve(tmp_path) -> None:
 
     write_envelope = sup.write(prompt="edit the draft")
     assert write_envelope.action == "finish"
+    assert agent.calls[1]["mcp_env"]["WEBARCHIVER_SITE_AI_MCP_PACKAGE_PATH"] == str(
+        sup.run.draft_root("existing-123")
+    )
+    assert agent.calls[1]["mcp_env"]["WEBARCHIVER_SITE_AI_MCP_PHASE"] == "author"
+    assert (
+        agent.calls[1]["mcp_env"][SQLALCHEMY_CEXT_RUNTIME_ENV]
+        == SQLALCHEMY_CEXT_RUNTIME_DISABLED
+    )
     assert agent.calls[1]["sandbox"] == "workspace-write"
     assert agent.calls[1]["cwd"] == str(sup.run.draft_root("existing-123"))
     assert agent.calls[1]["resume"] == "sess-1"
+    assert agent.calls[1]["output_schema"]["properties"]["action"]["enum"] == [
+        "finish",
+        "request_switch",
+        "request_restart",
+    ]
 
     sup.finish()
     sup.approve()
@@ -339,6 +509,7 @@ def test_supervisor_switch_discards_old_draft_and_resets_session(tmp_path) -> No
     sup = _supervisor(tmp_path, agent, _existing_validator)
     first = sup.grant(sup.select(prompt="explore"))
     sup._session_id = "sess-old"
+    sup.run.save_session("codex", "sess-old")
     assert sup.run.draft_root("existing-1").exists()
 
     second = sup.switch(
@@ -351,7 +522,94 @@ def test_supervisor_switch_discards_old_draft_and_resets_session(tmp_path) -> No
     assert first.revoked_at is not None
     assert not sup.run.draft_root("existing-1").exists()  # abandoned draft discarded, no leak
     assert sup._session_id is None  # fresh restart for the new scope
+    assert sup.run.load_session("codex") is None
     assert second.folder_key == "existing-2"
+
+
+def test_drive_session_bootstraps_each_granted_lease_exactly_once(tmp_path) -> None:
+    agent = _FakeAgent(
+        [
+            ControlEnvelope(
+                phase="select",
+                action="request_folder",
+                reason="pick first",
+                folder=FolderRequest(choice="new", new_folder_name="first"),
+            ),
+            ControlEnvelope(
+                phase="write",
+                action="request_switch",
+                reason="better family",
+                switch_target=FolderRequest(choice="new", new_folder_name="second"),
+            ),
+            ControlEnvelope(
+                phase="write",
+                action="finish",
+                reason="done",
+                artifacts=_ARTIFACTS,
+            ),
+        ]
+    )
+    supervisor = _supervisor(
+        tmp_path,
+        agent,
+        lambda request: ResolvedTarget(
+            folder_key=str(request.new_folder_name),
+            source_dir=None,
+        ),
+    )
+    bootstraps: list[tuple[str, str]] = []
+
+    def bootstrap(lease, prompt):
+        bootstraps.append((lease.lease_id, lease.folder_key))
+        Path(lease.draft_root, "0.codec.html").write_text(
+            f"bootstrap:{lease.folder_key}",
+            encoding="utf-8",
+        )
+        return prompt + f"\nBOOTSTRAP_LEASE={lease.lease_id}"
+
+    outcome = drive_agent_session(
+        supervisor,
+        select_prompt="explore",
+        write_prompt="author",
+        prepare_write_prompt=bootstrap,
+    )
+
+    assert outcome.decision == "finished"
+    assert outcome.lease is not None
+    assert [folder_key for _lease_id, folder_key in bootstraps] == ["first", "second"]
+    assert len({lease_id for lease_id, _folder_key in bootstraps}) == 2
+    assert all(
+        call["mcp_env"]["WEBARCHIVER_SITE_AI_MCP_PHASE"] == "author"
+        for call in agent.calls[1:]
+    )
+    events = [
+        json.loads(line)
+        for line in (supervisor.run.root / "audit" / "supervisor_events.jsonl")
+        .read_text(encoding="utf-8")
+        .splitlines()
+    ]
+    assert sum(event["event"] == "write_baseline" for event in events) == 2
+
+
+def test_handoff_treats_orphan_numbered_codec_as_an_occupied_pair(tmp_path) -> None:
+    draft = tmp_path / "draft"
+    draft.mkdir()
+    (draft / "0.codec.html").write_text("orphan", encoding="utf-8")
+    lease = Lease(
+        lease_id="lease",
+        run_id="run",
+        apex_domain_id=7,
+        apex_hostname="example.com",
+        folder_key="new",
+        draft_root=str(draft),
+    )
+    supervisor = object.__new__(SiteAiAgentSupervisor)
+
+    handoff = supervisor._handoff(lease)
+
+    assert "This is a new package" in handoff
+    assert "the next available pair is 1.py and 1.codec.html" in handoff
+    assert "the next available pair is 0.py" not in handoff
 
 
 def test_drive_session_writes_timestamped_audit_and_run_outputs(tmp_path) -> None:
@@ -393,6 +651,126 @@ def test_drive_session_no_write(tmp_path) -> None:
     assert outcome.lease is None
 
 
+def test_drive_session_fresh_retries_zero_tool_invalid_select_envelope(tmp_path) -> None:
+    invalid = _MetricsTurnError(
+        "codex agent turn produced an invalid control envelope: 2 validation errors for ControlEnvelope",
+        metrics={
+            "event_count": 4,
+            "tool_call_count": 0,
+            "tool_name_counts": {},
+            "usage": {"input_tokens": 100, "output_tokens": 20, "total_tokens": 120},
+        },
+    )
+    agent = _FakeAgent(
+        [
+            invalid,
+            ControlEnvelope(phase="select", action="no_write", reason="insufficient evidence"),
+        ],
+        metrics=[
+            {
+                "event_count": 5,
+                "tool_call_count": 1,
+                "tool_name_counts": {"query_captures": 1},
+                "usage": {"input_tokens": 80, "output_tokens": 10, "total_tokens": 90},
+            }
+        ],
+    )
+    sup = _supervisor(tmp_path, agent, _existing_validator)
+
+    outcome = drive_agent_session(sup, select_prompt="explore", write_prompt="edit")
+
+    assert outcome.decision == "no_write"
+    assert sup.select_protocol_retry_count == 1
+    assert [call["resume"] for call in agent.calls] == [None, None]
+    retry_prompt = str(agent.calls[1]["prompt"])
+    assert retry_prompt.startswith("explore")
+    assert "inspect stored evidence first" in retry_prompt
+    assert "request_folder" in retry_prompt and "no_write" in retry_prompt
+    assert "Do not use request_switch" in retry_prompt
+    assert "required_tools" in retry_prompt
+    prompt_dir = sup.run.root / "input"
+    first_prompt = (prompt_dir / "prompt-01-select.md").read_text(encoding="utf-8")
+    second_prompt = (prompt_dir / "prompt-02-select.md").read_text(encoding="utf-8")
+    assert "PROTOCOL RETRY" not in first_prompt
+    assert "PROTOCOL RETRY" in second_prompt
+    assert [item["turn"] for item in sup.turn_metrics] == [1, 2]
+    assert sup.turn_metrics[0]["action"] == "invalid_envelope"
+    assert sup.turn_metrics[0]["status"] == "failed"
+    events = [
+        json.loads(line)
+        for line in (sup.run.root / "audit" / "supervisor_events.jsonl")
+        .read_text(encoding="utf-8")
+        .splitlines()
+    ]
+    assert [event["action"] for event in events if event["event"] == "turn"] == [
+        "invalid_envelope",
+        "no_write",
+    ]
+    assert [event["event"] for event in events] == [
+        "turn",
+        "select_protocol_retry",
+        "turn",
+    ]
+
+
+def test_drive_session_repeated_invalid_select_envelope_fails_closed(tmp_path) -> None:
+    errors = [
+        _MetricsTurnError(
+            f"invalid control envelope: validation error for ControlEnvelope ({label})",
+            metrics={"tool_call_count": 0, "usage": {"input_tokens": tokens, "output_tokens": 1}},
+        )
+        for label, tokens in (("first", 10), ("second", 20))
+    ]
+    agent = _FakeAgent(errors)
+    sup = _supervisor(tmp_path, agent, _existing_validator)
+
+    with pytest.raises(_MetricsTurnError, match="second"):
+        drive_agent_session(sup, select_prompt="explore", write_prompt="edit")
+
+    assert len(agent.calls) == 2
+    assert sup.select_protocol_retry_count == 1
+    assert [item["turn"] for item in sup.turn_metrics] == [1, 2]
+    assert [item["action"] for item in sup.turn_metrics] == [
+        "invalid_envelope",
+        "invalid_envelope",
+    ]
+
+
+def test_drive_session_does_not_retry_invalid_select_after_tool_call(tmp_path) -> None:
+    error = _MetricsTurnError(
+        "invalid control envelope: validation error for ControlEnvelope",
+        metrics={
+            "tool_call_count": 1,
+            "tool_name_counts": {"query_captures": 1},
+            "usage": {"input_tokens": 10, "output_tokens": 1},
+        },
+    )
+    agent = _FakeAgent([error])
+    sup = _supervisor(tmp_path, agent, _existing_validator)
+
+    with pytest.raises(_MetricsTurnError):
+        drive_agent_session(sup, select_prompt="explore", write_prompt="edit")
+
+    assert len(agent.calls) == 1
+    assert sup.select_protocol_retry_count == 0
+    assert sup.turn_metrics[0]["tool_call_count"] == 1
+    assert sup.turn_metrics[0]["action"] == "invalid_envelope"
+
+
+def test_supervisor_records_metric_transport_error_without_protocol_retry(tmp_path) -> None:
+    error = _MetricsTurnError(
+        "codex agent turn failed (rc=1): provider unavailable",
+        metrics={"tool_call_count": 0, "usage": {"input_tokens": 5, "output_tokens": 0}},
+    )
+    sup = _supervisor(tmp_path, _FakeAgent([error]), _existing_validator)
+
+    with pytest.raises(_MetricsTurnError):
+        drive_agent_session(sup, select_prompt="explore", write_prompt="edit")
+
+    assert sup.select_protocol_retry_count == 0
+    assert sup.turn_metrics[0]["action"] == "transport_error"
+
+
 def test_drive_session_finishes_after_grant(tmp_path) -> None:
     agent = _FakeAgent(
         [
@@ -404,6 +782,1943 @@ def test_drive_session_finishes_after_grant(tmp_path) -> None:
     outcome = drive_agent_session(sup, select_prompt="explore", write_prompt="edit")
     assert outcome.decision == "finished"
     assert outcome.lease is not None and outcome.lease.state is LeaseState.FINISHED
+
+
+def test_drive_session_fresh_restarts_after_bootstrap_without_reinduction(
+    tmp_path,
+) -> None:
+    calls: list[dict[str, object]] = []
+    bootstrap_lease_ids: list[str] = []
+    write_attempts = 0
+
+    def bootstrap(lease, prompt):
+        bootstrap_lease_ids.append(lease.lease_id)
+        Path(lease.draft_root, "0.codec.html").write_text(
+            "deterministic bootstrap codec",
+            encoding="utf-8",
+        )
+        return prompt + "\nBOOTSTRAP_CODEC=0.codec.html"
+
+    def agent(*, phase, cwd, resume_session, prompt, output_schema, mcp_env, **_kwargs):
+        nonlocal write_attempts
+        calls.append(
+            {
+                "phase": phase,
+                "cwd": str(cwd),
+                "resume": resume_session,
+                "prompt": prompt,
+                "output_schema": output_schema,
+                "mcp_env": mcp_env,
+            }
+        )
+        if phase == "select":
+            return AgentTurnResult(
+                envelope=ControlEnvelope(
+                    phase="select",
+                    action="request_folder",
+                    reason="pick",
+                    folder=FolderRequest(choice="new", new_folder_name="example_com"),
+                ),
+                session_id="select-session",
+            )
+        write_attempts += 1
+        codec = Path(cwd, "0.codec.html")
+        if write_attempts == 1:
+            return AgentTurnResult(
+                envelope=ControlEnvelope(
+                    phase="write",
+                    action="request_restart",
+                    reason="local file-edit transport stopped accepting invocations",
+                ),
+                session_id="stalled-session",
+                metrics={
+                    "tool_call_count": 0,
+                    "tool_name_counts": {},
+                    "usage": {"input_tokens": 100, "output_tokens": 5},
+                },
+            )
+        assert codec.read_text(encoding="utf-8") == "deterministic bootstrap codec"
+        return AgentTurnResult(
+            envelope=ControlEnvelope(
+                phase="write",
+                action="finish",
+                reason="continued and finished",
+                artifacts=_ARTIFACTS,
+            ),
+            session_id="restart-session",
+            metrics={
+                "tool_call_count": 2,
+                "tool_name_counts": {"file_change": 1, "validate_codec": 1},
+                "usage": {"input_tokens": 80, "output_tokens": 10},
+            },
+        )
+
+    sup = _supervisor(
+        tmp_path,
+        agent,
+        lambda _request: ResolvedTarget(folder_key="new", source_dir=None),
+    )
+
+    outcome = drive_agent_session(
+        sup,
+        select_prompt="explore",
+        write_prompt="author",
+        prepare_write_prompt=bootstrap,
+    )
+
+    assert outcome.decision == "finished"
+    assert outcome.lease is not None
+    assert bootstrap_lease_ids == [outcome.lease.lease_id]
+    assert sup.write_restart_count == 1
+    assert [call["resume"] for call in calls[1:]] == [None, None]
+    assert calls[1]["cwd"] == calls[2]["cwd"] == outcome.lease.draft_root
+    assert [call["mcp_env"]["WEBARCHIVER_SITE_AI_MCP_PHASE"] for call in calls[1:]] == [
+        "author",
+        "author",
+    ]
+    assert [
+        call["output_schema"]["properties"]["action"]["enum"]
+        for call in calls[1:]
+    ] == [
+        ["finish", "request_switch", "request_restart"],
+        ["finish", "request_switch"],
+    ]
+    assert "request_restart is only for local authoring-transport failure" in str(
+        calls[1]["prompt"]
+    )
+    restart_prompt = str(calls[2]["prompt"])
+    assert "WRITE RESTART (fresh continuation)" in restart_prompt
+    assert "inspect the existing draft" in restart_prompt
+    assert 'Preserve and reuse these completed codec files: ["0.codec.html"]' in restart_prompt
+    assert "Do not call induce_page_codec or merge_page_codecs" in restart_prompt
+    assert "Author only missing crawler, router, or plans files" in restart_prompt
+    assert "validate the draft-relative codec(s), then finish" in restart_prompt
+    assert "BOOTSTRAP_CODEC=0.codec.html" in restart_prompt
+    assert "the next available pair is 0.py and 0.codec.html" in str(calls[1]["prompt"])
+    assert Path(outcome.lease.draft_root, "0.codec.html").read_text(encoding="utf-8") == "deterministic bootstrap codec"
+    events = [
+        json.loads(line)
+        for line in (sup.run.root / "audit" / "supervisor_events.jsonl")
+        .read_text(encoding="utf-8")
+        .splitlines()
+    ]
+    assert [event["event"] for event in events] == [
+        "turn",
+        "write_baseline",
+        "turn",
+        "write_restart",
+        "turn",
+    ]
+    restart_event = events[3]
+    assert restart_event["write_restart_count"] == 1
+    assert restart_event["previous_turn"] == 2
+    assert restart_event["lease_id"] == outcome.lease.lease_id
+    assert restart_event["folder_key"] == "new"
+    assert restart_event["draft_root"] == outcome.lease.draft_root
+    assert restart_event["existing_codecs"] == ["0.codec.html"]
+    assert restart_event["authored_codecs"] == ["0.codec.html"]
+
+
+def test_drive_session_fresh_retries_zero_tool_invalid_restart_write(
+    tmp_path,
+) -> None:
+    bootstrap_lease_ids: list[str] = []
+
+    def bootstrap(lease, prompt):
+        bootstrap_lease_ids.append(lease.lease_id)
+        Path(lease.draft_root, "0.codec.html").write_text("bootstrap", encoding="utf-8")
+        return prompt + "\nBOOTSTRAP_CODEC=0.codec.html"
+
+    invalid = _MetricsTurnError(
+        "codex agent turn produced an invalid control envelope: missing artifacts",
+        metrics={
+            "tool_call_count": 0,
+            "tool_name_counts": {},
+            "usage": {"input_tokens": 30, "output_tokens": 1},
+        },
+    )
+    agent = _FakeAgent(
+        [
+            ControlEnvelope(
+                phase="select",
+                action="request_folder",
+                reason="pick",
+                folder=FolderRequest(choice="new", new_folder_name="example_com"),
+            ),
+            ControlEnvelope(
+                phase="write",
+                action="request_restart",
+                reason="write tools were unavailable",
+            ),
+            invalid,
+            ControlEnvelope(
+                phase="write",
+                action="finish",
+                reason="completed after bounded protocol retry",
+                artifacts=_ARTIFACTS,
+            ),
+            ControlEnvelope(
+                phase="write",
+                action="finish",
+                reason="completed after bounded stall retry",
+                artifacts=_ARTIFACTS,
+            ),
+        ],
+        session_ids=[
+            "select-session",
+            "stalled-session",
+            "retry-session",
+            "stall-retry-session",
+        ],
+    )
+
+    def authoring_agent(**kwargs):
+        result = agent(**kwargs)
+        if len(agent.calls) == 5:
+            draft = Path(str(kwargs["cwd"]))
+            (draft / "0.py").write_text("authored\n", encoding="utf-8")
+            (draft / "router.py").write_text("authored\n", encoding="utf-8")
+        return result
+
+    sup = _supervisor(
+        tmp_path,
+        authoring_agent,
+        lambda _request: ResolvedTarget(folder_key="new", source_dir=None),
+    )
+
+    outcome = drive_agent_session(
+        sup,
+        select_prompt="explore",
+        write_prompt="author",
+        prepare_write_prompt=bootstrap,
+        retry_unchanged_finish=True,
+    )
+
+    assert outcome.decision == "finished"
+    assert outcome.lease is not None
+    assert bootstrap_lease_ids == [outcome.lease.lease_id]
+    assert sup.write_restart_count == 1
+    assert sup.write_protocol_retry_count == 1
+    assert sup.write_stall_retry_count == 1
+    assert len(agent.calls) == 5
+    assert [call["resume"] for call in agent.calls] == [
+        None,
+        None,
+        None,
+        None,
+        None,
+    ]
+    assert len({call["cwd"] for call in agent.calls[1:]}) == 1
+    assert all(
+        call["mcp_env"]["WEBARCHIVER_SITE_AI_MCP_PHASE"] == "author"
+        for call in agent.calls[1:]
+    )
+    restart_prompt = str(agent.calls[2]["prompt"])
+    assert "BOOTSTRAP_CODEC=0.codec.html" in restart_prompt
+    assert "induce_page_codec or merge_page_codecs" in restart_prompt
+    retry_prompt = str(agent.calls[3]["prompt"])
+    assert "PROTOCOL RETRY (fresh)" in retry_prompt
+    assert "do not inspect evidence again" in retry_prompt
+    assert "BOOTSTRAP_CODEC=0.codec.html" in retry_prompt
+    assert "request_restart allowance is already consumed" in retry_prompt
+    assert "do not request it again" in retry_prompt
+    stall_prompt = str(agent.calls[4]["prompt"])
+    assert "AUTHORING RETRY (fresh)" in stall_prompt
+    assert "left the deterministic bootstrap draft unchanged" in stall_prompt
+    assert [turn["turn"] for turn in sup.turn_metrics] == [1, 2, 3, 4, 5]
+    assert sup.turn_metrics[2]["action"] == "invalid_envelope"
+    events = [
+        json.loads(line)
+        for line in (sup.run.root / "audit" / "supervisor_events.jsonl")
+        .read_text(encoding="utf-8")
+        .splitlines()
+    ]
+    assert sum(event["event"] == "write_restart" for event in events) == 1
+    assert sum(event["event"] == "write_protocol_retry" for event in events) == 1
+    assert sum(event["event"] == "write_stall_retry" for event in events) == 1
+
+
+def test_drive_session_restart_protocol_retry_rejects_partial_draft(tmp_path) -> None:
+    invalid = _MetricsTurnError(
+        "invalid control envelope: validation error for ControlEnvelope",
+        metrics={
+            "tool_call_count": 1,
+            "tool_name_counts": {"command_execution": 1},
+        },
+    )
+    calls = 0
+
+    def agent(*, phase, cwd, **_kwargs):
+        nonlocal calls
+        calls += 1
+        if phase == "select":
+            return AgentTurnResult(
+                envelope=ControlEnvelope(
+                    phase="select",
+                    action="request_folder",
+                    reason="pick",
+                    folder=FolderRequest(choice="new", new_folder_name="example_com"),
+                ),
+                session_id="select-session",
+            )
+        if calls == 2:
+            return AgentTurnResult(
+                envelope=ControlEnvelope(
+                    phase="write",
+                    action="request_restart",
+                    reason="write tools were unavailable",
+                ),
+                session_id="stalled-session",
+            )
+        Path(cwd, "partial.py").write_text("# incomplete\n", encoding="utf-8")
+        raise invalid
+
+    sup = _supervisor(
+        tmp_path,
+        agent,
+        lambda _request: ResolvedTarget(folder_key="new", source_dir=None),
+    )
+
+    with pytest.raises(_MetricsTurnError):
+        drive_agent_session(sup, select_prompt="explore", write_prompt="author")
+
+    assert calls == 3
+    assert sup.write_restart_count == 1
+    assert sup.write_protocol_retry_count == 0
+    assert sup.lease is not None
+    assert Path(sup.lease.draft_root, "partial.py").read_text(encoding="utf-8") == "# incomplete\n"
+
+
+def test_drive_session_restart_rejects_deleted_bootstrap_codec(tmp_path) -> None:
+    calls = 0
+    bootstrap_calls = 0
+
+    def agent(*, phase, cwd, **_kwargs):
+        nonlocal calls
+        calls += 1
+        if phase == "select":
+            return AgentTurnResult(
+                envelope=ControlEnvelope(
+                    phase="select",
+                    action="request_folder",
+                    reason="pick",
+                    folder=FolderRequest(choice="new", new_folder_name="example_com"),
+                )
+            )
+        Path(cwd, "0.codec.html").unlink()
+        return AgentTurnResult(
+            envelope=ControlEnvelope(
+                phase="write",
+                action="request_restart",
+                reason="local transport failure after accidental deletion",
+            )
+        )
+
+    def bootstrap(lease, prompt):
+        nonlocal bootstrap_calls
+        bootstrap_calls += 1
+        Path(lease.draft_root, "0.codec.html").write_text("bootstrap", encoding="utf-8")
+        return prompt
+
+    supervisor = _supervisor(
+        tmp_path,
+        agent,
+        lambda _request: ResolvedTarget(folder_key="new", source_dir=None),
+    )
+
+    with pytest.raises(
+        SupervisorStateError,
+        match="preserve completed bootstrap codecs",
+    ):
+        drive_agent_session(
+            supervisor,
+            select_prompt="explore",
+            write_prompt="author",
+            prepare_write_prompt=bootstrap,
+        )
+
+    assert calls == 2
+    assert bootstrap_calls == 1
+    assert supervisor.write_restart_count == 0
+
+
+@pytest.mark.parametrize("mutation", ["delete", "replace", "chmod"])
+def test_drive_session_restart_protocol_retry_rejects_missing_draft_root(
+    tmp_path,
+    mutation,
+) -> None:
+    invalid = _MetricsTurnError(
+        "invalid control envelope: validation error for ControlEnvelope",
+        metrics={"tool_call_count": 0, "tool_name_counts": {}},
+    )
+    calls = 0
+
+    def agent(*, phase, cwd, **_kwargs):
+        nonlocal calls
+        calls += 1
+        if phase == "select":
+            return AgentTurnResult(
+                envelope=ControlEnvelope(
+                    phase="select",
+                    action="request_folder",
+                    reason="pick",
+                    folder=FolderRequest(choice="new", new_folder_name="example_com"),
+                ),
+                session_id="select-session",
+            )
+        if calls == 2:
+            return AgentTurnResult(
+                envelope=ControlEnvelope(
+                    phase="write",
+                    action="request_restart",
+                    reason="write tools were unavailable",
+                ),
+                session_id="stalled-session",
+            )
+        root = Path(cwd)
+        if mutation == "chmod":
+            root.chmod((root.stat().st_mode & 0o777) ^ 0o020)
+        else:
+            root.rmdir()
+            if mutation == "replace":
+                root.write_text("not a directory", encoding="utf-8")
+        raise invalid
+
+    sup = _supervisor(
+        tmp_path,
+        agent,
+        lambda _request: ResolvedTarget(folder_key="new", source_dir=None),
+    )
+
+    with pytest.raises(_MetricsTurnError):
+        drive_agent_session(sup, select_prompt="explore", write_prompt="author")
+
+    assert calls == 3
+    assert sup.write_restart_count == 1
+    assert sup.write_protocol_retry_count == 0
+
+
+@pytest.mark.parametrize("metrics", [{}, {"tool_call_count": 0}])
+def test_drive_session_restart_protocol_retry_requires_complete_failure_metrics(
+    tmp_path,
+    metrics,
+) -> None:
+    invalid = _MetricsTurnError(
+        "invalid control envelope: validation error for ControlEnvelope",
+        metrics=metrics,
+    )
+    agent = _FakeAgent(
+        [
+            ControlEnvelope(
+                phase="select",
+                action="request_folder",
+                reason="pick",
+                folder=FolderRequest(choice="new", new_folder_name="example_com"),
+            ),
+            ControlEnvelope(
+                phase="write",
+                action="request_restart",
+                reason="write tools were unavailable",
+            ),
+            invalid,
+        ]
+    )
+    sup = _supervisor(
+        tmp_path,
+        agent,
+        lambda _request: ResolvedTarget(folder_key="new", source_dir=None),
+    )
+
+    with pytest.raises(_MetricsTurnError):
+        drive_agent_session(sup, select_prompt="explore", write_prompt="author")
+
+    assert len(agent.calls) == 3
+    assert sup.write_protocol_retry_count == 0
+
+
+def test_drive_session_restart_protocol_retry_rejects_persistent_tool_evidence(
+    tmp_path,
+) -> None:
+    invalid = _MetricsTurnError(
+        "invalid control envelope: validation error for ControlEnvelope",
+        metrics={
+            "tool_call_count": 1,
+            "tool_name_counts": {"induce_page_codec": 1},
+        },
+    )
+    agent = _FakeAgent(
+        [
+            ControlEnvelope(
+                phase="select",
+                action="request_folder",
+                reason="pick",
+                folder=FolderRequest(choice="new", new_folder_name="example_com"),
+            ),
+            ControlEnvelope(
+                phase="write",
+                action="request_restart",
+                reason="write tools were unavailable",
+            ),
+            invalid,
+        ]
+    )
+    sup = _supervisor(
+        tmp_path,
+        agent,
+        lambda _request: ResolvedTarget(folder_key="new", source_dir=None),
+    )
+
+    with pytest.raises(_MetricsTurnError):
+        drive_agent_session(sup, select_prompt="explore", write_prompt="author")
+
+    assert len(agent.calls) == 3
+    assert sup.write_protocol_retry_count == 0
+
+
+def test_drive_session_restart_rejects_reinduction_of_authored_codec(tmp_path) -> None:
+    calls: list[dict[str, object]] = []
+
+    def agent(*, phase, cwd, output_schema, **_kwargs):
+        calls.append({"phase": phase, "output_schema": output_schema})
+        if phase == "select":
+            return AgentTurnResult(
+                envelope=ControlEnvelope(
+                    phase="select",
+                    action="request_folder",
+                    reason="pick",
+                    folder=FolderRequest(choice="new", new_folder_name="example_com"),
+                ),
+                session_id="select-session",
+            )
+        codec = Path(cwd, "0.codec.html")
+        if len(calls) == 2:
+            codec.write_text("induced codec", encoding="utf-8")
+            return AgentTurnResult(
+                envelope=ControlEnvelope(
+                    phase="write",
+                    action="request_restart",
+                    reason="local edit transport failed",
+                ),
+                session_id="stalled-session",
+                metrics={
+                    "tool_call_count": 1,
+                    "tool_name_counts": {"induce_page_codec": 1},
+                },
+            )
+        return AgentTurnResult(
+            envelope=ControlEnvelope(
+                phase="write",
+                action="finish",
+                reason="wrongly induced again",
+                artifacts=_ARTIFACTS,
+            ),
+            session_id="restart-session",
+            metrics={
+                "tool_call_count": 1,
+                "tool_name_counts": {"induce_page_codec": 1},
+            },
+        )
+
+    sup = _supervisor(
+        tmp_path,
+        agent,
+        lambda _request: ResolvedTarget(folder_key="new", source_dir=None),
+    )
+
+    with pytest.raises(SupervisorStateError, match="re-induction is forbidden"):
+        drive_agent_session(sup, select_prompt="explore", write_prompt="author")
+
+    assert len(calls) == 3
+    assert calls[2]["output_schema"]["properties"]["action"]["enum"] == [
+        "finish",
+        "request_switch",
+    ]
+
+
+def test_drive_session_restart_rejects_an_additional_codec(tmp_path) -> None:
+    calls = 0
+
+    def agent(*, phase, cwd, **_kwargs):
+        nonlocal calls
+        calls += 1
+        if phase == "select":
+            return AgentTurnResult(
+                envelope=ControlEnvelope(
+                    phase="select",
+                    action="request_folder",
+                    reason="pick",
+                    folder=FolderRequest(choice="new", new_folder_name="example_com"),
+                ),
+                session_id="select-session",
+            )
+        if calls == 2:
+            Path(cwd, "0.codec.html").write_text("induced codec", encoding="utf-8")
+            return AgentTurnResult(
+                envelope=ControlEnvelope(
+                    phase="write",
+                    action="request_restart",
+                    reason="local edit transport failed",
+                ),
+                session_id="stalled-session",
+            )
+        Path(cwd, "1.codec.html").write_text("extra codec", encoding="utf-8")
+        return AgentTurnResult(
+            envelope=ControlEnvelope(
+                phase="write",
+                action="finish",
+                reason="added another codec",
+                artifacts=_ARTIFACTS,
+            ),
+            session_id="restart-session",
+            metrics={"tool_name_counts": {"file_change": 1}},
+        )
+
+    sup = _supervisor(
+        tmp_path,
+        agent,
+        lambda _request: ResolvedTarget(folder_key="new", source_dir=None),
+    )
+
+    with pytest.raises(
+        SupervisorStateError,
+        match="must not add or replace codec paths",
+    ):
+        drive_agent_session(sup, select_prompt="explore", write_prompt="author")
+
+    assert calls == 3
+
+
+@pytest.mark.parametrize("mutation", ["overwrite", "delete"])
+def test_drive_session_restart_preserves_completed_codec(tmp_path, mutation) -> None:
+    calls = 0
+
+    def agent(*, phase, cwd, **_kwargs):
+        nonlocal calls
+        calls += 1
+        if phase == "select":
+            return AgentTurnResult(
+                envelope=ControlEnvelope(
+                    phase="select",
+                    action="request_folder",
+                    reason="pick",
+                    folder=FolderRequest(choice="new", new_folder_name="example_com"),
+                ),
+                session_id="select-session",
+            )
+        codec = Path(cwd, "0.codec.html")
+        if calls == 2:
+            codec.write_text("induced codec", encoding="utf-8")
+            return AgentTurnResult(
+                envelope=ControlEnvelope(
+                    phase="write",
+                    action="request_restart",
+                    reason="local edit transport failed",
+                ),
+                session_id="stalled-session",
+            )
+        if mutation == "overwrite":
+            codec.write_text("changed codec", encoding="utf-8")
+        else:
+            codec.unlink()
+        return AgentTurnResult(
+            envelope=ControlEnvelope(
+                phase="write",
+                action="finish",
+                reason="changed completed codec",
+                artifacts=_ARTIFACTS,
+            ),
+            session_id="restart-session",
+            metrics={"tool_name_counts": {"file_change": 1}},
+        )
+
+    sup = _supervisor(
+        tmp_path,
+        agent,
+        lambda _request: ResolvedTarget(folder_key="new", source_dir=None),
+    )
+
+    with pytest.raises(
+        SupervisorStateError,
+        match="restart continuation must preserve completed codecs",
+    ):
+        drive_agent_session(sup, select_prompt="explore", write_prompt="author")
+
+    assert calls == 3
+
+
+def test_drive_session_repeated_write_restart_fails_closed(tmp_path) -> None:
+    agent = _FakeAgent(
+        [
+            ControlEnvelope(
+                phase="select",
+                action="request_folder",
+                reason="pick",
+                folder=FolderRequest(choice="new", new_folder_name="example_com"),
+            ),
+            ControlEnvelope(
+                phase="write",
+                action="request_restart",
+                reason="first local transport failure",
+            ),
+            ControlEnvelope(
+                phase="write",
+                action="request_restart",
+                reason="second local transport failure",
+            ),
+        ],
+        session_ids=["select-session", "stalled-session", "restart-session"],
+    )
+    sup = _supervisor(
+        tmp_path,
+        agent,
+        lambda _request: ResolvedTarget(folder_key="new", source_dir=None),
+    )
+
+    with pytest.raises(SupervisorStateError, match="exceeded max write restarts"):
+        drive_agent_session(sup, select_prompt="explore", write_prompt="author")
+
+    assert len(agent.calls) == 3
+    assert agent.calls[2]["resume"] is None
+    assert sup.write_restart_count == 1
+    events = [
+        json.loads(line)
+        for line in (sup.run.root / "audit" / "supervisor_events.jsonl")
+        .read_text(encoding="utf-8")
+        .splitlines()
+    ]
+    assert sum(event["event"] == "write_restart" for event in events) == 1
+
+
+@pytest.mark.parametrize("mutation", ["modify", "delete"])
+def test_drive_session_restart_rejects_changed_grant_baseline(
+    tmp_path,
+    mutation,
+) -> None:
+    source = tmp_path / "existing-package"
+    source.mkdir()
+    (source / "0.py").write_text("# existing\n", encoding="utf-8")
+    (source / "0.codec.html").write_text("existing codec", encoding="utf-8")
+    calls = 0
+
+    def agent(*, phase, cwd, **_kwargs):
+        nonlocal calls
+        calls += 1
+        if phase == "select":
+            return AgentTurnResult(
+                envelope=ControlEnvelope(
+                    phase="select",
+                    action="request_folder",
+                    reason="pick",
+                    folder=FolderRequest(choice="existing", script_id=9),
+                ),
+                session_id="select-session",
+            )
+        codec = Path(cwd, "0.codec.html")
+        if mutation == "modify":
+            codec.write_text("modified", encoding="utf-8")
+        else:
+            codec.unlink()
+        return AgentTurnResult(
+            envelope=ControlEnvelope(
+                phase="write",
+                action="request_restart",
+                reason="local transport failure after touching baseline",
+            ),
+            session_id="stalled-session",
+        )
+
+    sup = _supervisor(
+        tmp_path,
+        agent,
+        lambda _request: ResolvedTarget(
+            folder_key="existing-9",
+            source_dir=source,
+            target_script_id=9,
+        ),
+    )
+
+    with pytest.raises(SupervisorStateError, match="unchanged grant baseline"):
+        drive_agent_session(sup, select_prompt="explore", write_prompt="author")
+
+    assert calls == 2
+    assert sup.write_restart_count == 0
+    events = [
+        json.loads(line)
+        for line in (sup.run.root / "audit" / "supervisor_events.jsonl")
+        .read_text(encoding="utf-8")
+        .splitlines()
+    ]
+    assert all(event["event"] != "write_restart" for event in events)
+
+
+def test_drive_session_fresh_retries_one_untouched_initial_write_protocol_error(
+    tmp_path,
+) -> None:
+    bootstrap_lease_ids: list[str] = []
+
+    def bootstrap(lease, prompt):
+        bootstrap_lease_ids.append(lease.lease_id)
+        Path(lease.draft_root, "0.codec.html").write_text(
+            "stable bootstrap codec",
+            encoding="utf-8",
+        )
+        return prompt + "\nBOOTSTRAP_CODEC=0.codec.html"
+
+    invalid = _MetricsTurnError(
+        "codex agent turn produced an invalid control envelope: switch_target.choice missing",
+        metrics={
+            "event_count": 7,
+            "tool_call_count": 8,
+            "tool_name_counts": {
+                "describe_tool": 1,
+                "read_generation_guide": 1,
+                "command_execution": 1,
+                "assert_codec": 1,
+                "validate_codec": 1,
+                "render_codec_preview": 1,
+                "profile_codec_holes": 1,
+                "scan_codec_relations": 1,
+            },
+            "usage": {"input_tokens": 100, "output_tokens": 5, "total_tokens": 105},
+        },
+    )
+    agent = _FakeAgent(
+        [
+            ControlEnvelope(
+                phase="select",
+                action="request_folder",
+                reason="pick",
+                folder=FolderRequest(choice="new", new_folder_name="example_com"),
+            ),
+            invalid,
+            ControlEnvelope(
+                phase="write",
+                action="finish",
+                reason="done",
+                artifacts=_ARTIFACTS,
+            ),
+        ],
+        session_ids=["select-session", "retry-session"],
+        metrics=[
+            {"usage": {"input_tokens": 10, "output_tokens": 1}},
+            {
+                "tool_call_count": 1,
+                "tool_name_counts": {"file_change": 1},
+                "usage": {"input_tokens": 80, "output_tokens": 10},
+            },
+        ],
+    )
+    sup = _supervisor(
+        tmp_path,
+        agent,
+        lambda _request: ResolvedTarget(folder_key="new", source_dir=None),
+    )
+
+    outcome = drive_agent_session(
+        sup,
+        select_prompt="explore",
+        write_prompt="author the complete package",
+        prepare_write_prompt=bootstrap,
+    )
+
+    assert outcome.decision == "finished"
+    assert outcome.lease is not None
+    assert bootstrap_lease_ids == [outcome.lease.lease_id]
+    assert Path(outcome.lease.draft_root, "0.codec.html").read_text(
+        encoding="utf-8"
+    ) == "stable bootstrap codec"
+    assert [call["resume"] for call in agent.calls[1:]] == [None, None]
+    assert agent.calls[1]["cwd"] == agent.calls[2]["cwd"]
+    assert [call["mcp_env"]["WEBARCHIVER_SITE_AI_MCP_PHASE"] for call in agent.calls[1:]] == [
+        "author",
+        "author",
+    ]
+    assert [
+        call["output_schema"]["properties"]["action"]["enum"]
+        for call in agent.calls[1:]
+    ] == [
+        ["finish", "request_switch", "request_restart"],
+        ["finish", "request_switch", "request_restart"],
+    ]
+    retry_prompt = str(agent.calls[2]["prompt"])
+    assert "author the complete package" in retry_prompt
+    assert "BOOTSTRAP_CODEC=0.codec.html" in retry_prompt
+    assert "folder is already granted" in retry_prompt
+    assert "do not inspect evidence again" in retry_prompt
+    assert "induce, merge, replace, or renumber codecs" in retry_prompt
+    assert "finish" in retry_prompt and "complete artifacts object" in retry_prompt
+    assert "request_switch" in retry_prompt and "complete FolderRequest" in retry_prompt
+    assert "empty switch_target" in retry_prompt
+    assert "no_write" in retry_prompt and "extra keys" in retry_prompt
+    assert sup.write_protocol_retry_count == 1
+    assert [turn.get("action") for turn in sup.turn_metrics] == [
+        "request_folder",
+        "invalid_envelope",
+        "finish",
+    ]
+    assert [turn["usage"]["input_tokens"] for turn in sup.turn_metrics] == [
+        10,
+        100,
+        80,
+    ]
+    events = [
+        json.loads(line)
+        for line in (sup.run.root / "audit" / "supervisor_events.jsonl")
+        .read_text(encoding="utf-8")
+        .splitlines()
+    ]
+    retry_events = [event for event in events if event["event"] == "write_protocol_retry"]
+    assert retry_events == [
+        {
+            "event": "write_protocol_retry",
+            "ts": retry_events[0]["ts"],
+            "run_id": sup.run.run_id,
+            "write_protocol_retry_count": 1,
+            "failed_turn": 2,
+            "reason": str(invalid),
+            "fresh_session": True,
+            "mcp_phase": "author",
+            "lease_id": outcome.lease.lease_id,
+            "folder_key": "new",
+        }
+    ]
+
+
+def test_drive_session_repeated_invalid_initial_write_protocol_fails_closed(
+    tmp_path,
+) -> None:
+    errors = [
+        _MetricsTurnError(
+            f"invalid control envelope: validation error for ControlEnvelope ({label})",
+            metrics={
+                "tool_call_count": 1,
+                "tool_name_counts": {"read_generation_guide": 1},
+                "usage": {"input_tokens": tokens, "output_tokens": 1},
+            },
+        )
+        for label, tokens in (("first write", 30), ("second write", 40))
+    ]
+    agent = _FakeAgent(
+        [
+            ControlEnvelope(
+                phase="select",
+                action="request_folder",
+                reason="pick",
+                folder=FolderRequest(choice="new", new_folder_name="example_com"),
+            ),
+            *errors,
+        ],
+        session_ids=["select-session"],
+    )
+    sup = _supervisor(
+        tmp_path,
+        agent,
+        lambda _request: ResolvedTarget(folder_key="new", source_dir=None),
+    )
+
+    with pytest.raises(_MetricsTurnError, match="second write"):
+        drive_agent_session(sup, select_prompt="explore", write_prompt="author")
+
+    assert len(agent.calls) == 3
+    assert agent.calls[2]["resume"] is None
+    assert sup.write_protocol_retry_count == 1
+    assert [turn["action"] for turn in sup.turn_metrics[-2:]] == [
+        "invalid_envelope",
+        "invalid_envelope",
+    ]
+    assert [turn["usage"]["input_tokens"] for turn in sup.turn_metrics[-2:]] == [
+        30,
+        40,
+    ]
+
+
+@pytest.mark.parametrize(
+    "tool_name",
+    ["induce_page_codec", "file_change", "merge_page_codecs"],
+)
+def test_drive_session_does_not_retry_initial_write_protocol_after_authoring_evidence(
+    tmp_path,
+    tool_name,
+) -> None:
+    invalid = _MetricsTurnError(
+        "invalid control envelope: validation error for ControlEnvelope",
+        metrics={
+            "tool_call_count": 1,
+            "tool_name_counts": {tool_name: 1},
+            "usage": {"input_tokens": 30, "output_tokens": 1},
+        },
+    )
+    agent = _FakeAgent(
+        [
+            ControlEnvelope(
+                phase="select",
+                action="request_folder",
+                reason="pick",
+                folder=FolderRequest(choice="new", new_folder_name="example_com"),
+            ),
+            invalid,
+        ]
+    )
+    sup = _supervisor(
+        tmp_path,
+        agent,
+        lambda _request: ResolvedTarget(folder_key="new", source_dir=None),
+    )
+
+    with pytest.raises(_MetricsTurnError):
+        drive_agent_session(sup, select_prompt="explore", write_prompt="author")
+
+    assert len(agent.calls) == 2
+    assert sup.write_protocol_retry_count == 0
+
+
+def test_drive_session_does_not_retry_initial_write_protocol_after_draft_change(
+    tmp_path,
+) -> None:
+    invalid = _MetricsTurnError(
+        "invalid control envelope: validation error for ControlEnvelope",
+        metrics={
+            "tool_call_count": 1,
+            "tool_name_counts": {"command_execution": 1},
+            "usage": {"input_tokens": 30, "output_tokens": 1},
+        },
+    )
+    calls = 0
+
+    def agent(*, phase, cwd, **_kwargs):
+        nonlocal calls
+        calls += 1
+        if phase == "select":
+            return AgentTurnResult(
+                envelope=ControlEnvelope(
+                    phase="select",
+                    action="request_folder",
+                    reason="pick",
+                    folder=FolderRequest(choice="new", new_folder_name="example_com"),
+                ),
+                session_id="select-session",
+            )
+        Path(cwd, "partial.codec.html").write_text("partial", encoding="utf-8")
+        raise invalid
+
+    sup = _supervisor(
+        tmp_path,
+        agent,
+        lambda _request: ResolvedTarget(folder_key="new", source_dir=None),
+    )
+
+    with pytest.raises(_MetricsTurnError):
+        drive_agent_session(sup, select_prompt="explore", write_prompt="author")
+
+    assert calls == 2
+    assert sup.write_protocol_retry_count == 0
+
+
+def test_drive_session_does_not_retry_initial_write_protocol_after_symlink_change(
+    tmp_path,
+) -> None:
+    invalid = _MetricsTurnError(
+        "invalid control envelope: validation error for ControlEnvelope",
+        metrics={
+            "tool_call_count": 1,
+            "tool_name_counts": {"read_generation_guide": 1},
+        },
+    )
+    outside = tmp_path / "outside.txt"
+    outside.write_text("outside", encoding="utf-8")
+    calls = 0
+
+    def agent(*, phase, cwd, **_kwargs):
+        nonlocal calls
+        calls += 1
+        if phase == "select":
+            return AgentTurnResult(
+                envelope=ControlEnvelope(
+                    phase="select",
+                    action="request_folder",
+                    reason="pick",
+                    folder=FolderRequest(choice="new", new_folder_name="example_com"),
+                ),
+                session_id="select-session",
+            )
+        Path(cwd, "outside-link").symlink_to(outside)
+        raise invalid
+
+    sup = _supervisor(
+        tmp_path,
+        agent,
+        lambda _request: ResolvedTarget(folder_key="new", source_dir=None),
+    )
+
+    with pytest.raises(_MetricsTurnError):
+        drive_agent_session(sup, select_prompt="explore", write_prompt="author")
+
+    assert calls == 2
+    assert sup.write_protocol_retry_count == 0
+    assert outside.read_text(encoding="utf-8") == "outside"
+
+
+def test_drive_session_does_not_retry_protocol_error_after_first_write_turn(
+    tmp_path,
+) -> None:
+    invalid = _MetricsTurnError(
+        "invalid control envelope: validation error for ControlEnvelope",
+        metrics={
+            "tool_call_count": 0,
+            "tool_name_counts": {},
+            "usage": {"input_tokens": 30, "output_tokens": 1},
+        },
+    )
+    agent = _FakeAgent(
+        [
+            ControlEnvelope(
+                phase="select",
+                action="request_folder",
+                reason="pick",
+                folder=FolderRequest(choice="existing", script_id=1),
+            ),
+            ControlEnvelope(
+                phase="write",
+                action="request_switch",
+                reason="wrong target",
+                switch_target=FolderRequest(choice="existing", script_id=2),
+            ),
+            invalid,
+        ]
+    )
+    sup = _supervisor(tmp_path, agent, _existing_validator)
+
+    with pytest.raises(_MetricsTurnError):
+        drive_agent_session(sup, select_prompt="explore", write_prompt="author")
+
+    assert len(agent.calls) == 3
+    assert sup.write_protocol_retry_count == 0
+
+
+def test_drive_session_fresh_retries_one_empty_write_false_refusal(tmp_path) -> None:
+    bootstrap_lease_ids: list[str] = []
+
+    def bootstrap(lease, prompt):
+        bootstrap_lease_ids.append(lease.lease_id)
+        Path(lease.draft_root, "0.codec.html").write_text("bootstrap", encoding="utf-8")
+        return prompt + "\nBOOTSTRAP_CODEC=0.codec.html"
+
+    agent = _FakeAgent(
+        [
+            ControlEnvelope(
+                phase="select",
+                action="request_folder",
+                reason="pick",
+                folder=FolderRequest(choice="new", new_folder_name="example_com"),
+            ),
+            ControlEnvelope(
+                phase="write",
+                action="no_write",
+                reason="mistakenly believed authoring was unavailable",
+            ),
+            ControlEnvelope(
+                phase="write",
+                action="finish",
+                reason="done",
+                artifacts=_ARTIFACTS,
+            ),
+        ],
+        session_ids=["select-session", "refusal-session", "retry-session"],
+        metrics=[
+            {},
+            {"tool_name_counts": {"read_generation_guide": 2}},
+            {"tool_name_counts": {"file_change": 1}},
+        ],
+    )
+    sup = _supervisor(
+        tmp_path,
+        agent,
+        lambda _request: ResolvedTarget(folder_key="new", source_dir=None),
+    )
+
+    outcome = drive_agent_session(
+        sup,
+        select_prompt="explore",
+        write_prompt="author the complete package",
+        prepare_write_prompt=bootstrap,
+    )
+
+    assert outcome.decision == "finished"
+    assert outcome.lease is not None
+    assert bootstrap_lease_ids == [outcome.lease.lease_id]
+    assert agent.calls[1]["resume"] is None
+    assert agent.calls[2]["resume"] is None
+    assert [call["mcp_env"]["WEBARCHIVER_SITE_AI_MCP_PHASE"] for call in agent.calls[1:]] == [
+        "author",
+        "author",
+    ]
+    retry_prompt = str(agent.calls[2]["prompt"])
+    assert "author the complete package" in retry_prompt
+    assert "BOOTSTRAP_CODEC=0.codec.html" in retry_prompt
+    assert "folder is already granted" in retry_prompt
+    assert "deterministic codec bootstrap is already complete" in retry_prompt
+    assert "Author only the missing crawler, router, or plans files" in retry_prompt
+    assert sup.write_no_write_retry_count == 1
+    events = [
+        json.loads(line)
+        for line in (sup.run.root / "audit" / "supervisor_events.jsonl")
+        .read_text(encoding="utf-8")
+        .splitlines()
+    ]
+    retry_events = [event for event in events if event["event"] == "write_no_write_retry"]
+    assert retry_events == [
+        {
+            "event": "write_no_write_retry",
+            "ts": retry_events[0]["ts"],
+            "run_id": sup.run.run_id,
+            "write_no_write_retry_count": 1,
+            "reason": "mistakenly believed authoring was unavailable",
+            "fresh_session": True,
+        }
+    ]
+
+
+def test_drive_session_repeated_write_no_write_fails_after_one_retry(tmp_path) -> None:
+    agent = _FakeAgent(
+        [
+            ControlEnvelope(
+                phase="select",
+                action="request_folder",
+                reason="pick",
+                folder=FolderRequest(choice="new", new_folder_name="example_com"),
+            ),
+            ControlEnvelope(phase="write", action="no_write", reason="first refusal"),
+            ControlEnvelope(phase="write", action="no_write", reason="second refusal"),
+        ],
+        session_ids=["select-session", "refusal-session", "retry-session"],
+    )
+    sup = _supervisor(
+        tmp_path,
+        agent,
+        lambda _request: ResolvedTarget(folder_key="new", source_dir=None),
+    )
+
+    with pytest.raises(
+        SupervisorStateError,
+        match="write returned unexpected action: no_write",
+    ):
+        drive_agent_session(sup, select_prompt="explore", write_prompt="author")
+
+    assert len(agent.calls) == 3
+    assert agent.calls[2]["resume"] is None
+    assert sup.write_no_write_retry_count == 1
+
+
+def test_drive_session_does_not_retry_write_no_write_with_nonempty_draft(
+    tmp_path,
+) -> None:
+    source = tmp_path / "existing-package"
+    source.mkdir()
+    (source / "0.py").write_text("# existing\n", encoding="utf-8")
+    agent = _FakeAgent(
+        [
+            ControlEnvelope(
+                phase="select",
+                action="request_folder",
+                reason="pick",
+                folder=FolderRequest(choice="existing", script_id=9),
+            ),
+            ControlEnvelope(phase="write", action="no_write", reason="refused"),
+        ]
+    )
+    sup = _supervisor(
+        tmp_path,
+        agent,
+        lambda _request: ResolvedTarget(
+            folder_key="existing-9",
+            source_dir=source,
+            target_script_id=9,
+        ),
+    )
+
+    with pytest.raises(
+        SupervisorStateError,
+        match="write returned unexpected action: no_write",
+    ):
+        drive_agent_session(sup, select_prompt="explore", write_prompt="author")
+
+    assert len(agent.calls) == 2
+    assert sup.write_no_write_retry_count == 0
+
+
+@pytest.mark.parametrize(
+    "tool_name",
+    ["induce_page_codec", "file_change", "command_execution"],
+)
+def test_drive_session_does_not_retry_write_no_write_after_authoring_evidence(
+    tmp_path,
+    tool_name,
+) -> None:
+    agent = _FakeAgent(
+        [
+            ControlEnvelope(
+                phase="select",
+                action="request_folder",
+                reason="pick",
+                folder=FolderRequest(choice="new", new_folder_name="example_com"),
+            ),
+            ControlEnvelope(phase="write", action="no_write", reason="refused"),
+        ],
+        metrics=[{}, {"tool_name_counts": {tool_name: 1}}],
+    )
+    sup = _supervisor(
+        tmp_path,
+        agent,
+        lambda _request: ResolvedTarget(folder_key="new", source_dir=None),
+    )
+
+    with pytest.raises(
+        SupervisorStateError,
+        match="write returned unexpected action: no_write",
+    ):
+        drive_agent_session(sup, select_prompt="explore", write_prompt="author")
+
+    assert len(agent.calls) == 2
+    assert sup.write_no_write_retry_count == 0
+
+
+def test_drive_session_repairs_existing_zero_pair_in_fresh_bounded_session(
+    tmp_path,
+) -> None:
+    bootstrap_lease_ids: list[str] = []
+
+    def bootstrap(lease, prompt):
+        bootstrap_lease_ids.append(lease.lease_id)
+        Path(lease.draft_root, "0.codec.html").write_text("bootstrap", encoding="utf-8")
+        return prompt + "\nBOOTSTRAP_CODEC=0.codec.html"
+
+    agent = _FakeAgent([
+        ControlEnvelope(
+            phase="select",
+            action="request_folder",
+            reason="pick",
+            folder=FolderRequest(choice="existing", script_id=77),
+        ),
+        ControlEnvelope(phase="write", action="finish", reason="first", artifacts=_ARTIFACTS),
+        ControlEnvelope(phase="write", action="finish", reason="fixed once", artifacts=_ARTIFACTS),
+        ControlEnvelope(phase="write", action="finish", reason="fixed twice", artifacts=_ARTIFACTS),
+    ], session_ids=[
+        "select-session",
+        "initial-write-session",
+        "repair-session",
+        "repair-session-2",
+    ])
+    sup = _supervisor(tmp_path, agent, _existing_validator)
+    validations = 0
+
+    def validate(lease, _envelope):
+        nonlocal validations
+        validations += 1
+        if validations == 1:
+            draft = Path(lease.draft_root)
+            for name in ("0.py", "0.codec.html", "router.py"):
+                (draft / name).write_text("authored\n", encoding="utf-8")
+                raise DraftValidationError(
+                    ["0.codec.html: region_5 needs focused semantic repair"],
+                    {
+                        "repair_targets": [
+                            {
+                                "codec": "0.codec.html",
+                                "kind": "unique_record_addresses",
+                                "addresses": [
+                                    f"$.attr_{index}" for index in range(27)
+                                ],
+                                "count": 27,
+                            },
+                            *[
+                                {
+                                    "codec": "0.codec.html",
+                                    "kind": "identity_derive",
+                                    "source": f"left_{index}",
+                                    "field": f"right_{index}",
+                                }
+                                for index in range(4)
+                            ],
+                        ],
+                    },
+                )
+        if validations == 2:
+            raise ValueError("0.codec.html: region_5 still contains shared markup")
+        return {"status": "ok", "profile": "fixture"}
+
+    outcome = drive_agent_session(
+        sup,
+        select_prompt="explore",
+        write_prompt="author",
+        validate_finish=validate,
+        max_validation_revisions=2,
+        prepare_write_prompt=bootstrap,
+    )
+
+    assert outcome.decision == "finished"
+    assert outcome.lease is not None
+    assert bootstrap_lease_ids == [outcome.lease.lease_id]
+    assert outcome.validation_revisions == 2
+    assert outcome.validation_report == {"status": "ok", "profile": "fixture"}
+    assert agent.calls[1]["resume"] is None
+    assert agent.calls[2]["resume"] is None
+    assert agent.calls[3]["resume"] is None
+    assert [call["mcp_env"]["WEBARCHIVER_SITE_AI_MCP_PHASE"] for call in agent.calls] == [
+        "select",
+        "author",
+        "repair",
+        "repair",
+    ]
+    initial_prompt = str(agent.calls[1]["prompt"])
+    repair_prompt = str(agent.calls[2]["prompt"])
+    assert "next available pair is 0.py and 0.codec.html" in initial_prompt
+    assert "VALIDATION REPAIR HANDOFF" in repair_prompt
+    assert "ONLY writable scope remains" in repair_prompt
+    assert 'Repair only the previously authored files in place: ["0.py","0.codec.html","router.py"]' in repair_prompt
+    assert "Do not re-induce, create a new numbered pair" in repair_prompt
+    assert "complete bounded repair targets" in repair_prompt
+    assert "do not profile, scan, read guides, fetch HTML, or use shell" in repair_prompt
+    assert '"supersedes":{}' in repair_prompt
+    assert "PROGRAM VALIDATION FAILED" in repair_prompt
+    assert "region_5 needs focused semantic repair" in repair_prompt
+    assert '"target_count":5' in repair_prompt
+    assert '"kind":"unique_record_addresses"' in repair_prompt
+    assert '"$.attr_26"' in repair_prompt
+    assert '"kind":"identity_derive","source":"left_0","field":"right_0"' in repair_prompt
+    assert '"source":"left_3","field":"right_3"' in repair_prompt
+    assert "next available pair is 1.py" not in repair_prompt
+    assert json.loads(sup.run.read_output("validation.json"))["status"] == "ok"
+    assert sup.run.read_output("validation-attempt-1.json") is not None
+    assert sup.run.read_output("validation-attempt-2.json") is not None
+
+
+def test_drive_session_fresh_retries_zero_tool_invalid_repair_envelope_once(
+    tmp_path,
+) -> None:
+    invalid = _MetricsTurnError(
+        "codex agent turn produced an invalid control envelope: 3 validation errors for ControlEnvelope",
+        metrics={
+            "event_count": 4,
+            "tool_call_count": 0,
+            "tool_name_counts": {},
+            "usage": {"input_tokens": 30, "output_tokens": 3, "total_tokens": 33},
+        },
+    )
+    agent = _FakeAgent(
+        [
+            ControlEnvelope(
+                phase="select",
+                action="request_folder",
+                reason="pick",
+                folder=FolderRequest(choice="existing", script_id=77),
+            ),
+            ControlEnvelope(
+                phase="write",
+                action="finish",
+                reason="first",
+                artifacts=_ARTIFACTS,
+            ),
+            invalid,
+            ControlEnvelope(
+                phase="write",
+                action="finish",
+                reason="protocol fixed",
+                artifacts=_ARTIFACTS,
+            ),
+        ],
+        session_ids=["select-session", "write-session", "repair-retry-session"],
+        metrics=[
+            {"usage": {"input_tokens": 10, "output_tokens": 1}},
+            {"usage": {"input_tokens": 20, "output_tokens": 2}},
+            {"usage": {"input_tokens": 40, "output_tokens": 4}},
+        ],
+    )
+    sup = _supervisor(tmp_path, agent, _existing_validator)
+    validations = 0
+
+    def validate(_lease, _envelope):
+        nonlocal validations
+        validations += 1
+        if validations == 1:
+            raise ValueError("0.codec.html: region_5 still contains shared markup")
+        return {"status": "ok"}
+
+    outcome = drive_agent_session(
+        sup,
+        select_prompt="explore",
+        write_prompt="author",
+        validate_finish=validate,
+    )
+
+    assert outcome.decision == "finished"
+    assert outcome.validation_revisions == 1
+    assert sup.repair_protocol_retry_count == 1
+    assert [call["resume"] for call in agent.calls[2:]] == [None, None]
+    assert [
+        call["mcp_env"]["WEBARCHIVER_SITE_AI_MCP_PHASE"]
+        for call in agent.calls[2:]
+    ] == ["repair", "repair"]
+    assert [
+        call["output_schema"]["properties"]["action"]["enum"]
+        for call in agent.calls[2:]
+    ] == [["finish"], ["finish"]]
+    first_prompt = str(agent.calls[2]["prompt"])
+    retry_prompt = str(agent.calls[3]["prompt"])
+    assert "region_5 still contains shared markup" in first_prompt
+    assert "region_5 still contains shared markup" in retry_prompt
+    assert "VALIDATION REPAIR HANDOFF" in retry_prompt
+    assert "PROTOCOL RETRY (fresh)" in retry_prompt
+    assert "action=finish only" in retry_prompt
+    assert "payload_json must equal the frozen artifacts object" in retry_prompt
+    assert "folder, request_folder" in retry_prompt
+    assert "switch, switch_target, request_switch" in retry_prompt
+    assert "required_tools" in retry_prompt
+    assert [turn["usage"]["input_tokens"] for turn in sup.turn_metrics] == [
+        10,
+        20,
+        30,
+        40,
+    ]
+    assert sup.turn_metrics[2]["action"] == "invalid_envelope"
+    assert sup.turn_metrics[2]["status"] == "failed"
+    events = [
+        json.loads(line)
+        for line in (sup.run.root / "audit" / "supervisor_events.jsonl")
+        .read_text(encoding="utf-8")
+        .splitlines()
+    ]
+    retry_events = [event for event in events if event["event"] == "repair_protocol_retry"]
+    assert retry_events == [
+        {
+            "event": "repair_protocol_retry",
+            "ts": retry_events[0]["ts"],
+            "run_id": sup.run.run_id,
+            "repair_protocol_retry_count": 1,
+            "failed_turn": 3,
+            "reason": str(invalid),
+            "fresh_session": True,
+            "mcp_phase": "repair",
+        }
+    ]
+
+
+@pytest.mark.parametrize("mutation", ["add", "modify", "symlink"])
+def test_drive_session_does_not_retry_invalid_repair_after_draft_mutation(
+    tmp_path,
+    mutation,
+) -> None:
+    invalid = _MetricsTurnError(
+        "invalid control envelope: validation error for ControlEnvelope",
+        metrics={"tool_call_count": 0, "tool_name_counts": {}},
+    )
+    outside = tmp_path / "outside.txt"
+    outside.write_text("outside", encoding="utf-8")
+    calls = 0
+
+    def agent(*, phase, cwd, **_kwargs):
+        nonlocal calls
+        calls += 1
+        if phase == "select":
+            return AgentTurnResult(
+                envelope=ControlEnvelope(
+                    phase="select",
+                    action="request_folder",
+                    reason="pick",
+                    folder=FolderRequest(choice="existing", script_id=77),
+                ),
+                session_id="select-session",
+            )
+        if calls == 2:
+            return AgentTurnResult(
+                envelope=ControlEnvelope(
+                    phase="write",
+                    action="finish",
+                    reason="initial package",
+                    artifacts=_ARTIFACTS,
+                ),
+                session_id="write-session",
+            )
+        draft = Path(cwd)
+        if mutation == "add":
+            (draft / "partial.py").write_text("# partial\n", encoding="utf-8")
+        elif mutation == "modify":
+            (draft / "0.py").write_text("# changed\n", encoding="utf-8")
+        else:
+            (draft / "outside-link").symlink_to(outside)
+        raise invalid
+
+    sup = _supervisor(tmp_path, agent, _existing_validator)
+
+    def validate(lease, _envelope):
+        draft = Path(lease.draft_root)
+        for name in ("0.py", "0.codec.html", "router.py"):
+            (draft / name).write_text("authored\n", encoding="utf-8")
+        raise ValueError("repair this codec")
+
+    with pytest.raises(_MetricsTurnError):
+        drive_agent_session(
+            sup,
+            select_prompt="explore",
+            write_prompt="author",
+            validate_finish=validate,
+        )
+
+    assert calls == 3
+    assert sup.repair_protocol_retry_count == 0
+    assert outside.read_text(encoding="utf-8") == "outside"
+
+
+def test_fresh_repair_without_session_id_clears_old_lineage(tmp_path) -> None:
+    agent = _FakeAgent(
+        [
+            ControlEnvelope(
+                phase="select",
+                action="request_folder",
+                reason="pick",
+                folder=FolderRequest(choice="existing", script_id=77),
+            ),
+            ControlEnvelope(
+                phase="write",
+                action="finish",
+                reason="initial",
+                artifacts=_ARTIFACTS,
+            ),
+            ControlEnvelope(
+                phase="write",
+                action="finish",
+                reason="first repair",
+                artifacts=_ARTIFACTS,
+            ),
+            ControlEnvelope(
+                phase="write",
+                action="finish",
+                reason="second repair",
+                artifacts=_ARTIFACTS,
+            ),
+        ],
+        session_ids=["select-session", "write-session", None, "repair-2"],
+    )
+    sup = _supervisor(tmp_path, agent, _existing_validator)
+    validations = 0
+
+    def validate(_lease, _envelope):
+        nonlocal validations
+        validations += 1
+        if validations == 1:
+            raise ValueError("first repair required")
+        if validations == 2:
+            assert sup.run.load_session("codex") is None
+            raise ValueError("second repair required")
+        return {"status": "ok"}
+
+    outcome = drive_agent_session(
+        sup,
+        select_prompt="explore",
+        write_prompt="author",
+        validate_finish=validate,
+        max_validation_revisions=2,
+    )
+
+    assert outcome.decision == "finished"
+    assert [call["resume"] for call in agent.calls] == [
+        None,
+        None,
+        None,
+        None,
+    ]
+    assert sup.run.load_session("codex") == "repair-2"
+
+
+def test_drive_session_repeated_invalid_repair_envelope_fails_closed(
+    tmp_path,
+) -> None:
+    errors = [
+        _MetricsTurnError(
+            f"invalid control envelope: validation error for ControlEnvelope ({label})",
+            metrics={
+                "tool_call_count": 0,
+                "usage": {"input_tokens": tokens, "output_tokens": 1},
+            },
+        )
+        for label, tokens in (("first repair", 30), ("second repair", 40))
+    ]
+    agent = _FakeAgent(
+        [
+            ControlEnvelope(
+                phase="select",
+                action="request_folder",
+                reason="pick",
+                folder=FolderRequest(choice="existing", script_id=77),
+            ),
+            ControlEnvelope(
+                phase="write",
+                action="finish",
+                reason="first",
+                artifacts=_ARTIFACTS,
+            ),
+            *errors,
+        ]
+    )
+    sup = _supervisor(tmp_path, agent, _existing_validator)
+
+    with pytest.raises(_MetricsTurnError, match="second repair"):
+        drive_agent_session(
+            sup,
+            select_prompt="explore",
+            write_prompt="author",
+            validate_finish=lambda _lease, _envelope: (_ for _ in ()).throw(
+                ValueError("repair this codec")
+            ),
+        )
+
+    assert len(agent.calls) == 4
+    assert sup.repair_protocol_retry_count == 1
+    assert [turn["action"] for turn in sup.turn_metrics[-2:]] == [
+        "invalid_envelope",
+        "invalid_envelope",
+    ]
+
+
+def test_drive_session_does_not_retry_invalid_repair_after_tool_call(
+    tmp_path,
+) -> None:
+    invalid = _MetricsTurnError(
+        "invalid control envelope: validation error for ControlEnvelope",
+        metrics={
+            "tool_call_count": 1,
+            "tool_name_counts": {"validate_codec": 1},
+            "usage": {"input_tokens": 30, "output_tokens": 1},
+        },
+    )
+    agent = _FakeAgent(
+        [
+            ControlEnvelope(
+                phase="select",
+                action="request_folder",
+                reason="pick",
+                folder=FolderRequest(choice="existing", script_id=77),
+            ),
+            ControlEnvelope(
+                phase="write",
+                action="finish",
+                reason="first",
+                artifacts=_ARTIFACTS,
+            ),
+            invalid,
+        ]
+    )
+    sup = _supervisor(tmp_path, agent, _existing_validator)
+
+    with pytest.raises(_MetricsTurnError):
+        drive_agent_session(
+            sup,
+            select_prompt="explore",
+            write_prompt="author",
+            validate_finish=lambda _lease, _envelope: (_ for _ in ()).throw(
+                ValueError("repair this codec")
+            ),
+        )
+
+    assert len(agent.calls) == 3
+    assert sup.repair_protocol_retry_count == 0
+    assert sup.turn_metrics[-1]["tool_call_count"] == 1
+
+
+def test_drive_session_does_not_retry_nonrepair_or_transport_errors(
+    tmp_path,
+) -> None:
+    normal_root = tmp_path / "normal"
+    normal_root.mkdir()
+    normal_write_invalid = _MetricsTurnError(
+        "invalid control envelope: validation error for ControlEnvelope",
+        metrics={"tool_call_count": 0, "usage": {"input_tokens": 10}},
+    )
+    normal_agent = _FakeAgent(
+        [
+            ControlEnvelope(
+                phase="select",
+                action="request_folder",
+                reason="pick",
+                folder=FolderRequest(choice="existing", script_id=77),
+            ),
+            normal_write_invalid,
+        ]
+    )
+    normal_sup = _supervisor(normal_root, normal_agent, _existing_validator)
+    with pytest.raises(_MetricsTurnError):
+        drive_agent_session(normal_sup, select_prompt="explore", write_prompt="author")
+    assert normal_sup.repair_protocol_retry_count == 0
+    assert len(normal_agent.calls) == 2
+
+    transport = _MetricsTurnError(
+        "codex agent turn failed (rc=1): provider unavailable",
+        metrics={"tool_call_count": 0, "usage": {"input_tokens": 20}},
+    )
+    transport_agent = _FakeAgent(
+        [
+            ControlEnvelope(
+                phase="select",
+                action="request_folder",
+                reason="pick",
+                folder=FolderRequest(choice="existing", script_id=78),
+            ),
+            ControlEnvelope(
+                phase="write",
+                action="finish",
+                reason="first",
+                artifacts=_ARTIFACTS,
+            ),
+            transport,
+        ]
+    )
+    transport_root = tmp_path / "transport"
+    transport_root.mkdir()
+    transport_sup = _supervisor(transport_root, transport_agent, _existing_validator)
+    with pytest.raises(_MetricsTurnError):
+        drive_agent_session(
+            transport_sup,
+            select_prompt="explore",
+            write_prompt="author",
+            validate_finish=lambda _lease, _envelope: (_ for _ in ()).throw(
+                ValueError("repair this codec")
+            ),
+        )
+    assert transport_sup.repair_protocol_retry_count == 0
+    assert len(transport_agent.calls) == 3
+
+
+def test_validation_repair_rejects_changed_artifact_or_supersedes_declaration(
+    tmp_path,
+) -> None:
+    replacement = FinishArtifacts(
+        scripts=["0.py"],
+        codecs=["0.codec.html"],
+        router="router.py",
+        supersedes={"0.py": 77},
+    )
+    changed_lineage = replacement.model_copy(
+        update={"supersedes": {"0.py": 78}}
+    )
+    agent = _FakeAgent([
+        ControlEnvelope(
+            phase="select",
+            action="request_folder",
+            reason="pick",
+            folder=FolderRequest(choice="existing", script_id=77),
+        ),
+        ControlEnvelope(
+            phase="write",
+            action="finish",
+            reason="first",
+            artifacts=replacement,
+        ),
+        ControlEnvelope(
+            phase="write",
+            action="finish",
+            reason="changed lineage",
+            artifacts=changed_lineage,
+        ),
+    ])
+    sup = _supervisor(tmp_path, agent, _existing_validator)
+
+    with pytest.raises(SupervisorStateError, match="must preserve"):
+        drive_agent_session(
+            sup,
+            select_prompt="explore",
+            write_prompt="author",
+            validate_finish=lambda _lease, _envelope: (_ for _ in ()).throw(
+                ValueError("repair")
+            ),
+            max_validation_revisions=1,
+        )
+
+
+def test_validation_repair_switch_resets_scope_and_session(tmp_path) -> None:
+    agent = _FakeAgent([
+        ControlEnvelope(
+            phase="select",
+            action="request_folder",
+            reason="pick",
+            folder=FolderRequest(choice="existing", script_id=1),
+        ),
+        ControlEnvelope(
+            phase="write",
+            action="finish",
+            reason="first",
+            artifacts=_ARTIFACTS,
+        ),
+        ControlEnvelope(
+            phase="write",
+            action="request_switch",
+            reason="wrong package",
+            switch_target=FolderRequest(choice="existing", script_id=2),
+        ),
+        ControlEnvelope(
+            phase="write",
+            action="finish",
+            reason="done",
+            artifacts=_ARTIFACTS,
+        ),
+    ], session_ids=[
+        "select-session",
+        "initial-write-session",
+        "repair-session",
+        "switched-session",
+    ])
+    sup = _supervisor(tmp_path, agent, _existing_validator)
+    validations = 0
+
+    def validate(_lease, _envelope):
+        nonlocal validations
+        validations += 1
+        if validations == 1:
+            raise ValueError("wrong package")
+        return {"status": "ok"}
+
+    outcome = drive_agent_session(
+        sup,
+        select_prompt="explore",
+        write_prompt="author",
+        validate_finish=validate,
+    )
+
+    assert outcome.lease is not None and outcome.lease.folder_key == "existing-2"
+    assert agent.calls[2]["resume"] is None
+    assert agent.calls[3]["resume"] is None
+    switched_prompt = str(agent.calls[3]["prompt"])
+    assert switched_prompt.startswith("HANDOFF")
+    assert "VALIDATION REPAIR HANDOFF" not in switched_prompt
+    assert "folder_key=existing-2" in switched_prompt
+
+
+def test_drive_session_revokes_but_preserves_draft_after_validation_limit(tmp_path) -> None:
+    agent = _FakeAgent([
+        ControlEnvelope(
+            phase="select",
+            action="request_folder",
+            reason="pick",
+            folder=FolderRequest(choice="new", new_folder_name="example_com"),
+        ),
+        ControlEnvelope(phase="write", action="finish", reason="bad", artifacts=_ARTIFACTS),
+    ])
+    sup = _supervisor(
+        tmp_path,
+        agent,
+        lambda _request: ResolvedTarget(folder_key="new", source_dir=None),
+    )
+
+    with pytest.raises(SupervisorStateError, match="failed validation"):
+        drive_agent_session(
+            sup,
+            select_prompt="explore",
+            write_prompt="author",
+            validate_finish=lambda _lease, _envelope: (_ for _ in ()).throw(ValueError("bad codec")),
+            max_validation_revisions=0,
+        )
+
+    assert sup.lease is not None and sup.lease.state is LeaseState.REVOKED
+    assert sup.run.draft_root("new").exists()
+    assert sup.run.acquire_folder_lock("new", lease_id="after-validation-failure")
 
 
 def test_drive_session_handles_one_switch_then_finish(tmp_path) -> None:
@@ -512,7 +2827,10 @@ def test_select_gives_apex_and_mcp_and_write_carries_handoff(tmp_path) -> None:
     select_call, write_call = agent.calls[0], agent.calls[1]
     # select: apex identity + MCP-tool guidance replace the old pre-baked evidence file (none written).
     assert "apex_id=7" in str(select_call["prompt"])
-    assert "list_tools" in str(select_call["prompt"])
+    assert SELECT_EVIDENCE_BOOTSTRAP_TOOL_NAME in str(select_call["prompt"])
+    assert "use progressive meta-tools only if needed" in str(
+        select_call["prompt"]
+    )
     assert not select_call["add_dirs"]  # no evidence dir is granted any more
     # write: NO add_dirs — under workspace-write/acceptEdits an --add-dir is writable, which must
     # never widen the agent's scope beyond its draft.
@@ -521,6 +2839,24 @@ def test_select_gives_apex_and_mcp_and_write_carries_handoff(tmp_path) -> None:
     assert "HANDOFF" in str(write_call["prompt"])
     assert str(sup.run.draft_root("existing-5")) in str(write_call["prompt"])
     assert "folder_key=existing-5" in str(write_call["prompt"])
+
+
+def test_select_with_preloaded_evidence_does_not_request_an_mcp_bootstrap(tmp_path) -> None:
+    agent = _FakeAgent([
+        ControlEnvelope(
+            phase="select",
+            action="no_write",
+            reason="bounded evidence is insufficient",
+        )
+    ])
+    sup = _supervisor(tmp_path, agent, _existing_validator)
+
+    sup.select(prompt="SUPERVISOR SELECT EVIDENCE: {}", evidence_preloaded=True)
+
+    prompt = str(agent.calls[0]["prompt"])
+    assert "already attached bounded stored evidence" in prompt
+    assert "do not call tools in SELECT" in prompt
+    assert "Call the direct MCP" not in prompt
 
 
 def test_validator_quota_reads_live_locks() -> None:

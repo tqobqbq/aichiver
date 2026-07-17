@@ -4,6 +4,7 @@ from datetime import UTC, datetime
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
+import pytest
 from sqlalchemy import create_engine
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.orm import sessionmaker
@@ -464,7 +465,7 @@ def test_replay_urlkey_index_coverage_profile_samples_recent_captures_without_ra
     assert "PHPSESSID=secret" not in dumped
 
 
-def test_upsert_replay_urlkey_capture_index_rolls_back_only_nested_transaction_on_index_error() -> None:
+def test_upsert_replay_urlkey_capture_index_reraises_after_nested_rollback() -> None:
     db = MagicMock()
     nested = MagicMock()
     db.begin_nested.return_value = nested
@@ -473,9 +474,55 @@ def test_upsert_replay_urlkey_capture_index_rolls_back_only_nested_transaction_o
         "webarchiver.replay.urlkey_index._upsert_replay_urlkey_capture_index",
         side_effect=SQLAlchemyError("missing replay index table"),
     ):
-        assert upsert_replay_urlkey_capture_index(db, capture_kind="get", capture_id=7) is None
+        with pytest.raises(SQLAlchemyError, match="missing replay index table"):
+            upsert_replay_urlkey_capture_index(
+                db,
+                capture_kind="get",
+                capture_id=7,
+                commit=False,
+            )
 
     db.begin_nested.assert_called_once_with()
     nested.rollback.assert_called_once_with()
     nested.commit.assert_not_called()
+    db.commit.assert_not_called()
     db.rollback.assert_not_called()
+
+
+def test_upsert_replay_urlkey_capture_index_can_reraise_after_outer_commit_failure() -> None:
+    db = MagicMock()
+    nested = MagicMock()
+    db.begin_nested.return_value = nested
+    db.commit.side_effect = SQLAlchemyError("commit failed")
+
+    with patch(
+        "webarchiver.replay.urlkey_index._upsert_replay_urlkey_capture_index",
+        return_value=SimpleNamespace(id=7),
+    ):
+        with pytest.raises(SQLAlchemyError, match="commit failed"):
+            upsert_replay_urlkey_capture_index(
+                db,
+                capture_kind="get",
+                capture_id=7,
+                raise_on_error=True,
+            )
+
+    nested.commit.assert_called_once_with()
+    db.commit.assert_called_once_with()
+    db.rollback.assert_called_once_with()
+
+
+def test_legacy_post_commit_index_keeps_best_effort_error_behavior() -> None:
+    db = MagicMock()
+    nested = MagicMock()
+    db.begin_nested.return_value = nested
+    db.commit.side_effect = SQLAlchemyError("commit failed")
+
+    with patch(
+        "webarchiver.replay.urlkey_index._upsert_replay_urlkey_capture_index",
+        return_value=SimpleNamespace(id=7),
+    ):
+        assert upsert_replay_urlkey_capture_index(db, capture_kind="get", capture_id=7) is None
+
+    nested.commit.assert_called_once_with()
+    db.rollback.assert_called_once_with()

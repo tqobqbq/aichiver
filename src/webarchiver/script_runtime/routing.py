@@ -12,11 +12,9 @@ from webarchiver.db.models import ApexDomain, CrawlerScript
 from webarchiver.paths import site_package_dir_in
 from webarchiver.scheduler.domain_identity import extract_apex_domain
 from webarchiver.script_runtime.loader import ScriptNotFoundError, load_script_module
-from webarchiver.script_runtime.url_pool import TimedLruCache
 from webarchiver.site_ai.routing import (
     DEFAULT_ROUTE_SCRIPT_ID,
     normalize_route_script_id,
-    route_script_id_for_apex,
 )
 
 
@@ -40,11 +38,10 @@ class RouteResolver:
         self.scripts_root = Path(scripts_root).expanduser().resolve(strict=False)
         self.module_loader = module_loader
         self.default_script_registrar = default_script_registrar
-        self._folder_cache: TimedLruCache[str, int] = TimedLruCache(
-            max_entries=4096,
-            max_bytes=262_144,
-            ttl_seconds=cache_ttl_seconds,
-        )
+        # Kept as a constructor compatibility argument. Apex -> package routing
+        # is intentionally not cached: a committed route_script_id change must
+        # affect the next routing decision, including on a long-lived resolver.
+        _ = cache_ttl_seconds
 
     def resolve(
         self,
@@ -54,18 +51,28 @@ class RouteResolver:
         route_script_id: int | None = None,
     ) -> RoutedScript:
         folder_id = self._folder_id(db, url, route_script_id)
-        script_path = self.resolve_path(url, folder_id)
-        script = self._registered_script(db, folder_id, script_path)
-        return RoutedScript(
-            route_script_id=folder_id,
-            script_id=int(script.id),
-            script_path=script_path,
-            module=self.module_loader(str(script_path)),
-        )
+        package_root = site_package_dir_in(self.scripts_root, folder_id).resolve(strict=False)
+        from webarchiver.application.plan_process import package_route_read_guard
+
+        with package_route_read_guard(package_root, folder_id, db=db):
+            script_path = self._resolve_path_unlocked(url, folder_id, package_root)
+            script = self._registered_script(db, folder_id, script_path)
+            return RoutedScript(
+                route_script_id=folder_id,
+                script_id=int(script.id),
+                script_path=script_path,
+                module=self.module_loader(str(script_path)),
+            )
 
     def resolve_path(self, url: str, route_script_id: int) -> Path:
         folder_id = normalize_route_script_id(route_script_id)
         package_root = site_package_dir_in(self.scripts_root, folder_id).resolve(strict=False)
+        from webarchiver.application.plan_process import package_route_read_guard
+
+        with package_route_read_guard(package_root, folder_id):
+            return self._resolve_path_unlocked(url, folder_id, package_root)
+
+    def _resolve_path_unlocked(self, url: str, folder_id: int, package_root: Path) -> Path:
         router = self.module_loader(str(package_root / "router.py"))
         route_url = getattr(router, "route_url", None)
         if not callable(route_url):
@@ -79,17 +86,14 @@ class RouteResolver:
         if explicit is not None:
             return normalize_route_script_id(explicit)
         apex = extract_apex_domain(url)
-        cached = self._folder_cache.get(apex)
-        if cached is not None:
-            return cached
-        row = (
-            db.query(ApexDomain)
+        route_script_id = (
+            db.query(ApexDomain.route_script_id)
             .filter(ApexDomain.apex_hostname == apex, ApexDomain.is_deleted.is_(False))
-            .one_or_none()
+            .scalar()
         )
-        folder_id = route_script_id_for_apex(row) if row is not None else DEFAULT_ROUTE_SCRIPT_ID
-        self._folder_cache.put(apex, folder_id)
-        return folder_id
+        return normalize_route_script_id(
+            route_script_id if route_script_id is not None else DEFAULT_ROUTE_SCRIPT_ID
+        )
 
     @staticmethod
     def _resolve_package_path(package_root: Path, selected: str) -> Path:

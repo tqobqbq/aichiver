@@ -6,20 +6,39 @@ from webarchiver.site_ai.codec_governance_meta import (
     _active_derive_holes,
     _active_holes,
     _codec_record_fields,
+    _contract_record_fields,
     _derive_field_refs,
     _derives_are_active_inside,
+    _form_record_fields,
     _json_volatile_fields,
+    _leading_oneof,
+    _shared_record_fields,
     derive_codec_meta,
 )
-from webarchiver.site_ai.contracts import TemplateContractMeta, contract_meta_payload
+from webarchiver.site_ai.contracts import (
+    OneOfRecordSchemaContract,
+    RecordSchemaContract,
+    TemplateContractMeta,
+    contract_meta_payload,
+)
 from webarchiver.site_ai.errors import SitePackageError
 from webarchiver.site_ai.template_tree.canon import canon_literal
 from webarchiver.site_ai.template_tree.derive import validate_spec as validate_derive_spec
 from webarchiver.site_ai.template_tree.model import ASSERT_DEPTH_VALUES, Template
+from webarchiver.site_ai.template_tree.record_addresses import (
+    StoredAddressCollisionError,
+    validate_stored_record_addresses,
+)
 
 
 def prepare_codec_template(template: Template, *, apex_hostname: str | None) -> Template:
+    _validate_oneofs(template)
+    _validate_authored_oneof_forms(template)
     _validate_embedded_align(template)
+    try:
+        validate_stored_record_addresses(template)
+    except StoredAddressCollisionError as exc:
+        raise SitePackageError(str(exc)) from exc
     template.meta = derive_codec_meta(template, apex_hostname=apex_hostname or template.meta.get("apex_hostname"))
     try:
         meta = TemplateContractMeta.model_validate(contract_meta_payload(template.meta))
@@ -30,23 +49,57 @@ def prepare_codec_template(template: Template, *, apex_hostname: str | None) -> 
 
 
 def _validate_codec_governance(template: Template, meta: TemplateContractMeta) -> None:
-    stored_fields = _codec_record_fields(template)
     derived_fields = {h.field for h in _active_derive_holes(template)}
-    known_fields = {"source_url", *stored_fields}
-    schema_fields = set(meta.record_schema.required_fields) | set(meta.record_schema.optional_fields)
-    missing_schema = sorted(schema_fields - known_fields)
-    if missing_schema:
-        raise SitePackageError(f"record_schema references unknown codec fields: {missing_schema}")
-    _validate_contract_references(meta, known_fields)
-    _validate_record_asserts(meta, known_fields)
+    _validate_record_schema(template, meta.record_schema)
+    _validate_contract_references(meta, _common_record_fields(template))
+    _validate_record_asserts(template, meta)
     _validate_derives(template, meta, derived_fields)
     _validate_volatiles(template, meta)
     _validate_defaults(template, meta)
     _validate_embedded_align(template)
     _validate_root_anchors(template)
+    _validate_oneofs(template)
     _validate_scopes(template)
     _validate_optionals(template)
     _validate_iterators(template)
+
+
+def _validate_record_schema(
+    template: Template,
+    schema: RecordSchemaContract | OneOfRecordSchemaContract,
+) -> None:
+    if isinstance(schema, RecordSchemaContract):
+        _validate_schema_fields(schema, {"source_url", *_contract_record_fields(template)}, "record_schema")
+        oneof = _leading_oneof(template)
+        if oneof is not None:
+            required = set(schema.required_fields)
+            for name, arm in oneof.arms or ():
+                missing = sorted(required - {"source_url", *_form_record_fields(template, oneof, arm)})
+                if missing:
+                    raise SitePackageError(f"record_schema required fields are absent from form {name}: {missing}")
+        return
+
+    oneof = _leading_oneof(template)
+    if oneof is None:
+        raise SitePackageError("record_schema.oneof_forms requires exactly one top-level record oneof")
+    arms = dict(oneof.arms or ())
+    missing = sorted(set(arms) - set(schema.oneof_forms))
+    extra = sorted(set(schema.oneof_forms) - set(arms))
+    if missing or extra:
+        raise SitePackageError(f"record_schema.oneof_forms must match root oneof forms: missing={missing}, extra={extra}")
+    for name, arm in arms.items():
+        _validate_schema_fields(
+            schema.oneof_forms[name],
+            {"source_url", *_form_record_fields(template, oneof, arm)},
+            f"record_schema.oneof_forms.{name}",
+        )
+
+
+def _validate_schema_fields(schema: RecordSchemaContract, known_fields: set[str], label: str) -> None:
+    schema_fields = set(schema.required_fields) | set(schema.optional_fields)
+    missing = sorted(schema_fields - known_fields)
+    if missing:
+        raise SitePackageError(f"{label} references unknown codec fields: {missing}")
 
 
 def _validate_contract_references(meta: TemplateContractMeta, known_fields: set[str]) -> None:
@@ -59,10 +112,28 @@ def _validate_contract_references(meta: TemplateContractMeta, known_fields: set[
         raise SitePackageError(f"record_identity references unknown codec fields: {missing_identity}")
 
 
-def _validate_record_asserts(meta: TemplateContractMeta, known_fields: set[str]) -> None:
+def _common_record_fields(template: Template) -> set[str]:
+    oneof = _leading_oneof(template)
+    if oneof is None:
+        return {"source_url", *_codec_record_fields(template)}
+    shared = {"source_url", *_shared_record_fields(template, oneof)}
+    arm_fields = [_codec_record_fields(arm) for _name, arm in oneof.arms or ()]
+    return shared | (set.intersection(*arm_fields) if arm_fields else set())
+
+
+def _validate_record_asserts(template: Template, meta: TemplateContractMeta) -> None:
+    oneof = _leading_oneof(template)
+    if oneof is None:
+        known_fields = {"source_url", *_codec_record_fields(template)}
+    else:
+        known_fields = _shared_record_fields(template, oneof)
     for spec in meta.record_asserts:
         missing = [field for field in spec.fields if field not in known_fields]
         if missing:
+            if oneof is not None:
+                raise SitePackageError(
+                    f"root oneof record_asserts must reference shared root fields; unavailable: {missing}"
+                )
             raise SitePackageError(f"record_asserts reference unknown fields: {missing}")
 
 
@@ -92,9 +163,9 @@ def _validate_derive_scope(template: Template, meta: TemplateContractMeta) -> No
             missing = sorted(refs - stored_fields)
             if missing:
                 raise SitePackageError(f"derive for {hole.field} references fields that are not stored codec fields: {missing}")
-        child = hole.item or hole.body
-        if child is not None and _derives_are_active_inside(hole):
-            _validate_derive_scope(child, meta)
+        if _derives_are_active_inside(hole):
+            for child in hole.subtemplates():
+                _validate_derive_scope(child, meta)
 
 
 def _validate_volatiles(template: Template, meta: TemplateContractMeta) -> None:
@@ -260,8 +331,49 @@ def _validate_scopes(template: Template) -> None:
             raise SitePackageError(f"scope_unanchored: {hole.field}")
 
 
+def _validate_oneofs(template: Template) -> None:
+    root = _leading_oneof(template)
+    for hole in template.walk_holes():
+        if hole.kind != "oneof":
+            continue
+        arms = hole.arms or ()
+        if len(arms) < 2:
+            raise SitePackageError(f"oneof_underpopulated: {hole.field}")
+        names = [name for name, _arm in arms]
+        if len(names) != len(set(names)):
+            raise SitePackageError(f"oneof forms must be unique: {hole.field}")
+        for name, arm in arms:
+            if not _leading_literal_anchor(arm):
+                raise SitePackageError(f"oneof_arm_unanchored: {hole.field}.{name}")
+            fields = _codec_record_fields(arm)
+            if "form" in fields:
+                raise SitePackageError(
+                    f"oneof arm field collides with reserved discriminator: {hole.field}.{name}.form"
+                )
+            if hole is root and hole.field in fields:
+                raise SitePackageError(
+                    f"root oneof arm field collides with root oneof container: {hole.field}.{name}.{hole.field}"
+                )
+
+
+def _validate_authored_oneof_forms(template: Template) -> None:
+    schema = template.meta.get("record_schema") if isinstance(template.meta, dict) else None
+    if not isinstance(schema, dict) or "oneof_forms" not in schema:
+        return
+    forms = schema["oneof_forms"]
+    if not isinstance(forms, dict) or any(not isinstance(form, dict) for form in forms.values()):
+        raise SitePackageError("record_schema.oneof_forms must map form names to schema objects")
+    oneof = _leading_oneof(template)
+    if oneof is None:
+        raise SitePackageError("record_schema.oneof_forms requires exactly one top-level record oneof")
+    arm_names = {name for name, _arm in oneof.arms or ()}
+    extra = sorted(set(forms) - arm_names)
+    if extra:
+        raise SitePackageError(f"record_schema.oneof_forms references unknown root oneof forms: {extra}")
+
+
 def _validate_root_anchors(template: Template) -> None:
-    if _first_literal_anchor(template) is None:
+    if _first_literal_anchor(template) is None and _leading_oneof(template) is None:
         raise SitePackageError("codec template must contain at least one literal anchor")
 
 

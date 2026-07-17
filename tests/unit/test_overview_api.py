@@ -232,8 +232,8 @@ def test_operator_dashboard_summarizes_operator_surfaces() -> None:
     readiness = {
         "db_schema": {
             "status": "ready",
-            "current_revision": "0099_final_schema",
-            "expected_revision": "0099_final_schema",
+            "current_revision": "0100_drop_crawl_plans_due_index",
+            "expected_revision": "0100_drop_crawl_plans_due_index",
             "metadata_fingerprint": "abc",
             "reasons": [],
         },

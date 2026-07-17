@@ -5,6 +5,7 @@ import os
 import shutil
 import subprocess
 from pathlib import Path
+from types import SimpleNamespace
 
 from webarchiver.ai.cli_runtime import AGENT_DATABASE_URL_ENV
 from webarchiver.site_ai.agent_generation import _agent_max_drafts, resolve_cli_provider_name
@@ -59,11 +60,166 @@ def _provider_status() -> dict[str, object]:
 def _mcp_status() -> dict[str, object]:
     module = "webarchiver.site_ai.mcp_server"
     spec = importlib.util.find_spec(module)
+    if spec is None:
+        return {
+            "status": "not_ready",
+            "module": module,
+            "entrypoint": "python -m webarchiver.site_ai.mcp_server",
+            "reason": "module_unavailable",
+        }
+    try:
+        from webarchiver.site_ai.mcp_meta import SiteAiMetaTools
+        from webarchiver.site_ai.tool_catalog import (
+            AUTHOR_DIRECT_TOOL_NAMES,
+            SELECT_EVIDENCE_BOOTSTRAP_TOOL_NAME,
+            WRITE_DIRECT_TOOL_NAMES,
+            WRITE_EVIDENCE_BOOTSTRAP_TOOL_NAME,
+        )
+
+        select_defs = SiteAiMetaTools(
+            SimpleNamespace(phase="select")
+        ).mcp_tool_definitions()
+        write_defs = SiteAiMetaTools(
+            SimpleNamespace(phase="write")
+        ).mcp_tool_definitions()
+        repair_defs = SiteAiMetaTools(
+            SimpleNamespace(phase="repair")
+        ).mcp_tool_definitions()
+        author_defs = SiteAiMetaTools(
+            SimpleNamespace(phase="author")
+        ).mcp_tool_definitions()
+        select_names = {str(item.get("name") or "") for item in select_defs}
+        write_by_name = {
+            str(item.get("name") or ""): item for item in write_defs
+        }
+        write_names = set(write_by_name)
+        repair_names = {str(item.get("name") or "") for item in repair_defs}
+        author_by_name = {
+            str(item.get("name") or ""): item for item in author_defs
+        }
+        author_names = set(author_by_name)
+        required_write = {
+            WRITE_EVIDENCE_BOOTSTRAP_TOOL_NAME,
+            *WRITE_DIRECT_TOOL_NAMES,
+            "list_tools",
+            "describe_tool",
+            "call_tool",
+        }
+        checks = {
+            "select_evidence_bootstrap": (
+                SELECT_EVIDENCE_BOOTSTRAP_TOOL_NAME in select_names
+            ),
+            "write_critical_path": required_write <= write_names,
+            "write_direct_schemas": _write_direct_schemas_ready(write_by_name),
+            "author_critical_path": {
+                *AUTHOR_DIRECT_TOOL_NAMES,
+                "list_tools",
+                "describe_tool",
+                "call_tool",
+            } <= author_names,
+            "author_direct_schemas": _author_direct_schemas_ready(author_by_name),
+            "author_induction_blocked": not {
+                "induce_page_codec",
+                "merge_page_codecs",
+                WRITE_EVIDENCE_BOOTSTRAP_TOOL_NAME,
+            } & author_names,
+            "phase_scoped_direct_surface": (
+                not set(WRITE_DIRECT_TOOL_NAMES) & select_names
+                and not set(WRITE_DIRECT_TOOL_NAMES) & repair_names
+            ),
+        }
+    except Exception as exc:
+        return {
+            "status": "not_ready",
+            "module": module,
+            "entrypoint": "python -m webarchiver.site_ai.mcp_server",
+            "reason": "surface_probe_failed",
+            "error_kind": type(exc).__name__,
+            "message": str(exc)[:300],
+        }
     return {
-        "status": "ready" if spec is not None else "not_ready",
+        "status": "ready" if all(checks.values()) else "not_ready",
         "module": module,
         "entrypoint": "python -m webarchiver.site_ai.mcp_server",
+        "checks": checks,
+        "select_tool_count": len(select_names),
+        "write_tool_count": len(write_names),
+        "author_tool_count": len(author_names),
     }
+
+
+def _write_direct_schemas_ready(
+    definitions: dict[str, dict[str, object]],
+) -> bool:
+    expected = {
+        "read_generation_guide": ({"topic"}, {"topic"}),
+        "induce_page_codec": (
+            {"capture_ids", "output_path"},
+            {"capture_ids", "output_path"},
+        ),
+        "profile_codec_holes": (
+            {"codec_path", "capture_ids", "fields", "markup_offset"},
+            {"codec_path", "capture_ids"},
+        ),
+        "scan_codec_relations": (
+            {"codec_path", "capture_ids"},
+            {"codec_path", "capture_ids"},
+        ),
+        "validate_codec": (
+            {"codec_path", "capture_ids"},
+            {"codec_path", "capture_ids"},
+        ),
+    }
+    for name, (properties, required) in expected.items():
+        definition = definitions.get(name)
+        schema = definition.get("inputSchema") if isinstance(definition, dict) else None
+        if not isinstance(schema, dict) or schema.get("additionalProperties") is not False:
+            return False
+        raw_properties = schema.get("properties")
+        if not isinstance(raw_properties, dict) or set(raw_properties) != properties:
+            return False
+        if set(schema.get("required") or ()) != required:
+            return False
+    guide_schema = definitions["read_generation_guide"]["inputSchema"]
+    topic = guide_schema["properties"]["topic"]
+    return isinstance(topic, dict) and topic.get("enum") == ["write", "plans"]
+
+
+def _author_direct_schemas_ready(
+    definitions: dict[str, dict[str, object]],
+) -> bool:
+    expected = {
+        "read_generation_guide": ({"topic"}, {"topic"}),
+        "profile_codec_holes": (
+            {"codec_path", "capture_ids", "fields", "markup_offset"},
+            {"codec_path", "capture_ids"},
+        ),
+        "scan_codec_relations": (
+            {"codec_path", "capture_ids"},
+            {"codec_path", "capture_ids"},
+        ),
+        "validate_codec": (
+            {"codec_path", "capture_ids"},
+            {"codec_path", "capture_ids"},
+        ),
+    }
+    for name, (properties, required) in expected.items():
+        definition = definitions.get(name)
+        schema = definition.get("inputSchema") if isinstance(definition, dict) else None
+        if not isinstance(schema, dict) or schema.get("additionalProperties") is not False:
+            return False
+        raw_properties = schema.get("properties")
+        if not isinstance(raw_properties, dict) or set(raw_properties) != properties:
+            return False
+        if set(schema.get("required") or ()) != required:
+            return False
+    guide_schema = definitions["read_generation_guide"]["inputSchema"]
+    topic = guide_schema["properties"]["topic"]
+    return isinstance(topic, dict) and topic.get("enum") == [
+        "supervisor_write",
+        "plans",
+        "finish",
+    ]
 
 
 def _agent_db_status() -> dict[str, object]:

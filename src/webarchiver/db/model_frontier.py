@@ -84,9 +84,15 @@ class SweepState(Base):
 class CrawlPlan(Base):
     """One registered active-crawl entrypoint of a site package.
 
-    The scheduler polls the (status, next_run_at) index for due rows and runs
-    ``entrypoint`` ("plans.py:incremental") under a slice budget. The platform
-    knows only exception semantics: a normal return reschedules (or completes
+    The scheduler treats ``next_run_at`` as a not-before eligibility bound,
+    not a start deadline or latency SLA. The current scheduler queries due ids
+    inside fixed-tail id rounds using a Python UTC cutoff.  There is
+    deliberately no ``(status, next_run_at)`` index: dispatch order remains the
+    fixed-tail id round, at the accepted cost that sparse-due scans and the
+    earliest-wakeup query may inspect many active rows.
+    It runs ``entrypoint`` ("plans.py:incremental") under a slice budget. The
+    platform knows only exception semantics: a normal
+    return reschedules (or completes
     a one-shot), ``BudgetExhausted`` continues next tick, any other exception
     counts toward ``degraded`` — the repair signal. Plan failures never freeze
     the apex; the plan's own cursor lives in its package's custom tables.
@@ -95,7 +101,6 @@ class CrawlPlan(Base):
     __tablename__ = "crawl_plans"
     __table_args__ = (
         UniqueConstraint("route_script_id", "entrypoint", name="uq_crawl_plans_entry"),
-        Index("ix_crawl_plans_due", "status", "next_run_at"),
     )
 
     id: Mapped[int] = mapped_column(BigIntPk, primary_key=True)
@@ -103,7 +108,9 @@ class CrawlPlan(Base):
     entrypoint: Mapped[str] = mapped_column(String(200), nullable=False)
     interval_seconds: Mapped[int | None] = mapped_column(BigIntPk, nullable=True)  # NULL = one-shot
     status: Mapped[str] = mapped_column(String(20), default="active", nullable=False)  # active|paused|degraded|done
-    next_run_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+    next_run_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False
+    )  # earliest eligible start
     last_run_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     consecutive_failures: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
     last_error: Mapped[str | None] = mapped_column(String(500), nullable=True)

@@ -150,9 +150,9 @@ Reviewed and promoted packages 会走正常 trusted execution path，而不再�
 
 ### SiteScript 默认抓取与反爬 hook
 
-AI / route package 里的编号脚本默认继承 `scripts.system.site_script_base.SiteScript`。这个基类统一承载站点脚本的默认抓取能力：`fetch()` 走平台 `CaptureOrchestrator`，先 requests，再按检测结果进入 browser、Cloudflare/captcha 外部 solver、login 或 proxy tier；升级链路无法通过时以 `blocked` 结果收尾（没有人工 handoff tier）。站点脚本不应直接写死 2captcha、Capsolver、FlareSolverr 或 Playwright 调用；需要定制时优先覆盖 provider seam——`capture_settings()`、`capture_orchestrator()`、`capture_providers()`、`capture_postprocessors()`（`scripts/system/site_script_base.py`），而不是复制整条升级链路。solver/浏览器/登录逻辑一律在升级链路内部的 provider 接口后面（`capture/escalation/`），SiteScript 不暴露 per-solver 覆写 hook。
+AI / route package 里的编号脚本默认继承 `scripts.system.site_script_base.SiteScript`。这个基类的默认 `fetch()` 走平台 `CaptureOrchestrator`，先 requests，再按检测结果进入 browser、Cloudflare/captcha 外部 solver、login 或 proxy tier；升级链路无法通过时以 `blocked` 结果收尾（没有人工 handoff tier）。需要定制时可覆盖 provider seam——`capture_settings()`、`capture_orchestrator()`、`capture_providers()`、`capture_postprocessors()`（`scripts/system/site_script_base.py`）。被动限速也属于脚本扩展点：`rate_limit_windows=None` 使用运维默认，显式 tuple 完整替换默认（可以加严或放宽），`()` 表示该 routed script 不限速；需要按 URL 决策时可覆盖 `reserve_rate_limit(apex_id, *, url, cost)`，直接返回 `True` 放行而不消费 LRU。
 
-Cloudflare、captcha、login、browser-needed 的检测与求解都发生在 orchestrator 内部（`capture/escalation/detect.py`、`adapters.py`）；普通抓取一律调用 `fetch()`，orchestrator 会同时维护 apex cookies 与 proxy state，并把实际使用的代理写进 capture 行（`proxy_endpoint_id`，NULL=无代理）。GET 可重放，链路可轮换代理/登录/求解/升级浏览器；POST 是 fire-once，只发一次、不自动重放，挑战会以第一响应收尾停在 `blocked`。
+主动计划和自由函数脚本可使用 `webarchiver.script_api.network_gateway()`，或直接调用 `fetch_http` / `fetch_playwright`。`fetch_http` 固定走普通 HTTP GET/POST，`fetch_playwright` 固定走 Playwright 浏览器 GET；两者返回同一种 `FetchResponse`：`content`（以及别名 `body`）始终是原始 `bytes`，另有 `status_code`、`content_type` 和规范化的 `cookies`，不公开完整响应 headers。它们自动计入主动计划的切片预算，但**不自动限速**；需要礼貌限速时，脚本先显式调用 `reserve_rate_limit(url, windows=..., cost=...)`，消费该 plan 子进程内共享的 apex fixed-window LRU。policy 是一组 AND 关系的 `(duration_seconds, capacity)` windows；一次 reserve 的正整数 cost 会在允许后原子加入所有窗口。未显式给 cost 时，主动 API 按发送前 URL 分类：document/HTML 或无法判断的类型 cost=10，明确非 HTML 静态资源、数据或压缩包 cost=1；显式正整数可覆盖分类。若 cost 大于任一窗口 capacity，则该请求永远无法准入，API 会立即抛 `ValueError`，不会返回零等待重试。它们也不建 `get_urls`、capture 或 artifact 行。文本和 JSON 由脚本按站点实际编码自行解码。需要保存时显式调用 `store_artifact`/表 API，需要完整平台捕获时显式调用 `capture_routed_url`，需要被动复扫时显式调用 `submit_url`。长 CPU/DB 循环应只在游标或批次真正推进后调用 `plan_progress()`，供无进展 watchdog 判断。脚本也可直接使用其他网络库；这类请求既不自动计入 gateway 预算，也不自动限速，除非脚本在发送前同样显式 reserve。当前自定义表使用数据库全局表名；schema 相同时可由多个域名共享并用域名/计划键区分，平台不做自动隔离。
 
 ## 脚本模板
 
@@ -192,12 +192,22 @@ artifact 复用键为 `(size, hash)`。
 
 ## 基线 URL 发现规则
 
-当前基线脚本默认把 HTML 中的：
+当前基线脚本把 HTML URL 发现拆成三层：
+
+- `extract_url_candidates(context)`：从 HTML 提取瞬时 `UrlCandidate`，保留锚文本、周边文本、DOM 区域、`rel`、来源属性和 selector；不写数据库。
+- `evaluate_url_candidate(candidate, context)`：对单个候选做 URL 安全过滤、主题/结构规则评分和在线模型评分；`context` 同时提供原始 HTML 与惰性解析的 DOM，供站点脚本按页面结构细化判断。
+- `discover_urls(...)`：固定编排抽取与逐条评估，并在评估后按 canonical URL 保留结构/评分证据最强的一次出现，再负责整页概率/配额准入、domain gate、批量写入和 fast-feedback。涉及全候选集合的逻辑不应塞进单 URL hook。
+
+默认抽取 HTML 中的：
 
 - `href`
 - `src`
 
-当作发现到的新 URL，并通过 `ScriptContext.ingest_discovered_url()` 写入 `get_urls` 表。
+子类最常覆盖 `evaluate_url_candidate`，调用 `super()` 后依据
+`candidate.dom_region`、`anchor_text`、`surrounding_text` 或
+`context.document` 增减分或拒绝；站点使用非标准链接标记时再覆盖
+`extract_url_candidates`。`receive_url` 是目标 routed script 对外部提交 URL
+的所有权/范围判断，没有来源 HTML，因此不能替代这里的候选判断。
 
 ## AI 生成脚本建议
 

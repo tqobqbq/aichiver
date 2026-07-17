@@ -22,7 +22,7 @@ def round_trip_samples_for_apex(
     codecs: list[str],
     router_path: str,
     storage_factory: Callable[[], Any],
-) -> dict[str, list[dict[str, str]]]:
+) -> dict[str, list[dict[str, object]]]:
     samples = historical_html_samples_for_apex(
         db,
         apex_domain_id=apex_domain_id,
@@ -49,7 +49,7 @@ def historical_html_samples_for_apex(
     apex_domain_id: int,
     storage_factory: Callable[[], Any],
     limit: int,
-) -> list[dict[str, str]]:
+) -> list[dict[str, object]]:
     try:
         storage = storage_factory()
     except Exception as exc:
@@ -75,7 +75,7 @@ def historical_html_samples_for_apex(
         .limit(max(limit * 3, limit, 1))
         .all()
     )
-    samples: list[dict[str, str]] = []
+    samples: list[dict[str, object]] = []
     for capture, url, artifact, content_type in rows:
         if content_type and not is_html_content_type(str(content_type)):
             continue
@@ -86,7 +86,13 @@ def historical_html_samples_for_apex(
         html, ok, _error = _decode_with_charset_detection(raw, content_type=str(content_type or "text/html"))
         if not ok or html is None or not html.strip():
             continue
-        samples.append({"url": capture.final_url or url.original_url, "html": html})
+        samples.append(
+            {
+                "capture_id": capture.id,
+                "url": capture.final_url or url.original_url,
+                "html": html,
+            }
+        )
         if len(samples) >= limit:
             break
     return samples
@@ -107,11 +113,11 @@ def script_codec_names(*, scripts: list[str], codecs: list[str]) -> dict[str, st
 
 
 def route_samples_to_codecs(
-    samples: list[dict[str, str]],
+    samples: list[dict[str, object]],
     *,
     script_codecs: dict[str, str],
     router_path: str,
-) -> dict[str, list[dict[str, str]]]:
+) -> dict[str, list[dict[str, object]]]:
     try:
         router = load_script_module(router_path)
     except Exception as exc:
@@ -120,7 +126,7 @@ def route_samples_to_codecs(
     if not callable(route_url):
         raise SitePackageError("authored router must define route_url(url)")
 
-    grouped: dict[str, list[dict[str, str]]] = {}
+    grouped: dict[str, list[dict[str, object]]] = {}
     for sample in samples:
         url = sample.get("url")
         if not isinstance(url, str) or not url.strip():

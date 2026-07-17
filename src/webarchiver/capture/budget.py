@@ -1,4 +1,4 @@
-"""Slice budgets for active crawl plans, charged at the fetch choke point.
+"""Slice budgets for active crawl plans, charged at platform fetch paths.
 
 A plan invocation runs under ``slice_budget(...)``; every capture that
 crosses ``CaptureOrchestrator.capture`` charges one fetch first. When the
@@ -9,6 +9,8 @@ not failure.
 
 The active budget is a ContextVar so it follows the plan's call chain through
 nested routed captures without threading a parameter through every layer.
+Direct networking or CPU/DB work performed by a script does not pass this
+cooperative accounting point.
 Paths with no active budget (sweep workers, passive dispatch) charge nothing.
 """
 

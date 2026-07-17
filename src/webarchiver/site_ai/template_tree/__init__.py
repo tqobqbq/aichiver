@@ -18,6 +18,7 @@ from webarchiver.site_ai.template_tree.plan import (
     Plan,
     clear_plan_cache,
     compile_codec_html,
+    compile_template,
     plan_cache_info,
 )
 from webarchiver.site_ai.template_tree.render import render
@@ -35,6 +36,7 @@ __all__ = [
     "Template",
     "Plan",
     "compile_codec_html",
+    "compile_template",
     "plan_cache_info",
     "clear_plan_cache",
 ]

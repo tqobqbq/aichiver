@@ -15,7 +15,7 @@ from webarchiver.db.models import (
     PostCapture,
 )
 from webarchiver.scheduler.domain_identity import extract_apex_domain
-from webarchiver.script_runtime.binding import ScriptRuntime, bind_runtime
+from webarchiver.script_runtime.binding import RecordedCapture, ScriptRuntime, bind_runtime
 from webarchiver.script_runtime.contracts import ResourceResponse
 from webarchiver.script_runtime.loader import ScriptNotFoundError, get_script_root, load_script_module
 from webarchiver.script_runtime.routing import RouteResolver
@@ -148,7 +148,6 @@ class ScriptExecutionService:
             self._get_script_root(),
             module_loader=self._load_script_module,
             default_script_registrar=ensure_default_route_script_registration,
-            cache_ttl_seconds=self._settings_provider().route_cache_ttl_seconds,
         )
 
     def execute_with_script(
@@ -193,6 +192,13 @@ class ScriptExecutionService:
             capture_kind: str | None = recorded.kind
             capture_id: int | None = recorded.id
             evidence = recorded.result
+        elif isinstance(returned, RecordedCapture):
+            # A routed child may be the script's intentional return value.
+            # Keep child frames isolated in the runtime sink, but still honor
+            # this explicit result at the application boundary.
+            capture_kind = returned.kind
+            capture_id = returned.id
+            evidence = dict(returned.result)
         elif isinstance(returned, dict) and returned.get("capture_id") is not None:
             capture_kind = str(returned.get("capture_kind") or "get")
             capture_id = int(returned["capture_id"])  # legacy module contract

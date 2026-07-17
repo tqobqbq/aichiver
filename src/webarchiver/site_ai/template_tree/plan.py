@@ -18,7 +18,13 @@ from dataclasses import dataclass
 from re import Pattern
 
 from webarchiver.site_ai.template_tree.codec import from_codec_html
-from webarchiver.site_ai.template_tree.canon import canon_literal
+from webarchiver.site_ai.template_tree.canon import (
+    AnchorPattern,
+    TagAnchor,
+    anchor_pattern,
+    canon_literal,
+    canonicalize,
+)
 from webarchiver.site_ai.template_tree.derive import compile_spec as compile_derive_spec
 from webarchiver.site_ai.template_tree.embedded import (
     DecodedProjectionTarget,
@@ -28,6 +34,9 @@ from webarchiver.site_ai.template_tree.embedded import (
 )
 from webarchiver.site_ai.template_tree.lex import tokenize
 from webarchiver.site_ai.template_tree.model import Hole, Template
+from webarchiver.site_ai.template_tree.record_addresses import (
+    validate_stored_record_addresses,
+)
 
 _DEFAULT_CAPACITY = 256
 _CACHE: OrderedDict[str, "Plan"] = OrderedDict()
@@ -42,6 +51,36 @@ class AnchorPlan:
     prefix: str
     unique_in_template: bool
     unique_in_scope: bool
+    pattern: AnchorPattern | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class DynamicAttributePlan:
+    name: str
+    fixed_value: str | None
+    pattern: Pattern[str] | None
+    captures: tuple[int, ...] = ()
+
+
+@dataclass(frozen=True, slots=True)
+class DynamicTagPattern:
+    kind: str
+    name: str
+    attrs: tuple[DynamicAttributePlan, ...]
+
+
+DynamicAnchorPattern = tuple[str | TagAnchor | DynamicTagPattern, ...]
+
+
+@dataclass(frozen=True, slots=True)
+class DynamicAnchorPlan:
+    parts: tuple[str | Hole, ...]
+    holes: tuple[Hole, ...]
+    pattern: DynamicAnchorPattern
+
+    @property
+    def part_count(self) -> int:
+        return len(self.parts)
 
 
 @dataclass(frozen=True, slots=True)
@@ -127,6 +166,7 @@ class RenderStep:
     hole_id: int = 0
     span_kind: str = ""
     child: tuple["RenderStep", ...] = ()
+    separator: tuple["RenderStep", ...] = ()
     arms: tuple[tuple[str, tuple["RenderStep", ...]], ...] = ()
     assert_depth: str = "deep"
     extract: bool = True
@@ -138,6 +178,7 @@ class Plan:
     source_kind: str
     template: Template
     anchors: dict[int, AnchorPlan]
+    dynamic_anchors: dict[int, DynamicAnchorPlan]
     structure_skeletons: dict[int, tuple[tuple, ...]]
     json_carriers: dict[int, JsonCarrierPlan]
     volatiles: dict[str, VolatilePlan]
@@ -173,7 +214,10 @@ class Plan:
         if cached is not None:
             return cached
         canonical = canon_literal(literal)
-        return AnchorPlan(canonical, canonical[:64], False, False)
+        return AnchorPlan(canonical, canonical[:64], False, False, anchor_pattern(literal))
+
+    def dynamic_anchor_for(self, literal: str) -> DynamicAnchorPlan | None:
+        return self.dynamic_anchors.get(id(literal))
 
     def structure_skeleton_for(self, hole: Hole) -> tuple[tuple, ...] | None:
         return self.structure_skeletons.get(id(hole))
@@ -191,8 +235,14 @@ class Plan:
         return self.derives_by_hole.get(id(hole))
 
 
-def compile_codec_html(codec_html: str) -> Plan:
-    return _compile("codec.html", codec_html, lambda: from_codec_html(codec_html))
+def compile_codec_html(codec_html: str, *, cache: bool = True) -> Plan:
+    return _compile("codec.html", codec_html, lambda: from_codec_html(codec_html), cache=cache)
+
+
+def compile_template(template: Template) -> Plan:
+    """Compile an already-built runtime template without serialization or caching."""
+    source = repr(template)
+    return _build_plan(plan_digest("template", source), "template", template, validate_authoring=False)
 
 
 def plan_digest(source_kind: str, source: str) -> str:
@@ -214,8 +264,10 @@ def clear_plan_cache() -> None:
         _CACHE.clear()
 
 
-def _compile(source_kind: str, source: str, build) -> Plan:
+def _compile(source_kind: str, source: str, build, *, cache: bool = True) -> Plan:
     digest = plan_digest(source_kind, source)
+    if not cache:
+        return _build_plan(digest, source_kind, build())
     capacity = _capacity()
     if capacity <= 0:
         return _build_plan(digest, source_kind, build())
@@ -237,8 +289,15 @@ def _compile(source_kind: str, source: str, build) -> Plan:
     return plan
 
 
-def _build_plan(digest: str, source_kind: str, template: Template) -> Plan:
-    _validate_authoring(template)
+def _build_plan(
+    digest: str,
+    source_kind: str,
+    template: Template,
+    *,
+    validate_authoring: bool = True,
+) -> Plan:
+    if validate_authoring:
+        _validate_authoring(template)
     anchors = _compile_anchors(template)
     derives, derives_by_hole = _compile_derives(template)
     return Plan(
@@ -246,6 +305,7 @@ def _build_plan(digest: str, source_kind: str, template: Template) -> Plan:
         source_kind=source_kind,
         template=template,
         anchors=anchors,
+        dynamic_anchors=_compile_dynamic_anchors(template),
         structure_skeletons=_compile_structure_skeletons(template),
         json_carriers=_compile_json_carriers(template),
         volatiles=_compile_volatiles(template),
@@ -257,12 +317,19 @@ def _build_plan(digest: str, source_kind: str, template: Template) -> Plan:
 
 
 def _validate_authoring(template: Template) -> None:
+    validate_stored_record_addresses(template)
     if _first_literal_anchor(template) is None and _leading_oneof(template) is None:
         raise ValueError("codec template must contain at least one literal anchor")
     for hole in template.walk_holes():
         child = hole.item or hole.body
         if hole.kind == "iter" and child is not None and _leading_literal_anchor(child) is None:
             raise ValueError(f"iterator_unanchored: {hole.field}")
+        if (
+            hole.kind == "iter"
+            and hole.separator is not None
+            and _leading_literal_anchor(hole.separator) is None
+        ):
+            raise ValueError(f"iterator_separator_unanchored: {hole.field}")
         if hole.kind == "opt" and child is not None and _leading_literal_anchor(child) is None:
             raise ValueError(f"optional_unanchored: {hole.field}")
         if hole.kind == "scope" and child is not None and _leading_literal_anchor(child) is None:
@@ -360,12 +427,18 @@ def _valid_match_mode(value: str) -> bool:
 
 def _compile_anchors(template: Template) -> dict[int, AnchorPlan]:
     literals: list[tuple[int, str]] = []
-    scoped: list[tuple[list[tuple[int, str]], Counter[str]]] = []
-    _collect_literals(template.parts, literals, scoped)
-    canonical = {ident: canon_literal(literal) for ident, literal in literals}
+    scoped: list[list[tuple[int, str]]] = []
+    partial_tag_tails: set[int] = set()
+    _collect_literals(template.parts, literals, scoped, partial_tag_tails)
+    literal_by_ident = dict(literals)
+    canonical = {
+        ident: canon_literal(literal, partial_tag_tail=ident in partial_tag_tails)
+        for ident, literal in literal_by_ident.items()
+    }
     counts = Counter(value[:64] for value in canonical.values() if value)
     scope_counts: dict[int, Counter[str]] = {}
-    for scope_literals, local_counts in scoped:
+    for scope_literals in scoped:
+        local_counts = Counter(canonical[ident][:64] for ident, _literal in scope_literals if canonical[ident])
         for ident, _literal in scope_literals:
             scope_counts[ident] = local_counts
     out: dict[int, AnchorPlan] = {}
@@ -378,22 +451,199 @@ def _compile_anchors(template: Template) -> dict[int, AnchorPlan]:
             prefix,
             counts[prefix] == 1,
             scope_counts.get(ident, Counter())[prefix] == 1,
+            None if ident in partial_tag_tails else anchor_pattern(literal_by_ident[ident]),
         )
     return out
 
 
-def _collect_literals(parts: list, out: list[tuple[int, str]], scoped: list[tuple[list[tuple[int, str]], Counter[str]]]) -> None:
+def _compile_dynamic_anchors(template: Template) -> dict[int, DynamicAnchorPlan]:
+    out: dict[int, DynamicAnchorPlan] = {}
+
+    def visit(current: Template) -> None:
+        _compile_dynamic_anchors_in_parts(current.parts, out)
+        for hole in current.holes():
+            for child in hole.subtemplates():
+                visit(child)
+
+    visit(template)
+    return out
+
+
+def _compile_dynamic_anchors_in_parts(parts: list, out: dict[int, DynamicAnchorPlan]) -> None:
+    state = (False, "")
+    run_start: int | None = None
+    for index, part in enumerate(parts):
+        if isinstance(part, str):
+            state = _tag_fragment_state(part, state)
+            if run_start is not None and not state[0]:
+                candidate = tuple(parts[run_start:index + 1])
+                compiled = _compile_dynamic_anchor(candidate)
+                if compiled is not None:
+                    out[id(candidate[0])] = compiled
+                run_start = None
+            continue
+        if state[0] and run_start is None and index > 0 and isinstance(parts[index - 1], str):
+            run_start = index - 1
+
+
+def _compile_dynamic_anchor(parts: tuple) -> DynamicAnchorPlan | None:
+    if not parts or not isinstance(parts[0], str) or not isinstance(parts[-1], str):
+        return None
+    holes = tuple(part for part in parts if not isinstance(part, str))
+    if not holes or any(not _dynamic_attribute_hole(hole) for hole in holes):
+        return None
+
+    literal_text = "".join(part for part in parts if isinstance(part, str))
+    marker_prefix = "__wa_attr_hole_"
+    while marker_prefix in literal_text:
+        marker_prefix = "_" + marker_prefix
+    markers = tuple(f"{marker_prefix}{index}__" for index in range(len(holes)))
+    marker_to_capture = {marker: index for index, marker in enumerate(markers)}
+    source: list[str] = []
+    hole_index = 0
+    for part in parts:
+        if isinstance(part, str):
+            source.append(part)
+        else:
+            source.append(markers[hole_index])
+            hole_index += 1
+    synthetic = "".join(source)
+    pattern = _compile_dynamic_anchor_pattern(synthetic, marker_to_capture)
+    if pattern is None:
+        return None
+    return DynamicAnchorPlan(parts=parts, holes=holes, pattern=pattern)
+
+
+def _dynamic_attribute_hole(hole: Hole) -> bool:
+    return (
+        hole.kind == "var"
+        and hole.content_kind == "atomic"
+        and hole.embedded is None
+        and not hole.opaque
+        and hole.item is None
+        and hole.separator is None
+        and hole.body is None
+        and not hole.arms
+    )
+
+
+def _compile_dynamic_anchor_pattern(
+    source: str,
+    marker_to_capture: dict[str, int],
+) -> DynamicAnchorPattern | None:
+    canon = canonicalize(source)
+    text = canon.to_text()
+    pattern: list[str | TagAnchor | DynamicTagPattern] = []
+    found = [0] * len(marker_to_capture)
+    cursor = 0
+    for token in canon.depth.tokens:
+        raw = source[token.raw_start:token.raw_end]
+        if not token.name or not raw.rstrip().endswith(">") or token.attrs is None:
+            return None
+        if token.canon_start > cursor:
+            _append_dynamic_pattern_text(pattern, text[cursor:token.canon_start])
+        lexical = tokenize(raw)
+        if len(lexical) != 1:
+            return None
+        attrs = lexical[0].attrs
+        if len({name for name, _value, _quote in attrs}) != len(attrs):
+            return None
+        compiled_attrs: list[DynamicAttributePlan] = []
+        dynamic = False
+        for name, value, _quote in attrs:
+            compiled = _compile_dynamic_attribute(name, value, marker_to_capture, found)
+            if compiled is None:
+                return None
+            compiled_attrs.append(compiled)
+            dynamic = dynamic or bool(compiled.captures)
+        if dynamic:
+            if token.kind not in {"open", "void"}:
+                return None
+            pattern.append(DynamicTagPattern(token.kind, token.name, tuple(compiled_attrs)))
+        else:
+            pattern.append(TagAnchor(token.kind, token.name, token.attrs))
+        cursor = token.canon_end
+    if cursor < len(text):
+        _append_dynamic_pattern_text(pattern, text[cursor:])
+    if not pattern or any(count != 1 for count in found):
+        return None
+    return tuple(pattern)
+
+
+def _compile_dynamic_attribute(
+    name: str,
+    value: str,
+    marker_to_capture: dict[str, int],
+    found: list[int],
+) -> DynamicAttributePlan | None:
+    marker_re = re.compile("|".join(re.escape(marker) for marker in marker_to_capture))
+    matches = list(marker_re.finditer(value))
+    if not matches:
+        return DynamicAttributePlan(name, value, None)
+    if any(left.end() == right.start() for left, right in zip(matches, matches[1:])):
+        return None
+    pieces = [r"\A"]
+    captures: list[int] = []
+    cursor = 0
+    for match in matches:
+        pieces.append(re.escape(value[cursor:match.start()]))
+        pieces.append("(.*?)")
+        capture = marker_to_capture[match.group(0)]
+        captures.append(capture)
+        found[capture] += 1
+        cursor = match.end()
+    pieces.append(re.escape(value[cursor:]))
+    pieces.append(r"\Z")
+    return DynamicAttributePlan(name, None, re.compile("".join(pieces), re.S), tuple(captures))
+
+
+def _append_dynamic_pattern_text(pattern: list, text: str) -> None:
+    if not text:
+        return
+    if pattern and isinstance(pattern[-1], str):
+        pattern[-1] += text
+    else:
+        pattern.append(text)
+
+
+def _collect_literals(
+    parts: list,
+    out: list[tuple[int, str]],
+    scoped: list[list[tuple[int, str]]],
+    partial_tag_tails: set[int],
+    state: tuple[bool, str] = (False, ""),
+) -> None:
     local: list[tuple[int, str]] = []
     for part in parts:
         if isinstance(part, str):
             item = (id(part), part)
             out.append(item)
-            if canon_literal(part):
+            if state[0]:
+                partial_tag_tails.add(id(part))
+            if canon_literal(part, partial_tag_tail=state[0]):
                 local.append(item)
+            state = _tag_fragment_state(part, state)
             continue
         for child in part.subtemplates():
-            _collect_literals(child.parts, out, scoped)
-    scoped.append((local, Counter(canon_literal(literal)[:64] for _ident, literal in local)))
+            _collect_literals(child.parts, out, scoped, partial_tag_tails, state)
+    scoped.append(local)
+
+
+def _tag_fragment_state(text: str, state: tuple[bool, str]) -> tuple[bool, str]:
+    inside, quote = state
+    for char in text:
+        if not inside:
+            if char == "<":
+                inside = True
+            continue
+        if quote:
+            if char == quote:
+                quote = ""
+        elif char in {'"', "'"}:
+            quote = char
+        elif char == ">":
+            inside = False
+    return inside, quote
 
 
 def _compile_structure_skeletons(template: Template) -> dict[int, tuple[tuple, ...]]:
@@ -410,6 +660,8 @@ def _compile_json_carriers(template: Template) -> dict[int, JsonCarrierPlan]:
         if not hole.embedded:
             continue
         align = hole.embedded_align if isinstance(hole.embedded_align, dict) else {}
+        if not align:
+            continue
         constants = align.get("constant") if isinstance(align.get("constant"), dict) else {}
         out[id(hole)] = JsonCarrierPlan(
             field=hole.field,
@@ -519,6 +771,9 @@ def _compile_render_ops(parts: list) -> tuple[RenderStep, ...]:
                 field=part.field,
                 hole_id=id(part),
                 child=_compile_render_ops(part.item.parts if part.item is not None else []),
+                separator=_compile_render_ops(
+                    part.separator.parts if part.separator is not None else []
+                ),
             ))
         elif part.kind == "opt":
             out.append(RenderStep(

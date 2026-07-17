@@ -20,6 +20,7 @@ class Hole:
     kind: str = "var"                            # var | iter | opt | scope | oneof | embedded
     content_kind: str = "atomic"                 # atomic | rich_html  (§10.3)
     item: "Template | None" = None               # iter: the item subtemplate
+    separator: "Template | None" = None          # iter: fixed structure emitted between adjacent items
     body: "Template | None" = None               # opt / scope: the wrapped block
     arms: "list[tuple[str, Template]] | None" = None   # oneof: ordered (form_name, arm); declaration order = priority (§4.3)
     count: tuple[int, int, int] | None = None    # iter provenance: observed (min, median, max)
@@ -41,10 +42,10 @@ class Hole:
         return self.derive is None and not self.default
 
     def subtemplates(self):
-        """Child templates in declaration order (iter item, opt/scope body, oneof arms)."""
-        sub = self.item or self.body
-        if sub is not None:
-            yield sub
+        """Child templates in declaration order (iter item/separator, body, oneof arms)."""
+        for sub in (self.item, self.separator, self.body):
+            if sub is not None:
+                yield sub
         for _name, arm in self.arms or ():
             yield arm
 

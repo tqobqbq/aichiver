@@ -179,13 +179,15 @@ separate frontier queue table. The `get_urls` table stores:
 (plus admission scores `score`/`topic_score`/`uncertainty`,
 `content_signature`, `suppression_reason`, and `first_seen_at`/`last_seen_at`.)
 
-Scheduling is a rotating cursor sweep (`SweepFrontier`,
-`src/webarchiver/application/sweep_frontier.py`). Refill batches read
-`get_urls` in id order past the in-memory `scan_id` frontier, keeping only
-rows whose `last_attempted_at` is NULL or predates `sweep_started_at`; there
-is no priority ordering — `topic_score` gates admission at discovery time.
-Selected items are plain values popped by `FrontierRunner` (fast lane first,
-re-validated against the same gates).
+Scheduling is a two-stage rotating cursor sweep (`SweepFrontier`,
+`src/webarchiver/application/sweep_frontier.py`). Stage one refills a
+process-local FIFO `deque` from `get_urls` in id order past the in-memory
+`scan_id` frontier, keeping only rows whose `last_attempted_at` is NULL or
+predates `sweep_started_at`; there is no priority ordering — `topic_score`
+gates admission at discovery time. The separate fast-feedback lane is polled
+before the ordinary deque, which is equivalent to a front insertion. A row
+briefly invisible before its producer transaction commits is retried for a
+bounded TTL; a definitive ineligible row or rollback ghost is discarded.
 
 The authoritative (Chinese) statement of the sweep semantics below is
 `docs/g2-topic-frontier-loop.md`; this section restates it for script authors.
@@ -201,9 +203,19 @@ as batched `executemany` UPDATEs under count/time caps (with
 advances the persisted completion-watermark cursor in the single-row
 `sweep_state` table. Restart rescans from the watermark; re-attempts after a
 crash are bounded by one flush window. A round only rolls over through a
-barrier (queue drained, no outstanding selection, outcomes flushed), and
-concurrency is a threadpool with per-apex serial dispatch plus a per-apex
-politeness interval (`application/crawl_pool.py`).
+barrier (queue drained, no outstanding selection, outcomes flushed).
+Stage two dispatches from the FIFO to a single-process threadpool. The routed
+script's reserve hook is authoritative because it may replace or disable the
+default policy; the coordinator does not apply a global policy peek. A
+`RateLimitDeferred` item is released non-durably and atomically appended to the
+ordinary FIFO tail. One admission cycle dispatches each queued URL at most
+once, waits for every asynchronous result, and sleeps to the earliest retry
+only if the whole cycle was rate-limited. Each policy is a group of
+`(duration_seconds, capacity)` windows; a positive integer cost is admitted
+only when every window has room, then added to all counters atomically.
+Document/unknown intent costs 10 and known non-documents cost 1. It does not guarantee
+same-apex serial execution or a smooth minimum interval
+(`application/crawl_pool.py`, `capture/politeness.py`).
 
 This preserves room for future iterative formulas without forcing the formula into v1 immediately.
 

@@ -34,7 +34,7 @@ def to_codec_html(t: Template) -> str:
     body = _emit(t, holes, "")
     config = {
         "codec_version": 1,
-        **dict(t.meta or {}),
+        **_ordered_codec_meta(t.meta),
         "page_type": t.page_type,
         "sample_count": t.sample_count,
         "confidence": round(t.confidence, 3),
@@ -56,7 +56,14 @@ def _emit(t: Template, holes: dict, path: str) -> str:
         hp = f"{path}/{p.field}" if path else p.field
         _record(holes, hp, p)
         if p.kind == "iter":
-            out.append("{{#each %s}}%s{{/each}}" % (p.field, _inject_iter_count(_emit(p.item, holes, hp), p)))
+            item = _inject_iter_count(_emit(p.item, holes, hp), p)
+            separator = (
+                "{{#separator}}%s{{/separator}}"
+                % _emit(p.separator, holes, f"{hp}/@separator")
+                if p.separator is not None
+                else ""
+            )
+            out.append("{{#each %s}}%s%s{{/each}}" % (p.field, item, separator))
         elif p.kind == "opt":
             out.append("{{#if %s}}%s{{/if}}" % (p.field, _emit(p.body, holes, hp)))
         elif p.kind == "scope":
@@ -109,10 +116,7 @@ def _record(holes: dict, path: str, h: Hole) -> None:
 
 
 def _escape_literal(text: str) -> str:
-    stream = tokenize(text)
-    if not any(tok.kind == "rawtext" for tok in stream):
-        return _escape_scanned_literal(text)
-    return "".join(tok.raw if tok.kind == "rawtext" else _escape_scanned_literal(tok.raw) for tok in stream)
+    return _escape_scanned_literal(text)
 
 
 def _escape_scanned_literal(text: str) -> str:
@@ -160,7 +164,20 @@ _CONTRACT_KEYS = (
     "defaults",
     "schema_migration",
     "extraction_engine",
+    "structural_decisions",
 )
+
+
+def _ordered_codec_meta(meta: dict | None) -> dict:
+    """Match parser reconstruction order so the first serialization is canonical."""
+    values = dict(meta or {})
+    ordered = {
+        key: values.pop(key)
+        for key in (*_CONTRACT_KEYS, "change_plan", "owned_attr_prefixes")
+        if key in values
+    }
+    ordered.update(values)
+    return ordered
 
 
 _CONFIG_KEYS = frozenset({
@@ -379,46 +396,88 @@ def _inject_iter_count(inner: str, hole: Hole) -> str:
         end = tok.raw.rfind(">")
         if end == -1:
             return inner
-        insert_at = offset + end
+        insert_at = end
+        before_close = end - 1
+        while before_close >= 0 and tok.raw[before_close].isspace():
+            before_close -= 1
+        insert_at = before_close + 1
+        if before_close >= 0 and tok.raw[before_close] == "/":
+            insert_at = before_close
+            while insert_at > 0 and tok.raw[insert_at - 1].isspace():
+                insert_at -= 1
+        insert_at += offset
         return inner[:insert_at] + attrs + inner[insert_at:]
     return inner
 
 
 def _strip_iter_count(parts: list, owned_attr_prefixes: tuple[str, ...] = ()) -> tuple[int, int | None] | None:
+    values: dict[str, int] = {}
+    inside = False
+    quote = ""
     for index, part in enumerate(parts):
         if not isinstance(part, str):
-            return None
-        stream = tokenize(part)
-        offset = 0
-        for tok in stream:
-            if tok.kind != "open":
-                offset += len(tok.raw)
+            continue
+        start = 0
+        if not inside:
+            opening = _first_element_offset(part)
+            if opening is None:
                 continue
-            values: dict[str, int] = {}
-            for attr, raw_value, _quote in tok.attrs:
-                if _attr_is_owned(attr, owned_attr_prefixes):
-                    continue
-                if attr not in _ITER_COUNT_ATTRS:
-                    continue
+            start = opening
+            inside = True
+        outside: set[int] = set()
+        close = None
+        for offset in range(start, len(part)):
+            char = part[offset]
+            if quote:
+                if char == quote:
+                    quote = ""
+                continue
+            outside.add(offset)
+            if char in {'"', "'"}:
+                quote = char
+            elif char == ">":
+                close = offset
+                inside = False
+                break
+        stop = len(part) if close is None else close + 1
+        matches = [
+            match for match in _ITER_COUNT_ATTR.finditer(part, start, stop)
+            if match.start() in outside and not _attr_is_owned(_matched_attr_name(match), owned_attr_prefixes)
+        ]
+        if matches:
+            for match in matches:
+                token = tokenize(f"<x{match.group(0)}>")[0]
+                attr, raw_value, _quote = token.attrs[0]
                 name = attr.removeprefix("data-wa--")
                 if name in values:
                     raise ValueError(f"codec.html: duplicate data-wa--{name}")
                 if not re.fullmatch(r"\d+", raw_value or ""):
                     raise ValueError(f"codec.html: invalid data-wa--{name} value: {raw_value}")
                 values[name] = int(raw_value)
-            if not values:
-                return None
-            clean = _ITER_COUNT_ATTR.sub(
-                lambda match: match.group(0) if _attr_is_owned(_matched_attr_name(match), owned_attr_prefixes) else "",
-                tok.raw,
-            )
-            parts[index] = part[:offset] + clean + part[offset + len(tok.raw):]
-            minimum = values.get("min-count", 0)
-            maximum = values.get("max-count")
-            if maximum is not None and maximum < minimum:
-                raise ValueError("codec.html: data-wa--max-count must be >= data-wa--min-count")
-            return (minimum, maximum)
+            clean: list[str] = []
+            cursor = 0
+            for match in matches:
+                clean.append(part[cursor:match.start()])
+                cursor = match.end()
+            clean.append(part[cursor:])
+            parts[index] = "".join(clean)
+        if close is not None:
+            break
+    if not values:
         return None
+    minimum = values.get("min-count", 0)
+    maximum = values.get("max-count")
+    if maximum is not None and maximum < minimum:
+        raise ValueError("codec.html: data-wa--max-count must be >= data-wa--min-count")
+    return minimum, maximum
+
+
+def _first_element_offset(text: str) -> int | None:
+    offset = 0
+    for token in tokenize(text):
+        if token.kind in {"open", "void"}:
+            return offset
+        offset += len(token.raw)
     return None
 
 
@@ -431,8 +490,6 @@ def _scan_codec_body(body: str, owned_attr_prefixes: tuple[str, ...] = ()) -> li
             if toks and toks[-1][0] == "lit":
                 toks[-1] = ("lit", toks[-1][1][:-len(json_open.raw)] + _strip_json_attr(json_open.raw, owned_attr_prefixes))
             _append_scan_token(toks, ("json", tok.raw))
-        elif tok.kind == "rawtext" and not _rawtext_is_single_marker(tok.raw):
-            _append_scan_token(toks, ("lit", tok.raw))
         else:
             for item in _scan(tok.raw):
                 _append_scan_token(toks, item)
@@ -482,13 +539,6 @@ def _inject_data_wa_json(literal: str) -> str:
     if start == -1 or end == -1 or "data-wa--json" in literal[start:end]:
         return literal
     return literal[:end] + " data-wa--json" + literal[end:]
-
-
-def _rawtext_is_single_marker(raw: str) -> bool:
-    if raw != raw.strip() or not raw.startswith("{{{") or not raw.endswith("}}}"):
-        return False
-    toks = _scan(raw)
-    return len(toks) == 1 and toks[0][0] == "rich"
 
 
 def _decode_literal(text: str) -> str:
@@ -558,6 +608,7 @@ def _build(
     ctx: list[str] = [path]                          # current path prefix
     block_holes: list[Hole | None] = [None]
     block_tags: list[str] = ["root"]
+    separator_item_lengths: dict[int, int] = {}
 
     def hp(field: str) -> str:
         return f"{ctx[-1]}/{field}" if ctx[-1] else field
@@ -588,6 +639,21 @@ def _build(
             block_holes.append(h)
             block_tags.append("if")
             ctx.append(hp(field))
+        elif val == "#separator":
+            if block_tags[-1] != "each":
+                raise ValueError("codec.html: {{#separator}} is only legal directly inside {{#each}}")
+            owner = block_holes[-1]
+            if owner is None or owner.kind != "iter":
+                raise ValueError("codec.html: separator owner is not an iterator")
+            if owner.separator is not None:
+                raise ValueError(f"codec.html: duplicate separator in iterator {owner.field}")
+            separator_parts: list = []
+            owner.separator = Template(parts=separator_parts)
+            separator_item_lengths[id(owner)] = len(stack[-1])
+            stack.append(separator_parts)
+            block_holes.append(None)
+            block_tags.append("separator")
+            ctx.append(f"{ctx[-1]}/@separator")
         elif val.startswith("#scope "):
             depth, _, ex = val[7:].strip().partition(":")   # §3.4 ladder: structure | none | self (+ :noextract)
             depth = depth or "deep"
@@ -624,7 +690,7 @@ def _build(
             block_holes.append(None)
             block_tags.append("form")
             ctx.append(f"{ctx[-1]}/{name}")
-        elif val in ("/each", "/if", "/scope", "/oneof", "/form"):
+        elif val in ("/each", "/if", "/scope", "/oneof", "/form", "/separator"):
             expected = val[1:]
             if len(stack) == 1:
                 raise ValueError(f"codec.html: unexpected closing block {val}")
@@ -633,6 +699,11 @@ def _build(
                 raise ValueError(f"codec.html: closing block {val} does not match open block #{active}")
             hole = block_holes.pop()
             if val == "/each" and hole is not None and hole.kind == "iter":
+                item_length = separator_item_lengths.get(id(hole))
+                if item_length is not None and len(stack[-1]) != item_length:
+                    raise ValueError(
+                        f"codec.html: iterator {hole.field} has content after {{{{/separator}}}}"
+                    )
                 authored_bounds = _strip_iter_count(stack[-1], owned_attr_prefixes)
                 if authored_bounds is not None:
                     minimum, maximum = authored_bounds

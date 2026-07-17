@@ -38,18 +38,18 @@ WebArchiver 维持两类明显不同的代码边界：
 
 ## 主线二：主题 frontier 调度
 
-`FrontierRunner.run_next()` 消费轮转扫描（sweep）调度器 `SweepFrontier`（`application/sweep_frontier.py`）：`get_urls` 是 frontier 持久化表，选取按 id 升序游标扫描补批（`id > scan_id`，轮次判据 `last_attempted_at IS NULL OR last_attempted_at < sweep_started_at`），不做优先级排序——topic_score 只在发现时的概率准入过滤入口。fast-feedback lane 里刚准入的 URL 优先出队（出队时按与补批相同的门槛重新校验）。执行结果不再逐条写回：完成事实（last_attempted_at、last_error_kind 等）进内存攒批缓冲，按条数/时间上限用 executemany 批量 UPDATE 刷库（postgres 上该会话 `synchronous_commit=off`）。没有 state 状态机、没有 claim 租约；互斥由进程内锁承担，运行契约是同一数据库同时只跑一个爬取进程。
+`FrontierRunner.run_next()` 消费轮转扫描（sweep）调度器 `SweepFrontier`（`application/sweep_frontier.py`）：`get_urls` 是 frontier 持久化表，第一阶段按 id 升序游标扫描补批（`id > scan_id`，轮次判据 `last_attempted_at IS NULL OR last_attempted_at < sweep_started_at`）进入进程内 FIFO `deque`，不做优先级排序——topic_score 只在发现时的概率准入过滤入口。fast-feedback lane 里刚准入的 URL 在普通 deque 前优先出队（等价前插，出队时按相同门槛重新校验）；生产事务尚未提交导致的短暂无行会在有界 TTL 内重试，明确无效行或超时 ghost 丢弃。第二阶段从队首派给 worker，限速拒绝原子回普通队尾。执行结果不再逐条写回：完成事实（last_attempted_at、last_error_kind 等）进内存攒批缓冲，按条数/时间上限用 executemany 批量 UPDATE 刷库（postgres 上该会话 `synchronous_commit=off`）。没有 state 状态机、没有 claim 租约；互斥由进程内锁承担，运行契约是同一数据库同时只跑一个爬取进程。
 
 调度审计与学习的当前语义：
 
 - **轮转扫描与完成水位**：位置状态分两层——内存 `scan_id` 是扫描前沿，领先推进不持久化；持久化 cursor（`sweep_state` 单行 meta 表：cursor、sweep_started_at、round_number）是**完成水位**，仅当其之下所有已选取项的结果都已刷库时才推进，且与完成攒批在同一事务中更新。崩溃重启从水位重扫，已刷库的完成项被轮次判据自然过滤；语义 = 每轮对每 URL 至少尝试一次，重复上限一个攒批窗口。
 - **轮次屏障**：扫描到表尾不立即开新轮——先排空队列、等待全部在飞选取结束、最终刷库，才单事务写入 `cursor=0, sweep_started_at=now()` 翻转轮次（轮次快于 `sweep_min_round_interval_seconds` 时在边界空转，防小表紧循环重爬）。失败即完成：失败同样写 `last_attempted_at`（+error kind），本轮不重试，下轮自然再试。
 - **状态边界**：`get_urls` 只记事实，无 state 列——身份三元组（full_domain_id, scheme_code, path）唯一，加评分（score/topic_score/uncertainty）、content_signature、suppression_reason、seen/attempt/success 时间戳与最新抓取摘要（last_capture_id/last_http_status/last_error_kind/consecutive_failures）。`post_urls` 是端点注册表（身份多一列 request_content_type_code），无任何调度语义：POST 由站点脚本在 capture 会话中显式发起（fire-once，框架永不自动重试），请求体记录在 `post_captures.request_body_id` 上。
-- **并发与礼貌**：`CrawlPool`（`application/crawl_pool.py`）单进程线程池；同一 apex 同时至多一个在飞请求（保护 ApexSessionState 读-改-写），叠加 per-apex 最小间隔 + 抖动的内存 `next_allowed_at` 礼貌限速（串行 ≠ 限速，二者缺一不可）。选取留在协调线程，执行分发到 worker（各持独立 session）。
+- **并发与礼貌**：`CrawlPool`（`application/crawl_pool.py`）是单进程线程池；被动 capture 在每个 ladder transport attempt 前按 `apex_domain.id` 消费进程内 fixed-window AND 策略。policy 是一组 `(duration_seconds, capacity)` windows，一次正整数 cost 只有在所有窗口均满足 `count + cost <= capacity` 时才原子加入全部窗口；cost 大于任一 capacity 会立即报配置错误。默认 policy 为 `((30,30),(3600,500),(86400,1500))`；发送前判定为 document/HTML 或未知的请求 cost=10，明确非 HTML 静态资源、数据或压缩包 cost=1，响应类型不会事后追补。状态是 `RLock + OrderedDict` 有界 LRU，淘汰/重启即重置，不建表、不承诺跨进程共享。policy 由实际 routed script 决定，协调线程不做平台默认 peek；worker 权威拒绝后 URL 回 FIFO 队尾，同一 admission cycle 每 URL 最多派发一次，等待全部在飞结果后只有整圈全拒才睡到最早 retry。拒绝只阻止下一次 attempt：GET 的前一 tier 可能已发出，回尾后可能重复首个 GET；POST fire-once，不进入第二次发送。主动 gateway 默认不消费；脚本显式调用 `reserve_rate_limit(...)` 时，省略 cost 会使用同一 URL 预分类，也可显式覆盖。
 - **执行事实**：执行历史只有日志与 capture 行；成功 capture 经攒批更新 URL 摘要，并为非 trial capture 写入 `replay_urlkey_capture_index`。发现链接经 `script_runtime/url_pool.py` 攒批后批量 `INSERT ... ON CONFLICT DO NOTHING` 入 `get_urls`。
 - **进程内缓存**：编码本 name↔id 双 dict 缓存提交后发布（`db/codebooks.py`，按 trial schema 分桶，rollback 不留幽灵 id）；apex 域名解析短 TTL 缓存（`candidate_discovery/frontier_gate.py`）；proxy endpoint 列表短 TTL 缓存（`capture/escalation/proxy_pool.py`）。只缓存普通值，绝不缓存 ORM 实例。
 - **在线学习**：每页至多一条 fast-feedback URL 进入进程内 pending cache；抓取回来确实是 HTML 时按页面主题分训练 FTRL，模型持久化为单个 WAFT 权重文件。
-- **观测边界**：后台维护只做进程内 sweep 状态探针快照（另有可选的 site-ai crawler artifact GC），不维护内部持久队列、AI 生成脚本调度扫描或内部告警状态机。
+- **观测边界**：后台维护只做进程内 sweep 状态探针快照（另有可选的 site-ai crawler artifact GC）；主动计划由 `crawl_plans` 持久化，`ActivePlanScheduler` 在单 scheduler 进程内按 id 轮转到有界 ready pool，并可等待最早 `next_run_at`。每个 slice 由 `PlanProcessExecutor` 监督可终止子进程；同 script ID 发布/冻结有共享 gate + drain 屏障，但只覆盖主动 plan，不覆盖已在飞的被动 capture/render/API frame。跨 scheduler plan claim/lease 和内部告警状态机仍未实现。
 
 ## 主线三：AI 站点爬虫生成
 

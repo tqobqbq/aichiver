@@ -1,10 +1,11 @@
 from __future__ import annotations
 
 from datetime import UTC, datetime
+from pathlib import Path
 
 from sqlalchemy.orm import Session
 
-from webarchiver.application.crawl_plans import pause_plans
+from webarchiver.application.crawl_plans import pause_plans_with_publication_barrier
 from webarchiver.application.failure_payloads import failure_payload
 from webarchiver.db.models import ApexDomain, SiteAiPackage
 from webarchiver.route_packages.lifecycle import finalize_package, freeze_package
@@ -47,6 +48,12 @@ def record_human_instruction(
     apex = db.query(ApexDomain).filter(ApexDomain.id == package.apex_domain_id).one_or_none()
     if apex is not None:
         apex.status = "paused"
+    if package.script_id is not None:
+        pause_plans_with_publication_barrier(
+            db,
+            route_script_id=int(package.script_id),
+            package_dir=Path(package.package_path),
+        )
     append_review_event(package.package_path, event="human_instruction", payload=package.failure_summary_json)
     db.flush()
     return package
@@ -83,7 +90,11 @@ def record_production_review_decision(
         if apex is not None:
             apex.status = "paused"
         if package.script_id is not None:
-            pause_plans(db, route_script_id=int(package.script_id))
+            pause_plans_with_publication_barrier(
+                db,
+                route_script_id=int(package.script_id),
+                package_dir=Path(package.package_path),
+            )
         payload["git_review_snapshot"] = snapshot_candidate_package(
             package_path=package.package_path,
             apex_hostname=package.apex_hostname,

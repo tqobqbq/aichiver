@@ -92,6 +92,7 @@ def generate_for_apex(
                 "signal": signal.as_dict(),
                 "site_package_id": package.id,
                 "refusal": generation_result.get("refusal"),
+                "agent": generation_result.get("agent"),
             }
 
         script_id, folder = _materialize_generation_result(
@@ -129,6 +130,8 @@ def generate_for_apex(
             "site_package_id": folder.get("site_package_id"),
             "trial_run_id": folder.get("trial_run_id"),
             "acceptance": generation_result.get("acceptance"),
+            "validation": generation_result.get("validation"),
+            "agent": generation_result.get("agent"),
         }
     except Exception as exc:
         db.rollback()
@@ -200,7 +203,12 @@ def rewrite_frozen_package(
         )
         mark_package_rewrite_started(db, package=package, rewrite_package_id=refused.id)
         db.commit()
-        return {"status": "refused", "site_package_id": refused.id, "refusal": generation_result.get("refusal")}
+        return {
+            "status": "refused",
+            "site_package_id": refused.id,
+            "refusal": generation_result.get("refusal"),
+            "agent": generation_result.get("agent"),
+        }
 
     script_id, folder = _materialize_generation_result(
         db,
@@ -224,6 +232,8 @@ def rewrite_frozen_package(
         "script_id": script_id,
         "script_path": folder["script_path"],
         "rewrite_context": rewrite_context,
+        "validation": generation_result.get("validation"),
+        "agent": generation_result.get("agent"),
     }
 
 

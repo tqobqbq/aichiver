@@ -80,11 +80,33 @@ class AgentRun:
         session_id = data.get("session_id") if isinstance(data, dict) else None
         return session_id if isinstance(session_id, str) and session_id else None
 
+    def discard_session(self, provider: str) -> None:
+        (self.root / "sessions" / f"{_safe_segment(provider)}.json").unlink(
+            missing_ok=True
+        )
+
     def append_audit(self, event: dict[str, object]) -> None:
         self._append_jsonl("leases.jsonl", event)
 
     def append_supervisor_event(self, event: dict[str, object]) -> None:
         self._append_jsonl("supervisor_events.jsonl", event)
+
+    def supervisor_turn_count(self) -> int:
+        return self.supervisor_event_count("turn")
+
+    def supervisor_event_count(self, event_name: str) -> int:
+        path = self.root / "audit" / "supervisor_events.jsonl"
+        if not path.exists():
+            return 0
+        count = 0
+        for line in path.read_text(encoding="utf-8").splitlines():
+            try:
+                event = json.loads(line)
+            except json.JSONDecodeError:
+                continue
+            if isinstance(event, dict) and event.get("event") == event_name:
+                count += 1
+        return count
 
     def _append_jsonl(self, name: str, event: dict[str, object]) -> None:
         path = self.root / "audit" / _safe_segment(name)

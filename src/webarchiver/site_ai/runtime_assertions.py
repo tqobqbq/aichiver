@@ -3,7 +3,7 @@ from __future__ import annotations
 from collections.abc import Callable
 from typing import Any
 
-from webarchiver.site_ai.contracts import RenderResult, TemplateContract
+from webarchiver.site_ai.contracts import RecordSchemaContract, RenderResult, TemplateContract
 
 
 class SiteAiAssertionError(AssertionError):
@@ -43,28 +43,29 @@ def assert_route_resolved(url: str, routed_path: str | None) -> None:
 
 
 def assert_record_view(record: dict[str, Any], contract: TemplateContract) -> None:
-    missing = [field for field in contract.record_schema.required_fields if _is_empty(record.get(field))]
+    schema, payload = _resolve_record(record, contract)
+    missing = [field for field in schema.required_fields if _is_empty(payload.get(field))]
     if missing:
         raise SiteAiAssertionError(
             "record_view is missing required fields",
             failure_kind="record_assert_fail",
-            evidence={"missing_fields": missing, "record_type": contract.record_schema.record_type},
+            evidence={"missing_fields": missing, "record_type": schema.record_type},
         )
-    for key_field in contract.record_schema.key_fields:
-        if _is_empty(record.get(key_field)):
+    for key_field in schema.key_fields:
+        if _is_empty(payload.get(key_field)):
             raise SiteAiAssertionError(
                 "record_view is missing key field",
                 failure_kind="record_assert_fail",
-                evidence={"key_field": key_field, "record_type": contract.record_schema.record_type},
+                evidence={"key_field": key_field, "record_type": schema.record_type},
             )
     asserts = contract.runtime_asserts
     if asserts.body_not_empty:
-        body = _first_string(record, ("body", "content", "text"))
+        body = _first_string(payload, ("body", "content", "text"))
         if not body.strip():
             raise SiteAiAssertionError(
                 "record_view body is empty",
                 failure_kind="record_assert_fail",
-                evidence={"record_type": contract.record_schema.record_type},
+                evidence={"record_type": schema.record_type},
             )
         if len(body.strip()) < asserts.body_min_chars:
             raise SiteAiAssertionError(
@@ -72,7 +73,7 @@ def assert_record_view(record: dict[str, Any], contract: TemplateContract) -> No
                 failure_kind="record_assert_fail",
                 evidence={"min_chars": asserts.body_min_chars, "actual_chars": len(body.strip())},
             )
-    title = str(record.get("title") or "")
+    title = str(payload.get("title") or "")
     if asserts.title_min_chars and len(title.strip()) < asserts.title_min_chars:
         raise SiteAiAssertionError(
             "record_view title is shorter than contract",
@@ -80,12 +81,12 @@ def assert_record_view(record: dict[str, Any], contract: TemplateContract) -> No
             evidence={"min_chars": asserts.title_min_chars, "actual_chars": len(title.strip())},
         )
     if asserts.artifact_refs_must_exist:
-        refs = record.get("artifact_refs")
+        refs = payload.get("artifact_refs")
         if refs is not None and not isinstance(refs, (list, tuple, dict)):
             raise SiteAiAssertionError(
                 "record_view artifact_refs must be a list or object",
                 failure_kind="record_assert_fail",
-                evidence={"record_type": contract.record_schema.record_type},
+                evidence={"record_type": schema.record_type},
             )
 
 
@@ -97,7 +98,8 @@ def assert_artifact_refs(
 ) -> None:
     if not contract.runtime_asserts.artifact_refs_must_exist:
         return
-    refs = record.get("artifact_refs")
+    _schema, payload = _resolve_record(record, contract)
+    refs = payload.get("artifact_refs")
     if refs is None:
         return
     values = refs.values() if isinstance(refs, dict) else refs if isinstance(refs, (list, tuple)) else []
@@ -126,9 +128,10 @@ def assert_render_result(result: object, contract: TemplateContract | None = Non
 
 def assert_render_contains_record(result: object, record: dict[str, Any], contract: TemplateContract) -> RenderResult:
     render = assert_render_result(result, contract)
+    _schema, payload = _resolve_record(record, contract)
     missing_values: list[str] = []
     for field in contract.runtime_asserts.render_must_include:
-        value = record.get(field)
+        value = payload.get(field)
         if isinstance(value, str) and value.strip() and value.strip() not in render.html:
             missing_values.append(field)
     if missing_values:
@@ -138,6 +141,20 @@ def assert_render_contains_record(result: object, record: dict[str, Any], contra
             evidence={"missing_render_value_fields": missing_values},
         )
     return render
+
+
+def _resolve_record(
+    record: dict[str, Any],
+    contract: TemplateContract,
+) -> tuple[RecordSchemaContract, dict[str, Any]]:
+    try:
+        return contract.resolve_record(record)
+    except ValueError as exc:
+        raise SiteAiAssertionError(
+            "record_view does not select a valid record form",
+            failure_kind="record_assert_fail",
+            evidence={"record_schema_error": str(exc)},
+        ) from exc
 
 
 def _is_empty(value: object) -> bool:

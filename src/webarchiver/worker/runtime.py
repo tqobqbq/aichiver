@@ -7,7 +7,7 @@ from sqlalchemy.orm import Session
 from webarchiver.db.models import CrawlerScript
 from webarchiver.db.session import SessionLocal, bind_trial_schema, reset_trial_schema
 from webarchiver.paths import site_package_dir_in
-from webarchiver.script_runtime.binding import ScriptRuntime, bind_runtime
+from webarchiver.script_runtime.binding import RecordedCapture, ScriptRuntime, bind_runtime
 from webarchiver.script_runtime.loader import ScriptNotFoundError, get_script_root, load_script_module
 from webarchiver.script_runtime.routing import RouteResolver
 from webarchiver.worker.contracts import ApplySchemaRequest, CaptureRequest, TrialCaptureRequest, WorkerResult
@@ -25,6 +25,11 @@ def _capture_payload(runtime: ScriptRuntime, returned: object) -> dict:
     recorded = runtime.primary_capture()
     if recorded is not None:
         return dict(recorded.result)
+    if isinstance(returned, RecordedCapture):
+        payload = dict(returned.result)
+        payload.setdefault("capture_kind", returned.kind)
+        payload.setdefault("capture_id", returned.id)
+        return payload
     if isinstance(returned, dict) and returned.get("capture_id") is not None:
         return returned
     return {}

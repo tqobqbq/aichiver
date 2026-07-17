@@ -12,12 +12,12 @@ from webarchiver.paths import DEFAULT_SCRIPTS_ROOT
 from webarchiver.settings import get_settings
 
 SCRIPT_ROOT = DEFAULT_SCRIPTS_ROOT
-# LRU over (path, mtime_ns, size): 10^5–10^6 registered site packages live on
-# disk and are loaded only when routed to or due — the cache holds just the hot
-# working set (settings.script_module_cache_entries). Eviction also drops the
-# module from sys.modules so its memory can actually be reclaimed.
+# LRU over a filesystem version fingerprint. Device/inode and ctime make an
+# atomic same-size replacement visible even if a deployment preserves mtime;
+# old execution frames keep their module reference while the next load gets a
+# new module. 10^5–10^6 registered packages still load only on demand.
 _CACHE_LOCK = threading.RLock()
-_MODULE_CACHE: OrderedDict[tuple[str, int, int], ModuleType] = OrderedDict()
+_MODULE_CACHE: OrderedDict[tuple[str, int, int, int, int, int], ModuleType] = OrderedDict()
 _KNOWN_HOOKS = (
     "run",
     "simulate_schema",
@@ -60,7 +60,14 @@ def load_script_module(script_path: str) -> ModuleType:
     if not path.exists():
         raise ScriptNotFoundError(f"Script not found: {script_path}")
     stat = path.stat()
-    key = (str(path), stat.st_mtime_ns, stat.st_size)
+    key = (
+        str(path),
+        int(stat.st_dev),
+        int(stat.st_ino),
+        int(stat.st_mtime_ns),
+        int(stat.st_ctime_ns),
+        int(stat.st_size),
+    )
     with _CACHE_LOCK:
         cached = _MODULE_CACHE.get(key)
         if cached is not None:
@@ -106,6 +113,8 @@ def _load_source_module(module_name: str, path: Path) -> ModuleType:
 
 def clear_script_module_cache() -> None:
     with _CACHE_LOCK:
+        for module in _MODULE_CACHE.values():
+            sys.modules.pop(getattr(module, "__name__", ""), None)
         _MODULE_CACHE.clear()
 
 

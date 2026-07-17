@@ -7,7 +7,7 @@ from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
-from sqlalchemy import create_engine
+from sqlalchemy import create_engine, event
 from sqlalchemy.orm import sessionmaker
 
 from webarchiver.application.crawl_plans import (
@@ -16,10 +16,12 @@ from webarchiver.application.crawl_plans import (
     due_plans,
     parse_entrypoint,
     pause_plans,
+    pause_undeclared_plans,
     register_plan,
 )
 from webarchiver.capture.budget import BudgetExhausted, charge_active_fetch, slice_budget
-from webarchiver.db.models import CrawlerScript, CrawlPlan
+from webarchiver.db.enums import ScriptStatus
+from webarchiver.db.models import CrawlerScript, CrawlPlan, GetUrl
 from webarchiver.db.session import Base
 
 
@@ -155,7 +157,7 @@ def test_register_plan_rearms_paused_or_changed_plan(db) -> None:
     assert rearmed.last_error is None
 
 
-def test_pause_plans_pauses_active_and_degraded(db) -> None:
+def test_pause_plans_preserves_degraded_repair_signal(db) -> None:
     now = datetime(2026, 7, 14, tzinfo=UTC)
     register_plan(db, route_script_id=7, entrypoint="plans.py:full", now=now)
     degraded = register_plan(
@@ -166,16 +168,40 @@ def test_pause_plans_pauses_active_and_degraded(db) -> None:
     done.status = "done"
     db.flush()
 
-    assert pause_plans(db, route_script_id=7) == 2
+    assert pause_plans(db, route_script_id=7) == 1
     statuses = {p.entrypoint: p.status for p in db.query(CrawlPlan).all()}
     assert statuses == {
         "plans.py:full": "paused",
-        "plans.py:incremental": "paused",
+        "plans.py:incremental": "degraded",
         "plans.py:sweep": "done",
     }
 
 
-def test_due_plans_selects_only_due_active_rows_in_order(db) -> None:
+def test_pause_undeclared_plans_reconciles_new_manifest(db) -> None:
+    now = datetime(2026, 7, 14, tzinfo=UTC)
+    keep = register_plan(db, route_script_id=7, entrypoint="plans.py:keep", now=now)
+    removed = register_plan(db, route_script_id=7, entrypoint="plans.py:removed", now=now)
+    removed_degraded = register_plan(
+        db,
+        route_script_id=7,
+        entrypoint="plans.py:removed_degraded",
+        interval_seconds=60,
+        now=now,
+    )
+    removed_degraded.status = "degraded"
+    db.flush()
+
+    assert pause_undeclared_plans(
+        db,
+        route_script_id=7,
+        declared_entrypoints={"plans.py:keep"},
+    ) == 2
+    assert keep.status == "active"
+    assert removed.status == "paused"
+    assert removed_degraded.status == "paused"
+
+
+def test_due_plans_selects_only_due_active_rows_in_id_order(db) -> None:
     now = datetime(2026, 7, 14, tzinfo=UTC)
     late = register_plan(db, route_script_id=1, entrypoint="plans.py:a", now=now - timedelta(hours=1))
     early = register_plan(db, route_script_id=2, entrypoint="plans.py:a", now=now - timedelta(hours=2))
@@ -187,8 +213,63 @@ def test_due_plans_selects_only_due_active_rows_in_order(db) -> None:
     db.flush()
 
     due = due_plans(db, now=now, limit=10)
-    assert [p.id for p in due] == [early.id, late.id]
-    assert [p.id for p in due_plans(db, now=now, limit=10, exclude_ids={early.id})] == [late.id]
+    assert [p.id for p in due] == [late.id, early.id]
+    assert [p.id for p in due_plans(db, now=now, limit=10, exclude_ids={late.id})] == [early.id]
+
+
+def test_due_plans_scans_past_future_low_ids_before_applying_result_limit(db) -> None:
+    now = datetime(2026, 7, 14, tzinfo=UTC)
+    future = register_plan(
+        db,
+        route_script_id=1,
+        entrypoint="plans.py:future",
+        interval_seconds=3600,
+        now=now,
+        rng=_FixedRng(0.9),
+    )
+    due = register_plan(
+        db,
+        route_script_id=2,
+        entrypoint="plans.py:due",
+        now=now - timedelta(seconds=1),
+    )
+
+    assert future.id < due.id
+    assert [row.id for row in due_plans(db, now=now, limit=1)] == [due.id]
+
+
+def test_due_plans_binds_python_due_cutoff_in_sql(db) -> None:
+    due_cutoff = datetime(2001, 2, 3, 4, 5, 6, tzinfo=UTC)
+    due = register_plan(
+        db,
+        route_script_id=1,
+        entrypoint="plans.py:due_cutoff",
+        now=due_cutoff - timedelta(seconds=1),
+    )
+    db.flush()
+    statements: list[tuple[str, object]] = []
+
+    def capture_sql(_conn, _cursor, statement, parameters, _context, _executemany) -> None:
+        statements.append((statement, parameters))
+
+    bind = db.get_bind()
+    event.listen(bind, "before_cursor_execute", capture_sql)
+    try:
+        selected = due_plans(db, now=due_cutoff, limit=1)
+    finally:
+        event.remove(bind, "before_cursor_execute", capture_sql)
+
+    assert [row.id for row in selected] == [due.id]
+    scans = [
+        (statement, parameters)
+        for statement, parameters in statements
+        if "ORDER BY crawl_plans.id ASC" in statement
+        and "crawl_plans.next_run_at <=" in statement
+    ]
+    assert len(scans) == 1
+    statement, parameters = scans[0]
+    assert "CURRENT_TIMESTAMP" not in statement.upper()
+    assert "2001-02-03 04:05:06" in repr(parameters)
 
 
 # --- PlanRunner ------------------------------------------------------------------
@@ -199,7 +280,11 @@ def _plan_package(tmp_path: Path, db, body: str) -> tuple[int, Path]:
     package_dir.mkdir(parents=True)
     plan_path = package_dir / "plans.py"
     plan_path.write_text(body, encoding="utf-8")
-    script = CrawlerScript(script_path=str(plan_path))
+    script = CrawlerScript(
+        script_path=str(plan_path),
+        status=ScriptStatus.ACTIVE,
+        is_active=True,
+    )
     db.add(script)
     db.flush()
     return int(script.id), package_dir
@@ -240,6 +325,201 @@ def test_plan_runner_completes_one_shot_plan(tmp_path, db) -> None:
     assert refreshed.status == "done"
     assert refreshed.last_run_at is not None
     assert refreshed.consecutive_failures == 0
+
+
+def test_plan_runner_require_due_skips_a_rearmed_future_plan(tmp_path, db) -> None:
+    _script_id, package_dir = _plan_package(
+        tmp_path,
+        db,
+        "def full(ctx):\n"
+        "    pass\n",
+    )
+    plan = register_plan(
+        db,
+        route_script_id=7,
+        entrypoint="plans.py:full",
+        now=datetime.now(UTC) - timedelta(seconds=1),
+    )
+    plan.next_run_at = datetime.now(UTC) + timedelta(hours=1)
+    db.commit()
+
+    runner = _runner(tmp_path, package_dir)
+    outcome = runner.run_plan_id(db, plan.id, require_due=True)
+
+    assert outcome.status == "cancelled"
+    assert "no longer due" in (outcome.error or "")
+    refreshed = db.get(CrawlPlan, plan.id)
+    assert refreshed.status == "active"
+    assert refreshed.last_run_at is None
+
+    # Explicit plan-id execution is an operator action, not a scheduler poll;
+    # it intentionally ignores next_run_at unless the caller opts into the
+    # due requirement.
+    manual = runner.run_plan_id(db, plan.id)
+    assert manual.status == "completed"
+    assert db.get(CrawlPlan, plan.id).status == "done"
+
+
+def test_plan_runner_treats_publication_selection_timeout_as_cancellation(
+    tmp_path,
+    db,
+    monkeypatch,
+) -> None:
+    from contextlib import contextmanager
+
+    from webarchiver.application import plan_process
+
+    _script_id, package_dir = _plan_package(
+        tmp_path,
+        db,
+        "def full(ctx):\n    raise AssertionError('must not run')\n",
+    )
+    plan = register_plan(
+        db,
+        route_script_id=7,
+        entrypoint="plans.py:full",
+        interval_seconds=None,
+        now=datetime.now(UTC),
+    )
+    db.commit()
+
+    @contextmanager
+    def blocked_selection(*_args, **_kwargs):
+        raise plan_process.PackagePublicationTimeout("publication still active")
+        yield  # pragma: no cover
+
+    monkeypatch.setattr(plan_process, "package_route_read_guard", blocked_selection)
+
+    outcome = _runner(tmp_path, package_dir).run_plan_id(db, plan.id)
+
+    assert outcome.status == "cancelled"
+    assert "publication still active" in (outcome.error or "")
+    refreshed = db.get(CrawlPlan, plan.id)
+    assert refreshed.status == "active"
+    assert refreshed.consecutive_failures == 0
+    assert refreshed.last_run_at is None
+
+
+def test_plan_runner_discards_settlement_after_plan_is_paused(tmp_path, db) -> None:
+    """A freeze/pause that wins before settlement must beat an old frame.
+
+    The script frame has already run here, but the simulated governance update
+    changes the row before PlanRunner's compare-and-swap.  The old one-shot
+    frame must not turn the paused row into ``done``.
+    """
+
+    _script_id, package_dir = _plan_package(tmp_path, db, "def full(ctx):\n    pass\n")
+    plan = register_plan(
+        db,
+        route_script_id=7,
+        entrypoint="plans.py:full",
+        now=datetime.now(UTC) - timedelta(seconds=1),
+    )
+    original_next_run_at = plan.next_run_at
+    db.commit()
+
+    class _PauseBeforeSettlementRunner(PlanRunner):
+        def _settle(self, db, snapshot, *, continued, budget, commit=True):
+            db.query(CrawlPlan).filter(CrawlPlan.id == snapshot.plan_id).update(
+                {"status": "paused"}, synchronize_session=False
+            )
+            # A real package freeze commits from its own transaction.  Commit
+            # here as well so the CAS sees a durable governance change rather
+            # than rolling the simulated pause back with the old frame.
+            db.commit()
+            return super()._settle(
+                db,
+                snapshot,
+                continued=continued,
+                budget=budget,
+                commit=commit,
+            )
+
+    base = _runner(tmp_path, package_dir)
+    runner = _PauseBeforeSettlementRunner(
+        settings_provider=base._settings,
+        load_script_module_fn=base._load_script_module,
+        package_dir_for=base._package_dir_for,
+        script_root_provider=base._script_root,
+        rng=base._rng,
+    )
+
+    outcome = runner.run_plan_id(db, plan.id)
+
+    assert outcome.status == "cancelled"
+    assert "changed" in (outcome.error or "")
+    refreshed = db.get(CrawlPlan, plan.id)
+    assert refreshed.status == "paused"
+    assert refreshed.next_run_at.replace(tzinfo=None) == original_next_run_at.replace(tzinfo=None)
+    assert refreshed.last_run_at is None
+
+
+def test_plan_runner_discards_failure_after_plan_is_paused(tmp_path, db) -> None:
+    _script_id, package_dir = _plan_package(
+        tmp_path,
+        db,
+        "def incremental(ctx):\n    raise RuntimeError('old package failed')\n",
+    )
+    plan = register_plan(
+        db,
+        route_script_id=7,
+        entrypoint="plans.py:incremental",
+        interval_seconds=60,
+        now=datetime.now(UTC) - timedelta(hours=1),
+        rng=_FixedRng(0.0),
+    )
+    db.commit()
+
+    class _PauseBeforeFailureSettlementRunner(PlanRunner):
+        def _settle_failure(self, db, snapshot, exc, settings, *, budget=None):
+            db.query(CrawlPlan).filter(CrawlPlan.id == snapshot.plan_id).update(
+                {"status": "paused"}, synchronize_session=False
+            )
+            db.commit()
+            return super()._settle_failure(
+                db,
+                snapshot,
+                exc,
+                settings,
+                budget=budget,
+            )
+
+    base = _runner(tmp_path, package_dir)
+    runner = _PauseBeforeFailureSettlementRunner(
+        settings_provider=base._settings,
+        load_script_module_fn=base._load_script_module,
+        package_dir_for=base._package_dir_for,
+        script_root_provider=base._script_root,
+        rng=base._rng,
+    )
+
+    outcome = runner.run_plan_id(db, plan.id)
+
+    assert outcome.status == "cancelled"
+    refreshed = db.get(CrawlPlan, plan.id)
+    assert refreshed.status == "paused"
+    assert refreshed.consecutive_failures == 0
+    assert refreshed.last_error is None
+
+
+def test_plan_runner_rejects_async_entrypoint(tmp_path, db) -> None:
+    _script_id, package_dir = _plan_package(
+        tmp_path,
+        db,
+        "async def full(ctx):\n    return None\n",
+    )
+    plan = register_plan(
+        db,
+        route_script_id=7,
+        entrypoint="plans.py:full",
+        now=datetime.now(UTC) - timedelta(seconds=1),
+    )
+    db.commit()
+
+    outcome = _runner(tmp_path, package_dir).run_plan_id(db, plan.id)
+
+    assert outcome.status == "failed"
+    assert "synchronous" in (outcome.error or "")
 
 
 def test_plan_runner_reschedules_periodic_plan(tmp_path, db) -> None:
@@ -287,6 +567,69 @@ def test_plan_runner_budget_exhausted_continues_next_tick(tmp_path, db) -> None:
     assert due_plans(db, limit=1)[0].id == plan.id
 
 
+def test_budget_continuation_preserves_failure_streak_and_fetch_count(tmp_path, db) -> None:
+    _script_id, package_dir = _plan_package(
+        tmp_path,
+        db,
+        "from webarchiver.capture.budget import charge_active_fetch\n"
+        "def incremental(ctx):\n"
+        "    for _ in range(10):\n"
+        "        charge_active_fetch()\n",
+    )
+    plan = register_plan(
+        db,
+        route_script_id=7,
+        entrypoint="plans.py:incremental",
+        interval_seconds=86400,
+        now=datetime.now(UTC) - timedelta(days=2),
+        rng=_FixedRng(0.0),
+    )
+    plan.consecutive_failures = 2
+    plan.last_error = "previous failure"
+    db.commit()
+
+    outcome = _runner(tmp_path, package_dir, plan_max_fetches=3).run_plan_id(db, plan.id)
+
+    assert outcome.status == "continued"
+    assert outcome.fetches == 3
+    refreshed = db.get(CrawlPlan, plan.id)
+    assert refreshed.consecutive_failures == 2
+    assert refreshed.last_error == "previous failure"
+
+
+def test_plan_runner_rate_limit_defers_without_counting_a_failure(tmp_path, db) -> None:
+    _script_id, package_dir = _plan_package(
+        tmp_path,
+        db,
+        "from webarchiver.capture.politeness import RateLimitDeferred\n"
+        "from webarchiver.script_runtime.contracts import RateLimitDecision\n"
+        "def incremental(ctx):\n"
+        "    raise RateLimitDeferred(RateLimitDecision(7, False, False, 4.5), 1)\n",
+    )
+    plan = register_plan(
+        db,
+        route_script_id=7,
+        entrypoint="plans.py:incremental",
+        interval_seconds=86400,
+        now=datetime.now(UTC) - timedelta(days=2),
+        rng=_FixedRng(0.0),
+    )
+    plan.consecutive_failures = 2
+    plan.last_error = "previous failure"
+    db.commit()
+
+    outcome = _runner(tmp_path, package_dir).run_plan_id(db, plan.id)
+
+    assert outcome.status == "rate_limited"
+    assert "1 started transport attempt" in (outcome.error or "")
+    refreshed = db.get(CrawlPlan, plan.id)
+    assert refreshed.status == "active"
+    assert refreshed.consecutive_failures == 2
+    assert refreshed.last_error == "previous failure"
+    assert (refreshed.next_run_at - refreshed.last_run_at).total_seconds() == pytest.approx(4.5)
+    assert due_plans(db, limit=1) == []
+
+
 def test_plan_runner_failure_counts_toward_degraded(tmp_path, db) -> None:
     _script_id, package_dir = _plan_package(
         tmp_path,
@@ -332,6 +675,95 @@ def test_plan_runner_success_resets_failure_streak(tmp_path, db) -> None:
     refreshed = db.get(CrawlPlan, plan.id)
     assert refreshed.consecutive_failures == 0
     assert refreshed.last_error is None
+
+
+def test_plan_runner_rejects_paused_plan_without_force(tmp_path, db) -> None:
+    _script_id, package_dir = _plan_package(tmp_path, db, "def incremental(ctx):\n    pass\n")
+    plan = register_plan(
+        db,
+        route_script_id=7,
+        entrypoint="plans.py:incremental",
+        interval_seconds=60,
+        now=datetime.now(UTC),
+    )
+    plan.status = "paused"
+    db.commit()
+
+    runner = _runner(tmp_path, package_dir)
+    with pytest.raises(ValueError, match="force=True"):
+        runner.run_plan_id(db, plan.id)
+
+    original_next_run_at = plan.next_run_at
+    outcome = runner.run_plan_id(db, plan.id, force=True)
+    assert outcome.status == "diagnostic_succeeded"
+    refreshed = db.get(CrawlPlan, plan.id)
+    assert refreshed.status == "paused"
+    assert refreshed.next_run_at.replace(tzinfo=None) == original_next_run_at.replace(tzinfo=None)
+
+
+def test_plan_runner_force_failure_preserves_degraded_plan_state(tmp_path, db) -> None:
+    _script_id, package_dir = _plan_package(
+        tmp_path,
+        db,
+        "def incremental(ctx):\n    raise RuntimeError('diagnostic failure')\n",
+    )
+    plan = register_plan(
+        db,
+        route_script_id=7,
+        entrypoint="plans.py:incremental",
+        interval_seconds=60,
+        now=datetime.now(UTC),
+        rng=_FixedRng(0.0),
+    )
+    plan.status = "degraded"
+    plan.consecutive_failures = 7
+    plan.last_error = "production failure evidence"
+    original_next_run_at = plan.next_run_at
+    db.commit()
+
+    outcome = _runner(tmp_path, package_dir).run_plan_id(db, plan.id, force=True)
+
+    assert outcome.status == "diagnostic_failed"
+    assert "diagnostic failure" in (outcome.error or "")
+    refreshed = db.get(CrawlPlan, plan.id)
+    assert refreshed.status == "degraded"
+    assert refreshed.consecutive_failures == 7
+    assert refreshed.last_error == "production failure evidence"
+    assert refreshed.next_run_at.replace(tzinfo=None) == original_next_run_at.replace(tzinfo=None)
+
+
+def test_plan_runner_force_budget_exhaustion_preserves_paused_schedule(tmp_path, db) -> None:
+    _script_id, package_dir = _plan_package(
+        tmp_path,
+        db,
+        "from webarchiver.capture.budget import charge_active_fetch\n"
+        "def incremental(ctx):\n"
+        "    charge_active_fetch()\n"
+        "    charge_active_fetch()\n",
+    )
+    plan = register_plan(
+        db,
+        route_script_id=7,
+        entrypoint="plans.py:incremental",
+        interval_seconds=60,
+        now=datetime.now(UTC),
+        rng=_FixedRng(0.0),
+    )
+    plan.status = "paused"
+    original_next_run_at = plan.next_run_at
+    db.commit()
+
+    outcome = _runner(tmp_path, package_dir, plan_max_fetches=1).run_plan_id(
+        db,
+        plan.id,
+        force=True,
+    )
+
+    assert outcome.status == "diagnostic_budget_exhausted"
+    assert outcome.fetches == 1
+    refreshed = db.get(CrawlPlan, plan.id)
+    assert refreshed.status == "paused"
+    assert refreshed.next_run_at.replace(tzinfo=None) == original_next_run_at.replace(tzinfo=None)
 
 
 def test_plan_runner_unregistered_script_fails_closed(tmp_path, db) -> None:
@@ -389,3 +821,45 @@ def test_plan_runner_binds_runtime_for_script_api(tmp_path, db) -> None:
     module = load_script_module(str(package_dir / "plans.py"))
     assert module.SEEN["script_id"] == _script_id
     assert module.SEEN["ctx_script_id"] == _script_id
+
+
+def test_plan_runner_gateway_fetch_does_not_enter_url_frontier(tmp_path, db, monkeypatch) -> None:
+    from webarchiver.capture.base import CaptureResult
+    from webarchiver.script_runtime import gateway as gateway_module
+
+    monkeypatch.setattr(
+        gateway_module,
+        "request_url",
+        lambda url, **kwargs: CaptureResult(
+            request_url=url,
+            final_url=url,
+            status_code=200,
+            content_type="text/plain; charset=utf-8",
+            raw_bytes=b"active payload",
+        ),
+    )
+    _script_id, package_dir = _plan_package(
+        tmp_path,
+        db,
+        "from webarchiver.script_api import fetch_http\n"
+        "SEEN = []\n"
+        "def full(ctx):\n"
+        "    SEEN.append(fetch_http('https://example.com/active').content)\n",
+    )
+    plan = register_plan(
+        db,
+        route_script_id=7,
+        entrypoint="plans.py:full",
+        now=datetime.now(UTC) - timedelta(seconds=1),
+    )
+    db.commit()
+
+    outcome = _runner(tmp_path, package_dir).run_next_due(db)
+
+    assert outcome is not None and outcome.status == "completed"
+    assert db.get(CrawlPlan, plan.id).status == "done"
+    assert db.query(GetUrl).count() == 0
+    from webarchiver.script_runtime.loader import load_script_module
+
+    module = load_script_module(str(package_dir / "plans.py"))
+    assert module.SEEN == [b"active payload"]

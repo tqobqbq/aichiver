@@ -19,6 +19,12 @@ def test_surt_canonical_key_uses_archive_lookup_rules_without_overwriting_fronti
     )
 
 
+def test_canonical_frontier_key_preserves_ipv6_brackets() -> None:
+    assert canonical_frontier_key("https://[2001:4860:4860::8888]:8443/path") == (
+        "https://[2001:4860:4860::8888]:8443/path"
+    )
+
+
 def test_mercator_host_locality_key_groups_by_normalized_host_with_full_url_suffix() -> None:
     first = mercator_host_locality_key("https://Example.com/thread/1?utm_source=newsletter", prefix_bits=64)
     second = mercator_host_locality_key("https://example.com/thread/2#comments", prefix_bits=64)

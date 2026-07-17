@@ -1,5 +1,5 @@
 from webarchiver.site_ai.template_tree import assert_extract, induce, render
-from webarchiver.site_ai.template_tree.codec import to_codec_html
+from webarchiver.site_ai.template_tree.codec import from_codec_html, to_codec_html
 from webarchiver.site_ai.template_tree.model import Hole, Template
 from webarchiver.site_ai.template_tree.residual import (
     ResidualMask,
@@ -109,6 +109,216 @@ def test_assert_extract_emits_residual_without_render_diff(monkeypatch):
 
     assert result.status == "ok"
     assert apply_residual(render(t, result.extracted), result.residual) == page
+
+
+def test_assert_extract_captures_page_suffix_after_the_last_template_anchor():
+    template = Template(parts=["<main>stable</main>"])
+    suffix = "<!-- end marker -->\n<script>survey.bootstrap()</script>"
+    page = render(template, {}) + suffix
+
+    result = assert_extract(template, page)
+    rendered = render(template, result.extracted)
+
+    assert result.status == "ok"
+    assert result.residual[-1] == (len(rendered), len(rendered), suffix)
+    assert result.residual_breakdown["unexplained_bytes"] == len(suffix)
+    assert apply_residual(rendered, result.residual) == page
+
+
+def test_adjacent_absent_optionals_preserve_unmatched_text_once():
+    first = Hole(
+        field="first",
+        kind="opt",
+        body=Template(parts=['<aside class="first">First</aside>']),
+    )
+    second = Hole(
+        field="second",
+        kind="opt",
+        body=Template(parts=['<aside class="second">Second</aside>']),
+    )
+    template = Template(parts=["<main>", first, second, "<footer>Stable</footer></main>"])
+    unseen = "previously unseen bare text"
+    page = f"<main>{unseen}<footer>Stable</footer></main>"
+
+    result = assert_extract(template, page)
+    rendered = render(template, result.extracted)
+
+    assert result.status == "drift"
+    assert result.extracted == {"first": None, "second": None}
+    assert [(item.kind, item.reason) for item in result.drift] == [
+        ("anchor", "unexpected_content_before_next_anchor"),
+    ]
+    assert result.residual == [(len("<main>"), len("<main>"), unseen)]
+    assert sum(op[2].count(unseen) for op in result.residual) == 1
+    assert residual_round_trip_equal(rendered, page, result.residual, result.masks)
+
+
+def test_beachaudio_0238_style_absent_optionals_preserve_description_text():
+    paragraph = Hole(
+        field="description_paragraph",
+        kind="opt",
+        body=Template(parts=["<p>", Hole(field="description"), "</p>"]),
+    )
+    singleton = Hole(
+        field="singleton_features",
+        kind="opt",
+        body=Template(parts=["<LI>AntiShake Technology<LI>10.1 Megapixel CCD"]),
+    )
+    prefix = (
+        '<H3><a name="Description">Description</a></H3>'
+        '<div id=layerGeneral><!-- layerDesc --><div id="unknownDesc"><!-- unknowDesc -->'
+    )
+    suffix = (
+        '<!-- unknownDesc --></div><!-- layerDesc --></div>'
+        '<div id="layerGeneral"><!-- layerFea -->'
+        '<H3><a name="Features">Features</a></H3></div>'
+    )
+    template = Template(parts=[prefix, paragraph, singleton, suffix])
+    description = (
+        "\n14.1 megapixel digital camera ultra compact 28mm lens and 8x optical zoom "
+        "bring your images closer without losing picture quality\n"
+    )
+    page = f"{prefix}{description}{suffix}"
+
+    result = assert_extract(template, page)
+    rendered = render(template, result.extracted)
+
+    assert result.status == "drift"
+    assert result.extracted == {
+        "description_paragraph": None,
+        "singleton_features": None,
+    }
+    assert len(result.residual) == 1
+    assert result.residual[0][2] == description
+    assert residual_round_trip_equal(rendered, page, result.residual, result.masks)
+
+
+def test_drift_missing_literal_is_deleted_while_unknown_structure_is_preserved():
+    template = Template(parts=[
+        "<main><header>stable</header>",
+        "<aside>frozen singleton</aside>",
+        "<footer>stable</footer></main>",
+    ])
+    page = "<main><header>stable</header><section>new arm</section><footer>stable</footer></main>"
+
+    result = assert_extract(template, page)
+    rendered = render(template, result.extracted)
+
+    assert result.status == "drift"
+    assert [(item.kind, item.reason) for item in result.drift] == [("anchor", "anchor_missing")]
+    assert result.extracted == {}
+    assert any(start < end and original == "" for start, end, original in result.residual)
+    assert residual_round_trip_equal(rendered, page, result.residual, result.masks)
+
+
+def test_drift_missing_dynamic_anchor_deletes_its_rendered_run():
+    template = Template(parts=[
+        "<main><i>stable</i>",
+        '<a href="',
+        Hole(field="url"),
+        '">Link</a>',
+        "<footer>stable</footer></main>",
+    ])
+    page = '<main><i>stable</i><button data-url="/new">Link</button><footer>stable</footer></main>'
+
+    result = assert_extract(template, page)
+    rendered = render(template, result.extracted)
+
+    assert result.status == "drift"
+    assert any(item.reason == "anchor_missing" for item in result.drift)
+    assert residual_round_trip_equal(rendered, page, result.residual, result.masks)
+
+
+def test_repeated_field_spelling_uses_one_render_value_and_local_residual():
+    template = Template(parts=[
+        '<main><a title="',
+        Hole(field="title"),
+        '">',
+        Hole(field="title"),
+        "</a><footer>stable</footer></main>",
+    ])
+    page = '<main><a title="Complete product title">Complete...</a><footer>stable</footer></main>'
+
+    result = assert_extract(template, page)
+    rendered = render(template, result.extracted)
+
+    assert result.status == "drift"
+    assert [(item.kind, item.reason) for item in result.drift] == [
+        ("equal", "repeated_field_values_differ"),
+    ]
+    assert result.extracted == {"title": "Complete product title"}
+    assert rendered == (
+        '<main><a title="Complete product title">Complete product title</a>'
+        "<footer>stable</footer></main>"
+    )
+    assert residual_round_trip_equal(rendered, page, result.residual, result.masks)
+
+
+def test_drift_optional_resync_preserves_tail_before_the_next_anchor():
+    selected_a = Hole(
+        field="selected_a",
+        kind="opt",
+        body=Template(parts=[" selected"]),
+    )
+    selected_c = Hole(
+        field="selected_c",
+        kind="opt",
+        body=Template(parts=[" selected"]),
+    )
+    template = Template(parts=[
+        '<select><option value="a"',
+        selected_a,
+        '>A</option><option value="b">B</option><option value="c"',
+        selected_c,
+        ">C</option></select>",
+    ])
+    page = (
+        '<select><option value="a">A</option>'
+        '<option value="b" selected>B</option>'
+        '<option value="c">C</option></select>'
+    )
+
+    result = assert_extract(template, page)
+    rendered = render(template, result.extracted)
+
+    assert result.status == "drift"
+    assert result.extracted == {"selected_a": None, "selected_c": {}}
+    assert residual_round_trip_equal(rendered, page, result.residual, result.masks)
+
+
+def test_zero_match_iterator_preserves_the_unrecognized_local_block():
+    item = Template(parts=['<li class="known">', Hole(field="value"), "</li>"])
+    template = Template(parts=[
+        "<main><ul>",
+        Hole(field="items", kind="iter", item=item, count=(0, 0, 3)),
+        "</ul><footer>stable</footer></main>",
+    ])
+    page = '<main><ul><li class="new">X</li></ul><footer>stable</footer></main>'
+
+    result = assert_extract(template, page)
+    rendered = render(template, result.extracted)
+
+    assert result.status == "ok"
+    assert result.extracted == {"items": []}
+    assert residual_round_trip_equal(rendered, page, result.residual, result.masks)
+
+
+def test_terminal_codec_newline_does_not_charge_the_stable_suffix_as_residual():
+    suffix = "</article></main><footer>WebArchiver Evaluation</footer></body></html>"
+    codec = to_codec_html(Template(parts=["<main><article>", Hole(field="title"), suffix])) + "\n"
+    template = from_codec_html(codec)
+    page = f"<main><article>Stable anchors{suffix}"
+
+    result = assert_extract(template, page)
+    rendered = render(template, result.extracted)
+
+    assert template.parts[-1] == suffix + "\n"  # maximal literal remains intact
+    assert result.status == "ok"
+    assert result.residual == [(len(rendered) - 1, len(rendered), "")]
+    assert result.residual_breakdown["unexplained_bytes"] == 0
+    assert result.residual_breakdown["unexplained_replaced_bytes"] == 1
+    assert result.quality["has_unexplained_residual"] is True
+    assert apply_residual(rendered, result.residual) == page
 
 
 def test_residual_algebra_rejects_overlapping_or_out_of_range_spans():

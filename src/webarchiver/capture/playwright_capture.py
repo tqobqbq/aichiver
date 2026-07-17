@@ -17,6 +17,7 @@ def capture_with_playwright(
     storage_state: dict | None = None,
     proxy: str | None = None,
     user_agent: str | None = None,
+    fallback_to_requests: bool = True,
 ) -> CaptureResult:
     """Render ``url`` in headless Chromium.
 
@@ -30,6 +31,8 @@ def capture_with_playwright(
     try:
         from playwright.sync_api import sync_playwright
     except Exception as exc:
+        if not fallback_to_requests:
+            raise RuntimeError("Playwright is unavailable") from exc
         result = fetch_url(url, proxy=proxy, user_agent=user_agent)
         result.metadata.update(
             {
@@ -109,11 +112,16 @@ def capture_with_playwright(
                 response_body = None
         captured_state = _safe_storage_state(context)
         browser.close()
+    returned_content_type = (
+        _rendered_html_content_type(content_type)
+        if is_html and response_body is None
+        else content_type
+    )
     return CaptureResult(
         request_url=url,
         final_url=final_url,
         status_code=status_code,
-        content_type=content_type,
+        content_type=returned_content_type,
         html=rendered if is_html else None,
         raw_bytes=response_body if response_body is not None else rendered.encode("utf-8"),
         text_content=rendered if is_html else None,
@@ -126,6 +134,13 @@ def capture_with_playwright(
             "storage_state": captured_state,
         },
     )
+
+
+def _rendered_html_content_type(response_content_type: str | None) -> str:
+    """Describe the UTF-8 DOM bytes returned by ``page.content()`` accurately."""
+
+    media_type = str(response_content_type or "text/html").split(";", 1)[0].strip().lower()
+    return f"{media_type or 'text/html'}; charset=utf-8"
 
 
 def _safe_storage_state(context) -> dict:

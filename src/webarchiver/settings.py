@@ -49,8 +49,16 @@ class Settings(BaseSettings):
     frontier_model_path: str = "data/frontier-model.waft"
     frontier_model_save_every_updates: int = Field(default=200, gt=0)
     crawl_workers: int = Field(default=4, gt=0)
-    crawl_apex_min_interval_seconds: float = Field(default=2.0, ge=0)
-    crawl_apex_interval_jitter_seconds: float = Field(default=1.0, ge=0)
+    # Process-local fixed-window cost admission, encoded as JSON in environment
+    # configuration as [[duration_seconds, capacity], ...]. A document costs 10
+    # units and a known non-document costs 1. Fixed windows allow bursts and
+    # make no cross-process persistence guarantee.
+    crawl_apex_rate_limit_windows: tuple[tuple[float, int], ...] = (
+        (30.0, 30),
+        (3600.0, 500),
+        (86400.0, 1500),
+    )
+    crawl_apex_rate_limit_lru_entries: int = Field(default=100_000, gt=0)
     sweep_min_round_interval_seconds: float = Field(default=60.0, ge=0)
     # Active crawl plans: per-invocation slice budgets and failure handling.
     plan_max_fetches: int = Field(default=200, gt=0)
@@ -58,11 +66,24 @@ class Settings(BaseSettings):
     plan_failure_retry_seconds: float = Field(default=3600.0, gt=0)
     plan_degraded_after: int = Field(default=5, gt=0)
     plan_workers: int = Field(default=1, ge=0)
+    # A plan slice runs in a killable subprocess on production scheduler
+    # paths.  The bounds are platform policy; per-run/manifest overrides are
+    # accepted only inside them.
+    plan_process_isolation: bool = True
+    plan_process_timeout_seconds: float = Field(default=900.0, gt=0)
+    plan_process_timeout_min_seconds: float = Field(default=1.0, gt=0)
+    plan_process_timeout_max_seconds: float = Field(default=86400.0, gt=0)
+    plan_process_no_progress_timeout_seconds: float | None = Field(default=120.0, gt=0)
+    plan_process_no_progress_min_seconds: float = Field(default=1.0, gt=0)
+    plan_process_no_progress_max_seconds: float = Field(default=86400.0, gt=0)
+    plan_process_terminate_grace_seconds: float = Field(default=2.0, ge=0)
     # 10^5–10^6 registered packages live on disk; only the hot working set of
     # loaded script modules may stay in memory.
     script_module_cache_entries: int = Field(default=4096, gt=0)
     default_request_timeout_seconds: float = 20.0
     default_playwright_timeout_seconds: float = 30.0
+    # Compatibility setting retained for existing deployments. Apex -> package
+    # routing is now intentionally uncached so committed changes are immediate.
     route_cache_ttl_seconds: float = 5.0
     script_url_buffer_max_rows: int = Field(default=256, gt=0)
     script_url_buffer_max_bytes: int = Field(default=1024 * 1024, gt=0)
@@ -94,6 +115,19 @@ class Settings(BaseSettings):
     def _validate_trial_db_role_isolation(self) -> "Settings":
         if self.enable_trial_db_role_isolation and not (self.trial_database_url or "").strip():
             raise ValueError("trial_database_url is required when enable_trial_db_role_isolation is true")
+        return self
+
+    @model_validator(mode="after")
+    def _validate_plan_process_limits(self) -> "Settings":
+        if self.plan_process_timeout_max_seconds < self.plan_process_timeout_min_seconds:
+            raise ValueError("plan_process_timeout_max_seconds must be >= min")
+        if not self.plan_process_timeout_min_seconds <= self.plan_process_timeout_seconds <= self.plan_process_timeout_max_seconds:
+            raise ValueError("plan_process_timeout_seconds must be within configured bounds")
+        if self.plan_process_no_progress_max_seconds < self.plan_process_no_progress_min_seconds:
+            raise ValueError("plan_process_no_progress_max_seconds must be >= min")
+        if self.plan_process_no_progress_timeout_seconds is not None:
+            if not self.plan_process_no_progress_min_seconds <= self.plan_process_no_progress_timeout_seconds <= self.plan_process_no_progress_max_seconds:
+                raise ValueError("plan_process_no_progress_timeout_seconds must be within configured bounds")
         return self
 
 

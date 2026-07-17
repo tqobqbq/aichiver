@@ -55,7 +55,7 @@ GET 与 POST 在 schema 层面彻底分离。此后写路径缓冲、进程内�
 | D4 | POST 一次性执行(fire-once),永不排队、永不框架级自动重试 | 消除"结果未知需人工裁决"的前提;retry-safe 校验、pending_human、人工兜底链路整体删除。注意:端点级不保证只调一次(见 §5) |
 | D5 | POST 身份 = 端点级;请求体只记录在 post_capture 上 | `post_urls` 不含 request_body_id;同一端点多次不同体的调用是多条 post_captures |
 | D6 | 删除 scorer 版本机制 | 权重/阈值回归代码常量;顺带消灭"缓存点②" |
-| D7 | 并发 = 单进程 + 线程池;同一 apex 同时最多一个在飞请求 + per-apex 最小间隔 | I/O 主导 + C 扩展释放 GIL,可用 2~4 核等效算力;apex 串行解 ApexSessionState 竞态,礼貌限速由独立的 `next_allowed_at` 承担(串行 ≠ 限速);不换语言、不上 asyncio |
+| D7 | 并发 = 单进程 + 线程池；实施时改为 per-apex fixed-window LRU | I/O 主导 + C 扩展释放 GIL；不换语言、不上 asyncio。当前不承诺同 apex 单在飞或完成后最小间隔 |
 | D8 | 编码本改为启动全量装入的进程内双 dict,write-through | 每 URL 消除 2~3 次 SELECT;追加式无需 TTL;需 trial-schema 分桶 + 线程锁 |
 | D9 | 完成回写(last_attempted_at 等)内存攒批异步刷库 | state 删除后它是纯事实记录,不再承担互斥,缓冲安全 |
 | D10 | 不引入 Redis / cachetools;缓存工具 = 手写轻量模块 | 正确性在 Postgres,读缓存容忍每进程陈旧;仿 plan.py 模式(锁+LRU/TTL+info/clear),零新依赖 |
@@ -88,7 +88,11 @@ GET 与 POST 在 schema 层面彻底分离。此后写路径缓冲、进程内�
 
 ## 4. 调度:轮转游标扫描(sweep)
 
-程序内存维护待抓队列。位置状态分两层,**语义不同,不可混用**:
+程序内存维护一个锁保护的 FIFO `deque`。调度分两阶段：第一阶段按固定 round-tail/id 从
+`get_urls` 分批补入队列；主线二 fast-feedback lane 在普通补批前优先出队，语义等价于对该 FIFO
+前插。第二阶段从队首派发，实际 routed script 在 transport 前做权威限速判断；若返回
+`RateLimitDeferred`，该 URL 不写 `last_attempted_at`，而是原子回到同一 FIFO 队尾。位置状态分两层,
+**语义不同,不可混用**:
 
 - 内存 `scan_id` —— 补充批的扫描前沿,领先推进,不持久化;
 - 持久化 `cursor` —— **连续完成水位**:仅当某 id 之前所有已选取项的结果都已刷库时才推进,
@@ -111,7 +115,9 @@ ORDER BY id ASC LIMIT :N
   真正重跑的只有"已执行但完成标记未刷库"的项(上限 = 攒批缓冲窗口)和未执行项。
   这才是"至少一次、重复有界"的成立方式;
 - 失败即完成:失败同样写 `last_attempted_at`(+error kind),本轮不重试,下轮自然再试。
-  不做进程内重试队列;可选提供离线重试命令(按 error kind/时间窗清 last_attempted_at)。
+  普通失败不做进程内重试；限速拒绝不是 URL outcome，只在第二阶段 FIFO 内回尾。
+  coordinator 以本圈 attempted-id 集合保证同一 URL 每圈最多派发一次；等待所有异步 worker
+  结果归类后，只有完整一圈全部是限速拒绝才等最早 `retry_after`。任一非限速结果都会开启下一圈。
 
 **轮次切换必须有屏障**。`scan_id` 扫到表尾时不能立即开新轮——此刻队列里还有旧轮排队项、
 在飞请求和未刷库结果;若直接翻转 `sweep_started_at`,在飞项完成后的时间戳会大于新轮起点,
@@ -127,7 +133,7 @@ ORDER BY id ASC LIMIT :N
    可能本轮漏掉一条刚提交的小 id 行——**下一轮必然扫到**,危害仅为"晚一轮"。
 
 **旋钮**(实施时给默认值即可):轮次最短间隔(一轮快于阈值则 sleep)、批大小/低水位、
-回写攒批的条数与时间上限、per-apex 最小间隔(§6)。
+回写攒批的条数与时间上限、per-apex fixed-window defaults(§6)。
 
 **准入**:g2 的概率准入继续在发现时用 topic_score 过滤入口;选取端不再排序。
 现 `RuntimeFrontierQueue` 的角色被新队列取代(改造或替换均可)。
@@ -153,11 +159,10 @@ ORDER BY id ASC LIMIT :N
   干重活时释放 GIL 真并行。单进程可吃 2~4 核等效算力,瓶颈预期先到礼貌性限速。
 - 结构:内存队列(线程锁保护)→ 线程池 worker 各持独立 Session(sessionmaker 线程安全)
   → 完成结果进回写缓冲,由专职 flusher(或补批时顺带)批量 UPDATE。
-- **同一 apex 串行 + 最小间隔,二者缺一不可**:出队时保证每 apex 至多一个在飞请求,
-  解决 `ApexSessionState`(tier_floor/UA/cookies,读-改-写)的线程竞态;
-  但**串行 ≠ 限速**——并发度 1 仍可能每秒打几十个请求。礼貌限速由调度器内存中的
-  per-apex `next_allowed_at`(完成时间 + 最小间隔,可加抖动)承担;apex 到期前
-  其队列项不出队。当前代码没有任何礼貌层(g2 时已删),这是**重建**而非保留。
+- **当前实施修正**:不再保证同 apex 单在飞或完成后最小间隔。policy 取决于实际 routed script：类变量可
+  完整替换默认 windows、用 `()` 禁用，也可 override reserve 函数直接允许，因此 coordinator 不做全局
+  policy peek。transport 前的脚本 reserve 是唯一权威结果；达到额度的项回 FIFO 队尾，一整圈 worker
+  结果全部拒绝才等最早 retry。淘汰/重启会重置额度,没有跨进程保证。
 - 不做:asyncio 化(全链路同步,改造代价大)、换语言(瓶颈不在解释器,生态在 Python)。
 - 扩展路径(现在不做):CPU 真打满后按 `hash(apex) % N` 分片起多进程,分片间零共享、
   零协调,限速边界与分片边界天然重合。**不需要跨进程共享队列池**(进程地址空间隔离;
@@ -229,7 +234,7 @@ ORDER BY id ASC LIMIT :N
 4. **删 state/claim,落轮转扫描调度**(meta 表 + 水位 cursor 与完成攒批同事务
    + 轮次切换屏障 + sweep 查询 + 队列改造 + 失败即完成语义)。
 5. **POST fire-once 化**(删 retry-safe/pending_human/人工兜底)。
-6. **线程池 + apex 串行 + per-apex 最小间隔(礼貌层重建)+ 完成回写攒批**。
+6. **线程池 + per-apex fixed-window LRU + 完成回写攒批**。
 7. apex 只读缓存、批量 INSERT、synchronous_commit 调优(收尾优化)。
 
 步骤 1、2 与 3-6 相对独立;3-6 存在依赖链应顺序进行。

@@ -1,4 +1,4 @@
-from webarchiver.site_ai.template_tree.canon import canonicalize
+from webarchiver.site_ai.template_tree.canon import canon_literal, canonicalize
 
 
 def test_offmap_recovers_original_bytes():
@@ -18,6 +18,23 @@ def test_indentation_between_tags_is_folded_away():
     compact = '<ul><li class="t">a</li><li class="t">b</li></ul>'
     pretty = '<ul>\n  <li class="t">a</li>\n  <li class="t">b</li>\n</ul>'
     assert canonicalize(compact).to_text() == canonicalize(pretty).to_text()
+
+
+def test_partial_tag_tail_literal_uses_complete_page_intertag_whitespace_semantics():
+    literal = '"/>\n<!doctype html><html>'
+    page = '<base href="https://example.test/item/1"/>\n<!doctype html><html>'
+    live = canonicalize(page).to_text()
+
+    assert canon_literal(literal) == '"/> <!doctype html><html>'
+    contextual = canon_literal(literal, partial_tag_tail=True)
+    assert contextual == '"/><!doctype html><html>'
+    assert live.endswith(contextual)
+
+
+def test_quote_led_text_literal_is_not_assumed_to_be_an_attribute_tail():
+    literal = '" >\n<span>fixed</span></p>'
+
+    assert canon_literal(literal) == '" > <span>fixed</span></p>'
 
 
 def test_internal_text_whitespace_collapses_to_single_space():

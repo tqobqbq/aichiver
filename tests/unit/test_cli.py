@@ -327,8 +327,6 @@ def test_parser_includes_frontier_loop_command() -> None:
             "frontier-loop",
             "--max-iterations",
             "3",
-            "--max-seconds",
-            "5",
             "--progress-every",
             "1",
             "--idle-sleep-seconds",
@@ -338,10 +336,13 @@ def test_parser_includes_frontier_loop_command() -> None:
 
     assert args.command == "frontier-loop"
     assert args.max_iterations == 3
-    assert args.max_seconds == 5
     assert args.progress_every == 1
     assert args.idle_sleep_seconds == 0.25
     assert args.workers is None  # default resolves to settings.crawl_workers
+
+    resident = parser.parse_args(["frontier-loop"])
+    assert resident.max_iterations is None
+    assert not hasattr(resident, "max_seconds")
 
 
 def test_parser_includes_plan_run_command() -> None:
@@ -354,6 +355,22 @@ def test_parser_includes_plan_run_command() -> None:
 
     args = parser.parse_args(["plan-run", "--plan-id", "42"])
     assert args.plan_id == 42
+    assert args.force is False
+
+    args = parser.parse_args(["plan-run", "--plan-id", "42", "--force"])
+    assert args.plan_id == 42
+    assert args.force is True
+
+
+def test_plan_run_force_requires_an_explicit_plan_id() -> None:
+    from webarchiver.cli.workflow_commands import run_plan_run
+
+    try:
+        run_plan_run(SimpleNamespace(plan_id=None, force=True))
+    except ValueError as exc:
+        assert str(exc) == "plan-run --force requires --plan-id"
+    else:  # pragma: no cover - assertion clarity
+        raise AssertionError("--force without --plan-id was silently ignored")
 
 
 
@@ -533,7 +550,7 @@ def test_main_schema_drift_check_prints_status_and_closes_session(capsys) -> Non
     db = MagicMock()
     db.get_bind.return_value = object()
     session_factory = MagicMock(return_value=db)
-    payload = {"status": "ready", "expected_revision": "0099_final_schema"}
+    payload = {"status": "ready", "expected_revision": "0100_drop_crawl_plans_due_index"}
 
     with patch.object(sys, "argv", ["webarchiver", "schema-drift-check"]), patch(
         "webarchiver.cli.operator_commands.SessionLocal",
@@ -902,7 +919,7 @@ def test_build_productization_gate_reports_schema_drift_before_readiness_details
 
     schema = {
         "status": "not_ready",
-        "expected_revision": "0099_final_schema",
+        "expected_revision": "0100_drop_crawl_plans_due_index",
         "current_revision": "0099_add_capture_search_document_search_vector",
         "missing_columns": {"apex_domains": ["site_ai_generation_attempt_count"]},
     }
@@ -1523,8 +1540,6 @@ def test_main_frontier_loop_runs_single_threaded_iteration_and_closes_session(ca
             "0",
             "--max-iterations",
             "1",
-            "--max-seconds",
-            "60",
             "--progress-every",
             "99",
         ],
@@ -1616,10 +1631,6 @@ def test_main_background_maintenance_daemon_prints_summary(capsys) -> None:
 
     daemon.assert_called_once_with(max_run_seconds=0.0, force_enabled=True)
     assert json.loads(capsys.readouterr().out) == payload
-
-
-
-
 
 
 

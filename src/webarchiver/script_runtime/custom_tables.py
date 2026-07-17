@@ -38,7 +38,14 @@ def ensure_custom_table(
     name: str,
     columns: Mapping[str, str] | Sequence[tuple[str, str]],
 ) -> dict[str, object]:
-    """Create a script-owned table (CREATE TABLE IF NOT EXISTS).
+    """Create a script-declared table (CREATE TABLE IF NOT EXISTS).
+
+    Table names currently live in one global database namespace. ``script_id``
+    gates production DDL but is not an ownership or isolation boundary for
+    subsequent CRUD. Scripts may intentionally share a table (for example,
+    when several domains use the same state schema); the table schema must
+    then provide an appropriate domain/plan discriminator. Accidental
+    name/schema collisions are not resolved by the platform.
 
     Authorization has two boundaries (see docs/g3 plan):
       - inside a trial sandbox (search_path bound to an isolated trial schema)

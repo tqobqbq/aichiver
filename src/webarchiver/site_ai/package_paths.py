@@ -3,7 +3,7 @@ from __future__ import annotations
 import re
 from pathlib import Path
 
-from webarchiver.paths import SITE_PACKAGES_DIRNAME, site_packages_root_in
+from webarchiver.paths import SITE_PACKAGES_DIRNAME, site_package_dir_in, site_packages_root_in
 from webarchiver.script_runtime.loader import get_script_root
 
 SITE_AI_STAGING_DIRNAME = ".site_ai_staging"
@@ -20,7 +20,12 @@ def staging_packages_root() -> Path:
 
 
 def site_package_dir(script_id: int, *, root: Path | None = None) -> Path:
-    return (root or site_packages_root()) / str(nonnegative_script_id(script_id))
+    normalized_id = nonnegative_script_id(script_id)
+    if root is not None:
+        # Compatibility seam: callers supplying a root pass the site_packages
+        # directory itself. Production layout stays centralized in paths.py.
+        return Path(root) / str(normalized_id)
+    return site_package_dir_in(get_script_root(), normalized_id)
 
 
 def nonnegative_script_id(value: int) -> int:

@@ -1,7 +1,6 @@
 from __future__ import annotations
 
 import os
-
 import pytest
 from sqlalchemy import create_engine
 from sqlalchemy.orm import sessionmaker
@@ -29,7 +28,7 @@ def test_postgres_schema_status_matches_final_schema_revision() -> None:
         engine.dispose()
 
     assert status["status"] == "ready"
-    assert status["current_revision"] == "0099_final_schema"
+    assert status["current_revision"] == "0100_drop_crawl_plans_due_index"
     assert status["missing_tables"] == []
     assert status["missing_columns"] == {}
 

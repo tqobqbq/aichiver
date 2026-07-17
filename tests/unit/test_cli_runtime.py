@@ -9,6 +9,7 @@ from webarchiver.ai.cli_runtime import (
     build_claude_argv,
     build_sandbox_provider_status,
     claude_permission_mode,
+    parse_codex_jsonl_telemetry,
     parse_claude_result,
     resolve_sandbox_provider,
     wrap_with_sandbox,
@@ -109,3 +110,48 @@ def test_parse_claude_result_returns_none_on_error_envelope() -> None:
     payload, session_id = parse_claude_result(stdout)
     assert payload is None
     assert session_id == "s"
+
+
+def test_parse_codex_jsonl_telemetry_counts_completed_items_without_payloads() -> None:
+    stdout = "\n".join(
+        [
+            "not-json",
+            '{"type":"thread.started","thread_id":"session-secret"}',
+            '{"type":"item.completed","item":{"id":"message-1","type":"agent_message",'
+            '"text":"payload-secret"}}',
+            '{"type":"item.completed","item":{"id":"tool-1","type":"mcp_tool_call",'
+            '"tool":"call_tool","arguments":{"name":"validate_codec",'
+            '"arguments":{"codec_html":"payload-secret"}}}}',
+            # Repeated completion events for one item are counted once as an item,
+            # while the raw event count remains exact.
+            '{"type":"item.completed","item":{"id":"tool-1","type":"mcp_tool_call",'
+            '"tool":"call_tool","arguments":{"name":"validate_codec"}}}',
+            '{"type":"item.completed","item":{"type":"file_change",'
+            '"name":"file_change","result":{"output":"payload-secret"}}}',
+            '{"type":"turn.completed","usage":{"input_tokens":100,'
+            '"cached_input_tokens":40,"output_tokens":20,'
+            '"reasoning_output_tokens":5}}',
+        ]
+    )
+
+    telemetry = parse_codex_jsonl_telemetry(stdout)
+
+    assert telemetry["event_count"] == 6
+    assert telemetry["event_type_counts"] == {
+        "item.completed": 4,
+        "thread.started": 1,
+        "turn.completed": 1,
+    }
+    assert telemetry["completed_item_count"] == 3
+    assert telemetry["completed_item_type_counts"] == {
+        "agent_message": 1,
+        "file_change": 1,
+        "mcp_tool_call": 1,
+    }
+    assert telemetry["completed_agent_message_item_count"] == 1
+    assert telemetry["tool_name_counts"] == {
+        "file_change": 1,
+        "validate_codec": 1,
+    }
+    assert telemetry["usage"]["total_tokens"] == 120
+    assert "payload-secret" not in json.dumps(telemetry)

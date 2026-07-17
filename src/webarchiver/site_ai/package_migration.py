@@ -35,11 +35,20 @@ def migrate_package_to_codec(package_dir: Path, *, captures_by_script: dict[str,
     manifest = _backfill_migration_manifest(package_dir, scripts)
     remove_retired_shared_artifacts(package_dir)
     primary = templates[scripts[0].stem]
+    schema = dict(primary.meta["record_schema"])
+    schema_summary: dict[str, object] = {"record_schema": schema}
+    forms = schema.get("oneof_forms")
+    if isinstance(forms, dict):
+        schema_summary["record_forms"] = sorted(forms)
+    else:
+        schema_summary.update({
+            "record_type": schema["record_type"],
+            "required_fields": schema["required_fields"],
+        })
     return {
         "package_dir": str(package_dir),
         "extraction_engine": "codec",
-        "record_type": primary.meta["record_schema"]["record_type"],
-        "required_fields": primary.meta["record_schema"]["required_fields"],
+        **schema_summary,
         "codec_paths": written,
         "manifest_path": str(package_dir / "manifest.json"),
         "crawler_count": len(manifest.crawlers),
@@ -57,6 +66,10 @@ def _induce_migration_templates(scripts: list[Path], captures_by_script: dict[st
         induced = induce(samples)
         if not induced:
             raise SitePackageError(f"could not induce codec for {script.name} from historical captures")
+        if len(induced) != 1:
+            raise SitePackageError(
+                f"unified induction returned {len(induced)} templates for {script.name}"
+            )
         template = prepare_codec_template(induced[0], apex_hostname=None)
         validate_codec_round_trip_samples(template, samples, label=script.name)
         out[script.stem] = template

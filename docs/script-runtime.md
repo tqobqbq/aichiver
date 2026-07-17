@@ -14,15 +14,47 @@ Each operation is a complete default implementation. Scripts may override the
 whole operation or only a narrow hook such as `request_transport`,
 `capture_providers`, `decide_capture`, `render_html`, or `render_raw`.
 
+HTML link discovery is source-page work and has its own layered hooks:
+
+```python
+extract_url_candidates(context)              # HTML -> structured candidates
+evaluate_url_candidate(candidate, context)   # one candidate + page/DOM evidence
+discover_urls(ctx, url, capture_result, ...)  # orchestration + batch admission
+```
+
+`HtmlDiscoveryContext` exposes the source URL, raw HTML, a lazily parsed
+`document`, source-page topic score, topic profile, and URL policy. Each
+`UrlCandidate` carries the local evidence: raw attribute value, anchor/title
+text, surrounding text, DOM region, relation, and source selector. A site
+script normally overrides `evaluate_url_candidate`, calls `super()`, then
+rejects or adjusts the returned candidate. It can override
+`extract_url_candidates` when the site has nonstandard link markup.
+
+This source-side evaluation is deliberately separate from `receive_url`.
+`receive_url` belongs to the target routed script and answers whether an
+externally submitted URL is owned/accepted by that route; it has no source
+HTML context. Page-global canonical dedup (after evaluation, retaining the
+strongest HTML occurrence), probabilistic bands, quotas, domain gates,
+persistence, and fast-feedback selection remain in `discover_urls`, because
+those decisions require the complete candidate set rather than one link at a
+time.
+
 ## Script API
 
 Scripts initiate routed work through ordinary functions:
 
 ```python
 from webarchiver.script_api import (
+    FetchResponse,
     capture_routed_url,
+    fetch_http,
+    fetch_playwright,
     lookup_url,
+    network_gateway,
+    plan_progress,
+    reserve_rate_limit,
     render_routed_url,
+    store_artifact,
     submit_url,
 )
 ```
@@ -33,9 +65,70 @@ target apex, loads `site_packages/<route_script_id>/router.py`, calls the target
 script's `receive_url`, and buffers an accepted URL for persistence. Scripts
 must not import another numbered crawler directly.
 
+`network_gateway()` is an optional platform-managed network client.
+`fetch_http` performs one plain HTTP GET or POST, while
+`fetch_playwright` explicitly renders one GET in Playwright. Both return the
+same `FetchResponse`: `content` (and its `body` alias) is always `bytes`, while
+`status_code`, `content_type`, and normalized `cookies` expose the common response
+metadata without publishing the full header map. They use an active plan's slice budget, but active fetches are not
+rate limited automatically. A rate-limit policy is a group of AND-ed
+`(duration_seconds, capacity)` windows. A plan may call
+`reserve_rate_limit(url, windows=..., cost=...)` to atomically test and consume
+the same positive integer cost in every window of its process-local shared LRU.
+When `cost` is omitted, the active API uses the same pre-send URL classification
+as passive capture: document/HTML or unknown intent costs 10, while a known
+non-document costs 1. An explicit positive integer overrides that classification.
+A cost larger than any selected window capacity is invalid and raises
+`ValueError`, because waiting cannot make such a request admissible. The helpers
+do not create URL, capture, artifact, or escalation-learning rows. The
+HTTP transport does not auto-escalate to a browser; the Playwright
+transport fails if Playwright is unavailable instead of silently becoming an
+HTTP fetch. `store_artifact` is a separate explicit persistence choice.
+For rendered HTML, Playwright's `page.content()` is encoded as UTF-8 and the
+returned `content_type` is normalized to the same `charset=utf-8`; non-HTML
+responses retain their original response bytes and content type.
+Scripts are not prohibited from using another network library; those requests
+do not receive gateway budget accounting, and consume rate limits only if the
+script explicitly reserves first.
+
+Passive routed captures use `ScriptBase.rate_limit_windows`. `None` selects the
+operations default, while any explicit tuple replaces it completely; scripts
+may make the policy stricter or looser, and `()` disables fixed-window limiting
+for that routed script. For URL-specific logic, a subclass may override
+`reserve_rate_limit(apex_id, *, url, cost)`; returning `True` allows the request
+without consuming the shared LRU, while returning a `RateLimitDecision` keeps
+the ordinary allow/deny and retry metadata. The URL keyword is omitted when an
+older callback does not declare it.
+
+Production active-plan entry points run each slice in a killable subprocess.
+The supervisor enforces a wall-clock timeout and an optional no-progress
+timeout. Gateway start/completion, successful table/artifact writes, and
+explicit `plan_progress()` calls refresh progress; process liveness alone does
+not. Every spawned plan slice owns a fresh in-memory limiter; counts are shared
+only by threads and nested script frames in that process. They are intentionally
+not transferred from the scheduler parent and disappear when the slice exits.
+
+The three URL choices are intentionally distinct:
+
+- `fetch_http` / `fetch_playwright`: retrieve now, with no `get_urls` row;
+- `capture_routed_url`: run the target crawler's routed capture path; the
+  default `ScriptBase` implementation creates the capture's URL identity, but
+  an overriding script may intentionally store nothing;
+- `submit_url`: add the URL to the passive frontier for later processing.
+
 Nested routing is synchronous and returns a typed result. The runtime detects
 route cycles and enforces a maximum depth. Nested captures use a database
 savepoint, so a child failure does not roll back the parent capture.
+
+Apex-to-package routing reads the committed `ApexDomain.route_script_id` on
+every routing decision; it has no TTL cache. Package publication closes a
+shared routing gate before replacing files, so external requests wait instead
+of observing an uncommitted mix of `manifest.json`, `router.py`, and crawler
+registrations. The publishing database Session may read its own version. After
+commit/rollback the gate reopens and the next decision loads the selected
+router immediately. Loaded old crawler frames are not interrupted. Module
+cache identity includes device, inode, mtime, ctime, and size, so an atomic
+same-size router replacement is visible while old frames retain their module.
 
 ## URL Operation Pool
 

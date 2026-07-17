@@ -16,8 +16,10 @@ from webarchiver.application.script_execution_types import (
     TrialExecutionError,
 )
 from webarchiver.candidate_discovery.fast_feedback import FAST_LANE
+from webarchiver.capture.politeness import RateLimitDeferred
 from webarchiver.db.models import ApexDomain, FullDomain, GetCapture, GetUrl
 from webarchiver.db.session import Base
+from webarchiver.script_runtime.contracts import RateLimitDecision
 
 
 @pytest.fixture()
@@ -150,6 +152,32 @@ def test_trial_execution_error_rolls_back_and_records_failure(db) -> None:
     assert row.last_error_kind == "trial_capture_failed"
 
 
+def test_authoritative_rate_limit_race_releases_without_url_failure(db) -> None:
+    (row,) = _seed(db)
+    decision = RateLimitDecision(
+        apex_id=1,
+        allowed=False,
+        reserved=False,
+        retry_after_seconds=4.5,
+    )
+
+    def deferred(session, *, url, url_id):
+        raise RateLimitDeferred(decision, 1)
+
+    runner = _runner(deferred)
+    payload = runner.run_next(db)
+
+    assert payload["status"] == "rate_limited"
+    assert payload["retry_after_seconds"] == pytest.approx(4.5)
+    assert payload["rate_limit_cost"] == 1
+    assert payload["sent_count"] == 1
+    db.refresh(row)
+    assert row.last_attempted_at is None
+    assert row.last_error_kind is None
+    assert row.consecutive_failures == 0
+    assert runner.sweep.status()["selected_count"] == 0
+
+
 def test_trial_blocked_result_stamps_nothing_durable(db) -> None:
     (row,) = _seed(db)
     result = TrialBlockedResult(package_id=1, trial_run_id=2, url="https://example.com/p0")
@@ -220,6 +248,63 @@ def test_fast_lane_skips_suppressed_deleted_and_paused_rows(db) -> None:
     _runner(execute).run_next(db)
 
     assert executed == [rows[1].id]  # suppressed fast-lane id fell through to the sweep
+
+
+def test_fast_lane_notification_is_requeued_when_row_is_temporarily_invisible(
+    db,
+    monkeypatch,
+) -> None:
+    (row,) = _seed(db, 1)
+    # Keep the ordinary sweep from selecting the row during the simulated
+    # pre-commit visibility gap. The second poll clears this stand-in gate.
+    row.suppression_reason = "simulate-uncommitted"
+    db.commit()
+    FAST_LANE.push(row.id)
+
+    runner = _runner(lambda session, *, url, url_id: _capture_result(db, row))
+    original = runner._fast_lane_item
+    observations = 0
+
+    def temporarily_missing(session, url_id):
+        nonlocal observations
+        observations += 1
+        if observations == 1:
+            return None, True
+        return original(session, url_id)
+
+    monkeypatch.setattr(runner, "_fast_lane_item", temporarily_missing)
+    first = runner.poll_next(db)
+    assert first.kind != "item"
+    assert FAST_LANE.size() == 1
+
+    row.suppression_reason = None
+    db.commit()
+    retried = runner.poll_next(db)
+    assert retried.kind == "item"
+    assert retried.item is not None and retried.item.url_id == row.id
+
+
+def test_fast_lane_missing_row_ghost_expires_after_bounded_retry(
+    db,
+    monkeypatch,
+) -> None:
+    _seed(db, 1)
+    ghost_id = 999_999
+    FAST_LANE.push(ghost_id)
+    runner = _runner(lambda session, *, url, url_id: None)
+    clock = {"now": 1000.0}
+    monkeypatch.setattr("webarchiver.application.frontier.time.monotonic", lambda: clock["now"])
+    monkeypatch.setattr(
+        "webarchiver.application.frontier._FAST_LANE_MISSING_TTL_SECONDS",
+        1.0,
+    )
+
+    runner.poll_next(db)
+    assert FAST_LANE.size() == 1
+
+    clock["now"] += 1.1
+    runner.poll_next(db)
+    assert FAST_LANE.size() == 0
 
 
 def test_runtime_queue_status_and_clear(db) -> None:

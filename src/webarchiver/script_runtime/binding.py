@@ -37,9 +37,15 @@ class ScriptRuntime:
     scripts_root: Path
     route_resolver: object
     url_pool: UrlOperationPool = field(default_factory=lambda: _default_url_pool())
+    # One process-local, thread-safe limiter is shared by parent/child script
+    # frames. A spawned plan process builds its own empty singleton by design.
+    rate_limiter: object = field(default_factory=lambda: _default_rate_limiter())
     call_stack: tuple[tuple[str, str, str], ...] = ()
     max_route_depth: int = 16
     transaction_depth: int = 0
+    # Plan runners set this so convenience capture helpers join the outer
+    # scheduler transaction instead of committing independently.
+    defer_commit: bool = False
     captures: list[RecordedCapture] = field(default_factory=list)
 
     def child(self, *, script_id: int, script_path: str, action: str, url: str) -> "ScriptRuntime":
@@ -96,6 +102,12 @@ def _default_url_pool() -> UrlOperationPool:
         read_cache_bytes=settings.script_url_read_cache_max_bytes,
         read_ttl_seconds=settings.script_url_read_cache_ttl_seconds,
     )
+
+
+def _default_rate_limiter():
+    from webarchiver.capture.politeness import apex_throttle
+
+    return apex_throttle()
 
 
 __all__ = ["RecordedCapture", "ScriptRuntime", "bind_runtime", "current_runtime"]

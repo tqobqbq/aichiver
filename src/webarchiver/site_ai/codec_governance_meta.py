@@ -5,32 +5,17 @@ from webarchiver.site_ai.template_tree.model import Template
 
 def derive_codec_meta(template: Template, *, apex_hostname: str | None = None) -> dict:
     """Derive a self-describing, codec-extraction-ready contract meta from a codec's holes (D1)."""
-    required = ["source_url"]
-    optional: list[str] = []
-    for field, is_required in _record_field_items(template):
-        if is_required:
-            required.append(field)
-        else:
-            optional.append(field)
-    useful = sorted(_codec_record_fields(template)) or ["source_url"]
     authored = template.meta or {}
     meta: dict = {
         "contract_version": "site-ai-template-v1",
         "apex_hostname": apex_hostname,
-        "record_schema": {
-            "record_type": template.page_type or "record",
-            "required_fields": list(dict.fromkeys(required)),
-            "optional_fields": list(dict.fromkeys(optional)),
-            "key_fields": ["source_url"],
-        },
+        "record_schema": _record_schema_meta(template, authored.get("record_schema")),
         "record_identity": {"source_url_field": "source_url", "url_to_record_cardinality": "one"},
-        "semantic_policy": {"useful_data": list(dict.fromkeys(useful))},
+        "semantic_policy": {"useful_data": sorted(_contract_record_fields(template)) or ["source_url"]},
         "extraction_engine": "codec",
     }
     if isinstance(authored.get("record_identity"), dict):
         meta["record_identity"] = authored["record_identity"]
-    if _complete_record_schema(authored.get("record_schema")):
-        meta["record_schema"] = authored["record_schema"]
     if isinstance(authored.get("semantic_policy"), dict) and authored["semantic_policy"].get("useful_data"):
         meta["semantic_policy"] = authored["semantic_policy"]
     if isinstance(authored.get("record_asserts"), list):
@@ -62,19 +47,56 @@ def _codec_record_fields(template: Template) -> set[str]:
     return {field for field, _required in _record_field_items(template)}
 
 
-def _record_field_items(template: Template) -> list[tuple[str, bool]]:
+def _contract_record_fields(template: Template) -> set[str]:
+    oneof = _leading_oneof(template)
+    if oneof is None:
+        return _codec_record_fields(template)
+    return _shared_record_fields(template, oneof) | {
+        field
+        for _name, arm in oneof.arms or ()
+        for field in _codec_record_fields(arm)
+    }
+
+
+def _shared_record_fields(template: Template, oneof: object) -> set[str]:
+    return {
+        field
+        for field, _required in _record_field_items(template, exclude=oneof)
+    }
+
+
+def _form_record_fields(template: Template, oneof: object, arm: Template) -> set[str]:
+    return {field for field, _required in _form_record_field_items(template, oneof, arm)}
+
+
+def _record_field_items(template: Template, *, exclude: object | None = None) -> list[tuple[str, bool]]:
     """Top-level record fields emitted by assert_extract for this template."""
     out: list[tuple[str, bool]] = []
     for hole in template.holes():
-        if hole.kind == "scope":
-            if hole.body is not None and hole.extract and hole.assert_depth == "deep":
-                out.extend(_record_field_items(hole.body))
+        if hole is exclude:
             continue
-        fields = _stored_record_fields_for_hole(hole)
-        if fields:
-            required = hole.kind == "var" and hole.presence >= 1.0
-            out.extend((field, required) for field in fields)
+        out.extend(_hole_record_field_items(hole))
     return out
+
+
+def _form_record_field_items(template: Template, oneof: object, arm: Template) -> list[tuple[str, bool]]:
+    out: list[tuple[str, bool]] = []
+    for hole in template.holes():
+        if hole is oneof:
+            out.extend(_record_field_items(arm))
+        else:
+            out.extend(_hole_record_field_items(hole))
+    return out
+
+
+def _hole_record_field_items(hole: object) -> list[tuple[str, bool]]:
+    if hole.kind == "scope":
+        if hole.body is not None and hole.extract and hole.assert_depth == "deep":
+            return _record_field_items(hole.body)
+        return []
+    fields = _stored_record_fields_for_hole(hole)
+    required = hole.kind == "var" and hole.presence >= 1.0
+    return [(field, required) for field in fields]
 
 
 def _stored_record_fields_for_hole(hole: object) -> list[str]:
@@ -130,9 +152,9 @@ def _active_derive_holes(template: Template):
 def _active_holes(template: Template):
     for hole in template.holes():
         yield hole
-        child = hole.item or hole.body
-        if child is not None and _derives_are_active_inside(hole):
-            yield from _active_holes(child)
+        if _derives_are_active_inside(hole):
+            for child in hole.subtemplates():
+                yield from _active_holes(child)
 
 
 def _derives_are_active_inside(hole: object) -> bool:
@@ -160,6 +182,66 @@ def _complete_record_schema(value: object) -> bool:
     if not isinstance(value, dict):
         return False
     return all(key in value for key in ("record_type", "required_fields", "key_fields"))
+
+
+def _record_schema_meta(template: Template, authored: object) -> dict:
+    oneof = _leading_oneof(template)
+    if oneof is None or _complete_record_schema(authored):
+        return dict(authored) if _complete_record_schema(authored) else _derived_record_schema(template)
+
+    authored_forms = authored.get("oneof_forms") if isinstance(authored, dict) else None
+    authored_forms = authored_forms if isinstance(authored_forms, dict) else {}
+    forms: dict[str, dict] = {}
+    for name, arm in oneof.arms or ():
+        derived = _derived_record_schema(
+            arm,
+            record_type=name,
+            field_items=_form_record_field_items(template, oneof, arm),
+        )
+        form = authored_forms.get(name)
+        forms[name] = (
+            dict(form)
+            if _complete_record_schema(form)
+            else {**derived, **(form if isinstance(form, dict) else {})}
+        )
+    for name, form in authored_forms.items():
+        if name not in forms and isinstance(form, dict):
+            forms[name] = dict(form)
+    return {"oneof_forms": forms}
+
+
+def _derived_record_schema(
+    template: Template,
+    *,
+    record_type: str | None = None,
+    field_items: list[tuple[str, bool]] | None = None,
+) -> dict:
+    fields: dict[str, bool] = {}
+    for field, is_required in field_items if field_items is not None else _record_field_items(template):
+        fields[field] = fields.get(field, False) or is_required
+    required = ["source_url", *(field for field, is_required in fields.items() if is_required)]
+    optional = [field for field, is_required in fields.items() if not is_required]
+    return {
+        "record_type": record_type or template.page_type or "record",
+        "required_fields": required,
+        "optional_fields": optional,
+        "key_fields": ["source_url"],
+    }
+
+
+def _leading_oneof(template: Template):
+    """The unique direct top-level oneof that selects the record form.
+
+    Shared literals and ordinary shared fields may surround it. Nested oneofs
+    are regional choices, and multiple top-level oneofs are ambiguous, so
+    neither shape is allowed to masquerade as the record discriminator.
+    """
+    oneofs = [
+        part
+        for part in template.parts
+        if not isinstance(part, str) and part.kind == "oneof"
+    ]
+    return oneofs[0] if len(oneofs) == 1 else None
 
 
 def _derive_meta(template: Template, authored: dict) -> dict[str, dict[str, object]]:

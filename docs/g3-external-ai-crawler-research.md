@@ -235,7 +235,7 @@ AI 输出不应直接覆盖 active crawler；必须重新生成 spec/script，�
 1. 在 `scripts/.site_ai_staging/<script_id>/` 物化 `generated_spec.json`、`quality_cases.jsonl`、`crawl_strategy.json`，审核后与编号脚本一同晋升到 `scripts/site_packages/<script_id>/`。
 2. 将生成脚本内部接口拆清楚：`extract_records` 与 `discover_links`。
 3. repair loop 只读取 compact evidence，不读取全量历史日志。
-4. active crawler 的定期运行由现有 frontier / scheduler 驱动，不新增独立 site-ai scheduler 表。
+4. active crawler 的定期运行由 `crawl_plans` 和现有 frontier 进程承载：scheduler 在固定 round-tail 内按 active id 轮转，SQL 绑定 Python UTC cutoff 过滤 due 行。用户明确选择不建 `(status,next_run_at)` 索引，接受 due 稀疏扫描与完整空轮后最早唤醒查询可能遍历/排序大量 active 行的代价；不为每个 site-ai 包新增独立 daemon 表，长期唤醒/claim 模型见主动计划设计文档。
 5. 对每个站点维护小规模 benchmark cases，优先覆盖高价值页面类型和主题。
 
 ### 暂不建议

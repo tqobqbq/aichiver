@@ -1,8 +1,47 @@
 from __future__ import annotations
 
+from copy import deepcopy
 from types import SimpleNamespace
 
-from webarchiver.site_ai.preflight import build_site_ai_agent_preflight
+from webarchiver.site_ai.mcp_meta import SiteAiMetaTools
+from webarchiver.site_ai.preflight import (
+    _author_direct_schemas_ready,
+    _write_direct_schemas_ready,
+    build_site_ai_agent_preflight,
+)
+
+
+def test_preflight_rejects_a_widened_write_direct_schema() -> None:
+    definitions = {
+        item["name"]: item
+        for item in SiteAiMetaTools(
+            SimpleNamespace(phase="write")
+        ).mcp_tool_definitions()
+    }
+    assert _write_direct_schemas_ready(definitions) is True
+
+    widened = deepcopy(definitions)
+    widened["validate_codec"]["inputSchema"]["properties"]["detail"] = {
+        "type": "string"
+    }
+
+    assert _write_direct_schemas_ready(widened) is False
+
+
+def test_preflight_rejects_author_induction_or_a_widened_direct_schema() -> None:
+    definitions = {
+        item["name"]: item
+        for item in SiteAiMetaTools(
+            SimpleNamespace(phase="author")
+        ).mcp_tool_definitions()
+    }
+    assert _author_direct_schemas_ready(definitions) is True
+
+    widened = deepcopy(definitions)
+    widened["validate_codec"]["inputSchema"]["properties"]["detail"] = {
+        "type": "string"
+    }
+    assert _author_direct_schemas_ready(widened) is False
 
 
 def test_site_ai_agent_preflight_ready(monkeypatch, tmp_path) -> None:
@@ -25,6 +64,16 @@ def test_site_ai_agent_preflight_ready(monkeypatch, tmp_path) -> None:
 
     assert result["status"] == "ready"
     assert result["checks"]["cli_provider_ready"] is True
+    assert result["checks"]["mcp_server_available"] is True
+    assert result["mcp"]["checks"] == {
+        "author_critical_path": True,
+        "author_direct_schemas": True,
+        "author_induction_blocked": True,
+        "phase_scoped_direct_surface": True,
+        "select_evidence_bootstrap": True,
+        "write_critical_path": True,
+        "write_direct_schemas": True,
+    }
     assert result["checks"]["low_privilege_db_url_configured"] is True
     assert result["checks"]["draft_root_outside_repo"] is True
     assert result["quota"]["available"] == 4

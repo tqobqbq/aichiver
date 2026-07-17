@@ -22,7 +22,7 @@ python3 -m webarchiver.main seed-topic --reset
 
 # 2) 用 FrontierRunner.run_next() 循环展开
 python3 -m webarchiver.main frontier-loop \
-    --max-iterations 25 --max-seconds 300 --progress-every 5
+    --max-iterations 25 --progress-every 5
 
 # 3) 打印 frontier 拓扑 + 主题分数分布
 python3 -m webarchiver.main topic-summary   # 或 make local-topic-summary
@@ -30,7 +30,7 @@ python3 -m webarchiver.main topic-summary   # 或 make local-topic-summary
 
 `seed-topic --reset` 只把 `get_urls` 的 frontier 列复位（score/topic_score/uncertainty 归默认值、content_signature/suppression_reason 与抓取摘要清空），然后逐个调用 `ArchiveService.capture_url`。URL 身份、domain rows、captures 和 artifact rows 都保留。
 
-`frontier-loop` 默认用 `CrawlPool` 线程池爬取（`--workers`，默认取 `WEBARCHIVER_CRAWL_WORKERS`；同一 apex 串行 + per-apex 最小间隔礼貌层）；`--workers 0` 退化为单线程循环，每轮调用一次 `archive_service.run_next_frontier(db)`。循环退出时攒批刷库并 `save_model()` 把 FTRL 权重落盘一次。连续 3 次拿不到候选则提前退出（`stop_reason=queue_exhausted`）。
+`frontier-loop` 默认用 `CrawlPool` 线程池爬取（`--workers`，默认取 `WEBARCHIVER_CRAWL_WORKERS`）；当前礼貌层是按 apex id 的进程内多 fixed-window LRU，不再保证同 apex 串行或完成后最小间隔。命令默认常驻且不提供 `--max-seconds`；`--max-iterations` 只是测试/诊断边界。`--workers 0` 退化为单线程循环，每轮调用一次 `archive_service.run_next_frontier(db)`。循环退出时攒批刷库并 `save_model()` 把 FTRL 权重落盘一次。
 
 ## 当前持久化边界
 
@@ -41,7 +41,7 @@ G2 不维护任何持久执行控制表。执行事实整体收敛进 `get_urls`
 
 调度是轮转扫描（sweep，`application/sweep_frontier.py`）。选取只存在于当前进程的内存队列 + fast lane 里，按 id 升序游标（`id > scan_id`）从 `get_urls` 补批，轮次判据是 `last_attempted_at IS NULL OR last_attempted_at < sweep_started_at`——本轮没碰过的行才入队，topic_score 只在发现时准入过滤、不参与选取排序。互斥由进程内锁 + 单爬取进程契约承担，网络前不写任何东西。
 
-完成回写是纯事实攒批：成功清 `last_error_kind`、写 `last_success_at`；失败即完成——写 `last_attempted_at`（+error kind）并自增 `consecutive_failures`，本轮不重试，下轮自然再试。缓冲按条数/时间上限用 executemany 批量刷库（postgres 上 `synchronous_commit=off`），且**与持久化的完成水位 cursor 在同一事务**中推进。cursor 存在单行 meta 表 `sweep_state`（cursor、sweep_started_at、round_number）：它是连续完成水位，仅当其之下所有已选取项都已刷库时才前进；崩溃重启从水位重扫，已刷库的完成项被轮次判据自然过滤，重复上限一个攒批窗口。轮次切换有屏障——扫到表尾后先排空队列、等在飞结束、最终刷库，才单事务写 `cursor=0, sweep_started_at=now()` 开新轮。并发是单进程线程池 + 同一 apex 串行 + per-apex 最小间隔礼貌层（`application/crawl_pool.py`）。FTRL 模型是单一内存副本 + 单个 `data/frontier-model.waft` 二进制文件（tmp+os.replace 原子写，每 N 次更新与循环退出时保存;丢了就从零重训,可承受）。
+完成回写是纯事实攒批：成功清 `last_error_kind`、写 `last_success_at`；失败即完成——写 `last_attempted_at`（+error kind）并自增 `consecutive_failures`，本轮不重试，下轮自然再试。限速拒绝是例外：实际 routed script 的发送前 reserve 是权威判断，协调器不做全局 policy peek；拒绝项以 non-durable outcome 原子回到普通 FIFO 队尾，不写失败事实。同一 admission cycle 每个 URL 最多派发一次，所有异步 worker 完成归类后只有整圈全拒才等最早 retry。限速 policy 是一组 `(duration_seconds, capacity)` windows；document/未知意图 cost=10，明确 CSS/asset cost=1。拒绝只阻止下一次 ladder attempt；GET 的前一 tier 可能已经发出，回尾后可能重复首个 GET，POST 则不会进入第二次发送。缓冲按条数/时间上限用 executemany 批量刷库（postgres 上 `synchronous_commit=off`），且**与持久化的完成水位 cursor 在同一事务**中推进。cursor 存在单行 meta 表 `sweep_state`（cursor、sweep_started_at、round_number）：它是连续完成水位，仅当其之下所有已选取项都已刷库时才前进。并发是单进程线程池 + routed-script per-apex fixed-window reserve。FTRL 模型是单一内存副本 + 单个 `data/frontier-model.waft` 二进制文件。
 
 这与 `docs/persistence-principles.md` 的原则一致：不新增持久队列表；`get_urls` 只记事实，调度协调整体在进程内存。
 

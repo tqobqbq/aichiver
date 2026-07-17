@@ -116,23 +116,20 @@ def build_parser() -> argparse.ArgumentParser:
     frontier_loop_parser.add_argument(
         "--max-iterations",
         type=int,
-        default=200,
-        help="Stop after this many successful run_next() calls (default 200)",
+        default=None,
+        help=(
+            "Optional diagnostic bound on total dispatched sweep items and plan slices; "
+            "the default frontier loop is resident"
+        ),
     )
     frontier_loop_parser.add_argument(
         "--workers",
         type=int,
         default=None,
         help=(
-            "Crawl with a thread pool of N workers (apex-serial + politeness); "
+            "Crawl with a thread pool of N workers (fixed-window admission at send time); "
             "0 = single-threaded loop (default: WEBARCHIVER_CRAWL_WORKERS)"
         ),
-    )
-    frontier_loop_parser.add_argument(
-        "--max-seconds",
-        type=float,
-        default=600.0,
-        help="Stop after this many seconds (default 600 = 10 min)",
     )
     frontier_loop_parser.add_argument(
         "--progress-every",
@@ -161,6 +158,26 @@ def build_parser() -> argparse.ArgumentParser:
         type=int,
         default=1,
         help="Run at most this many due plan slices (default 1)",
+    )
+    plan_run_parser.add_argument(
+        "--force",
+        action="store_true",
+        help=(
+            "With --plan-id, run a paused, degraded, or completed plan once for diagnosis; "
+            "does not resume or change its schedule"
+        ),
+    )
+    plan_run_parser.add_argument(
+        "--timeout-seconds",
+        type=float,
+        default=None,
+        help="Override the plan subprocess wall-clock timeout (within platform bounds)",
+    )
+    plan_run_parser.add_argument(
+        "--no-progress-timeout-seconds",
+        type=float,
+        default=None,
+        help="Override the cooperative no-progress timeout (within platform bounds)",
     )
     subparsers.add_parser(
         "topic-summary",

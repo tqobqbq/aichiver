@@ -49,6 +49,23 @@ def test_mine_terms_surfaces_word_that_marks_positive_corpus() -> None:
     assert terms["marimite"].score > 0
 
 
+def test_mine_terms_compares_occurrence_counts_in_both_corpora() -> None:
+    params = TermMiningParameters(min_positive_doc_freq=3, min_hosts=2, top_k=10)
+    docs = [
+        _doc("common common common common topical", f"p{i}.example.com", 90)
+        for i in range(6)
+    ]
+    docs += [
+        _doc("common common common common unrelated", f"n{i}.example.net", 5)
+        for i in range(6)
+    ]
+
+    terms = {term.term for term in mine_terms(docs, params)}
+
+    assert "topical" in terms
+    assert "common" not in terms
+
+
 def test_mine_terms_requires_cross_host_coverage() -> None:
     params = TermMiningParameters(min_positive_doc_freq=2, min_hosts=2, top_k=10)
     # "singlehost" appears in 3 positive docs but all on ONE host -> rejected

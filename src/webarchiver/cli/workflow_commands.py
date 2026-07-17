@@ -12,6 +12,24 @@ from webarchiver.db.session import SessionLocal
 from webarchiver.settings import get_settings
 
 
+def _active_plan_runner(args: object | None = None):
+    """Build the production plan runner, honoring the killable-process flag."""
+
+    settings = get_settings()
+    timeout = getattr(args, "timeout_seconds", None) if args is not None else None
+    no_progress = getattr(args, "no_progress_timeout_seconds", None) if args is not None else None
+    if bool(getattr(settings, "plan_process_isolation", True)):
+        from webarchiver.application.plan_process import PlanProcessExecutor
+
+        return PlanProcessExecutor(
+            timeout_seconds=timeout,
+            no_progress_timeout_seconds=no_progress,
+        )
+    from webarchiver.application.crawl_plans import PlanRunner
+
+    return PlanRunner()
+
+
 def run_bootstrap(*, archive_service: object) -> None:
     db = SessionLocal()
     try:
@@ -121,7 +139,6 @@ def run_seed_topic(args: object, *, archive_service: object) -> None:
 
 def run_frontier_loop(args: object, *, archive_service: object) -> None:
     from webarchiver.ai.online_model import save_model
-    from webarchiver.application.crawl_plans import PlanRunner
 
     workers_arg = getattr(args, "workers", None)
     workers = get_settings().crawl_workers if workers_arg is None else int(workers_arg)
@@ -131,11 +148,10 @@ def run_frontier_loop(args: object, *, archive_service: object) -> None:
 
     summary = _frontier_loop(
         archive_service,
-        max_seconds=getattr(args, "max_seconds"),
         max_iterations=getattr(args, "max_iterations"),
         idle_sleep_seconds=getattr(args, "idle_sleep_seconds"),
         progress_every=getattr(args, "progress_every"),
-        plan_runner=PlanRunner(),
+        plan_runner=_active_plan_runner(args),
     )
     _flush_frontier(archive_service)
     save_model()
@@ -145,34 +161,54 @@ def run_frontier_loop(args: object, *, archive_service: object) -> None:
 def _frontier_loop(
     archive_service: object,
     *,
-    max_seconds: float,
-    max_iterations: int,
+    max_iterations: int | None,
     idle_sleep_seconds: float,
     progress_every: int,
     label: str = "iter",
     plan_runner: object | None = None,
+    max_seconds: float | None = None,
 ) -> dict[str, object]:
     """Single-threaded run_next loop shared by frontier-loop and run-topic.
 
-    With a ``plan_runner``, idle iterations (no sweep candidate) run one due
-    active-crawl plan slice inline instead of sleeping, and the loop only
-    stops as exhausted when neither side has work.
+    With a ``plan_runner``, frontier and plan checks alternate so a busy sweep
+    cannot starve due active-crawl plans. The standalone ``frontier-loop``
+    passes no wall-clock bound and is resident by default. ``run-topic`` keeps
+    its explicit bounded phase by passing ``max_seconds``.
     """
 
     started = time.monotonic()
     iter_count = 0
     status_counts: dict[str, int] = {}
     plan_status_counts: dict[str, int] = {}
+    dispatched_plan_ids: set[int] = set()
+    plan_turn = False
     idle_streak = 0
     last_log = started
     while True:
         elapsed = time.monotonic() - started
-        if elapsed >= max_seconds:
+        if max_seconds is not None and elapsed >= max_seconds:
             stop_reason = "max_seconds"
             break
-        if iter_count >= max_iterations:
+        if max_iterations is not None and iter_count >= max_iterations:
             stop_reason = "max_iterations"
             break
+        if plan_runner is not None and plan_turn:
+            plan_turn = False
+            outcome = _run_one_due_plan(
+                plan_runner,
+                plan_status_counts,
+                exclude_ids=dispatched_plan_ids,
+            )
+            if outcome is not None:
+                dispatched_plan_ids.add(int(outcome.plan_id))
+                iter_count += 1
+                idle_streak = 0
+                continue
+            if dispatched_plan_ids:
+                # One ascending-id round is complete. Clear the exclusions so
+                # continued/periodic plans can participate in the next round
+                # during a resident single-threaded run.
+                dispatched_plan_ids.clear()
         db = SessionLocal()
         try:
             result = archive_service.run_next_frontier(db)
@@ -180,22 +216,24 @@ def _frontier_loop(
             status_counts["exception"] = status_counts.get("exception", 0) + 1
             db.rollback()
             print(f"# {label} {iter_count}: {type(exc).__name__}: {str(exc)[:200]}", flush=True)
+            if plan_runner is not None:
+                plan_turn = True
             time.sleep(idle_sleep_seconds)
             continue
         finally:
             _close_session(db)
-        iter_count += 1
+        if plan_runner is not None:
+            plan_turn = True
         if result is None:
-            if plan_runner is not None and _run_one_due_plan(plan_runner, plan_status_counts):
-                idle_streak = 0
-                continue
             idle_streak += 1
             status_counts["no_candidates"] = status_counts.get("no_candidates", 0) + 1
-            if idle_streak >= 3:
+            bounded_run = max_iterations is not None or max_seconds is not None
+            if idle_streak >= 3 and bounded_run:
                 stop_reason = "queue_exhausted"
                 break
             time.sleep(idle_sleep_seconds)
             continue
+        iter_count += 1
         idle_streak = 0
         outcome = str(result.get("status") or result.get("outcome") or "ran")
         status_counts[outcome] = status_counts.get(outcome, 0) + 1
@@ -216,13 +254,18 @@ def _frontier_loop(
     return summary
 
 
-def _run_one_due_plan(plan_runner: object, plan_status_counts: dict[str, int]) -> bool:
+def _run_one_due_plan(
+    plan_runner: object,
+    plan_status_counts: dict[str, int],
+    *,
+    exclude_ids: set[int] | frozenset[int] = frozenset(),
+) -> object | None:
     with SessionLocal() as db:
-        outcome = plan_runner.run_next_due(db)
+        outcome = plan_runner.run_next_due(db, exclude_ids=exclude_ids)
     if outcome is None:
-        return False
+        return None
     plan_status_counts[outcome.status] = plan_status_counts.get(outcome.status, 0) + 1
-    return True
+    return outcome
 
 
 def _flush_frontier(archive_service: object) -> None:
@@ -236,20 +279,18 @@ def _flush_frontier(archive_service: object) -> None:
 
 def _run_frontier_pool(args: object, *, archive_service: object, workers: int) -> None:
     from webarchiver.ai.online_model import save_model
-    from webarchiver.application.crawl_plans import PlanRunner
     from webarchiver.application.crawl_pool import CrawlPool
 
     settings = get_settings()
     pool = CrawlPool(
         archive_service.frontier_runner,
         workers=workers,
-        min_interval_seconds=settings.crawl_apex_min_interval_seconds,
-        jitter_seconds=settings.crawl_apex_interval_jitter_seconds,
-        plan_runner=PlanRunner(),
+        # Routed-script admission is authoritative; CrawlPool rotates a
+        # worker-side RateLimitDeferred item to the process-local FIFO tail.
+        plan_runner=_active_plan_runner(args),
         plan_workers=settings.plan_workers,
     )
     evidence = pool.crawl(
-        max_seconds=getattr(args, "max_seconds"),
         max_iterations=getattr(args, "max_iterations"),
     )
     save_model()
@@ -257,23 +298,32 @@ def _run_frontier_pool(args: object, *, archive_service: object, workers: int) -
 
 
 def run_plan_run(args: object) -> None:
-    """Manual tick / external-cron fallback for active crawl plans."""
+    """Manual tick / diagnostic entrypoint for active crawl plans."""
     from dataclasses import asdict
 
-    from webarchiver.application.crawl_plans import PlanRunner
-
-    runner = PlanRunner()
+    plan_id = getattr(args, "plan_id", None)
+    force = bool(getattr(args, "force", False))
+    if force and plan_id is None:
+        raise ValueError("plan-run --force requires --plan-id")
+    runner = _active_plan_runner(args)
     outcomes = []
     with SessionLocal() as db:
-        plan_id = getattr(args, "plan_id", None)
         if plan_id is not None:
-            outcomes.append(runner.run_plan_id(db, int(plan_id)))
+            outcomes.append(
+                runner.run_plan_id(
+                    db,
+                    int(plan_id),
+                    force=force,
+                )
+            )
         else:
+            excluded: set[int] = set()
             for _ in range(max(1, int(getattr(args, "max_plans", 1)))):
-                outcome = runner.run_next_due(db)
+                outcome = runner.run_next_due(db, exclude_ids=excluded)
                 if outcome is None:
                     break
                 outcomes.append(outcome)
+                excluded.add(int(outcome.plan_id))
     print(
         json.dumps(
             {"profile": "plan-run-v1", "ran": len(outcomes), "outcomes": [asdict(o) for o in outcomes]},
@@ -374,6 +424,7 @@ def run_topic(args: object, *, archive_service: object) -> None:
         idle_sleep_seconds=1.0,
         progress_every=10,
         label="run-topic loop iter",
+        plan_runner=_active_plan_runner(args),
     )
     _flush_frontier(archive_service)
     save_model()

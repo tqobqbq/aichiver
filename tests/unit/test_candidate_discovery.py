@@ -8,7 +8,12 @@ from webarchiver.candidate_discovery.config import policy_from_json
 from webarchiver.candidate_discovery.fast_feedback import FAST_LANE, FastFeedbackLane, choose_fast_feedback
 from webarchiver.candidate_discovery.hard_filters import apply_hard_filters, is_asset_url, normalize_url
 from webarchiver.candidate_discovery.pending import PENDING_TRAINING_FEATURES, PendingTrainingFeatureCache
-from webarchiver.candidate_discovery.pipeline import DiscoveredUrlIngestor, admit_probability
+from webarchiver.candidate_discovery.pipeline import (
+    DiscoveredUrlIngestor,
+    admit_probability,
+    evaluate_html_url_candidate,
+    extract_html_url_candidates,
+)
 from webarchiver.candidate_discovery.types import CandidateScore, UrlCandidate
 from webarchiver.scoring.topic_profile import TopicProfile, TopicSeedUrl
 
@@ -121,6 +126,9 @@ def test_local_and_unsafe_urls_are_hard_rejected() -> None:
         "http://[::1]/page": "local-address",
         "http://metadata.internal/x": "local-address",
         "https://user:pass@example.com/": "credentials-in-url",
+        "https://bad host.example/": "malformed-host",
+        "https://ho%00st.example/": "malformed-host",
+        "https://192.168.0.257/": "malformed-host",
         "https://example.com/pa%2gge": "malformed-percent-encoding",
         "https://#x": "fragment-only",
         "http:///a": "missing-host",
@@ -136,6 +144,54 @@ def test_local_and_unsafe_urls_are_hard_rejected() -> None:
     # a fragment on a real host is just that page — fetchable, not rejected
     homepage = apply_hard_filters(_candidate("https://example.com#top"), policy)
     assert homepage.decision == "accepted"
+
+
+def test_normalize_host_idna_and_global_ipv6_are_fetch_safe() -> None:
+    policy = _policy()
+
+    assert normalize_url("https://例え.テスト/path", policy) == (
+        "https://xn--r8jz45g.xn--zckzah/path",
+        None,
+    )
+    assert normalize_url("https://[2001:4860:4860::8888]/dns", policy) == (
+        "https://[2001:4860:4860::8888]/dns",
+        None,
+    )
+
+
+def test_numeric_ipv4_hosts_are_canonicalized_before_safety_checks() -> None:
+    policy = _policy()
+
+    assert normalize_url("https://0x08080808/dns", policy) == (
+        "https://8.8.8.8/dns",
+        None,
+    )
+    assert normalize_url("https://999999999/", policy) == (
+        "https://59.154.201.255/",
+        None,
+    )
+    for url in (
+        "http://0x7f000001/",
+        "http://0177.0.0.1/",
+        "http://2130706433/",
+    ):
+        assert normalize_url(url, policy) == (None, "local-address")
+
+
+def test_numeric_ipv4_overflow_and_invalid_components_are_rejected() -> None:
+    policy = _policy()
+
+    for url in (
+        "http://0xffffffff1/",
+        "https://0x100000000/test",
+        "http://0x100.2.3.4/",
+        "http://0x1.2.3.4.5/",
+        "http://foo.1.2.3.4/",
+        "http://foo.09/",
+        "http://foo.0x/",
+        "http://xn--ls8h.123/",
+    ):
+        assert normalize_url(url, policy) == (None, "malformed-host")
 
 
 def test_relative_fragment_and_traps_still_hard_rejected() -> None:
@@ -289,6 +345,81 @@ def test_ingest_html_links_deduplicates_canonical_variants() -> None:
     assert len(result.discovered) <= 1
     duplicate = next(item for item in result.diagnostics if item["reject_reason"] == "duplicate-canonical-url")
     assert duplicate["decision"] == "hard_rejected"
+
+
+def test_duplicate_url_keeps_strongest_html_structure_evidence() -> None:
+    policy = _policy(admit_threshold=10, admit_floor=1, fast_feedback_probability=0.0)
+    ingestor = DiscoveredUrlIngestor(policy=policy, rng=_FixedRandom(0.0))
+    ctx = _Context()
+
+    result = ingestor.ingest_html_links(
+        ctx,
+        source_url="https://example.com/start",
+        html=(
+            '<nav><a href="/topic/same">Navigation copy</a></nav>'
+            '<main><a href="/topic/same">Main copy</a></main>'
+        ),
+        topic_profile=None,
+        source_page_score=80,
+    )
+
+    assert [item["url"] for item in result.discovered] == [
+        "https://example.com/topic/same"
+    ]
+    admitted = next(item for item in result.diagnostics if item["admitted"])
+    duplicate = next(
+        item
+        for item in result.diagnostics
+        if item["reject_reason"] == "duplicate-canonical-url"
+    )
+    assert admitted["dom_region"] == "main"
+    assert duplicate["dom_region"] == "nav"
+    assert admitted["priority_score"] > duplicate["priority_score"]
+
+
+def test_ingest_html_links_exposes_html_context_to_script_hooks() -> None:
+    policy = _policy(admit_threshold=10, admit_floor=1, fast_feedback_probability=0.0)
+    ingestor = DiscoveredUrlIngestor(policy=policy, rng=_FixedRandom(0.0))
+    ctx = _Context()
+    observed: list[tuple[str | None, str | None, bool]] = []
+
+    def extract(context):
+        assert context.document.css_first("nav") is not None
+        return extract_html_url_candidates(context)
+
+    def evaluate(candidate, context):
+        observed.append(
+            (
+                candidate.anchor_text,
+                candidate.dom_region,
+                context.document.css_first("main") is not None,
+            )
+        )
+        candidate = evaluate_html_url_candidate(candidate, context)
+        if candidate.dom_region == "nav":
+            candidate.decision = "script_rejected"
+            candidate.reject_reason = "site-navigation"
+        return candidate
+
+    result = ingestor.ingest_html_links(
+        ctx,
+        source_url="https://example.com/start",
+        html=(
+            '<nav><a href="/topic/drop">Drop</a></nav>'
+            '<main><a href="/topic/keep">Keep</a></main>'
+        ),
+        topic_profile=None,
+        source_page_score=80,
+        extract_candidates=extract,
+        evaluate_candidate=evaluate,
+    )
+
+    assert [item["url"] for item in result.discovered] == [
+        "https://example.com/topic/keep"
+    ]
+    assert observed == [("Drop", "nav", True), ("Keep", "main", True)]
+    rejected = next(item for item in result.diagnostics if item["reject_reason"] == "site-navigation")
+    assert rejected["decision"] == "script_rejected"
 
 
 def test_ingest_network_urls_scores_as_assets_of_source_page() -> None:

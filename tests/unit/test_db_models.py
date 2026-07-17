@@ -1,3 +1,4 @@
+import importlib
 from pathlib import Path
 
 from alembic.config import Config
@@ -108,6 +109,15 @@ def test_get_urls_table_carries_the_whole_sweep_frontier_state() -> None:
     assert any(index.name == "ix_get_urls_sweep" for index in table.indexes)
 
 
+def test_crawl_plans_has_no_due_time_index() -> None:
+    table = Base.metadata.tables["crawl_plans"]
+
+    assert "ix_crawl_plans_due" not in {index.name for index in table.indexes}
+    assert ("status", "next_run_at") not in {
+        tuple(column.name for column in index.columns) for index in table.indexes
+    }
+
+
 def test_site_ai_final_g3_tables_exist() -> None:
     assert set(Base.metadata.tables["site_ai_packages"].c.keys()) == {
         "id",
@@ -173,7 +183,7 @@ def test_site_ai_final_g3_tables_exist() -> None:
     }
 
 
-def test_alembic_revision_graph_is_squashed_to_final_schema_head() -> None:
+def test_alembic_revision_graph_has_squashed_base_and_due_index_drop_head() -> None:
     root = Path(__file__).resolve().parents[2]
     versions_dir = root / "migrations" / "versions"
     migration_files = sorted(path.name for path in versions_dir.glob("*.py") if path.name != "__init__.py")
@@ -181,6 +191,32 @@ def test_alembic_revision_graph_is_squashed_to_final_schema_head() -> None:
     config.set_main_option("path_separator", "os")
     script = ScriptDirectory.from_config(config)
 
-    assert migration_files == ["0099_final_schema.py"]
-    assert script.get_heads() == ["0099_final_schema"]
+    assert migration_files == [
+        "0099_final_schema.py",
+        "0100_drop_crawl_plans_due_index.py",
+    ]
+    assert script.get_heads() == ["0100_drop_crawl_plans_due_index"]
     assert script.get_revision("0099_final_schema").down_revision is None
+    assert (
+        script.get_revision("0100_drop_crawl_plans_due_index").down_revision
+        == "0099_final_schema"
+    )
+
+
+def test_due_index_drop_migration_is_idempotent(monkeypatch) -> None:
+    migration = importlib.import_module(
+        "migrations.versions.0100_drop_crawl_plans_due_index"
+    )
+    calls: list[tuple[str, str | None, bool]] = []
+
+    monkeypatch.setattr(
+        migration.op,
+        "drop_index",
+        lambda name, *, table_name=None, if_exists=False: calls.append(
+            (name, table_name, if_exists)
+        ),
+    )
+
+    migration.upgrade()
+
+    assert calls == [("ix_crawl_plans_due", "crawl_plans", True)]

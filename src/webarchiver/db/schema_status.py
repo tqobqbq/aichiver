@@ -12,7 +12,7 @@ from webarchiver.db.alembic_version import (
 )
 from webarchiver.db.models import Base
 
-FINAL_SCHEMA_REVISION = "0099_final_schema"
+FINAL_SCHEMA_REVISION = "0100_drop_crawl_plans_due_index"
 
 
 def build_schema_status(bind: Engine | Connection) -> dict[str, object]:

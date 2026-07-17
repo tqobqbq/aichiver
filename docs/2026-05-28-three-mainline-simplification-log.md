@@ -1,6 +1,6 @@
 # Three Mainline Simplification Log
 
-本文保留三主线精简后的当前结论，不再把已删除的中间设计当成长期历史清单维护。schema 真相以 `src/webarchiver/db/models.py` 和 `migrations/versions/0099_final_schema.py` 为准。
+本文保留三主线精简后的当前结论，不再把已删除的中间设计当成长期历史清单维护。schema 真相以 `src/webarchiver/db/models.py` 和当前 Alembic head（`0099_final_schema` 全量基线 + `0100_drop_crawl_plans_due_index`）为准。
 
 > **2026-07 取代注**：本文写作时的 frontier 持久化决定已被 g2 fast-feedback 重构（2026-07-06）取代——`topic_frontier_states` 与 `frontier_attempts` 已删除，frontier 事实全部收敛到 `urls` 单表 + 单个 WAFT 模型文件。下文第 2 条主线与 Durable Schema Decisions 第 3 条按写作时原文保留；现行原则见 `docs/persistence-principles.md` 与 `docs/g2-topic-frontier-loop.md`。
 

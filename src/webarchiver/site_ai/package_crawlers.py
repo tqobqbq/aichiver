@@ -146,19 +146,126 @@ def samples_for_codec(codec_rel: Path, samples_by_codec: dict[str, list[dict | s
 
 
 def validate_codec_round_trip_samples(template: Template | Plan, samples: list[dict | str], *, label: str) -> None:
+    for index, sample in enumerate(samples):
+        observation, error = _observe_codec_round_trip_sample(template, sample, index=index)
+        if error is not None:
+            raise error
+        status = observation["status"]
+        if status == "empty":
+            raise SitePackageError(f"round-trip sample {index} for {label} is empty")
+        if status != "ok":
+            raise SitePackageError(f"codec round-trip sample {index} for {label} failed status {status}")
+        if observation["round_trip_equal"] is not True:
+            raise SitePackageError(f"codec round-trip sample {index} for {label} did not reconstruct masked byte-exact")
+
+
+def observe_codec_round_trip_samples(
+    template: Template | Plan,
+    samples: list[dict | str],
+) -> list[dict[str, object]]:
+    """Return full per-sample round-trip evidence without failing fast."""
+    return [
+        _observe_codec_round_trip_sample(template, sample, index=index)[0]
+        for index, sample in enumerate(samples)
+    ]
+
+
+def _observe_codec_round_trip_sample(
+    template: Template | Plan,
+    sample: dict | str,
+    *,
+    index: int,
+) -> tuple[dict[str, object], Exception | None]:
+    from webarchiver.site_ai.drift_hints import drift_hint
     from webarchiver.site_ai.template_tree import assert_extract, render
     from webarchiver.site_ai.template_tree.residual import residual_round_trip_equal
 
-    for index, sample in enumerate(samples):
+    url = ""
+    capture_id: int | None = None
+    drift: list[dict[str, object]] = []
+    stage = "sample"
+    try:
+        if isinstance(sample, dict):
+            url = str(sample.get("url") or "")
+            raw_capture_id = sample.get("capture_id")
+            if isinstance(raw_capture_id, int) and not isinstance(raw_capture_id, bool):
+                capture_id = raw_capture_id
         html = sample_html(sample)
         if not html.strip():
-            raise SitePackageError(f"round-trip sample {index} for {label} is empty")
+            return _round_trip_observation(
+                index, url, "empty", None, drift, "", capture_id=capture_id
+            ), None
+        stage = "assert"
         result = assert_extract(template, html)
+        stage = "drift"
+        drift = [item.to_json() for item in result.drift]
+        _add_observed_anchor_variants(html, drift)
+        hint = drift_hint(drift)
         if result.status != "ok":
-            raise SitePackageError(f"codec round-trip sample {index} for {label} failed status {result.status}")
+            return _round_trip_observation(
+                index, url, result.status, None, drift, hint, capture_id=capture_id
+            ), None
+        stage = "render"
         rendered = render(template, result.extracted)
-        if not residual_round_trip_equal(rendered, html, result.residual, result.masks):
-            raise SitePackageError(f"codec round-trip sample {index} for {label} did not reconstruct masked byte-exact")
+        stage = "round_trip"
+        equal = bool(residual_round_trip_equal(rendered, html, result.residual, result.masks))
+        return _round_trip_observation(
+            index, url, result.status, equal, drift, hint, capture_id=capture_id
+        ), None
+    except Exception as exc:
+        observation = _round_trip_observation(
+            index, url, "error", None, drift, drift_hint(drift), capture_id=capture_id
+        )
+        observation["error"] = {"stage": stage, "type": type(exc).__name__, "message": str(exc)}
+        return observation, exc
+
+
+def _round_trip_observation(
+    index: int,
+    url: str,
+    status: str,
+    round_trip_equal: bool | None,
+    drift: list[dict[str, object]],
+    hint: str,
+    *,
+    capture_id: int | None,
+) -> dict[str, object]:
+    observation: dict[str, object] = {
+        "index": index,
+        "url": url,
+        "status": status,
+        "passed": status == "ok" and round_trip_equal is True,
+        "round_trip_equal": round_trip_equal,
+        "drift": drift,
+        "drift_hint": hint,
+    }
+    if capture_id is not None:
+        observation["capture_id"] = capture_id
+    return observation
+
+
+def _add_observed_anchor_variants(
+    html: str,
+    drift: list[dict[str, object]],
+) -> None:
+    """Add exact nearby spelling evidence only in the reporting layer."""
+    for row in drift:
+        expected = row.get("expected")
+        if (
+            row.get("kind") != "anchor"
+            or row.get("observed") is not None
+            or not isinstance(expected, str)
+        ):
+            continue
+        variants = [
+            expected[:index] + expected[index + 1 :]
+            for index, character in enumerate(expected)
+            if character in "\\\"'"
+        ]
+        row["observed"] = next(
+            (candidate for candidate in variants if candidate and candidate in html),
+            None,
+        )
 
 
 def sample_html(sample: dict | str) -> str:
@@ -177,6 +284,7 @@ __all__ = [
     "normalize_crawler_supersedes",
     "numbered_codec_paths",
     "numbered_script_paths",
+    "observe_codec_round_trip_samples",
     "sample_html",
     "samples_for_codec",
     "validate_codec_round_trip_samples",

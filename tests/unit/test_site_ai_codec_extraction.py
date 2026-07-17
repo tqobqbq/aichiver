@@ -747,6 +747,45 @@ def test_migrate_legacy_package_to_codec(tmp_path):
     assert [(row.script_id, row.script, row.codec) for row in manifest.crawlers] == [(0, "0.py", "0.codec.html")]
 
 
+def test_migrate_shared_chrome_multi_form_codec_returns_form_schema(tmp_path, monkeypatch):
+    import importlib
+
+    from webarchiver.site_ai.codec_loader import load_codec
+    from webarchiver.site_ai.package_migration import migrate_package_to_codec
+
+    template = Template(
+        parts=[
+            "<header><b>", Hole(field="site"), "</b></header><main>",
+            Hole(field="page", kind="oneof", arms=[
+                ("article", Template(parts=["<article><h1>", Hole(field="title"), "</h1></article>"])),
+                ("table", Template(parts=["<table><td>", Hole(field="cell"), "</td></table>"])),
+            ]),
+            "</main><footer>", Hole(field="locale"), "</footer>",
+        ],
+        sample_count=4,
+    )
+    induce_module = importlib.import_module("webarchiver.site_ai.template_tree.induce")
+    monkeypatch.setattr(induce_module, "induce", lambda _samples: [template])
+
+    pages = [
+        {"html": "<header><b>Docs</b></header><main><article><h1>Guide</h1></article></main><footer>en</footer>"},
+        {"html": "<header><b>Shop</b></header><main><table><td>Bolt</td></table></main><footer>de</footer>"},
+    ] * 2
+    pkg = tmp_path / "legacy-multi-form"
+    pkg.mkdir()
+    (pkg / "0.py").write_text("# multi-form crawler\n", encoding="utf-8")
+
+    out = migrate_package_to_codec(pkg, captures_by_script={"0.py": pages})
+
+    assert out["record_forms"] == ["article", "table"]
+    assert set(out["record_schema"]["oneof_forms"]) == {"article", "table"}
+    assert "record_type" not in out
+    migrated = load_codec(pkg, script_path=pkg / "0.py")
+    forms = migrated.meta["record_schema"]["oneof_forms"]
+    assert forms["article"]["required_fields"] == ["source_url", "site", "title", "locale"]
+    assert forms["table"]["required_fields"] == ["source_url", "site", "cell", "locale"]
+
+
 def test_migrate_package_requires_per_crawler_history(tmp_path):
     import json
 

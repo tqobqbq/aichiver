@@ -1,5 +1,8 @@
 from unittest.mock import MagicMock, patch
 
+import pytest
+from sqlalchemy.exc import SQLAlchemyError
+
 from webarchiver.application.archive_service import ArchiveService
 from webarchiver.application.script_execution_types import (
     TrialBlockedResult,
@@ -61,6 +64,31 @@ def test_capture_url_uses_script_execution() -> None:
         "capture_kind": "get",
         "result": {"ok": True},
     }
+
+
+def test_capture_url_does_not_hide_replay_index_database_failure() -> None:
+    db = MagicMock()
+    execution_result = type(
+        "ExecutionResult",
+        (),
+        {
+            "script_path": "/tmp/script.py",
+            "script_id": 4,
+            "capture_id": 12,
+            "capture_kind": "get",
+            "result": {"ok": True},
+        },
+    )()
+    service = ArchiveService()
+    service.script_execution = MagicMock()
+    service.script_execution.execute_url.return_value = execution_result
+
+    with patch(
+        "webarchiver.application.archive_service.upsert_replay_urlkey_capture_index",
+        side_effect=SQLAlchemyError("index unavailable"),
+    ):
+        with pytest.raises(SQLAlchemyError, match="index unavailable"):
+            service.capture_url(db, url="https://example.com")
 
 
 def test_capture_url_respects_site_ai_generation_policy() -> None:

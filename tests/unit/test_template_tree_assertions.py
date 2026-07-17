@@ -36,6 +36,32 @@ def test_missing_required_value_is_extract_incomplete():
     assert any(d.field == "h1" and d.reason == "slot_absent" for d in result.drift)
 
 
+def test_optional_scalar_presence_allows_empty_and_keeps_nonempty_values():
+    from webarchiver.site_ai.template_tree import render
+    from webarchiver.site_ai.template_tree.codec import to_codec_html
+    from webarchiver.site_ai.template_tree.model import Hole, Template
+    from webarchiver.site_ai.template_tree.plan import compile_codec_html
+    from webarchiver.site_ai.template_tree.residual import apply_residual
+
+    template = Template(parts=["<p>", Hole(field="value", presence=0.5), "</p>"])
+    plan = compile_codec_html(to_codec_html(template), cache=False)
+    assert plan.parts[1].presence == 0.5
+
+    for executable in (template, plan):
+        for page, expected in [("<p></p>", ""), ("<p>Live</p>", "Live")]:
+            result = assert_extract(executable, page)
+            assert result.status == "ok"
+            assert result.extracted == {"value": expected}
+            assert apply_residual(render(executable, result.extracted), result.residual) == page
+
+    required = Template(parts=["<p>", Hole(field="value"), "</p>"])
+    required_plan = compile_codec_html(to_codec_html(required), cache=False)
+    for executable in (required, required_plan):
+        result = assert_extract(executable, "<p></p>")
+        assert result.status == "extract_incomplete"
+        assert any(item.reason == "slot_absent" for item in result.drift)
+
+
 def test_tampered_fixed_literal_is_drift():
     page = _article("Title here", "Body content sufficiently long here now.", ["a", "b", "c"])
     page = page.replace("(c) 2026", "(c) 2027 HACKED")      # mutate an invariant footer literal
@@ -180,6 +206,240 @@ def test_prettified_deploy_still_passes():
     assert result.quality["residual_bytes"] > 0
     assert result.quality["has_unexplained_residual"] is True
     assert result.residual_breakdown["unexplained_count"] == len(result.residual)
+
+
+def test_equivalent_attribute_order_and_quote_styles_do_not_drift_or_break_round_trip():
+    from webarchiver.site_ai.template_tree import render
+    from webarchiver.site_ai.template_tree.codec import to_codec_html
+    from webarchiver.site_ai.template_tree.model import Hole, Template
+    from webarchiver.site_ai.template_tree.plan import compile_codec_html
+    from webarchiver.site_ai.template_tree.residual import apply_residual
+
+    template = Template(parts=[
+        '<main class="page" data-view="detail"><i>',
+        Hole(field="lead"),
+        '</i><a class="card" data-rank="1" href="/fixed"><span>',
+        Hole(field="title"),
+        "</span></a></main>",
+    ])
+    plan = compile_codec_html(to_codec_html(template))
+    page = (
+        "<main data-view=detail class='page'><i>prefix</i>"
+        "<a href=/fixed data-rank='1' class=card><span>Original Title</span></a></main>"
+    )
+
+    result = assert_extract(plan, page)
+
+    assert result.status == "ok"
+    assert result.drift == []
+    assert result.extracted == {"lead": "prefix", "title": "Original Title"}
+    assert result.residual
+    assert apply_residual(render(plan, result.extracted), result.residual) == page
+
+
+def test_equivalent_iterator_lead_attributes_preserve_item_boundaries_and_round_trip():
+    from webarchiver.site_ai.template_tree import render
+    from webarchiver.site_ai.template_tree.codec import to_codec_html
+    from webarchiver.site_ai.template_tree.model import Hole, Template
+    from webarchiver.site_ai.template_tree.plan import compile_codec_html
+    from webarchiver.site_ai.template_tree.residual import apply_residual
+
+    item = Template(parts=[
+        '<li class="item" data-kind="row"><b>',
+        Hole(field="label"),
+        "</b></li>",
+    ])
+    template = Template(parts=[
+        "<ul>",
+        Hole(field="items", kind="iter", item=item, count=(1, 2, 4)),
+        "</ul>",
+    ])
+    plan = compile_codec_html(to_codec_html(template))
+    page = (
+        "<ul><li data-kind=row class='item'><b>Alpha</b></li>"
+        '<li data-kind="row" class=item><b>Beta</b></li></ul>'
+    )
+
+    result = assert_extract(plan, page)
+
+    assert result.status == "ok"
+    assert result.extracted == {"items": [{"label": "Alpha"}, {"label": "Beta"}]}
+    assert apply_residual(render(plan, result.extracted), result.residual) == page
+
+
+def test_real_attribute_name_or_value_changes_remain_drift():
+    from webarchiver.site_ai.template_tree.codec import to_codec_html
+    from webarchiver.site_ai.template_tree.model import Hole, Template
+    from webarchiver.site_ai.template_tree.plan import compile_codec_html
+
+    template = Template(parts=[
+        "<main><i>",
+        Hole(field="lead"),
+        '</i><a class="card" data-rank="1" href="/fixed"><span>',
+        Hole(field="title"),
+        "</span></a></main>",
+    ])
+    plan = compile_codec_html(to_codec_html(template))
+    changed_pages = [
+        "<main><i>prefix</i><a href=/other data-rank='1' class=card><span>Title</span></a></main>",
+        "<main><i>prefix</i><a href=/fixed data-order='1' class=card><span>Title</span></a></main>",
+    ]
+
+    for page in changed_pages:
+        result = assert_extract(plan, page)
+        assert result.status == "drift"
+        assert any(item.kind == "anchor" and item.reason == "anchor_missing" for item in result.drift)
+
+
+def test_dynamic_attribute_tag_accepts_order_and_quote_variants_with_exact_round_trip():
+    from webarchiver.site_ai.template_tree import render
+    from webarchiver.site_ai.template_tree.codec import to_codec_html
+    from webarchiver.site_ai.template_tree.model import Hole, Template
+    from webarchiver.site_ai.template_tree.plan import compile_codec_html
+    from webarchiver.site_ai.template_tree.residual import apply_residual
+
+    template = Template(parts=[
+        '<main><a class="card" href="',
+        Hole(field="url"),
+        '"><span>',
+        Hole(field="title"),
+        "</span></a></main>",
+    ])
+    plan = compile_codec_html(to_codec_html(template), cache=False)
+    pages = [
+        "<main><a href=/p/1 class=card><span>Camera</span></a></main>",
+        "<main><a href='/p/2' class='card'><span>Lens</span></a></main>",
+        '<main><a class=card href="/p/3"><span>Tripod</span></a></main>',
+    ]
+
+    for executable in (template, plan):
+        for page in pages:
+            result = assert_extract(executable, page)
+            assert result.status == "ok"
+            assert result.drift == []
+            assert result.extracted["url"] in page
+            assert result.extracted["title"] in page
+            assert apply_residual(render(executable, result.extracted), result.residual) == page
+
+
+def test_optional_dynamic_attribute_capture_allows_empty_and_remains_required_at_full_presence():
+    from webarchiver.site_ai.template_tree import render
+    from webarchiver.site_ai.template_tree.codec import to_codec_html
+    from webarchiver.site_ai.template_tree.model import Hole, Template
+    from webarchiver.site_ai.template_tree.plan import compile_codec_html
+    from webarchiver.site_ai.template_tree.residual import apply_residual
+
+    template = Template(parts=[
+        '<a class="card" href="',
+        Hole(field="url", presence=0.5),
+        '">Link</a>',
+    ])
+    plan = compile_codec_html(to_codec_html(template), cache=False)
+    for executable in (template, plan):
+        for page, expected in [
+            ("<a href='' class=card>Link</a>", ""),
+            ("<a href=/p/1 class=card>Link</a>", "/p/1"),
+        ]:
+            result = assert_extract(executable, page)
+            assert result.status == "ok"
+            assert result.extracted == {"url": expected}
+            assert apply_residual(render(executable, result.extracted), result.residual) == page
+
+    required = Template(parts=['<a href="', Hole(field="url"), '">Link</a>'])
+    required_plan = compile_codec_html(to_codec_html(required), cache=False)
+    for executable in (required, required_plan):
+        result = assert_extract(executable, '<a href="">Link</a>')
+        assert result.status == "extract_incomplete"
+        assert any(item.reason == "slot_absent" for item in result.drift)
+
+
+def test_dynamic_attribute_tag_keeps_fixed_attributes_structural():
+    from webarchiver.site_ai.template_tree.codec import to_codec_html
+    from webarchiver.site_ai.template_tree.model import Hole, Template
+    from webarchiver.site_ai.template_tree.plan import compile_codec_html
+
+    template = Template(parts=[
+        "<main><i>",
+        Hole(field="lead"),
+        '</i><a class="card" data-kind="detail" href="',
+        Hole(field="url"),
+        '"><span>',
+        Hole(field="title"),
+        "</span></a></main>",
+    ])
+    plan = compile_codec_html(to_codec_html(template), cache=False)
+    changed_pages = [
+        '<main><i>x</i><a class="other" data-kind="detail" href="/p/1"><span>Camera</span></a></main>',
+        '<main><i>x</i><a class="card" data-view="detail" href="/p/1"><span>Camera</span></a></main>',
+    ]
+
+    for page in changed_pages:
+        result = assert_extract(plan, page)
+        assert result.status == "drift"
+        assert any(item.kind == "anchor" and item.reason == "anchor_missing" for item in result.drift)
+
+
+def test_iterator_dynamic_attribute_lead_preserves_item_boundaries():
+    from webarchiver.site_ai.template_tree import render
+    from webarchiver.site_ai.template_tree.codec import to_codec_html
+    from webarchiver.site_ai.template_tree.model import Hole, Template
+    from webarchiver.site_ai.template_tree.plan import compile_codec_html
+    from webarchiver.site_ai.template_tree.residual import apply_residual
+
+    item = Template(parts=[
+        '<li class="item" data-url="',
+        Hole(field="url"),
+        '"><b>',
+        Hole(field="label"),
+        "</b></li>",
+    ])
+    template = Template(parts=[
+        "<ul>",
+        Hole(field="items", kind="iter", item=item, count=(1, 2, 4)),
+        "</ul>",
+    ])
+    plan = compile_codec_html(to_codec_html(template), cache=False)
+    page = (
+        "<ul><li data-url=/a class=item><b>Alpha</b></li>"
+        "<li data-url='/b' class='item'><b>Beta</b></li></ul>"
+    )
+
+    result = assert_extract(plan, page)
+
+    assert result.status == "ok"
+    assert result.extracted == {
+        "items": [
+            {"url": "/a", "label": "Alpha"},
+            {"url": "/b", "label": "Beta"},
+        ],
+    }
+    assert apply_residual(render(plan, result.extracted), result.residual) == page
+
+
+def test_adjacent_dynamic_attribute_tags_are_matched_as_one_anchor_run():
+    from webarchiver.site_ai.template_tree import render
+    from webarchiver.site_ai.template_tree.codec import to_codec_html
+    from webarchiver.site_ai.template_tree.model import Hole, Template
+    from webarchiver.site_ai.template_tree.plan import compile_codec_html
+    from webarchiver.site_ai.template_tree.residual import apply_residual
+
+    template = Template(parts=[
+        '<main><a href="',
+        Hole(field="url"),
+        '"><img alt="',
+        Hole(field="alt"),
+        '" src="/fixed"></a><h1>',
+        Hole(field="title"),
+        "</h1></main>",
+    ])
+    plan = compile_codec_html(to_codec_html(template), cache=False)
+    page = "<main><a href=/p/1><img src=/fixed alt=Camera></a><h1>Product</h1></main>"
+
+    result = assert_extract(plan, page)
+
+    assert result.status == "ok"
+    assert result.extracted == {"url": "/p/1", "alt": "Camera", "title": "Product"}
+    assert apply_residual(render(plan, result.extracted), result.residual) == page
 
 
 def test_assert_extract_json_includes_residual_quality_signal():
@@ -333,6 +593,78 @@ def test_present_optional_fixed_block_is_not_silently_dropped():
     assert render(plan, absent.extracted) == "<main><h1>Boot</h1></main>"
 
 
+def _structured_successor_cases():
+    from webarchiver.site_ai.template_tree.model import Hole, Template
+
+    item = Template(parts=[
+        '<article class="row" data-id="',
+        Hole(field="id"),
+        '"><b>',
+        Hole(field="label"),
+        "</b></article>",
+    ])
+    forms = [
+        ("a", Template(parts=['<section class="a">', Hole(field="value"), "</section>"])),
+        ("b", Template(parts=['<section class="b">', Hole(field="value"), "</section>"])),
+    ]
+    return [
+        (
+            Hole(field="items", kind="iter", item=item, count=(1, 2, 4)),
+            "<article data-id=/a class=row><b>Alpha</b></article>"
+            "<article data-id='/b' class='row'><b>Beta</b></article>",
+            {"items": [{"id": "/a", "label": "Alpha"}, {"id": "/b", "label": "Beta"}]},
+        ),
+        (
+            Hole(field="next", kind="opt", body=Template(parts=['<aside class="next">After</aside>'])),
+            '<aside class="next">After</aside>',
+            {"next": {}},
+        ),
+        (
+            Hole(field="block", kind="oneof", arms=forms),
+            '<section class="b">B</section>',
+            {"block": {"form": "b", "value": "B"}},
+        ),
+    ]
+
+
+def test_scalar_hole_stops_at_following_structured_hole_leads():
+    from webarchiver.site_ai.template_tree import render
+    from webarchiver.site_ai.template_tree.model import Hole, Template
+    from webarchiver.site_ai.template_tree.residual import apply_residual
+
+    for successor, fragment, expected in _structured_successor_cases():
+        template = Template(parts=["<main>", Hole(field="intro"), successor, "</main>"])
+        page = f"<main>Intro{fragment}</main>"
+
+        result = assert_extract(template, page)
+
+        assert result.status == "ok"
+        assert result.extracted == {"intro": "Intro", **expected}
+        assert apply_residual(render(template, result.extracted), result.residual) == page
+
+
+def test_optional_hole_stops_at_following_structured_hole_leads():
+    from webarchiver.site_ai.template_tree import render
+    from webarchiver.site_ai.template_tree.model import Hole, Template
+    from webarchiver.site_ai.template_tree.residual import apply_residual
+
+    for successor, fragment, expected in _structured_successor_cases():
+        predecessor = Hole(
+            field="before",
+            kind="opt",
+            body=Template(parts=['<aside class="before">Before</aside>']),
+        )
+        template = Template(parts=["<main>", predecessor, successor, "</main>"])
+        for before, before_record in [('<aside class="before">Before</aside>', {}), ("", None)]:
+            page = f"<main>{before}{fragment}</main>"
+
+            result = assert_extract(template, page)
+
+            assert result.status == "ok"
+            assert result.extracted == {"before": before_record, **expected}
+            assert apply_residual(render(template, result.extracted), result.residual) == page
+
+
 def test_next_anchor_resync_is_bounded_by_k_miss_budget():
     from webarchiver.site_ai.template_tree.canon import canonicalize
     from webarchiver.site_ai.template_tree.extract import _next_anchor
@@ -341,3 +673,15 @@ def test_next_anchor_resync_is_bounded_by_k_miss_budget():
     parts = ["A", "B", "C", "D", "E"]
 
     assert _next_anchor(parts, 0, canon, 0, len(canon), None) == len(canon)
+
+
+def test_oneof_boundary_probes_all_arms_as_one_miss_budget_group():
+    from webarchiver.site_ai.template_tree.canon import canonicalize
+    from webarchiver.site_ai.template_tree.extract import _next_anchor
+    from webarchiver.site_ai.template_tree.model import Hole, Template
+
+    arms = [(f"form-{index}", Template(parts=[f'<section data-form="{index}">'])) for index in range(6)]
+    boundary = Hole(field="block", kind="oneof", arms=arms)
+    canon = canonicalize('<section data-form="5">')
+
+    assert _next_anchor([boundary], 0, canon, 0, len(canon), None) == 0

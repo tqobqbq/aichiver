@@ -10,6 +10,7 @@ from sqlalchemy.orm import Session
 from webarchiver.db.models import Artifact, GetCapture, PostCapture, SiteAiPackage
 from webarchiver.replay.render_interpretation import _decode_with_charset_detection
 from webarchiver.site_ai.codec_loader import load_codec
+from webarchiver.site_ai.drift_hints import drift_hint
 from webarchiver.site_ai.runtime_assertions import SiteAiAssertionError
 from webarchiver.site_ai.template_tree import assert_extract
 
@@ -27,6 +28,9 @@ def drift_evidence(drift: list[dict], *, package_path: str | None = None) -> dic
     """
     items = list(drift)
     evidence: dict[str, object] = {"drift": items, "drift_total": len(items)}
+    hint = drift_hint(items)
+    if hint:
+        evidence["drift_hint"] = hint
     if len(items) > _DRIFT_INLINE_LIMIT and package_path:
         evidence["drift"] = items[:_DRIFT_INLINE_HEAD]
         evidence["drift_ref"] = _dump_drift_sidecar(items, package_path)
@@ -37,7 +41,12 @@ def _dump_drift_sidecar(items: list[dict], package_path: str) -> str:
     reviews = Path(package_path) / "reviews"
     reviews.mkdir(parents=True, exist_ok=True)
     path = reviews / f"failure-{uuid4().hex[:16]}.json"
-    payload = {"profile": "site-ai-drift-sidecar-v1", "drift_total": len(items), "drift": items}
+    payload = {
+        "profile": "site-ai-drift-sidecar-v1",
+        "drift_total": len(items),
+        "drift_hint": drift_hint(items),
+        "drift": items,
+    }
     path.write_text(json.dumps(payload, ensure_ascii=False, indent=1), encoding="utf-8")
     return str(path)
 

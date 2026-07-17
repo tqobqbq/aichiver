@@ -1,6 +1,8 @@
 import builtins
 import sys
 
+import pytest
+
 from webarchiver.capture.base import CaptureResult
 from webarchiver.capture.playwright_capture import capture_with_playwright
 
@@ -86,7 +88,7 @@ def test_playwright_non_html_response_archives_original_bytes(monkeypatch) -> No
     assert result.text_content is None
 
 
-def test_playwright_missing_content_type_stays_unset_instead_of_masquerading_as_html(monkeypatch) -> None:
+def test_playwright_missing_content_type_describes_rendered_utf8_html(monkeypatch) -> None:
     response = _FakeResponse(headers={}, body=b"opaque")
     _install_fake_playwright(
         monkeypatch,
@@ -96,10 +98,25 @@ def test_playwright_missing_content_type_stays_unset_instead_of_masquerading_as_
 
     result = capture_with_playwright("https://example.com/")
 
-    assert result.content_type is None
-    # header-less responses count as HTML: the rendered DOM is all we have
+    assert result.content_type == "text/html; charset=utf-8"
+    # Header-less responses count as HTML: the rendered DOM is all we have, and
+    # page.content() is encoded to UTF-8 for the returned bytes.
     assert result.html == "<html><body>ok</body></html>"
     assert result.raw_bytes == b"<html><body>ok</body></html>"
+
+
+def test_playwright_rewrites_html_charset_to_match_rendered_utf8_bytes(monkeypatch) -> None:
+    response = _FakeResponse(headers={"content-type": "text/html; charset=Shift_JIS"})
+    _install_fake_playwright(
+        monkeypatch,
+        goto_response=response,
+        page_html="<html><body>日本語</body></html>",
+    )
+
+    result = capture_with_playwright("https://example.com/")
+
+    assert result.content_type == "text/html; charset=utf-8"
+    assert result.raw_bytes == "<html><body>日本語</body></html>".encode("utf-8")
 
 
 def test_playwright_capture_callable() -> None:
@@ -136,6 +153,23 @@ def test_playwright_capture_fallback_records_reason_when_playwright_unavailable(
     assert result.metadata["requested_transport"] == "playwright"
     assert result.metadata["transport_fallback_reason"] == "playwright_unavailable"
     assert result.metadata["transport_fallback_error_kind"] == "ImportError"
+
+
+def test_playwright_capture_can_require_the_browser_transport(monkeypatch) -> None:
+    original_import = builtins.__import__
+
+    def fake_import(name, *args, **kwargs):
+        if name == "playwright.sync_api":
+            raise ImportError("not installed")
+        return original_import(name, *args, **kwargs)
+
+    monkeypatch.setattr(builtins, "__import__", fake_import)
+
+    with pytest.raises(RuntimeError, match="Playwright is unavailable"):
+        capture_with_playwright(
+            "https://example.com/",
+            fallback_to_requests=False,
+        )
 
 
 def test_playwright_capture_records_route_discovered_urls_with_temporary_response_bodies(monkeypatch) -> None:

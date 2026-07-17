@@ -49,7 +49,9 @@ def _render_plan_into(plan: Plan, ops: tuple[RenderStep, ...], record: dict, out
             spans.append(RenderedSpan(step.field, "opaque", pos, pos))
             continue
         if step.kind == "iter":
-            for item in record.get(step.field) or []:
+            for index, item in enumerate(record.get(step.field) or []):
+                if index:
+                    pos = _render_plan_into(plan, step.separator, {}, out, spans, pos)
                 pos = _render_plan_into(plan, step.child, item if isinstance(item, dict) else {}, out, spans, pos)
         elif step.kind == "opt":
             sub = record.get(step.field)
@@ -93,7 +95,9 @@ def _render_into(template: Template, record: dict, out: list[str], spans: list[R
             spans.append(RenderedSpan(p.field, "opaque", pos, pos))
             continue                       # §3.4/R5: opaque content is declared-ignored, not reproduced
         if p.kind == "iter":
-            for item in record.get(p.field) or []:
+            for index, item in enumerate(record.get(p.field) or []):
+                if index and p.separator is not None:
+                    pos = _render_into(p.separator, {}, out, spans, pos)
                 pos = _render_into(p.item, item if isinstance(item, dict) else {}, out, spans, pos)
         elif p.kind == "opt":
             sub = record.get(p.field)

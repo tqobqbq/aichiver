@@ -6,8 +6,9 @@ import pytest
 from pydantic import ValidationError
 
 from webarchiver.script_runtime.loader import SCRIPT_ROOT
+from webarchiver.script_runtime.binding import RecordedCapture
 from webarchiver.worker.contracts import ApplySchemaRequest, CaptureRequest, TrialCaptureRequest
-from webarchiver.worker.runtime import run_apply_schema, run_capture
+from webarchiver.worker.runtime import _capture_payload, run_apply_schema, run_capture
 
 
 TRIAL_SCRIPT_PATH = str(SCRIPT_ROOT / "site_packages" / "10" / "capture.py")
@@ -97,6 +98,21 @@ def test_run_capture_free_form_return_yields_empty_payload(monkeypatch) -> None:
 
     assert result.ok
     assert result.payload == {}
+
+
+def test_capture_payload_accepts_explicit_recorded_child_return() -> None:
+    runtime = SimpleNamespace(primary_capture=lambda: None)
+    returned = RecordedCapture(
+        kind="get",
+        id=19,
+        result={"content_type": "text/html"},
+    )
+
+    assert _capture_payload(runtime, returned) == {
+        "content_type": "text/html",
+        "capture_kind": "get",
+        "capture_id": 19,
+    }
 
 
 def test_run_capture_reserved_keys_filtered(monkeypatch) -> None:

@@ -178,11 +178,11 @@ Frontier 调度按发现序轮转扫描 `get_urls`(sweep):补批查询在 `id > 
 
 - `SweepFrontier`(`application/sweep_frontier.py`)维护内存 `scan_id` 前沿与单行 `sweep_state`(`cursor` 完成水位 + `sweep_started_at` + `round_number`);`FrontierRunner.run_next()` 先消费 fast lane(`_fast_lane_item` 对同一 `get_urls` 行与 apex 状态门重新校验),再弹 sweep 下一项
 - `urls` 单表已拆为 `get_urls` / `post_urls`(`db/model_frontier.py`);`get_urls` 带 score/topic_score/uncertainty/content_signature/suppression_reason 与 attempt/success 时间戳,无 state 列、无 claim 列;所有 id 列为 BIGINT
-- 并发是单进程 + 线程池(`application/crawl_pool.py`):选取在协调线程串行进行,执行 fan-out 到 worker(各持独立 Session);同一 apex 至多一个在飞请求 + per-apex 最小间隔(`ApexThrottle`)同时生效;完成结果攒批回写
+- `CrawlPool` 本身是单进程 + 线程池(`application/crawl_pool.py`):选取在协调线程串行进行,执行 fan-out 到 worker(各持独立 Session);被动 capture 按 apex id 使用进程内多 fixed-window LRU。policy 是一组 `(duration_seconds, capacity)` windows；document/未知意图 cost=10，已知非 document cost=1。实际 routed script 的 transport 前 reserve 是权威判断，协调器不做全局 policy peek；拒绝 URL 回进程内 FIFO 队尾，同一 admission cycle 每 URL 最多派发一次，等待全部在飞结果后只有整圈全拒才等最早 retry。淘汰/重启/新 plan 子进程会重置状态，主动 gateway 仅在脚本显式调用时消费
 - `topic_frontier_states` / `frontier_attempts` / `topic_scorer_versions` 表与 `TopicLearningService`、`topic_scorer_training.py`、`frontier_projection_service.py`、`frontier_revisit_policy.py`、`RuntimeFrontierQueue` 均已删除;topic review / active-learning 直接读 `get_urls` 列与 topic labels(`application/topic_review.py`、`topic_active_learning.py`)
 - scorer 版本机制删除:规则打分权重/阈值回归代码常量,FTRL 权重持久化为单个 WAFT 文件,没有 scorer-version 元数据表或盖章查询;`/api/topic-review/scorer-versions*` 路由已下线
 - POST fire-once:`retry_safe`/`idempotency_key`/`pending_human` 状态、`claim_url`、`park_expired_unsafe_post_claims`、人工兜底 dashboard/API 与 `request_method_codes` 码表均已删除
-- robots/sitemaps/rate_limits 模块已删除(零调用方的虚构礼貌层);真实礼貌层由 `crawl_pool` 的 per-apex 最小间隔重建,安全边界由 URL 硬门与 apex 状态门承担
+- robots/sitemaps/rate_limits 旧模块已删除；当前真实礼貌层是 `capture/politeness.py` 的进程内 per-apex fixed-window LRU，安全边界仍由 URL 硬门与 apex 状态门承担
 - 在线学习:每页至多 1 条 fast-feedback URL 的特征短暂驻留进程内 pending cache,抓回 HTML 后按页面主题分训练 FTRL,权重持久化为单个 WAFT 文件
 - Wayback-like 主线保留 capture list/execute/get/manifest/dependency-index/render 和 payload reuse candidate;用户已明确不要 WARC/WACZ 导出,因此不提供 export.warc、export.wacz 或 WACZ integrity route
 - 历史超配控制面已成批删除且不应回流:preservation event log、search/AI notification lifecycle、站点级 AI crawler registry / payload store / LSH 相似度 / selector patch 控制面、schedule worker / planner / recorder、AI billing reconciliation、benchmark dataset 表族(`generated_script_benchmark_datasets` 等)。已删除表名只作为 schema/test 词汇出现,runtime 不返回其兼容契约;AI 生成后的持久事实只使用 script registration、script trials、captures、route packages 和 artifacts

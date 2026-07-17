@@ -5,6 +5,7 @@ from unittest.mock import MagicMock
 import pytest
 
 from webarchiver.application.script_execution import ScriptExecutionService
+from webarchiver.script_runtime.binding import RecordedCapture
 from webarchiver.script_runtime.loader import ScriptNotFoundError
 
 
@@ -16,6 +17,18 @@ def test_script_execution_service_exists() -> None:
 def test_execute_url_method_exists() -> None:
     service = ScriptExecutionService()
     assert callable(service.execute_url)
+
+
+def test_route_resolver_rechecks_apex_folder_without_ttl_cache() -> None:
+    from webarchiver.script_runtime.routing import RouteResolver
+
+    db = MagicMock()
+    db.query.return_value.filter.return_value.scalar.side_effect = [7, 9]
+    resolver = RouteResolver("/scripts", cache_ttl_seconds=3600)
+
+    assert resolver._folder_id(db, "https://example.com/first", None) == 7
+    assert resolver._folder_id(db, "https://example.com/second", None) == 9
+    assert db.query.call_count == 2
 
 
 def test_execute_url_routes_through_default_zero_folder() -> None:
@@ -130,6 +143,34 @@ def test_execute_with_script_can_run_capture_in_worker_boundary() -> None:
     request = worker.execute_capture.call_args.args[0]
     assert request.url == "https://example.com"
     assert request.script_id == 7
+
+
+def test_execute_with_script_honors_explicit_recorded_capture_return() -> None:
+    recorded = RecordedCapture(
+        kind="get",
+        id=77,
+        result={"capture_kind": "get", "capture_id": 77, "artifact_id": 12},
+    )
+    fake_runtime = SimpleNamespace(
+        url_pool=SimpleNamespace(flush=MagicMock(return_value={})),
+        primary_capture=MagicMock(return_value=None),
+    )
+    fake_module = SimpleNamespace(
+        __file__="/tmp/generated.py",
+        capture_url=MagicMock(return_value=recorded),
+    )
+    service = ScriptExecutionService(
+        load_script_module_fn=MagicMock(return_value=fake_module),
+    )
+    service._runtime = MagicMock(return_value=fake_runtime)
+    db = MagicMock()
+
+    result = service.execute_with_script(db, url="https://example.com", script_id=7)
+
+    assert result.capture_id == 77
+    assert result.capture_kind == "get"
+    assert result.result == {"capture_kind": "get", "capture_id": 77, "artifact_id": 12}
+    fake_module.capture_url.assert_called_once_with(script_id=7, url="https://example.com")
 
 
 def test_render_capture_still_calls_module_render_view() -> None:

@@ -572,6 +572,7 @@ def test_trial_artifacts_are_promoted_and_rewritten_before_public_record_write(
         contract = SimpleNamespace(
             record_identity=SimpleNamespace(url_to_record_cardinality="one"),
             runtime_asserts=SimpleNamespace(artifact_refs_must_exist=True),
+            resolve_record=lambda record: (SimpleNamespace(), record),
         )
         persisted_records: list[dict[str, object]] = []
 

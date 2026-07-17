@@ -57,7 +57,7 @@ def materialize_site_package(
     round_trip_samples_by_codec: dict[str, list[dict | str]] | None = None,
     crawler_supersedes: dict[str, int] | None = None,
     plans_module_path: str | None = None,
-    plans: dict[str, int | None] | None = None,
+    plans: dict[str, int | None | dict[str, object]] | None = None,
 ) -> dict[str, object]:
     """Copy authored crawlers, codecs, router — and optionally plans.py with
     its manifest.plans registrations — into a staging site package."""
@@ -124,6 +124,7 @@ def materialize_site_package(
     plan_registrations = _materialize_plans(
         db,
         package_dir=package_dir,
+        target_script_id=resolved_target_script_id,
         plans_module_path=plans_module_path,
         plans=plans or {},
     )
@@ -235,6 +236,8 @@ def _materialize_crawler(
         apex_hostname=apex_hostname,
     )
     codec_html = to_codec_html(codec_template)
+    if to_codec_html(from_codec_html(codec_html)) != codec_html:
+        raise SitePackageError("materialized codec text failed canonical fixed-point")
     codec_plan = compile_codec_html(codec_html)
     samples = samples_for_codec(codec_rel, round_trip_samples_by_codec)
     if not samples:
@@ -318,8 +321,9 @@ def _materialize_plans(
     db: Session,
     *,
     package_dir: Path,
+    target_script_id: int,
     plans_module_path: str | None,
-    plans: dict[str, int | None],
+    plans: dict[str, int | None | dict[str, object]],
 ) -> list[PlanRegistration]:
     """Copy plans.py into the package and register it as a crawler script.
 
@@ -331,20 +335,38 @@ def _materialize_plans(
     source = Path(plans_module_path).expanduser().resolve(strict=False)
     if not source.is_file():
         raise SitePackageError(f"authored plans module not found: {plans_module_path}")
-    registrations = [
-        PlanRegistration(entry=entry, interval_seconds=interval)
-        for entry, interval in sorted(plans.items())
-    ]
-    for registration in registrations:
-        module_file, _func = parse_entrypoint(registration.entry)
+    registrations: list[PlanRegistration] = []
+    for entry, declaration in sorted(plans.items()):
+        module_file, _function = parse_entrypoint(entry)
         if module_file != source.name:
             raise SitePackageError(
-                f"plan entry {registration.entry!r} does not reference the authored module {source.name}"
+                f"plan entry {entry!r} does not reference the authored module {source.name}"
             )
+        if isinstance(declaration, dict):
+            registration = PlanRegistration(
+                entry=entry,
+                interval_seconds=declaration.get("interval_seconds"),
+                max_run_seconds=declaration.get("max_run_seconds"),
+                no_progress_seconds=declaration.get("no_progress_seconds"),
+            )
+        else:
+            registration = PlanRegistration(entry=entry, interval_seconds=declaration)
+        registrations.append(registration)
     dest = package_dir / source.name
     write_text(dest, source.read_text(encoding="utf-8"))
     if isinstance(db, Session):
-        _script_for_path(db, str(dest))
+        # plans.py is a stable package entrypoint, unlike numbered crawler
+        # artifacts. Reusing the already-promoted row avoids a duplicate
+        # unique script_path when a package is rewritten in place. A new
+        # package still gets a staging row, which promotion rewrites normally.
+        production_dest = site_package_dir(target_script_id).resolve(strict=False) / source.name
+        existing = (
+            db.query(CrawlerScript)
+            .filter(CrawlerScript.script_path == str(production_dest))
+            .one_or_none()
+        )
+        if existing is None:
+            _script_for_path(db, str(dest))
     return registrations
 
 

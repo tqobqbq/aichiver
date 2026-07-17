@@ -11,7 +11,8 @@ values are sliced from the original page via run boundaries.
 
 from __future__ import annotations
 
-from bisect import bisect_right
+import re
+from bisect import bisect_left, bisect_right
 from dataclasses import dataclass
 from functools import lru_cache
 
@@ -38,6 +39,23 @@ class DepthToken:
     raw_end: int
     matching_close_start: int | None = None
     matching_close_end: int | None = None
+    attrs: tuple[tuple[str, str], ...] | None = ()
+
+
+@dataclass(frozen=True, slots=True)
+class TagAnchor:
+    kind: str
+    name: str
+    attrs: tuple[tuple[str, str], ...]
+
+
+@dataclass(frozen=True, slots=True)
+class AnchorMatch:
+    start: int
+    end: int
+
+
+AnchorPattern = tuple[str | TagAnchor, ...]
 
 
 @dataclass(frozen=True, slots=True)
@@ -45,12 +63,28 @@ class DepthIndex:
     tokens: tuple[DepthToken, ...]
     close_at: dict[int, int]
     close_end_at: dict[int, int]
+    starts: tuple[int, ...]
 
     def close_start_after(self, open_inner_canon: int) -> int | None:
         return self.close_at.get(open_inner_canon)
 
     def close_end_after(self, open_inner_canon: int) -> int | None:
         return self.close_end_at.get(open_inner_canon)
+
+    def token_at(self, canon_start: int) -> DepthToken | None:
+        index = bisect_left(self.starts, canon_start)
+        if index < len(self.tokens) and self.starts[index] == canon_start:
+            return self.tokens[index]
+        return None
+
+    def iter_tokens(self, start: int, end: int):
+        index = bisect_left(self.starts, start)
+        while index < len(self.tokens):
+            token = self.tokens[index]
+            if token.canon_start >= end:
+                return
+            yield token
+            index += 1
 
 
 @dataclass(slots=True)
@@ -124,6 +158,42 @@ class Canon:
                 return False
         return True
 
+    def find_equivalent(self, pattern: AnchorPattern, start: int = 0, end: int | None = None) -> AnchorMatch | None:
+        """Find a literal pattern while comparing complete HTML tags semantically."""
+        if not pattern:
+            return None
+        end = self.length if end is None else min(end, self.length)
+        start = max(0, start)
+        first = pattern[0]
+        if isinstance(first, TagAnchor):
+            for token in self.depth.iter_tokens(start, end):
+                if _tag_matches(first, token):
+                    match = self._match_equivalent_at(pattern, token.canon_start, end)
+                    if match is not None:
+                        return match
+            return None
+        candidate = self.find(first, start, end)
+        while candidate != -1:
+            match = self._match_equivalent_at(pattern, candidate, end)
+            if match is not None:
+                return match
+            candidate = self.find(first, candidate + 1, end)
+        return None
+
+    def _match_equivalent_at(self, pattern: AnchorPattern, start: int, end: int) -> AnchorMatch | None:
+        cursor = start
+        for part in pattern:
+            if isinstance(part, str):
+                if not self.startswith(part, cursor, end):
+                    return None
+                cursor += len(part)
+                continue
+            token = self.depth.token_at(cursor)
+            if token is None or token.canon_end > end or not _tag_matches(part, token):
+                return None
+            cursor = token.canon_end
+        return AnchorMatch(start, cursor)
+
     def iter_chars(self, start: int = 0, end: int | None = None):
         end = self.length if end is None else min(end, self.length)
         if not self.runs or start >= end:
@@ -177,11 +247,29 @@ def canonicalize(html: str) -> Canon:
         else:
             canon_pos = _append_exact(runs, canon_pos, raw, raw + len(tok.raw))
         if tok.kind == "open":
-            depth_tokens.append(DepthToken(tok.kind, tok.name, depth, before, canon_pos, raw_start, raw_start + len(tok.raw)))
+            depth_tokens.append(DepthToken(
+                tok.kind,
+                tok.name,
+                depth,
+                before,
+                canon_pos,
+                raw_start,
+                raw_start + len(tok.raw),
+                attrs=_semantic_attrs(tok.attrs),
+            ))
             stack.append((tok.name, len(depth_tokens) - 1, canon_pos))   # inner start = canon pos right after this open tag
             depth += 1
         elif tok.kind == "void":
-            depth_tokens.append(DepthToken(tok.kind, tok.name, depth, before, canon_pos, raw_start, raw_start + len(tok.raw)))
+            depth_tokens.append(DepthToken(
+                tok.kind,
+                tok.name,
+                depth,
+                before,
+                canon_pos,
+                raw_start,
+                raw_start + len(tok.raw),
+                attrs=_semantic_attrs(tok.attrs),
+            ))
         elif tok.kind == "close":
             matched_index = None
             for k in range(len(stack) - 1, -1, -1):   # match by name; discard implicitly-closed inner frames
@@ -193,7 +281,15 @@ def canonicalize(html: str) -> Canon:
                     depth = len(stack)
                     break
             close_depth = len(stack)
-            depth_tokens.append(DepthToken(tok.kind, tok.name, close_depth, before, canon_pos, raw_start, raw_start + len(tok.raw)))
+            depth_tokens.append(DepthToken(
+                tok.kind,
+                tok.name,
+                close_depth,
+                before,
+                canon_pos,
+                raw_start,
+                raw_start + len(tok.raw),
+            ))
             if matched_index is not None:
                 open_tok = depth_tokens[matched_index]
                 depth_tokens[matched_index] = DepthToken(
@@ -206,15 +302,17 @@ def canonicalize(html: str) -> Canon:
                     open_tok.raw_end,
                     before,
                     canon_pos,
+                    open_tok.attrs,
                 )
         if tok.kind == "close" and tok.name == "pre" and pre:
             pre -= 1
         raw += len(tok.raw)
     frozen = tuple(runs)
+    frozen_depth = tuple(depth_tokens)
     return Canon(
         html=html,
         runs=frozen,
-        depth=DepthIndex(tuple(depth_tokens), close_at, close_end_at),
+        depth=DepthIndex(frozen_depth, close_at, close_end_at, tuple(token.canon_start for token in frozen_depth)),
         _ends=tuple(run.end for run in frozen),
         length=canon_pos,
     )
@@ -253,6 +351,22 @@ def _fold_text(text: str, base: int, canon_pos: int, runs: list[CanonRun]) -> in
     return canon_pos
 
 
+def _semantic_attrs(attrs: tuple[tuple[str, str, str], ...]) -> tuple[tuple[str, str], ...] | None:
+    names = [name for name, _value, _quote in attrs]
+    if len(names) != len(set(names)):
+        return None
+    return tuple(sorted((name, value) for name, value, _quote in attrs))
+
+
+def _tag_matches(expected: TagAnchor, observed: DepthToken) -> bool:
+    return (
+        observed.attrs is not None
+        and observed.kind == expected.kind
+        and observed.name == expected.name
+        and observed.attrs == expected.attrs
+    )
+
+
 @lru_cache(maxsize=4096)
 def _kmp_lps(pattern: str) -> tuple[int, ...]:
     lps = [0] * len(pattern)
@@ -271,6 +385,41 @@ def _kmp_lps(pattern: str) -> tuple[int, ...]:
 
 
 @lru_cache(maxsize=8192)
-def canon_literal(literal: str) -> str:
+def canon_literal(literal: str, *, partial_tag_tail: bool = False) -> str:
     """Canonical form of a template literal (cached — literals are bounded and repeat)."""
+    if partial_tag_tail:
+        tail = re.match(r"\A([^<]*>)[ \t\r\n]+(?=<)", literal)
+        if tail is not None:
+            return canonicalize(tail.group(1)).to_text() + canonicalize(literal[tail.end():]).to_text()
     return canonicalize(literal).to_text()
+
+
+@lru_cache(maxsize=8192)
+def anchor_pattern(literal: str) -> AnchorPattern | None:
+    """Compile complete tags in a literal into quote/order-insensitive signatures."""
+    canon = canonicalize(literal)
+    if not canon.depth.tokens:
+        return None
+    text = canon.to_text()
+    parts: list[str | TagAnchor] = []
+    cursor = 0
+    for token in canon.depth.tokens:
+        raw = literal[token.raw_start:token.raw_end]
+        if not token.name or not raw.rstrip().endswith(">") or token.attrs is None:
+            return None
+        if token.canon_start > cursor:
+            _append_pattern_text(parts, text[cursor:token.canon_start])
+        parts.append(TagAnchor(token.kind, token.name, token.attrs))
+        cursor = token.canon_end
+    if cursor < len(text):
+        _append_pattern_text(parts, text[cursor:])
+    return tuple(parts)
+
+
+def _append_pattern_text(parts: list[str | TagAnchor], text: str) -> None:
+    if not text:
+        return
+    if parts and isinstance(parts[-1], str):
+        parts[-1] += text
+    else:
+        parts.append(text)

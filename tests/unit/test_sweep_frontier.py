@@ -8,7 +8,7 @@ import pytest
 from sqlalchemy import create_engine
 from sqlalchemy.orm import sessionmaker
 
-from webarchiver.application.sweep_frontier import SweepFrontier, SweepOutcome
+from webarchiver.application.sweep_frontier import SweepFrontier, SweepItem, SweepOutcome
 from webarchiver.db.models import ApexDomain, FullDomain, GetUrl, SweepState
 from webarchiver.db.session import Base
 
@@ -149,6 +149,193 @@ def test_round_barrier_holds_while_a_selection_is_outstanding(db) -> None:
     reselected = sweep.next_url(db)
     assert reselected is not None and reselected.url_id == outstanding.url_id
     assert sweep.status()["round_number"] == round_before + 1
+
+
+def test_poll_distinguishes_item_barrier_round_wait_and_rollover(db, monkeypatch) -> None:
+    _seed_urls(db, 1)
+    clock = {"now": 1000.0}
+    monkeypatch.setattr(
+        "webarchiver.application.sweep_frontier.time.monotonic",
+        lambda: clock["now"],
+    )
+    sweep = SweepFrontier(flush_every=100, min_round_interval_seconds=10.0)
+
+    selected = sweep.poll_next(db)
+    assert selected.kind == "item"
+    assert selected.item is not None
+    assert sweep.poll_next(db).kind == "barrier"
+
+    sweep.record_outcome(
+        db,
+        SweepOutcome(url_id=selected.item.url_id, attempted_at=datetime.now(UTC)),
+    )
+    waiting = sweep.poll_next(db)
+    assert waiting.kind == "round_wait"
+    assert waiting.wait_seconds == pytest.approx(10.0)
+
+    clock["now"] += 10.0
+    rollover = sweep.poll_next(db)
+    assert rollover.kind == "rollover"
+    assert rollover.completed_round_number == 1
+    assert rollover.round_number == 2
+
+
+def test_deferred_item_moves_to_fifo_tail_and_cycle_boundary_is_explicit(db) -> None:
+    rows = _seed_urls(db, 3)
+    sweep = SweepFrontier(batch_size=3, flush_every=100)
+
+    first = sweep.poll_next(db)
+    assert first.kind == "item" and first.item is not None
+    sweep.defer_selected_to_back(
+        db,
+        first.item,
+        SweepOutcome(
+            url_id=first.item.url_id,
+            attempted_at=datetime.now(UTC),
+            durable=False,
+        ),
+    )
+
+    attempted = {first.item.url_id}
+    second = sweep.poll_next(db, exclude_url_ids=attempted)
+    assert second.kind == "item" and second.item is not None
+    assert second.item.url_id == rows[1].id
+    sweep.defer_selected_to_back(
+        db,
+        second.item,
+        SweepOutcome(
+            url_id=second.item.url_id,
+            attempted_at=datetime.now(UTC),
+            durable=False,
+        ),
+    )
+    attempted.add(second.item.url_id)
+
+    third = sweep.poll_next(db, exclude_url_ids=attempted)
+    assert third.kind == "item" and third.item is not None
+    assert third.item.url_id == rows[2].id
+    sweep.defer_selected_to_back(
+        db,
+        third.item,
+        SweepOutcome(
+            url_id=third.item.url_id,
+            attempted_at=datetime.now(UTC),
+            durable=False,
+        ),
+    )
+    attempted.add(third.item.url_id)
+
+    assert sweep.poll_next(db, exclude_url_ids=attempted).kind == "queue_cycle"
+
+    # A complete all-deferred rotation restores the FIFO's original order for
+    # the next admission cycle.
+    retried = sweep.poll_next(db)
+    assert retried.kind == "item" and retried.item is not None
+    assert retried.item.url_id == rows[0].id
+
+
+def test_deferred_enqueue_precedes_flush_watermark_calculation(db) -> None:
+    (row,) = _seed_urls(db, 1)
+    sweep = SweepFrontier(batch_size=1, flush_every=1)
+    selected = sweep.poll_next(db)
+    assert selected.kind == "item" and selected.item is not None
+
+    sweep.defer_selected_to_back(
+        db,
+        selected.item,
+        SweepOutcome(
+            url_id=selected.item.url_id,
+            attempted_at=datetime.now(UTC),
+            durable=False,
+        ),
+    )
+
+    state = db.get(SweepState, 1)
+    assert state.cursor == row.id - 1
+    assert db.get(GetUrl, row.id).last_attempted_at is None
+    assert sweep.status()["queue_size"] == 1
+
+
+def test_round_tail_defers_urls_inserted_mid_round(db) -> None:
+    rows = _seed_urls(db, 2)
+    sweep = SweepFrontier(batch_size=1, flush_every=100)
+
+    first = sweep.poll_next(db)
+    assert first.kind == "item" and first.item is not None
+    sweep.record_outcome(
+        db,
+        SweepOutcome(url_id=first.item.url_id, attempted_at=datetime.now(UTC)),
+    )
+
+    added = GetUrl(
+        full_domain_id=rows[0].full_domain_id,
+        scheme_code=1,
+        path="/inserted-mid-round",
+        original_url="https://example.com/inserted-mid-round",
+    )
+    db.add(added)
+    db.commit()
+
+    current_round: list[int] = [first.item.url_id]
+    while True:
+        poll = sweep.poll_next(db)
+        if poll.kind == "item":
+            assert poll.item is not None
+            current_round.append(poll.item.url_id)
+            sweep.record_outcome(
+                db,
+                SweepOutcome(url_id=poll.item.url_id, attempted_at=datetime.now(UTC)),
+            )
+            continue
+        if poll.kind == "rollover":
+            break
+        assert poll.kind != "barrier"
+
+    assert current_round == [row.id for row in rows]
+    assert added.id not in current_round
+
+    next_round: list[int] = []
+    while len(next_round) < 3:
+        poll = sweep.poll_next(db)
+        assert poll.kind == "item"
+        assert poll.item is not None
+        next_round.append(poll.item.url_id)
+        sweep.record_outcome(
+            db,
+            SweepOutcome(url_id=poll.item.url_id, attempted_at=datetime.now(UTC)),
+        )
+    assert next_round == [rows[0].id, rows[1].id, added.id]
+
+
+def test_fast_lane_selection_joins_barrier_and_is_not_selected_twice(db) -> None:
+    rows = _seed_urls(db, 2)
+    apex = db.query(ApexDomain).one()
+    sweep = SweepFrontier(batch_size=10, flush_every=100)
+    fast = SweepItem(
+        url_id=rows[1].id,
+        url=rows[1].original_url,
+        apex_id=apex.id,
+        apex_key=apex.apex_hostname,
+    )
+
+    registered = sweep.register_fast_lane(db, fast)
+    assert registered is not None and registered.kind == "item"
+    assert sweep.register_fast_lane(db, fast) is None
+
+    ordinary = sweep.poll_next(db)
+    assert ordinary.kind == "item"
+    assert ordinary.item is not None and ordinary.item.url_id == rows[0].id
+    sweep.record_outcome(
+        db,
+        SweepOutcome(url_id=ordinary.item.url_id, attempted_at=datetime.now(UTC)),
+    )
+    assert sweep.poll_next(db).kind == "barrier"
+
+    sweep.record_outcome(
+        db,
+        SweepOutcome(url_id=fast.url_id, attempted_at=datetime.now(UTC)),
+    )
+    assert sweep.poll_next(db).kind == "rollover"
 
 
 def test_restart_rescans_from_watermark_with_bounded_reattempt(db) -> None:

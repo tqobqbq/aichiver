@@ -3,11 +3,13 @@ from __future__ import annotations
 from collections.abc import Iterator
 from contextlib import contextmanager
 import json
+import os
 import shutil
 import tempfile
 from pathlib import Path
 from typing import Any
 
+from sqlalchemy import event
 from sqlalchemy.orm import Session
 
 from webarchiver.db.models import CrawlerScript
@@ -52,8 +54,22 @@ def atomic_site_package_promotion(db: Session, *, package: Any) -> Iterator[Path
         expected_apex_domain_id=int(package.apex_domain_id),
         target_dir=target_dir,
     )
-    rollback = _PromotionRollback.capture(db, package=package, target_dir=target_dir)
+    rollback = _PromotionRollback.capture(
+        db,
+        package=package,
+        source_dir=source_dir,
+        target_dir=target_dir,
+    )
+    publication_token: str | None = None
+    finalization_deferred = False
     try:
+        from webarchiver.application.plan_process import (
+            begin_package_publication,
+            register_package_publication_owner,
+        )
+
+        publication_token = begin_package_publication(target_dir, target_script_id)
+        register_package_publication_owner(db, target_script_id, publication_token)
         if source_dir != target_dir:
             _apply_promotion(
                 db,
@@ -63,11 +79,85 @@ def atomic_site_package_promotion(db: Session, *, package: Any) -> Iterator[Path
                 source_manifest=source_manifest,
             )
         yield target_dir
+        _finalize_promotion_after_root_transaction(
+            db,
+            rollback=rollback,
+            target_dir=target_dir,
+            target_script_id=target_script_id,
+            publication_token=publication_token,
+        )
+        finalization_deferred = True
     except BaseException:
         rollback.restore()
+        if publication_token is not None:
+            from webarchiver.application.plan_process import (
+                clear_package_publication_owner,
+                finish_package_publication,
+            )
+
+            finish_package_publication(target_dir, target_script_id, publication_token)
+            clear_package_publication_owner(db, target_script_id, publication_token)
+        rollback.cleanup()
         raise
     finally:
+        # On success the backup and gate live through the root transaction.
+        # The registered finalizer owns both; on failure the except block did.
+        if not finalization_deferred and publication_token is None:
+            rollback.cleanup()
+
+
+def _finalize_promotion_after_root_transaction(
+    db: object,
+    *,
+    rollback: "_PromotionRollback",
+    target_dir: Path,
+    target_script_id: int,
+    publication_token: str,
+) -> None:
+    """Retain rollback bytes and the plan gate through the root DB outcome."""
+
+    from webarchiver.application.plan_process import (
+        clear_package_publication_owner,
+        finish_package_publication,
+    )
+
+    if not isinstance(db, Session) or not db.in_transaction():
         rollback.cleanup()
+        finish_package_publication(target_dir, target_script_id, publication_token)
+        clear_package_publication_owner(db, target_script_id, publication_token)
+        return
+
+    outcome: str | None = None
+    finalized = False
+
+    def after_commit(session) -> None:
+        nonlocal outcome
+        if not session.in_nested_transaction():
+            outcome = "committed"
+
+    def after_rollback(session) -> None:
+        nonlocal outcome
+        if not session.in_nested_transaction():
+            outcome = "rolled_back"
+
+    def after_transaction_end(_session, transaction) -> None:
+        nonlocal finalized
+        if finalized or getattr(transaction, "parent", None) is not None:
+            return
+        finalized = True
+        try:
+            # A missing commit signal (session close, failed commit, unusual
+            # driver path) is fail-safe rollback, never implicit publication.
+            if outcome != "committed":
+                rollback.restore()
+        finally:
+            rollback.cleanup()
+            finish_package_publication(target_dir, target_script_id, publication_token)
+            clear_package_publication_owner(db, target_script_id, publication_token)
+
+    event.listen(db, "after_commit", after_commit)
+    event.listen(db, "after_rollback", after_rollback)
+    event.listen(db, "after_transaction_end", after_transaction_end)
 
 
 def _apply_promotion(
@@ -106,7 +196,14 @@ class _PromotionRollback:
         self.original_package_path = str(package.package_path)
 
     @classmethod
-    def capture(cls, db: Session, *, package: Any, target_dir: Path) -> "_PromotionRollback":
+    def capture(
+        cls,
+        db: Session,
+        *,
+        package: Any,
+        source_dir: Path,
+        target_dir: Path,
+    ) -> "_PromotionRollback":
         backup_root = Path(tempfile.mkdtemp(prefix="webarchiver-site-package-promotion-"))
         target_existed = target_dir.exists()
         try:
@@ -114,7 +211,12 @@ class _PromotionRollback:
                 if not target_dir.is_dir():
                     raise SitePackageError(f"site package target is not a directory: {target_dir}")
                 shutil.copytree(target_dir, backup_root / "package", symlinks=True)
-            rows = list(db.query(CrawlerScript).all())
+            source_prefix = str(source_dir).rstrip("/") + "/"
+            rows = list(
+                db.query(CrawlerScript)
+                .filter(CrawlerScript.script_path.startswith(source_prefix))
+                .all()
+            )
             script_paths = [(row, str(row.script_path)) for row in rows]
             return cls(
                 package=package,
@@ -176,7 +278,17 @@ def _promote_file(
             indent=2,
             sort_keys=True,
         ).encode("utf-8") + b"\n"
-    dest.write_bytes(payload)
+    fd, temporary = tempfile.mkstemp(prefix=f".{dest.name}.", dir=str(dest.parent))
+    try:
+        with os.fdopen(fd, "wb") as handle:
+            handle.write(payload)
+        os.replace(temporary, dest)
+    except BaseException:
+        try:
+            os.unlink(temporary)
+        except FileNotFoundError:
+            pass
+        raise
 
 
 def _is_numbered_crawler_artifact(relative: Path) -> bool:
@@ -203,7 +315,12 @@ def _merged_manifest(source: SiteAiPackageManifest, target_dir: Path) -> SiteAiP
 
 
 def _rewrite_script_paths_under(db: Session, *, source_dir: Path, target_dir: Path) -> None:
-    rows = db.query(CrawlerScript).all()
+    source_prefix = str(source_dir).rstrip("/") + "/"
+    rows = (
+        db.query(CrawlerScript)
+        .filter(CrawlerScript.script_path.startswith(source_prefix))
+        .all()
+    )
     for row in rows:
         old_path = Path(row.script_path).expanduser().resolve(strict=False)
         if not path_is_under(old_path, source_dir):

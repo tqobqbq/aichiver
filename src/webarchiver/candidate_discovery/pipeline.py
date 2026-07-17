@@ -2,10 +2,9 @@ from __future__ import annotations
 
 import random
 from dataclasses import dataclass, field
+from collections.abc import Callable
 from typing import Any
 from urllib.parse import urljoin
-
-from selectolax.parser import HTMLParser
 
 from webarchiver.ai.online_model import predict_expected_reward
 from webarchiver.candidate_discovery.config import UrlFilterPolicy, cached_url_filter_policy
@@ -14,7 +13,7 @@ from webarchiver.candidate_discovery.frontier_gate import apex_domain_id, eligib
 from webarchiver.candidate_discovery.hard_filters import apply_hard_filters, is_asset_url
 from webarchiver.candidate_discovery.pending import PENDING_TRAINING_FEATURES
 from webarchiver.candidate_discovery.rule_scorer import score_candidate
-from webarchiver.candidate_discovery.types import UrlCandidate
+from webarchiver.candidate_discovery.types import HtmlDiscoveryContext, UrlCandidate
 from webarchiver.parsing.links import extract_links
 from webarchiver.scoring.scale import clamp_score
 from webarchiver.scoring.topic_profile import TopicProfile
@@ -54,6 +53,8 @@ class DiscoveredUrlIngestor:
         html: str,
         topic_profile: TopicProfile | None,
         source_page_score: int,
+        extract_candidates: Callable[[HtmlDiscoveryContext], list[UrlCandidate]] | None = None,
+        evaluate_candidate: Callable[[UrlCandidate, HtmlDiscoveryContext], UrlCandidate] | None = None,
     ) -> DiscoveryIngestResult:
         if not html:
             return DiscoveryIngestResult(
@@ -61,12 +62,17 @@ class DiscoveredUrlIngestor:
                 fast_feedback_url_id=None,
                 diagnostics=[{"stage": "extract", "status": "skipped", "reason": "empty_html"}],
             )
-        candidates = self._build_candidates(source_url, html)
-        scored = self._score_candidates(
-            candidates,
-            topic_profile=topic_profile,
+        context = HtmlDiscoveryContext(
+            source_url=source_url,
+            html=html,
             source_page_score=source_page_score,
+            topic_profile=topic_profile,
+            policy=self.policy,
         )
+        extractor = extract_candidates or extract_html_url_candidates
+        evaluator = evaluate_candidate or evaluate_html_url_candidate
+        candidates = extractor(context)
+        scored = self._evaluate_html_candidates(candidates, context=context, evaluator=evaluator)
         admitted = self._admit(ctx, scored)
         fast_feedback_url_id = self._select_fast_feedback(ctx, admitted)
         return DiscoveryIngestResult(
@@ -108,74 +114,20 @@ class DiscoveredUrlIngestor:
             diagnostics=self._diagnose_candidates(candidates, fast_feedback_url_id=None, extract_stage="network_extract"),
         )
 
-    def _build_candidates(self, source_url: str, html: str) -> list[UrlCandidate]:
-        candidates: list[UrlCandidate] = []
-        seen: set[str] = set()
-        for link in extract_links(source_url, html):
-            if link.raw_href.strip().startswith("#") or link.target_url in seen:
-                continue
-            seen.add(link.target_url)
-            candidates.append(
-                UrlCandidate(
-                    url=link.target_url,
-                    source_url=source_url,
-                    source_attr="href",
-                    source_selector="a[href]",
-                    raw_value=link.raw_href,
-                    anchor_text=link.anchor_text,
-                    surrounding_text=link.surrounding_text,
-                    title_text=link.title_text,
-                    dom_region=link.dom_region,
-                    rel=link.rel,
-                )
-            )
-        tree = HTMLParser(html)
-        for selector, attr in (("img[src]", "src"), ("script[src]", "src"), ("link[href]", "href"), ("iframe[src]", "src")):
-            for node in tree.css(selector):
-                value = node.attributes.get(attr)
-                if not value or str(value).strip().startswith("#"):
-                    continue
-                absolute_url = urljoin(source_url, value)
-                if absolute_url in seen:
-                    continue
-                seen.add(absolute_url)
-                candidates.append(
-                    UrlCandidate(
-                        url=absolute_url,
-                        source_url=source_url,
-                        source_attr=attr,
-                        source_selector=selector,
-                        raw_value=value,
-                    )
-                )
-        return candidates
-
-    def _score_candidates(
+    def _evaluate_html_candidates(
         self,
         candidates: list[UrlCandidate],
         *,
-        topic_profile: TopicProfile | None,
-        source_page_score: int,
+        context: HtmlDiscoveryContext,
+        evaluator: Callable[[UrlCandidate, HtmlDiscoveryContext], UrlCandidate],
     ) -> list[UrlCandidate]:
         scored: list[UrlCandidate] = []
-        seen_canonical: set[str] = set()
         for candidate in candidates:
-            candidate = apply_hard_filters(candidate, self.policy)
-            _mark_canonical_duplicate(candidate, seen_canonical)
-            if candidate.rejected:
-                scored.append(candidate)
-                continue
-            if is_asset_url(candidate.url, self.policy):
-                self._score_as_asset(candidate, source_page_score)
-            else:
-                candidate = score_candidate(
-                    candidate,
-                    topic_profile=topic_profile,
-                    source_page_score=source_page_score,
-                )
-                candidate.score.ml_score = predict_expected_reward(candidate.score.feature_vector)
-                candidate.score.priority_score = clamp_score(candidate.score.rule_score + candidate.score.ml_score * 20.0)
+            candidate = evaluator(candidate, context)
+            if not isinstance(candidate, UrlCandidate):
+                raise TypeError("evaluate_url_candidate must return UrlCandidate")
             scored.append(candidate)
+        _mark_weaker_canonical_duplicates(scored)
         return scored
 
     def _score_as_asset(self, candidate: UrlCandidate, source_page_score: int) -> None:
@@ -297,6 +249,119 @@ def _mark_canonical_duplicate(candidate: UrlCandidate, seen_canonical: set[str])
         seen_canonical.add(candidate.canonical_key)
 
 
+def _mark_weaker_canonical_duplicates(candidates: list[UrlCandidate]) -> None:
+    """Keep the strongest HTML occurrence after every occurrence is evaluated.
+
+    The same target often appears in navigation and main content. Deduplicating
+    during extraction would discard the later DOM evidence before a script can
+    judge it, so HTML candidates compete only after their structure-aware
+    scores are available.
+    """
+
+    winners: dict[str, UrlCandidate] = {}
+    for candidate in candidates:
+        if not candidate.accepted or not candidate.canonical_key:
+            continue
+        current = winners.get(candidate.canonical_key)
+        if current is None:
+            winners[candidate.canonical_key] = candidate
+            continue
+        if _candidate_evidence_rank(candidate) > _candidate_evidence_rank(current):
+            _reject_as_canonical_duplicate(current)
+            winners[candidate.canonical_key] = candidate
+        else:
+            _reject_as_canonical_duplicate(candidate)
+
+
+def _candidate_evidence_rank(candidate: UrlCandidate) -> tuple[int, int, int]:
+    return (
+        candidate.score.priority_score,
+        candidate.score.relevance_score,
+        candidate.score.discovery_score,
+    )
+
+
+def _reject_as_canonical_duplicate(candidate: UrlCandidate) -> None:
+    candidate.decision = "hard_rejected"
+    candidate.reject_reason = "duplicate-canonical-url"
+
+
+def extract_html_url_candidates(context: HtmlDiscoveryContext) -> list[UrlCandidate]:
+    """Extract transient URL candidates while retaining link/DOM evidence."""
+
+    candidates: list[UrlCandidate] = []
+    for link in extract_links(
+        context.source_url,
+        context.html,
+        document=context.document,
+    ):
+        if link.raw_href.strip().startswith("#"):
+            continue
+        candidates.append(
+            UrlCandidate(
+                url=link.target_url,
+                source_url=context.source_url,
+                source_attr="href",
+                source_selector="a[href]",
+                raw_value=link.raw_href,
+                anchor_text=link.anchor_text,
+                surrounding_text=link.surrounding_text,
+                title_text=link.title_text,
+                dom_region=link.dom_region,
+                rel=link.rel,
+            )
+        )
+    for selector, attr in (
+        ("img[src]", "src"),
+        ("script[src]", "src"),
+        ("link[href]", "href"),
+        ("iframe[src]", "src"),
+    ):
+        for node in context.document.css(selector):
+            value = node.attributes.get(attr)
+            if not value or str(value).strip().startswith("#"):
+                continue
+            absolute_url = urljoin(context.source_url, value)
+            candidates.append(
+                UrlCandidate(
+                    url=absolute_url,
+                    source_url=context.source_url,
+                    source_attr=attr,
+                    source_selector=selector,
+                    raw_value=value,
+                )
+            )
+    return candidates
+
+
+def evaluate_html_url_candidate(
+    candidate: UrlCandidate,
+    context: HtmlDiscoveryContext,
+) -> UrlCandidate:
+    """Apply the default safety, relevance, structure, and online-model judgment."""
+
+    candidate = apply_hard_filters(candidate, context.policy)
+    if candidate.rejected:
+        return candidate
+    if is_asset_url(candidate.url, context.policy):
+        asset_score = clamp_score(
+            context.source_page_score - context.policy.asset_cost_penalty
+        )
+        candidate.score.priority_score = asset_score
+        candidate.score.rule_score = asset_score
+        return candidate
+    candidate = score_candidate(
+        candidate,
+        topic_profile=context.topic_profile,
+        source_page_score=context.source_page_score,
+    )
+    candidate.score.ml_score = predict_expected_reward(candidate.score.feature_vector)
+    candidate.score.priority_score = clamp_score(
+        candidate.score.rule_score + candidate.score.ml_score * 20.0
+    )
+    return candidate
+
+
 def _candidate_diagnostic(
     candidate: UrlCandidate,
     *,
@@ -323,6 +388,7 @@ def _candidate_diagnostic(
         "raw_value": candidate.raw_value,
         "source_attr": candidate.source_attr,
         "source_selector": candidate.source_selector,
+        "dom_region": candidate.dom_region,
         "decision": candidate.decision,
         "reject_reason": candidate.reject_reason,
         "penalties": list(candidate.penalty_reasons),

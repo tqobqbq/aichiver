@@ -14,6 +14,7 @@ from webarchiver.application.script_execution_types import (
     TrialCapturedResult,
     TrialExecutionError,
 )
+from webarchiver.capture.politeness import RateLimitDeferred
 from webarchiver.db.enums import ScriptStatus
 from webarchiver.db.models import ApexDomain, Artifact, CrawlerScript, SiteAiPackage
 from webarchiver.db.session import current_trial_schema
@@ -264,6 +265,12 @@ class SiteAiExecutionService:
             if stage == STAGING_STAGE and trial is not None:
                 return TrialCapturedResult(package_id=package.id, trial_run_id=trial.id)
             return result
+        except RateLimitDeferred:
+            # Capacity denied the next ladder transport attempt. A replayable
+            # GET may already have completed an earlier tier, but this remains
+            # a scheduler deferral rather than evidence that staging code
+            # failed or that a production package should be frozen.
+            raise
         except Exception as exc:
             if stage == STAGING_STAGE and trial is not None:
                 record_trial_failure(db, package=package, trial=trial, failure=exc)
@@ -286,6 +293,35 @@ class SiteAiExecutionService:
         return staging.execution_context(db, schema)
 
     def route_package_script(
+        self,
+        db: Session,
+        *,
+        package: SiteAiPackage,
+        url: str,
+        stage: str,
+    ) -> SiteAiRouteSelection:
+        if stage == PRODUCTION_STAGE and package.script_id is not None:
+            from webarchiver.application.plan_process import package_route_read_guard
+
+            with package_route_read_guard(
+                Path(package.package_path),
+                int(package.script_id),
+                db=db,
+            ):
+                return self._route_package_script_unlocked(
+                    db,
+                    package=package,
+                    url=url,
+                    stage=stage,
+                )
+        return self._route_package_script_unlocked(
+            db,
+            package=package,
+            url=url,
+            stage=stage,
+        )
+
+    def _route_package_script_unlocked(
         self,
         db: Session,
         *,

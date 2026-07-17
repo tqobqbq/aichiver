@@ -152,4 +152,3 @@ class ApexCredential(TimestampMixin, SoftDeleteMixin, Base):
     username_enc: Mapped[str] = mapped_column(Text, nullable=False)
     secret_enc: Mapped[str] = mapped_column(Text, nullable=False)
     success_markers_json: Mapped[dict | None] = mapped_column(JSONB, nullable=True)
-

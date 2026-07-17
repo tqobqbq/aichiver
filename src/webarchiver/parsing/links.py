@@ -4,7 +4,7 @@ import re
 from dataclasses import dataclass
 from urllib.parse import urljoin
 
-from selectolax.parser import Node
+from selectolax.parser import HTMLParser, Node
 
 from webarchiver.parsing.html import parse_html
 
@@ -221,8 +221,13 @@ def _dom_region(node: Node) -> str:
     return "body"
 
 
-def extract_links(base_url: str, html: str) -> list[ExtractedLink]:
-    tree = parse_html(html)
+def extract_links(
+    base_url: str,
+    html: str,
+    *,
+    document: HTMLParser | None = None,
+) -> list[ExtractedLink]:
+    tree = document if document is not None else parse_html(html)
     links: list[ExtractedLink] = []
     for node in tree.css("a[href]"):
         href = node.attributes.get("href")

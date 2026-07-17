@@ -17,6 +17,33 @@ def test_round_trip_induced_template_is_lossless():
     assert to_codec_html(from_codec_html(codec)) == codec
 
 
+def test_contract_meta_order_is_canonical_before_first_serialization():
+    template = Template(
+        parts=[
+            "<main><h1>",
+            Hole(field="title"),
+            "</h1><span>",
+            Hole(field="title_copy", derive=["identity", {"field": "title"}]),
+            "</span></main>",
+        ],
+        meta={
+            "extraction_engine": "codec",
+            "derives": {
+                "title_copy": {
+                    "fn": ["identity", {"field": "title"}],
+                    "type": "string",
+                    "on_fail": "hard_fail",
+                }
+            },
+        },
+    )
+
+    codec = to_codec_html(template)
+
+    assert codec.index('"derives"') < codec.index('"extraction_engine"')
+    assert to_codec_html(from_codec_html(codec)) == codec
+
+
 def test_round_trip_all_hole_kinds_and_metadata():
     t = Template(
         parts=[
@@ -91,6 +118,74 @@ def test_iterator_explicit_max_count_is_visible_and_parsed_back():
     assert rt.fields["items"].max_count == 5
 
 
+def test_iterator_count_on_void_item_is_a_codec_fixed_point():
+    t = Template(
+        parts=[
+            "<head>",
+            Hole(
+                field="metadata",
+                kind="iter",
+                item=Template(parts=['<meta name="', Hole(field="name"), '" content="', Hole(field="value"), '" />']),
+                count=(1, 2, 4),
+            ),
+            "</head>",
+        ],
+    )
+
+    codec = to_codec_html(t)
+    reparsed = from_codec_html(codec)
+
+    assert 'content="{{value}}" data-wa--min-count="1" />' in codec
+    assert '/ data-wa--min-count' not in codec
+    assert codec.count('data-wa--min-count="1"') == 1
+    assert reparsed.fields["metadata"].item.parts[-1] == '" />'
+    assert to_codec_html(reparsed) == codec
+
+
+def test_iterator_count_preserves_whitespace_before_tag_close_at_fixed_point():
+    t = Template(parts=[
+        "<nav>",
+        Hole(
+            field="links",
+            kind="iter",
+            item=Template(parts=['<a href="/fixed" >', Hole(field="label"), "</a>"]),
+            count=(1, 1, 3),
+        ),
+        "</nav>",
+    ])
+
+    codec = to_codec_html(t)
+
+    assert '<a href="/fixed" data-wa--min-count="1" >' in codec
+    assert to_codec_html(from_codec_html(codec)) == codec
+
+
+def test_iterator_count_ignores_tag_text_inside_leading_comment():
+    template = Template(parts=[
+        "<head>",
+        Hole(
+            field="metadata",
+            kind="iter",
+            item=Template(parts=[
+                "<!-- <fake> --><meta name=\"",
+                Hole(field="name"),
+                '" content="fixed">',
+            ]),
+            count=(1, 1, 2),
+        ),
+        "</head>",
+    ])
+
+    codec = to_codec_html(template)
+    reparsed = from_codec_html(codec)
+
+    assert '<!-- <fake> --><meta name="{{name}}" content="fixed" data-wa--min-count="1">' in codec
+    assert "data-wa--min-count" not in "".join(
+        part for part in reparsed.fields["metadata"].item.parts if isinstance(part, str)
+    )
+    assert to_codec_html(reparsed) == codec
+
+
 def test_iterator_count_controls_are_fail_closed():
     import pytest
 
@@ -135,9 +230,9 @@ def test_literal_double_brace_is_escaped_not_a_hole():
     assert rt.parts[0] == "<div>{{notahole}}</div><h1>"
 
 
-def test_rawtext_literal_double_brace_does_not_need_escaping():
+def test_rawtext_literal_double_brace_is_escaped_and_remains_literal():
     codec = to_codec_html(Template(parts=["<script>var x = {{notahole}};</script><h1>", Hole(field="h"), "</h1>"]))
-    assert "\\{{notahole}}" not in codec
+    assert "\\{{notahole}}" in codec
     rt = from_codec_html(codec)
 
     assert rt.parts[0] == "<script>var x = {{notahole}};</script><h1>"
@@ -160,6 +255,25 @@ def test_rawtext_standalone_triple_stash_remains_rich_hole():
     assert hole.field == "data"
     assert hole.content_kind == "rich_html"
     assert hole.embedded == "__NEXT_DATA__"
+
+
+def test_atomic_hole_inside_rawtext_survives_semantic_round_trip():
+    template = Template(parts=[
+        "<html><head><title>",
+        Hole(field="title"),
+        "</title><script>window.literal = {{site_owned}};</script></head></html>",
+    ])
+
+    codec = to_codec_html(template)
+    reparsed = from_codec_html(codec)
+
+    assert [hole.field for hole in reparsed.walk_holes()] == ["title"]
+    assert "<title>{{title}}</title>" in codec
+    assert "\\{{site_owned}}" in codec
+    assert to_codec_html(reparsed) == codec
+    result = assert_extract(reparsed, "<html><head><title>Live</title><script>window.literal = {{site_owned}};</script></head></html>")
+    assert result.status == "ok"
+    assert result.extracted == {"title": "Live"}
 
 
 def test_codec_html_is_the_page_skeleton_plus_config():

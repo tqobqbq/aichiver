@@ -1,11 +1,16 @@
 from __future__ import annotations
 
+import ast
 from datetime import UTC, datetime
 from pathlib import Path
 
 from sqlalchemy.orm import Session
 
-from webarchiver.application.crawl_plans import pause_plans, register_plan
+from webarchiver.application.crawl_plans import (
+    pause_plans_with_publication_barrier,
+    pause_undeclared_plans,
+    register_plan,
+)
 from webarchiver.db.enums import ScriptStatus
 from webarchiver.db.models import ApexDomain, CrawlerScript, SiteAiPackage, SiteAiRecordView, SiteAiTrialRun
 from webarchiver.route_packages.lifecycle import (
@@ -91,14 +96,22 @@ def approve_candidate_package(
         )
         for old in superseded:
             old.status = "frozen"
-            if old.script_id is not None and old.script_id != package.script_id:
-                pause_plans(db, route_script_id=int(old.script_id))
+            if old.script_id is not None and int(old.script_id) != int(package.script_id):
+                pause_plans_with_publication_barrier(
+                    db,
+                    route_script_id=int(old.script_id),
+                    package_dir=Path(old.package_path),
+                )
         approve_package(package, review_note=review_note, approved_git_commit=_git_commit(git_approval), reviewed_at=now)
         for script in scripts:
             script.reviewed_at = now
             script.review_note = review_note
             script.status = ScriptStatus.ACTIVE
             script.is_active = True
+        # Reconcile declarations in place. An unchanged active entry+interval
+        # retains its schedule token, allowing an already selected old frame to
+        # settle normally. Removed or changed declarations still update the row
+        # and therefore make the old frame's final CAS lose to governance.
         _register_manifest_plans(db, package=package, manifest=production_manifest, reviewed_at=now)
         apex.route_script_id = package.script_id
         apex.status = "active"
@@ -112,22 +125,68 @@ def _register_manifest_plans(db: Session, *, package: SiteAiPackage, manifest, r
     The plans.py crawler row is activated alongside the numbered crawlers so
     the review stamp gates its custom-table DDL like any other script.
     """
-    if not manifest.plans:
-        return
+    declared = {plan.entry for plan in manifest.plans}
+    pause_undeclared_plans(
+        db,
+        route_script_id=int(package.script_id),
+        declared_entrypoints=declared,
+    )
     plans_path = str(Path(package.package_path) / "plans.py")
     plans_script = db.query(CrawlerScript).filter(CrawlerScript.script_path == plans_path).one_or_none()
+    if not manifest.plans:
+        if plans_script is not None:
+            plans_script.status = ScriptStatus.VALIDATED
+            plans_script.is_active = False
+        return
     if plans_script is None:
         raise ValueError("site_ai package declares plans but plans.py is not registered")
+    _validate_plan_module(plans_path, manifest.plans)
     plans_script.reviewed_at = reviewed_at
     plans_script.status = ScriptStatus.ACTIVE
     plans_script.is_active = True
+    from webarchiver.application.plan_process import limits_from_settings
+    from webarchiver.settings import get_settings
+
+    settings = get_settings()
     for plan in manifest.plans:
+        limits_from_settings(
+            settings,
+            timeout_seconds=plan.max_run_seconds,
+            no_progress_timeout_seconds=plan.no_progress_seconds,
+        )
         register_plan(
             db,
             route_script_id=int(package.script_id),
             entrypoint=plan.entry,
             interval_seconds=plan.interval_seconds,
         )
+
+
+def _validate_plan_module(plans_path: str, registrations) -> None:
+    """Reject syntax errors or undeclared functions before scheduling a plan."""
+
+    path = Path(plans_path)
+    try:
+        tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
+    except (OSError, SyntaxError) as exc:
+        raise ValueError(f"plans.py is not valid Python: {exc}") from exc
+    top_level_functions = {
+        node.name: node
+        for node in tree.body
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef))
+    }
+    async_functions = {
+        name for name, node in top_level_functions.items() if isinstance(node, ast.AsyncFunctionDef)
+    }
+    missing = []
+    for registration in registrations:
+        _module, _separator, function = str(registration.entry).partition(":")
+        if function not in top_level_functions:
+            missing.append(function)
+        elif function in async_functions:
+            raise ValueError(f"plans.py entrypoint must be synchronous: {function}")
+    if missing:
+        raise ValueError(f"plans.py is missing declared function(s): {', '.join(sorted(set(missing)))}")
 
 
 def reject_candidate_package(db: Session, *, package_id: int, review_note: str | None = None) -> SiteAiPackage:
@@ -202,6 +261,12 @@ def record_production_success(db: Session, *, package: SiteAiPackage) -> SiteAiP
 
 
 def mark_package_rewrite_started(db: Session, *, package: SiteAiPackage, rewrite_package_id: int) -> SiteAiPackage:
+    if package.script_id is not None:
+        pause_plans_with_publication_barrier(
+            db,
+            route_script_id=int(package.script_id),
+            package_dir=Path(package.package_path),
+        )
     evidence_cleared = mark_package_rewrite_in_progress(package, rewrite_package_id=rewrite_package_id)
     append_review_event(
         package.package_path,

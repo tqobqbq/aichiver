@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import inspect
+from contextlib import nullcontext
 from pathlib import Path
 from typing import Any
 
@@ -60,6 +61,27 @@ def _load_routed_module(
     stage: str | None,
 ) -> tuple[Any, Any | None, Path]:
     root = Path(package_dir).expanduser().resolve(strict=False)
+    guard = nullcontext()
+    if stage == "production":
+        try:
+            route_script_id = int(root.name)
+        except (TypeError, ValueError):
+            route_script_id = None
+        if route_script_id is not None:
+            from webarchiver.application.plan_process import package_route_read_guard
+
+            guard = package_route_read_guard(root, route_script_id, db=db)
+    with guard:
+        return _load_routed_module_unlocked(root, url, db=db, stage=stage)
+
+
+def _load_routed_module_unlocked(
+    root: Path,
+    url: str,
+    *,
+    db: Any | None,
+    stage: str | None,
+) -> tuple[Any, Any | None, Path]:
     manifest = load_package_manifest(root)
     router_entrypoint = manifest.entrypoints.get("router")
     if not router_entrypoint:

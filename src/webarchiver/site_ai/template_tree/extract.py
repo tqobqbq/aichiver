@@ -18,11 +18,24 @@ import re
 from dataclasses import dataclass, field
 
 from webarchiver.site_ai.template_tree import embedded
-from webarchiver.site_ai.template_tree.canon import Canon, canon_literal, canonicalize
+from webarchiver.site_ai.template_tree.canon import (
+    AnchorMatch,
+    Canon,
+    TagAnchor,
+    anchor_pattern,
+    canon_literal,
+    canonicalize,
+)
 from webarchiver.site_ai.template_tree.derive import enforce, matches, resolve
 from webarchiver.site_ai.template_tree.lex import tokenize
 from webarchiver.site_ai.template_tree.model import Template
-from webarchiver.site_ai.template_tree.plan import Plan
+from webarchiver.site_ai.template_tree.plan import (
+    AnchorPlan,
+    DynamicAnchorPlan,
+    DynamicTagPattern,
+    Plan,
+    compile_template,
+)
 from webarchiver.site_ai.template_tree.render import RenderedSpan, render
 from webarchiver.site_ai.template_tree.residual import (
     Residual,
@@ -70,6 +83,13 @@ class AssertResult:
         }
 
 
+@dataclass(frozen=True, slots=True)
+class _DynamicAnchorMatch:
+    start: int
+    end: int
+    captures: tuple[str, ...]
+
+
 @dataclass(slots=True)
 class _ResidualState:
     canon: Canon
@@ -93,9 +113,27 @@ class _ResidualState:
     def op(self, start: int, end: int, original: str, *, rendered: str | None = None) -> None:
         if not self.emit:
             return
+        if rendered is not None:
+            # Canonical matching may accept a literal with byte-level spelling differences;
+            # retain only that exact delta, never the shared stable literal around it.
+            prefix = 0
+            shared = min(len(original), len(rendered))
+            while prefix < shared and original[prefix] == rendered[prefix]:
+                prefix += 1
+            suffix = 0
+            shared -= prefix
+            while suffix < shared and original[-suffix - 1] == rendered[-suffix - 1]:
+                suffix += 1
+            if prefix or suffix:
+                original_end = len(original) - suffix if suffix else len(original)
+                rendered_end = len(rendered) - suffix if suffix else len(rendered)
+                start += prefix
+                end -= suffix
+                original = original[prefix:original_end]
+                rendered = rendered[prefix:rendered_end]
         if start == end and original == "":
             return
-        if start != end and rendered is not None and original == rendered:
+        if rendered is not None and original == rendered:
             return
         self.ops.append((start, end, original))
         self.replaced_byte_lengths.append(text_byte_len(rendered) if rendered is not None else max(0, end - start))
@@ -111,15 +149,26 @@ class _ResidualState:
 
 def assert_extract(template: Template | Plan, html: str) -> AssertResult:
     """Build the page index, then match anchors, extract values, and report drift in one scan."""
-    plan = template if isinstance(template, Plan) else None
-    template = _template(template)
+    plan = template if isinstance(template, Plan) else compile_template(template)
+    template = plan.template
     canon = canonicalize(html)
     gate = _route_gate(template, plan, canon)
     if gate is not None:
         return _empty_result("route_mismatch", [gate], {})
     drift: list[DriftItem] = []
     state = _ResidualState(canon)
-    record, _, routed, rendered_len = _extract(template.parts, state, 0, len(canon), drift, template.meta, plan=plan, rpos=0)
+    record, page_pos, routed, rendered_len = _extract(
+        template.parts,
+        state,
+        0,
+        len(canon),
+        drift,
+        template.meta,
+        plan=plan,
+        rpos=0,
+    )
+    if routed and page_pos < len(canon):
+        state.op(rendered_len, rendered_len, canon.raw(page_pos, len(canon)))
     if routed:
         _check_relations(template.meta, record, drift, plan=plan)
     return _result(state, rendered_len, "route_mismatch" if not routed else _status(drift), drift, record)
@@ -127,16 +176,12 @@ def assert_extract(template: Template | Plan, html: str) -> AssertResult:
 
 def extract(template: Template | Plan, html: str) -> dict:
     """Backward reading of the one artifact — just the record."""
-    plan = template if isinstance(template, Plan) else None
-    template = _template(template)
+    plan = template if isinstance(template, Plan) else compile_template(template)
+    template = plan.template
     canon = canonicalize(html)
     state = _ResidualState(canon, emit=False)
     record, _, _, _ = _extract(template.parts, state, 0, len(canon), [], template.meta, plan=plan, rpos=0)
     return record
-
-
-def _template(value: Template | Plan) -> Template:
-    return value.template if isinstance(value, Plan) else value
 
 
 def _route_gate(template: Template, plan: Plan | None, canon: Canon) -> DriftItem | None:
@@ -154,10 +199,11 @@ def _route_gate(template: Template, plan: Plan | None, canon: Canon) -> DriftIte
                 return DriftItem(template.page_type, "route", "root_anchor_absent", expected=lit[:48])
             return None
         if p.kind == "oneof":
-            leads = [_first_anchor(arm.parts, plan) or "" for _name, arm in p.arms or ()]
-            if any(lead and _find_anchor_text(lead, canon, 0, len(canon)) != -1 for lead in leads):
+            lead_literals = [_first_literal(arm.parts, plan) for _name, arm in p.arms or ()]
+            if any(lead and _find_anchor(lead, plan, canon, 0, len(canon)) != -1 for lead in lead_literals):
                 return None
-            return DriftItem(p.field, "route", "no_form_anchor", expected=[lead[:48] for lead in leads])
+            expected = [_literal_anchor(lead, plan)[:48] for lead in lead_literals if lead]
+            return DriftItem(p.field, "route", "no_form_anchor", expected=expected)
     return None
 
 
@@ -343,28 +389,66 @@ def _extract(
     canon = state.canon
     record: dict = {}
     miss = 0
+    skipped = 0
     for i, p in enumerate(parts):
+        if skipped:
+            skipped -= 1
+            continue
         if isinstance(p, str):
+            dynamic = plan.dynamic_anchor_for(p) if plan is not None else None
+            if dynamic is not None:
+                rstart = rpos
+                match = _match_dynamic_anchor(dynamic, canon, pos, end)
+                skipped = dynamic.part_count - 1
+                if match is None:
+                    lit = _literal_anchor(p, plan)
+                    drift.append(DriftItem(path or "*", "anchor", "anchor_missing", expected=lit[:48]))
+                    miss += 1
+                    rendered = _render_dynamic_anchor(dynamic, record, meta, mode, plan)
+                    rend = rpos + len(rendered)
+                    state.op(rpos, rend, "", rendered=rendered)
+                    rpos = rend
+                    if miss >= _K_MISS:
+                        return record, end, False, rpos
+                    continue
+                if match.start > pos:
+                    state.op(rstart, rstart, canon.raw(pos, match.start))
+                rpos = _consume_dynamic_anchor(
+                    dynamic,
+                    match,
+                    state,
+                    record,
+                    drift,
+                    meta,
+                    path,
+                    mode,
+                    plan,
+                    rpos,
+                )
+                miss = 0
+                pos = match.end
+                continue
             rstart = rpos
             rend = rpos + len(p)
             lit = _literal_anchor(p, plan)
             if not lit:                      # whitespace-only literal asserts nothing (§4.1)
                 rpos = rend
                 continue
-            idx = _find_anchor(p, plan, canon, pos, end)
-            if idx == -1:
+            match = _match_anchor(p, plan, canon, pos, end)
+            if match is None:
                 drift.append(DriftItem(path or "*", "anchor", "anchor_missing", expected=lit[:48]))
                 miss += 1
+                state.op(rstart, rend, "", rendered=p)
                 rpos = rend
                 if miss >= _K_MISS:
                     return record, end, False, rpos
                 continue                     # first miss already recorded; resync on a later anchor
-            if idx > pos:
-                state.op(rstart, rstart, canon.raw(pos, idx))
-            raw_literal = canon.raw(idx, idx + len(lit))
+            if match.start > pos:
+                state.op(rstart, rstart, canon.raw(pos, match.start))
+            raw_literal = canon.raw(match.start, match.end)
             state.op(rstart, rend, raw_literal, rendered=p)
             miss = 0
-            pos = idx + len(lit)
+            pos = match.end
             rpos = rend
             continue
         if p.opaque:                         # §3.4/R5: skip the whole subtree to its *matching* close
@@ -377,7 +461,7 @@ def _extract(
         name = path + p.field
         if p.kind == "scope":               # §3.4 R5 ladder: structure | none | self | extract=false
             nb = _scope_node_end(p, canon, pos, end, plan) or nb
-            lead = _first_anchor(p.body.parts, plan)
+            lead = _first_literal(p.body.parts, plan)
             if not p.extract:
                 rendered = render(p.body, record)
                 rstart = rpos
@@ -401,8 +485,8 @@ def _extract(
                 rpos = rend
                 continue                     # this subtree is fully declared-ignored
             if p.assert_depth == "self":     # assert the boundary node exists; ignore everything inside
-                if lead and _find_anchor_text(lead, canon, pos, nb) == -1:
-                    drift.append(DriftItem(name, "anchor", "anchor_missing", expected=lead[:48]))
+                if lead and _find_anchor(lead, plan, canon, pos, nb) == -1:
+                    drift.append(DriftItem(name, "anchor", "anchor_missing", expected=_literal_anchor(lead, plan)[:48]))
                 rendered = render(p.body, record)
                 rstart = rpos
                 rend = rpos + len(rendered)
@@ -429,7 +513,19 @@ def _extract(
             if p.assert_depth != "deep":
                 state.span(name, "scope", rstart, rpos)
         elif p.kind == "iter":
-            items, rpos, routed = _items(p.item, state, pos, nb, drift, meta, name, mode, plan=plan, rpos=rpos)
+            items, rpos, routed = _items(
+                p.item,
+                p.separator,
+                state,
+                pos,
+                nb,
+                drift,
+                meta,
+                name,
+                mode,
+                plan=plan,
+                rpos=rpos,
+            )
             if not routed:
                 return record, end, False, rpos
             if mode != "no_store":
@@ -441,29 +537,71 @@ def _extract(
             if high is not None and len(items) > high:
                 drift.append(DriftItem(name, "iterator", "too_many_items", len(items), high))
         elif p.kind == "opt":
-            lead = _first_anchor(p.body.parts, plan)
-            if lead and _find_anchor_text(lead, canon, pos, nb) != -1:
+            lead = _first_literal(p.body.parts, plan)
+            if lead and _find_anchor(lead, plan, canon, pos, nb) != -1:
                 child = state.fork()
-                sub, _, routed, child_rpos = _extract(p.body.parts, child, pos, nb, drift, meta, name + ".", mode, plan=plan, rpos=rpos)
+                sub, child_pos, routed, child_rpos = _extract(
+                    p.body.parts,
+                    child,
+                    pos,
+                    nb,
+                    drift,
+                    meta,
+                    name + ".",
+                    mode,
+                    plan=plan,
+                    rpos=rpos,
+                )
                 if not routed:
                     return record, end, False, rpos
                 if mode != "no_store":
+                    if child_pos < nb:
+                        child.op(child_rpos, child_rpos, canon.raw(child_pos, nb))
                     state.merge(child)
                     record[p.field] = sub
                     rpos = child_rpos
-            elif mode != "no_store":
-                record[p.field] = None
+            else:
+                if mode != "no_store":
+                    record[p.field] = None
+                if nb > pos:
+                    raw = canon.raw(pos, nb)
+                    state.op(rpos, rpos, raw)
+                    observed = re.sub(r"\s+", " ", raw).strip()
+                    if observed:
+                        drift.append(DriftItem(
+                            name,
+                            "anchor",
+                            "unexpected_content_before_next_anchor",
+                            observed=observed[:48],
+                        ))
         elif p.kind == "oneof":              # §4.3-③: declaration order = priority, first clean arm wins
             attempts: list[dict] = []
             for arm_name, arm in p.arms or ():
-                lead = _first_anchor(arm.parts, plan)
-                if lead and _find_anchor_text(lead, canon, pos, nb) == -1:
-                    attempts.append({"form": arm_name, "reason": "form_anchor_absent", "expected": lead[:48]})
+                lead = _first_literal(arm.parts, plan)
+                if lead and _find_anchor(lead, plan, canon, pos, nb) == -1:
+                    attempts.append({
+                        "form": arm_name,
+                        "reason": "form_anchor_absent",
+                        "expected": _literal_anchor(lead, plan)[:48],
+                    })
                     continue
                 sub_drift: list[DriftItem] = []       # probe buffer — a losing arm's drift is not page drift
                 child = state.fork()
-                sub, _, routed, child_rpos = _extract(arm.parts, child, pos, nb, sub_drift, meta, f"{name}.{arm_name}.", mode, plan=plan, rpos=rpos)
+                sub, child_pos, routed, child_rpos = _extract(
+                    arm.parts,
+                    child,
+                    pos,
+                    nb,
+                    sub_drift,
+                    meta,
+                    f"{name}.{arm_name}.",
+                    mode,
+                    plan=plan,
+                    rpos=rpos,
+                )
                 if routed and not sub_drift:          # arm-local status ok: structure held, required slots filled
+                    if child_pos < nb:
+                        child.op(child_rpos, child_rpos, canon.raw(child_pos, nb))
                     state.merge(child)
                     if mode != "no_store":
                         record[p.field] = {"form": arm_name, **sub}
@@ -482,10 +620,10 @@ def _extract(
                 state.span(name, "volatile", rstart, rstart)
                 state.op(rstart, rstart, chunk)
             elif p.embedded:
-                folded = False
+                folded = not chunk.strip() and not _requires_present_value(p)
                 carrier_plan = plan.json_carrier_for(p) if plan is not None else None
                 carrier_align = carrier_plan.align_dict() if carrier_plan is not None else p.embedded_align
-                if carrier_align:
+                if not folded and carrier_align:
                     leaves = embedded.project_named(
                         p.embedded,
                         chunk,
@@ -507,12 +645,12 @@ def _extract(
                 state.span(name, "embedded", rstart, rstart)
                 state.op(rstart, rstart, chunk)
             elif mode != "no_store":
-                record[p.field] = chunk
-                rendered = chunk
+                rendered = _stable_record_text(record, p.field, chunk, drift, name)
+                state.op(rstart, rstart + len(rendered), chunk, rendered=rendered)
             else:
                 rendered = ""
                 state.op(rstart, rstart, chunk)
-            if p.stored and not chunk.strip():
+            if _requires_present_value(p) and not chunk.strip():
                 drift.append(DriftItem(name, "slot", "slot_absent"))
             rpos += len(rendered)
         else:
@@ -530,8 +668,7 @@ def _extract(
                 rendered = ""
                 state.span(name, "volatile", rstart, rstart)
             elif mode != "no_store":
-                record[p.field] = value
-                rendered = value
+                rendered = _stable_record_text(record, p.field, value, drift, name)
             else:
                 rendered = ""
             if p.volatile:
@@ -539,14 +676,146 @@ def _extract(
             else:
                 state.op(rstart, rstart + len(rendered), raw, rendered=rendered)
             rpos += len(rendered)
-            if p.stored and not value:
+            if _requires_present_value(p) and not value:
                 drift.append(DriftItem(name, "slot", "slot_absent"))
         pos = nb
     return record, pos, True, rpos
 
 
+def _consume_dynamic_anchor(
+    anchor: DynamicAnchorPlan,
+    match: _DynamicAnchorMatch,
+    state: _ResidualState,
+    record: dict,
+    drift: list[DriftItem],
+    meta: dict,
+    path: str,
+    mode,
+    plan: Plan,
+    rpos: int,
+) -> int:
+    start = rpos
+    rendered_parts: list[str] = []
+    observed_parts: list[str] = []
+    hole_ops: list[tuple[int, int, str, str]] = []
+    capture_index = 0
+    for part in anchor.parts:
+        if isinstance(part, str):
+            rendered_parts.append(part)
+            observed_parts.append(part)
+            rpos += len(part)
+            continue
+        observed = match.captures[capture_index]
+        capture_index += 1
+        rendered = _consume_dynamic_value(part, observed, state, record, drift, meta, path, mode, plan, rpos)
+        rendered_parts.append(rendered)
+        observed_parts.append(observed)
+        hole_ops.append((rpos, rpos + len(rendered), observed, rendered))
+        rpos += len(rendered)
+
+    raw_anchor = state.canon.raw(match.start, match.end)
+    rendered_anchor = "".join(rendered_parts)
+    if raw_anchor == "".join(observed_parts):
+        for hole_start, hole_end, observed, rendered in hole_ops:
+            state.op(hole_start, hole_end, observed, rendered=rendered)
+    else:
+        state.op(start, rpos, raw_anchor, rendered=rendered_anchor)
+    return rpos
+
+
+def _consume_dynamic_value(
+    hole,
+    observed: str,
+    state: _ResidualState,
+    record: dict,
+    drift: list[DriftItem],
+    meta: dict,
+    path: str,
+    mode,
+    plan: Plan,
+    rpos: int,
+) -> str:
+    value = observed.strip()
+    name = path + hole.field
+    if hole.default:
+        rendered = _default_value(meta, hole.field)
+        state.span(name, "default", rpos, rpos + len(rendered))
+    elif hole.derive is not None:
+        _assert_derived(hole, value, record, meta, drift, name, store=(mode != "no_store"), plan=plan)
+        rendered = resolve(hole, record)
+    elif hole.volatile:
+        _assert_volatile(hole.field, value, meta, drift, name, plan)
+        rendered = ""
+        state.span(name, "volatile", rpos, rpos)
+    elif mode != "no_store":
+        rendered = _stable_record_text(record, hole.field, value, drift, name)
+    else:
+        rendered = ""
+    if _requires_present_value(hole) and not value:
+        drift.append(DriftItem(name, "slot", "slot_absent"))
+    return rendered
+
+
+def _requires_present_value(hole) -> bool:
+    return hole.stored and hole.presence >= 1.0
+
+
+def _stable_record_text(
+    record: dict,
+    field: str,
+    observed: str,
+    drift: list[DriftItem],
+    name: str,
+) -> str:
+    """Keep repeated field occurrences in one rendered coordinate system.
+
+    A codec may intentionally reuse one field for an attribute and its visible
+    text.  The page spellings can differ (for example, a shortened link label),
+    but render has only one record value for every occurrence.  The first
+    observation therefore owns the record; later differences are represented
+    by the same-pass residual instead of shifting earlier rendered offsets.  A
+    mismatch remains explicit drift because one stored field cannot faithfully
+    describe two different observed values.
+    """
+    if field in record:
+        expected = str(record[field])
+        if observed != expected:
+            drift.append(DriftItem(
+                name,
+                "equal",
+                "repeated_field_values_differ",
+                observed=observed,
+                expected=expected,
+            ))
+        return expected
+    record[field] = observed
+    return observed
+
+
+def _render_dynamic_anchor(
+    anchor: DynamicAnchorPlan,
+    record: dict,
+    meta: dict,
+    mode,
+    plan: Plan,
+) -> str:
+    out: list[str] = []
+    for part in anchor.parts:
+        if isinstance(part, str):
+            out.append(part)
+        elif part.default:
+            out.append(_default_value(meta, part.field))
+        elif part.derive is not None:
+            compiled = plan.derive_for_hole(part)
+            out.append(compiled.evaluate(record) if compiled is not None else resolve(part, record))
+        elif not part.volatile and mode != "no_store":
+            out.append(str(record.get(part.field, "")))
+    return "".join(out)
+
+
 def _items(
     item: Template,
+    separator: Template | None,
     state: _ResidualState,
     start: int,
     end: int,
@@ -558,29 +827,187 @@ def _items(
     plan: Plan | None,
     rpos: int,
 ) -> tuple[list[dict], int, bool]:
-    lead = _first_anchor(item.parts, plan)
+    lead = _first_literal(item.parts, plan)
     if not lead:                             # unanchored item: cannot split safely (§4.4)
+        if end > start:
+            state.op(rpos, rpos, state.canon.raw(start, end))
+        return [], rpos, True
+    if separator is not None:
+        return _separated_items(
+            item,
+            separator,
+            lead,
+            state,
+            start,
+            end,
+            drift,
+            meta,
+            base,
+            mode,
+            plan=plan,
+            rpos=rpos,
+        )
+    out: list[dict] = []
+    pos = start
+    while True:
+        match = _match_anchor(lead, plan, state.canon, pos, end)
+        if match is None:
+            if not out and end > pos:
+                state.op(rpos, rpos, state.canon.raw(pos, end))
+            break
+        if match.start > pos:
+            state.op(rpos, rpos, state.canon.raw(pos, match.start))
+        item_token = _anchor_token_at(state.canon, match.start)
+        nxt = _find_item_lead(lead, plan, state.canon, match.end, end, item_token)
+        item_end = nxt.start if nxt is not None else end
+        rec, item_pos, routed, rpos = _extract(
+            item.parts,
+            state,
+            match.start,
+            item_end,
+            drift,
+            meta,
+            f"{base}[{len(out)}].",
+            mode,
+            plan=plan,
+            rpos=rpos,
+        )
+        if not routed:
+            return out, rpos, False
+        if item_pos < item_end:
+            state.op(rpos, rpos, state.canon.raw(item_pos, item_end))
+        out.append(rec)
+        if nxt is None:
+            break
+        pos = nxt.start
+    return out, rpos, True
+
+
+def _separated_items(
+    item: Template,
+    separator: Template,
+    lead: str,
+    state: _ResidualState,
+    start: int,
+    end: int,
+    drift: list[DriftItem],
+    meta: dict,
+    base: str,
+    mode=None,
+    *,
+    plan: Plan | None,
+    rpos: int,
+) -> tuple[list[dict], int, bool]:
+    separator_lead = _first_literal(separator.parts, plan)
+    if not separator_lead:
+        if end > start:
+            state.op(rpos, rpos, state.canon.raw(start, end))
         return [], rpos, True
     out: list[dict] = []
     pos = start
     while True:
-        idx = _find_anchor_text(lead, state.canon, pos, end)
-        if idx == -1:
+        match = _match_anchor(lead, plan, state.canon, pos, end)
+        if match is None:
+            if not out and end > pos:
+                state.op(rpos, rpos, state.canon.raw(pos, end))
             break
-        item_token = _anchor_token_at(state.canon, idx)
-        nxt = _find_item_lead(lead, state.canon, idx + len(lead), end, item_token)
-        item_end = nxt if nxt != -1 else end
-        rec, _, routed, rpos = _extract(item.parts, state, idx, item_end, drift, meta, f"{base}[{len(out)}].", mode, plan=plan, rpos=rpos)
+        if match.start > pos:
+            state.op(rpos, rpos, state.canon.raw(pos, match.start))
+        item_token = _anchor_token_at(state.canon, match.start)
+        next_item = _find_item_lead(lead, plan, state.canon, match.end, end, item_token)
+        separator_match = _find_peer_anchor(
+            separator_lead,
+            plan,
+            state.canon,
+            match.end,
+            end,
+            item_token,
+        )
+        has_separator = separator_match is not None and (
+            next_item is None or separator_match.start < next_item.start
+        )
+        item_end = separator_match.start if has_separator else (
+            next_item.start if next_item is not None else end
+        )
+        rec, item_pos, routed, rpos = _extract(
+            item.parts,
+            state,
+            match.start,
+            item_end,
+            drift,
+            meta,
+            f"{base}[{len(out)}].",
+            mode,
+            plan=plan,
+            rpos=rpos,
+        )
         if not routed:
             return out, rpos, False
+        if item_pos < item_end:
+            state.op(rpos, rpos, state.canon.raw(item_pos, item_end))
         out.append(rec)
-        if nxt == -1:
+        if has_separator:
+            following = _find_item_lead(
+                lead,
+                plan,
+                state.canon,
+                separator_match.end,
+                end,
+                item_token,
+            )
+            if following is None:
+                dry = state.fork(emit=False)
+                _, _, routed, _ = _extract(
+                    separator.parts,
+                    dry,
+                    separator_match.start,
+                    end,
+                    drift,
+                    meta,
+                    f"{base}.separator[{len(out) - 1}].",
+                    "no_store",
+                    plan=plan,
+                    rpos=rpos,
+                )
+                if not routed:
+                    return out, rpos, False
+                state.op(rpos, rpos, state.canon.raw(separator_match.start, end))
+                drift.append(DriftItem(base, "iterator", "separator_without_following_item"))
+                break
+            _, separator_pos, routed, rpos = _extract(
+                separator.parts,
+                state,
+                separator_match.start,
+                following.start,
+                drift,
+                meta,
+                f"{base}.separator[{len(out) - 1}].",
+                "no_store",
+                plan=plan,
+                rpos=rpos,
+            )
+            if not routed:
+                return out, rpos, False
+            if separator_pos < following.start:
+                state.op(rpos, rpos, state.canon.raw(separator_pos, following.start))
+            pos = following.start
+            continue
+        if next_item is None:
             break
-        pos = nxt
+        rendered_separator = render(separator, {})
+        state.op(rpos, rpos + len(rendered_separator), "", rendered=rendered_separator)
+        rpos += len(rendered_separator)
+        drift.append(DriftItem(
+            base,
+            "iterator",
+            "separator_missing",
+            expected=_literal_anchor(separator_lead, plan)[:48],
+        ))
+        pos = next_item.start
     return out, rpos, True
 
 
-def _find_item_lead(lead: str, canon: Canon, pos: int, end: int, current_token) -> int:
+def _find_item_lead(lead: str, plan: Plan | None, canon: Canon, pos: int, end: int, current_token) -> AnchorMatch | None:
     """Find the next iterator item lead at the current item depth.
 
     Nested iterators may legitimately reuse the same lead literal (for example
@@ -588,22 +1015,31 @@ def _find_item_lead(lead: str, canon: Canon, pos: int, end: int, current_token) 
     deeper occurrence belongs to a child iterator and must not terminate the
     parent item.
     """
-    idx = _find_anchor_text(lead, canon, pos, end)
+    return _find_peer_anchor(lead, plan, canon, pos, end, current_token)
+
+
+def _find_peer_anchor(
+    lead: str,
+    plan: Plan | None,
+    canon: Canon,
+    pos: int,
+    end: int,
+    current_token,
+) -> AnchorMatch | None:
+    match = _match_anchor(lead, plan, canon, pos, end)
     if current_token is None or current_token.matching_close_start is None:
-        return idx
-    while idx != -1:
-        token = _anchor_token_at(canon, idx)
+        return match
+    while match is not None:
+        token = _anchor_token_at(canon, match.start)
         if token is not None and token.depth == current_token.depth:
-            return idx
-        idx = _find_anchor_text(lead, canon, idx + len(lead), end)
-    return -1
+            return match
+        match = _match_anchor(lead, plan, canon, match.end, end)
+    return None
 
 
 def _anchor_token_at(canon: Canon, start: int):
-    for token in canon.depth.tokens:
-        if token.canon_start == start and token.kind in {"open", "void"}:
-            return token
-    return None
+    token = canon.depth.token_at(start)
+    return token if token is not None and token.kind in {"open", "void"} else None
 
 
 def _assert_structure_scope(scope: object, canon: Canon, start: int, end: int, drift: list[DriftItem], name: str, plan: Plan | None) -> None:
@@ -639,13 +1075,14 @@ def _scope_node_end(scope: object, canon: Canon, pos: int, end: int, plan: Plan 
     present at the current position, jump to its matching close instead of looking
     for the next outer anchor, which may appear inside the ignored subtree.
     """
-    lead = _first_anchor(scope.body.parts, plan)
-    if not lead or not canon.startswith(lead, pos, end):
+    lead = _first_literal(scope.body.parts, plan)
+    if not lead:
         return None
-    first_tag = next((tok for tok in tokenize(lead) if tok.kind == "open"), None)
-    if first_tag is None:
+    match = _match_anchor(lead, plan, canon, pos, end)
+    if match is None or match.start != pos:
         return None
-    return canon.depth.close_end_after(pos + len(first_tag.raw))
+    first_tag = next((token for token in canon.depth.iter_tokens(match.start, match.end) if token.kind == "open"), None)
+    return first_tag.matching_close_end if first_tag is not None else None
 
 
 def _assert_volatile(field: str, value: str, meta: dict, drift: list[DriftItem], name: str, plan: Plan | None) -> None:
@@ -750,32 +1187,50 @@ def _default_value(meta: dict, field: str) -> str:
 
 
 def _next_anchor(parts: list, start: int, canon: Canon, pos: int, end: int, plan: Plan | None) -> int:
-    """Canonical index of the first subsequent present literal — the hole's right boundary."""
+    """Canonical index of the next present literal or structured-hole lead."""
     checked = 0
     for p in parts[start:]:
         if isinstance(p, str):
             lit = _literal_anchor(p, plan)
-            if lit:
-                checked += 1
-                idx = _find_scoped_boundary_anchor(p, lit, canon, pos, end, plan)
-                if idx != -1:
-                    return idx
-                if checked >= _K_MISS:
-                    return end
+            if not lit:
+                continue
+            indices = (_find_scoped_boundary_anchor(p, lit, canon, pos, end, plan),)
+        else:
+            leads = _structured_leads(p, plan)
+            if not leads:
+                continue
+            indices = tuple(_find_anchor(lead, plan, canon, pos, end) for lead in leads)
+        checked += 1
+        present = [index for index in indices if index != -1]
+        if present:
+            return min(present)
+        if checked >= _K_MISS:
+            return end
     return end
+
+
+def _structured_leads(hole, plan: Plan | None) -> tuple[str, ...]:
+    if hole.kind == "oneof":
+        return tuple(
+            lead
+            for _name, arm in hole.arms or ()
+            if (lead := _first_literal(arm.parts, plan)) is not None
+        )
+    child = hole.item if hole.kind == "iter" else hole.body if hole.kind in {"opt", "scope"} else None
+    if child is None:
+        return ()
+    lead = _first_literal(child.parts, plan)
+    return (lead,) if lead is not None else ()
 
 
 def _find_scoped_boundary_anchor(literal: str, anchor: str, canon: Canon, pos: int, end: int, plan: Plan | None) -> int:
     if anchor.startswith("</"):
         close = canon.depth.close_start_after(pos)
-        if close is not None and close >= pos and close < end and canon.startswith(anchor, close, end):
-            return close
+        if close is not None and close >= pos and close < end:
+            match = _match_anchor(literal, plan, canon, close, end)
+            if match is not None and match.start == close:
+                return close
     return _find_anchor(literal, plan, canon, pos, end)
-
-
-def _first_anchor(parts: list, plan: Plan | None = None) -> str | None:
-    literal = _first_literal(parts, plan)
-    return _literal_anchor(literal, plan) if literal is not None else None
 
 
 def _first_literal(parts: list, plan: Plan | None = None) -> str | None:
@@ -792,21 +1247,145 @@ def _literal_anchor(literal: str, plan: Plan | None) -> str:
 
 
 def _find_anchor(literal: str, plan: Plan | None, canon: Canon, pos: int, end: int) -> int:
+    match = _match_anchor(literal, plan, canon, pos, end)
+    return match.start if match is not None else -1
+
+
+def _match_anchor(
+    literal: str,
+    plan: Plan | None,
+    canon: Canon,
+    pos: int,
+    end: int,
+) -> AnchorMatch | _DynamicAnchorMatch | None:
+    dynamic = plan.dynamic_anchor_for(literal) if plan is not None else None
+    if dynamic is not None:
+        return _match_dynamic_anchor(dynamic, canon, pos, end)
+    compiled = plan.anchor_for(literal) if plan is not None else None
+    canonical = compiled.canonical if compiled is not None else canon_literal(literal)
     if len(literal) >= 4096:
         raw_start = canon.raw_offset(pos)
         raw_end = canon.raw_offset(end)
         if raw_start + len(literal) <= raw_end and canon.html.startswith(literal, raw_start):
-            return pos
-    if plan is None:
-        return _find_anchor_text(canon_literal(literal), canon, pos, end)
-    anchor = plan.anchor_for(literal)
-    if not anchor.unique_in_scope or not anchor.prefix or anchor.prefix == anchor.canonical:
-        return _find_anchor_text(anchor.canonical, canon, pos, end)
-    idx = canon.find(anchor.prefix, pos, end)
+            return AnchorMatch(pos, pos + len(canonical))
+    idx = _find_exact_anchor(canonical, compiled, canon, pos, end)
+    if idx != -1:
+        return AnchorMatch(idx, idx + len(canonical))
+    pattern = compiled.pattern if compiled is not None else anchor_pattern(literal)
+    return canon.find_equivalent(pattern, pos, end) if pattern is not None else None
+
+
+def _match_dynamic_anchor(
+    anchor: DynamicAnchorPlan,
+    canon: Canon,
+    pos: int,
+    end: int,
+) -> _DynamicAnchorMatch | None:
+    first = anchor.pattern[0]
+    if isinstance(first, str):
+        candidate = canon.find(first, pos, end)
+        while candidate != -1:
+            match = _match_dynamic_anchor_at(anchor, canon, candidate, end)
+            if match is not None:
+                return match
+            candidate = canon.find(first, candidate + 1, end)
+        return None
+    for token in canon.depth.iter_tokens(pos, end):
+        if not _dynamic_pattern_tag_matches(first, token, canon):
+            continue
+        match = _match_dynamic_anchor_at(anchor, canon, token.canon_start, end)
+        if match is not None:
+            return match
+    return None
+
+
+def _match_dynamic_anchor_at(
+    anchor: DynamicAnchorPlan,
+    canon: Canon,
+    start: int,
+    end: int,
+) -> _DynamicAnchorMatch | None:
+    captures: list[str | None] = [None] * len(anchor.holes)
+    cursor = start
+    for part in anchor.pattern:
+        if isinstance(part, str):
+            if not canon.startswith(part, cursor, end):
+                return None
+            cursor += len(part)
+            continue
+        token = canon.depth.token_at(cursor)
+        if token is None or token.canon_end > end:
+            return None
+        if isinstance(part, TagAnchor):
+            if not _static_tag_matches(part, token):
+                return None
+        else:
+            observed = _match_dynamic_tag(part, token, canon)
+            if observed is None:
+                return None
+            for capture, value in observed.items():
+                captures[capture] = value
+        cursor = token.canon_end
+    if any(value is None for value in captures):
+        return None
+    return _DynamicAnchorMatch(start, cursor, tuple(value for value in captures if value is not None))
+
+
+def _dynamic_pattern_tag_matches(pattern, token, canon: Canon) -> bool:
+    if isinstance(pattern, TagAnchor):
+        return _static_tag_matches(pattern, token)
+    return _match_dynamic_tag(pattern, token, canon) is not None
+
+
+def _static_tag_matches(expected: TagAnchor, observed) -> bool:
+    return (
+        observed.attrs is not None
+        and observed.kind == expected.kind
+        and observed.name == expected.name
+        and observed.attrs == expected.attrs
+    )
+
+
+def _match_dynamic_tag(
+    expected: DynamicTagPattern,
+    observed,
+    canon: Canon,
+) -> dict[int, str] | None:
+    if observed.attrs is None or observed.kind != expected.kind or observed.name != expected.name:
+        return None
+    raw = canon.html[observed.raw_start:observed.raw_end]
+    lexical = tokenize(raw)
+    if len(lexical) != 1:
+        return None
+    attrs = lexical[0].attrs
+    if len({name for name, _value, _quote in attrs}) != len(attrs):
+        return None
+    values = {name: value for name, value, _quote in attrs}
+    if set(values) != {attr.name for attr in expected.attrs}:
+        return None
+    captures: dict[int, str] = {}
+    for attr in expected.attrs:
+        value = values[attr.name]
+        if attr.pattern is None:
+            if value != attr.fixed_value:
+                return None
+            continue
+        match = attr.pattern.fullmatch(value)
+        if match is None:
+            return None
+        for capture, captured in zip(attr.captures, match.groups()):
+            captures[capture] = captured
+    return captures
+
+
+def _find_exact_anchor(canonical: str, compiled: AnchorPlan | None, canon: Canon, pos: int, end: int) -> int:
+    if compiled is None or not compiled.unique_in_scope or not compiled.prefix or compiled.prefix == canonical:
+        return _find_anchor_text(canonical, canon, pos, end)
+    idx = canon.find(compiled.prefix, pos, end)
     while idx != -1:
-        if canon.startswith(anchor.canonical, idx, end):
+        if canon.startswith(canonical, idx, end):
             return idx
-        idx = canon.find(anchor.prefix, idx + 1, end)
+        idx = canon.find(compiled.prefix, idx + 1, end)
     return -1
 
 

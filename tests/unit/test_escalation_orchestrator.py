@@ -51,6 +51,93 @@ def test_passthrough_when_db_is_not_a_session() -> None:
     assert out.html == "raw"
 
 
+def test_passive_rate_limit_cost_uses_pre_send_kind_not_actual_response() -> None:
+    from webarchiver.script_runtime.contracts import RateLimitDecision
+
+    db, engine = _db()
+    observed: list[int] = []
+
+    def reserve(apex_id: int, *, cost: int):
+        observed.append(cost)
+        return RateLimitDecision(
+            apex_id=apex_id,
+            allowed=True,
+            reserved=True,
+            retry_after_seconds=0.0,
+            cost=cost,
+        )
+
+    try:
+        orch = CaptureOrchestrator(
+            settings=Settings(escalation_enabled=False),
+            rate_limit_reserve=reserve,
+        )
+        # URL intent is document, even though the response turns out non-HTML.
+        orch.capture(
+            "https://example.com/articles/7",
+            requests_transport=lambda _request: _result(content_type="image/png"),
+            db=db,
+        )
+        # Unknown extensions are conservative document intent.
+        orch.capture(
+            "https://example.com/data.unknown",
+            requests_transport=lambda _request: _result(content_type="image/png"),
+            db=db,
+        )
+        # Known CSS is non-document, even if the response unexpectedly says HTML.
+        orch.capture(
+            "https://example.com/site.css",
+            requests_transport=lambda _request: _result(content_type="text/html"),
+            db=db,
+        )
+
+        assert observed == [10, 10, 1]
+    finally:
+        db.close()
+        engine.dispose()
+
+
+def test_request_spec_kind_and_explicit_cost_override_url_classification() -> None:
+    from scripts.system.site_script_base import ScriptRequestSpec
+    from webarchiver.script_runtime.contracts import RateLimitDecision
+
+    db, engine = _db()
+    observed: list[int] = []
+
+    def reserve(apex_id: int, *, cost: int):
+        observed.append(cost)
+        return RateLimitDecision(apex_id, True, True, 0.0, cost=cost)
+
+    try:
+        orch = CaptureOrchestrator(
+            settings=Settings(escalation_enabled=False),
+            rate_limit_reserve=reserve,
+        )
+        orch.capture(
+            ScriptRequestSpec(
+                method="get",
+                url="https://example.com/data.json",
+                request_kind="document",
+            ),
+            requests_transport=lambda _request: _result(),
+            db=db,
+        )
+        orch.capture(
+            ScriptRequestSpec(
+                method="get",
+                url="https://example.com/articles/7",
+                request_cost=7,
+            ),
+            requests_transport=lambda _request: _result(),
+            db=db,
+        )
+
+        assert observed == [10, 7]
+    finally:
+        db.close()
+        engine.dispose()
+
+
 def test_post_request_spec_is_preserved_through_requests_tier() -> None:
     from scripts.system.site_script_base import ScriptRequestSpec
 
@@ -314,6 +401,9 @@ def test_fetch_delegates_through_baseline_script(monkeypatch) -> None:
     captured = {}
 
     class FakeOrchestrator:
+        def __init__(self, **_kwargs):
+            pass
+
         def capture(self, url, *, requests_transport, db=None):
             captured["url"] = url
             captured["db"] = db
@@ -559,3 +649,99 @@ def test_capture_charges_the_active_slice_budget_before_any_send() -> None:
             orch.capture("https://example.com/", requests_transport=lambda u: calls.append(u) or _result(), db=None)
 
     assert calls == ["https://example.com/"]
+
+
+def test_passive_capture_rate_limit_denial_happens_before_transport() -> None:
+    import pytest
+
+    from webarchiver.capture.politeness import ApexThrottle, RateLimitDeferred
+
+    db, engine = _db()
+    try:
+        apex_id = _apex_id(db)
+        limiter = ApexThrottle(windows=((60.0, 10),))
+        assert limiter.reserve(apex_id, cost=10).allowed is True
+        calls: list[str] = []
+        orch = CaptureOrchestrator(
+            settings=Settings(escalation_enabled=False),
+            rate_limit_reserve=limiter.reserve,
+        )
+
+        with pytest.raises(RateLimitDeferred) as exc_info:
+            orch.capture(
+                "https://example.com/",
+                requests_transport=lambda url: calls.append(url) or _result(),
+                db=db,
+            )
+
+        assert calls == []
+        assert exc_info.value.decision.apex_id == apex_id
+        assert exc_info.value.decision.allowed is False
+        assert exc_info.value.sent_count == 0
+    finally:
+        db.close()
+        engine.dispose()
+
+
+def test_routed_rate_limit_override_receives_url_and_may_return_true() -> None:
+    db, engine = _db()
+    observed: list[tuple[int, str, int]] = []
+    calls: list[str] = []
+
+    def reserve(apex_id: int, *, url: str, cost: int):
+        observed.append((apex_id, url, cost))
+        return True
+
+    try:
+        apex_id = _apex_id(db)
+        orch = CaptureOrchestrator(
+            settings=Settings(escalation_enabled=False),
+            rate_limit_reserve=reserve,
+        )
+
+        result = orch.capture(
+            "https://example.com/unlimited-route",
+            requests_transport=lambda url: calls.append(url) or _result(),
+            db=db,
+        )
+
+        assert result.status_code == 200
+        assert observed == [
+            (apex_id, "https://example.com/unlimited-route", 10),
+        ]
+        assert calls == ["https://example.com/unlimited-route"]
+    finally:
+        db.close()
+        engine.dispose()
+
+
+def test_later_escalation_rate_limit_reports_an_earlier_started_get() -> None:
+    import pytest
+
+    from webarchiver.capture.politeness import ApexThrottle, RateLimitDeferred
+
+    db, engine = _db()
+    try:
+        limiter = ApexThrottle(windows=((60.0, 10),))
+        requests_calls: list[object] = []
+        browser_calls: list[str] = []
+        orch = CaptureOrchestrator(
+            settings=Settings(),
+            browser_transport=lambda url: browser_calls.append(url) or _result(),
+            rate_limit_reserve=limiter.reserve,
+        )
+
+        with pytest.raises(RateLimitDeferred) as exc_info:
+            orch.capture(
+                "https://example.com/",
+                requests_transport=lambda request: requests_calls.append(request)
+                or _result(html='<div id="root"></div>'),
+                db=db,
+            )
+
+        assert len(requests_calls) == 1
+        assert browser_calls == []
+        assert exc_info.value.sent_count == 1
+    finally:
+        db.close()
+        engine.dispose()

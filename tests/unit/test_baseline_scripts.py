@@ -386,6 +386,10 @@ def test_baseline_capture_fetches_network_resource_again_without_pending_cache(m
     session_factory = FakeSessionFactory()
     monkeypatch.setattr("scripts.system.baseline_script_base.SessionLocal", session_factory)
     monkeypatch.setattr("scripts.system.baseline_script_base.ScriptContext", FakeContext)
+    monkeypatch.setattr(
+        "webarchiver.replay.urlkey_index.upsert_replay_urlkey_capture_index",
+        lambda *_args, **_kwargs: None,
+    )
     result = Script().capture_url(9, "https://cdn.example.com/app.js")
 
     assert result.kind == "get"

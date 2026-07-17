@@ -71,11 +71,12 @@ script.capture_url            # baseline_script_base.py (unchanged)
 
 ## Data model (`db/models.py`)
 
-The repo keeps a single squashed Alembic migration (`0099_final_schema` =
-`Base.metadata.create_all` from the models, enforced by a test), so new tables are
-the models themselves — `create_all`/`0099` build them; **no `0100` is added**
-(that would violate the squash convention). Apex count ≪ URL count, so per-apex
-rows are cheap; **no new per-URL tables**.
+The repo uses squashed `0099_final_schema` (`Base.metadata.create_all` from the
+models) as its full-schema baseline. This design's new tables are therefore built
+by the models/0099 path. The repository later added the narrowly scoped
+`0100_drop_crawl_plans_due_index` revision so already-deployed 0099 databases can
+physically remove that unrelated index; it does not change this design's table
+layout. Apex count ≪ URL count, so per-apex rows are cheap; **no new per-URL tables**.
 
 - **`ApexSession`** (1/apex): `apex_domain_id` FK·unique, `cookies_json` JSONB (one
   jar per apex in **Playwright `storage_state` shape** so httpx + Playwright share it),
@@ -229,10 +230,10 @@ outcomes); `api/app.py`; `pyproject.toml` (pin `cryptography`).
 
 The first audit's open gaps were then closed (or consciously accepted). Status:
 
-1. **Migration — resolved as convention.** Not a real gap: the repo enforces a
-   single squashed migration (`test_alembic_revision_graph_is_squashed_to_final_schema_head`),
-   and `0099`'s `create_all` builds the 4 new tables + the enum with all values from
-   the models. No `0100` is added by design.
+1. **Migration — resolved as baseline convention.** `0099`'s `create_all` builds
+   the 4 new tables + the enum with all values from the models. The later
+   `0100_drop_crawl_plans_due_index` is an unrelated physical index removal for
+   existing databases, not a missing migration for these escalation tables.
 2. **Transaction isolation — accepted tradeoff.** The orchestrator uses the caller's
    session and the bookkeeping tail is wrapped best-effort (a learning/persist error
    never loses the capture). Apex learning therefore shares the capture transaction; it

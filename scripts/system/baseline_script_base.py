@@ -3,12 +3,19 @@ from __future__ import annotations
 from datetime import UTC, datetime
 import json
 
+from sqlalchemy.orm import Session
+
 from webarchiver.capture.base import CaptureResult, is_html_content_type
 from webarchiver.db.enums import CaptureStatus, TopicTermStatus, TriggerType
 from webarchiver.db.codebooks import content_type_codes
 from webarchiver.db.models import GetCapture, GetUrl, PostCapture, TopicTermCandidate
 from webarchiver.db.session import SessionLocal
-from webarchiver.candidate_discovery.pipeline import DiscoveredUrlIngestor
+from webarchiver.candidate_discovery.pipeline import (
+    DiscoveredUrlIngestor,
+    evaluate_html_url_candidate,
+    extract_html_url_candidates,
+)
+from webarchiver.candidate_discovery.types import HtmlDiscoveryContext, UrlCandidate
 from webarchiver.extract.readable_text import page_quality_evidence, readability_signal, readable_text_preview
 from webarchiver.parsing.html import parse_html
 from webarchiver.replay.render_context import RenderContext, render_context_message
@@ -42,6 +49,11 @@ class CapturePipeline:
 
     script_tables = ["baseline_records"]
     codec_records = False
+    # ``None`` delegates to the operations default in Settings. Any explicit
+    # tuple replaces that policy for this routed script, including ``()`` to
+    # disable fixed-window limiting. A subclass may also override
+    # ``reserve_rate_limit`` for URL-specific or fully custom admission.
+    rate_limit_windows: tuple[tuple[float, int], ...] | None = None
 
     def _discovered_url_ingestor(self) -> DiscoveredUrlIngestor:
         return DiscoveredUrlIngestor()
@@ -68,12 +80,31 @@ class CapturePipeline:
     def capture_transport(self, url: str):  # pragma: no cover - interface hook
         raise NotImplementedError
 
-    def discovered_priority(self, attr: str, absolute_url: str) -> int:
-        if attr == "href":
-            return 50
-        if attr == "src":
-            return 25
-        return 20
+    def extract_url_candidates(
+        self,
+        context: HtmlDiscoveryContext,
+    ) -> list[UrlCandidate]:
+        """Extract candidates and their local HTML evidence without admitting them.
+
+        Site scripts can call ``super()`` and add, remove, or enrich candidates.
+        The context exposes both raw HTML and one lazily parsed DOM document.
+        """
+
+        return extract_html_url_candidates(context)
+
+    def evaluate_url_candidate(
+        self,
+        candidate: UrlCandidate,
+        context: HtmlDiscoveryContext,
+    ) -> UrlCandidate:
+        """Evaluate one candidate before page-level dedup and admission.
+
+        The default combines URL safety filters, link/DOM evidence, topic
+        relevance, and the online model. A subclass should normally call
+        ``super()`` first, then reject or adjust the returned candidate.
+        """
+
+        return evaluate_html_url_candidate(candidate, context)
 
     def artifact_payload(
         self,
@@ -107,7 +138,45 @@ class CapturePipeline:
     def fetch(self, url: str, *, db=None) -> CaptureResult:
         from webarchiver.capture.escalation import CaptureOrchestrator
 
-        return CaptureOrchestrator().capture(url, requests_transport=self.capture_transport, db=db)
+        if db is None:
+            try:
+                from webarchiver.script_runtime.binding import current_runtime
+
+                db = current_runtime().db
+            except RuntimeError:
+                pass
+
+        return CaptureOrchestrator(rate_limit_reserve=self.reserve_rate_limit).capture(
+            url,
+            requests_transport=self.capture_transport,
+            db=db,
+        )
+
+    def reserve_rate_limit(
+        self,
+        apex_id: int,
+        *,
+        cost: int = 1,
+        url: str | None = None,
+    ):
+        """Reserve under this routed script's freely replaceable policy.
+
+        ``url`` is supplied so subclasses can make route-local decisions. The
+        default implementation needs only the durable apex id and atomic cost.
+        """
+
+        from webarchiver.capture.politeness import apex_throttle
+
+        try:
+            from webarchiver.script_runtime.binding import current_runtime
+
+            limiter = current_runtime().rate_limiter
+        except RuntimeError:
+            limiter = apex_throttle()
+        reserve = getattr(limiter, "reserve", None)
+        if not callable(reserve):
+            raise RuntimeError("script runtime rate limiter does not support reserve()")
+        return reserve(apex_id, self.rate_limit_windows, cost=cost)
 
     def store_capture(
         self,
@@ -201,6 +270,15 @@ class CapturePipeline:
         if isinstance(codec_assert, dict):
             result["_site_ai_codec_assert"] = codec_assert
         recorded = RecordedCapture(kind=capture_kind, id=capture.id, result=result, record_view=record_view)
+        from webarchiver.replay.urlkey_index import upsert_replay_urlkey_capture_index
+
+        if isinstance(ctx.db, Session):
+            upsert_replay_urlkey_capture_index(
+                ctx.db,
+                capture_kind=capture_kind,
+                capture_id=int(capture.id),
+                commit=False,
+            )
         runtime = _current_runtime_or_none(ctx.script_id)
         if runtime is not None:
             runtime.record_capture(recorded)
@@ -247,7 +325,7 @@ class CapturePipeline:
         runtime = _current_runtime_or_none(script_id)
         owns_session = runtime is None
         db = SessionLocal() if owns_session else runtime.db
-        nested = runtime is not None and runtime.transaction_depth > 0
+        nested = runtime is not None and (runtime.transaction_depth > 0 or runtime.defer_commit)
         pool_checkpoint = runtime.url_pool.checkpoint() if nested else None
         savepoint = db.begin_nested() if nested else None
         try:
@@ -286,6 +364,7 @@ class CapturePipeline:
                     "request_body_id": result.get("request_body_id"),
                     "discovered_count": len(discovered),
                 },
+                commit=False,
             )
             full_domain = ctx.get_or_create_full_domain(capture_result.final_url or url)
             if full_domain is not None:
@@ -306,7 +385,7 @@ class CapturePipeline:
                 runtime.url_pool.invalidate(url)
             if savepoint is not None:
                 savepoint.commit()
-            elif owns_session or runtime.transaction_depth == 0:
+            elif owns_session or (runtime.transaction_depth == 0 and not runtime.defer_commit):
                 db.commit()
             result["discovered_count"] = len(discovered)
             if page_topic_score is not None:
@@ -493,6 +572,8 @@ class CapturePipeline:
             html=html,
             topic_profile=topic_profile,
             source_page_score=source_page_score,
+            extract_candidates=self.extract_url_candidates,
+            evaluate_candidate=self.evaluate_url_candidate,
         )
         return result.discovered
 

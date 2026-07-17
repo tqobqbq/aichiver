@@ -106,6 +106,7 @@ def test_repository_structure_doc_marks_canonical_entrypoints_and_transition_deb
     assert "review_governance.py" in structure
     assert "autonomy.py" not in structure  # replaced by application/crawl_plans.py
     assert "crawl_plans.py" in structure
+    assert "plan_scheduler.py" in structure
     assert "codec_governance.py" in structure
     assert "codec_governance_meta.py" in structure
     assert "codec_governance_validation.py" in structure

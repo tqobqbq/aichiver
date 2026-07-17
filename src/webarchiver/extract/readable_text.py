@@ -7,7 +7,7 @@ from html.parser import HTMLParser
 
 READABLE_TEXT_EXTRACTION_DESCRIPTOR = {
     "extractor": "webarchiver-readable-html-text-fallback",
-    "version": "2026-05-20.1",
+    "version": "2026-07-14.3",
     "input": "artifact_preview",
     "template_noise_policy": (
         "skip_script_style_title_nav_header_footer_and_common_boilerplate_attributes_record_basic_meta_language_hash_and_simhash_readable_text"
@@ -18,7 +18,7 @@ READABLE_TEXT_EXTRACTION_DESCRIPTOR = {
 }
 
 
-READABILITY_SIGNAL_VERSION = "2026-05-20.1"
+READABILITY_SIGNAL_VERSION = "2026-07-14.3"
 USEFUL_TEXT_SIGNATURE_PROFILE = "dragnet-inspired-readable-content-signature-v1"
 NEAR_DUPLICATE_SIGNATURE_PROFILE = "simhash-inspired-readable-near-duplicate-signature-v1"
 TEXT_BLOCK_DENSITY_PROFILE = "boilerpipe-inspired-readable-text-block-density-v1"
@@ -32,7 +32,9 @@ def readable_text_preview(value: str) -> str:
     parser.feed(value)
     parser.close()
     text = parser.text()
-    return text or value
+    # An HTML document with no readable nodes is an empty extraction. Returning
+    # the raw markup here leaks tags/scripts into topic scoring and term mining.
+    return text
 
 
 def page_quality_evidence(readability_signal_result: object) -> dict[str, object] | None:
@@ -55,6 +57,7 @@ def page_quality_evidence(readability_signal_result: object) -> dict[str, object
 
 
 def readability_signal(value: str) -> dict[str, object]:
+    has_surrogate_input = _has_surrogate_code_point(value)
     if "<" not in value or ">" not in value:
         text = " ".join(value.split())
         content_block_count = 1 if text else 0
@@ -82,11 +85,16 @@ def readability_signal(value: str) -> dict[str, object]:
         if near_duplicate_signature is not None:
             signal["near_duplicate_signature"] = near_duplicate_signature
         signal["text_block_density_profile"] = _text_block_density_profile([text], [])
+        if has_surrogate_input:
+            signal["encoding_repair"] = "surrogateescape-preserved"
         return signal
     parser = _ReadabilitySignalParser()
     parser.feed(value)
     parser.close()
-    return parser.signal()
+    signal = parser.signal()
+    if has_surrogate_input:
+        signal["encoding_repair"] = "surrogateescape-preserved"
+    return signal
 
 
 def _readability_score(text_length: int, content_block_count: int) -> int:
@@ -109,6 +117,7 @@ class _ReadableHtmlTextParser(HTMLParser):
     _SKIP_TAGS = {"script", "style", "template", "noscript", "svg", "head", "title", "nav", "header", "footer"}
     _VISIBLE_TEMPLATE_NOISE_TAGS = {"nav", "header", "footer"}
     _BLOCK_TAGS = {"article", "main", "section", "div", "p", "br", "li", "tr", "h1", "h2", "h3", "h4", "h5", "h6"}
+    _ATTRIBUTE_SUPPRESSION_ROOT_TAGS = {"html", "body", "main", "article"}
     _SKIP_ATTRIBUTE_TOKENS = {
         "ad",
         "ads",
@@ -141,7 +150,10 @@ class _ReadableHtmlTextParser(HTMLParser):
             return
         if self._skip_stack:
             return
-        if _has_template_noise_attributes(attrs, self._SKIP_ATTRIBUTE_TOKENS):
+        if tag_name not in self._ATTRIBUTE_SUPPRESSION_ROOT_TAGS and _has_template_noise_attributes(
+            attrs,
+            self._SKIP_ATTRIBUTE_TOKENS,
+        ):
             self._skip_stack.append(tag_name)
             return
         if tag_name in self._BLOCK_TAGS:
@@ -197,7 +209,10 @@ class _ReadabilitySignalParser(HTMLParser):
             self._in_title = True
         if not self._skip_stack and (
             tag_name in _ReadableHtmlTextParser._VISIBLE_TEMPLATE_NOISE_TAGS
-            or _has_template_noise_attributes(attrs, _ReadableHtmlTextParser._SKIP_ATTRIBUTE_TOKENS)
+            or (
+                tag_name not in _ReadableHtmlTextParser._ATTRIBUTE_SUPPRESSION_ROOT_TAGS
+                and _has_template_noise_attributes(attrs, _ReadableHtmlTextParser._SKIP_ATTRIBUTE_TOKENS)
+            )
         ):
             self._skip_stack.append(tag_name)
             self._template_noise_stack.append({"tag": tag_name, "parts": []})
@@ -354,7 +369,7 @@ def _useful_text_signature(text: str) -> dict[str, object] | None:
         "algorithm": "sha256",
         "source": "readable_text_preview",
         "text_length": len(normalized),
-        "digest": hashlib.sha256(normalized.encode("utf-8")).hexdigest(),
+        "digest": hashlib.sha256(_utf8_bytes(normalized)).hexdigest(),
     }
 
 
@@ -367,7 +382,7 @@ def _near_duplicate_signature(text: str) -> dict[str, object] | None:
         weights[token] = weights.get(token, 0) + 1
     vector = [0] * 64
     for token, weight in weights.items():
-        digest = hashlib.sha256(token.encode("utf-8")).digest()
+        digest = hashlib.sha256(_utf8_bytes(token)).digest()
         value = int.from_bytes(digest[:8], "big")
         for bit in range(64):
             if value & (1 << bit):
@@ -438,7 +453,7 @@ def _block_profile(text: str) -> dict[str, object]:
     return {
         "text_length": len(text),
         "word_count": len(tokens),
-        "digest_prefix": hashlib.sha256(text.encode("utf-8")).hexdigest()[:16],
+        "digest_prefix": hashlib.sha256(_utf8_bytes(text)).hexdigest()[:16],
     }
 
 
@@ -454,6 +469,21 @@ def _rounded_average(values: list[int]) -> float:
 
 def _readable_tokens(text: str) -> list[str]:
     return [match.group(0).casefold() for match in _TOKEN_RE.finditer(text)]
+
+
+def _has_surrogate_code_point(text: str) -> bool:
+    return any(0xD800 <= ord(char) <= 0xDFFF for char in text)
+
+
+def _utf8_bytes(text: str) -> bytes:
+    """Encode text without letting surrogate-escaped capture bytes abort scoring."""
+
+    try:
+        return text.encode("utf-8", errors="surrogateescape")
+    except UnicodeEncodeError:
+        # Isolated high surrogates are not surrogateescape bytes.  They remain
+        # malformed input, but diagnostic hashing must still fail closed.
+        return text.encode("utf-8", errors="replace")
 
 
 def _has_template_noise_attributes(attrs, skip_tokens: set[str]) -> bool:

@@ -2,9 +2,11 @@ import json
 
 from webarchiver.site_ai.template_tree import assert_extract, extract, induce, render
 from webarchiver.site_ai.template_tree.codec import from_codec_html, to_codec_html
+from webarchiver.site_ai.template_tree.markup_audit import audit_shared_markup_rows
 from webarchiver.site_ai.template_tree.model import Hole, Template
 from webarchiver.site_ai.template_tree.plan import clear_plan_cache, compile_codec_html, plan_cache_info
 from webarchiver.site_ai.template_tree.residual import apply_residual
+from webarchiver.site_ai.template_tree.tool import profile_codec_holes
 
 
 def _next_data(i):
@@ -30,6 +32,51 @@ def test_embedded_json_split_is_induced():
     assert any("title" in p for p in align["data_paths"]) and any(p.endswith("id") for p in align["data_paths"])
 
 
+def test_html_looking_json_data_stays_embedded_and_is_exempt_from_dom_maximality() -> None:
+    pages = [
+        (
+            '<html><body><script type="application/json">'
+            f'{{"description":"<p>Item {index}</p>","id":{index},"kind":"product"}}'
+            "</script></body></html>"
+        )
+        for index in range(4)
+    ]
+
+    template = induce(pages)[0]
+    embedded = [hole for hole in template.walk_holes() if hole.embedded is not None]
+
+    assert len(embedded) == 1
+    assert embedded[0].embedded_align is not None
+    assert not any(hole.field in {"p", "field"} for hole in template.walk_holes())
+    assert all(assert_extract(template, page).status == "ok" for page in pages)
+
+    profile = profile_codec_holes(to_codec_html(template), pages)
+    [description] = [
+        row
+        for row in profile["holes"]
+        if str(row["field"]).endswith("description")
+    ]
+    assert description["value_origin"]["kind"] == "embedded"
+    assert description["markup"]["excluded_reason"] == "embedded_data_value"
+    assert description["markup"]["must_lift_shared_markup"] is False
+    audit = audit_shared_markup_rows(profile["holes"], page_size=12)
+    assert audit["must_lift_count"] == 0
+
+
+def test_induction_only_marks_carrier_when_every_sample_has_a_structural_plan():
+    pages = [
+        '<html><body><main><h1>A</h1></main><script>window.STATE = {"id":1};</script></body></html>',
+        '<html><body><main><h1>B</h1></main><script>boot("not json");</script></body></html>',
+    ]
+
+    t = induce(pages)[0]
+    script_hole = next(hole for hole in t.walk_holes() if hole.content_kind == "rich_html")
+
+    assert script_hole.embedded is None
+    assert script_hole.embedded_align is None
+    assert all(assert_extract(t, html).status == "ok" for html in pages)
+
+
 def test_extract_projects_only_variable_json_paths():
     rec = extract(_tree(), _next_data(7))
     title_key = next(k for k in rec if k.endswith(".props.product.title"))
@@ -52,6 +99,44 @@ def test_json_carrier_hole_is_record_only_not_raw_payload():
     rec = extract(t, '<script id="__NEXT_DATA__" type="application/json">{"kind":"product","id":42}</script>')
 
     assert rec == {"carrier.id": "42"}
+
+
+def test_optional_embedded_presence_accepts_empty_but_still_parses_nonempty_carriers():
+    template = Template(
+        parts=['<script id="__NEXT_DATA__" type="application/json">', Hole(
+            field="carrier",
+            content_kind="rich_html",
+            embedded="__NEXT_DATA__",
+            embedded_align={"constant": {"kind": "product"}, "data_paths": ["id"], "decode": []},
+            presence=0.5,
+        ), "</script>"],
+    )
+    plan = compile_codec_html(to_codec_html(template), cache=False)
+    assert plan.parts[1].presence == 0.5
+
+    for executable in (template, plan):
+        empty_page = '<script id="__NEXT_DATA__" type="application/json"></script>'
+        empty = assert_extract(executable, empty_page)
+        assert empty.status == "ok"
+        assert empty.extracted == {}
+        assert apply_residual(render(executable, empty.extracted), empty.residual) == empty_page
+
+        live_page = (
+            '<script id="__NEXT_DATA__" type="application/json">'
+            '{"kind":"product","id":42}'
+            "</script>"
+        )
+        live = assert_extract(executable, live_page)
+        assert live.status == "ok"
+        assert live.extracted == {"carrier.id": "42"}
+        assert apply_residual(render(executable, live.extracted), live.residual) == live_page
+
+        malformed = assert_extract(
+            executable,
+            '<script id="__NEXT_DATA__" type="application/json">not-json</script>',
+        )
+        assert malformed.status == "drift"
+        assert any(item.reason == "json_carrier_unparseable" for item in malformed.drift)
 
 
 def test_json_carrier_without_align_is_drift_not_full_record_dump():

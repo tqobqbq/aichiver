@@ -6,6 +6,11 @@ from datetime import UTC, datetime, timedelta
 
 from scripts.system.baseline_script_base import CapturePipeline, _current_runtime_or_none
 from webarchiver.http_content_type import normalize_request_content_type_header
+from webarchiver.capture.request_cost import (
+    classify_request_kind,
+    normalize_request_kind,
+    validate_request_cost,
+)
 from webarchiver.script_runtime.binding import RecordedCapture
 from webarchiver.script_runtime.contracts import (
     CaptureDecision,
@@ -18,12 +23,19 @@ from webarchiver.script_runtime.contracts import (
 @dataclass(frozen=True, slots=True)
 class ScriptRequestSpec:
     """One normalized capture request. POST is fire-once: the platform never
-    replays it, so the spec carries no retry/idempotency machinery."""
+    replays it, so the spec carries no retry/idempotency machinery.
+
+    ``request_kind`` is the pre-send document/other classification used for
+    rate-limit cost. ``request_cost`` is an explicit lower-level override;
+    neither is changed after response content becomes known.
+    """
 
     method: str
     url: str
     request_body: bytes = b""
     request_content_type: str | None = None
+    request_kind: str | None = None
+    request_cost: int | None = None
     extra: dict[str, object] = field(default_factory=dict)
 
     def __post_init__(self) -> None:
@@ -36,6 +48,15 @@ class ScriptRequestSpec:
         object.__setattr__(self, "method", method)
         if not isinstance(self.request_body, bytes):
             raise TypeError("request_body must be bytes")
+        object.__setattr__(
+            self,
+            "request_kind",
+            classify_request_kind(self.url)
+            if self.request_kind is None
+            else normalize_request_kind(self.request_kind),
+        )
+        if self.request_cost is not None:
+            object.__setattr__(self, "request_cost", validate_request_cost(self.request_cost))
 
         headers = self.extra.get("headers")
         if method == "get":
@@ -67,10 +88,14 @@ class ScriptBase(CapturePipeline):
 
     The platform provides capture primitives (fetch, store_capture,
     discover_urls, table_* via script_api) and ``standard_capture`` composes
-    them for the common case; capture_url defaults to that composition and a
-    subclass may override it freely — its return value is script-to-script
-    communication, not a platform contract. The platform reads capture
-    outcomes from the runtime's RecordedCapture channel. Render is
+    them for the common case. HTML discovery is split into
+    ``extract_url_candidates`` and ``evaluate_url_candidate`` so a subclass
+    can refine extraction or source-page-aware judgment without replacing
+    page-level dedup, admission quotas, and persistence. ``capture_url``
+    defaults to the standard composition and a subclass may override it
+    freely — its return value is script-to-script communication, not a
+    platform contract. The platform reads capture outcomes from the runtime's
+    RecordedCapture channel. Render is
     record-backed: it reads the platform-stored record_view rows for this
     apex and renders them through the single records.render_records path, so
     the package render and the review/query render emit identical HTML.
@@ -143,6 +168,8 @@ class ScriptBase(CapturePipeline):
             url=url,
             request_body=body,
             request_content_type=request_content_type,
+            request_kind=kwargs.get("request_kind"),
+            request_cost=kwargs.get("request_cost"),
             extra={
                 key: value
                 for key, value in kwargs.items()
@@ -152,6 +179,8 @@ class ScriptBase(CapturePipeline):
                     "method",
                     "request_body",
                     "request_content_type",
+                    "request_kind",
+                    "request_cost",
                     "force",
                 }
             },
@@ -171,7 +200,10 @@ class ScriptBase(CapturePipeline):
         """
         from webarchiver.capture.escalation.orchestrator import CaptureOrchestrator
 
-        return CaptureOrchestrator(settings=self.capture_settings())
+        return CaptureOrchestrator(
+            settings=self.capture_settings(),
+            rate_limit_reserve=self.reserve_rate_limit,
+        )
 
     def capture_providers(self) -> tuple[object, ...]:
         """Providers that may perform capture for this request.
@@ -193,6 +225,13 @@ class ScriptBase(CapturePipeline):
         return self.fetch_request(self.request_spec(url, **kwargs), db=db)
 
     def fetch_request(self, request_spec: ScriptRequestSpec, *, db=None):
+        if db is None:
+            try:
+                from webarchiver.script_runtime.binding import current_runtime
+
+                db = current_runtime().db
+            except RuntimeError:
+                pass
         capture_result = self._capture_with_providers(request_spec, db=db)
         return self.postprocess_capture(request_spec=request_spec, capture_result=capture_result, db=db)
 
@@ -477,20 +516,6 @@ class ScriptBase(CapturePipeline):
 
     def get_record_by_url(self, url: str, *, db=None, stage: str = "production") -> list[dict]:
         return self._with_db(db, lambda session: [self._record_summary(row) for row in self._query_url(session, url, stage=stage)])
-
-    def discover_urls(self, *args, **kwargs):
-        """Discover URLs in both runtime and package-helper call shapes.
-
-        Baseline capture calls this as ``discover_urls(ctx, url, capture_result, ...)``;
-        package tooling calls it as ``discover_urls(html, base_url)``.
-        """
-        if args and not isinstance(args[0], str):
-            return super().discover_urls(*args, **kwargs)
-        html = str(args[0]) if args else str(kwargs.get("html") or "")
-        base_url = str(args[1]) if len(args) > 1 else str(kwargs.get("base_url") or "")
-        from webarchiver.site_ai.discovery import discover_urls as _discover
-
-        return _discover(html, base_url)
 
     def receive_url(
         self,

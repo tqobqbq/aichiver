@@ -8,6 +8,7 @@ import pytest
 from webarchiver.site_ai import agent_claude
 from webarchiver.site_ai.agent_claude import claude_agent_turn
 from webarchiver.site_ai.agent_lease import control_envelope_schema
+from webarchiver.site_ai.tool_catalog import SELECT_EVIDENCE_BOOTSTRAP_TOOL_NAME
 
 
 def _fake_claude_run(captured: dict, result: object, *, session_id: str = "sess-9"):
@@ -124,6 +125,32 @@ def test_claude_agent_turn_uses_agent_database_env(monkeypatch, tmp_path) -> Non
     )
 
     assert captured["envs"][0]["WEBARCHIVER_DATABASE_URL"] == "postgresql://site_ai_agent:pw@db/webarchiver"
+
+
+def test_claude_agent_turn_allows_direct_select_evidence_tool(monkeypatch, tmp_path) -> None:
+    captured: dict = {}
+    monkeypatch.setattr(
+        agent_claude,
+        "run_process_tree",
+        _fake_claude_run(
+            captured,
+            {"phase": "select", "action": "no_write", "reason": "x"},
+        ),
+    )
+
+    claude_agent_turn(
+        phase="select",
+        sandbox="read-only",
+        cwd=tmp_path,
+        resume_session=None,
+        prompt="explore",
+        output_schema=control_envelope_schema(),
+        mcp_env={"WEBARCHIVER_SITE_AI_MCP_PHASE": "select"},
+    )
+
+    argv = captured["argvs"][0]
+    allowed = argv[argv.index("--allowedTools") + 1]
+    assert f"mcp__webarchiver__{SELECT_EVIDENCE_BOOTSTRAP_TOOL_NAME}" in allowed
 
 
 def test_resolve_agent_turn_selects_transport(monkeypatch) -> None:

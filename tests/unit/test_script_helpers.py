@@ -1,7 +1,8 @@
 from __future__ import annotations
 
+from datetime import UTC, datetime
 from types import SimpleNamespace
-from unittest.mock import patch
+from unittest.mock import MagicMock, patch
 
 import webarchiver.script_runtime.helpers as script_helpers
 from webarchiver.db.enums import ScriptStatus
@@ -9,22 +10,27 @@ from webarchiver.script_runtime.helpers import get_script_trial_summary, load_sc
 
 
 class _FakeScriptQuery:
-    def __init__(self, script: object) -> None:
-        self.script = script
+    def __init__(self, rows: list[object]) -> None:
+        self.rows = rows
 
     def filter(self, *args: object) -> "_FakeScriptQuery":
         return self
 
     def one_or_none(self) -> object:
-        return self.script
+        return self.rows[0] if self.rows else None
+
+    def all(self) -> list[object]:
+        return list(self.rows)
 
 
 class _FakeDb:
-    def __init__(self, script: object) -> None:
+    def __init__(self, script: object, packages: list[object] | None = None) -> None:
         self.script = script
+        self.packages = list(packages or [])
 
     def query(self, *models: object) -> _FakeScriptQuery:
-        return _FakeScriptQuery(self.script)
+        model_name = getattr(models[0], "__name__", "") if models else ""
+        return _FakeScriptQuery(self.packages if model_name == "SiteAiPackage" else [self.script])
 
 
 class _FakeCodebook:
@@ -49,6 +55,98 @@ def test_codebook_helpers_pass_db_session_to_db_codebooks(monkeypatch) -> None:
 
     assert scheme_codebook.calls == [(db, "https")]
     assert content_type_codebook.calls == [(db, "text/html")]
+
+
+def test_record_script_trial_can_join_callers_transaction() -> None:
+    row = SimpleNamespace()
+
+    class Db:
+        def __init__(self) -> None:
+            self.added = None
+            self.committed = False
+            self.flushed = False
+            self.refreshed = None
+
+        def add(self, value) -> None:
+            self.added = value
+
+        def commit(self) -> None:
+            self.committed = True
+
+        def flush(self) -> None:
+            self.flushed = True
+
+        def refresh(self, value) -> None:
+            self.refreshed = value
+
+    db = Db()
+    with patch("webarchiver.script_runtime.helpers.ScriptTrial", return_value=row):
+        result = script_helpers.record_script_trial(
+            db,
+            script_id=7,
+            capture_kind="get",
+            capture_id=9,
+            success=True,
+            self_validation_passed=True,
+            validation_report_json=None,
+            commit=False,
+        )
+
+    assert result is row
+    assert db.added is row
+    assert db.flushed is True
+    assert db.committed is False
+    assert db.refreshed is row
+
+
+def test_record_script_trial_still_commits_by_default() -> None:
+    row = SimpleNamespace()
+    db = MagicMock()
+
+    with patch("webarchiver.script_runtime.helpers.ScriptTrial", return_value=row):
+        script_helpers.record_script_trial(
+            db,
+            script_id=7,
+            capture_kind="get",
+            capture_id=9,
+            success=True,
+            self_validation_passed=True,
+            validation_report_json=None,
+        )
+
+    db.commit.assert_called_once_with()
+    db.flush.assert_not_called()
+
+
+def test_approved_active_plan_script_can_apply_its_cursor_ddl() -> None:
+    script = SimpleNamespace(
+        script_path="/scripts/site_packages/7/plans.py",
+        status=ScriptStatus.ACTIVE,
+        is_active=True,
+        reviewed_at=datetime.now(UTC),
+    )
+
+    package = SimpleNamespace(
+        script_id=7,
+        package_path="/scripts/site_packages/7",
+        status="approved",
+        approved_at=datetime.now(UTC),
+        manifest_json={"plans": [{"entry": "plans.py:incremental"}]},
+    )
+
+    assert script_helpers.can_enable_real_ddl(_FakeDb(script, [package]), script_id=7) is True
+
+
+def test_unrelated_active_plan_filename_does_not_bypass_trial_gate() -> None:
+    script = SimpleNamespace(
+        script_path="/scripts/site_packages/rogue/plans.py",
+        status=ScriptStatus.ACTIVE,
+        is_active=True,
+        reviewed_at=datetime.now(UTC),
+    )
+
+    with patch("webarchiver.script_runtime.helpers.count_successful_validated_trials", return_value=0):
+        assert script_helpers.can_enable_real_ddl(_FakeDb(script), script_id=7) is False
 
 
 def test_get_script_trial_summary_exposes_generated_spec_save_policy_metadata(tmp_path) -> None:

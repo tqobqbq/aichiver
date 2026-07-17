@@ -209,7 +209,7 @@ def canonical_frontier_key(url: str) -> str:
     scheme = parts.scheme.lower()
     hostname = (parts.hostname or "").lower()
     port = parts.port
-    netloc = hostname
+    netloc = f"[{hostname}]" if ":" in hostname else hostname
     if port is not None and not _is_default_port(scheme, port):
         netloc = f"{netloc}:{port}"
     path = parts.path or "/"

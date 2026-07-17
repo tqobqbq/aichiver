@@ -619,8 +619,9 @@ continue | freeze_and_rewrite | request_human_review | update_notes
 > **已实现（2026-07-14）**：本节原设计的"自治进程/独立 daemon"被
 > `docs/2026-07-13-mainline3-active-crawl-plans-design.md` 的 **registered crawl plans** 取代：
 > package 在 `manifest.plans` 声明 0..N 个入口（`plans.py:full` 一次性、`plans.py:incremental` 周期），
-> 晋升时注册进 `crawl_plans` 表，由抓取进程按 `(status, next_run_at)` 轮询、在切片预算下执行
-> （`BudgetExhausted` 自动续跑）。脚本没有裸网络，抓取仍走平台 fetch 咽喉点（礼貌限速在平台内）。
+> 晋升时注册进 `crawl_plans` 表，由单 scheduler 在固定 round-tail 内按 active id 分批轮转；SQL 用调用方绑定的
+> Python UTC cutoff 过滤 `next_run_at`，完整空轮后再查询最早唤醒时间，并在切片预算下执行
+> （`BudgetExhausted` 自动续跑）。计划默认可使用平台 `fetch_http` 或 `fetch_playwright`（都返回同一种 `FetchResponse`；`content`/`body` 为 bytes，并提供 `status_code`、`content_type`、`cookies`）；它们自动计切片预算但不自动限速，需要时由脚本显式调用 `reserve_rate_limit(..., cost=...)`（document 意图 cost=10，明确非 document cost=1）。脚本也可以按需选择其他网络方式，但这类流量不由平台自动计费或限速。
 > 计划失败从不冻结 apex：连续失败 → `degraded`，作为修复信号进入重写上下文。
 > 独立常驻 daemon、容器/网络隔离不再是本设计的一部分。
 
@@ -634,9 +635,9 @@ continue | freeze_and_rewrite | request_human_review | update_notes
 
 ### 13.1 资源边界
 
-- DDL 由 review stamp 门控（plans.py 与编号脚本同样注册为 CrawlerScript）；
+- DDL 由 review stamp 门控（plans.py 与编号脚本均注册为 CrawlerScript；编号脚本另有 10 次试跑门槛，plans.py 以 package approve 作为首次运行前的评审门槛）；
 - 每切片预算：`plan_max_fetches` / `plan_max_seconds`；
-- 礼貌限速在平台 fetch 咽喉点强制，计划内嵌套抓取自动计费；
+- 被动 capture 路径默认按发送前 document/other 分类消费进程内 fixed-window cost；主动 `network_gateway` 只自动计切片预算，限速必须由脚本显式 `reserve_rate_limit(..., cost=...)`；裸网络两者都不自动获得；
 - 注册时错峰抖动（`now + interval × uniform(0,1)`），百万级同周期计划不会同刻齐发。
 
 ## 14. Artifact 与 URL 策略

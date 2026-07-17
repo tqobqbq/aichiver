@@ -41,8 +41,14 @@ def store_record_views(
     normalized_stage = _stage(stage)
     for record in records:
         assert_record_view(record, contract)
-        record_key = _record_key(record, contract)
-        source_url = str(record.get(contract.record_identity.source_url_field) or record.get("source_url") or "").strip()
+        schema, payload = contract.resolve_record(record)
+        record_key = _record_key(payload, schema.key_fields)
+        source_url = str(
+            payload.get(contract.record_identity.source_url_field)
+            or record.get(contract.record_identity.source_url_field)
+            or record.get("source_url")
+            or ""
+        ).strip()
         row = (
             db.query(SiteAiRecordView)
             .filter(
@@ -61,19 +67,19 @@ def store_record_views(
                 script_id=script_id if script_id is not None else package.script_id,
                 source_url=source_url,
                 record_key=record_key,
-                record_type=contract.record_schema.record_type,
+                record_type=schema.record_type,
                 stage=normalized_stage,
                 staging_run_id=staging_run_id,
                 record_json=_record_json(record),
-                artifact_refs_json=_artifact_refs(record),
+                artifact_refs_json=_artifact_refs(payload),
             )
             db.add(row)
         else:
             row.source_url = source_url
             row.script_id = script_id if script_id is not None else package.script_id
-            row.record_type = contract.record_schema.record_type
+            row.record_type = schema.record_type
             row.record_json = _record_json(record)
-            row.artifact_refs_json = _artifact_refs(record)
+            row.artifact_refs_json = _artifact_refs(payload)
         rows.append(row)
     db.flush()
     return rows
@@ -183,8 +189,8 @@ def render_records(
     }
 
 
-def _record_key(record: dict[str, Any], contract: TemplateContract) -> str:
-    values = [str(record.get(field) or "").strip() for field in contract.record_schema.key_fields]
+def _record_key(record: dict[str, Any], key_fields: list[str]) -> str:
+    values = [str(record.get(field) or "").strip() for field in key_fields]
     key = " | ".join(value for value in values if value)
     return key or str(record.get("source_url") or record.get("url") or "").strip()
 

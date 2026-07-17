@@ -155,7 +155,7 @@ route package trial 写入通过隔离 trial schema 承载；晋升后的脚本�
 
 ## Frontier 与调度模型
 
-调度模型先服务“当前单 topic frontier”。“可恢复、可审计、可学习”已由 2026-07-10 GET/POST 分离 + 轮转扫描重构落地（完成水位 cursor 崩溃恢复、`get_urls` 单表事实、FTRL 在线学习）；per-apex 串行 + 最小间隔礼貌层已随线程池爬取重建。
+调度模型先服务“当前单 topic frontier”。“可恢复、可审计、可学习”已由 2026-07-10 GET/POST 分离 + 轮转扫描重构落地（完成水位 cursor 崩溃恢复、`get_urls` 单表事实、FTRL 在线学习）；礼貌层现为进程内 per-apex fixed-window LRU，淘汰/重启可重置且不保证同 apex 串行。
 
 当前边界：
 
@@ -165,7 +165,7 @@ route package trial 写入通过隔离 trial schema 承载；晋升后的脚本�
 - `apex_domains` 表保留域名身份和健康摘要：域名状态、成功/失败计数、crawl count 和人工备注。
 - FTRL 在线模型是单个磁盘 WAFT 权重文件（原子写、单写者、可丢失重学）。
 
-`get_urls` 不是执行队列表。运行时由 `SweepFrontier` 做轮转游标扫描：按 id 升序补批，轮次判据 `last_attempted_at < sweep_started_at`，不排序（topic_score 只在发现时准入过滤），fast-feedback lane 优先出队并按相同门槛重新校验。互斥由进程内锁 + 单爬取进程契约承担；失败即完成，本轮不重试；完成事实攒批批量刷库并与完成水位同事务推进；轮次切换有屏障。等待、公平性、分组、per-apex 礼貌间隔和 worker 协调都不落盘（进程内存）。
+`get_urls` 不是执行队列表。运行时由 `SweepFrontier` 做轮转游标扫描：按 id 升序补批，轮次判据 `last_attempted_at < sweep_started_at`，不排序（topic_score 只在发现时准入过滤），fast-feedback lane 优先出队并按相同门槛重新校验。互斥由进程内锁 + 单爬取进程契约承担；失败即完成，本轮不重试；完成事实攒批批量刷库并与完成水位同事务推进；轮次切换有屏障。等待、公平性、分组、per-apex fixed-window 计数/重试时钟和 worker 协调都不落盘（进程内存）。
 
 下一阶段需要补齐：
 
@@ -176,7 +176,7 @@ route package trial 写入通过隔离 trial schema 承载；晋升后的脚本�
 基本原则：
 
 - 让脚本发现新 URL 并写入 `get_urls` 表（攒批批量 INSERT，冲突忽略）
-- 平台调度层负责通用重访轮次、失败退避与抑制（per-apex 串行 + 礼貌间隔在进程内存），短期执行控制保留在内存中
+- 平台调度层负责通用重访轮次、失败退避与抑制（per-apex fixed-window LRU 在进程内存），短期执行控制保留在内存中
 - 领域特定抓取策略仍然留在 trusted package 中
 - 平台调度层提供共享宿主级策略，而不是接管全部领域策略
 - 低风险的调度学习、scorer 参数和优先级调整可以自动生效，但必须把证据记录在产生该事实的 row 上，后续允许追加审查 metadata；scorer 权重/阈值是代码常量，不再有 scorer 版本表

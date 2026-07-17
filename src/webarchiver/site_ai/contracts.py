@@ -50,6 +50,11 @@ class PlanRegistration(BaseModel):
 
     entry: str
     interval_seconds: int | None = Field(default=None, ge=1)
+    # Optional watchdog overrides authored by the plan generator.  The
+    # platform supervisor validates them against its configured min/max before
+    # starting a child process; omitted values use platform defaults.
+    max_run_seconds: float | None = Field(default=None, gt=0)
+    no_progress_seconds: float | None = Field(default=None, gt=0)
 
     @field_validator("entry")
     @classmethod
@@ -57,9 +62,11 @@ class PlanRegistration(BaseModel):
         from webarchiver.application.crawl_plans import PlanEntrypointError, parse_entrypoint
 
         try:
-            parse_entrypoint(value)
+            module_file, _function = parse_entrypoint(value)
         except PlanEntrypointError as exc:
             raise ValueError(str(exc)) from exc
+        if module_file != "plans.py":
+            raise ValueError("plan entrypoints must target package-local plans.py")
         return str(value).strip()
 
 
@@ -165,6 +172,39 @@ class RecordSchemaContract(BaseModel):
         missing = [field for field in self.key_fields if field not in known_fields]
         if missing:
             raise ValueError(f"record_schema.key_fields reference unknown fields: {', '.join(missing)}")
+        return self
+
+
+class OneOfRecordSchemaContract(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    oneof_forms: dict[str, RecordSchemaContract]
+
+    @field_validator("oneof_forms")
+    @classmethod
+    def _validate_forms(cls, value: dict[str, RecordSchemaContract]) -> dict[str, RecordSchemaContract]:
+        if len(value) < 2:
+            raise ValueError("record_schema.oneof_forms must declare at least two forms")
+        invalid = [name for name in value if not str(name).strip() or name != str(name).strip()]
+        if invalid:
+            raise ValueError("record_schema.oneof_forms names must be non-empty")
+        return value
+
+    def schema_for(self, form: str) -> RecordSchemaContract:
+        schema = self.oneof_forms.get(form)
+        if schema is None:
+            raise ValueError(f"record form {form!r} is not declared in record_schema.oneof_forms")
+        return schema
+
+    @model_validator(mode="after")
+    def validate_reserved_fields(self) -> "OneOfRecordSchemaContract":
+        conflicts = [
+            name
+            for name, schema in self.oneof_forms.items()
+            if "form" in {*schema.required_fields, *schema.optional_fields}
+        ]
+        if conflicts:
+            raise ValueError(f"record_schema.oneof_forms reserve the discriminator field 'form': {conflicts}")
         return self
 
 
@@ -310,7 +350,7 @@ class TemplateContractMeta(BaseModel):
 
     contract_version: Literal["site-ai-template-v1"] = "site-ai-template-v1"
     apex_hostname: str | None = None
-    record_schema: RecordSchemaContract
+    record_schema: RecordSchemaContract | OneOfRecordSchemaContract
     record_identity: RecordIdentityContract = Field(default_factory=RecordIdentityContract)
     semantic_policy: SemanticPolicyContract
     record_asserts: list[RecordRelationAssert] = Field(default_factory=list)
@@ -332,20 +372,71 @@ class TemplateContract:
     assertions are the codec's literal anchors and are executed by ``assert_extract``.
     """
 
-    def __init__(self, *, meta: TemplateContractMeta) -> None:
+    def __init__(self, *, meta: TemplateContractMeta, oneof_field: str | None = None) -> None:
         self.meta = meta
+        self._oneof_field = oneof_field
 
     @classmethod
     def from_template(cls, template) -> "TemplateContract":
-        return cls(meta=TemplateContractMeta.model_validate(contract_meta_payload(template.meta)))
+        root = getattr(template, "template", template)
+        meta = TemplateContractMeta.model_validate(contract_meta_payload(template.meta))
+        oneof = _record_root_oneof(root)
+        if isinstance(meta.record_schema, OneOfRecordSchemaContract):
+            if oneof is None:
+                raise ValueError("record_schema.oneof_forms requires exactly one top-level record oneof")
+            arm_names = {str(name) for name, _arm in getattr(oneof, "arms", ()) or ()}
+            schema_names = set(meta.record_schema.oneof_forms)
+            if arm_names != schema_names:
+                raise ValueError(
+                    "record_schema.oneof_forms must match top-level record oneof forms: "
+                    f"missing={sorted(arm_names - schema_names)}, extra={sorted(schema_names - arm_names)}"
+                )
+        return cls(
+            meta=meta,
+            oneof_field=str(oneof.field) if oneof is not None else None,
+        )
 
     @property
     def apex_hostname(self) -> str | None:
         return self.meta.apex_hostname
 
     @property
-    def record_schema(self) -> RecordSchemaContract:
+    def record_schema(self) -> RecordSchemaContract | OneOfRecordSchemaContract:
         return self.meta.record_schema
+
+    def resolve_record(self, record: dict[str, Any]) -> tuple[RecordSchemaContract, dict[str, Any]]:
+        schema = self.record_schema
+        if isinstance(schema, RecordSchemaContract):
+            return schema, record
+
+        candidates: list[tuple[str, dict[str, Any]]] = []
+        direct_form = record.get("form")
+        if isinstance(direct_form, str) and direct_form.strip():
+            candidates.append((direct_form.strip(), record))
+        nested = record.get(self._oneof_field) if self._oneof_field else None
+        if isinstance(nested, dict):
+            nested_form = nested.get("form")
+            if isinstance(nested_form, str) and nested_form.strip():
+                if self._oneof_field in nested:
+                    raise ValueError(
+                        f"root-oneof payload contains reserved container field {self._oneof_field!r}"
+                    )
+                payload = {**record, **nested}
+                payload.pop(self._oneof_field, None)
+                candidates.append((nested_form.strip(), payload))
+        if not candidates:
+            raise ValueError("record_schema.oneof_forms requires an explicit record form")
+        if len(candidates) != 1:
+            raise ValueError("record form is ambiguous between top-level and root-oneof payloads")
+        form, payload = candidates[0]
+        selected = schema.schema_for(form)
+        if self._oneof_field and self._oneof_field in {*selected.required_fields, *selected.optional_fields}:
+            raise ValueError(f"record form {form!r} reserves root-oneof container field {self._oneof_field!r}")
+        return selected, payload
+
+    def record_schema_for(self, record: dict[str, Any]) -> RecordSchemaContract:
+        schema, _payload = self.resolve_record(record)
+        return schema
 
     @property
     def record_identity(self) -> RecordIdentityContract:
@@ -378,6 +469,20 @@ def contract_meta_payload(meta: dict[str, Any]) -> dict[str, Any]:
     if not isinstance(meta, dict):
         return {}
     return {key: meta[key] for key in TemplateContractMeta.model_fields if key in meta}
+
+
+def _leading_oneof_field(template: object) -> str | None:
+    oneof = _record_root_oneof(template)
+    return str(oneof.field) if oneof is not None else None
+
+
+def _record_root_oneof(template: object) -> object | None:
+    oneofs = [
+        part
+        for part in getattr(template, "parts", ())
+        if not isinstance(part, str) and getattr(part, "kind", None) == "oneof"
+    ]
+    return oneofs[0] if len(oneofs) == 1 else None
 
 
 class MigrationPolicy(BaseModel):

@@ -69,13 +69,23 @@ def upsert_replay_urlkey_capture_index(
     *,
     capture_kind: str,
     capture_id: int,
+    commit: bool = True,
+    raise_on_error: bool | None = None,
 ) -> ReplayUrlkeyCaptureIndex | None:
-    """Index one committed capture; the row rides its own commit.
+    """Index one capture, optionally joining the caller's transaction.
 
-    Callers invoke this after the capture's own commit, from sessions that
-    close without committing (crawl workers, API dependencies) — without the
-    commit here the index row would be rolled back and silently lost.
+    Legacy callers invoke this after the capture's own commit and retain the
+    default commit-on-index behavior. The storage primitive passes
+    ``commit=False`` so capture and replay identity are persisted atomically.
+
+    The atomic ``commit=False`` storage path raises database errors so its
+    outer capture transaction can roll back. Legacy post-commit callers keep
+    best-effort behavior by default; pass ``raise_on_error=True`` when the
+    caller wants strict propagation.
     """
+
+    if raise_on_error is None:
+        raise_on_error = not commit
 
     nested = db.begin_nested()
     try:
@@ -83,12 +93,17 @@ def upsert_replay_urlkey_capture_index(
         nested.commit()
     except SQLAlchemyError:
         nested.rollback()
+        if raise_on_error:
+            raise
         return None
-    try:
-        db.commit()
-    except SQLAlchemyError:
-        db.rollback()
-        return None
+    if commit:
+        try:
+            db.commit()
+        except SQLAlchemyError:
+            db.rollback()
+            if raise_on_error:
+                raise
+            return None
     return row
 
 

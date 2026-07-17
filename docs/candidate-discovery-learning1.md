@@ -39,6 +39,8 @@ source page captured (仅 HTML 响应)
 - `candidate_discovery/fast_feedback.py`：k=1 加权蓄水池选样 + 进程内 `FAST_LANE`。
 - `candidate_discovery/pending.py`：只存 fast-feedback 的 `x`，受 `max_pending_training_features`、`pending_training_per_domain`、`pending_training_ttl_seconds` 限制。
 - `candidate_discovery/pipeline.py`：抽链 → 过滤 → 打分 → 概率准入 → fast-feedback 选样的完整 admission path。
+- `candidate_discovery/types.py::HtmlDiscoveryContext`：同一来源页共享的原始 HTML、惰性 DOM、主题画像和页面分；避免把整页证据复制到每个候选。
+- 默认脚本扩展点：`extract_url_candidates(context)` 负责抽取，`evaluate_url_candidate(candidate, context)` 负责逐候选判断；`discover_urls(...)` 保留整页去重、配额和写入编排。
 - `scoring/topic_page_scorer.py`：页面级 0-100 规则评分，是唯一的 reward 来源。
 
 ## 约束

@@ -54,7 +54,8 @@ WebArchiver 当前目标不是“把所有抓取逻辑收进平台”，而是�
 - `script_execution_types.py`
 - `frontier.py` — sweep 驱动的抓取 runner（fast lane + 结果记账）
 - `sweep_frontier.py` — 轮转扫描调度：完成水位游标 + 轮次屏障 + 完成攒批刷库
-- `crawl_pool.py` — 线程池抓取循环：apex 串行 + per-apex 礼貌间隔 + 到期 plan 混排
+- `crawl_pool.py` — 线程池抓取循环：per-apex fixed-window peek + sweep/plan worker 混排
+- `plan_scheduler.py` — 主动计划进程内调度前沿：active id 轮转、有界 ready pool、最早 `next_run_at` 等待
 - `crawl_plans.py` — 主动抓取计划：注册/暂停/到期选取 + PlanRunner 切片执行（BudgetExhausted 自动续跑,连续失败 → degraded 修复信号）
 - `frontier_feedback.py`
 - `frontier_capture_result_evidence.py`

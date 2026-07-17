@@ -6,6 +6,7 @@ from typing import Any, Mapping, Sequence
 
 from sqlalchemy.orm import Session
 
+from webarchiver.capture.budget import BudgetExhausted
 from webarchiver.db.enums import DdlMode
 from webarchiver.db.models import CrawlerScript
 from webarchiver.db.session import current_trial_schema
@@ -23,6 +24,7 @@ from webarchiver.script_runtime.helpers import (
     get_or_create_scheme_code,
     record_script_trial,
 )
+from webarchiver.script_runtime.plan_progress import report_plan_progress
 from webarchiver.storage.shared import (
     get_or_create_apex_domain,
     get_or_create_full_domain,
@@ -39,6 +41,15 @@ class ScriptContext:
     db: Session
     script_id: int
 
+    def plan_progress(self, kind: str = "explicit") -> None:
+        """Emit a cooperative progress edge for an isolated active plan.
+
+        The call is a no-op outside a process-supervised plan, so existing
+        scripts can use it without coupling themselves to the scheduler.
+        """
+
+        report_plan_progress(kind)
+
     def get_script(self) -> CrawlerScript | None:
         return self.db.query(CrawlerScript).filter(CrawlerScript.id == self.script_id).one_or_none()
 
@@ -49,10 +60,16 @@ class ScriptContext:
         return current_trial_schema() is not None
 
     def ensure_custom_table(self, name: str, columns: Mapping[str, str] | Sequence[tuple[str, str]]) -> dict[str, object]:
-        return ensure_custom_table(self.db, script_id=self.script_id, name=name, columns=columns)
+        result = ensure_custom_table(self.db, script_id=self.script_id, name=name, columns=columns)
+        if result.get("status") == "applied":
+            report_plan_progress("table_ensure")
+        return result
 
     def write_custom_rows(self, name: str, rows: Sequence[Mapping[str, Any]]) -> dict[str, object]:
-        return write_custom_rows(self.db, script_id=self.script_id, name=name, rows=rows)
+        result = write_custom_rows(self.db, script_id=self.script_id, name=name, rows=rows)
+        if int(result.get("written") or 0) > 0:
+            report_plan_progress("table_insert")
+        return result
 
     def select_custom_rows(
         self,
@@ -76,17 +93,43 @@ class ScriptContext:
     def update_custom_rows(
         self, name: str, *, values: Mapping[str, Any], where: Mapping[str, Any]
     ) -> dict[str, object]:
-        return update_custom_rows(
+        result = update_custom_rows(
             self.db, script_id=self.script_id, name=name, values=values, where=where
         )
+        if int(result.get("updated") or 0) > 0:
+            report_plan_progress("table_update")
+        return result
 
     def delete_custom_rows(self, name: str, *, where: Mapping[str, Any]) -> dict[str, object]:
-        return delete_custom_rows(self.db, script_id=self.script_id, name=name, where=where)
+        result = delete_custom_rows(self.db, script_id=self.script_id, name=name, where=where)
+        if int(result.get("deleted") or 0) > 0:
+            report_plan_progress("table_delete")
+        return result
 
     def trial_summary(self) -> dict[str, object]:
         return get_script_trial_summary(self.db, self.script_id)
 
-    def record_trial(self, *, capture_kind: str, capture_id: int | None, success: bool, self_validation_passed: bool, validation_report_json: dict | None, ddl_mode: DdlMode = DdlMode.SIMULATE):
+    def record_trial(
+        self,
+        *,
+        capture_kind: str,
+        capture_id: int | None,
+        success: bool,
+        self_validation_passed: bool,
+        validation_report_json: dict | None,
+        ddl_mode: DdlMode = DdlMode.SIMULATE,
+        commit: bool = True,
+    ):
+        # Active plan runtimes own the outer transaction. A plan may still use
+        # this convenience method directly, but it must not commit halfway
+        # through a slice.
+        try:
+            from webarchiver.script_runtime.binding import current_runtime
+
+            if current_runtime().defer_commit:
+                commit = False
+        except RuntimeError:
+            pass
         return record_script_trial(
             self.db,
             script_id=self.script_id,
@@ -96,6 +139,7 @@ class ScriptContext:
             self_validation_passed=self_validation_passed,
             validation_report_json=validation_report_json,
             ddl_mode=ddl_mode,
+            commit=commit,
         )
 
     def scheme_code(self, value: str) -> int:
@@ -124,6 +168,8 @@ class ScriptContext:
             from webarchiver.script_api import submit_url
 
             result = submit_url(url)
+        except BudgetExhausted:
+            raise
         except RuntimeError:
             return ingest_discovered_url(self.db, url)
         return SimpleNamespace(
@@ -148,6 +194,8 @@ class ScriptContext:
                     uncertainty=candidate.score.uncertainty_score,
                 )
             ids = flush_database_writes()
+        except BudgetExhausted:
+            raise
         except RuntimeError:
             return
         for candidate in candidates:
@@ -157,4 +205,6 @@ class ScriptContext:
         return ingest_discovered_url(self.db, url)
 
     def store_artifact(self, data: bytes, content_type: str | None):
-        return store_artifact(self.db, data, content_type)
+        result = store_artifact(self.db, data, content_type)
+        report_plan_progress("artifact_store")
+        return result

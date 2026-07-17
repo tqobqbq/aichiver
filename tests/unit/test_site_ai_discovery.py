@@ -48,9 +48,19 @@ def test_apex_of():
 
 def test_site_script_discover_and_receive_methods():
     from scripts.system.script_base import ScriptBase
+    from webarchiver.candidate_discovery.config import cached_url_filter_policy
+    from webarchiver.candidate_discovery.types import HtmlDiscoveryContext
 
     s = ScriptBase()
-    assert "https://x/p" in s.discover_urls('<a href="/p">x</a>', "https://x/")
+    context = HtmlDiscoveryContext(
+        source_url="https://x/",
+        html='<a href="/p">x</a>',
+        source_page_score=0,
+        topic_profile=None,
+        policy=cached_url_filter_policy(),
+    )
+    candidates = s.extract_url_candidates(context)
+    assert [candidate.url for candidate in candidates] == ["https://x/p"]
     assert s.receive_url("https://x/p", apex="x").resource_kind == "html"
 
 

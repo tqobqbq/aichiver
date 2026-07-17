@@ -5,6 +5,7 @@ import os
 import signal
 import subprocess
 import tempfile
+from collections import Counter
 from collections.abc import Mapping
 from contextlib import suppress
 from pathlib import Path
@@ -187,15 +188,126 @@ def build_claude_argv(
     return argv
 
 
-def codex_mcp_config_flags(name: str, *, command: str, args: list[str], env: Mapping[str, str] | None = None) -> list[str]:
-    """``-c mcp_servers.<name>...`` overrides registering a stdio MCP server with codex."""
+def codex_mcp_config_flags(
+    name: str,
+    *,
+    command: str,
+    args: list[str],
+    env_vars: list[str] | tuple[str, ...] | None = None,
+    default_tools_approval_mode: str | None = None,
+    required: bool = False,
+) -> list[str]:
+    """Register a stdio MCP server without putting environment values in argv."""
     flags = [
         "-c", f"mcp_servers.{name}.command={_codex_config_value(command)}",
         "-c", f"mcp_servers.{name}.args={_codex_config_value(list(args))}",
     ]
-    if env:
-        flags += ["-c", f"mcp_servers.{name}.env={_codex_config_value(dict(env))}"]
+    if env_vars:
+        names = sorted({str(item).strip() for item in env_vars if str(item).strip()})
+        flags += ["-c", f"mcp_servers.{name}.env_vars={_codex_config_value(names)}"]
+    if default_tools_approval_mode:
+        flags += [
+            "-c",
+            f"mcp_servers.{name}.default_tools_approval_mode="
+            f"{_codex_config_value(default_tools_approval_mode)}",
+        ]
+    if required:
+        flags += ["-c", f"mcp_servers.{name}.required=true"]
     return flags
+
+
+def parse_codex_jsonl_telemetry(stdout: str) -> dict[str, object]:
+    """Summarize Codex JSONL without retaining prompts, arguments, or outputs.
+
+    ``codex exec --json`` exposes completed output *items*, but not the underlying
+    API response boundaries.  Consequently the exact agent-message item count
+    below must not be interpreted as a model-response or continuation count.
+    """
+    event_types: Counter[str] = Counter()
+    completed_item_types: Counter[str] = Counter()
+    tool_names: Counter[str] = Counter()
+    tool_error_names: Counter[str] = Counter()
+    usage: Counter[str] = Counter()
+    event_count = 0
+    completed_item_ids: set[str] = set()
+    for line in (stdout or "").splitlines():
+        try:
+            event = json.loads(line)
+        except json.JSONDecodeError:
+            continue
+        if not isinstance(event, dict):
+            continue
+        event_count += 1
+        event_type = str(event.get("type") or "unknown")
+        event_types[event_type] += 1
+        raw_usage = event.get("usage")
+        if isinstance(raw_usage, Mapping):
+            for key in (
+                "input_tokens",
+                "cached_input_tokens",
+                "output_tokens",
+                "reasoning_output_tokens",
+            ):
+                value = raw_usage.get(key)
+                if isinstance(value, int) and not isinstance(value, bool) and value >= 0:
+                    usage[key] += value
+        item = event.get("item")
+        if event_type != "item.completed" or not isinstance(item, Mapping):
+            continue
+        item_id = str(item.get("id") or "")
+        if item_id and item_id in completed_item_ids:
+            continue
+        if item_id:
+            completed_item_ids.add(item_id)
+        item_type = str(item.get("type") or "unknown")
+        completed_item_types[item_type] += 1
+        if "tool" not in item_type and item_type not in {"command_execution", "file_change"}:
+            continue
+        tool_name = item.get("tool") or item.get("name") or item_type
+        arguments = item.get("arguments")
+        if isinstance(arguments, str):
+            try:
+                parsed_arguments = json.loads(arguments)
+            except json.JSONDecodeError:
+                parsed_arguments = None
+            arguments = parsed_arguments if isinstance(parsed_arguments, Mapping) else arguments
+        if str(tool_name) == "call_tool" and isinstance(arguments, Mapping):
+            nested = arguments.get("name")
+            if isinstance(nested, str) and nested.strip():
+                tool_name = nested.strip()
+        normalized_tool_name = str(tool_name)
+        tool_names[normalized_tool_name] += 1
+        if _codex_tool_item_is_error(item):
+            tool_error_names[normalized_tool_name] += 1
+    return {
+        "event_count": event_count,
+        "event_type_counts": dict(sorted(event_types.items())),
+        "completed_item_count": sum(completed_item_types.values()),
+        "completed_item_type_counts": dict(sorted(completed_item_types.items())),
+        "completed_agent_message_item_count": int(completed_item_types["agent_message"]),
+        "tool_call_count": sum(tool_names.values()),
+        "tool_name_counts": dict(sorted(tool_names.items())),
+        "tool_error_name_counts": dict(sorted(tool_error_names.items())),
+        "usage": {
+            **{key: int(usage[key]) for key in sorted(usage)},
+            "total_tokens": int(usage["input_tokens"] + usage["output_tokens"]),
+        },
+    }
+
+
+def _codex_tool_item_is_error(item: Mapping[str, object]) -> bool:
+    if item.get("error") or item.get("isError") is True or item.get("is_error") is True:
+        return True
+    if str(item.get("status") or "").strip().lower() in {
+        "cancelled",
+        "error",
+        "failed",
+    }:
+        return True
+    result = item.get("result")
+    return isinstance(result, Mapping) and (
+        result.get("isError") is True or result.get("is_error") is True
+    )
 
 
 def parse_claude_result(stdout: str) -> tuple[str | None, str | None]:

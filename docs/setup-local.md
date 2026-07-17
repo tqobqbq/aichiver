@@ -6,7 +6,7 @@
 
 | 目标态 | 当前已落地 | 未落地 / 仍需验证 |
 |---|---|---|
-| 本机 Python + PostgreSQL 是唯一支持运行路径 | Make targets、`.env.local` 流程、Alembic final schema、local readiness/gate 已记录 | 已处于 `0099_final_schema` 但结构漂移的旧数据库必须先备份，再 reset/recreate；只有人工确认 schema 等价后才能 stamp |
+| 本机 Python + PostgreSQL 是唯一支持运行路径 | Make targets、`.env.local` 流程、Alembic final schema、local readiness/gate 已记录 | `0099_final_schema` 可直接升级到 `0100_drop_crawl_plans_due_index`；其他结构漂移仍需备份后 reset/recreate 或人工修复 |
 | 默认测试不依赖外网或 live provider | `make test` 清理 provider env；AI smoke 和 gate 是显式命令；live-network smokes 已在 `tests/integration/` 中用 `WEBARCHIVER_LIVE_SMOKE=1` 显式启用 | 第三方 live targets 仍需 operator 自行选择验证 |
 | 本地排障能快速区分 schema、secret、provider 问题 | `schema-drift-check`、readiness snapshot、AI status/smoke、productization gate 和 Operator Dashboard runtime/security 摘要已存在 | dashboard 还可继续增加更细的 package review drill-down |
 
@@ -60,22 +60,26 @@ WEBARCHIVER_LOCAL_ARTIFACT_PACKFILE_MAX_BYTES=10737418240
 
 ## 4. Alembic migrations
 
-当前仓库已将历史 Alembic 链压缩成一个最终 schema migration：
-`0099_final_schema`。新库直接执行这个迁移即可创建当前完整表结构。
+当前 Alembic 链以 squashed `0099_final_schema` 为全量基线，之后只保留确实需要为已部署
+数据库执行的增量修改。当前 head 是 `0100_drop_crawl_plans_due_index`；它会从旧 0099 库
+物理删除 `ix_crawl_plans_due`。新库的 0099 使用当前 ORM metadata 建表，本来就不会创建该索引，
+因此随后的 0100 `DROP INDEX IF EXISTS` 是安全 no-op。
 
 ```bash
 export WEBARCHIVER_DATABASE_URL=postgresql+psycopg://webarchiver:webarchiver@localhost:5432/webarchiver
 alembic upgrade head
-alembic current   # 应该是 0099_final_schema
+alembic current   # 应该是 0100_drop_crawl_plans_due_index
 ```
 
-> 2026-05-26 压缩：`migrations/versions/` 只保留
-> `0099_final_schema.py` 和 `__init__.py`；历史 `0001`-`0098`
-> 增量文件已删除。已经停在旧历史 revision 的数据库不能直接用当前仓库继续增量升级；
+> 2026-05-26 压缩：历史 `0001`-`0098` 增量文件已删除，`0099_final_schema.py` 保留为
+> 全量基线。2026-07-17 新增 `0100_drop_crawl_plans_due_index.py`，用于真正升级已执行旧版 0099
+> 的数据库。已经停在压缩前旧历史 revision 的数据库不能直接用当前仓库继续增量升级；
 > 本机开发环境应先备份数据，再重建库，或在人工确认 schema 已等价后 stamp 到 0099。
 > 历史中为 PG 63 字符标识符上限做过的索引名缩短已经体现在当前 ORM / 最终 schema 中。
 >
-> `alembic current` 显示 `0099_final_schema` **不等于**实际表结构仍与当前 ORM 一致。仓库只有这一条 squashed revision；已经 stamp/执行过 0099 的数据库不会因为 0099 文件后来随 ORM 更新而再次执行，`alembic upgrade head` 此时也是 no-op。必须再运行 `make local-schema-drift-check`；只要结果不是 `ready`，就应备份后 reset/recreate。保留数据只能走人工 schema 修复并验证等价，不能靠重复执行 `alembic current` 或 `upgrade head`。
+> `alembic current` 显示 `0099_final_schema` 现在意味着还没有执行 0100；正常的
+> `alembic upgrade head` 会删除废弃索引并前进到 0100。对于除该索引外的 ORM/schema 漂移，迁移链仍不会
+> 重放 0099；必须再运行 `make local-schema-drift-check`，必要时备份后 reset/recreate 或做人工 schema 修复。
 
 ## 5. 测试基线
 
@@ -94,17 +98,19 @@ make test    # env -u WEBARCHIVER_CODEX_PROVIDER_ID python3 -m pytest -q
 ```bash
 make local-schema-drift-check
 make local-migrate
-make local-schema-drift-check   # expected_revision 应该是 0099_final_schema，status 应该是 ready
+make local-schema-drift-check   # expected_revision 应该是 0100_drop_crawl_plans_due_index，status 应该是 ready
 make local-readiness
 ```
 
-如果 drift check 显示压缩前的旧 revision，或者 revision 已是 `0099_final_schema` 但 status 仍不是 `ready`，当前单 revision 仓库都没有可继续应用的增量升级。后者运行 `make local-migrate` 也不会重放 0099。本机环境应优先备份数据后重建库：
+如果 drift check 显示 `0099_final_schema`，先运行 `make local-migrate` 应用 0100。如果显示压缩前的
+旧 revision，或者已是 0100 但 status 仍不是 `ready`，则没有其他可继续应用的通用增量修复。
+本机环境应优先备份数据后重建库：
 
 ```bash
 make local-reset-schema I_UNDERSTAND_DATA_LOSS=true BOOTSTRAP=true
 ```
 
-保留数据时才考虑手工修正 schema 后再 `alembic stamp 0099_final_schema`。
+保留数据时才考虑手工修正 schema 后再 `alembic stamp 0100_drop_crawl_plans_due_index`。
 
 搜索现在是 metadata-only，不依赖内容正文搜索表或 search-vector 列；不需要运行搜索索引重建任务。
 
@@ -157,8 +163,9 @@ make ai-smoke    # 真实调一次，确认 token & quota 都可用
 
 以下是本机链路验证时应确认的**持久事实**，不随单次 run 变化：
 
-- migration history 已压缩为单个最终 schema migration `0099_final_schema`；新库可一次性
-  创建当前完整表结构（重建库后用 `make local-schema-drift-check` 确认 status `ready`）。
+- migration history 以 squashed `0099_final_schema` 为全量基线，当前 head 是物理删除
+  `ix_crawl_plans_due` 的 `0100_drop_crawl_plans_due_index`（重建/升级后用
+  `make local-schema-drift-check` 确认 status `ready`）。
 - `make local-readiness` 因 active 但未 review 的脚本会报 `needs_review`；这是治理状态，
   不是 schema 或 AI provider 故障。
 - 搜索为 metadata-only，不维护内容正文索引表，也没有本地内容搜索重建 target。

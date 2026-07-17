@@ -4,6 +4,8 @@ from types import SimpleNamespace
 from unittest.mock import MagicMock
 
 import pytest
+from sqlalchemy import create_engine, event
+from sqlalchemy.orm import sessionmaker
 
 from webarchiver.site_ai.codec_loader import load_template_contract
 from webarchiver.site_ai.errors import SitePackageError
@@ -11,6 +13,7 @@ from webarchiver.site_ai.package_lineage import load_package_manifest, prune_sup
 from webarchiver.site_ai.package_materialization import materialize_site_package
 from webarchiver.site_ai.package_paths import safe_apex_folder, site_packages_root, staging_packages_root
 from webarchiver.site_ai.package_promotion import discard_review_package_files, promote_site_package_files
+from webarchiver.db.session import Base
 from webarchiver.site_ai.template_tree.codec import to_codec_html
 from webarchiver.site_ai.template_tree.model import Hole, Template
 
@@ -183,7 +186,14 @@ def test_materialize_copies_authored_plans_and_declares_manifest_plans(tmp_path)
         root=tmp_path / "site_packages",
         round_trip_samples_by_codec=_round_trip_samples(),
         plans_module_path=str(draft / "plans.py"),
-        plans={"plans.py:full": None, "plans.py:incremental": 86400},
+        plans={
+            "plans.py:full": None,
+            "plans.py:incremental": {
+                "interval_seconds": 86400,
+                "max_run_seconds": 300,
+                "no_progress_seconds": 60,
+            },
+        },
     )
 
     package_dir = tmp_path / "site_packages" / "55"
@@ -193,6 +203,9 @@ def test_materialize_copies_authored_plans_and_declares_manifest_plans(tmp_path)
         "plans.py:full": None,
         "plans.py:incremental": 86400,
     }
+    incremental = next(plan for plan in manifest.plans if plan.entry == "plans.py:incremental")
+    assert incremental.max_run_seconds == 300
+    assert incremental.no_progress_seconds == 60
 
 
 def test_materialize_rejects_plans_without_authored_module(tmp_path) -> None:
@@ -1137,6 +1150,79 @@ def test_promote_copies_staging_into_production(tmp_path, monkeypatch) -> None:
     assert not (target / "contracts" / "template.json").exists()
     assert not (target / "contracts" / "codec.html").exists()
     assert package.package_path == str(target)
+
+
+def test_promote_does_not_overwrite_production_during_concurrent_publication(tmp_path, monkeypatch) -> None:
+    monkeypatch.setattr("webarchiver.site_ai.package_paths.get_script_root", lambda: tmp_path / "scripts_root")
+    _result, staging_root = _materialize_into_staging(tmp_path, apex_domain_id=9, script_id=9)
+    staged_dir = staging_root / "9"
+    target = site_packages_root() / "9"
+    target.mkdir(parents=True)
+    original_router = b"# old production router\n"
+    (target / "router.py").write_bytes(original_router)
+    package = SimpleNamespace(package_path=str(staged_dir), apex_domain_id=9, script_id=9)
+    from webarchiver.application.plan_process import (
+        begin_package_publication,
+        finish_package_publication,
+    )
+
+    token = begin_package_publication(target, 9)
+    try:
+        with pytest.raises(RuntimeError, match="already in progress"):
+            promote_site_package_files(
+                MagicMock(**{"query.return_value.all.return_value": []}),
+                package=package,
+            )
+    finally:
+        finish_package_publication(target, 9, token)
+
+    assert (target / "router.py").read_bytes() == original_router
+    assert not (target / "0.py").exists()
+    assert package.package_path == str(staged_dir)
+
+
+def test_promote_restores_files_when_outer_commit_fails(tmp_path, monkeypatch) -> None:
+    monkeypatch.setattr("webarchiver.site_ai.package_paths.get_script_root", lambda: tmp_path / "scripts_root")
+    _result, staging_root = _materialize_into_staging(tmp_path, apex_domain_id=9, script_id=9)
+    staged_dir = staging_root / "9"
+    target = site_packages_root() / "9"
+    target.mkdir(parents=True)
+    original_router = b"# old production router\n"
+    (target / "router.py").write_bytes(original_router)
+    package = SimpleNamespace(package_path=str(staged_dir), apex_domain_id=9, script_id=9)
+
+    engine = create_engine(f"sqlite+pysqlite:///{tmp_path / 'promotion.sqlite'}", future=True)
+    Base.metadata.create_all(engine)
+    factory = sessionmaker(bind=engine, future=True, expire_on_commit=False)
+    db = factory()
+    try:
+        from webarchiver.site_ai.package_promotion import atomic_site_package_promotion
+
+        with atomic_site_package_promotion(db, package=package):
+            assert (target / "router.py").read_bytes() != original_router
+            assert package.package_path == str(target)
+        # The filesystem is still in the new state before the caller's root
+        # transaction resolves.  A failed commit followed by rollback must
+        # restore the old package before opening the execution gate.
+        assert (target / "router.py").read_bytes() != original_router
+        event.listen(
+            db,
+            "before_commit",
+            lambda _session: (_ for _ in ()).throw(RuntimeError("commit failed")),
+            once=True,
+        )
+        with pytest.raises(RuntimeError, match="commit failed"):
+            db.commit()
+        from webarchiver.application.plan_process import package_publication_state
+
+        assert package_publication_state(target, 9).publishing is True
+        db.rollback()
+        assert (target / "router.py").read_bytes() == original_router
+        assert package.package_path == str(staged_dir)
+        assert package_publication_state(target, 9).publishing is False
+    finally:
+        db.close()
+        engine.dispose()
 
 
 def test_promote_removes_retired_shared_contract_artifacts_from_existing_production(tmp_path, monkeypatch) -> None:

@@ -2,8 +2,9 @@
 
 Run as ``python -m webarchiver.site_ai.mcp_server``. The CLI agent registers this as an MCP
 server (see :func:`webarchiver.ai.cli_runtime.codex_mcp_config_flags` /
-:func:`build_claude_argv`). It serves the three progressive-disclosure meta-tools from
-:mod:`webarchiver.site_ai.mcp_meta`, reconstructing a read-only :class:`SiteAiToolContext`
+:func:`build_claude_argv`). It serves the progressive-disclosure meta-tools plus phase-specific
+SELECT and WRITE critical-path tools from :mod:`webarchiver.site_ai.mcp_meta`, reconstructing a
+read-only :class:`SiteAiToolContext`
 from per-run environment variables. The DB session uses whatever ``WEBARCHIVER_DATABASE_URL``
 the agent env carries — the low-privilege ``site_ai_agent`` role when provisioned, else a
 deliberately-unreachable DSN (queries then fail closed).
@@ -19,7 +20,14 @@ import os
 import sys
 from typing import Any, Callable
 
-from webarchiver.site_ai.mcp_meta import META_TOOL_DEFINITIONS, SiteAiMetaTools, dispatch_meta_tool
+from webarchiver.runtime_safety import disable_sqlalchemy_cext_runtime
+
+
+# Keep this entry point safe even when invoked outside the Codex launcher.  This
+# must run before mcp_meta -> tools imports SQLAlchemy.
+disable_sqlalchemy_cext_runtime(os.environ)
+
+from webarchiver.site_ai.mcp_meta import SiteAiMetaTools, dispatch_meta_tool
 
 PROTOCOL_VERSION = "2024-11-05"
 SERVER_INFO = {"name": "webarchiver-site-ai", "version": "1"}
@@ -34,11 +42,13 @@ def handle_request(meta: SiteAiMetaTools, request: dict[str, Any]) -> dict[str, 
     if method == "initialize":
         result = {"protocolVersion": PROTOCOL_VERSION, "capabilities": {"tools": {}}, "serverInfo": SERVER_INFO}
     elif method == "tools/list":
-        result = {"tools": META_TOOL_DEFINITIONS}
+        result = {"tools": meta.mcp_tool_definitions()}
     elif method == "tools/call":
         params = request.get("params") or {}
         payload = dispatch_meta_tool(meta, str(params.get("name") or ""), params.get("arguments") or {})
         result = {"content": [{"type": "text", "text": json.dumps(payload, ensure_ascii=False)}]}
+        if payload.get("status") == "error":
+            result["isError"] = True
     elif method == "ping":
         result = {}
     else:
@@ -70,18 +80,20 @@ def serve(meta: SiteAiMetaTools, *, read_line: Callable[[], str] | None = None, 
 
 
 def build_context_from_env() -> Any:
-    """Reconstruct a read-only :class:`SiteAiToolContext` from the per-run agent env."""
+    """Reconstruct a phase-scoped :class:`SiteAiToolContext` from the per-turn agent env."""
     from webarchiver.application.archive_service import ArchiveService
     from webarchiver.db.session import SessionLocal
-    from webarchiver.site_ai.tools import SiteAiToolContext
+    from webarchiver.site_ai.tools import SiteAiToolContext, require_site_ai_tool_phase
     from webarchiver.storage.factory import build_artifact_storage
 
+    phase = require_site_ai_tool_phase(os.environ.get("WEBARCHIVER_SITE_AI_MCP_PHASE"))
     apex_id = int(os.environ.get("WEBARCHIVER_SITE_AI_MCP_APEX_ID", "0") or 0)
     script_tables = tuple(t for t in (os.environ.get("WEBARCHIVER_SITE_AI_MCP_SCRIPT_TABLES", "") or "").split(",") if t.strip())
     return SiteAiToolContext(
         db=SessionLocal(),
         apex_domain_id=apex_id,
         apex_hostname=os.environ.get("WEBARCHIVER_SITE_AI_MCP_APEX_HOSTNAME", ""),
+        phase=phase,
         storage=build_artifact_storage(),
         archive_service=ArchiveService(),
         package_path=os.environ.get("WEBARCHIVER_SITE_AI_MCP_PACKAGE_PATH") or None,

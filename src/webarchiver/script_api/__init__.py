@@ -3,9 +3,112 @@ from __future__ import annotations
 from collections.abc import Iterable, Mapping, Sequence
 from typing import Any
 
+from webarchiver.capture.budget import BudgetExhausted
 from webarchiver.script_runtime.binding import current_runtime
-from webarchiver.script_runtime.contracts import SubmitUrlResult, UrlState
-from webarchiver.script_runtime.gateway import RoutedUrlGateway
+from webarchiver.script_runtime.contracts import (
+    FetchResponse,
+    RateLimitDecision,
+    SubmitUrlResult,
+    UrlState,
+)
+from webarchiver.script_runtime.gateway import (
+    NetworkGateway,
+    RoutedUrlGateway,
+    _JSON_UNSET,
+)
+
+
+def network_gateway() -> NetworkGateway:
+    """Return the optional platform network gateway for the current script."""
+
+    return NetworkGateway(current_runtime())
+
+
+def plan_progress(kind: str = "explicit") -> None:
+    """Report progress to the plan supervisor, when one is present."""
+
+    from webarchiver.script_runtime.plan_progress import report_plan_progress
+
+    report_plan_progress(kind)
+
+
+def fetch_http(
+    url: str,
+    *,
+    method: str = "GET",
+    headers: Mapping[str, object] | None = None,
+    body: bytes | bytearray | memoryview | str | None = None,
+    json: Any = _JSON_UNSET,
+    content_type: str | None = None,
+    params: object | None = None,
+    timeout: float | None = None,
+) -> FetchResponse:
+    """Fetch with the gateway's plain HTTP transport."""
+
+    return network_gateway().fetch_http(
+        url,
+        method=method,
+        headers=headers,
+        body=body,
+        json=json,
+        content_type=content_type,
+        params=params,
+        timeout=timeout,
+    )
+
+
+# Compatibility for already-approved scripts. Deliberately omitted from
+# ``__all__`` so new wildcard imports and generated code use ``fetch_http``.
+fetch_requests = fetch_http
+
+
+def fetch_playwright(
+    url: str,
+    *,
+    storage_state: dict | None = None,
+    proxy: str | None = None,
+    user_agent: str | None = None,
+) -> FetchResponse:
+    """Fetch with the gateway's explicit Playwright transport."""
+
+    return network_gateway().fetch_playwright(
+        url,
+        storage_state=storage_state,
+        proxy=proxy,
+        user_agent=user_agent,
+    )
+
+
+def reserve_rate_limit(
+    url: str,
+    *,
+    windows: Sequence[tuple[float, int]] | None = None,
+    cost: int | None = None,
+) -> RateLimitDecision:
+    """Atomically reserve request-cost units for ``url``.
+
+    Active fetch helpers deliberately do not call this function themselves.
+    Scripts may inspect ``allowed`` and ``retry_after_seconds`` and decide
+    whether to wait, yield a plan slice, or skip the request. With no explicit
+    ``cost``, document/unknown URL intent costs 10 and a known non-document
+    costs 1; pass a positive integer to override that pre-send classification.
+    """
+
+    return network_gateway().reserve_rate_limit(url, windows=windows, cost=cost)
+
+
+def store_artifact(data: bytes | bytearray | memoryview, content_type: str | None = None) -> int:
+    """Store bytes in shared artifact storage and return the artifact id."""
+
+    if not isinstance(data, (bytes, bytearray, memoryview)):
+        raise TypeError("artifact data must be bytes-like")
+    ctx = _ctx()
+    artifact = ctx.store_artifact(bytes(data), content_type)
+    ctx.db.flush()
+    artifact_id = getattr(artifact, "id", None)
+    if not isinstance(artifact_id, int):
+        raise RuntimeError("stored artifact did not receive an id")
+    return artifact_id
 
 
 def submit_url(url: str, **kwargs: object) -> SubmitUrlResult:
@@ -80,11 +183,20 @@ def _ctx():
 
 
 __all__ = [
+    "BudgetExhausted",
+    "FetchResponse",
+    "RateLimitDecision",
     "capture_routed_url",
     "database_pool_status",
+    "fetch_http",
+    "fetch_playwright",
     "flush_database_writes",
     "lookup_url",
+    "network_gateway",
+    "plan_progress",
     "render_routed_url",
+    "reserve_rate_limit",
+    "store_artifact",
     "submit_url",
     "submit_urls",
     "table_delete",

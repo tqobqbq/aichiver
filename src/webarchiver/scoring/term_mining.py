@@ -90,6 +90,7 @@ class _Candidate:
     positive_doc_freq: int = 0
     positive_occurrences: int = 0
     background_doc_freq: int = 0
+    background_occurrences: int = 0
     left_neighbors: dict[str, int] = field(default_factory=lambda: defaultdict(int))
     right_neighbors: dict[str, int] = field(default_factory=lambda: defaultdict(int))
 
@@ -105,7 +106,10 @@ def mine_terms(documents: list[MinedDocument], params: TermMiningParameters) -> 
     _accumulate(background, params, candidates, positive_side=False)
 
     positive_total = float(sum(c.positive_occurrences for c in candidates.values())) or 1.0
-    background_total = float(sum(c.background_doc_freq for c in candidates.values())) or 1.0
+    # Both sides of the log-odds statistic must use the same unit.  Positive
+    # evidence is occurrence-counted, so background evidence must be too;
+    # document frequency remains available for host/coverage diagnostics.
+    background_total = float(sum(c.background_occurrences for c in candidates.values())) or 1.0
     prior = params.prior_strength
 
     mined: list[MinedTerm] = []
@@ -123,7 +127,7 @@ def mine_terms(documents: list[MinedDocument], params: TermMiningParameters) -> 
             continue
         z = weighted_log_odds_z(
             positive_freq=float(cand.positive_occurrences),
-            background_freq=float(cand.background_doc_freq),
+            background_freq=float(cand.background_occurrences),
             positive_total=positive_total,
             background_total=background_total,
             prior=prior,
@@ -170,6 +174,7 @@ def _accumulate(
                     cand.positive_doc_freq += 1
                     cand.positive_hosts[doc.host] += 1
             else:
+                cand.background_occurrences += 1
                 if term not in seen_terms:
                     cand.background_doc_freq += 1
             seen_terms.add(term)

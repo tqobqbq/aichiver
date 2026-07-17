@@ -5,7 +5,7 @@ from uuid import uuid4
 
 from sqlalchemy.orm import Session
 
-from webarchiver.application.crawl_plans import pause_plans
+from webarchiver.application.crawl_plans import pause_plans_with_publication_barrier
 from webarchiver.application.failure_payloads import exception_error_kind
 from webarchiver.db.models import ApexDomain, SiteAiPackage, SiteAiTrialRun
 from webarchiver.route_packages.lifecycle import (
@@ -165,7 +165,11 @@ def freeze_package_for_failure(
     freeze_package(package, failure_summary=compact_failure_evidence(failure, rewrite_failures=package.rewrite_failures))
     _pause_apex(db, apex_domain_id=package.apex_domain_id)
     if package.script_id is not None:
-        pause_plans(db, route_script_id=int(package.script_id))
+        pause_plans_with_publication_barrier(
+            db,
+            route_script_id=int(package.script_id),
+            package_dir=Path(package.package_path),
+        )
     db.flush()
     return package
 
@@ -242,7 +246,7 @@ def _git_ref(payload: dict[str, object]) -> str | None:
 
 # Evidence keys the repair LLM needs verbatim (U4: all information reaches the LLM).
 # Structured drift/capture references must survive compaction byte-for-byte.
-_FULL_FIDELITY_KEYS = frozenset({"drift", "drift_total", "drift_ref", "capture", "residual_breakdown", "quality"})
+_FULL_FIDELITY_KEYS = frozenset({"drift", "drift_total", "drift_ref", "drift_hint", "capture", "residual_breakdown", "quality"})
 
 
 def _compact_mapping(value: dict[str, object]) -> dict[str, object]:

@@ -9,7 +9,9 @@ different threads and sessions.
 
 from __future__ import annotations
 
+import time
 from datetime import UTC, datetime
+from typing import AbstractSet
 
 from sqlalchemy.orm import Session
 
@@ -28,13 +30,17 @@ from webarchiver.application.script_execution_types import (
     TrialCapturedResult,
     TrialExecutionError,
 )
-from webarchiver.application.sweep_frontier import SweepFrontier, SweepItem, SweepOutcome
+from webarchiver.application.sweep_frontier import SweepFrontier, SweepItem, SweepOutcome, SweepPoll
 from webarchiver.candidate_discovery.fast_feedback import FAST_LANE
 from webarchiver.candidate_discovery.pending import PENDING_TRAINING_FEATURES
 from webarchiver.capture.base import is_html_content_type
+from webarchiver.capture.politeness import RateLimitDeferred
 from webarchiver.db.models import ApexDomain, FullDomain, GetUrl
 from webarchiver.replay.urlkey_index import upsert_replay_urlkey_capture_index
 from webarchiver.scheduler.domain_identity import extract_apex_domain
+
+
+_FAST_LANE_MISSING_TTL_SECONDS = 30.0
 
 
 class FrontierRunner:
@@ -56,12 +62,18 @@ class FrontierRunner:
             flush_every=flush_every,
             min_round_interval_seconds=min_round_interval_seconds,
         )
+        # A producer publishes fast feedback inside its surrounding capture
+        # transaction, so another Session can briefly see the id before its row.
+        # Bound that retry state: rollback/commit failure must not leave a ghost
+        # id permanently occupying the volatile lane.
+        self._fast_lane_missing_since: dict[int, float] = {}
 
     def runtime_frontier_queue_status(self) -> dict[str, object]:
         return self.sweep.status()
 
     def clear_runtime_frontier_queue(self) -> None:
         self.sweep.clear()
+        self._fast_lane_missing_since.clear()
         FAST_LANE.clear()
 
     def flush(self, db: Session) -> int:
@@ -84,15 +96,56 @@ class FrontierRunner:
             raise
 
     def select_next(self, db: Session) -> SweepItem | None:
-        """Pop the next eligible item (fast lane first, then the sweep)."""
+        """Compatibility wrapper returning only item poll events."""
+
+        poll = self.poll_next(db)
+        return poll.item if poll.kind == "item" else None
+
+    def poll_next(
+        self,
+        db: Session,
+        *,
+        exclude_url_ids: AbstractSet[int] | None = None,
+    ) -> SweepPoll:
+        """Poll fast lane first, then return the sweep's explicit event.
+
+        A fast-feedback notification for an id already attempted in the
+        caller's current admission cycle is discarded: after a rate-limit
+        deferral that item is already present at the ordinary FIFO tail and
+        must not jump ahead of the cycle boundary again.
+        """
 
         while True:
             fast_id = FAST_LANE.pop()
             if fast_id is None:
-                return self.sweep.next_url(db)
-            item = self._fast_lane_item(db, fast_id)
+                return self.sweep.poll_next(db, exclude_url_ids=exclude_url_ids)
+            if exclude_url_ids is not None and fast_id in exclude_url_ids:
+                continue
+            item, retry_missing = self._fast_lane_item(db, fast_id)
             if item is not None:
-                return item
+                self._fast_lane_missing_since.pop(fast_id, None)
+                registered = self.sweep.register_fast_lane(db, item)
+                if registered is not None:
+                    return registered
+            elif retry_missing:
+                # Discovery publishes the fast id inside the surrounding
+                # capture transaction. Another selection session may observe
+                # the notification just before that GetUrl commit. Put only a
+                # genuinely missing row back; suppressed/deleted/paused rows
+                # are definitive rejections and must not spin forever.
+                now_mono = time.monotonic()
+                missing_since = self._fast_lane_missing_since.setdefault(
+                    fast_id,
+                    now_mono,
+                )
+                if now_mono - missing_since < _FAST_LANE_MISSING_TTL_SECONDS:
+                    if not FAST_LANE.push(fast_id):
+                        self._fast_lane_missing_since.pop(fast_id, None)
+                else:
+                    self._fast_lane_missing_since.pop(fast_id, None)
+                return self.sweep.poll_next(db, exclude_url_ids=exclude_url_ids)
+            else:
+                self._fast_lane_missing_since.pop(fast_id, None)
 
     def run_selected(self, db: Session, selected: SweepItem) -> dict[str, object]:
         """Execute one already-selected item and record its outcome."""
@@ -103,6 +156,28 @@ class FrontierRunner:
                 db,
                 url=selected.url,
                 url_id=selected.url_id,
+            )
+        except RateLimitDeferred as exc:
+            # The routed script's reserve hook is authoritative: it may replace
+            # the default policy, disable limiting, or implement its own URL
+            # logic. Treat a rejection as a non-durable scheduling deferral and
+            # atomically move the item to the ordinary FIFO tail. Remote GET
+            # side effects may nevertheless already exist after an earlier
+            # escalation tier.
+            db.rollback()
+            self.sweep.defer_selected_to_back(
+                db,
+                selected,
+                SweepOutcome(url_id=selected.url_id, attempted_at=run_now, durable=False),
+            )
+            return self._payload(
+                selected,
+                status="rate_limited",
+                error_kind="rate_limited",
+                reason=str(exc),
+                retry_after_seconds=exc.decision.retry_after_seconds,
+                rate_limit_cost=exc.decision.cost,
+                sent_count=exc.sent_count,
             )
         except TrialExecutionError as exc:
             db.rollback()
@@ -199,20 +274,24 @@ class FrontierRunner:
     # -- internals ----------------------------------------------------------
 
     @staticmethod
-    def _fast_lane_item(db: Session, url_id: int) -> SweepItem | None:
+    def _fast_lane_item(db: Session, url_id: int) -> tuple[SweepItem | None, bool]:
         """Re-validate a fast-lane id against the same gates as the sweep refill.
 
         The row is force-refreshed: with ``expire_on_commit=False`` the
         long-lived selection session may hold a stale identity-map copy, and
-        an operator suppression must win over the fast lane.
+        an operator suppression must win over the fast lane. The boolean result
+        is true only when the row is not visible yet and should be retried after
+        the producer transaction has had a chance to commit.
         """
 
         row = db.query(GetUrl).filter(GetUrl.id == url_id).populate_existing().one_or_none()
-        if row is None or row.is_deleted or row.suppression_reason is not None:
-            return None
+        if row is None:
+            return None, True
+        if row.is_deleted or row.suppression_reason is not None:
+            return None, False
         full_domain = db.get(FullDomain, row.full_domain_id)
         if full_domain is None:
-            return None
+            return None, False
         apex = (
             db.query(ApexDomain)
             .filter(ApexDomain.id == full_domain.apex_domain_id)
@@ -220,13 +299,16 @@ class FrontierRunner:
             .one_or_none()
         )
         if apex is None or apex.status in ("paused", "banned"):
-            return None
-        return SweepItem(
-            url_id=row.id,
-            url=row.original_url,
-            apex_id=apex.id,
-            topic_score=row.topic_score,
-            apex_key=extract_apex_domain(row.original_url) or "",
+            return None, False
+        return (
+            SweepItem(
+                url_id=row.id,
+                url=row.original_url,
+                apex_id=apex.id,
+                topic_score=row.topic_score,
+                apex_key=extract_apex_domain(row.original_url) or "",
+            ),
+            False,
         )
 
     def _record_success(

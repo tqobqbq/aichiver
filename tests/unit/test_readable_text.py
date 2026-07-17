@@ -16,6 +16,22 @@ def test_readable_text_preview_skips_obvious_template_tags() -> None:
     assert readable_text_preview(html) == "Article Useful body."
 
 
+def test_readable_text_preview_fails_closed_for_html_without_readable_nodes() -> None:
+    html = "<html><head><script>topic poisoning</script></head><body><nav>Links</nav></body></html>"
+
+    assert readable_text_preview(html) == ""
+
+
+def test_readable_text_preview_preserves_content_under_root_layout_classes() -> None:
+    html = (
+        "<html><body class='page-sidebar'><main><article>"
+        "<h1>Useful title</h1><p>Useful article body.</p>"
+        "</article></main></body></html>"
+    )
+
+    assert readable_text_preview(html) == "Useful title Useful article body."
+
+
 def test_readable_text_preview_skips_obvious_template_noise_by_attributes() -> None:
     html = (
         "<html><body>"
@@ -45,7 +61,7 @@ def test_readability_signal_marks_article_like_html_as_probably_readable() -> No
 
     signal = readable_text.readability_signal(html)
 
-    assert signal["version"] == "2026-05-20.1"
+    assert signal["version"] == "2026-07-14.3"
     assert signal["is_probably_readable"] is True
     assert signal["text_length"] >= 180
     assert signal["paragraph_count"] == 2
@@ -169,6 +185,16 @@ def test_readability_signal_rejects_template_navigation_only_html() -> None:
     assert signal["score"] == 0
     assert signal["template_noise_text_length"] > 0
     assert signal["template_noise_ratio"] == 1.0
+
+
+def test_readability_signal_preserves_surrogate_escaped_input_for_diagnostics() -> None:
+    html = "<article><p>Useful body with a malformed byte: \udcff.</p></article>"
+
+    signal = readable_text.readability_signal(html)
+
+    assert signal["encoding_repair"] == "surrogateescape-preserved"
+    assert signal["useful_text_signature"]["digest"]
+    assert signal["near_duplicate_signature"]["fingerprint_hex"]
 
 
 def test_readability_signal_records_template_noise_ratio_for_mixed_html() -> None:
@@ -305,7 +331,7 @@ def test_readability_signal_includes_compact_near_duplicate_signature() -> None:
 
 def test_readable_text_extraction_descriptor_is_versioned() -> None:
     assert READABLE_TEXT_EXTRACTION_DESCRIPTOR["extractor"] == "webarchiver-readable-html-text-fallback"
-    assert READABLE_TEXT_EXTRACTION_DESCRIPTOR["version"] == "2026-05-20.1"
+    assert READABLE_TEXT_EXTRACTION_DESCRIPTOR["version"] == "2026-07-14.3"
     assert READABLE_TEXT_EXTRACTION_DESCRIPTOR["template_noise_policy"] == (
         "skip_script_style_title_nav_header_footer_and_common_boilerplate_attributes_record_basic_meta_language_hash_and_simhash_readable_text"
     )

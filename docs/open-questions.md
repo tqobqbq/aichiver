@@ -2,19 +2,22 @@
 
 本文只收录**当前真实未决**的问题和**已明确接受但尚未实现**的目标。已决策事项不再在此保留清单——决策记录见 `docs/review-decisions.md` 与各主文档；历史上本文件中全部划线条目均已落地或被取代（其中"`validated`/`rolled_back` 状态已落地"一条记录有误：实际落地的包状态词汇是 staging/candidate/approved/frozen/refused/autonomous/finalized，见 `route_packages/lifecycle.py`）。
 
-最后整理：2026-07-10（文档一致性清理轮）。
+最后整理：2026-07-14（codec 数据集基准与修复轮）。
 
-## A. codec 引擎已接受的三项移植（2026-07-04 评估接受，未实现）
+## A. codec 引擎已接受但仍未实现的一项移植
 
 来源：已删除的《Analytical Assessment of webarchiver Against the Requested Codec and Assertion Requirements》。同轮评估**已否决**运行时 LLM 仲裁（运行时保持全确定、fail-closed；LLM 只做离线修复）。
 
-1. **attr-bag 规范化**：`template_tree/canon.py` 目前只折叠空白；HTML 属性顺序或引号风格变化（内容未变）会被判为 drift 产生误报。目标是在断言前对属性做排序/风格归一，消除这类假漂移。（注意与 2026-07-05 canonical-form 决策协调：强规则规范形、不引入属性名等价类、不做子树 hash。）
-2. **路径级 drift 定位**：`DriftItem` 目前只携带洞路径/种类/原因，无 JSON-Pointer 式精确 DOM 路径（`template_tree/extract.py`）。补上后离线修复 LLM 可直接定位出错节点。
-3. **mutation 语料回归集**：一套人为变异页面样本（改属性、换顺序、插节点等）驱动的回归测试，验证 codec 断言"该报的报、不该报的不误报"。当前无对应测试。
+1. **路径级 drift 定位**：`DriftItem` 目前只携带洞路径/种类/原因，无 JSON-Pointer 式精确 DOM 路径（`template_tree/extract.py`）。补上后离线修复 LLM 可直接定位出错节点。
+
+2026-07-14 已完成另外两项：attr-bag 等价匹配保留 exact/KMP 快路径，并对完整标签的属性顺序、单双/合法无引号做语义 fallback；mutation 回归已纳入 SWDE/Dragnet codec 基准，覆盖等价语法、真实属性变化、数据变化、必填删除、稳定结构和 foreign route。详见 `docs/codec-dataset-benchmark.md`。
 
 ## B. 调度与礼貌层（明确远期目标）
 
-- **runtime pacing / 域级礼貌层 / 公平性**：g2 重构删除了 robots/sitemaps/rate_limits（零调用方的虚构礼貌层），决策为"待真实需求出现再建"。保留为远期目标；实现时以进程内状态派生，不建持久控制表（`docs/requirements-and-framework.md` Frontier 节）。
+- **runtime pacing / 域级礼貌层 / 公平性**：平台被动 capture 使用按 apex id 键控的进程内 fixed-window LRU；
+  淘汰、重启和每个新主动 plan 子进程都会重置，不提供跨进程/Pod 全局额度。仍待容量验证的是 LRU 大小、
+  多窗口默认值和高基数淘汰频率；若未来重新要求跨进程强配额，需要单独引入共享 broker/storage，而不是
+  把当前内存结构描述成全局保证。
 - **recrawl 信号级联**：利用 WebSub / IndexNow / sitemap lastmod 等站方信号驱动重抓，作为主线二 frontier 的候选来源；当前重访完全由 sweep 的轮次语义承担（每轮对每条 `get_urls` 至少尝试一次，`last_attempted_at` 早于本轮起点即到期），没有信号驱动的定向重抓（`docs/g3-external-ai-crawler-research.md` E.2、`docs/2026-07-10-get-post-split-and-sweep-frontier-design.md` §4）。
 
 ## C. 候选发现学习信号（源自已删除的 candidate-discovery-learning.md 中仍有效的目标）
@@ -29,7 +32,7 @@
 ## D. 主线三生成与治理（明确远期目标）
 
 - **异构双模型交叉审查**：Codex 生成 → Claude 审查（反之亦然）；当前 production_review 只有单一注入 runner（`docs/g3-final-ai-site-crawler-design.md` §7.5）。
-- **自治 daemon 与容器/网络隔离**：`run_autonomous_once` 已落地；常驻 daemon 与更强隔离仍远期（同上 §13；亦见 `docs/worker-isolation-matrix.md` 的未来 OS/container sandbox 边界）。
+- **主动计划 scheduler 的多进程运行**：单进程 `ActivePlanScheduler` 已按 id 轮转、填充有界 ready pool，并在完整空轮后等待最近 `next_run_at`；每次 slice 由 `PlanProcessExecutor` 在可终止子进程中执行，同 script ID 发布/冻结可通过共享 filesystem gate drain 这些 plan supervisor。仍未解决多 scheduler/多 Pod 的 plan claim/lease、leader election 和百万计划容量压测；该 gate 不覆盖被动 capture/render/API frame，也依赖共享 package filesystem。
 - **Phase-3 代表性样本选择**：`run-topic` 触发生成时未挑选代表性 HTML 样本，仅用 apex 计数（`docs/g4-integrated-run-topic.md`）。
 - **`analyze_html` 平台批量触发**：契约要求脚本实现该 hook，但平台侧"抓到大量同域 URL 时触发"的调用方尚未实现（`docs/script-authoring.md`）。
 

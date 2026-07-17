@@ -273,6 +273,78 @@ def test_record_discovered_urls_scores_topic_links_above_plain_links(monkeypatch
     assert topic["uncertainty_score"] < plain["uncertainty_score"]
 
 
+def test_script_can_refine_candidate_judgment_with_html_structure() -> None:
+    module = _load_baseline_module()
+
+    class StructureAwareScript(module.BaselineCrawlerScript):
+        def __init__(self) -> None:
+            self.observed: list[tuple[str | None, str | None, bool]] = []
+
+        def evaluate_url_candidate(self, candidate, context):
+            self.observed.append(
+                (
+                    candidate.anchor_text,
+                    candidate.dom_region,
+                    context.document.css_first("main") is not None,
+                )
+            )
+            candidate = super().evaluate_url_candidate(candidate, context)
+            if candidate.dom_region == "nav":
+                candidate.decision = "script_rejected"
+                candidate.reject_reason = "site-navigation"
+            return candidate
+
+    script = StructureAwareScript()
+    ingestor = _test_ingestor()
+    script._discovered_url_ingestor = lambda: ingestor
+    ctx = _RecordingContext()
+
+    discovered = script._record_discovered_urls(
+        ctx,
+        source_url="https://example.com/start",
+        html=(
+            '<nav><a href="/topic/drop">Drop</a></nav>'
+            '<main><a href="/topic/keep">Keep</a></main>'
+        ),
+        source_page_score=80,
+    )
+
+    assert [item["url"] for item in discovered] == [
+        "https://example.com/topic/keep"
+    ]
+    assert script.observed == [("Drop", "nav", True), ("Keep", "main", True)]
+
+
+def test_script_can_refine_candidate_extraction_before_judgment() -> None:
+    module = _load_baseline_module()
+
+    class MainOnlyScript(module.BaselineCrawlerScript):
+        def extract_url_candidates(self, context):
+            candidates = super().extract_url_candidates(context)
+            assert context.document.css_first("nav") is not None
+            return [candidate for candidate in candidates if candidate.dom_region == "main"]
+
+    script = MainOnlyScript()
+    ingestor = _test_ingestor()
+    script._discovered_url_ingestor = lambda: ingestor
+    ctx = _RecordingContext()
+
+    discovered = script._record_discovered_urls(
+        ctx,
+        source_url="https://example.com/start",
+        html=(
+            '<nav><a href="/topic/drop">Drop</a></nav>'
+            '<main><a href="/topic/keep">Keep</a></main>'
+        ),
+        source_page_score=80,
+    )
+
+    assert [item["url"] for item in discovered] == [
+        "https://example.com/topic/keep"
+    ]
+    assert ctx.ingested == [("https://example.com/topic/keep", "get")]
+
+
 # --- database-backed profile ------------------------------------------------------
 
 

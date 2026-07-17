@@ -11,6 +11,63 @@ ResourceKind = Literal["html", "css", "asset", "unknown"]
 
 
 @dataclass(frozen=True, slots=True)
+class FetchResponse:
+    """Transport-neutral response returned by the script fetch helpers.
+
+    ``content`` is always bytes. ``body`` is an alias for scripts that prefer
+    body terminology. Response headers stay internal; the stable subset needed
+    by active plans is exposed directly.
+    """
+
+    content: bytes
+    status_code: int | None = None
+    content_type: str | None = None
+    cookies: tuple[Mapping[str, object], ...] = ()
+
+    @property
+    def body(self) -> bytes:
+        return self.content
+
+
+@dataclass(frozen=True, slots=True)
+class RateLimitWindowStatus:
+    """One fixed-window observation returned by an atomic cost reservation."""
+
+    duration_seconds: float
+    capacity: int
+    cost: int
+    count: int
+    remaining: int
+    reset_after_seconds: float
+
+    @property
+    def limit(self) -> int:
+        """Backward-compatible alias for the window capacity."""
+
+        return self.capacity
+
+
+@dataclass(frozen=True, slots=True)
+class RateLimitDecision:
+    """Result of peeking at or reserving one per-apex request slot.
+
+    ``reserved`` distinguishes the non-consuming scheduler peek from the
+    authoritative consuming operation exposed to scripts and capture paths.
+    ``cost`` is the atomic unit amount tested against and, on a successful
+    reservation, added to every window in the policy.
+    Internal window end times use a monotonic clock and are intentionally not
+    exposed; callers receive only relative reset/retry durations.
+    """
+
+    apex_id: int
+    allowed: bool
+    reserved: bool
+    retry_after_seconds: float
+    windows: tuple[RateLimitWindowStatus, ...] = ()
+    cost: int = 1
+
+
+@dataclass(frozen=True, slots=True)
 class UrlDecision:
     action: UrlAction
     canonical_url: str
@@ -203,6 +260,7 @@ class ResourceResponse:
 
 __all__ = [
     "CaptureDecision",
+    "FetchResponse",
     "ResourceResponse",
     "SubmitUrlResult",
     "UrlDecision",

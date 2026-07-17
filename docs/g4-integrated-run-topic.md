@@ -129,13 +129,15 @@ python3 -m webarchiver.main run-topic --no-seed \
 
 ```bash
 make local-db-status                              # 确保 PG 在
-make local-migrate                                # 仅为新库/未到 head 的库执行 0099
-make local-schema-drift-check                     # 必须同时确认 revision=0099 且 status=ready
+make local-migrate                                # 新库执行 0099+0100；旧 0099 库执行索引删除
+make local-schema-drift-check                     # 必须确认 revision=0100_drop_crawl_plans_due_index 且 status=ready
 python3 -m webarchiver.main run-topic --reset \
     --max-iterations 80 --max-seconds 1200
 ```
 
-如果数据库早已显示 `0099_final_schema`，但 drift check 不是 `ready`，`local-migrate` 不会重放这条 squashed revision；必须先备份，再用 `make local-reset-schema I_UNDERSTAND_DATA_LOSS=true BOOTSTRAP=true` 重建，不能只依赖 `alembic current`。
+如果数据库显示 `0099_final_schema`，`local-migrate` 会应用 0100 并物理删除
+`ix_crawl_plans_due`。如果已到 0100 但 drift check 仍不是 `ready`，则需先备份，再用
+`make local-reset-schema I_UNDERSTAND_DATA_LOSS=true BOOTSTRAP=true` 重建或进行人工 schema 修复。
 
 或者放 cron / 一行 wrapper 让它每小时跑一次：
 
@@ -151,8 +153,8 @@ done
 
 （2026-07-06 注：本节是当日运行日志。其中 `topic_frontier_states`/`frontier_attempts` 两表与 robots 机制已在 2026-07 fast-feedback 重构中删除，见 `docs/g2-fast-feedback-frontier-plan.md` §7/§8。）
 
-- Alembic history 已压缩为单个最终 schema migration
-  `0099_final_schema`；新库可一次性创建当前完整表结构。
+- 当时 Alembic history 已压缩为单个全量基线 `0099_final_schema`；
+  当前 head 已另有用于物理删除 due 索引的 `0100_drop_crawl_plans_due_index`。
 - 搜索为 metadata-only，不维护内容正文索引表，也没有本地内容搜索重建任务。
 - `make local-run-topic ARGS="--no-seed --no-extractor --max-iterations 1 --max-seconds 30"`
   已验证 frontier loop 可完成 1 次 capture，耗时约 4 秒；本机 totals 到

@@ -1,3 +1,4 @@
+from types import SimpleNamespace
 from unittest.mock import MagicMock
 
 import xxhash
@@ -5,7 +6,9 @@ import xxhash
 import webarchiver.script_runtime.context as script_context_module
 import webarchiver.storage.shared as shared_storage_module
 from webarchiver.db.models import Artifact
+from webarchiver.capture.budget import BudgetExhausted
 from webarchiver.script_runtime.context import ScriptContext
+from webarchiver.script_runtime.binding import bind_runtime
 
 
 def test_script_context_tracks_script_id_only() -> None:
@@ -39,6 +42,29 @@ def test_script_context_trial_methods_delegate_to_script_helpers(monkeypatch) ->
     assert ctx.trial_summary() == {"script_id": 7}
     assert ctx.can_enable_real_ddl() is True
     assert calls[0][0] == "record_script_trial"
+
+
+def test_script_context_record_trial_defers_commit_for_plan_runtime(monkeypatch) -> None:
+    calls: list[bool] = []
+
+    def fake_record_script_trial(_db, **kwargs):
+        calls.append(bool(kwargs["commit"]))
+        return "trial-row"
+
+    monkeypatch.setattr(script_context_module, "record_script_trial", fake_record_script_trial)
+    ctx = ScriptContext(db=object(), script_id=7)
+    runtime = SimpleNamespace(defer_commit=True)
+
+    with bind_runtime(runtime):
+        ctx.record_trial(
+            capture_kind="get",
+            capture_id=1,
+            success=True,
+            self_validation_passed=True,
+            validation_report_json=None,
+        )
+
+    assert calls == [False]
 
 
 def test_script_context_uses_storage_helpers(monkeypatch) -> None:
@@ -92,6 +118,21 @@ def test_script_context_uses_storage_helpers(monkeypatch) -> None:
         (db, "https://example.com"),
         {"request_content_type": "application/json"},
     )
+
+
+def test_script_context_does_not_swallow_budget_exhaustion(monkeypatch) -> None:
+    ctx = ScriptContext(db=MagicMock(), script_id=7)
+    monkeypatch.setattr(
+        "webarchiver.script_api.submit_url",
+        MagicMock(side_effect=BudgetExhausted("slice budget")),
+    )
+
+    try:
+        ctx.ingest_discovered_url("https://example.com/next")
+    except BudgetExhausted:
+        pass
+    else:
+        raise AssertionError("BudgetExhausted must propagate from submit_url")
 
 
 def test_shared_storage_builds_content_addressed_artifact_key_by_namespace_and_digest() -> None:

@@ -1,6 +1,10 @@
 from types import SimpleNamespace
 
+import pytest
+
 from webarchiver.site_ai import tools as tool_surface
+from webarchiver.site_ai.template_tree import tool as codec_tools
+from webarchiver.site_ai.template_tree.codec import to_codec_html
 from webarchiver.site_ai.template_tree.model import Hole, Template
 from webarchiver.site_ai.template_tree.tool import _region_digest, assert_codec, induce_page_codec, render_codec_preview
 
@@ -34,7 +38,11 @@ def test_induce_page_codec_returns_artifact_and_digest():
     out = induce_page_codec(_samples())
 
     assert out["status"] == "ok"
-    assert out["page_type_count"] == 1
+    assert out["unified"] is True
+    assert out["form_count"] == 0
+    assert out["form_names"] == []
+    assert out["structural_decisions"] == []
+    assert "page_type" not in out and "page_type_count" not in out
     assert out["codec_html"].startswith('<script type="application/webarchiver+codec">')
     fields = {row["field"]: row for row in out["region_digest"]}
     assert fields["h1"]["samples"]
@@ -97,7 +105,55 @@ def test_region_digest_summarizes_json_path_tree():
 
 
 def test_induce_page_codec_handles_no_parseable_samples():
-    assert induce_page_codec([{"url": "u", "html": "   "}])["status"] == "no_template"
+    result = induce_page_codec([{"url": "u", "html": "   "}])
+
+    assert result["status"] == "no_template"
+    assert result["unified"] is False
+    assert result["form_count"] == 0
+    assert result["form_names"] == []
+
+
+def test_induce_page_codec_fails_closed_if_induction_returns_multiple_templates(monkeypatch):
+    templates = [
+        Template(parts=["<main><h1>", Hole(field="title"), "</h1></main>"], page_type="article", sample_count=4),
+        Template(parts=["<main><b>", Hole(field="sku"), "</b></main>"], page_type="product", sample_count=2),
+    ]
+    monkeypatch.setattr(codec_tools, "induce", lambda _samples: templates)
+
+    result = induce_page_codec(_samples())
+
+    assert result == {
+        "status": "induction_contract_violation",
+        "reason": "expected_one_unified_template",
+        "template_count": 2,
+        "sample_count": len(_samples()),
+        "unified": False,
+        "form_count": 0,
+        "form_names": [],
+        "structural_decisions": [],
+    }
+
+
+def test_induce_page_codec_reports_explicit_forms_and_structural_decisions(monkeypatch):
+    decisions = [{"field": "page", "decision": "oneof", "forms": ["article", "product"]}]
+    template = Template(
+        parts=[Hole(field="page", kind="oneof", arms=[
+            ("article", Template(parts=["<h1>", Hole(field="title"), "</h1>"])),
+            ("product", Template(parts=["<b>", Hole(field="sku"), "</b>"])),
+        ])],
+        sample_count=6,
+        meta={"structural_decisions": decisions},
+    )
+    monkeypatch.setattr(codec_tools, "induce", lambda _samples: [template])
+
+    result = induce_page_codec(_samples())
+
+    assert result["status"] == "ok"
+    assert result["unified"] is True
+    assert result["form_count"] == 2
+    assert result["form_names"] == ["article", "product"]
+    assert result["structural_decisions"] == decisions
+    assert "page_type" not in result and "candidates" not in result
 
 
 def test_assert_codec_eats_the_artifact_for_self_check():
@@ -132,7 +188,13 @@ def test_codec_tools_are_registered_without_old_template_aliases():
     assert "assert_page_against_template" not in names
     induce_desc = next(t["description"] for t in definitions if t["name"] == "induce_page_codec")
     assert "same-number N.codec.html" in induce_desc
+    assert "one unified" in induce_desc
+    assert "Value differences never create forms" in induce_desc
     assert "package codec" not in induce_desc
+    induce_schema = next(t["parameters"] for t in definitions if t["name"] == "induce_page_codec")
+    assert "page_type" not in induce_schema["properties"]
+    assert induce_schema["properties"]["output_path"]["pattern"] == "\\.codec\\.html$"
+    assert induce_schema["properties"]["overwrite"]["default"] is False
 
 
 def test_executor_dispatches_codec_tools(monkeypatch):
@@ -149,10 +211,11 @@ def test_executor_dispatches_codec_tools(monkeypatch):
             ["a", "b", "c"],
         ),
     )
-    execute = tool_surface.build_site_ai_tool_executor(SimpleNamespace())
+    execute = tool_surface.build_site_ai_tool_executor(SimpleNamespace(phase="write"))
 
     induced = execute("induce_page_codec", {"limit": 2})
     assert induced["status"] == "ok"
+    assert induced["unified"] is True
     checked = execute("assert_codec", {"capture_id": 1, "codec_html": induced["codec_html"]})
     assert checked["status"] == "ok"
     preview = execute("render_codec_preview", {"codec_html": induced["codec_html"], "record": {"h1": "Preview"}})
@@ -219,7 +282,6 @@ def test_profile_codec_holes_reports_presence_and_distinct_counts():
 
 
 def test_profile_and_relation_tools_skip_samples_that_do_not_match_the_codec():
-    from webarchiver.site_ai.template_tree.codec import to_codec_html
     from webarchiver.site_ai.template_tree.induce import induce as induce_templates
     from webarchiver.site_ai.template_tree.tool import profile_codec_holes, scan_codec_relations
 
@@ -243,10 +305,105 @@ def test_profile_and_relation_tools_skip_samples_that_do_not_match_the_codec():
     assert h1["present_on"] == 6
 
 
+def test_profile_uses_incomplete_records_and_reports_all_sample_statuses():
+    from webarchiver.site_ai.template_tree.tool import profile_codec_holes
+
+    template = Template(parts=[
+        "<html><body><main><h1>",
+        Hole(field="title"),
+        "</h1><span>",
+        Hole(field="slug"),
+        "</span></main></body></html>",
+    ])
+    samples = [
+        {"html": "<html><body><main><h1>Item Zero</h1><span>item-zero</span></main></body></html>"},
+        {"html": "<html><body><main><h1></h1><span>item-one</span></main></body></html>"},
+        {"html": "   "},
+    ]
+
+    profile = profile_codec_holes(to_codec_html(template), samples)
+
+    assert profile["sample_count"] == 2
+    assert profile["complete_sample_count"] == 1
+    assert profile["partial_sample_count"] == 1
+    assert profile["skipped_sample_count"] == 1
+    assert profile["status_counts"] == {"blank_sample": 1, "extract_incomplete": 1, "ok": 1}
+    assert profile["partial_samples"][0]["status"] == "extract_incomplete"
+    slug = next(row for row in profile["holes"] if row["field"] == "slug")
+    title = next(row for row in profile["holes"] if row["field"] == "title")
+    assert slug["present_on"] == 2 and slug["distinct"] == 2
+    assert title["present_on"] == 1
+
+
+def test_relation_scan_uses_unaffected_fields_from_drift_records():
+    from webarchiver.site_ai.template_tree.tool import scan_codec_relations
+
+    template = Template(parts=[
+        "<html><body><main><h1>",
+        Hole(field="title"),
+        "</h1><span>",
+        Hole(field="slug"),
+        "</span><b>",
+        Hole(field="tail"),
+        "</b><footer>fixed</footer></main></body></html>",
+    ])
+
+    def page(word: str, tail: str, footer: str = "fixed") -> dict[str, str]:
+        slug = word.lower()
+        return {
+            "html": (
+                f"<html><body><main><h1>{word}</h1><span>{slug}</span><b>{tail}</b>"
+                f"<footer>{footer}</footer></main></body></html>"
+            ),
+        }
+
+    samples = [page("Alpha", "a"), page("Beta", "b"), page("Gamma", "c", footer="changed")]
+    scan = scan_codec_relations(to_codec_html(template), samples)
+
+    assert scan["sample_count"] == 3
+    assert scan["complete_sample_count"] == 2
+    assert scan["partial_sample_count"] == 1
+    assert scan["skipped_sample_count"] == 0
+    assert scan["status_counts"] == {"drift": 1, "ok": 2}
+    assert {"field": "slug", "fn": ["lower", {"field": "title"}], "fields": ["title"], "verified_on": 3} in scan["derive_candidates"]
+
+
 def test_merge_and_relation_tools_are_reachable_through_the_executor():
-    context = tool_surface.SiteAiToolContext(db=SimpleNamespace(), apex_domain_id=1, apex_hostname="x.com")
+    context = tool_surface.SiteAiToolContext(
+        db=SimpleNamespace(), apex_domain_id=1, apex_hostname="x.com", phase="write"
+    )
     execute = tool_surface.build_site_ai_tool_executor(context)
     result = execute("merge_page_codecs", {"codecs": ["x"], "form_names": ["a"]})
     assert result["status"] == "error" and result["error"] == "invalid_arguments" or "at least two" in str(result)
     names = {tool["name"] for tool in tool_surface.site_ai_tool_definitions()}
     assert {"merge_page_codecs", "profile_codec_holes", "scan_codec_relations"} <= names
+
+
+def test_merge_page_codecs_rejects_arm_local_record_asserts_but_accepts_empty_lists():
+    asserted = to_codec_html(Template(
+        parts=["<h1>", Hole(field="title"), "</h1><b>", Hole(field="mirror"), "</b>"],
+        meta={"record_asserts": [{"assert": "equal", "fields": ["title", "mirror"]}]},
+    ))
+    plain = to_codec_html(Template(
+        parts=["<p>", Hole(field="item"), "</p>"],
+        meta={"record_asserts": []},
+    ))
+
+    with pytest.raises(ValueError, match="arm-local record_asserts"):
+        codec_tools.merge_page_codecs([asserted, plain], ["asserted", "plain"])
+    merged = codec_tools.merge_page_codecs([plain, plain], ["first", "second"])
+    assert merged["status"] == "ok"
+    assert merged["unified"] is True
+    assert merged["form_count"] == 2
+    assert merged["form_names"] == ["first", "second"]
+
+
+def test_merge_page_codecs_rejects_an_input_that_already_contains_oneof():
+    unified = to_codec_html(Template(parts=[Hole(field="page", kind="oneof", arms=[
+        ("article", Template(parts=["<h1>", Hole(field="title"), "</h1>"])),
+        ("product", Template(parts=["<b>", Hole(field="sku"), "</b>"])),
+    ])]))
+    plain = to_codec_html(Template(parts=["<p>", Hole(field="item"), "</p>"]))
+
+    with pytest.raises(ValueError, match="input form 'unified' already contains oneof"):
+        codec_tools.merge_page_codecs([unified, plain], ["unified", "plain"])

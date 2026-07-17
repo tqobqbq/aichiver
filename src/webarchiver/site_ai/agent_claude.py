@@ -28,8 +28,9 @@ from webarchiver.ai.cli_runtime import (
     run_process_tree,
     site_ai_agent_env,
 )
-from webarchiver.site_ai.agent_lease import ControlEnvelope
+from webarchiver.site_ai.agent_lease import parse_control_envelope_json
 from webarchiver.site_ai.agent_supervisor import AgentTurnResult
+from webarchiver.site_ai.tool_catalog import SELECT_EVIDENCE_BOOTSTRAP_TOOL_NAME
 
 
 class ClaudeAgentTurnError(RuntimeError):
@@ -69,7 +70,15 @@ def claude_agent_turn(
                 encoding="utf-8",
             )
             mcp_config_path = str(mcp_path)
-            allowed_tools = [f"mcp__webarchiver__{tool}" for tool in ("list_tools", "describe_tool", "call_tool")]
+            allowed_tools = [
+                f"mcp__webarchiver__{tool}"
+                for tool in (
+                    SELECT_EVIDENCE_BOOTSTRAP_TOOL_NAME,
+                    "list_tools",
+                    "describe_tool",
+                    "call_tool",
+                )
+            ]
         argv = build_claude_argv(
             schema_path=str(schema_path),
             permission_mode=permission_mode,
@@ -97,5 +106,5 @@ def claude_agent_turn(
         raise ClaudeAgentTurnError(
             f"claude agent turn produced no control envelope (rc={proc.returncode}): {proc.stderr.strip()[:500]}"
         )
-    envelope = ControlEnvelope.model_validate_json(result_json)
+    envelope = parse_control_envelope_json(result_json)
     return AgentTurnResult(envelope=envelope, session_id=session_id or resume_session)

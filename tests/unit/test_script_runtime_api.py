@@ -9,7 +9,17 @@ from sqlalchemy.orm import Session
 
 from scripts.system.script_base import ScriptBase
 from webarchiver.db.codebooks import clear_codebook_caches, content_type_codes
-from webarchiver.db.models import Artifact, ArtifactFile, CrawlerScript, GetCapture, GetUrl
+from webarchiver.capture.base import CaptureResult
+from webarchiver.capture.budget import BudgetExhausted
+from webarchiver.db.models import (
+    Artifact,
+    ArtifactFile,
+    CrawlerScript,
+    GetCapture,
+    GetUrl,
+    ReplayUrlkeyCaptureIndex,
+    ScriptTrial,
+)
 from webarchiver.db.session import Base
 from webarchiver.script_api import (
     capture_routed_url,
@@ -92,6 +102,32 @@ def test_rejected_target_decision_never_enters_url_pool() -> None:
         assert not result.accepted
         assert result.decision.reason == "out_of_scope"
         assert db.query(GetUrl).count() == 0
+    finally:
+        db.close()
+        engine.dispose()
+
+
+def test_submit_url_does_not_swallow_plan_budget_exhaustion() -> None:
+    engine, db = _db()
+
+    def receive(_url: str, **_) -> UrlDecision:
+        raise BudgetExhausted("slice fetch budget spent")
+
+    runtime = ScriptRuntime(
+        db=db,
+        script_id=3,
+        script_path="/tmp/source.py",
+        scripts_root=Path("/tmp"),
+        route_resolver=_Resolver(receive),
+    )
+    try:
+        with bind_runtime(runtime):
+            try:
+                submit_url("https://target.example/budget")
+            except BudgetExhausted:
+                pass
+            else:
+                raise AssertionError("BudgetExhausted must reach PlanRunner")
     finally:
         db.close()
         engine.dispose()
@@ -197,6 +233,155 @@ def test_failed_nested_capture_restores_parent_url_buffer() -> None:
         assert [row.original_url for row in db.query(GetUrl).all()] == [
             "https://target.example/queued"
         ]
+    finally:
+        db.close()
+        engine.dispose()
+
+
+def test_successful_nested_standard_capture_stays_in_parent_transaction(monkeypatch) -> None:
+    import webarchiver.storage.shared as shared_storage
+
+    engine, db = _db()
+
+    class PackStorage:
+        def put_bytes(self, data: bytes, *, db, content_hash: str, content_type: str | None):
+            _ = data, db, content_hash, content_type
+            return SimpleNamespace(file_id=1, offset=0)
+
+    class CapturingScript(ScriptBase):
+        codec_records = False
+
+        def capture_providers(self):
+            return ()
+
+        def request_transport(self, request_spec):
+            return CaptureResult(
+                request_url=request_spec.url,
+                final_url=request_spec.url,
+                status_code=200,
+                content_type="application/octet-stream",
+                raw_bytes=b"captured",
+                metadata={},
+            )
+
+    script = CapturingScript()
+    module = SimpleNamespace(receive_url=script.receive_url, capture_url=script.capture_url)
+    runtime = ScriptRuntime(
+        db=db,
+        script_id=3,
+        script_path="/tmp/source.py",
+        scripts_root=Path("/tmp"),
+        route_resolver=_Resolver(module.receive_url, module=module),
+    )
+    try:
+        db.add_all(
+            [
+                ArtifactFile(id=1, written_bytes=0),
+                CrawlerScript(id=3, script_path="/tmp/source.py"),
+                CrawlerScript(id=11, script_path="/tmp/site_packages/7/0.py"),
+            ]
+        )
+        db.commit()
+        monkeypatch.setattr(shared_storage, "build_artifact_storage", lambda: PackStorage())
+
+        parent_script = db.get(CrawlerScript, 3)
+        parent_script.review_note = "outer transaction"
+        db.flush()
+        with bind_runtime(runtime):
+            recorded = capture_routed_url("https://target.example/captured")
+
+        assert recorded.kind == "get"
+        assert db.in_transaction()
+        assert db.query(GetCapture).count() == 1
+        assert db.query(ReplayUrlkeyCaptureIndex).count() == 1
+        assert db.query(ScriptTrial).count() == 1
+        # capture_routed_url may store several child captures. They remain
+        # child-frame outcomes instead of becoming an arbitrary parent primary.
+        assert runtime.primary_capture() is None
+
+        db.commit()
+        assert db.get(CrawlerScript, 3).review_note == "outer transaction"
+        assert db.query(GetCapture).count() == 1
+        assert db.query(ReplayUrlkeyCaptureIndex).count() == 1
+        assert db.query(ScriptTrial).count() == 1
+    finally:
+        db.close()
+        engine.dispose()
+
+
+def test_nested_capture_failure_after_store_rolls_back_only_child_savepoint(monkeypatch) -> None:
+    import webarchiver.storage.shared as shared_storage
+
+    engine, db = _db()
+
+    class PackStorage:
+        def put_bytes(self, data: bytes, *, db, content_hash: str, content_type: str | None):
+            _ = data, db, content_hash, content_type
+            return SimpleNamespace(file_id=1, offset=0)
+
+    class FailingAfterStoreScript(ScriptBase):
+        codec_records = False
+
+        def capture_providers(self):
+            return ()
+
+        def request_transport(self, request_spec):
+            return CaptureResult(
+                request_url=request_spec.url,
+                final_url=request_spec.url,
+                status_code=200,
+                content_type="application/octet-stream",
+                raw_bytes=b"rolled back",
+                metadata={},
+            )
+
+        def _record_url_capture_state(self, *args, **kwargs) -> None:
+            super()._record_url_capture_state(*args, **kwargs)
+            raise RuntimeError("fail after child rows were flushed")
+
+    script = FailingAfterStoreScript()
+    module = SimpleNamespace(receive_url=script.receive_url, capture_url=script.capture_url)
+    runtime = ScriptRuntime(
+        db=db,
+        script_id=3,
+        script_path="/tmp/source.py",
+        scripts_root=Path("/tmp"),
+        route_resolver=_Resolver(module.receive_url, module=module),
+    )
+    try:
+        db.add_all(
+            [
+                ArtifactFile(id=1, written_bytes=0),
+                CrawlerScript(id=3, script_path="/tmp/source.py"),
+                CrawlerScript(id=11, script_path="/tmp/site_packages/7/0.py"),
+            ]
+        )
+        db.commit()
+        monkeypatch.setattr(shared_storage, "build_artifact_storage", lambda: PackStorage())
+
+        parent_script = db.get(CrawlerScript, 3)
+        parent_script.review_note = "must survive child rollback"
+        db.flush()
+        with bind_runtime(runtime):
+            assert submit_url("https://target.example/queued").accepted
+            try:
+                capture_routed_url("https://target.example/fails-after-store")
+            except RuntimeError as exc:
+                assert "fail after child rows were flushed" in str(exc)
+            else:
+                raise AssertionError("nested capture must fail")
+
+            assert db.get(CrawlerScript, 3).review_note == "must survive child rollback"
+            assert db.query(GetCapture).count() == 0
+            assert db.query(ScriptTrial).count() == 0
+            assert runtime.url_pool.status()["pending_rows"] == 1
+            flush_database_writes()
+
+        db.commit()
+        assert [row.original_url for row in db.query(GetUrl).all()] == [
+            "https://target.example/queued"
+        ]
+        assert db.get(CrawlerScript, 3).review_note == "must survive child rollback"
     finally:
         db.close()
         engine.dispose()

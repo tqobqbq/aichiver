@@ -13,17 +13,24 @@ class ExampleComScript(ScriptBase):
     def capture_transport(self, url: str):
         return fetch_url(url)
 
-    def discovered_priority(self, attr: str, absolute_url: str) -> int:
-        score = super().discovered_priority(attr, absolute_url)
-        if '/thread/' in absolute_url or '/topic/' in absolute_url:
-            score += 25
-        if '/post/' in absolute_url or '/article/' in absolute_url:
-            score += 20
-        if '/tag/' in absolute_url or '/archive/' in absolute_url:
-            score += 10
-        if '/feed' in absolute_url or '/rss' in absolute_url:
-            score += 5
-        return score
+    def evaluate_url_candidate(self, candidate, context):
+        candidate = super().evaluate_url_candidate(candidate, context)
+        if candidate.rejected:
+            return candidate
+        adjustment = 0
+        if '/thread/' in candidate.url or '/topic/' in candidate.url:
+            adjustment += 25
+        if '/post/' in candidate.url or '/article/' in candidate.url:
+            adjustment += 20
+        if '/tag/' in candidate.url or '/archive/' in candidate.url:
+            adjustment += 10
+        if '/feed' in candidate.url or '/rss' in candidate.url:
+            adjustment += 5
+        if adjustment:
+            candidate.score.rule_score = min(100, candidate.score.rule_score + adjustment)
+            candidate.score.priority_score = min(100, candidate.score.priority_score + adjustment)
+            candidate.score.breakdown["script_adjustment"] = adjustment
+        return candidate
 
     def analyze_html(self, script_id: int, capture_kind: str, capture_id: int) -> dict:
         from webarchiver.db.models import GetCapture, Artifact

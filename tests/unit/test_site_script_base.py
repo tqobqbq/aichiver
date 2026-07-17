@@ -1,5 +1,8 @@
 from __future__ import annotations
 
+from pathlib import Path
+from types import SimpleNamespace
+
 from scripts.system.site_script_base import ScriptRequestSpec, SiteScript
 from webarchiver.capture.base import CaptureResult
 
@@ -15,6 +18,79 @@ def _capture(html: str = "ok") -> CaptureResult:
         raw_bytes=html.encode("utf-8"),
         metadata={"headers": {"content-type": "text/html"}},
     )
+
+
+def _runtime(db, *, rate_limiter=None):
+    from webarchiver.script_runtime.binding import ScriptRuntime
+
+    kwargs = {"rate_limiter": rate_limiter} if rate_limiter is not None else {}
+    return ScriptRuntime(
+        db=db,
+        script_id=7,
+        script_path="/tmp/site.py",
+        scripts_root=Path("/tmp"),
+        route_resolver=object(),
+        url_pool=SimpleNamespace(),
+        **kwargs,
+    )
+
+
+def test_fetch_without_explicit_db_uses_bound_runtime_session() -> None:
+    from webarchiver.script_runtime.binding import bind_runtime
+
+    db = object()
+    observed = {}
+    script = SiteScript()
+
+    def capture(request_spec, *, db=None):
+        observed["request_spec"] = request_spec
+        observed["db"] = db
+        return _capture()
+
+    script._capture_with_providers = capture
+    with bind_runtime(_runtime(db)):
+        result = script.fetch("https://example.com/")
+
+    assert result.status_code == 200
+    assert observed["db"] is db
+
+
+def test_script_rate_limit_windows_freely_replace_platform_default() -> None:
+    from webarchiver.capture.politeness import ApexThrottle
+    from webarchiver.script_runtime.binding import bind_runtime
+
+    class Script(SiteScript):
+        rate_limit_windows = ((60.0, 99), (3600.0, 2))
+
+    limiter = ApexThrottle(windows=((60.0, 1),))
+    with bind_runtime(_runtime(object(), rate_limiter=limiter)):
+        first = Script().reserve_rate_limit(7)
+        second = Script().reserve_rate_limit(7)
+        third = Script().reserve_rate_limit(7)
+
+    assert first.allowed is True
+    assert [(window.duration_seconds, window.capacity) for window in first.windows] == [
+        (60.0, 99),
+        (3600.0, 2),
+    ]
+    assert second.allowed is True
+    assert third.allowed is False
+
+
+def test_script_empty_rate_limit_windows_disables_fixed_window_policy() -> None:
+    from webarchiver.capture.politeness import ApexThrottle
+    from webarchiver.script_runtime.binding import bind_runtime
+
+    class Script(SiteScript):
+        rate_limit_windows = ()
+
+    limiter = ApexThrottle(windows=((60.0, 1),))
+    with bind_runtime(_runtime(object(), rate_limiter=limiter)):
+        decisions = [Script().reserve_rate_limit(7) for _ in range(3)]
+
+    assert all(decision.allowed for decision in decisions)
+    assert all(decision.windows == () for decision in decisions)
+    assert limiter.status()["tracked_apex_count"] == 0
 
 
 def test_site_script_request_spec_distinguishes_get_and_post_identity_inputs() -> None:
@@ -44,6 +120,41 @@ def test_site_script_request_spec_distinguishes_get_and_post_identity_inputs() -
     # POST is fire-once: the spec carries no retry/idempotency machinery.
     assert not hasattr(post_spec, "retry_safe")
     assert not hasattr(post_spec, "idempotency_key")
+
+
+def test_request_spec_classifies_send_intent_before_response() -> None:
+    script = SiteScript()
+
+    assert script.request_spec("https://example.com/articles/7").request_kind == "document"
+    assert script.request_spec("https://example.com/data.unknown").request_kind == "document"
+    assert script.request_spec("https://example.com/site.css").request_kind == "other"
+    assert script.request_spec("https://example.com/logo.png").request_kind == "other"
+    assert script.request_spec("https://example.com/photo.jpg").request_kind == "other"
+
+    forced_document = script.request_spec(
+        "https://example.com/data.json",
+        request_kind="document",
+    )
+    unknown_kind = script.request_spec(
+        "https://example.com/data.json",
+        request_kind="unknown",
+    )
+    explicit_cost = script.request_spec(
+        "https://example.com/articles/7",
+        request_cost=7,
+    )
+    assert forced_document.request_kind == "document"
+    assert unknown_kind.request_kind == "document"
+    assert explicit_cost.request_cost == 7
+
+
+def test_request_spec_rejects_invalid_request_kind_and_cost() -> None:
+    import pytest
+
+    with pytest.raises(ValueError, match="request_kind"):
+        SiteScript().request_spec("https://example.com/", request_kind="mystery")
+    with pytest.raises(ValueError, match="request cost"):
+        SiteScript().request_spec("https://example.com/", request_cost=0)
 
 
 def test_request_spec_rejects_url_userinfo_before_capture() -> None:

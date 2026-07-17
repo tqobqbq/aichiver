@@ -48,11 +48,20 @@ def assert_historical_acceptance(db: Session, *, package: SiteAiPackage) -> None
     for row, old_payload, new_payload in zip(old_rows, old_payloads, new_payloads, strict=True):
         old_meta = historical_codec_meta(db, package=previous, row=row)
         new_meta = new_payload.pop("_codec_meta", None)
+        try:
+            old_payload, old_form = _resolve_acceptance_payload(old_meta, old_payload)
+            new_payload, new_form = _resolve_acceptance_payload(new_meta, new_payload)
+        except ValueError as exc:
+            raise SiteAiAssertionError(
+                "historical record cannot select a oneof schema",
+                failure_kind="historical_acceptance_fail",
+                evidence={"record_id": row.id, "schema_error": str(exc)},
+            ) from exc
         result = validate_historical_acceptance(
             [old_payload],
             [new_payload],
-            old_key_fields=record_key_fields(old_meta),
-            new_key_fields=record_key_fields(new_meta),
+            old_key_fields=record_key_fields(old_meta, form=old_form),
+            new_key_fields=record_key_fields(new_meta, form=new_form),
             schema_migration=schema_migration(new_meta),
         )
         checked_records += result.checked_records
@@ -238,14 +247,72 @@ def historical_codec_meta(db: Session, *, package: SiteAiPackage, row: SiteAiRec
     return package.contract_json
 
 
-def record_key_fields(contract_json: object) -> list[str]:
+def record_key_fields(contract_json: object, *, form: str | None = None) -> list[str]:
     contract = contract_json if isinstance(contract_json, dict) else {}
     schema = contract.get("record_schema") if isinstance(contract.get("record_schema"), dict) else {}
+    forms = schema.get("oneof_forms")
+    if isinstance(forms, dict):
+        if form is None:
+            keys_by_form = {
+                tuple(_normalized_key_fields(value))
+                for value in forms.values()
+                if isinstance(value, dict)
+            }
+            if len(keys_by_form) == 1:
+                return list(next(iter(keys_by_form)))
+            raise ValueError("record form is required when oneof_forms use different key_fields")
+        selected = forms.get(form)
+        if not isinstance(selected, dict):
+            raise ValueError(f"record form {form!r} is not declared in record_schema.oneof_forms")
+        return _normalized_key_fields(selected)
+    return _normalized_key_fields(schema)
+
+
+def _normalized_key_fields(schema: object) -> list[str]:
+    schema = schema if isinstance(schema, dict) else {}
     keys = schema.get("key_fields")
     if not isinstance(keys, list):
         return ["source_url"]
     normalized = [str(item).strip() for item in keys if str(item).strip()]
     return normalized or ["source_url"]
+
+
+def _resolve_acceptance_payload(
+    contract_json: object,
+    payload: dict[str, object],
+) -> tuple[dict[str, object], str | None]:
+    record = payload.get("record")
+    if not isinstance(record, dict):
+        return payload, None
+    contract = contract_json if isinstance(contract_json, dict) else {}
+    schema = contract.get("record_schema") if isinstance(contract.get("record_schema"), dict) else {}
+    forms = schema.get("oneof_forms")
+    if not isinstance(forms, dict):
+        return payload, None
+
+    candidates: list[tuple[str, dict[str, object]]] = []
+    direct_form = record.get("form")
+    if isinstance(direct_form, str) and direct_form.strip():
+        if direct_form.strip() not in forms:
+            raise ValueError(f"record form {direct_form.strip()!r} is not declared in record_schema.oneof_forms")
+        candidates.append((direct_form.strip(), dict(record)))
+    for container, value in record.items():
+        if not isinstance(value, dict):
+            continue
+        nested_form = value.get("form")
+        if not isinstance(nested_form, str) or nested_form.strip() not in forms:
+            continue
+        if container in value:
+            raise ValueError(f"root-oneof payload contains reserved container field {container!r}")
+        resolved = {**record, **value}
+        resolved.pop(container, None)
+        candidates.append((nested_form.strip(), resolved))
+    if not candidates:
+        raise ValueError("record form is required for record_schema.oneof_forms")
+    if len(candidates) != 1:
+        raise ValueError("record form is ambiguous across oneof payloads")
+    form, resolved = candidates[0]
+    return {**payload, "record": resolved}, form
 
 
 def schema_migration(contract_json: object) -> dict[str, object] | None:

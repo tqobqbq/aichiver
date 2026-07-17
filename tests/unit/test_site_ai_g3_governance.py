@@ -699,6 +699,44 @@ def test_approve_candidate_registers_manifest_plans_and_activates_plans_script(d
     assert plans_script.reviewed_at is not None
 
 
+def test_manifest_plan_registration_pauses_removed_entries(db, tmp_path) -> None:
+    from webarchiver.application.crawl_plans import register_plan
+    from webarchiver.site_ai.contracts import PlanRegistration
+    from webarchiver.site_ai.package_governance import _register_manifest_plans
+
+    package, _script, _router_path, _crawler_path = _create_site_ai_package(
+        db,
+        tmp_path,
+        plans=[{"entry": "plans.py:incremental", "interval_seconds": 86400}],
+    )
+    register_plan(
+        db,
+        route_script_id=package.script_id,
+        entrypoint="plans.py:removed",
+        interval_seconds=3600,
+        now=datetime.now(UTC),
+    )
+    db.flush()
+
+    _register_manifest_plans(
+        db,
+        package=package,
+        manifest=SimpleNamespace(
+            plans=[PlanRegistration(entry="plans.py:incremental", interval_seconds=86400)]
+        ),
+        reviewed_at=datetime.now(UTC),
+    )
+
+    statuses = {
+        row.entrypoint: row.status
+        for row in db.query(CrawlPlan).filter(CrawlPlan.route_script_id == package.script_id)
+    }
+    assert statuses == {
+        "plans.py:incremental": "active",
+        "plans.py:removed": "paused",
+    }
+
+
 def test_approve_candidate_rejects_declared_plans_without_registered_script(db, tmp_path) -> None:
     package, _script, _router_path, crawler_path = _create_site_ai_package(
         db, tmp_path, plans=[{"entry": "plans.py:incremental", "interval_seconds": 86400}]
@@ -738,6 +776,11 @@ def test_production_review_freeze_pauses_registered_plans(db, tmp_path) -> None:
     plan = db.query(CrawlPlan).filter(CrawlPlan.route_script_id == package.script_id).one()
     assert package.status == "frozen"
     assert plan.status == "paused"
+    from webarchiver.application.plan_process import package_publication_state
+
+    assert package_publication_state(Path(package.package_path), int(package.script_id)).publishing is True
+    db.commit()
+    assert package_publication_state(Path(package.package_path), int(package.script_id)).publishing is False
 
 
 def test_approve_candidate_restores_existing_package_tree_when_git_approval_fails(db, tmp_path, monkeypatch) -> None:
@@ -836,7 +879,9 @@ def test_approve_candidate_restores_existing_package_tree_when_git_approval_fail
     assert script.script_path == str(candidate_script_path)
 
 
-def test_approve_route_zero_activates_registered_manifest_crawler(db, tmp_path, monkeypatch) -> None:
+def test_approve_route_zero_preserves_unchanged_plan_schedule(db, tmp_path, monkeypatch) -> None:
+    from webarchiver.application.crawl_plans import register_plan
+
     apex = ApexDomain(apex_hostname="example.com", status="active", route_script_id=0)
     db.add(apex)
     db.flush()
@@ -846,8 +891,17 @@ def test_approve_route_zero_activates_registered_manifest_crawler(db, tmp_path, 
     crawler_path.write_text("# route-zero candidate\n", encoding="utf-8")
     (staging / "1.codec.html").write_text("<script>candidate codec</script>\n", encoding="utf-8")
     (staging / "router.py").write_text("def route_url(url):\n    return '1.py'\n", encoding="utf-8")
+    (staging / "plans.py").write_text(
+        "def incremental(ctx):\n    return None\n",
+        encoding="utf-8",
+    )
     crawler = CrawlerScript(script_path=str(crawler_path), status=ScriptStatus.TRIAL, is_active=False)
-    db.add(crawler)
+    plans_script = CrawlerScript(
+        script_path=str(staging / "plans.py"),
+        status=ScriptStatus.TRIAL,
+        is_active=False,
+    )
+    db.add_all([crawler, plans_script])
     db.flush()
     manifest = SiteAiPackageManifest(
         apex_hostname="example.com",
@@ -855,6 +909,7 @@ def test_approve_route_zero_activates_registered_manifest_crawler(db, tmp_path, 
         script_id=0,
         status="candidate",
         crawlers=[{"script_id": crawler.id, "script": "1.py", "codec": "1.codec.html"}],
+        plans=[{"entry": "plans.py:incremental", "interval_seconds": 86400}],
     )
     (staging / "manifest.json").write_text(
         json.dumps(manifest.model_dump(mode="json"), sort_keys=True),
@@ -871,8 +926,25 @@ def test_approve_route_zero_activates_registered_manifest_crawler(db, tmp_path, 
         manifest_json=manifest.model_dump(mode="json"),
         contract_json=_template_meta(),
     )
-    db.add(package)
+    old_package = SiteAiPackage(
+        apex_domain_id=apex.id,
+        script_id=0,
+        apex_hostname="example.com",
+        package_path=str(tmp_path / "old-route-zero"),
+        package_version="old",
+        status="approved",
+        contract_json=_template_meta(),
+    )
+    db.add_all([old_package, package])
     db.flush()
+    existing_plan = register_plan(
+        db,
+        route_script_id=0,
+        entrypoint="plans.py:incremental",
+        interval_seconds=86400,
+        now=datetime(2000, 1, 1, tzinfo=UTC),
+    )
+    old_next_run_at = existing_plan.next_run_at
     db.add(
         SiteAiRecordView(
             apex_domain_id=apex.id,
@@ -898,11 +970,18 @@ def test_approve_route_zero_activates_registered_manifest_crawler(db, tmp_path, 
 
     db.refresh(apex)
     db.refresh(crawler)
+    db.refresh(old_package)
+    db.refresh(existing_plan)
     assert approved.status == "approved"
+    assert old_package.status == "frozen"
     assert apex.route_script_id == 0
     assert crawler.status == ScriptStatus.ACTIVE
     assert crawler.is_active is True
     assert crawler.script_path == str(tmp_path / "scripts_root" / "site_packages" / "0" / "1.py")
+    assert existing_plan.status == "active"
+    assert existing_plan.next_run_at.replace(tzinfo=None) == old_next_run_at.replace(tzinfo=None)
+    assert plans_script.status == ScriptStatus.ACTIVE
+    assert plans_script.is_active is True
 
 
 def test_approve_candidate_rejects_historical_record_coverage_loss(db, tmp_path, monkeypatch) -> None:
@@ -1635,7 +1714,16 @@ def test_human_finalize_requires_llm_review(db, tmp_path) -> None:
 
 
 def test_human_instruction_freezes_package_and_records_review_history(db, tmp_path) -> None:
+    from webarchiver.application.crawl_plans import register_plan
+
     package, _script, _router_path, _crawler_path = _create_site_ai_package(db, tmp_path)
+    plan = register_plan(
+        db,
+        route_script_id=package.script_id,
+        entrypoint="plans.py:incremental",
+        interval_seconds=86400,
+        now=datetime.now(UTC),
+    )
     db.add(
         SiteAiRecordView(
             apex_domain_id=package.apex_domain_id,
@@ -1661,6 +1749,7 @@ def test_human_instruction_freezes_package_and_records_review_history(db, tmp_pa
     assert package.failure_summary_json["instruction"] == "Do not save recommendations"
     assert "human_instruction" in history
     assert db.query(SiteAiRecordView).filter(SiteAiRecordView.is_deleted.is_(False)).count() == 0
+    assert plan.status == "paused"
 
 
 def test_rewrite_frozen_package_materializes_new_staging_candidate(db, tmp_path, monkeypatch) -> None:
@@ -1707,6 +1796,7 @@ def test_rewrite_frozen_package_materializes_new_staging_candidate(db, tmp_path,
 
 
 def test_degraded_plans_feed_the_rewrite_repair_context(db, tmp_path) -> None:
+    from webarchiver.application.crawl_plans import pause_plans
     from webarchiver.site_ai.generation_payloads import rewrite_context as build_rewrite_context
     from webarchiver.site_ai.generation_workflow import _degraded_plans
 
@@ -1733,6 +1823,8 @@ def test_degraded_plans_feed_the_rewrite_repair_context(db, tmp_path) -> None:
         )
     )
     db.commit()
+
+    assert pause_plans(db, route_script_id=script.id) == 1
 
     degraded = _degraded_plans(db, package)
     context = build_rewrite_context(package, instruction="fix pagination assert", degraded_plans=degraded)
