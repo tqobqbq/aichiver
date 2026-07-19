@@ -40,8 +40,15 @@ from webarchiver.site_ai.agent_supervisor import AgentTurnResult
 
 
 class CodexAgentTurnError(RuntimeError):
-    def __init__(self, message: str, *, metrics: dict[str, object] | None = None) -> None:
+    def __init__(
+        self,
+        message: str,
+        *,
+        metrics: dict[str, object] | None = None,
+        timed_out: bool = False,
+    ) -> None:
         self.metrics = dict(metrics or {})
+        self.timed_out = bool(timed_out)
         super().__init__(message)
 
 
@@ -54,8 +61,10 @@ SITE_AI_CODEX_ALLOWED_MODELS = (
 )
 SITE_AI_CODEX_MODEL_ENV = "WEBARCHIVER_SITE_AI_CODEX_MODEL"
 SITE_AI_CODEX_FALLBACK_MODE = "explicit_new_run_only"
-SITE_AI_CODEX_REASONING_EFFORT = "high"
+SITE_AI_CODEX_REASONING_EFFORT = "xhigh"
 SITE_AI_CODEX_TIMEOUT_SECONDS = 900.0
+SITE_AI_CODEX_SELECT_TIMEOUT_SECONDS = 180.0
+SITE_AI_CODEX_SELECT_TIMEOUT_ENV = "WEBARCHIVER_SITE_AI_SELECT_TIMEOUT_SECONDS"
 SITE_AI_CODEX_UNIFIED_EXEC = True
 
 
@@ -157,22 +166,25 @@ def codex_agent_turn(
             )
         except subprocess.TimeoutExpired as exc:
             attempts.append(_timeout_attempt_metrics(kind, exc, started))
+            timeout_metrics = _codex_turn_metrics(
+                model_audit=model_audit,
+                prompt=prompt,
+                output_schema=output_schema,
+                final="",
+                effective_model=effective_model,
+                effective_profile=effective_profile,
+                overrides=overrides,
+                effective_mcp_env=effective_mcp_env,
+                sandbox=sandbox,
+                strict_config_ignored_fields=strict_config_ignored_fields,
+                effective_timeout=effective_timeout,
+                attempts=attempts,
+            )
+            timeout_metrics["timed_out"] = True
             raise CodexAgentTurnError(
                 f"codex agent turn timed out after {effective_timeout:g}s",
-                metrics=_codex_turn_metrics(
-                    model_audit=model_audit,
-                    prompt=prompt,
-                    output_schema=output_schema,
-                    final="",
-                    effective_model=effective_model,
-                    effective_profile=effective_profile,
-                    overrides=overrides,
-                    effective_mcp_env=effective_mcp_env,
-                    sandbox=sandbox,
-                    strict_config_ignored_fields=strict_config_ignored_fields,
-                    effective_timeout=effective_timeout,
-                    attempts=attempts,
-                ),
+                metrics=timeout_metrics,
+                timed_out=True,
             ) from exc
         attempts.append(_attempt_metrics(kind, proc, started))
         return proc
@@ -352,7 +364,7 @@ def _codex_turn_metrics(
             if final_bytes
             else {}
         ),
-        "config_fingerprint_sha256": _config_fingerprint(
+        "launch_config_fingerprint_sha256": _config_fingerprint(
             model=effective_model,
             reasoning_effort=SITE_AI_CODEX_REASONING_EFFORT,
             profile=effective_profile,
@@ -362,9 +374,12 @@ def _codex_turn_metrics(
         ),
         "strict_config_requested": True,
         "strict_config_effective": not strict_config_ignored_fields,
+        "strict_config_compatibility_reason": (
+            "unknown_local_config_field" if strict_config_ignored_fields else None
+        ),
+        "ignored_local_config_field_count": len(strict_config_ignored_fields),
         "unified_exec_enabled": SITE_AI_CODEX_UNIFIED_EXEC,
         "mcp_tool_transport": "unified_exec",
-        "ignored_local_config_fields": strict_config_ignored_fields,
         "timeout_seconds": effective_timeout,
         **aggregate,
         "attempts": attempts,

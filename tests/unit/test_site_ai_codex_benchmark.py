@@ -119,6 +119,11 @@ def test_preflight_records_model_fallback_and_prompt_disclosure_versions(tmp_pat
     monkeypatch.setattr(benchmark, "_command_version", lambda _argv: "codex-test")
     monkeypatch.setattr(benchmark, "_codex_config_fingerprint", lambda: {"sha256": "config"})
     monkeypatch.setattr(benchmark, "_git_fingerprint", lambda _root: {"commit": "test"})
+    monkeypatch.setattr(
+        benchmark,
+        "probe_mcp_stdio",
+        lambda **_kwargs: {"profile": "test", "status": "ok", "phases": []},
+    )
 
     result = benchmark.build_evaluation_preflight(
         paths,
@@ -127,7 +132,7 @@ def test_preflight_records_model_fallback_and_prompt_disclosure_versions(tmp_pat
 
     assert result["status"] == "ready"
     assert result["model"]["model"] == "gpt-5.6-terra"
-    assert result["model"]["reasoning_effort"] == "high"
+    assert result["model"]["reasoning_effort"] == "xhigh"
     assert result["checks"]["unified_exec_enabled"] is True
     assert result["model"]["unified_exec_enabled"] is True
     assert result["model"]["mcp_tool_transport"] == "unified_exec"
@@ -464,7 +469,7 @@ def test_strict_gold_field_gate_separates_structural_success_from_field_quality(
 def test_baseline_comparison_reports_numeric_deltas(tmp_path: Path) -> None:
     baseline = {
         "run": {
-            "agent_generation": {"agent": {"elapsed_seconds": 10.0, "tool_call_count": 4, "usage": {"total_tokens": 100}, "validation_revisions": 1, "repair_protocol_retry_count": 0, "write_restart_count": 0}},
+            "agent_generation": {"agent": {"elapsed_seconds": 10.0, "tool_call_count": 4, "usage": {"total_tokens": 100}, "validation_revisions": 1, "repair_protocol_retry_count": 0, "repair_scope_retry_count": 1, "repair_scope_failure_count": 1, "write_restart_count": 0}},
             "deterministic_evaluation": {
                 "visible": {"assert_ok_rate": 1.0, "round_trip_ok_rate": 1.0},
                 "holdout": {"assert_ok_rate": 0.5, "round_trip_ok_rate": 0.5},
@@ -481,7 +486,7 @@ def test_baseline_comparison_reports_numeric_deltas(tmp_path: Path) -> None:
     }
     current = {
         "run": {
-            "agent_generation": {"agent": {"elapsed_seconds": 8.0, "tool_call_count": 3, "usage": {"total_tokens": 80}, "validation_revisions": 0, "repair_protocol_retry_count": 1, "write_restart_count": 1}},
+            "agent_generation": {"agent": {"elapsed_seconds": 8.0, "tool_call_count": 3, "usage": {"total_tokens": 80}, "validation_revisions": 0, "repair_protocol_retry_count": 1, "repair_scope_retry_count": 3, "repair_scope_failure_count": 1, "write_restart_count": 1}},
             "deterministic_evaluation": {
                 "visible": {"assert_ok_rate": 1.0, "round_trip_ok_rate": 1.0},
                 "holdout": {"assert_ok_rate": 1.0, "round_trip_ok_rate": 1.0},
@@ -507,6 +512,12 @@ def test_baseline_comparison_reports_numeric_deltas(tmp_path: Path) -> None:
     assert comparison["metrics"]["holdout_field_cross_field_duplicate_value_rate"]["delta"] == 0.15
     assert comparison["metrics"]["holdout_field_overcapture_candidate_count"]["delta"] == -2
     assert comparison["metrics"]["repair_protocol_retry_count"]["delta"] == 1
+    assert comparison["metrics"]["repair_scope_retry_count"] == {
+        "baseline": 1,
+        "current": 3,
+        "delta": 2,
+    }
+    assert comparison["metrics"]["repair_scope_failure_count"]["delta"] == 0
     assert comparison["metrics"]["write_restart_count"]["delta"] == 1
     assert "visible_field_micro_f1" in comparison["metrics"]
     assert "uncached_input_tokens" in comparison["metrics"]
@@ -668,6 +679,12 @@ def test_write_bootstrap_and_workflow_metrics_separate_supervisor_from_llm(
     assert bootstrap["leases"][0]["evidence_bytes"] == 4096
     assert workflow == {
         "profile": "webarchiver-site-ai-generation-workflow-v1",
+        "validation_revisions": 0,
+        "validation_failure_count": 0,
+        "repair_stall_retry_count": 0,
+        "repair_stall_failure_count": 0,
+        "repair_scope_retry_count": 0,
+        "repair_scope_failure_count": 0,
         "supervisor_induction_attempt_count": 1,
         "llm_induction_attempt_count": 0,
         "llm_reinduction_attempt_free": True,
@@ -685,6 +702,9 @@ def test_write_bootstrap_and_workflow_metrics_separate_supervisor_from_llm(
     )
     assert failed_workflow["llm_induction_attempt_count"] == 1
     assert failed_workflow["llm_reinduction_attempt_free"] is False
+    empty_workflow = benchmark.summarize_generation_workflow(None, None)
+    assert empty_workflow["validation_revisions"] == 0
+    assert empty_workflow["validation_failure_count"] == 0
 
 
 def test_failed_real_evaluation_keeps_agent_and_bootstrap_metrics(tmp_path: Path) -> None:
@@ -712,6 +732,12 @@ def test_failed_real_evaluation_keeps_agent_and_bootstrap_metrics(tmp_path: Path
         "error_kind": "AgentGenerationError",
         "message": "invalid envelope",
         "transport_metrics": {
+            "validation_revisions": 2,
+            "repair_stall_retry_count": 1,
+            "repair_stall_failure_count": 1,
+            "repair_scope_retry_count": 2,
+            "repair_scope_failure_count": 1,
+            "usage": {"total_tokens": 120},
             "tool_name_counts": {"validate_codec": 1},
         },
     }
@@ -723,6 +749,15 @@ def test_failed_real_evaluation_keeps_agent_and_bootstrap_metrics(tmp_path: Path
 
     assert payload["status"] == "failed"
     assert payload["model_invoked"] is True
+    assert payload["agent_generation"]["status"] == "failed"
+    assert payload["agent_generation"]["agent"]["usage"]["total_tokens"] == 120
+    assert payload["workflow_metrics"]["validation_revisions"] == 2
+    assert payload["workflow_metrics"]["repair_stall_retry_count"] == 1
+    assert payload["workflow_metrics"]["repair_stall_failure_count"] == 1
+    assert payload["agent_generation"]["agent"]["repair_scope_retry_count"] == 2
+    assert payload["agent_generation"]["agent"]["repair_scope_failure_count"] == 1
+    assert payload["workflow_metrics"]["repair_scope_retry_count"] == 2
+    assert payload["workflow_metrics"]["repair_scope_failure_count"] == 1
     assert payload["workflow_metrics"]["supervisor_induction_attempt_count"] == 1
     assert payload["workflow_metrics"]["llm_induction_attempt_count"] == 0
     assert payload["agent_run"]["write_bootstrap"]["status_counts"] == {"induced": 1}
@@ -756,3 +791,160 @@ def test_write_bootstrap_completion_uses_last_lifecycle_status(tmp_path: Path) -
     assert summary["completed_lease_count"] == 0
     assert summary["exactly_one_induction_per_completed_lease"] is False
     assert summary["leases"][0]["last_status"] == "failed"
+
+
+def test_agent_run_summarizes_author_prompt_and_validation_attempts(
+    tmp_path: Path,
+) -> None:
+    run_dir = tmp_path / "run"
+    audit_dir = run_dir / "audit"
+    output_dir = run_dir / "output"
+    audit_dir.mkdir(parents=True)
+    output_dir.mkdir()
+    (audit_dir / "supervisor_events.jsonl").write_text(
+        json.dumps(
+            {
+                "event": "author_prompt",
+                "status": "ok",
+                "profile": "author-v1",
+                "prompt_bytes": 900,
+                "amplification_ratio": 0.9,
+                "repetition_ratio": 0.01,
+                "target_count": 5,
+                "prompt_sha256": "a" * 64,
+                "brief_sha256": "b" * 64,
+                "max_prompt_bytes": 1200,
+                "max_amplification_ratio": 1.08,
+                "max_repetition_ratio": 0.12,
+            }
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    for attempt, target_count in ((2, 1), (1, 3)):
+        (output_dir / f"validation-attempt-{attempt}.json").write_text(
+            json.dumps(
+                {
+                    "profile": "validation-v1",
+                    "attempt": attempt,
+                    "maximum_attempts": 3,
+                    "error_kind": "DraftValidationError",
+                    "issues": ["one", "two"],
+                    "report": {
+                        "repair_targets": [{}] * target_count,
+                        "repair_targets_total": target_count,
+                        "repair_targets_omitted": 0,
+                    },
+                }
+            ),
+            encoding="utf-8",
+        )
+
+    summary = benchmark.summarize_agent_run(run_dir)
+
+    assert summary["author_prompt"]["event_count"] == 1
+    assert summary["author_prompt"]["status_counts"] == {"ok": 1}
+    assert summary["author_prompt"]["max_observed_prompt_bytes"] == 900
+    validation = summary["validation_attempts"]
+    assert validation["artifact_count"] == 2
+    assert validation["valid_artifact_count"] == 2
+    assert validation["failure_count"] == 2
+    assert validation["issue_count"] == 4
+    assert validation["repair_target_count"] == 4
+    assert [row["attempt"] for row in validation["attempts"]] == [1, 2]
+
+    workflow = benchmark.summarize_generation_workflow(
+        {
+            "agent": {
+                "validation_revisions": 2,
+                "repair_stall_retry_count": 1,
+                "repair_stall_failure_count": 0,
+                "repair_scope_retry_count": 3,
+                "repair_scope_failure_count": 1,
+            }
+        },
+        summary,
+    )
+    assert workflow["validation_revisions"] == 2
+    assert workflow["validation_failure_count"] == 2
+    assert workflow["repair_stall_retry_count"] == 1
+    assert workflow["repair_stall_failure_count"] == 0
+    assert workflow["repair_scope_retry_count"] == 3
+    assert workflow["repair_scope_failure_count"] == 1
+
+
+def test_comparison_reads_transport_metrics_from_legacy_failed_reports(
+    tmp_path: Path,
+) -> None:
+    baseline = {
+        "run": {
+            "agent_generation": None,
+            "agent_error": {
+                "transport_metrics": {
+                    "validation_revisions": 4,
+                    "repair_stall_retry_count": 0,
+                    "repair_scope_retry_count": 4,
+                    "repair_scope_failure_count": 2,
+                    "usage": {"total_tokens": 100},
+                }
+            },
+            "agent_run": {
+                "audit": {"event_name_counts": {"validation_attempt": 5}}
+            },
+        }
+    }
+    current = {
+        "run": {
+            "agent_generation": {
+                "agent": {
+                    "validation_revisions": 2,
+                    "repair_stall_retry_count": 1,
+                    "repair_scope_retry_count": 1,
+                    "repair_scope_failure_count": 1,
+                    "usage": {"total_tokens": 80},
+                }
+            },
+            "workflow_metrics": {"validation_failure_count": 2},
+        }
+    }
+    path = tmp_path / "baseline.json"
+    path.write_text(json.dumps(baseline), encoding="utf-8")
+
+    comparison = benchmark.compare_with_baseline(current, path)
+
+    assert comparison["metrics"]["validation_revisions"] == {
+        "baseline": 4,
+        "current": 2,
+        "delta": -2,
+    }
+    assert comparison["metrics"]["repair_stall_retry_count"]["delta"] == 1
+    assert comparison["metrics"]["repair_scope_retry_count"] == {
+        "baseline": 4,
+        "current": 1,
+        "delta": -3,
+    }
+    assert comparison["metrics"]["repair_scope_failure_count"]["delta"] == -1
+    assert comparison["metrics"]["total_tokens"]["delta"] == -20
+    assert comparison["metrics"]["validation_failure_count"]["delta"] == -3
+
+
+def test_comparison_keeps_new_scope_metrics_null_when_legacy_reports_omit_them(
+    tmp_path: Path,
+) -> None:
+    baseline = {"run": {"agent_generation": {"agent": {}}}}
+    current = {"run": {"agent_generation": {"agent": {}}}}
+    path = tmp_path / "baseline.json"
+    path.write_text(json.dumps(baseline), encoding="utf-8")
+
+    comparison = benchmark.compare_with_baseline(current, path)
+
+    assert comparison["metrics"]["repair_scope_retry_count"] == {
+        "baseline": None,
+        "current": None,
+        "delta": None,
+    }
+    assert comparison["metrics"]["repair_scope_failure_count"] == {
+        "baseline": None,
+        "current": None,
+        "delta": None,
+    }

@@ -6,7 +6,10 @@ from typing import Any, Callable
 from sqlalchemy.orm import Session
 
 from webarchiver.site_ai.generation_guide import read_generation_guide
-from webarchiver.site_ai.tool_catalog import site_ai_tool_definitions
+from webarchiver.site_ai.tool_catalog import (
+    AUTHOR_DIRECT_TOOL_NAMES,
+    site_ai_tool_definitions,
+)
 from webarchiver.site_ai.tool_codec import (
     _apex_html_samples,
     _assert_codec,
@@ -17,6 +20,7 @@ from webarchiver.site_ai.tool_codec import (
     _scan_codec_relations,
     _validate_codec,
 )
+from webarchiver.site_ai.tool_live_fetch import fetch_live_url
 from webarchiver.site_ai.tool_queries_apex import (
     _count_apex_evidence,
     _fetch_capture_summary,
@@ -24,6 +28,7 @@ from webarchiver.site_ai.tool_queries_apex import (
     _query_artifacts,
     _query_captures,
     _read_notes,
+    _update_notes,
 )
 from webarchiver.site_ai.tool_queries_sql import (
     _fetch_artifact_content,
@@ -45,20 +50,15 @@ SELECT_PHASE_TOOL_NAMES = frozenset({
     "fetch_artifact_content",
     "fetch_capture_summary",
     "read_notes",
+    "update_notes",
+    "fetch_live_url",
 })
 SELECT_PHASE_GUIDE_TOPICS = frozenset({"mission", "evidence"})
-AUTHOR_PHASE_GUIDE_TOPICS = frozenset({
-    "plans",
-    "finish",
-    "supervisor_write",
-})
+AUTHOR_PHASE_GUIDE_TOPICS = frozenset()
 REPAIR_PHASE_TOOL_NAMES = frozenset()
 REPAIR_PHASE_GUIDE_TOPICS = frozenset()
 _SITE_AI_TOOL_NAMES = frozenset(str(item["name"]) for item in site_ai_tool_definitions())
-AUTHOR_PHASE_TOOL_NAMES = _SITE_AI_TOOL_NAMES - frozenset({
-    "induce_page_codec",
-    "merge_page_codecs",
-})
+AUTHOR_PHASE_TOOL_NAMES = frozenset(AUTHOR_DIRECT_TOOL_NAMES)
 SITE_AI_TOOL_PHASES = frozenset({"select", "write", "author", "repair"})
 
 
@@ -189,6 +189,10 @@ def build_site_ai_tool_executor(context: SiteAiToolContext | None) -> ToolExecut
                 return _fetch_capture_summary(context, arguments)
             if name == "read_notes":
                 return _read_notes(context)
+            if name == "update_notes":
+                return _update_notes(context, arguments)
+            if name == "fetch_live_url":
+                return fetch_live_url(context, arguments)
             if name == "induce_page_codec":
                 return _induce_page_codec(context, arguments)
             if name == "assert_codec":

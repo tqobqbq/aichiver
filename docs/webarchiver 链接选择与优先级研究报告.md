@@ -38,7 +38,7 @@ flowchart LR
 
 ## 项目现状与问题建模
 
-从源码看，当前仓库对“链接选择”和“抓取优先级”其实已经做了相当清晰的分层。`LinkFeatures` 里已经有 `same_domain`、`likely_content_path`、`looks_like_trap`、`anchor_text`、`surrounding_text`、`target_url_text`、`dom_region`、`source_page_score`；`score_candidate()` 先把这些特征送进 topic rule scorer，拿到 `relevance_score`、`uncertainty_score`、`discovery_score` 和 `cost_penalty`，形成 `rule_score`；随后 `pipeline.py` 再调用 `predict_expected_reward(feature_vector)`，把 `ml_score * 20` 加回规则分，形成最终 `priority_score`。这说明项目目前不是“纯规则”或“纯模型”，而是一个**规则相关性 + 结构型在线价值模型**的组合。
+从源码看，当前仓库对“链接选择”和“抓取优先级”其实已经做了相当清晰的分层。`LinkFeatures` 里已经有 `same_domain`、`likely_content_path`、`looks_like_trap`、`anchor_text`、`surrounding_text`、`target_url_text`、`dom_region`、`source_page_score`；`score_candidate()` 先把这些特征送进 topic rule scorer，拿到 `relevance_score`、`uncertainty_score`、`discovery_score` 和 `cost_penalty`，形成 `rule_score`；随后 `pipeline.py` 再调用 `predict_expected_reward(feature_vector)`，通过以 0.5 为中性点的 ML 融合函数调整规则分，形成最终 `priority_score`。这说明项目目前不是“纯规则”或“纯模型”，而是一个**规则相关性 + 结构型在线价值模型**的组合。
 
 更具体地说，当前相关性打分几乎完全依赖**词项命中**。`topic_link_scorer.py` 会把 `canonical_name / aliases / transliterations / approved_terms` 作为 topic terms，命中锚文本、周围文本、URL token 就加分；命中 `negative_terms` 就扣分；`main` DOM 区域加分，`footer` 和 boilerplate 区域减分；来源页的 `source_page_score` 会转成 capped bonus。默认权重也都写死在 `topic_scorer_versions.py`：如 `anchor_match=40`、`surrounding_text_match=25`、`url_token_match=20`、`negative_term_penalty=-35`、`strong=70/weak=35/irrelevant=20`。
 

@@ -61,12 +61,12 @@ _PARAMS = TermMiningParameters(min_positive_doc_freq=3, min_hosts=2, top_k=10)
 def test_mining_job_buckets_by_topic_score_and_upserts_pending_candidates(db) -> None:
     texts: dict[int, str] = {}
     for i in range(6):
-        _seed_url(db, host=f"h{i % 3}.example.com", path=f"/p{i}", topic_score=90, capture_id=100 + i)
+        _seed_url(db, host=f"h{i % 3}.example.com", path=f"/p{i}", topic_score=5, capture_id=100 + i)
         # "marimite" is already an alias in the active topic profile -> must be skipped;
         # "rosarium" is genuinely new vocabulary -> must be proposed
-        texts[100 + i] = "marimite rosarium sequel announcement"
+        texts[100 + i] = "marimite 玛莉亚的凝望 圣母在上 rosarium sequel announcement"
     for i in range(6):
-        _seed_url(db, host=f"n{i}.example.net", path=f"/b{i}", topic_score=5, capture_id=200 + i)
+        _seed_url(db, host=f"n{i}.example.net", path=f"/b{i}", topic_score=90, capture_id=200 + i)
         texts[200 + i] = "checkout cart shipping payment"
 
     evidence = mine_topic_terms_from_content(db, parameters=_PARAMS, text_loader=_loader(texts))
@@ -91,7 +91,7 @@ def test_mining_job_skips_terms_already_known_to_review_or_profile(db) -> None:
     texts: dict[int, str] = {}
     for i in range(4):
         _seed_url(db, host=f"h{i % 2}.example.com", path=f"/p{i}", topic_score=90, capture_id=300 + i)
-        texts[300 + i] = "rosarium story"
+        texts[300 + i] = "marimite 玛莉亚的凝望 圣母在上 rosarium story"
     for i in range(4):
         _seed_url(db, host=f"n{i}.example.net", path=f"/b{i}", topic_score=5, capture_id=400 + i)
         texts[400 + i] = "unrelated noise words"

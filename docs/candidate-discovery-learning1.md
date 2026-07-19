@@ -30,7 +30,7 @@ source page captured (仅 HTML 响应)
 
 ## 组件
 
-- `config/url-filter-policy.json`：hard-filter、准入带与 fast-feedback 参数（url-filter-policy-v2）。
+- `config/url-filter-policy.json`：hard-filter、准入带、ML 融合 scale 与 fast-feedback 参数（url-filter-policy-v3）。
 - `candidate_discovery/hard_filters.py`：normalize、tracking/session 参数剔除、安全硬门与软惩罚、`is_asset_url` 后缀启发。
 - `candidate_discovery/frontier_gate.py`：domain status（banned/paused）admission。
 - `candidate_discovery/rule_scorer.py`：主题相关分 + 发现分 − 惩罚，`clamp_score` 收敛到 0-100。

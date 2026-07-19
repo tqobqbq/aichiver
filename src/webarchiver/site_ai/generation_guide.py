@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-GENERATION_GUIDE_VERSION = "site-ai-generation-guide-v22"
+GENERATION_GUIDE_VERSION = "site-ai-generation-guide-v25"
 
 _GUIDES: dict[str, str] = {
     "mission": (
@@ -37,9 +37,11 @@ _GUIDES: dict[str, str] = {
         "without inlining the codec. The direct tool never overwrites an existing file. "
         "Use the returned codec_path directly for profile/relation/validate. "
         "Before accepting provisional fields, run a compact hole profile; if it reports markup_values, rerun with "
-        "fields:[...] for focused context. Repeated HTML tags/literals inside a rich hole prove the template is not maximal: return "
+        "fields:[...] for focused context. Repeated actual-DOM tags/literals inside a rich hole prove the template is not maximal: return "
         "shared markup to the skeleton, model independently identifiable presence/absence structure with opt, name useful "
         "leaf text/attributes from nearby labels/attributes, and leave only indivisible structural remainder in a rich var. "
+        "A profile excluded as raw_text_value or embedded_data_value is data inside script/style/raw-text or a structured "
+        "carrier, not DOM: keep it variable and never lift tag-like substrings from it. "
         "Every generic rich field must resolve before finish: lift shared/separable literal/opt structure and name leaves, "
         "or, when focused evidence proves it indivisible, keep one rich boundary but semantically rename it from adjacent "
         "label context. Complete review with no useful region_* field and no repeated shared markup trapped in a hole. Text, field, "
@@ -54,8 +56,13 @@ _GUIDES: dict[str, str] = {
         "Never fetch raw HTML when induction/profile suffices. Only if profile_codec_holes(fields:[one exact named "
         "field]) remains insufficient may you fetch one smallest relevant artifact once; never bulk-fetch or repeat "
         "captures. Return immediately to the named field. "
-        "A profile row with must_lift_shared_markup=true is mandatory structural work: restore its common tags/literals "
-        "to the skeleton and keep only changing leaves as vars; semantic renaming alone is not resolution. "
+        "A profile row with must_lift_shared_markup=true is mandatory structural work: common_shape is a bounded, "
+        "continuous, balanced DOM block shared across every profiled value at aligned prefix or suffix positions; "
+        "it is not an unordered tag set or arbitrary LCS. Preserve its order and honor common_shape_total/"
+        "common_shape_truncated rather than treating a truncated prefix as complete. Preserve the target codec_span "
+        "as the edit boundary: replace the existing marker in place, never append a duplicate marker, comment, or alias. "
+        "Use the supplied markup samples to restore only structure actually shared at the same positions, and keep changing "
+        "leaves/gaps as vars; common_tags alone never proves adjacency or nesting, and semantic renaming alone is not resolution. "
         "Mark volatile only for full-sample evidence of a nonce/CSRF-like non-data value; URLs, body text, and business "
         "fields are never volatile. Use opaque only for an explicitly irrelevant, bounded subtree; never use it to hide "
         "markup, maximality work, or drift. Every visible capture must finish with validate status ok, all checks true, "
@@ -97,21 +104,24 @@ _GUIDES["write"] = (
 )
 
 _GUIDES["supervisor_write"] = (
-    "The supervisor already ran inspect evidence, induced exactly one unified codec, profiled holes, scanned relations, "
-    "and batch-validated every visible capture. Do not re-induce, merge, replace, or weaken that codec. Preserve it "
-    "byte-for-byte when the appended profile has no mandatory target. If must_lift_shared_markup=true, restore its common "
-    "tags/literals to codec structure and keep only changing leaves as vars; renaming is not a fix. Field-name, text, and "
-    "attribute-value differences are vars, never arms. Only repeated incompatible DOM structures may be oneof arms; "
-    "singletons are opt or indivisible var. The supervisor owns final "
-    "fixed-point, governance, assert, and byte-exact round-trip validation. Treat every supplied semantic field and "
-    "equal-pair target as mandatory: choose structure versus one rich var only from DOM evidence, and keep the earlier "
-    "equal field stored while deriving the later one. With zero markup, semantic, and equal-pair targets, the "
-    "shortest correct path is one file patch for the numbered crawler/router, one validate_codec call, then finish; "
-    "do not inspect files, run shell commands, or call other authoring tools. The router must still match only the "
-    "evidence-backed URL shape, never every URL on the apex, and must ignore query/fragment when matching that shape. "
-    + _GUIDES["package"]
-    + " "
-    + _GUIDES["finish"]
+    "The AUTHOR BRIEF is the complete evidence set. Do not query, fetch, profile, scan, re-induce, merge, read another "
+    "guide, run shell commands, or inspect the repository. Preserve its codec byte-for-byte when target_count is zero; "
+    "otherwise edit only listed targets. For markup targets, replace the existing marker at its supplied codec_span "
+    "with the shown shared structure and retain only changing leaves as vars; never append a second marker/comment. "
+    "For semantic targets, rename the existing marker in place using the supplied literal context without changing "
+    "structure; never leave the old field or add an alias. For each equality target, keep the earlier codec occurrence stored and "
+    "identity-derive the later. Use apply_patch once for the required files. Author N.py beside N.codec.html with this "
+    "exact scaffold (rename Crawler only): from pathlib import Path as _Path; from "
+    "scripts.system.site_script_base import SiteScript; class Crawler(SiteScript): "
+    "package_dir=str(_Path(__file__).resolve().parent); script_provenance_path=str(_Path(__file__).resolve()); "
+    "codec_records=True; _SCRIPT=Crawler(); simulate_schema=_SCRIPT.simulate_schema; "
+    "apply_schema=_SCRIPT.apply_schema; receive_url=_SCRIPT.receive_url; capture_url=_SCRIPT.capture_url; "
+    "analyze_html=_SCRIPT.analyze_html; render_url=_SCRIPT.render_url; render_capture=_SCRIPT.render_capture. "
+    "In router.py, route_url must parse scheme/hostname/path, accept only the evidence-backed host and stable path shape, "
+    "return package-relative 'N.py', and return '' for unrelated paths or static assets; query and fragment do not change "
+    "the route. Do not add plans unless explicit active-entry evidence is present. After the patch, finish immediately; "
+    "AUTHOR has no MCP tools. The supervisor independently runs fixed-point, governance, extraction, and byte-exact "
+    "round-trip validation and will provide a fresh bounded repair handoff if needed."
 )
 
 

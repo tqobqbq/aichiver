@@ -46,7 +46,7 @@ class Settings(BaseSettings):
 
     default_workspace_name: str = "default"
     max_link_candidates_per_page: int = 500
-    frontier_model_path: str = "data/frontier-model.waft"
+    frontier_model_path: str = "data/frontier-model-v2.waft"
     frontier_model_save_every_updates: int = Field(default=200, gt=0)
     crawl_workers: int = Field(default=4, gt=0)
     # Process-local fixed-window cost admission, encoded as JSON in environment

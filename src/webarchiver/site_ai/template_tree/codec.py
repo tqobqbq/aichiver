@@ -15,6 +15,8 @@ from __future__ import annotations
 
 import json
 import re
+from bisect import bisect_right
+from dataclasses import dataclass
 
 from webarchiver.site_ai.template_tree import embedded
 from webarchiver.site_ai.template_tree.lex import tokenize
@@ -24,6 +26,41 @@ _CONFIG_OPEN = '<script type="application/webarchiver+codec">'
 _CONFIG_RE = re.compile(re.escape(_CONFIG_OPEN) + r"\n(.*?)\n</script>\n", re.S)
 _SAFE_FIELD = re.compile(r"[A-Za-z0-9_.\-]+\Z")   # hole field = a frozen record key; must be marker-safe
 _JSON_ATTR = re.compile(r"\s+data-wa--json(?:\s*=\s*(?:\"[^\"]*\"|'[^']*'|[^\s\"'=<>`]+))?")
+
+
+@dataclass(frozen=True, slots=True)
+class CodecLiteralSegment:
+    path: str
+    text: str
+    raw_start: int
+    raw_end: int
+    char_ranges: tuple[tuple[int, int], ...]
+
+
+@dataclass(frozen=True, slots=True)
+class CodecMarkerSegment:
+    path: str
+    kind: str
+    value: str
+    raw_start: int
+    raw_end: int
+
+
+@dataclass(frozen=True, slots=True)
+class _CodecContextRange:
+    component: str
+    start: int
+    end: int
+
+
+@dataclass(frozen=True, slots=True)
+class _CodecContextIndex:
+    boundaries: tuple[int, ...]
+    paths: tuple[str, ...]
+
+    def path_at(self, position: int) -> str:
+        index = bisect_right(self.boundaries, position) - 1
+        return self.paths[index] if index >= 0 else ""
 
 
 # --------------------------------------------------------------------------- #
@@ -557,43 +594,284 @@ def _decode_literal(text: str) -> str:
     return "".join(out)
 
 
-def _scan(body: str) -> list[tuple[str, str]]:
-    """Body → ('lit', text) | ('rich', field) | ('mark', inner) tokens."""
-    toks: list[tuple[str, str]] = []
+def _scan_with_offsets(
+    body: str,
+) -> list[tuple[str, str, int, int, tuple[tuple[int, int], ...]]]:
+    """Scan codec markers while retaining raw ranges for decoded literals."""
+    toks: list[tuple[str, str, int, int, tuple[tuple[int, int], ...]]] = []
     buf: list[str] = []
+    ranges: list[tuple[int, int]] = []
     i, n = 0, len(body)
 
     def flush() -> None:
         if buf:
-            toks.append(("lit", "".join(buf)))
+            toks.append(("lit", "".join(buf), ranges[0][0], ranges[-1][1], tuple(ranges)))
             buf.clear()
+            ranges.clear()
 
     while i < n:
         if body.startswith("\\\\", i):               # escaped backslash → literal backslash
             buf.append("\\")
+            ranges.append((i, i + 2))
             i += 2
         elif body.startswith("\\{{", i):             # escaped braces → literal {{
-            buf.append("{{")
+            buf.extend(("{", "{"))
+            ranges.extend(((i, i + 3), (i, i + 3)))
             i += 3
         elif body.startswith("{{{", i):
             j = body.find("}}}", i + 3)
             if j == -1:
                 raise ValueError(f"codec.html: unterminated {{{{{{ marker at offset {i}")
             flush()
-            toks.append(("rich", body[i + 3:j].strip()))
+            toks.append(("rich", body[i + 3:j].strip(), i, j + 3, ()))
             i = j + 3
         elif body.startswith("{{", i):
             j = body.find("}}", i + 2)
             if j == -1:
                 raise ValueError(f"codec.html: unterminated {{{{ marker at offset {i}")
             flush()
-            toks.append(("mark", body[i + 2:j].strip()))
+            toks.append(("mark", body[i + 2:j].strip(), i, j + 2, ()))
             i = j + 2
         else:
             buf.append(body[i])
+            ranges.append((i, i + 1))
             i += 1
     flush()
     return toks
+
+
+def _scan(body: str) -> list[tuple[str, str]]:
+    """Body → ('lit', text) | ('rich', field) | ('mark', inner) tokens."""
+    return [(kind, value) for kind, value, _start, _end, _ranges in _scan_with_offsets(body)]
+
+
+def _codec_source_context(
+    source: str,
+) -> tuple[
+    str,
+    int,
+    _CodecContextIndex,
+    tuple[tuple[int, int], ...],
+]:
+    config = _CONFIG_RE.search(source)
+    if config is None:
+        body_start = 0
+        owned_attr_prefixes = ()
+    else:
+        body_start = config.end()
+        raw_config = json.loads(config.group(1).replace("<\\/", "</"))
+        owned_attr_prefixes = _owned_attr_prefixes(raw_config)
+    body = source[body_start:]
+    scope_ranges, omitted = _codec_scope_ranges(body, owned_attr_prefixes)
+    block_ranges = _codec_block_ranges(body)
+    contexts = _codec_context_index((*scope_ranges, *block_ranges))
+    return body, body_start, contexts, tuple(sorted(omitted))
+
+
+def _codec_scope_ranges(
+    body: str,
+    owned_attr_prefixes: tuple[str, ...],
+) -> tuple[list[_CodecContextRange], list[tuple[int, int]]]:
+    ranges: list[_CodecContextRange] = []
+    omitted: list[tuple[int, int]] = []
+    stack: list[tuple[str, int, str, str | None]] = []
+    offset = 0
+    for token in tokenize(body):
+        start = offset
+        end = start + len(token.raw)
+        offset = end
+        if token.kind == "open":
+            stack.append(
+                (token.name, start, token.raw, _scope_key(token.raw, owned_attr_prefixes))
+            )
+            continue
+        if token.kind != "close":
+            continue
+        matched = next(
+            (
+                index
+                for index in range(len(stack) - 1, -1, -1)
+                if stack[index][0] == token.name
+            ),
+            None,
+        )
+        if matched is None:
+            continue
+        _name, open_start, open_raw, scope_key = stack[matched]
+        if scope_key is not None:
+            ranges.append(_CodecContextRange("scope", open_start, end))
+            omitted.extend(
+                (
+                    open_start + match.start(),
+                    open_start + match.end(),
+                )
+                for match in _DATA_WA_ATTR.finditer(open_raw)
+                if not _attr_is_owned(_matched_attr_name(match), owned_attr_prefixes)
+            )
+        del stack[matched:]
+    return ranges, omitted
+
+
+def _codec_block_ranges(body: str) -> list[_CodecContextRange]:
+    ranges: list[_CodecContextRange] = []
+    stack: list[tuple[str, str | None, int]] = []
+    for kind, value, start, end, _char_ranges in _scan_with_offsets(body):
+        if kind != "mark":
+            continue
+        opening = re.fullmatch(r"#(each|if|oneof)\s+(.+)", value)
+        internal_scope = re.fullmatch(r"#scope(?:\s+.+)?", value)
+        form = re.fullmatch(r"#form\s+.+", value)
+        if opening is not None:
+            stack.append((opening.group(1), opening.group(2).strip(), end))
+        elif internal_scope is not None:
+            stack.append(("scope", "scope", end))
+        elif form is not None:
+            stack.append(("form", None, end))
+        elif value == "#separator":
+            stack.append(("separator", "@separator", end))
+        elif value.startswith("/"):
+            expected = value[1:].strip()
+            matched = next(
+                (
+                    index
+                    for index in range(len(stack) - 1, -1, -1)
+                    if stack[index][0] == expected
+                ),
+                None,
+            )
+            if matched is None:
+                continue
+            for _block, component, content_start in stack[matched:]:
+                if component is not None:
+                    ranges.append(
+                        _CodecContextRange(component, content_start, start)
+                    )
+            del stack[matched:]
+    for _block, component, content_start in stack:
+        if component is not None:
+            ranges.append(_CodecContextRange(component, content_start, len(body)))
+    return ranges
+
+
+def _codec_context_index(
+    raw_ranges: tuple[_CodecContextRange, ...],
+) -> _CodecContextIndex:
+    ranges = tuple(
+        sorted(
+            raw_ranges,
+            key=lambda item: (item.start, -item.end, item.component),
+        )
+    )
+    starts: dict[int, list[tuple[int, str]]] = {}
+    ends: dict[int, list[int]] = {}
+    for rank, item in enumerate(ranges):
+        starts.setdefault(item.start, []).append((rank, item.component))
+        ends.setdefault(item.end, []).append(rank)
+    active: dict[int, str] = {}
+    boundaries: list[int] = []
+    paths: list[str] = []
+    for position in sorted(set(starts) | set(ends)):
+        for rank in ends.get(position, ()):
+            active.pop(rank, None)
+        for rank, component in starts.get(position, ()):
+            active[rank] = component
+        boundaries.append(position)
+        paths.append(".".join(active[rank] for rank in sorted(active)))
+    return _CodecContextIndex(tuple(boundaries), tuple(paths))
+
+
+def _codec_literal_chunks(
+    value: str,
+    char_ranges: tuple[tuple[int, int], ...],
+    *,
+    contexts: _CodecContextIndex,
+    omitted: tuple[tuple[int, int], ...],
+    omitted_ends: tuple[int, ...],
+) -> list[tuple[str, str, tuple[tuple[int, int], ...]]]:
+    chunks: list[tuple[str, str, tuple[tuple[int, int], ...]]] = []
+    chars: list[str] = []
+    ranges: list[tuple[int, int]] = []
+    active_path: str | None = None
+    first_raw_start = char_ranges[0][0]
+    omitted_index = bisect_right(omitted_ends, first_raw_start)
+    context_index = bisect_right(contexts.boundaries, first_raw_start)
+
+    def flush() -> None:
+        if chars:
+            chunks.append((active_path or "", "".join(chars), tuple(ranges)))
+            chars.clear()
+            ranges.clear()
+
+    for char, raw_range in zip(value, char_ranges, strict=True):
+        raw_start, raw_end = raw_range
+        while omitted_index < len(omitted) and omitted[omitted_index][1] <= raw_start:
+            omitted_index += 1
+        if (
+            omitted_index < len(omitted)
+            and omitted[omitted_index][0] < raw_end
+            and raw_start < omitted[omitted_index][1]
+        ):
+            continue
+        while (
+            context_index < len(contexts.boundaries)
+            and contexts.boundaries[context_index] <= raw_start
+        ):
+            context_index += 1
+        path = contexts.paths[context_index - 1] if context_index else ""
+        if active_path is not None and path != active_path:
+            flush()
+        active_path = path
+        chars.append(char)
+        ranges.append(raw_range)
+    flush()
+    return chunks
+
+
+def codec_literal_segments(source: str) -> tuple[CodecLiteralSegment, ...]:
+    """Decode renderable literals with exact source offsets and structural paths."""
+    body, body_start, contexts, omitted = _codec_source_context(source)
+    segments: list[CodecLiteralSegment] = []
+    omitted_ends = tuple(end for _start, end in omitted)
+    for kind, value, _start, _end, ranges in _scan_with_offsets(body):
+        if kind != "lit":
+            continue
+        for path, text, chunk_ranges in _codec_literal_chunks(
+            value,
+            ranges,
+            contexts=contexts,
+            omitted=omitted,
+            omitted_ends=omitted_ends,
+        ):
+            absolute_ranges = tuple(
+                (body_start + raw_start, body_start + raw_end)
+                for raw_start, raw_end in chunk_ranges
+            )
+            segments.append(
+                CodecLiteralSegment(
+                    path=path,
+                    text=text,
+                    raw_start=absolute_ranges[0][0],
+                    raw_end=absolute_ranges[-1][1],
+                    char_ranges=absolute_ranges,
+                )
+            )
+    return tuple(segments)
+
+
+def codec_marker_segments(source: str) -> tuple[CodecMarkerSegment, ...]:
+    """Return escape-aware codec markers with exact source offsets and paths."""
+    body, body_start, contexts, _omitted = _codec_source_context(source)
+    return tuple(
+        CodecMarkerSegment(
+            path=contexts.path_at(start),
+            kind=kind,
+            value=value,
+            raw_start=body_start + start,
+            raw_end=body_start + end,
+        )
+        for kind, value, start, end, _ranges in _scan_with_offsets(body)
+        if kind != "lit"
+    )
 
 
 def _build(

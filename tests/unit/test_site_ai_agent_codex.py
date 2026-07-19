@@ -261,7 +261,9 @@ def test_codex_agent_turn_uses_native_compat_for_unknown_local_config_only(monke
     assert "--strict-config" not in captured["argvs"][1]
     assert result.metrics["strict_config_requested"] is True
     assert result.metrics["strict_config_effective"] is False
-    assert result.metrics["ignored_local_config_fields"] == ["old_option"]
+    assert result.metrics["strict_config_compatibility_reason"] == "unknown_local_config_field"
+    assert result.metrics["ignored_local_config_field_count"] == 1
+    assert "ignored_local_config_fields" not in result.metrics
     assert result.metrics["attempts"][0]["event_count"] == 0
 
 
@@ -467,6 +469,8 @@ def test_codex_agent_turn_wraps_timeout_with_partial_telemetry(monkeypatch, tmp_
     assert metrics["model_invoked"] is True
     assert metrics["usage"]["total_tokens"] == 9
     assert metrics["attempts"][0]["timed_out"] is True
+    assert metrics["timed_out"] is True
+    assert raised.value.timed_out is True
     assert metrics["unified_exec_enabled"] is True
     assert len(metrics["output_schema_sha256"]) == 64
 
@@ -512,7 +516,7 @@ def test_codex_agent_turn_records_usage_without_tool_payloads(monkeypatch, tmp_p
     assert result.metrics["tool_call_count"] == 1
     assert result.metrics["tool_name_counts"] == {"induce_page_codec": 1}
     assert len(result.metrics["prompt_sha256"]) == 64
-    assert len(result.metrics["config_fingerprint_sha256"]) == 64
+    assert len(result.metrics["launch_config_fingerprint_sha256"]) == 64
     assert "model_response_count" not in result.metrics
     assert "secret" not in json.dumps(result.metrics)
 

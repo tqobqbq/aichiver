@@ -8,6 +8,7 @@ from webarchiver.db.models import CrawlerScript
 from webarchiver.site_ai.contracts import CrawlerArtifactManifest, SiteAiPackageManifest
 from webarchiver.site_ai.errors import SitePackageError
 from webarchiver.site_ai.package_lineage import artifact_stem, load_package_manifest
+from webarchiver.site_ai.round_trip_evidence import round_trip_difference
 from webarchiver.site_ai.template_tree.model import Template
 from webarchiver.site_ai.template_tree.plan import Plan
 
@@ -209,9 +210,17 @@ def _observe_codec_round_trip_sample(
         rendered = render(template, result.extracted)
         stage = "round_trip"
         equal = bool(residual_round_trip_equal(rendered, html, result.residual, result.masks))
-        return _round_trip_observation(
+        observation = _round_trip_observation(
             index, url, result.status, equal, drift, hint, capture_id=capture_id
-        ), None
+        )
+        if not equal:
+            observation["round_trip_difference"] = round_trip_difference(
+                rendered,
+                html,
+                result.residual,
+                result.masks,
+            )
+        return observation, None
     except Exception as exc:
         observation = _round_trip_observation(
             index, url, "error", None, drift, drift_hint(drift), capture_id=capture_id

@@ -1,17 +1,19 @@
 from __future__ import annotations
 
-import hashlib
-import json
+
+SIGNATURES_ENABLED = False
 
 
-def content_signature(result: dict | None) -> str | None:
-    if not isinstance(result, dict):
-        return None
-    content_hash = result.get("content_hash")
-    if isinstance(content_hash, str) and content_hash:
-        return content_hash
-    structured_fields = result.get("structured_fields")
-    if isinstance(structured_fields, dict):
-        canonical = json.dumps(structured_fields, sort_keys=True, ensure_ascii=False)
-        return hashlib.sha256(canonical.encode()).hexdigest()
+def content_signature(_result: dict | None) -> None:
+    """Reserved interface for a future content-deduplication phase."""
+
     return None
+
+
+def simhash_signature(_result: dict | None) -> None:
+    """Reserved interface for a future near-duplicate phase."""
+
+    return None
+
+
+__all__ = ["SIGNATURES_ENABLED", "content_signature", "simhash_signature"]

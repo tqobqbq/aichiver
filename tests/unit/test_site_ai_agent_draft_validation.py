@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import hashlib
 from pathlib import Path
 
 import pytest
@@ -116,6 +117,26 @@ def _install_historical_samples(
         "route_samples_to_codecs",
         lambda routed, **_kwargs: {"0.codec.html": routed},
     )
+
+
+def _historical_repair_targets(
+    failures: list[dict[str, object]],
+    source: str,
+) -> list[dict[str, object]]:
+    targets, page = agent_draft_validation._repair_targets(
+        historical_round_trip_failures={"0.codec.html": failures},
+        shared_markup_targets={},
+        shared_markup_evidence={},
+        exact_equal_relation_targets={},
+        semantic_review_targets={},
+        semantic_review_evidence={},
+        duplicate_stored_address_targets={},
+        duplicate_stored_address_counts={},
+        codec_sources={"0.codec.html": source},
+    )
+    assert page["returned"] == len(targets)
+    assert page["total"] == len(targets)
+    return targets
 
 
 def test_validate_agent_draft_accepts_complete_package_and_reports_hashes(
@@ -379,7 +400,7 @@ def test_validate_agent_draft_runs_historical_router_and_round_trip_gate(
     assert observed["round_trip"][1:] == (samples,)
 
 
-def test_noncanonical_codec_reports_exact_historical_anchor_repair_target(
+def test_noncanonical_codec_reports_causal_historical_slot_repair_target(
     monkeypatch,
     tmp_path,
 ) -> None:
@@ -419,22 +440,434 @@ def test_noncanonical_codec_reports_exact_historical_anchor_repair_target(
 
     assert "codec text fixed-point failed" in str(raised.value)
     target = raised.value.report["repair_targets"][0]
-    assert target == {
-        "codec": "0.codec.html",
-        "kind": "historical_drift",
-        "field": "*",
-        "drift_kind": "anchor",
-        "reason": "anchor_missing",
-        "expected": '</span>\\");',
-        "observed": '</span>");',
-        "samples": [
+    assert target["codec"] == "0.codec.html"
+    assert target["kind"] == "historical_drift"
+    assert target["field"] == "tail"
+    assert target["drift_kind"] == "slot"
+    assert target["reason"] == "slot_absent"
+    assert target["samples"] == [
+        {
+            "index": 0,
+            "capture_id": 17,
+            "url": "https://example.com/items/1",
+        }
+    ]
+    source = (root / "0.codec.html").read_text(encoding="utf-8")
+    assert target["codec_sha256"] == hashlib.sha256(source.encode()).hexdigest()
+    span = target["codec_span"]
+    assert span["field"] == "tail"
+    assert span["match_kind"] == "direct"
+    [match] = span["spans"]
+    raw_match = source[match["match_start"] : match["match_end"]]
+    assert "tail" in raw_match
+
+
+def test_long_historical_anchor_repair_target_has_verifiable_diff_metadata(
+    monkeypatch,
+    tmp_path,
+) -> None:
+    root = tmp_path / "draft"
+    artifacts = _write_valid_draft(root)
+    expected = "a" * 240 + "X" + "b" * 240
+    observed = "a" * 240 + "Y" + "b" * 240
+    samples = [
+        {
+            "capture_id": 23,
+            "url": "https://example.com/items/long",
+            "html": "<main><h1>Long</h1></main>",
+        }
+    ]
+    _install_historical_samples(monkeypatch, samples)
+    monkeypatch.setattr(
+        agent_draft_validation,
+        "observe_codec_round_trip_samples",
+        lambda *_args, **_kwargs: [
             {
                 "index": 0,
-                "capture_id": 17,
-                "url": "https://example.com/items/1",
+                "capture_id": 23,
+                "url": "https://example.com/items/long",
+                "status": "drift",
+                "passed": False,
+                "round_trip_equal": False,
+                "drift": [
+                    {
+                        "field": "*",
+                        "kind": "anchor",
+                        "reason": "anchor_missing",
+                        "expected": expected,
+                        "observed": observed,
+                    }
+                ],
             }
         ],
+    )
+
+    with Session() as db, pytest.raises(DraftValidationError) as raised:
+        validate_agent_draft(
+            draft_root=root,
+            artifacts=artifacts,
+            apex_hostname="example.com",
+            db=db,
+            apex_domain_id=7,
+            storage_factory=lambda: object(),
+        )
+
+    target = raised.value.report["repair_targets"][0]
+    assert target["expected"] != expected
+    assert target["observed"] != observed
+    assert target["expected_meta"] == {
+        "representation": "text",
+        "original_chars": len(expected),
+        "original_utf8_bytes": len(expected.encode("utf-8")),
+        "sha256": hashlib.sha256(expected.encode("utf-8")).hexdigest(),
+        "truncated": True,
     }
+    assert target["observed_meta"]["sha256"] == hashlib.sha256(
+        observed.encode("utf-8")
+    ).hexdigest()
+    difference = target["first_difference"]
+    assert difference["first_char"] == 240
+    assert difference["common_suffix_chars"] == 240
+    assert "X" in difference["expected_span"]["text"]
+    assert "Y" in difference["observed_span"]["text"]
+    assert raised.value.report["repair_target_page"] == {
+        "limit": 128,
+        "returned": 1,
+        "total": 1,
+        "omitted": 0,
+        "has_more": False,
+        "page_complete": True,
+        "evidence_truncated": True,
+    }
+
+
+def test_historical_anchor_normalizes_field_and_uses_scoped_literal_span() -> None:
+    source = to_codec_html(
+        Template(
+            parts=[
+                Hole(
+                    field="region_49",
+                    kind="opt",
+                    body=Template(
+                        parts=["><img", Hole(field="script", content_kind="rich_html")]
+                    ),
+                )
+            ]
+        )
+    )
+    targets, page = agent_draft_validation._repair_targets(
+        historical_round_trip_failures={
+            "0.codec.html": [
+                {
+                    "index": 0,
+                    "status": "drift",
+                    "round_trip_equal": None,
+                    "drift": [
+                        {
+                            "field": "region_49.",
+                            "kind": "anchor",
+                            "reason": "anchor_missing",
+                            "expected": "><img",
+                            "observed": None,
+                        }
+                    ],
+                }
+            ]
+        },
+        shared_markup_targets={},
+        shared_markup_evidence={},
+        exact_equal_relation_targets={},
+        semantic_review_targets={},
+        semantic_review_evidence={},
+        duplicate_stored_address_targets={},
+        duplicate_stored_address_counts={},
+        codec_sources={"0.codec.html": source},
+    )
+
+    assert page["returned"] == 1
+    [target] = targets
+    assert target["field"] == "region_49"
+    assert target["codec_span"]["field"] == "region_49"
+    assert target["codec_span"]["match_kind"] == "literal"
+    [span] = target["codec_span"]["spans"]
+    assert source[span["match_start"] : span["match_end"]] == "><img"
+
+
+def test_historical_slot_absent_defers_cascading_anchor_targets() -> None:
+    source = _review_codec_source(
+        ["<main><article>", Hole(field="Description"), "</article></main>"]
+    )
+    sample = {
+        "index": 0,
+        "capture_id": 62,
+        "url": "https://example.com/items/62",
+    }
+    targets = _historical_repair_targets(
+        [
+            {
+                **sample,
+                "status": "drift",
+                "drift": [
+                    {
+                        "field": "Description",
+                        "kind": "slot",
+                        "reason": "slot_absent",
+                    },
+                    {
+                        "field": "*",
+                        "kind": "anchor",
+                        "reason": "anchor_missing",
+                        "expected": "<article>",
+                    },
+                    {
+                        "field": "*",
+                        "kind": "anchor",
+                        "reason": "anchor_missing",
+                        "expected": "</article>",
+                    },
+                ],
+            }
+        ],
+        source,
+    )
+
+    [target] = targets
+    assert target["field"] == "Description"
+    assert target["drift_kind"] == "slot"
+    assert target["reason"] == "slot_absent"
+    assert target["samples"] == [sample]
+    span = target["codec_span"]
+    assert span["field"] == "Description"
+    assert span["match_kind"] == "direct"
+    [match] = span["spans"]
+    assert "Description" in source[match["match_start"] : match["match_end"]]
+
+
+def test_historical_pure_anchor_failure_keeps_all_anchor_targets() -> None:
+    source = _review_codec_source(
+        ["<main><article>", Hole(field="Description"), "</article></main>"]
+    )
+    targets = _historical_repair_targets(
+        [
+            {
+                "index": 0,
+                "status": "drift",
+                "drift": [
+                    {
+                        "field": "*",
+                        "kind": "anchor",
+                        "reason": "anchor_missing",
+                        "expected": "<main><article>",
+                    },
+                    {
+                        "field": "*",
+                        "kind": "anchor",
+                        "reason": "anchor_missing",
+                        "expected": "</article></main>",
+                    },
+                ],
+            }
+        ],
+        source,
+    )
+
+    assert [target["drift_kind"] for target in targets] == ["anchor", "anchor"]
+    assert [target["expected"] for target in targets] == [
+        "<main><article>",
+        "</article></main>",
+    ]
+    assert all(target["codec_span"]["match_kind"] == "literal" for target in targets)
+
+
+def test_historical_slot_targets_group_samples_across_failures() -> None:
+    source = _review_codec_source(
+        ["<main><article>", Hole(field="Description"), "</article></main>"]
+    )
+    first_sample = {
+        "index": 0,
+        "capture_id": 62,
+        "url": "https://example.com/items/62",
+    }
+    second_sample = {
+        "index": 1,
+        "capture_id": 63,
+        "url": "https://example.com/items/63",
+    }
+    drift = [
+        {
+            "field": "Description",
+            "kind": "slot",
+            "reason": "slot_absent",
+        },
+        {
+            "field": "*",
+            "kind": "anchor",
+            "reason": "anchor_missing",
+            "expected": "<article>",
+        },
+        {
+            "field": "*",
+            "kind": "anchor",
+            "reason": "anchor_missing",
+            "expected": "</article>",
+        },
+    ]
+    targets = _historical_repair_targets(
+        [
+            {**first_sample, "status": "drift", "drift": drift},
+            {**second_sample, "status": "drift", "drift": drift},
+        ],
+        source,
+    )
+
+    [target] = targets
+    assert target["field"] == "Description"
+    assert target["reason"] == "slot_absent"
+    assert target["samples"] == [first_sample, second_sample]
+
+
+def test_historical_round_trip_failure_keeps_bounded_reconstruction_evidence() -> None:
+    difference = {
+        "reason": "unmasked_reconstruction_mismatch",
+        "original_page": {
+            "chars": 400,
+            "utf8_bytes": 400,
+            "sha256": "a" * 64,
+            "truncated": True,
+        },
+        "reconstructed_output": {
+            "chars": 399,
+            "utf8_bytes": 399,
+            "sha256": "b" * 64,
+            "truncated": True,
+        },
+        "first_difference": {"first_char": 120},
+    }
+    targets, page = agent_draft_validation._repair_targets(
+        historical_round_trip_failures={
+            "0.codec.html": [
+                {
+                    "index": 2,
+                    "capture_id": 9,
+                    "status": "ok",
+                    "round_trip_equal": False,
+                    "drift": [],
+                    "round_trip_difference": difference,
+                }
+            ]
+        },
+        shared_markup_targets={},
+        shared_markup_evidence={},
+        exact_equal_relation_targets={},
+        semantic_review_targets={},
+        semantic_review_evidence={},
+        duplicate_stored_address_targets={},
+        duplicate_stored_address_counts={},
+        codec_sources={"0.codec.html": "codec"},
+    )
+
+    [target] = targets
+    assert target["kind"] == "historical_sample_failure"
+    assert target["round_trip_difference"] == difference
+    assert page["evidence_truncated"] is True
+
+
+def test_repair_targets_return_a_deterministic_overflow_page() -> None:
+    exact_targets = [
+        {"source": f"left_{index}", "target": f"right_{index}"}
+        for index in range(130)
+    ]
+
+    targets, page = agent_draft_validation._repair_targets(
+        historical_round_trip_failures={},
+        shared_markup_targets={},
+        shared_markup_evidence={},
+        exact_equal_relation_targets={"0.codec.html": exact_targets},
+        semantic_review_targets={},
+        semantic_review_evidence={},
+        duplicate_stored_address_targets={},
+        duplicate_stored_address_counts={},
+    )
+
+    assert len(targets) == 128
+    assert targets[0]["field"] == "right_0"
+    assert targets[-1]["field"] == "right_127"
+    assert page == {
+        "limit": 128,
+        "returned": 128,
+        "total": 130,
+        "omitted": 2,
+        "has_more": True,
+        "page_complete": True,
+        "evidence_truncated": False,
+    }
+
+    remaining, next_page = agent_draft_validation._repair_targets(
+        historical_round_trip_failures={},
+        shared_markup_targets={},
+        shared_markup_evidence={},
+        exact_equal_relation_targets={"0.codec.html": exact_targets[128:]},
+        semantic_review_targets={},
+        semantic_review_evidence={},
+        duplicate_stored_address_targets={},
+        duplicate_stored_address_counts={},
+    )
+    assert [target["field"] for target in remaining] == ["right_128", "right_129"]
+    assert next_page["total"] == 2
+    assert next_page["has_more"] is False
+
+
+def test_repair_targets_include_exact_codec_span_and_bounded_markup_samples() -> None:
+    source = "<main>\n  <title>{{{region_1}}}</title>\n</main>"
+    targets, page = agent_draft_validation._repair_targets(
+        historical_round_trip_failures={},
+        shared_markup_targets={
+            "0.codec.html": [
+                {
+                    "field": "region_1",
+                    "common_tags": ["title"],
+                    "shape_count": 1,
+                    "markup_values": 2,
+                }
+            ]
+        },
+        shared_markup_evidence={
+            "0.codec.html": [
+                {
+                    "field": "region_1",
+                    "values": ["x"],
+                    "markup_samples": [
+                        {
+                            "chars": 900,
+                            "sha256": "a" * 64,
+                            "truncated": True,
+                            "range": [10, 210],
+                            "anchor_tags": ["title"],
+                            "excerpt": "x" * 900,
+                        }
+                    ],
+                }
+            ]
+        },
+        exact_equal_relation_targets={},
+        semantic_review_targets={},
+        semantic_review_evidence={},
+        duplicate_stored_address_targets={},
+        duplicate_stored_address_counts={},
+        codec_sources={"0.codec.html": source},
+    )
+
+    assert page["returned"] == 1
+    target = targets[0]
+    assert target["codec_sha256"] == hashlib.sha256(source.encode()).hexdigest()
+    span = target["codec_span"]
+    assert span["field"] == "region_1"
+    assert span["occurrence_count"] == 1
+    assert span["spans"][0]["excerpt"] == source
+    assert span["spans"][0]["sha256"] == hashlib.sha256(source.encode()).hexdigest()
+    sample = target["evidence"]["markup_samples"][0]
+    assert len(sample["excerpt"]) == 200
+    assert sample["sha256"] == "a" * 64
 
 
 def test_validate_agent_draft_rejects_unreviewed_all_generic_codec_with_actionable_fields(
@@ -743,6 +1176,65 @@ def test_validate_agent_draft_frozen_targets_do_not_roll_into_noise_holes(
     assert report["status"] == "ok"
 
 
+def test_validate_agent_draft_does_not_lift_tag_like_script_text(
+    monkeypatch,
+    tmp_path,
+) -> None:
+    root = tmp_path / "draft"
+    artifacts = _write_valid_draft(root)
+    (root / "0.codec.html").write_text(
+        _review_codec_source(
+            [
+                "<main>",
+                Hole(
+                    field="region_49",
+                    kind="opt",
+                    body=Template(
+                        parts=[
+                            "<script>prefix;",
+                            Hole(field="script", content_kind="rich_html"),
+                            ";suffix</script>",
+                        ]
+                    ),
+                ),
+                "</main>",
+            ]
+        ),
+        encoding="utf-8",
+    )
+    _install_historical_samples(
+        monkeypatch,
+        [
+            {
+                "html": '<main><script>prefix;setBody("<span>A</span>");'
+                'setImage("<img src=\"/a.jpg\" />");suffix</script></main>'
+            },
+            {
+                "html": '<main><script>prefix;setBody("<span>B</span>");'
+                'setImage("<img src=\"/b.jpg\" />");suffix</script></main>'
+            },
+        ],
+    )
+
+    with Session() as db:
+        report = validate_agent_draft(
+            draft_root=root,
+            artifacts=artifacts,
+            apex_hostname="example.com",
+            db=db,
+            apex_domain_id=7,
+            storage_factory=lambda: object(),
+        )
+
+    assert report["status"] == "ok"
+    assert report["shared_markup_targets"] == {}
+    assert report["shared_markup_audits"]["0.codec.html"] == {
+        "candidate_count": 0,
+        "markup_offsets_scanned": [],
+        "must_lift_count": 0,
+    }
+
+
 def test_validate_agent_draft_scans_shared_markup_after_first_profile_page(
     monkeypatch,
     tmp_path,
@@ -792,9 +1284,15 @@ def test_validate_agent_draft_scans_shared_markup_after_first_profile_page(
                 "occurrences": 2,
                 "distinct": 2,
                 "markup_values": 2,
-                "shape_count": 1,
-                "common_tags": ["em"],
-                "must_lift_shared_markup": True,
+                    "shape_count": 1,
+                    "common_tags": ["em"],
+                    "common_shape": [
+                        {"kind": "open", "tag": "em"},
+                        {"kind": "close", "tag": "em"},
+                    ],
+                    "common_shape_total": 2,
+                    "common_shape_truncated": False,
+                    "must_lift_shared_markup": True,
             }
         ]
     }
@@ -886,9 +1384,15 @@ def test_validate_agent_draft_shared_markup_gate_survives_rename_and_identical_v
             "occurrences": 2,
             "distinct": 1,
             "markup_values": 2,
-            "shape_count": 1,
-            "common_tags": ["aside"],
-            "must_lift_shared_markup": True,
+                "shape_count": 1,
+                "common_tags": ["aside"],
+                "common_shape": [
+                    {"kind": "open", "tag": "aside"},
+                    {"kind": "close", "tag": "aside"},
+                ],
+                "common_shape_total": 2,
+                "common_shape_truncated": False,
+                "must_lift_shared_markup": True,
         }
         assert (
             f"must_lift_shared_markup=true: metadata_block.{field}<aside>"
@@ -940,4 +1444,33 @@ def test_validate_agent_draft_accepts_rich_values_without_shared_markup_candidat
             "markup_offsets_scanned": [0],
             "must_lift_count": 0,
         }
+    }
+
+
+def test_router_contract_failure_is_a_replace_entire_file_target() -> None:
+    target = agent_draft_validation._router_repair_target(
+        error="cannot load authored router for round-trip sample assignment",
+        router_name="router.py",
+        samples=[
+            {"url": "https://example.com/items/001"},
+            {"url": "https://example.com/items/002"},
+        ],
+        script_codecs={"/draft/0.py": "0.codec.html"},
+    )
+
+    assert target == {
+        "kind": "router_contract",
+        "file": "router.py",
+        "error": "cannot load authored router for round-trip sample assignment",
+        "required_export": "route_url",
+        "allowed_scripts": ["0.py"],
+        "sample_urls": [
+            "https://example.com/items/001",
+            "https://example.com/items/002",
+        ],
+        "expected_routes": [
+            {"url": "https://example.com/items/001", "script": "0.py"},
+            {"url": "https://example.com/items/002", "script": "0.py"},
+        ],
+        "replace_entire_file": True,
     }

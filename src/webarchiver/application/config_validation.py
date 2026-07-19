@@ -151,6 +151,8 @@ def _validate_policy_payload(payload: dict[str, Any]) -> list[dict[str, str]]:
             errors.append({"scope": "url_filter_policy", "field": key, "message": "must be a non-negative integer"})
     if not _is_probability(payload.get("fast_feedback_probability")):
         errors.append({"scope": "url_filter_policy", "field": "fast_feedback_probability", "message": "must be between 0 and 1"})
+    if not _is_nonnegative_number(payload.get("ml_priority_scale")):
+        errors.append({"scope": "url_filter_policy", "field": "ml_priority_scale", "message": "must be a non-negative number"})
     admit_threshold = payload.get("admit_threshold")
     admit_floor = payload.get("admit_floor")
     if _is_positive_int(admit_threshold) and _is_nonnegative_int(admit_floor) and admit_floor >= admit_threshold:

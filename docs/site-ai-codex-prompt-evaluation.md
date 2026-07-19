@@ -1,18 +1,43 @@
 # Site-AI Codex 真实生成评测与 Prompt 改进记录
 
-最后更新：2026-07-17
+最后更新：2026-07-19（live 自主探索评测 r68–r73 收口，见 §18）
 
-当前运行时冻结版本是 `site-ai-agent-progressive-v24` + `site-ai-generation-guide-v22`。static select/write
-分别为 `1163/2195` chars；生产真实 LLM 仍只允许本机 Codex CLI，模型按 Luna -> Terra -> Sol 独立 fresh
+当前运行时冻结版本是 `site-ai-agent-progressive-v29` + `site-ai-generation-guide-v25`。static select/write
+分别为 `1163/1388` chars；生产真实 LLM 仍只允许本机 Codex CLI，模型按 Luna -> Terra -> Sol 独立 fresh
 fallback，reasoning 固定 `high`，本轮网络代理为 `http://127.0.0.1:20171`，且从未使用第二个 LLM judge。
+author 与 repair 的 webarchiver MCP surface 均为空；v28 进一步让动态 handoff 与该事实一致，只允许使用已给
+prompt/target、draft 和一次 `file_change`；v29 继续保留该 zero-MCP surface，并增加 target-local repair scope gate。
 
-最新完整成功的真实生成闭环是 synthetic r37（Prompt v23/Guide v21）：一次 supervisor induction、零 LLM
-induction、零 validation revision，visible/holdout assert 与 byte-exact round-trip 全部通过并进入 staging。随后
-BeachAudio r38 真正进入了复杂 codec authoring/repair，但第一次 LLM patch 在三个 JavaScript 字符串结束引号前
-多写反斜杠；旧 validation 只把它概括为 fixed-point failure。v24/v22 已把该类失败改成带 capture ID、URL、
-expected/observed 的 bounded `repair_targets`，并把每次 repair 改为无 MCP 的 fresh session。r39--r45 的后续
-失败均发生在 provider/tool-use 层：确定性 bootstrap 已完成一次 induction，但模型没有完成 crawler/router
-authoring；r43--r45 已被新机制准确归类为 `author stall`，不能算作模板准确率失败。
+最新完整成功的真实生成闭环现为 synthetic r65：Luna/high 在独立 fresh evaluation 中用 95.08s、20,642 tokens
+和一次 `file_change` 完成一次 supervisor induction、零 LLM induction、零 validation revision；visible 5/5、
+holdout 2/2 assert 与 byte-exact round-trip、字段、route specificity/stability 和 staging gate 全部通过。r52--r55
+严格按 Luna -> Terra -> Sol 另起 evaluation：r52 暴露 select timeout fallback callback 的参数错误，r53 Luna
+在确定性 select fallback 后 author timeout，r54 Terra 已产生 patch 但 author 未收尾，r55 Sol 才成功。它们不是
+单 run 自动换模，也没有引入 LLM judge。
+
+r56--r58 随后在固定 BeachAudio 五个 visible 页面上进入真实复杂 repair。r58 共耗时 1507.92s、867,006
+reported tokens，五次 validation target 数从 `5→3→3→3→2`；其中一次 168.00s/102,066-token repair 没有
+修改文件却消耗 revision。最关键的 deterministic 根因是 `region_49.script` 内分离的 JavaScript 字符串
+`<span>`/`<img>` 被误当成实际 DOM shared markup，迫使模型修一个不存在的结构问题。v27/v24 已把 raw-text/
+embedded data 排除出 DOM maximality，加入有序 `common_shape`、mask-aware round-trip evidence 和 repair progress
+gate。r59 的 v27/v24 synthetic preflight ready，select 成功，但 author 600s 只有 start events、0 tool/0 token，
+属于 provider turn stall；r60 只有 BeachAudio preflight ready，尚未发生真实 generation，不能写成成功或失败。
+
+r61--r64 是下一轮独立 fresh Luna/high runs：r61 synthetic v28/v24 成功，r62 BeachAudio v28/v24 在两次
+validation revision 后因 repair stall fail-closed，r63 synthetic v29/v25 成功，r64 BeachAudio v29/v25 在 author
+turn 前因 prompt budget 超限 fail-closed。r64 的 deterministic audit 为 `prompt_bytes=13,004`、`target_count=6`，
+超过 12,000-byte hard cap，未调用 author tool；这不是模板质量或 provider tool-use 失败。v29 的 target-local gate
+与 prompt budget gate 已落盘，但 r64 尚未进入 repair，因此其 repair scope 行为仍需后续真实 BeachAudio run 验证。
+
+r65 synthetic v29/v25 再次完整 staging，author budget 仍通过；r66 BeachAudio v29/v25 也通过了 budget（6 targets、
+11,356-byte prompt），但 repair 首次修改删除了 codec EOF newline（精确 violation 为
+`0.codec.html:delete@43641:43642`）。一次 scope retry 后仍重复该越界变更，程序以
+`repair_scope_failure_count=1` fail-closed；没有 validation accepted repair，不能把 r66 评价为模板质量成功或失败。
+
+r67 使用相同 BeachAudio/v29/v25/budget 输入验证 EOF normalization：没有再出现 EOF delete failure，前三个 repair
+cycles 最终通过 progress/scope gate 并形成 3 个 accepted validation revisions。第四轮随后发生非 EOF target-scope
+`delete@12484:12523`，fresh scope retry 后最终以 `insert@12527:12527` fail-closed；未 staging，不能据此宣称
+BeachAudio 模板、字段或 round-trip 质量通过。
 
 r1--r24 与 Prompt v9 的既有结论保留为历史证据；本文件 §15--§17 是当前权威口径。确定性 SWDE/Dragnet、
 induction scaling 与顺序不变性仍不调用真实 LLM，且 post-v24 顺序报告已 36/36 hard-gate pass，详见
@@ -112,15 +137,20 @@ r4、r7、r8、r11 都证明完整 gate 会拒绝错误 payload，而不是“�
 
 ### 3.2 Phase-scoped MCP
 
-Codex 直接看到 `list_tools`、`describe_tool`、`call_tool` 三个 meta tools；底层 Site-AI 工具按 phase
-双重限制，既不能从目录发现，也不能直接绕过 executor：
+当前 v29 保留 v25 建立的 phase-scoped stdio surface，程序按 phase 双重限制，不能通过 meta tool 绕过 executor。r49 的真实
+`initialize + tools/list` probe 确认精确工具数：
 
-- select：只开放 count、URL、capture/artifact summary、notes 等 evidence 工具；guide 只允许
-  `mission/evidence`；禁止 induction、authoring 和 bulk HTML；
-- write：开放完整 authoring 工具；
-- repair（当前 v24）：MCP 定义、tool allowlist 和 guide allowlist 全部为空；只能按程序给出的 bounded
-  `repair_targets` 修改已有文件，再由 supervisor 做完整确定性验证。历史 v9 的 repair 工具面仅用于解释旧报告，
-  不再代表当前代码。
+- select：4 个，包括 evidence bootstrap 与 `list_tools/describe_tool/call_tool`；只允许 count、URL、capture/artifact
+  summary、notes 等 evidence，guide 只允许 `mission/evidence`，禁止 induction、authoring 和 bulk HTML；
+- write：9 个，包括 supervisor bootstrap、induction/profile/relation/validate 与 meta tools；
+- author：0 个，模型只消费 trusted AUTHOR CONTRACT/BRIEF 并通过 file patch 写 draft；
+- repair：0 个，模型只消费 deterministic repair target page 并通过 file patch 写已 authored 文件。
+
+v28 的动态 handoff 也明确写出 author/repair 没有 webarchiver MCP，消除了“surface 为 0、文字却建议按需调用”的
+矛盾；r61/r63 的真实 runs 证明该 zero-MCP author path 可成功，r64 则在 budget gate 前停止。
+
+旧 v9 的 author/repair 工具面仅用于解释历史报告，不再代表当前代码。author/repair 完成后均由 supervisor 做完整
+确定性验证。
 
 repair 每次都使用 fresh session，handoff 冻结上一份 `scripts/codecs/router/plans/supersedes` 声明，只允许原地
 修改已 authored 文件；finish 必须逐字保持同一 artifact declaration。fresh repair 不 resume 旧的巨大 provider
@@ -936,50 +966,73 @@ drift RT 仍分别为 BeachAudio 5/5、Newegg 3/3、ESPN 8/8、Wiki 12/12。最�
 compileall 和 diff-check 已完成；r20 已在空 draft 中真实触发 `request_restart`，但没有覆盖 partial-codec lineage。
 报告必须保存失败/修复前 run，不能只保留成功样本，也不能把 provider/workflow failure 混入模板准确率统计。
 
-## 15. 当前 Prompt v24 / Guide v22 与代码流程
+## 15. 当前 Prompt v29 / Guide v25 与代码流程
 
-本节取代 §3.2--§4 中带“当前”措辞的旧 v9 描述；旧节仍用于解释 r1--r24。冻结源码为
+本节取代 §3.2--§4 中带“当前”措辞的旧 v9/v25 描述；旧节仍用于解释 r1--r24。冻结源码为
 `src/webarchiver/site_ai/agent_prompts.py` 与 `src/webarchiver/site_ai/generation_guide.py`。
 
 | 内容 | chars | SHA-256 |
 | --- | ---: | --- |
 | static select | 1163 | `2996e4922b7f63b3c0f06350994286ca9ea2ae95058b95f028162cb7d2c66c66` |
-| static write | 2195 | `962e50c4bf01c6f265a9cca1e26e5ff122fad1dca82b10e92840d365ecbd8b0d` |
-| static 合计 | 3358 | 两阶段分开发送，不在同一 turn 重复 |
-| Guide v22 content | 按 topic 披露 | `95848b50cfcf39b656216d38cf7914fefa3f5b244152b656cf5e86200ff70f0e` |
+| static write | 1388 | `a4563846d6afe9deed5eea34e573c779989d4ed21a61493a59fe9d02926b66be` |
+| static 合计 | 2551 | select/write 分阶段发送，不在同一 turn 重复 |
+| Guide v25 content | 按 topic 披露 | `16641380157e6a294721bd3458cce6a790d8da168a7f3da8f03a964026e00a54` |
 
 ### 15.1 最小常驻意图与渐进式披露
 
-v24 常驻文本只保留不能交给工具输出临时解释的约束：stored evidence 是输入、运行时代码确定性且不得调用 LLM、
+v25 建立的常驻文本原则仍保留：只放不能交给工具输出临时解释的约束。stored evidence 是输入、运行时代码确定性且
+不得调用 LLM、
 最大化观测页 shared literal、字段/文本/属性值差异只能是 var、singleton 不是 arm、只有重复且不兼容的 DOM
 结构允许 oneof、future drift 以后修。select 只消费 supervisor 已附的 bounded evidence；没有 handoff 时才调用一次
-`inspect_select_evidence`。write 明确 supervisor 已完成一次 pre-induction/batch validation，模型不得 re-induce，
-只处理命名的 markup/semantic/equality targets，并用一个 patch 完成标准 crawler/router fast path。
+`inspect_select_evidence`。write 不再常驻完整 bootstrap manifest，而是接收 trusted AUTHOR CONTRACT 加
+deterministic AUTHOR BRIEF；模型不得 re-induce/profile/scan/fetch/shell，只处理 brief 中命名的
+markup/semantic/equality targets，并用一个 patch 完成标准 crawler/router fast path。
 
-语法、crawler scaffold、route 细节、codec/profile/relation/finish 规则仍放在 Guide topic。supervisor bootstrap 会把
-最多两个 generic rich semantic targets 及 focused evidence 直接附给 author，避免模型先 profile 全局再决定看哪里。
+语法、crawler scaffold、route 细节、codec/profile/relation/finish 规则仍放在 Guide topic；v23 的 write topic 将
+author scaffold、router contract 和“AUTHOR 无 MCP”规则合并为一次可信合同。supervisor bootstrap 会把最多两个
+generic rich semantic targets、markup-centered samples 与 exact codec spans 直接附给 author，避免模型先 profile
+全局再决定看哪里。
 这不是减少 hard gate：最终 fixed point、governance、stored-address uniqueness、semantic review、exact equality、
 visible assert 与 byte-exact round-trip 全由程序重新计算。
+
+v27 把 maximality 的对象收紧为 actual DOM：script/style/raw-text 或 embedded data 中的 tag-like text 始终保留为
+var，不得因为字符串里出现 `<span>`/`<img>` 就生成 `lift_shared_markup`。Guide v24 同时要求按
+`common_shape` 的有序 tag 序列恢复同位置共享结构；`common_tags` 只能说明集合相交，不能证明相邻、嵌套或顺序。
+post-r58 deterministic profiler 也把 attribute value 与 comment value 标成 non-DOM origin；`common_shape` 报告保留
+`total/truncated`，截断展示不能伪装成完整结构。
+v28 不再让 author/repair handoff 暗示可调用 webarchiver MCP：这两个 phase 的 surface 为 0，模型只消费已经披露的
+brief/target 和 draft；select/write 的证据工具仍按 phase 渐进披露。
 
 ### 15.2 统一 structured repair targets
 
 draft validation 不再让某个 codec 的 text fixed-point failure 全局阻断 historical validation；同轮继续聚合每个 codec
-的历史 assert/round-trip、shared-markup、semantic、equality 和 address 证据。统一 target 只有五类：
+的历史 assert/round-trip、shared-markup、semantic、equality、address 和 router 证据。统一 target 现在有七类：
 
 - `historical_drift`：`codec/field/drift_kind/reason/expected/observed/samples`，sample 带 index、capture ID、URL；
+- `historical_sample_failure`：assert 已到 `ok` 但 masked round-trip 或其他逐样本 hard check 未通过；
 - `lift_shared_markup`：只给 named field、common tags、shape/profile counts 和 bounded focused evidence；
 - `identity_derive`：精确 `source -> field`；
 - `resolve_generic_field`：精确 generic field 及相邻 literal/values/markup evidence；
-- `unique_record_addresses`：完整 bounded address 列表及总数。
+- `unique_record_addresses`：完整 bounded address page、offset 和总数；超过 page limit 时通过后续 validation page 继续；
+- `router_contract`：`file/required_export/allowed_scripts/sample_urls/expected_routes/replace_entire_file=true`，要求
+  整体替换无效 router，禁止在坏文件后追加 alias。
 
-repair prompt 只序列化这些 targets，不再复制整份 validation report 或旧 session 历史。每次 repair 都是 fresh
-Codex session，MCP 工具面为空；允许的动作仅为文件 patch 和 unchanged artifact declaration 的 `finish`，之后由
+repair prompt 只序列化当前 deterministic target page，不再复制整份 validation report 或旧 session 历史。每页最多
+128 targets，报告同时带 `limit/returned/total/omitted/has_more/page_complete/evidence_truncated`；模型完成一页后，
+程序重新验证并在仍有 target 时提供下一页。每次 repair 都是 fresh Codex session，MCP 工具面为空；允许的动作仅为
+文件 patch 和 unchanged artifact declaration 的 `finish`，之后由
 supervisor 做全量验证。每次失败还会持久化 `validation-attempt-N.json`，因此失败证据可审计且不会因下一次 provider
 turn 覆盖而丢失。
 
 historical drift 的 reporting 层会为缺少 `observed` 的 anchor 尝试精确、局部的一字符引号/反斜杠变体；它只用于
 生成 repair evidence，不进入 `assert_extract` 热路径，也不根据 partial extraction 推断新的 semantic/equality。
-原 fail-fast round-trip API、status 与错误文案保持不变；新增 observation API 才逐样本返回完整结构化结果。
+长值不会伪装成完整文本：160-char bounded excerpt 附带 representation、原始 chars/UTF-8 bytes、SHA-256 和
+`truncated=true`；字符串差异附带 first-difference 与前后 48-char span。原 fail-fast round-trip API、status 与错误
+文案保持不变；新增 observation API 才逐样本返回完整结构化结果。
+
+v27 进一步把 codec span 改为 escape-aware marker/literal 解析并保留 raw source offset，qualified marker 只在其真实
+父范围内定位；historical field path 的尾部 `.` 先 canonicalize。round-trip difference 与 author/validator 共享同一
+mask-aware evidence，只从失败的 unmasked segment 给 bounded 上下文，避免把 masked/opaque 原文复制进 prompt。
 
 ### 15.3 Finish canonicalization、fresh repair 与 author-stall recovery
 
@@ -995,25 +1048,69 @@ author turn finished without changing the deterministic bootstrap draft after on
 该路径计入 `write_stall_retry_count`，不进入 validation revision。它把“模型没有用工具/没有写文件”和“模型写了
 错误模板”分开：前者是 provider/tool-use availability，后者才产生可修复的 deterministic targets。
 
-### 15.4 当前仍未关闭的 prompt/repair 精度项
+r58 证明 repair 也需要同等 progress gate：validation attempt 2 与 3 的 codec SHA 都是
+`56fef5a4...a435c`，中间 turn 只完成两个 MCP resource-list item，没有 `file_change`，但旧流程仍继续验证并花掉一次
+revision。当前流程在每个 repair 前建立 checkpoint，并无条件要求恰好一次成功 `file_change`、至少一个声明 artifact
+确实变化、无其他 repair tool、无声明范围外修改；此前缺失但已声明的文件允许创建。相对路径先 canonicalize，
+checkpoint 恢复后再次核对 source snapshot。无有效进展时丢弃该 turn 并允许一次同模型 fresh retry，不计
+validation revision；再次 stall 则 fail closed，分别计入
+`repair_stall_retry_count`/`repair_stall_failure_count`。
 
-static `1163/2195` chars 只衡量常驻文本，不能代表实际发送量。r43 的四个真实 prompt 分别为 select `2413`、
-author `9441`、restart `9908`、stall retry `9841` chars，合计 `31,603` chars；完整 bootstrap/guide 在 fresh retry
-中重复，说明 v24 已压缩 invariant prompt，但动态 author brief 还没有达到“最少 token”。下一步应把完整审计
-manifest 与 LLM brief 分离：零 target 只传 URL、codec path/hash、target counts 和 validation passed；非零路径只传
-具体 target evidence；retry 复用同一 compact brief，并增加 actual prompt bytes/重复率/amplification gate。
+### 15.4 v25 基础成本与安全修正、后续闭环
 
-structured target 也有明确 bounded 边界：单个 expected/observed 当前最多 160 chars，统一 targets 最多 128 个，
-其余只计入 `repair_targets_omitted`。这对 r38 的三个短 anchor 足够精确，但不能把所有长 anchor/大批量 collision
-都称为“完整 evidence”。当前 repair prompt 仍写 `Evidence is complete`，却没有把 value truncation/omitted 状态交给
-模型。应增加 value SHA + codec offset/span + truncated 标志，并在 omitted=0 且值完整时才使用 complete；否则
-fail closed 后确定性分页，或提供只读、严格 bounded 的 codec-span 工具。需要新增长 anchor 与 >128 targets 回归。
+v25 将完整 bootstrap manifest 与 LLM author brief 分离。r50 的 audit 记录 author prompt：
+`prompt_bytes=11,576`、`base_prompt=1,281`、`guide=1,771`、`brief=8,422`、
+`amplification_ratio=0.992285`、`repetition_ratio=0.001423`，低于 hard budgets `12,000/1.08/0.12`；
+相较 r43 四个 prompt 合计 `31,603` chars，r50 四个 prompt 文件合计 `18,793` chars，约减少 40.5%。zero-target
+scaffold-only brief 另有 `<4,500` bytes 回归门。完整 audit manifest 仍留在 run-dir，不进入 author context。
 
-preflight 目前验证进程内 MCP definition/schema，尚未做不经 LLM 的真实 stdio `initialize + tools/list` smoke；所以
-r43--r45 只能证明 provider 没有调用工具，不能完全区分 provider policy 与 stdio surface。Luna -> Terra -> Sol 也仍
-由三次人工显式 fresh benchmark 组成，尚无统一 outer manifest/runner。两项都不得通过在单 run 内自动换模解决。
+repair target 的精度缺口已修正为可审计分页：长值附 SHA、representation、原始长度、`truncated` 标志和
+first-difference spans；超过 128 个 target 不再静默丢失，而是以 `has_more/total/omitted` 形成下一次 deterministic
+page。新增 `router_contract` target 要求整体替换坏 router，并给出每个历史 URL 的 expected route。仍未证明的是
+真实 LLM 是否会稳定遵循这些 target：r50 的三次 patch 仍生成了非法 router，r51 尚未执行到 repair。
 
-## 16. r25--r45 真实 Codex 改进历史
+preflight 现在启动真实项目 MCP stdio，逐 phase 执行 `initialize + tools/list`，并把 artifact root 放入临时目录，
+避免 probe 污染 evaluation workspace。r49 的四阶段结果为 select 4 tools、write 9 tools、author 0、repair 0，
+全部 `exact_surface=true`；因此后续 r50/r51 的失败可以排除“本地 MCP schema/side effect probe”这一类已知原因。
+Luna -> Terra -> Sol 仍是独立 fresh evaluation，尚无自动外层 runner；这不影响单 run 内禁止换模的约束。
+
+### 15.5 失败 run 指标归一化
+
+r57/r58 这类失败报告的 agent telemetry 位于 `run.agent_error.transport_metrics`，而旧 comparison 只读取
+`run.agent_generation.agent.*`；后者在失败时为 null，所以旧报告会把实际存在的 validation/repair 指标显示为
+null，r58 甚至保留了与五个 `validation-attempt-N.json` 相矛盾的 `validation_revisions=0`。历史 JSON 不回写；
+分析旧 run 时以 audit event 和 validation-attempt artifacts 为准。
+
+当前 benchmark 已把失败 transport metrics 规范化为 `agent_generation.agent` 形状，并让 comparison 在旧格式上回退
+读取 `agent_error.transport_metrics`。workflow summary 新增 `validation_revisions`、`validation_failure_count`、
+`repair_stall_retry_count`、`repair_stall_failure_count`，同时汇总 `author_prompt` audit 和每个
+`validation-attempt-N.json` 的 bytes/SHA、target count、artifact hash 与失败类型。该修复只改善后续报告完整性，
+不改变旧 run 的模板质量结论，也没有调用第二个 LLM judge。
+
+### 15.6 v29/v25 prompt budget 与 target-local gate
+
+v29 保持 static select/write 的内容与 SHA 不变，只升级 profile 为 `site-ai-agent-progressive-v29`；Guide v25
+的 content SHA 为
+`16641380157e6a294721bd3458cce6a790d8da168a7f3da8f03a964026e00a54`。Guide v25 将 supplied `codec_span` 明确为
+编辑边界，并要求 author 只替换现有 marker、保留 changing leaves 为 vars；这与“最大化已观测稳定 literal”一致，
+不把偶然结构预先放松为 var。
+
+author prompt 在发送给 Codex CLI 前由程序计算 UTF-8 bytes、16-token repetition ratio 和 source-to-prompt
+amplification ratio。硬门是 `bytes <= 12,000`、`repetition_ratio <= 0.12`、`amplification_ratio <= 1.08`；
+任一超限都会持久化 `author_prompt` audit（包含 prompt/brief SHA、target count 和 violations），随后直接
+抛出 `AgentGenerationError`，不截断、不重写、不调用 author tool、不消耗 validation revision。r64 的
+`13,004 > 12,000` 正是该 fail-closed 路径；其 repetition `0.006357` 与 amplification `0.993127` 本身均未超限。
+
+repair 另有 target-local gate。每个带 `codec_span` 的 target 先绑定 checkpoint source SHA 和 marker/literal
+raw range；codec 改动只能落在这些 range（block marker 会扩展到平衡 block），codec config 只能改动引用该 target
+field 的结构。`router_contract` 明确是 whole-file target；声明范围外文件、span 外 codec/config、无效 source SHA
+或额外 repair tool 都是 violation。span/config/source 的 target-scope regression 会恢复 checkpoint 并以同一模型
+fresh retry 一次，不计 validation revision；同一 checkpoint 再次失败则 `repair_scope_failure_count += 1` 并
+fail-closed。额外 tool 或无 accepted patch 走独立的 stall retry。scope 计数与
+“没有任何接受的 patch”的 `repair_stall_retry_count`/`repair_stall_failure_count` 分开，避免把越界修改和空转混为
+同一种 provider 故障。
+
+## 16. r25--r67 真实 Codex 改进历史
 
 所有这些 run 都使用单一 pinned model/high、真实 Codex CLI 和生产 supervisor；synthetic 只是本地网页 fixture，
 不是模拟 LLM。失败 run 同样保留，不能只挑成功样本。
@@ -1098,12 +1195,170 @@ r40--r45 为零 tools。Luna/Terra/Sol 三个独立 fresh run 呈现相同状态
 availability，不是某一模型的模板选择。继续盲目重跑只会增加 token 与 wall；下一次 BeachAudio fresh run 应等
 provider surface 恢复，并以“是否产生 file patch/validate call”为首个诊断门。
 
+### 16.5 r46--r51：provider 恢复、compact brief 与 router contract
+
+| run | Prompt / Guide | 变化 | elapsed | tools / tokens | 结果 |
+| --- | --- | --- | ---: | ---: | --- |
+| r46 | v24 / v22 | 建立 provider-recovery controlled rerun，无代码改动 | 914.96s | 48 / 8,578 | select 成功；write transport error 后超时，部分文件已写，未 staging |
+| r47 | v25 / v23 | compact author brief 首次运行 | 1.87s | 0 / 0 | evaluation workspace 非空，provider 未启动 |
+| r48 | v25 / v23 | r47 同 hypothesis 重跑 | 1.87s | 0 / 0 | 同一非空 workspace fail-closed，暴露 preflight probe side effect |
+| r49 | v25 / v23 | stdio probe 使用临时 artifact root | 1.86s | 0 / 0 | preflight ready；四 phase surface 精确匹配 |
+| r50 | v25 / v23 | compact brief、prompt budget、markup samples、exact codec spans、无 author/repair MCP | 743.50s | 3 / 88,430 | 三次 file patch；router 非法拼接，三次 validation 后 fail closed |
+| r51 | v25 / v23 | `router_contract` replace-entire-file repair target | 902.47s | 0 / 0 | select 900s、0 token timeout，尚未进入 repair |
+
+r50 的 author prompt audit 是本轮最有信息量的成本证据：动态 prompt `11,576` bytes，brief `8,422` bytes，
+重复率 `0.001423`、amplification `0.992285`，均通过预算；但实际模型仍把新的 router 代码追加成：
+
+```python
+_original_route = route
+def route(...): ...
+```
+
+其中 `route` 尚未定义，且文件随后再次定义了另一个 `route`，导致历史 router load/route failure。r50 的
+`validation-attempt-1/2/3.json` 已保存每次失败；当时 router target patch 尚未接入，所以 repair target page 为
+空。v25 后续代码现在会把同类错误结构化为：
+
+```json
+{
+  "kind": "router_contract",
+  "file": "router.py",
+  "required_export": "route_url",
+  "allowed_scripts": ["0.py"],
+  "sample_urls": ["https://example.com/items/001"],
+  "expected_routes": [{"url": "https://example.com/items/001", "script": "0.py"}],
+  "replace_entire_file": true
+}
+```
+
+r51 是该修正的首次真实验证尝试，但 provider 在 select 阶段没有返回任何 event/token，不能算 repair 成功，不能
+把 router contract target 的确定性单测误写成真实 LLM 修复成功。在 r51 检查点，最新真实 staging 成功仍为 r37；
+r55 后续才以 synthetic fresh Sol 更新该结论，BeachAudio 仍未 staging。
+
+### 16.6 r52--r60：fresh fallback、BeachAudio repair 与 raw-text 根因
+
+r52--r60 全部使用本机 Codex CLI、reasoning `high`、`http://127.0.0.1:20171` 和单 run pinned model；没有第二个
+LLM judge。Luna、Terra、Sol 是不同 evaluation ID、workspace 与 report 的 fresh runs，不是同一 run 内自动切换。
+表中 tokens 是报告已完成 turn 可核算的 total；timeout turn 没有 `turn.completed` 时可能只留下 events/items，不能把
+0 或较小 token 数解释为 provider 没有内部计算。
+
+| run | model | 报告实际 Prompt / Guide | elapsed | tools / reported tokens | 结果 |
+| --- | --- | --- | ---: | ---: | --- |
+| r52 | Luna | v25 / v23 | 62.58s | 0 / 0 | select 60s stall 后调用 deterministic fallback，但 callback 参数签名错误，generation fail closed |
+| r53 | Luna | v25 / v23 | 662.63s | 0 / 0 | select 60s timeout 后 `canonical_apex_route` fallback 成功；author 600s 仅 start events，timeout |
+| r54 | Terra | v25 / v23 | 343.45s | 2 / 14,289 | select 成功；author 完成 1 command + 1 `file_change`，但 300s 未返回完整 turn/envelope |
+| r55 | Sol | v25 / v23 | 47.31s | 1 / 46,118 | synthetic 完整 staging；一次 `file_change`，0 revision，visible/holdout 全硬门通过 |
+| r56 | Sol | v25 / v23 | 1090.99s | 9 / 235,487 | BeachAudio 进入 repair；两次 validation 均为同一 5 targets，最终 600s timeout，未 staging |
+| r57 | Sol | v26 / v23 | 700.60s | 9 / 386,121 | codec spans 已进入 repair；三次 validation 后仍为全五页 historical drift，未 staging |
+| r58 | Sol | v26 / v23 | 1507.92s | 21 / 867,006 | 五次 validation，targets `5→3→3→3→2`；无改动 repair 浪费 revision，最终未 staging |
+| r59 | Sol | v27 / v24 | 613.60s | 0 / 14,253 | preflight/select 成功；synthetic author 600s 只有 start events、0 tool/0 author token |
+| r60 | Sol | v27 / v24 | 1.92s | n/a | BeachAudio preflight `ready`；没有 generation run，不能评价模板或 repair |
+
+v26 保持 v25 的 static select/write `1163/1281` chars 与相同 SHA，新增信息放在按 target 生成的 codec-span repair
+handoff，不让每个正常 turn 重付。v27 保持 select 不变，只给 write 常驻意图增加 107 chars，明确 actual-DOM 与
+raw-text/embedded-data 边界；Guide v24 再按 topic 披露 `common_shape` 规则。v28 的 static prompt/Guide bytes 也与
+v27 相同，只修动态 author/repair handoff。该演进把罕见修复细节留在失败时披露，而不是靠扩大常驻 prompt 解决。
+
+r52/r53 文件名带 `v26`，但报告内可复核的 `preflight.prompt.profile` 与 turn metrics 均为 v25；r56 亦为 v25。
+r57/r58 才是实际 v26。r52 的错误全文为
+`_deterministic_select_fallback() takes 1 positional argument but 2 positional arguments (and 2 keyword-only arguments) were given`；
+修正 callback 后，r53 的 select fallback count=1、strategy=`canonical_apex_route`，证明只在 Codex select timeout 且
+deterministic evidence 完整时可绕过 provider select stall，author 仍必须由同一个 pinned 模型真实完成。
+
+r55 是这一 fresh chain 的正对照。它完成一次 supervisor induction、零 LLM induction、零 re-induction，生成
+`0.py/0.codec.html/router.py`；visible 5/5、holdout 2/2 的 assert/round-trip 与 exact field micro-F1 均为 1.0，
+negative route 4/4、query/fragment stability 6/6，最终 staging/quality gate 均通过。该结果证明生产代码流程、
+zero-MCP author brief 和 Sol provider 可以闭环，但 fixture 是 synthetic，不能替代 BeachAudio 复杂 repair 证据。
+
+r57 的 codec span 已把五个初始 targets 各自锚定到当前 codec 的 start/end/SHA/excerpt；第一次 repair 后 target 从
+5 个 maximality/semantic 项变为 `holes metadata references unknown hole path ['region_34']`，下一轮又变成五页共同的
+三个 anchor drift。说明“告诉模型改哪里”比无 span 更精确，但不能弥补错误 target 语义或保证 patch 保留周边 literal。
+
+r58 把这个问题暴露完整。attempt 1 的五个 targets 中包含
+`region_49.script<img,span>`；报告显示该字段是 2794--2803 chars 的 YAHOO JavaScript，真实页面内容为
+`setHeader("<span ...>")`、`setBody("<img ... />")`、`setFooter("<span>...")` 等彼此分离的 JS 字符串，而不是
+HTML parser 下同位置的 DOM 子树。把它当 `must_lift_shared_markup` 后，模型拆解 script，随后出现
+`region_49.zoom_image_attributes`/anchor/round-trip 连锁失败。attempt 2 与 3 的 codec SHA 同为
+`56fef5a4...a435c`；两者之间的 repair turn 耗时 168.00s、102,066 tokens，只调用两个 MCP resource-list item、
+没有 `file_change`。旧 supervisor 仍计入下一 revision，证明 progress 必须由文件与 tool telemetry 判定，不能信任
+`finish` 文本。
+
+因此 v27/v24 的修复不是放松“最大模板”：actual DOM 中重复的 shared structure 仍必须 lift；仅 raw-text/embedded
+data 内的 tag-like 字符串保持 var。修复同时加入有序 `common_shape`、escape-aware codec span/raw offset、规范化
+historical field path、mask-aware round-trip evidence、repair checkpoint/progress/stall telemetry。r59 在进入 author
+前的 select 成功，但 author 600s 无 item/tool/token，属于 provider turn stall，没有实际覆盖上述 repair gate。
+r60 只证明同一 v27/v24 fingerprint、Sol/high、proxy 和四 phase stdio preflight 在 BeachAudio 环境 ready。
+
+r60 检查点的 v28 只修正动态 handoff 的工具真相：author/repair 明确没有 webarchiver MCP，不得再建议“按 prompt
+命名调用只读 MCP”；static prompt 与 Guide content SHA 和 v27 相同，profile 因 handoff 契约变化升级。当时尚无
+v28 fresh 真实 run；r61 后续以独立 Luna evaluation 补上成功正对照，而不是把 r59/r60 改名复用。
+
+### 16.7 r61--r64：v28 正对照、target-local v29 与 budget fail-closed
+
+r61--r64 均使用本机 Codex CLI、Luna/high、20171 proxy、独立 evaluation ID/workspace 和真实 production flow；
+四次 preflight 均为 `ready`，没有第二个 LLM judge，也没有单 run 自动换模。
+
+| run | fixture | Prompt / Guide | elapsed | tools / tokens | validation | 结果 |
+| --- | --- | --- | ---: | ---: | --- | --- |
+| r61 | synthetic | v28 / v24 | 64.83s | 1 / 28,800 | 0 failure / 0 revision | staging 成功；visible/holdout assert、round-trip、field、negative route 与 route stability 全为 1.0 |
+| r62 | BeachAudio | v28 / v24 | 731.37s | 5 / 548,424 | 3 failure / 2 revisions | targets `2→1→2`；一次 stall retry 后仍无 accepted in-scope patch，fail-closed，未 staging |
+| r63 | synthetic | v29 / v25 | 54.57s | 1 / 28,592 | 0 failure / 0 revision | staging 成功；与 r61 相同的全部质量 hard gates 为 1.0 |
+| r64 | BeachAudio | v29 / v25 | 16.79s | 0 / 8,505 | 0 failure / 0 revision | author prompt `13,004>12,000` bytes，在 author turn 前 fail-closed，未 staging |
+
+r61 首次给 v28 zero-MCP handoff 提供真实成功正对照。其 zero-target author prompt 为 3,931 bytes，Guide 1,771、
+brief 670，repetition 0、amplification 0.977618；一次 patch 后即通过 staging。r63 在相同 synthetic fixture 上把
+Guide 升到 v25：author prompt 4,047 bytes，Guide 1,887、brief 670，repetition 0、amplification 0.978245；agent
+elapsed 从 r61 的 62.25s 降到 51.98s、tokens 从 28,800 降到 28,592，但 provider latency 有噪声，能下的结论只是
+质量无回归和预算仍充足，不能把 10.26s 差值归因于 116-byte Guide 变化。
+
+r62 的三个 validation artifact 分别报告 2、1、2 个 targets。前两轮是 generic-field resolution；第三轮进入
+historical drift。当时 `Description` 同时有一个 `slot_absent` 与两个级联 `anchor_missing`，旧 reporting 的
+non-slot 优先级把 causal slot 隐藏为两个 anchor targets；当前实现已改为同一 failure 有 `slot_absent` 时只报告该
+slot，并用 marker span 定位，anchors 延后到重验证。之后两个 repair turn 都没有形成可接受变化，v28 的
+checkpoint/stall gate 恢复 draft、fresh retry 一次，最终以
+`file_change_must_succeed_exactly_once` fail-closed。它证明无进展 repair 不再白白消耗第三个 revision；但 v28
+尚无 target-local span/config gate，不能把 r62 写成 v29 scope gate 的真实验收。
+
+r64 的 preflight 与 select 正常，supervisor induction 也完成一次；六个 author targets 使 brief 达 9,627 bytes，
+合成 prompt 13,004 bytes。程序记录唯一 violation `bytes=13004>12000` 后在 author tool call 前停止，因此报告中的
+0 tool、0 validation failure、0 revision 是 budget gate 的预期语义，不是 provider stall。下一次 BeachAudio run
+必须先缩短或确定性分页 author evidence，同时保持 12,000-byte fail-closed 门；r66 后续正是保持 cap、缩短 evidence
+后的独立验证，不能通过静默截断 target 或放宽 cap 来制造一次“成功”。
+
+### 16.8 r65--r67：budget 通过后的 scope gate 真实验证
+
+| run | fixture | Prompt / Guide | elapsed | tools / tokens | author budget | validation / scope | 结果 |
+| --- | --- | --- | ---: | ---: | --- | --- | --- |
+| r65 | synthetic | v29 / v25 | 95.08s | 1 / 20,642 | 4,047 bytes，0 targets，pass | 0 failure / 0 revision | staging 成功；visible/holdout 全部质量 hard gates 为 1.0 |
+| r66 | BeachAudio | v29 / v25 | 679.40s | 3 / 434,796 | 11,356 bytes，6 targets，pass | 1 validation failure；scope retry=1、scope failure=1 | EOF newline 越界后 fail-closed，未接受 repair、未 staging |
+| r67 | BeachAudio | v29 / v25 | 716.49s | 10 / 433,134 | 11,356 bytes，6 targets，pass | 4 validation failures；3 accepted revisions；scope retry=1、scope failure=1 | EOF normalization 生效；后续非 EOF insert/delete 越界 fail-closed，未 staging |
+
+r65 与 r63 使用相同 synthetic fixture 和 v29/v25 profile；r65 的 token 下降而 wall time 上升，仍只能视为 provider
+latency/缓存差异，不能归因于 prompt 语义变化。r66 是 r64 的关键后续：budget 已通过，author 完成一次 patch 并
+触发 validation；但 patch 在 `0.codec.html` 删除了 supplied target 范围之外的 EOF newline，精确报告为
+`outside_repair_target_changed:0.codec.html:delete@43641:43642`。scope gate 恢复 checkpoint 并 fresh retry 一次，
+第二次仍越界，随后 `repair_scope_failure_count=1` fail-closed。由于没有任何 repair 被 validation 接受，r66 只证明
+target-local gate 能拒绝 EOF 范围漂移，不证明 BeachAudio 模板结构、字段提取或最终 round-trip 质量。
+
+r67 保持 r66 的 author prompt/brief SHA 与预算数值不变，只带入 EOF normalization 修复。四份 validation artifact
+均可审计，前三个 repair cycles 最终被接受并分别记录 revision 1/2/3，证明尾部 newline 不再造成假 scope failure。第四个
+checkpoint 后，首次 repair 越界删除 `0.codec.html:delete@12484:12523`；scope retry 后有一次 unchanged stall，最终
+repair 又在 `insert@12527:12527` 越界，因而 `repair_scope_failure_count=1` fail-closed。该 run 只验证 EOF
+normalization 与 target-local 拒绝路径；没有任何最终 repair/staging 结果可用于断言 BeachAudio 模板质量。
+
 ## 17. 当前确定性复测与证据索引
 
-Prompt/repair 改动后，完整 `site_ai_* + template_tree_* + codec_* + runtime_safety` 相关回归约 917 项全部通过；
-`compileall` 与 `git diff --check` 通过。新增回归明确覆盖：非 canonical codec 同轮仍报告 historical drift、
-expected/observed/capture ID target、fresh repair、repair 零 MCP、validation attempt 持久化、write-stall retry 和
-bootstrap semantic target 预计算。
+当前共享工作树的 `site_ai_* + template_tree_* + codec_* + runtime_safety` 相关回归合计 992 passed；
+`compileall` 与 `git diff --check` 亦通过。v25/v23 及 v29/v25 回归覆盖：self-sufficient author brief、prompt bytes/
+repetition/amplification budgets、长值 SHA/first-difference metadata、deterministic target pages、router-contract
+replace-entire-file、真实 MCP stdio probe、side-effect-free preflight、repair checkpoint/progress/stall 和 target-local
+scope gate。上述计数是确定性测试结果，不把 r61/r63/r65 的真实 LLM 成功当作第二个质量 oracle。
+
+v27/v24 后续回归面增加 raw-text/embedded-data exclusion、ordered `common_shape`、escape-aware codec spans、
+mask-aware round-trip evidence、repair checkpoint/progress/stall 和失败 benchmark telemetry；v28 又增加 author/repair
+zero-MCP handoff 一致性；v29/v25 增加 prompt budget fail-closed 与 target-local scope retry/failure 计数。r64
+验证了 budget gate 的拒绝路径，r61/r63/r65 验证了正常 author/staging 路径；r66 验证了 scope gate 对 EOF newline
+越界的拒绝路径；r67 验证 EOF normalization 后可接受 3 个 revisions，并最终拒绝后续非 EOF scope insert/delete。
+r62 仍是 v28 stall 对照；r66/r67 均未 staging，不能冒充 BeachAudio 模板质量验收。
 
 同一代码的 deterministic 数据集报告为
 `.artifacts/codec-benchmark/report-maximal-k2-post-v24-v12.json`：四站 SWDE + 4 Dragnet cases，status `ok`，
@@ -1111,7 +1366,7 @@ elapsed `601.33s`，`uses_real_llm=false`；SWDE induction self-consistency/fixe
 均 1.0，Dragnet evidence content recall/noise-free completeness/round-trip 均 1.0。最新专用 induction timing 为
 `.artifacts/codec-benchmark/report-induction-post-v24-k2-k5-k10-v10.json`，详见 dataset 文档 §14。
 
-r25--r45 主报告按文件名保存在 `.artifacts/site-ai-codex-eval/`；其中应优先审计：
+r25--r67 主报告按文件名保存在 `.artifacts/site-ai-codex-eval/`；其中应优先审计：
 
 - r33 supervisor bootstrap：`synthetic-terra-v18-guide-v17-r33-supervisor-write.json`；
 - r34--r37 A/B：`synthetic-luna-v20-guide-v18-r34-real.json` 到
@@ -1120,9 +1375,268 @@ r25--r45 主报告按文件名保存在 `.artifacts/site-ai-codex-eval/`；其�
 - r42 validation attempt：`synthetic-luna-v24-guide-v22-r42-repair-targets.json`；
 - r43--r45 author stall：`synthetic-luna-v24-guide-v22-r43-author-stall-retry.json`、
   `synthetic-terra-v24-guide-v22-r44-author-stall-fallback.json`、
-  `synthetic-sol-v24-guide-v22-r45-author-stall-fallback.json`。
+  `synthetic-sol-v24-guide-v22-r45-author-stall-fallback.json`；
+- r46 provider recovery：`swde-beachaudio-luna-v24-guide-v22-r46-provider-recovery.json`；
+- r47/r48 workspace preflight failure 与 r49 side-effect-free probe：
+  `swde-beachaudio-luna-v25-guide-v23-r47-compact-author.json`、
+  `swde-beachaudio-luna-v25-guide-v23-r48-compact-author.json`、
+  `swde-beachaudio-luna-v25-guide-v23-r49-preflight.json`；
+- r50 compact author/router failure：`swde-beachaudio-luna-v25-guide-v23-r50-compact-author.json`；
+- r51 router repair target timeout：`swde-beachaudio-luna-v25-guide-v23-r51-router-repair-target.json`；
+- r52 fallback callback bug 与 r53 Luna author timeout：
+  `synthetic-luna-v26-guide-v23-r52-select-fallback.json`、
+  `synthetic-luna-v26-guide-v23-r53-select-fallback.json`；
+- r54 Terra timeout 与 r55 Sol success：`synthetic-terra-v26-guide-v23-r54-provider-fallback.json`、
+  `synthetic-sol-v26-guide-v23-r55-provider-fallback.json`；
+- r56--r58 BeachAudio repair：`swde-beachaudio-sol-v26-guide-v23-r56-expanded.json`、
+  `swde-beachaudio-sol-v26-guide-v23-r57-repair-spans.json`、
+  `swde-beachaudio-sol-v26-guide-v23-r58-repair-rollback.json`；
+- r59 v27/v24 preflight + provider stall：`synthetic-sol-v27-guide-v24-r59-preflight.json`、
+  `synthetic-sol-v27-guide-v24-r59-progress-gate.json`；
+- r60 BeachAudio preflight only：`swde-beachaudio-sol-v27-guide-v24-r60-preflight.json`；
+- r61 v28/v24 synthetic Luna success：`synthetic-luna-v28-guide-v24-r61-preflight.json`、
+  `synthetic-luna-v28-guide-v24-r61-real.json`；
+- r62 v28/v24 BeachAudio repair-stall failure：`swde-beachaudio-luna-v28-guide-v24-r62-preflight.json`、
+  `swde-beachaudio-luna-v28-guide-v24-r62-real.json`；对应 run-dir 保存三份 `validation-attempt-N.json`；
+- r63 v29/v25 synthetic Luna success：`synthetic-luna-v29-guide-v25-r63-preflight.json`、
+  `synthetic-luna-v29-guide-v25-r63-real.json`；
+- r64 v29/v25 BeachAudio prompt-budget fail-closed：`swde-beachaudio-luna-v29-guide-v25-r64-preflight.json`、
+  `swde-beachaudio-luna-v29-guide-v25-r64-real.json`；
+- r65 v29/v25 synthetic Luna success：`synthetic-luna-v29-guide-v25-r65-real.json`；
+- r66 v29/v25 BeachAudio EOF scope failure：`swde-beachaudio-luna-v29-guide-v25-r66-real.json`；对应 run-dir 保存
+  `validation-attempt-1.json` 与 `repair_scope_retry/repair_scope_failed` audit events；
+- r67 v29/v25 BeachAudio EOF-normalized scope failure：
+  `swde-beachaudio-luna-v29-guide-v25-r67-eof-normalized-real.json`；对应 run-dir 保存四份
+  `validation-attempt-N.json`、3 个 `validation_revision` 及最终 non-EOF scope failure events。
 
 post-v24 顺序报告为 `.artifacts/codec-benchmark/order-invariance-post-v24-k2-k5-k10.json`：12/12 site-k rows
 codec sequence byte/SHA exact equality，36/36 named order runs 通过全部 hard gates，204/204 页面 zero drift +
 byte-exact round-trip；字段/hole/form signature 因完整 serialized codec bytes 相同而完全一致。精确 distinct-order
 分母、报告 SHA 和成本见 dataset 文档 §14.5。
+
+## 18. Live 自主探索评测（pixiv，r68 起）
+
+2026-07-18 起新增 live fixture 评测线：不预置任何页面证据，只登记入口 URL；select 阶段的真实 LLM 通过
+有界 `fetch_live_url` MCP 工具自主探索站点（http 原始 HTML / browser 渲染 DOM 两种 transport），每次抓取
+经真实 capture 通道落成 `get_urls + artifacts + get_captures` 行（含 started_at/finished_at 抓取时间戳），
+induction 与全部确定性门继续只消费存量 capture。终点从 review staging 扩展到真实抓取落库：staging 通过后
+harness 在隔离 workspace 内用 staged 包对真实 URL 执行（staging trial 语义，产生 site_ai_record_views），
+并将 manifest.plans 注册进隔离库 crawl_plans、用 PlanRunner 立即跑一有界切片。仍不 promote。
+
+### 18.1 固定参数（用户 2026-07-18 拍板）
+
+- 模型 `gpt-5.6-luna`，reasoning effort **xhigh**（生产钉死值从 high 改为 xhigh；`exact_reasoning_effort`
+  预检同步）。luna 无 ultra；terra/sol 具备 low–ultra 全档（后续对比矩阵用）。
+- 站点流量走 `http://127.0.0.1:20171`；匿名抓取（无登录态，无 R-18）。
+- 目标：pixiv `tags/マリア様がみてる` 的 novels/manga/illustrations 三入口。
+- 归档层级：小说全文完整保存；漫画/插画第一阶段完整元数据+原图 URL，第二阶段补原图二进制。
+- 完全 LLM 自主探索：只给入口 URL；无预置证据、无 SELECT 证据预载路径（live 模式下 evidence bootstrap
+  被探索取代，`inspect_select_evidence` 与 `fetch_live_url` 成功计数都可满足 select 证据门）。
+
+### 18.2 新机制（Prompt v30 / mainline 代码）
+
+- `fetch_live_url`（select 直连）：同 apex 门（registrable domain）、DB 计数预算（默认 40，跨 turn/重启不
+  重置；软删除行也计入，重抓无法回收预算）、最小间隔节流（默认 2s）、代理取环境变量；成功落 COMPLETED
+  capture+artifact，失败也落 FAILED capture 行；同 URL 重抓 supersede（软删）旧 live capture，保证 induction
+  与 historical 验证每 URL 只见一个 DOM（最新渲染视图获胜），round-trip 一致性由此保住。
+- `update_notes`（select 直连）+ 既有 `read_notes`：跨站点持久全局笔记（scripts_root/site_packages/
+  global_notes.md，≤4000B 全量替换）。benchmark 在 run 前从 repo 侧 `.artifacts/site-ai-notes/global_notes.md`
+  播种进隔离 workspace，run 后收割回 repo 并报告 sha256/changed——笔记跨 run 跨站点存活，作为后续站点的
+  prompt 增强。
+- live 模式 author 契约 = `supervisor_write` + `plans` 两个 guide topic 拼接（author 仍零 MCP，主动计划语法
+  必须在契约内给足）；author brief 增加 `exploration` 节（≤10 行非 HTML capture 概要——即探索发现的 JSON
+  API 证据——加 ≤1500 字符全局笔记）。12,000-byte author prompt hard cap 不变。
+- select prompt（live 变体，自足）：探索纪律（http 优先、确认客户端渲染才用 browser、入口+代表详情页+
+  翻页/JSON API 探测、禁止重复与批量）、证据底线（每页型 ≥2 个同构 HTML capture；JSON capture 不进
+  induction 但作为 plans 证据，要求记录 API URL 形状/翻页参数/新鲜度排序）、笔记先读后写、决策协议不变。
+- Playwright live 抓取超时提升到 90s（pixiv 经代理 networkidle 实测 ~28s，默认 30s 贴边）。
+- 隔离协议不变：file SQLite、workspace 外置、fail-closed 语义、无第二个 LLM judge 全部保留；1538 项
+  存量单测保持绿（新增 live-fetch 单测 12 项）。
+
+### 18.3 确定性冒烟（scripted agent，先于 r68 真实 LLM run）
+
+脚本化 agent_turn 走完整生产链(真实 pixiv 抓取经 20171 代理):live fetch(http+browser)→真实 capture 落库
+→supervisor induction→author scaffold+router+plans→draft validation→staging→live execution。该冒烟用于把
+基础设施缺陷与 LLM 行为缺陷分离,暴露并修复了五个真实问题:
+
+1. browser 30s 超时贴边(pixiv 经代理 networkidle ~28s)→ live overlay 设 90s。
+2. 同 URL http/browser 双 capture 破坏 historical round-trip → `fetch_live_url` supersede 语义(软删旧 live
+   capture,每 URL 只见最新 DOM;预算含软删行防重抓回收)。
+3. 冒烟脚本 author 重试非幂等(write_stall retry 下重复 induce)→ harness 侧先查 codec 存在。
+4. **机器派生 record_schema 把嵌入式 JSON 路径标成 required**(`_derived_record_schema` 用载体 hole 的
+   presence 决定 requiredness;`__NEXT_DATA__` 载体永远存在 → 它投影出的每条 JSON 路径全部 required,
+   包括 pixiv 每会话变动的 `~test.ab.*` A/B 旗标——同一 profile 明明测出 `present_on=1/2`,派生 schema 却
+   要求必在,任何真实执行必然 `record_assert_fail`)。修复:embedded carrier 投影出的字段一律 optional
+   (载体 presence 证明的是载体,不是每条路径);requiredness 只对普通 DOM var 生效。
+5. **派生 meta 缺 runtime_asserts 导致契约默认 `body_not_empty=True`**,而详情页记录并无 body/content/text
+   字段,即使修掉 #4 也会死在 "body is empty"。修复:机器派生 meta 显式发 `body_not_empty=
+   schema 是否 require body 类字段`——机器派生断言必须对归纳样本自身可满足;LLM 作者显式授权的
+   runtime_asserts 不受影响。
+
+修复 #4/#5 后冒烟整链全绿:service staging→live execution passed(trial captures 2/2 ok、plans.py 真实打
+`/ajax/search/novels` JSON API 存回 10 条含 updateDate 的条目、submit 5 详情 URL、2 条 site_ai_record_views
+含 created_at 时间戳、crawl_plans active 且 next_run_at 已排程)。全部 1538+ 单测绿。
+
+r68 起的真实 LLM live run 记录接续于此。
+
+### 18.4 r68（Luna/xhigh，首轮真实自主探索）— 探索满分，败于 author prompt 预算门
+
+`pixiv-luna-v30-guide-v25-r68-live-real`，2026-07-18。select 单 turn 442.8s,84 次工具调用,
+1,876,525 input tokens(其中 1,757,952 cached)/13,869 output tokens。
+
+**LLM 自主探索质量超出预期**(35 captures:14 HTML+18 JSON+3 JS bundle,27 成功 8 失败):
+
+- 从三个 tag 入口出发,自行发现全部核心 JSON API:`/ajax/search/{novels,manga,illustrations}/TAG`
+  (含 `order=date_d&p=N` 翻页与全部 query 旗标)、详情 `/ajax/novel/{id}`、`/ajax/illust/{id}`、
+  媒体 `/ajax/illust/{id}/pages`。
+- 为恢复 API 路由主动抓了 Next.js 页面 JS bundle(`pages/tags/[word]/[tagType]-*.js` 等)——
+  从 bundle 逆向 route 模板,这是 prompt 里没教的策略。
+- 每页型抓了 ≥2 个同构 HTML 详情页满足 induction 证据底线;重抓触发 supersede 语义正常。
+- `update_notes` 写回 1161B 高质量跨站笔记(Next.js 原始 HTML 优先/route-specific JSON feed 恢复法/
+  list-detail 分离+fetched_at/主动计划 page-1 降序水位停止法/induction 证据规则)——收割回 repo,
+  r69 起自动播种。
+
+select 后 supervisor write bootstrap 确定性链全部完成(induction+profile 2 markup+1 semantic targets
++3 codec spans+validation)。**败点=基础设施缺陷 #6**:author prompt 预算门 `bytes=14117>12000;
+repetition_ratio=0.126>0.12`。归因:`_exploration_write_bootstrap` 把 10 行 non_html_captures
+(capture_id+content_type+percent-encoded URL,日文 tag 编码后 3 倍膨胀)原样塞进 author brief
+(exploration 节 3559B),同构 URL 行重复推高 repetition。author 零 MCP,capture_id/content_type
+对它毫无用处——真正的信号只有解码后的 API URL 形状。
+
+修复(代码级,非 prompt):exploration 节改为 `api_endpoints`(JSON-only、按 path 去重、URL 解码、
+≤6 条)+ notes,整节 `_author_brief_exploration` 硬 clamp ≤1200B(notes 按剩余预算截断)。r68 实测
+bootstrap 回放:14117→11817 bytes,repetition 0.077,零违规。新增单测覆盖(端点去重/解码/HTML 排除/
+字节上限/notes 截断)。1591 项全绿。
+
+### 18.5 r69(Luna/xhigh,修复后重跑)— 探索+bootstrap+author 全过,败于 restart 续写的 codec 冻结门
+
+`pixiv-luna-v30-guide-v25-r69-live-real`,2026-07-19。select 探索再次高质量完成(36 captures,含
+`/ajax/illust/{id}/pages` 媒体端点),author prompt 预算门通过(11823B,repetition 0.070——#6 修复生效)。
+三 turn:select request_folder → write **request_restart**(理由:"The single required patch could not
+match the supplied codec context")→ 续写 turn 完成 file_change 并 finish。
+
+**败点=基础设施缺陷 #7**:`restart_write` 把续写前存在的**所有** codec 冻结为 byte-identical
+(`protected_codec_signatures` 含 bootstrap 刚产出的 codec)。但 targeted_edit 模式下 AUTHOR BRIEF 本身
+就要求对该 codec 做 markup/semantic/equality 目标编辑——author 第一 turn 因 apply_patch 上下文错位失败
+请求 restart,续写 turn 正确完成了 brief 要求的编辑,却被 "restart continuation must preserve completed
+codecs: 0.codec.html" 拒杀。两条指令互相矛盾,targeted_edit + restart 组合必死。
+
+修复:冻结集改为「grant baseline 继承的 codec(append-only 包)+ 首 write turn 已完成修改的 codec
+(相对 write baseline 已变)」;仍处 bootstrap 原始状态的 codec 保持可编辑(pending 的 brief 目标),
+路径集不变/禁止 re-induction/finish 后完整验证三道门继续把关。restart prompt 同步声明可编辑边界。
+配套测试更新(既有 overwrite/delete 冻结用例语义不变——那些模拟的是 write-baseline 后未再动的场景)。
+
+### 18.6 r70(Luna/xhigh)— 网关退化假阴性:零工具调用,"MCP tools unavailable"
+
+`pixiv-luna-v30-guide-v25-r70-live-real`,2026-07-19 01:59。select 两 turn 均 no_write,理由都是
+"webarchiver MCP tools are unavailable",**全程零工具调用**,TTFT 543s(r69 同配置正常)。事后诊断:
+- rollout 对比 r69:developer message、turn_context、world_state 逐字节相同——不是我方配置回归;
+- 独立 stdio probe(r70 完整 env):select 相位 9 工具全部正常列出;
+- 网关恢复后用**生产 argv 原样**(unified_exec + mcp_servers.webarchiver + env_vars)重放:模型正常调用
+  `mcp__webarchiver__list_tools` 并列出全部 13 个 select 工具。
+结论:上游网关(127.0.0.1:8317 后端)在该时窗内退化,模型侧看不到 MCP 工具面;属环境瞬态而非代码缺陷。
+处置:同参数直接重试(r71)。附带发现:`--strict-config` 在本机 config.toml(含 `disable_response_storage`)
+上必然失败,生产代码的 local_config_compat 降级路径每 turn 都在生效——工作正常,但意味着 strict-config
+从未真正生效于本机评测。
+
+### 18.7 r71(Luna/xhigh)— restart 修复生效,深入 validation repair,败于 repair 的 shell 禁令
+
+`pixiv-luna-v30-guide-v25-r71-live-real`,2026-07-19 03:20。链路显著加深:select 探索(28 captures)→
+bootstrap → author(request_restart:"marker context did not match" → 续写 turn 在 #7 修复下正常完成
+codec 目标编辑+0.py+router.py)→ finish → **draft validation**。作者产出质量高:router 用
+scheme/host/path 正则精确路由 `/artworks/N`、`/novel/show.php`、`/tags/*/{novels,manga,illustrations}`
+三页型,codec url_patterns 一致,10 样本 induction。
+
+validation 发现真实模板缺陷:historical round-trip 样本 [6,7,8,9] 在 `region_18` 锚点前出现
+`<!--$--><!--/$-->`(React Server Components 水合注释,详情页有/tag 页无)→ 产出 1 个
+historical_drift repair target(含 codec_span 精确 match_start/match_end)。这正是确定性门应有的行为。
+
+**败点=基础设施缺陷 #8**:repair 相位提示词命令 "call file_change once...Never call command_execution",
+但 repair turn 面对的是 72KB 单行 codec,target 只给 380 字符 excerpt——模型不 read 无法构造能匹配的
+apply_patch hunk。实录:repair turn 1 盲改 apply_patch 失败 → 被迫用 shell(rg/sed)定位真实字节 →
+补丁成功且落在 span 内,却因 `forbidden_repair_tools:command_execution` 整体丢弃;fresh retry 收到
+"Call no other tool" 更强禁令 → 模型这次服从,盲 apply_patch 失败一次即放弃,finish 时零改动 →
+`draft_unchanged` 失败收场。禁令制造了它自己要防的失败。
+
+修复(与门的真实目的对齐):`inspect_repair_progress` 容忍 command_execution(shell **读**是构造合法
+补丁的前提);shell **写**依然被既有门捕获——draft 变化必须恰好一次成功 file_change 且落在 target span
+内,否则 `file_change_must_succeed_exactly_once`/scope 门照样拒绝。三处 repair 提示词同步改为
+"先 shell 读 span 周围真实字节,再恰好一次 apply_patch,shell 永不写"。1591 项全绿。
+
+### 18.8 r72(Luna/xhigh)— 网关 MCP 工具面再次对模型不可见(同 r70 类瞬态)
+
+`pixiv-luna-v30-guide-v25-r72-live-real`,2026-07-19 05:51。select 两 turn 23.7s 内零工具调用即
+no_write("mcp__webarchiver__read_notes and mcp__webarchiver__fetch_live_url are unavailable")。
+独立最小探针(生产 argv,low effort,任务只有"调 list_tools 报数量")复现:模型回答"that tool isn't
+available in this session"且 rollout 无 mcp_tool_call item——与 r71 时段同探针正常调用形成对照。
+确认为上游网关(8317)对 MCP 工具面注入的间歇性丢失,非本仓代码回归(r70 同因)。
+
+处置:新增 gated launcher(`$CLAUDE_JOB_DIR/tmp/r73_gated_launch.sh`):每 5 分钟跑一次最小 MCP 探针,
+探针确认模型真实调用到 `mcp__webarchiver__list_tools` 后才启动 r73 正式 run(上限 18 次/90 分钟)。
+教训:live 评测应在 preflight 增加"模型侧 MCP 可见性"探针(现有 preflight 只验证 stdio server 本身
+可启动,不能捕获网关层丢失)。
+
+### 18.9 r73 与持久化 gated 重启器
+
+网关 MCP 不可见瞬态从 2026-07-19 05:51 持续到 12:59(7 小时)。12:59 探针转绿后 r73 自动启动,但正式
+run 的 select 再次零工具 no_write——网关只恢复了一个探针窗口又立即退化(r73 后 low/xhigh 复检探针均
+失败,排除 effort 相关)。r73 与 r70/r72 同签名,不计入模板/prompt 质量证据。
+
+处置升级:`r74_persistent_launch.sh` 常驻重启器——每 10 分钟探针;健康即启动下一轮(r74 起顺序编号);
+run 结束后按签名分类:`success` 停机、`gateway`(select no_write+零工具)自动换下一编号重试(≤5 次)、
+`real`(其他任何失败)停机待分析。这样网关抖动不再消耗人工注意力,真实失败第一时间冻结现场。
+
+（收口更新:常驻重启器随后连续探针 8 个周期(13:16–14:27)均不健康,按用户指示于 14:3x 停机收口;
+r74+ 未启动。重启器脚本保留在 `$CLAUDE_JOB_DIR/tmp/r74_persistent_launch.sh` 可随时重启。）
+
+### 18.10 本轮收口总结(2026-07-19,r68–r73)
+
+**目标回顾**:Luna/xhigh 完全自主探索 pixiv 三 tag 入口 → 生成包 staging → 隔离环境真实抓取落库。
+六轮真实 run 尚未到达完整闭环,但每一轮失败都被精确归因并转化为平台修复;整条 live 链路的确定性
+部分已由冒烟验证全绿。
+
+**已达成**:
+
+1. **live 评测基础设施全量建成**(§18.2):`fetch_live_url`/`update_notes` select 直连工具、supersede
+   语义、笔记播种/收割、live fixture 编排(preflight→生成→staging 评估→live execution→双 gate)、
+   select timeout live overlay 3600s。
+2. **确定性冒烟整链绿**(§18.3):scripted agent 走生产链对真实 pixiv:staging→live execution passed
+   (trial captures 2/2、plans 真实打 `/ajax/search/novels` JSON API、site_ai_record_views 落库带
+   created_at 时间戳、crawl_plans 注册+排程)。终点语义(真实抓取落库+爬取时间+主动计划)已被
+   平台层证明可达。
+3. **五个真实平台缺陷被真实 run 揪出并修复**(#4–#8,§18.3–18.7):机器派生 record_schema 的
+   embedded-required 矛盾、派生 meta 缺 runtime_asserts、author brief exploration 节超预算、restart
+   续写 codec 冻结与 targeted_edit 互斥、repair 禁 shell 使大 codec 补丁不可构造。全部配套单测,
+   1591 项全绿。
+4. **LLM 能力信号明确为正**:r68 探索满分(35 captures 自主发现全部 JSON API+JS bundle 逆向路由,
+   这是 prompt 没教的策略;笔记 1161B 高质量);r71 已深入 validation repair,确定性门正确抓到真实
+   RSC 水合注释 drift(`<!--$--><!--/$-->`,详情页有/tag 页无)并产出精确 codec_span repair target。
+   失败全部是平台门与瞬态,没有一例是模型不会做。
+
+**未达成与阻塞**:
+
+- 完整 staging+live-execution 闭环的真实 LLM run 尚无:r68/r69/r71 各倒在一个已修复的平台门;
+  r70/r72/r73 倒在上游网关(8317)对 MCP 工具面的间歇性丢失(05:51 起累计 >8.5 小时不可用,仅
+  12:59 恢复一个探针窗口)。网关瞬态签名固定:select no_write+零工具+"MCP tools unavailable",
+  配置与正常轮逐字节无差异,最小探针可独立复现。
+- 对比矩阵(luna/terra/sol × low–max/ultra)未开始——前置条件是流程闭环。
+
+**复跑指引**(网关恢复后):
+
+```
+bash /root/.claude/jobs/9fc60ac8/tmp/r74_persistent_launch.sh   # 常驻:探针健康→自动跑 r74+
+# 或手动单轮:
+python3 scripts/benchmark_site_ai_codex.py --run --fixture live \
+  --entry-url <三个 tag URL> --proxy http://127.0.0.1:20171 \
+  --mission '<归档任务>' --evaluation-id pixiv-luna-v30-guide-v25-r74-live-real
+```
+
+**制度化教训**:
+
+- live preflight 的 stdio probe 只证明 MCP server 本身可启动,证明不了"模型侧工具可见"——正式 run
+  前应加最小网关探针(生产 argv+low effort+一句"调 list_tools 报数量",看 rollout 有无
+  mcp_tool_call item)。
+- `--strict-config` 在本机 config.toml(`disable_response_storage`)恒失败,每 turn 都走
+  local_config_compat 降级重试——工作正常但浪费一次进程启动,且 strict 校验从未真正生效。
+- 失败分类要看签名不看结论:同是 "no_write",r70/r72/r73(零工具+unavailable)是环境,若带着工具
+  调用与探索证据则是模型决策——混淆两者会把网关抖动误记成模型退步。

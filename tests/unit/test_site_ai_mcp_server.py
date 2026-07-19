@@ -64,7 +64,13 @@ def test_meta_list_describe_call_progressive_disclosure() -> None:
 
     guide = meta.call_tool("read_generation_guide", {"topic": "codec"})
     assert guide["status"] == "ok"
-    assert guide["version"] == "site-ai-generation-guide-v22"
+    assert guide["version"] == "site-ai-generation-guide-v25"
+    assert "replace the existing marker" in guide["content"]
+    assert "common_shape_total" in guide["content"]
+    supervisor_guide = meta.call_tool(
+        "read_generation_guide", {"topic": "supervisor_write"}
+    )
+    assert "never append a second marker/comment" in supervisor_guide["content"]
     package = meta.call_tool("read_generation_guide", {"topic": "package"})
     assert "scripts.system.site_script_base" in package["content"]
     assert "do not inspect the repository" in package["content"]
@@ -75,7 +81,8 @@ def test_meta_list_describe_call_progressive_disclosure() -> None:
     assert "without inlining" in guide["content"]
     assert "bounded codec_path/hash/chars" in guide["content"]
     assert "direct tool never overwrites" in guide["content"]
-    assert "Repeated HTML tags/literals inside a rich hole prove the template is not maximal" in guide["content"]
+    assert "Repeated actual-DOM tags/literals inside a rich hole prove the template is not maximal" in guide["content"]
+    assert "raw_text_value or embedded_data_value" in guide["content"]
     assert "Coexisting stored holes need unique record addresses" in guide["content"]
     assert "Induction already freezes every scope-safe, full-sample exact equality" in guide["content"]
     assert "After any structural or field edit" in guide["content"]
@@ -145,6 +152,8 @@ def test_select_phase_exposes_only_evidence_and_blocks_authoring_tools() -> None
         "fetch_artifact_content",
         "fetch_capture_summary",
         "read_notes",
+        "update_notes",
+        "fetch_live_url",
     }
     assert {item["name"] for item in meta.list_tools()["tools"]} == expected
     assert [item["name"] for item in meta.mcp_tool_definitions()] == [
@@ -302,53 +311,39 @@ def test_repair_phase_exposes_only_focused_codec_repair_tools() -> None:
         assert execute(name, {}) == blocked
 
 
-def test_author_phase_exposes_review_tools_and_programmatically_blocks_induction() -> None:
+def test_author_phase_exposes_no_mcp_tools_or_meta_escape_hatch() -> None:
     context = _context(phase="author")
     meta = SiteAiMetaTools(context)
     definitions = meta.mcp_tool_definitions()
     names = [item["name"] for item in definitions]
 
-    assert names == [
-        *AUTHOR_DIRECT_TOOL_NAMES,
-        *[item["name"] for item in META_TOOL_DEFINITIONS],
-    ]
-    assert "induce_page_codec" not in names
-    assert "merge_page_codecs" not in names
-    direct = {item["name"]: item for item in definitions}
-    assert direct["read_generation_guide"]["inputSchema"]["properties"]["topic"]["enum"] == [
-        "supervisor_write",
-        "plans",
-        "finish",
-    ]
-    assert all(direct[name]["description"].startswith("AUTHOR ") for name in AUTHOR_DIRECT_TOOL_NAMES)
+    assert AUTHOR_DIRECT_TOOL_NAMES == ()
+    assert names == []
+    assert meta.list_tools()["tools"] == []
 
     execute = build_site_ai_tool_executor(context)
     assert execute is not None
-    for name in ("induce_page_codec", "merge_page_codecs"):
+    for name in (
+        "read_generation_guide",
+        "query_artifacts",
+        "fetch_artifact_content",
+        "assert_codec",
+        "profile_codec_holes",
+        "scan_codec_relations",
+        "validate_codec",
+        "induce_page_codec",
+        "merge_page_codecs",
+    ):
         blocked = {"status": "error", "error": "phase_blocked", "phase": "author", "tool": name}
         assert meta.describe_tool(name) == blocked
         assert meta.call_tool(name, {}) == blocked
         assert execute(name, {}) == blocked
-    assert dispatch_meta_tool(meta, "induce_page_codec", {}) == {
-        "status": "error",
-        "error": "phase_blocked",
-        "phase": "author",
-        "tool": "induce_page_codec",
-    }
-    assert dispatch_meta_tool(meta, "merge_page_codecs", {}) == {
-        "status": "error",
-        "error": "unknown_meta_tool",
-        "name": "merge_page_codecs",
-    }
-
-    assert meta.call_tool("read_generation_guide", {"topic": "supervisor_write"})["status"] == "ok"
-    for topic in ("codec", "write"):
-        assert meta.call_tool("read_generation_guide", {"topic": topic}) == {
+    for name in ("list_tools", "describe_tool", "call_tool"):
+        assert dispatch_meta_tool(meta, name, {}) == {
             "status": "error",
             "error": "phase_blocked",
             "phase": "author",
-            "tool": "read_generation_guide",
-            "topic": topic,
+            "tool": name,
         }
 
 

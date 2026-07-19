@@ -6,6 +6,7 @@ import hashlib
 import html as html_lib
 import json
 import re
+from collections.abc import Mapping, Sequence
 from pathlib import Path
 from typing import Any, Callable
 
@@ -13,6 +14,11 @@ from sqlalchemy.orm import Session
 
 from webarchiver.site_ai.agent_lease import FinishArtifacts
 from webarchiver.site_ai.codec_governance import prepare_codec_template
+from webarchiver.site_ai.codec_span_evidence import (
+    CodecSpanEvidenceError,
+    codec_literal_span,
+    codec_marker_spans,
+)
 from webarchiver.site_ai.package_crawlers import (
     observe_codec_round_trip_samples,
     sample_html,
@@ -56,11 +62,12 @@ _GENERIC_FIELD_RE = re.compile(r"region_(\d+)\Z")
 _MARKUP_KINDS = frozenset({"open", "close", "void"})
 _MAX_PLAIN_REVIEW_FIELDS = 3
 _MAX_MARKUP_REVIEW_FIELDS = 2
-_MAX_EXACT_EQUAL_RELATION_TARGETS = 64
-_MAX_SHARED_MARKUP_TARGETS = 64
 _MAX_VALIDATION_ISSUE_CHARS = 300
 _MAX_REPAIR_TARGETS = 128
 _MAX_REPAIR_VALUE_CHARS = 160
+_MAX_REPAIR_MARKUP_SAMPLE_CHARS = 200
+_MAX_REPAIR_MARKUP_SAMPLES = 2
+_REPAIR_DIFF_CONTEXT_CHARS = 48
 
 
 class DraftValidationError(RuntimeError):
@@ -114,12 +121,14 @@ def validate_agent_draft(
 
     plans_by_codec: dict[str, Plan] = {}
     templates_by_codec: dict[str, Template] = {}
+    codec_sources: dict[str, str] = {}
     duplicate_stored_addresses: dict[str, list[dict[str, object]]] = {}
     duplicate_stored_address_targets: dict[str, list[str]] = {}
     duplicate_stored_address_counts: dict[str, int] = {}
     for path in codecs:
         try:
             raw = path.read_text(encoding="utf-8")
+            codec_sources[path.name] = raw
             parsed = from_codec_html(raw)
             if to_codec_html(parsed) != raw:
                 issues.append(f"{path.name}: codec text fixed-point failed")
@@ -136,8 +145,7 @@ def validate_agent_draft(
                 for duplicate in exc.duplicates[:MAX_REPORTED_DUPLICATE_ADDRESSES]
             ]
             duplicate_stored_address_targets[path.name] = [
-                duplicate.address
-                for duplicate in exc.duplicates[:MAX_DUPLICATE_STORED_ADDRESS_TARGETS]
+                duplicate.address for duplicate in exc.duplicates
             ]
             duplicate_stored_address_counts[path.name] = len(exc.duplicates)
         except Exception as exc:
@@ -153,6 +161,7 @@ def validate_agent_draft(
     shared_markup_evidence: dict[str, list[dict[str, object]]] = {}
     semantic_review_evidence: dict[str, list[dict[str, object]]] = {}
     historical_round_trip_failures: dict[str, list[dict[str, object]]] = {}
+    router_repair_targets: list[dict[str, object]] = []
     if (
         isinstance(db, Session)
         and isinstance(apex_domain_id, int)
@@ -163,6 +172,8 @@ def validate_agent_draft(
         and len(plans_by_codec) == len(codecs)
         and len(templates_by_codec) == len(codecs)
     ):
+        samples: list[dict[str, object]] = []
+        script_codecs: dict[str, str] = {}
         try:
             samples = historical_html_samples_for_apex(
                 db,
@@ -190,6 +201,14 @@ def validate_agent_draft(
         except Exception as exc:
             issues.append(
                 f"historical validation: {type(exc).__name__}: {str(exc)[:300]}"
+            )
+            router_repair_targets.append(
+                _router_repair_target(
+                    error=str(exc),
+                    router_name=artifacts.router,
+                    samples=samples,
+                    script_codecs=script_codecs,
+                )
             )
         else:
             for codec_name in sorted(grouped):
@@ -232,9 +251,7 @@ def validate_agent_draft(
                         if key != "must_lift_shared_markup"
                     }
                     if must_lift:
-                        shared_markup_targets[codec_name] = must_lift[
-                            :_MAX_SHARED_MARKUP_TARGETS
-                        ]
+                        shared_markup_targets[codec_name] = must_lift
                         shared_markup_counts[codec_name] = len(must_lift)
                         shared_markup_evidence[codec_name] = _profile_evidence(
                             profile_rows,
@@ -274,9 +291,7 @@ def validate_agent_draft(
                         and isinstance(hole.derive[1].get("field"), str)
                     ]
                     if exact_targets:
-                        exact_equal_relation_targets[codec_name] = exact_targets[
-                            :_MAX_EXACT_EQUAL_RELATION_TARGETS
-                        ]
+                        exact_equal_relation_targets[codec_name] = exact_targets
                         exact_equal_relation_counts[codec_name] = len(exact_targets)
                         issues.append(
                             _exact_equal_relation_issue(codec_name, exact_targets)
@@ -319,7 +334,7 @@ def validate_agent_draft(
                         f"{codec_name}: historical semantics: {type(exc).__name__}: {str(exc)[:240]}"
                     )
 
-    repair_targets, repair_targets_omitted = _repair_targets(
+    repair_targets, repair_target_page = _repair_targets(
         historical_round_trip_failures=historical_round_trip_failures,
         shared_markup_targets=shared_markup_targets,
         shared_markup_evidence=shared_markup_evidence,
@@ -328,6 +343,8 @@ def validate_agent_draft(
         semantic_review_evidence=semantic_review_evidence,
         duplicate_stored_address_targets=duplicate_stored_address_targets,
         duplicate_stored_address_counts=duplicate_stored_address_counts,
+        router_repair_targets=router_repair_targets,
+        codec_sources=codec_sources,
     )
 
     report = {
@@ -349,7 +366,10 @@ def validate_agent_draft(
         "duplicate_stored_address_targets": duplicate_stored_address_targets,
         "duplicate_stored_address_counts": duplicate_stored_address_counts,
         "repair_targets": repair_targets,
-        "repair_targets_omitted": repair_targets_omitted,
+        "repair_targets_total": repair_target_page["total"],
+        "repair_targets_omitted": repair_target_page["omitted"],
+        "repair_target_page": repair_target_page,
+        "router_repair_targets": router_repair_targets,
         "artifact_sha256": {
             path.name: _sha256(path)
             for path in (
@@ -411,7 +431,17 @@ def _profile_evidence(
         ]
         for row in matches[:3]:
             values = row.get("values")
+            bounded_values: list[object] = []
+            value_metadata: list[dict[str, object]] = []
+            for index, value in enumerate(
+                (values if isinstance(values, list) else [])[:3]
+            ):
+                bounded, metadata = _bounded_repair_value(value)
+                bounded_values.append(bounded)
+                if metadata is not None:
+                    value_metadata.append({"index": index, **metadata})
             leaf = _leaf_name(str(row.get("field") or field))
+            markup_samples = _bounded_markup_samples(row.get("markup_samples"))
             evidence.append(
                 {
                     key: value
@@ -420,12 +450,9 @@ def _profile_evidence(
                         "present_on": row.get("present_on"),
                         "occurrences": row.get("occurrences"),
                         "distinct": row.get("distinct"),
-                        "values": [
-                            _bounded_text(value, limit=_MAX_REPAIR_VALUE_CHARS)
-                            for value in (
-                                values if isinstance(values, list) else []
-                            )[:3]
-                        ],
+                        "values": bounded_values,
+                        "value_metadata": value_metadata,
+                        "markup_samples": markup_samples,
                         "markup": row.get("markup"),
                         "literal_context": contexts.get(leaf),
                     }.items()
@@ -445,8 +472,11 @@ def _repair_targets(
     semantic_review_evidence: dict[str, list[dict[str, object]]],
     duplicate_stored_address_targets: dict[str, list[str]],
     duplicate_stored_address_counts: dict[str, int],
-) -> tuple[list[dict[str, object]], int]:
+    router_repair_targets: Sequence[dict[str, object]] = (),
+    codec_sources: Mapping[str, str] | None = None,
+) -> tuple[list[dict[str, object]], dict[str, object]]:
     targets: list[dict[str, object]] = []
+    targets.extend(router_repair_targets)
     for codec_name in sorted(historical_round_trip_failures):
         targets.extend(
             _historical_drift_targets(
@@ -469,6 +499,7 @@ def _repair_targets(
                         "kind": "lift_shared_markup",
                         "field": field,
                         "common_tags": row.get("common_tags"),
+                        "common_shape": row.get("common_shape"),
                         "shape_count": row.get("shape_count"),
                         "profiled_values": row.get("markup_values"),
                         "evidence": evidence.get(field),
@@ -506,19 +537,176 @@ def _repair_targets(
             )
     for codec_name in sorted(duplicate_stored_address_targets):
         addresses = duplicate_stored_address_targets[codec_name]
-        if addresses:
-            targets.append(
-                {
-                    "codec": codec_name,
-                    "kind": "unique_record_addresses",
-                    "addresses": addresses,
-                    "count": duplicate_stored_address_counts.get(
-                        codec_name, len(addresses)
-                    ),
-                }
-            )
+        total_addresses = len(addresses)
+        for offset in range(0, total_addresses, MAX_DUPLICATE_STORED_ADDRESS_TARGETS):
+            chunk = addresses[
+                offset : offset + MAX_DUPLICATE_STORED_ADDRESS_TARGETS
+            ]
+            target: dict[str, object] = {
+                "codec": codec_name,
+                "kind": "unique_record_addresses",
+                "addresses": chunk,
+                "count": duplicate_stored_address_counts.get(
+                    codec_name, total_addresses
+                ),
+            }
+            if total_addresses > len(chunk):
+                target.update(
+                    {
+                        "address_offset": offset,
+                        "address_total": total_addresses,
+                    }
+                )
+            targets.append(target)
+    if codec_sources:
+        targets = [
+            _repair_target_with_codec_span(target, codec_sources)
+            for target in targets
+        ]
     total = len(targets)
-    return targets[:_MAX_REPAIR_TARGETS], max(0, total - _MAX_REPAIR_TARGETS)
+    page = targets[:_MAX_REPAIR_TARGETS]
+    omitted = total - len(page)
+    return page, {
+        "limit": _MAX_REPAIR_TARGETS,
+        "returned": len(page),
+        "total": total,
+        "omitted": omitted,
+        "has_more": omitted > 0,
+        "page_complete": True,
+        "evidence_truncated": _contains_truncated_repair_value(page),
+    }
+
+
+def _bounded_markup_samples(value: object) -> list[dict[str, object]]:
+    samples: list[dict[str, object]] = []
+    for raw in (
+        value if isinstance(value, list) else []
+    )[:_MAX_REPAIR_MARKUP_SAMPLES]:
+        if not isinstance(raw, dict):
+            continue
+        excerpt = str(raw.get("excerpt") or "")
+        samples.append(
+            {
+                key: item
+                for key, item in {
+                    "chars": raw.get("chars"),
+                    "sha256": raw.get("sha256"),
+                    "truncated": raw.get("truncated"),
+                    "range": raw.get("range"),
+                    "anchor_tags": raw.get("anchor_tags"),
+                    "excerpt": _bounded_text(
+                        excerpt,
+                        limit=_MAX_REPAIR_MARKUP_SAMPLE_CHARS,
+                        collapse=False,
+                    ),
+                }.items()
+                if item not in (None, [], {})
+            }
+        )
+    return samples
+
+
+def _repair_target_with_codec_span(
+    target: dict[str, object],
+    codec_sources: Mapping[str, str],
+) -> dict[str, object]:
+    evidence = target.get("evidence")
+    if isinstance(evidence, dict) and "markup_samples" in evidence:
+        target = {
+            **target,
+            "evidence": {
+                **evidence,
+                "markup_samples": _bounded_markup_samples(
+                    evidence.get("markup_samples")
+                ),
+            },
+        }
+    kind = target.get("kind")
+    if kind not in {
+        "historical_drift",
+        "historical_sample_failure",
+        "lift_shared_markup",
+        "resolve_generic_field",
+        "identity_derive",
+    }:
+        return target
+    codec_name = str(target.get("codec") or "")
+    source = codec_sources.get(codec_name)
+    if not source:
+        return target
+    enriched = {
+        **target,
+        "codec_sha256": hashlib.sha256(source.encode("utf-8")).hexdigest(),
+    }
+    if kind == "historical_sample_failure":
+        return enriched
+
+    field = str(target.get("field") or "")
+    if kind == "historical_drift":
+        expected = target.get("expected")
+        if target.get("drift_kind") == "anchor" and isinstance(expected, str) and expected:
+            try:
+                enriched["codec_span"] = codec_literal_span(
+                    source,
+                    expected,
+                    field=field,
+                    context_chars=180,
+                    max_spans=2,
+                )
+                return enriched
+            except CodecSpanEvidenceError:
+                pass
+        if not field or field == "*":
+            return enriched
+    elif not field:
+        return enriched
+    try:
+        span = codec_marker_spans(
+            source,
+            (field,),
+            context_chars=180,
+            max_spans=1,
+        )[field]
+    except CodecSpanEvidenceError:
+        return enriched
+    return {
+        **enriched,
+        "codec_span": span,
+    }
+
+
+def _router_repair_target(
+    *,
+    error: str,
+    router_name: str,
+    samples: list[dict[str, object]],
+    script_codecs: dict[str, str],
+) -> dict[str, object]:
+    urls = [
+        str(sample.get("url"))
+        for sample in samples
+        if isinstance(sample.get("url"), str) and str(sample.get("url")).strip()
+    ][:8]
+    allowed_scripts = sorted(
+        Path(path).name for path in script_codecs if Path(path).name.endswith(".py")
+    ) or ["0.py"]
+    expected_routes = [
+        {
+            "url": url,
+            "script": allowed_scripts[0],
+        }
+        for url in urls
+    ]
+    return {
+        "kind": "router_contract",
+        "file": router_name,
+        "error": _bounded_text(error, limit=300, collapse=True),
+        "required_export": "route_url",
+        "allowed_scripts": allowed_scripts,
+        "sample_urls": urls,
+        "expected_routes": expected_routes,
+        "replace_entire_file": True,
+    }
 
 
 def _historical_drift_targets(
@@ -530,8 +718,15 @@ def _historical_drift_targets(
     for failure in failures:
         raw_drift = failure.get("drift")
         drift = [row for row in raw_drift if isinstance(row, dict)] if isinstance(raw_drift, list) else []
-        actionable = [row for row in drift if row.get("kind") != "slot"] or drift
+        causal_slots = [
+            row
+            for row in drift
+            if row.get("kind") == "slot" and row.get("reason") == "slot_absent"
+        ]
+        actionable = causal_slots or drift
         if not actionable:
+            error, error_meta = _bounded_repair_value(failure.get("error"))
+            round_trip_difference = failure.get("round_trip_difference")
             fallback.append(
                 {
                     "codec": codec_name,
@@ -539,22 +734,29 @@ def _historical_drift_targets(
                     "status": failure.get("status"),
                     "round_trip_equal": failure.get("round_trip_equal"),
                     "sample": _repair_sample(failure),
+                    **({"error": error} if failure.get("error") is not None else {}),
+                    **({"error_meta": error_meta} if error_meta is not None else {}),
                     **(
-                        {"error": _bounded_value(failure.get("error"))}
-                        if failure.get("error") is not None
+                        {"round_trip_difference": round_trip_difference}
+                        if isinstance(round_trip_difference, dict)
                         else {}
                     ),
                 }
             )
             continue
         for row in actionable:
-            expected = _bounded_value(row.get("expected"))
+            raw_expected = row.get("expected")
+            raw_observed = row.get("observed")
+            expected, expected_meta = _bounded_repair_value(raw_expected)
+            observed, observed_meta = _bounded_repair_value(raw_observed)
+            field = _normalized_drift_field(row.get("field"))
             key = json.dumps(
                 [
-                    row.get("field"),
+                    field,
                     row.get("kind"),
                     row.get("reason"),
-                    expected,
+                    _repair_value_fingerprint(raw_expected),
+                    _repair_value_fingerprint(raw_observed),
                 ],
                 ensure_ascii=False,
                 sort_keys=True,
@@ -565,13 +767,27 @@ def _historical_drift_targets(
                 target = {
                     "codec": codec_name,
                     "kind": "historical_drift",
-                    "field": str(row.get("field") or "*")[:160],
+                    "field": field,
                     "drift_kind": str(row.get("kind") or "unknown")[:40],
                     "reason": str(row.get("reason") or "unknown")[:80],
                     "expected": expected,
-                    "observed": _bounded_value(row.get("observed")),
+                    "observed": observed,
                     "samples": [],
                 }
+                if expected_meta is not None:
+                    target["expected_meta"] = expected_meta
+                if observed_meta is not None:
+                    target["observed_meta"] = observed_meta
+                if (
+                    (expected_meta is not None or observed_meta is not None)
+                    and isinstance(raw_expected, str)
+                    and isinstance(raw_observed, str)
+                    and raw_expected != raw_observed
+                ):
+                    target["first_difference"] = _first_string_difference(
+                        raw_expected,
+                        raw_observed,
+                    )
                 grouped[key] = target
             samples = target["samples"]
             if isinstance(samples, list) and len(samples) < 8:
@@ -579,6 +795,11 @@ def _historical_drift_targets(
                 if sample not in samples:
                     samples.append(sample)
     return [*grouped.values(), *fallback]
+
+
+def _normalized_drift_field(value: object) -> str:
+    field = str(value or "").strip().rstrip(".")
+    return field or "*"
 
 
 def _repair_sample(row: dict[str, object]) -> dict[str, object]:
@@ -593,25 +814,93 @@ def _repair_sample(row: dict[str, object]) -> dict[str, object]:
     }
 
 
-def _bounded_value(value: object) -> object:
+def _bounded_repair_value(
+    value: object,
+) -> tuple[object, dict[str, object] | None]:
     if value is None:
-        return None
+        return None, None
+    representation, text = _canonical_repair_value(value)
+    if len(text) <= _MAX_REPAIR_VALUE_CHARS:
+        return value, None
+    encoded = text.encode("utf-8")
+    return _bounded_text(
+        text,
+        limit=_MAX_REPAIR_VALUE_CHARS,
+        collapse=False,
+    ), {
+        "representation": representation,
+        "original_chars": len(text),
+        "original_utf8_bytes": len(encoded),
+        "sha256": hashlib.sha256(encoded).hexdigest(),
+        "truncated": True,
+    }
+
+
+def _canonical_repair_value(value: object) -> tuple[str, str]:
     if isinstance(value, str):
-        return _bounded_text(value, limit=_MAX_REPAIR_VALUE_CHARS, collapse=False)
+        return "text", value
     try:
-        encoded = json.dumps(
+        return "canonical_json", json.dumps(
             value,
             ensure_ascii=False,
             sort_keys=True,
             separators=(",", ":"),
         )
     except (TypeError, ValueError):
-        encoded = str(value)
-    return value if len(encoded) <= _MAX_REPAIR_VALUE_CHARS else _bounded_text(
-        encoded,
-        limit=_MAX_REPAIR_VALUE_CHARS,
-        collapse=False,
+        return f"stringified_{type(value).__name__}", str(value)
+
+
+def _repair_value_fingerprint(value: object) -> tuple[str, int, str]:
+    representation, text = _canonical_repair_value(value)
+    return (
+        representation,
+        len(text),
+        hashlib.sha256(text.encode("utf-8")).hexdigest(),
     )
+
+
+def _first_string_difference(expected: str, observed: str) -> dict[str, object]:
+    limit = min(len(expected), len(observed))
+    first = 0
+    while first < limit and expected[first] == observed[first]:
+        first += 1
+
+    suffix_limit = limit - first
+    suffix = 0
+    while (
+        suffix < suffix_limit
+        and expected[len(expected) - suffix - 1]
+        == observed[len(observed) - suffix - 1]
+    ):
+        suffix += 1
+
+    return {
+        "first_char": first,
+        "common_prefix_chars": first,
+        "common_suffix_chars": suffix,
+        "expected_span": _difference_span(expected, first),
+        "observed_span": _difference_span(observed, first),
+    }
+
+
+def _difference_span(value: str, first: int) -> dict[str, object]:
+    start = max(0, first - _REPAIR_DIFF_CONTEXT_CHARS)
+    end = min(len(value), first + _REPAIR_DIFF_CONTEXT_CHARS + 1)
+    return {
+        "start": start,
+        "end": end,
+        "text": value[start:end],
+    }
+
+
+def _contains_truncated_repair_value(value: object) -> bool:
+    if isinstance(value, dict):
+        if value.get("truncated") is True and isinstance(value.get("sha256"), str):
+            return True
+        return any(_contains_truncated_repair_value(item) for item in value.values())
+    if isinstance(value, list):
+        return any(_contains_truncated_repair_value(item) for item in value)
+    return False
 
 
 def _bounded_text(value: object, *, limit: int, collapse: bool = True) -> str:

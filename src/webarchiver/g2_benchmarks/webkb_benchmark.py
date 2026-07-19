@@ -19,6 +19,7 @@ from urllib.parse import urlparse
 
 from webarchiver.candidate_discovery.config import cached_url_filter_policy
 from webarchiver.candidate_discovery.hard_filters import apply_hard_filters
+from webarchiver.candidate_discovery.priority import NEUTRAL_EXPECTED_REWARD, fuse_priority
 from webarchiver.candidate_discovery.rule_scorer import score_candidate
 from webarchiver.candidate_discovery.types import UrlCandidate
 from webarchiver.extract.readable_text import readable_text_preview
@@ -143,11 +144,20 @@ def run_webkb_benchmark(dataset: WebKBDataset, config: BenchmarkConfig | None = 
             },
         }
 
+    runtime_policy = cached_url_filter_policy()
     report: dict[str, object] = {
         "profile": BENCHMARK_PROFILE,
         "status": "ok" if dataset.pages else "failed",
         "uses_real_llm": False,
         "seed": config.seed,
+        "runtime_policy": {
+            "version": runtime_policy.version,
+            "admit_threshold": runtime_policy.admit_threshold,
+            "admit_floor": runtime_policy.admit_floor,
+            "probabilistic_admit_per_page": runtime_policy.probabilistic_admit_per_page,
+            "ml_priority_scale": runtime_policy.ml_priority_scale,
+            "empty_model_prediction": NEUTRAL_EXPECTED_REWARD,
+        },
         "parameters": {
             "topics": list(topics),
             "folds": list(folds),
@@ -322,7 +332,7 @@ def evaluate_link_fold(
         "slices": slices,
         "failure_slices": _link_failure_slices(known, topic),
         "admission": {
-            "score_source": "cold-start score_candidate.priority_score; FTRL/ML state omitted",
+            "score_source": "score_candidate.rule_score fused with neutral empty-model prediction 0.5",
             "floor_20": _admission_metrics(labels, admission_scores, 20),
             "threshold_60": _admission_metrics(labels, admission_scores, 60),
         },
@@ -418,10 +428,23 @@ def evaluate_frontier_fold(
     budgets: Sequence[int],
     seed: int,
     include_rows: bool = False,
+    admission_threshold: int | None = None,
+    admission_floor: int | None = None,
+    probabilistic_admit_per_page: int | None = None,
 ) -> dict[str, object]:
     """Replay random, sweep FIFO/admission, and score-priority policies."""
 
     profile = topic_profile(topic)
+    runtime_policy = cached_url_filter_policy()
+    threshold = runtime_policy.admit_threshold if admission_threshold is None else int(admission_threshold)
+    floor = runtime_policy.admit_floor if admission_floor is None else int(admission_floor)
+    quota = (
+        runtime_policy.probabilistic_admit_per_page
+        if probabilistic_admit_per_page is None
+        else int(probabilistic_admit_per_page)
+    )
+    if floor < 0 or floor >= threshold or quota < 0:
+        raise ValueError("admission floor/threshold/quota are invalid")
     pages = {page.url: page for page in dataset.pages if page.university == heldout_university}
     if not pages:
         return {"heldout_university": heldout_university, "task": "frontier_replay", "policies": {}}
@@ -445,9 +468,9 @@ def evaluate_frontier_fold(
     reachable = _reachable(seeds, adjacency, hard_accepted=hard_accepted)
     reachable_positive = {url for url in reachable if pages[url].label == topic}
     policy_reports: dict[str, object] = {}
-    for policy in ("random", "sweep_fifo", "sweep_admission", "score_priority"):
+    for policy_name in ("random", "sweep_fifo", "sweep_admission", "score_priority"):
         curve, order = _replay_policy(
-            policy,
+            policy_name,
             pages,
             adjacency,
             seeds,
@@ -456,10 +479,13 @@ def evaluate_frontier_fold(
             seed=seed,
             positive_urls=reachable_positive,
             hard_accepted=hard_accepted,
+            admission_threshold=threshold,
+            admission_floor=floor,
+            probabilistic_admit_per_page=quota,
         )
         max_budget = max(budgets)
         auc = _harvest_auc(curve, max_budget=max_budget)
-        policy_reports[policy] = {
+        policy_reports[policy_name] = {
             "curve": curve,
             "harvest_auc": auc,
             "max_budget": max_budget,
@@ -475,8 +501,8 @@ def evaluate_frontier_fold(
     gate_scores = [score_cache[(source, target)] if hard_accepted[(source, target)] else 0.0 for source, target in score_cache]
     gate_labels = [int(pages[target].label == topic) for source, target in score_cache]
     admission = {
-        "floor_20": _admission_metrics(gate_labels, gate_scores, 20),
-        "threshold_60": _admission_metrics(gate_labels, gate_scores, 60),
+        f"floor_{floor}": _admission_metrics(gate_labels, gate_scores, floor),
+        f"threshold_{threshold}": _admission_metrics(gate_labels, gate_scores, threshold),
     }
     return {
         "heldout_university": heldout_university,
@@ -492,7 +518,11 @@ def evaluate_frontier_fold(
         "policy_contract": {
             "current_as_built_proxy": "sweep_admission",
             "seed_strategy": "three shallow/high-outdegree held-out-site URLs selected without target labels",
-            "sweep_admission": "FIFO after hard filters; >=60 admitted in score order, [20,60) seed-shuffled then probability-drawn with per-page successful quota=2",
+            "sweep_admission": (
+                f"FIFO after hard filters; >={threshold} admitted in score order, "
+                f"[{floor},{threshold}) seed-shuffled then probability-drawn with "
+                f"per-page successful quota={quota}"
+            ),
             "sweep_fifo": "hard-filtered discovery-order FIFO without relevance admission, isolating scheduler topology",
             "score_priority": "hard-filtered counterfactual best-first ordering by cold-start rule priority; not the current scheduler",
             "random": "hard-filtered uniform random frontier comparator",
@@ -582,7 +612,14 @@ def _cold_start_priority(
         topic_profile=profile,
         source_page_score=source_page_score,
     )
-    return float(candidate.score.priority_score), True
+    policy = cached_url_filter_policy()
+    return float(
+        fuse_priority(
+            candidate.score.rule_score,
+            NEUTRAL_EXPECTED_REWARD,
+            scale=policy.ml_priority_scale,
+        )
+    ), True
 
 
 def _link_row(row: dict[str, object]) -> dict[str, object]:
@@ -760,6 +797,9 @@ def _replay_policy(
     seed: int,
     positive_urls: set[str],
     hard_accepted: dict[tuple[str, str], bool],
+    admission_threshold: int = 60,
+    admission_floor: int = 20,
+    probabilistic_admit_per_page: int = 2,
 ) -> tuple[list[dict[str, object]], list[str]]:
     rng = random.Random(f"{seed}:{policy}:{','.join(seeds)}")
     frontier: list[str] = list(seeds)
@@ -790,6 +830,9 @@ def _replay_policy(
                 hard_accepted,
                 seed=seed,
                 source=current,
+                threshold=admission_threshold,
+                floor=admission_floor,
+                quota=probabilistic_admit_per_page,
             )
         for link in source_links:
             target = link.target_url
@@ -837,6 +880,9 @@ def _admitted_source_links(
     *,
     seed: int,
     source: str,
+    threshold: int = 60,
+    floor: int = 20,
+    quota: int = 2,
 ) -> list[WebKBLink]:
     # The production pipeline de-duplicates target URLs before scoring, sorts
     # accepted candidates by (-priority, URL), admits the >=60 band, then
@@ -856,19 +902,19 @@ def _admitted_source_links(
     banded: list[tuple[WebKBLink, float]] = []
     for link in candidates:
         score = score_cache.get((source, link.target_url), 0.0)
-        if score >= 60:
+        if score >= threshold:
             admitted.append(link)
-        elif score >= 20:
-            banded.append((link, (score - 20.0) / 40.0))
+        elif score >= floor:
+            banded.append((link, (score - floor) / (threshold - floor)))
     rng = random.Random(f"{seed}:admission-band:{source}")
     rng.shuffle(banded)
-    quota = 2
+    remaining = quota
     for link, probability in banded:
-        if quota <= 0:
+        if remaining <= 0:
             break
         if rng.random() < probability:
             admitted.append(link)
-            quota -= 1
+            remaining -= 1
     return admitted
 
 

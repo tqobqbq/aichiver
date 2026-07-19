@@ -1,0 +1,344 @@
+"""End-to-end live-fixture pipeline smoke: scripted agent, real pixiv fetches.
+
+Drives run_agent_generation with WEBARCHIVER_SITE_AI_LIVE_EXPLORE=1 against a
+scripted agent_turn that (1) explores via the real MCP tool executor (live
+fetches through the 20171 proxy land real captures), then requests the apex
+folder; (2) authors N.py/router.py/plans.py around the supervisor-induced
+codec. The harness then evaluates staging and runs the live execution stage.
+
+Run inside the repo:  python3 scripts/dev_live_smoke.py
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import shutil
+import sys
+import time
+from pathlib import Path
+
+REPO = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(REPO / "src"))
+sys.path.insert(0, str(REPO))
+
+from webarchiver.runtime_safety import disable_sqlalchemy_cext_runtime
+
+disable_sqlalchemy_cext_runtime(os.environ)
+
+WORKSPACE = Path("/tmp/wa-live-smoke")
+PROXY = "http://127.0.0.1:20171"
+ENTRIES = [
+    "https://www.pixiv.net/novel/show.php?id=28452591",
+    "https://www.pixiv.net/novel/show.php?id=24842095",
+]
+
+
+def main() -> int:
+    if WORKSPACE.exists():
+        shutil.rmtree(WORKSPACE)
+    WORKSPACE.mkdir(parents=True)
+    scripts_root = WORKSPACE / "scripts"
+    os.environ.update(
+        {
+            "WEBARCHIVER_DATABASE_URL": f"sqlite+pysqlite:///{WORKSPACE}/smoke.sqlite3",
+            "WEBARCHIVER_LOCAL_ARTIFACT_ROOT": str(WORKSPACE / "artifacts"),
+            "WEBARCHIVER_SCRIPTS_ROOT": str(scripts_root),
+            "WEBARCHIVER_GENERATED_SCRIPTS_DIR": str(scripts_root / "generated"),
+            "WEBARCHIVER_SITE_AI_RUN_ROOT": str(WORKSPACE / "agent-runs"),
+            "WEBARCHIVER_SITE_AI_LIVE_EXPLORE": "1",
+            "WEBARCHIVER_SITE_AI_LIVE_MAX_FETCHES": "8",
+            "WEBARCHIVER_SITE_AI_LIVE_MIN_INTERVAL_SECONDS": "1.5",
+            "WEBARCHIVER_DEFAULT_PLAYWRIGHT_TIMEOUT_SECONDS": "90",
+            "HTTP_PROXY": PROXY,
+            "HTTPS_PROXY": PROXY,
+            "http_proxy": PROXY,
+            "https_proxy": PROXY,
+        }
+    )
+    from webarchiver.settings import get_settings
+
+    get_settings.cache_clear()
+
+    from webarchiver.db.enums import ScriptStatus
+    from webarchiver.db.models import ApexDomain, CrawlerScript
+    from webarchiver.db.session import Base, build_session_factory
+    from webarchiver.storage.shared import get_or_create_url
+    from webarchiver.site_ai.agent_lease import ControlEnvelope, FinishArtifacts, FolderRequest
+    from webarchiver.site_ai.agent_supervisor import AgentTurnResult
+    from webarchiver.site_ai.mcp_meta import SiteAiMetaTools, dispatch_meta_tool
+    from webarchiver.site_ai.tools import SiteAiToolContext
+    from webarchiver.storage.factory import build_artifact_storage
+
+    engine, factory = build_session_factory(os.environ["WEBARCHIVER_DATABASE_URL"])
+    Base.metadata.create_all(engine)
+    db = factory()
+    db.add(
+        CrawlerScript(
+            id=0,
+            script_path=str(REPO / "scripts/system/baseline_script_base.py"),
+            status=ScriptStatus.ACTIVE,
+            is_active=True,
+        )
+    )
+    db.flush()
+    for url in ENTRIES:
+        get_or_create_url(db, url)
+    apex = db.query(ApexDomain).filter(ApexDomain.apex_hostname == "pixiv.net").one()
+    db.commit()
+    apex_id = int(apex.id)
+    print(f"seeded apex pixiv.net id={apex_id}")
+
+    turn_log: list[str] = []
+
+    def scripted_agent_turn(
+        *,
+        phase: str,
+        sandbox: str,
+        cwd,
+        resume_session,
+        prompt: str,
+        output_schema,
+        add_dirs=None,
+        mcp_env=None,
+        timeout=None,
+        model=None,
+    ) -> AgentTurnResult:
+        turn_log.append(phase)
+        meta = SiteAiMetaTools(
+            SiteAiToolContext(
+                db=db,
+                apex_domain_id=apex_id,
+                apex_hostname="pixiv.net",
+                phase="select",
+                storage=build_artifact_storage(),
+            )
+        )
+        if phase == "select":
+            tool_counts: dict[str, int] = {}
+            for url in ENTRIES:
+                result = dispatch_meta_tool(meta, "fetch_live_url", {"url": url, "transport": "http"})
+                print(f"  explore http {result.get('http_status')} capture={result.get('capture_id')} {url[:80]}")
+                tool_counts["fetch_live_url"] = tool_counts.get("fetch_live_url", 0) + 1
+                if result.get("status") != "ok":
+                    raise RuntimeError(f"live fetch failed: {result}")
+            notes = dispatch_meta_tool(
+                meta,
+                "update_notes",
+                {"content": "# Smoke notes\n- pixiv tag pages are Next.js; ajax JSON carries content."},
+            )
+            print(f"  notes -> {notes.get('status')} {notes.get('path')}")
+            tool_counts["update_notes"] = 1
+            envelope = ControlEnvelope(
+                phase="select",
+                action="request_folder",
+                reason="smoke: explored entries via live fetches; apex package supported",
+                folder=FolderRequest(choice="apex", apex_domain_id=apex_id),
+            )
+            return AgentTurnResult(
+                envelope=envelope,
+                session_id="smoke-select",
+                metrics={
+                    "phase": "select",
+                    "tool_call_count": sum(tool_counts.values()),
+                    "tool_name_counts": tool_counts,
+                    "usage": {"input_tokens": 0, "output_tokens": 0},
+                },
+            )
+        # author turn: induce the codec through the write-phase MCP surface
+        # (production runs get this from the supervisor bootstrap), then write
+        # N.py + router.py + plans.py next to it.
+        lease_root = None
+        run_root = Path(os.environ["WEBARCHIVER_SITE_AI_RUN_ROOT"])
+        for candidate in sorted(run_root.glob("*/drafts/*")):
+            if candidate.is_dir():
+                lease_root = candidate
+        if lease_root is None:
+            raise RuntimeError("no draft root found")
+        write_meta = SiteAiMetaTools(
+            SiteAiToolContext(
+                db=db,
+                apex_domain_id=apex_id,
+                apex_hostname="pixiv.net",
+                phase="write",
+                storage=build_artifact_storage(),
+                package_path=str(lease_root),
+            )
+        )
+        evidence = dispatch_meta_tool(write_meta, "inspect_write_evidence", {})
+        if evidence.get("status") != "ok":
+            raise RuntimeError(f"write evidence not ready: {evidence}")
+        capture_ids = [int(item) for item in evidence["capture_ids"]]
+        number = "0"
+        if not (lease_root / f"{number}.codec.html").is_file():
+            induced = dispatch_meta_tool(
+                write_meta,
+                "induce_page_codec",
+                {"capture_ids": capture_ids, "output_path": f"{number}.codec.html"},
+            )
+            print(f"  induced codec status={induced.get('status')} chars={induced.get('codec_chars')} captures={capture_ids}")
+            if induced.get("status") != "ok":
+                raise RuntimeError(f"induction failed: {json.dumps(induced)[:500]}")
+        validated = dispatch_meta_tool(
+            write_meta,
+            "validate_codec",
+            {"codec_path": f"{number}.codec.html", "capture_ids": capture_ids},
+        )
+        print(f"  validate status={validated.get('status')}")
+        scaffold = (
+            "from pathlib import Path as _Path\n"
+            "from scripts.system.site_script_base import SiteScript\n"
+            "class Crawler(SiteScript):\n"
+            "    package_dir = str(_Path(__file__).resolve().parent)\n"
+            "    script_provenance_path = str(_Path(__file__).resolve())\n"
+            "    codec_records = True\n"
+            "_SCRIPT = Crawler()\n"
+            "simulate_schema = _SCRIPT.simulate_schema\n"
+            "apply_schema = _SCRIPT.apply_schema\n"
+            "receive_url = _SCRIPT.receive_url\n"
+            "capture_url = _SCRIPT.capture_url\n"
+            "analyze_html = _SCRIPT.analyze_html\n"
+            "render_url = _SCRIPT.render_url\n"
+            "render_capture = _SCRIPT.render_capture\n"
+        )
+        (lease_root / f"{number}.py").write_text(scaffold, encoding="utf-8")
+        router = (
+            "from urllib.parse import urlsplit\n"
+            "def route_url(url):\n"
+            "    parts = urlsplit(url)\n"
+            "    host = (parts.hostname or '').lower()\n"
+            "    if parts.scheme not in ('http', 'https'):\n"
+            "        return ''\n"
+            "    if host not in ('www.pixiv.net', 'pixiv.net'):\n"
+            "        return ''\n"
+            "    if parts.path == '/novel/show.php':\n"
+            f"        return '{number}.py'\n"
+            "    return ''\n"
+        )
+        (lease_root / "router.py").write_text(router, encoding="utf-8")
+        plans = (
+            "import json\n"
+            "from datetime import datetime, timezone\n"
+            "from webarchiver.script_api import fetch_http, plan_progress, reserve_rate_limit, store_artifact, submit_urls\n"
+            "TAG = '\\u30de\\u30ea\\u30a2\\u69d8\\u304c\\u307f\\u3066\\u308b'\n"
+            "API = 'https://www.pixiv.net/ajax/search/novels/' + TAG + '?word=' + TAG + '&order=date_d&mode=all&p=1&s_mode=s_tag_full&lang=ja'\n"
+            "def refresh_novels(ctx):\n"
+            "    decision = reserve_rate_limit(API)\n"
+            "    if not decision.allowed:\n"
+            "        return {'status': 'rate_limited'}\n"
+            "    response = fetch_http(API, headers={'Referer': 'https://www.pixiv.net/'})\n"
+            "    plan_progress()\n"
+            "    payload = json.loads(response.body.decode('utf-8'))\n"
+            "    items = ((payload.get('body') or {}).get('novel') or {}).get('data') or []\n"
+            "    now = datetime.now(timezone.utc).isoformat()\n"
+            "    artifact_id = store_artifact(\n"
+            "        json.dumps({'fetched_at': now, 'items': items[:10]}, ensure_ascii=False).encode('utf-8'),\n"
+            "        'application/json; charset=utf-8',\n"
+            "    )\n"
+            "    submitted = submit_urls(\n"
+            "        ['https://www.pixiv.net/novel/show.php?id=' + str(item.get('id')) for item in items[:5]]\n"
+            "    )\n"
+            "    return {'status': 'ok', 'artifact_id': artifact_id, 'submitted': len(submitted), 'total_seen': len(items)}\n"
+        )
+        (lease_root / "plans.py").write_text(plans, encoding="utf-8")
+        envelope = ControlEnvelope(
+            phase="write",
+            action="finish",
+            reason="smoke: authored scaffold crawler, router, and JSON-API plan",
+            artifacts=FinishArtifacts(
+                scripts=[f"{number}.py"],
+                codecs=[f"{number}.codec.html"],
+                router="router.py",
+                supersedes={},
+                plans={"plans.py:refresh_novels": 3600},
+            ),
+        )
+        return AgentTurnResult(
+            envelope=envelope,
+            session_id="smoke-write",
+            metrics={
+                "phase": "write",
+                "tool_call_count": 1,
+                "tool_name_counts": {"file_change": 1},
+                "usage": {"input_tokens": 0, "output_tokens": 0},
+            },
+        )
+
+    from webarchiver.site_ai.agent_generation import run_agent_generation
+
+    def scripted_generation(inner_db, **kwargs):
+        kwargs.pop("agent_turn", None)
+        return run_agent_generation(
+            inner_db,
+            agent_turn=scripted_agent_turn,
+            select_prompt="SMOKE-LIVE-SELECT",
+            write_prompt="SMOKE-LIVE-WRITE",
+            **kwargs,
+        )
+
+    from webarchiver.site_ai.service import SiteAiCrawlerGenerationService
+
+    started = time.perf_counter()
+    service = SiteAiCrawlerGenerationService(agent_generation_fn=scripted_generation)
+    try:
+        service_result = service.request_generation_for_apex(db, apex_hostname="pixiv.net")
+    except Exception as exc:
+        print(f"GENERATION FAILED after {time.perf_counter() - started:.1f}s: {type(exc).__name__}: {exc}")
+        raise
+    print(
+        f"service status={service_result.get('status')} in {time.perf_counter() - started:.1f}s; "
+        f"turns={turn_log} package={service_result.get('site_package_id')}"
+    )
+    if service_result.get("status") != "staging":
+        print(json.dumps({k: str(v)[:300] for k, v in service_result.items()}, indent=2, ensure_ascii=False))
+        return 1
+
+    # Live execution stage: run the staged package + plans against real pixiv.
+    sys.path.insert(0, str(REPO / "scripts"))
+    import argparse
+
+    import benchmark_site_ai_codex as benchmark
+
+    exec_args = argparse.Namespace(proxy=PROXY, live_execution_url=[])
+    visible_pages = [
+        benchmark.EvaluationPage(page_id=f"entry-{index}", url=url, html="")
+        for index, url in enumerate(ENTRIES, start=1)
+    ]
+    live_execution = benchmark.run_live_execution(
+        db,
+        paths=None,
+        apex_hostname="pixiv.net",
+        service_result=service_result,
+        args=exec_args,
+        visible=visible_pages,
+    )
+    print("live_execution:")
+    print(
+        json.dumps(
+            {
+                k: live_execution.get(k)
+                for k in (
+                    "status",
+                    "passed",
+                    "execution_urls",
+                    "captures",
+                    "plan_runs",
+                    "crawl_plans",
+                    "stored_record_count",
+                    "records_have_timestamps",
+                )
+            },
+            indent=2,
+            ensure_ascii=False,
+            default=str,
+        )
+    )
+    sample = live_execution.get("sample_record")
+    if isinstance(sample, dict):
+        compact = json.dumps(sample, ensure_ascii=False)[:600]
+        print(f"sample_record: {compact}")
+    return 0 if live_execution.get("passed") else 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

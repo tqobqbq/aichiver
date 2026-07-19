@@ -194,3 +194,31 @@ def _fetch_capture_summary(context: Any, arguments: dict[str, object]) -> dict[s
 def _read_notes(context: Any) -> dict[str, object]:
     local_assets = read_package_assets(context.package_path) if context.package_path else {}
     return {"status": "ok", "global_assets": read_global_assets(), "local_assets": local_assets, "package_path": context.package_path}
+
+
+def _update_notes(context: Any, arguments: dict[str, object]) -> dict[str, object]:
+    """Replace the persistent cross-site global notes (bounded, full-replacement)."""
+    import hashlib
+
+    from webarchiver.site_ai.review_assets import write_global_asset
+
+    _ = context
+    content = arguments.get("content")
+    if not isinstance(content, str) or not content.strip():
+        return {"status": "error", "error": "content_required"}
+    encoded = content.encode("utf-8")
+    if len(encoded) > 4000:
+        return {
+            "status": "error",
+            "error": "content_too_large",
+            "bytes": len(encoded),
+            "max_bytes": 4000,
+        }
+    path = write_global_asset("global_notes", content)
+    return {
+        "status": "ok",
+        "asset": "global_notes",
+        "path": path,
+        "bytes": len(encoded),
+        "sha256": hashlib.sha256(encoded).hexdigest(),
+    }

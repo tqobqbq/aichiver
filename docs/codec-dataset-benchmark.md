@@ -4,9 +4,12 @@
 失败证据、修复门槛和扩容协议。基准入口为
 `scripts/benchmark_codec_datasets.py`，实现不得导入或调用真实 LLM。
 
-截至 2026-07-17，当前代码的权威结果在 §14：Prompt v24 配套 validation/reporting 改动后的四站
-SWDE + Dragnet v12，以及关闭 tracemalloc、只计 inducer call 的 k=2/5/10 speed v10。§5--§13 保留历史
-演进，不应拿其中旧 speedup 覆盖 §14 的同代码复测。post-v24 顺序不变性也已在相同代码上完成，见 §14.5。
+截至 2026-07-18，确定性数据集结果仍以 §14 为准；当前 Prompt v29 / Guide v25 的真实 Codex authoring 过程与
+repair 精度在 `docs/site-ai-codex-prompt-evaluation.md` §15--§16 记录。§5--§13 保留历史演进，不应拿其中旧
+speedup 覆盖 §14 的同代码复测。post-v24 顺序不变性已在相同确定性代码上完成，见 §14.5；v27/v24 新增
+raw-text/embedded-data maximality 排除和 repair progress gate，但尚未产生新的 SWDE/Dragnet dataset/scaling 报告，
+不能改写 §14 的速度或准确率数字。v29/v25 只改变生成期 prompt handoff、budget fail-closed 和 target-local repair
+gate；r61/r63/r65 的真实 synthetic staging 与 r62/r64/r66/r67 的失败不会进入 §14 的确定性字段、速度或顺序分母。
 
 ## 1. 范围与原则
 
@@ -1007,7 +1010,7 @@ hint 和 SHA-256。repair-v2 的真实 SWDE hint 更短，trigger/final max 都�
 13.3。所有 dataset、scaling、repair 与 browser 测试均保持 `uses_real_llm=false`，没有 provider、
 网络模型或伪 LLM 参与模板选择。
 
-## 14. 2026-07-17 Prompt v24 配套代码的同代码复测
+## 14. 2026-07-17 Prompt v24 checkpoint 的同代码复测
 
 本节只测确定性 codec 代码，不调用 Codex CLI 或任何真实/伪造 LLM。它覆盖 Prompt v24 开发中改动到的 historical
 round-trip reporting、validation evidence，以及未改变模板语义的 supervisor 配套路径。数据集报告仍固定
@@ -1177,8 +1180,130 @@ sample count、unified single codec、exact codec sequence equality 和 no unexp
 
 ### 14.6 当前验证状态
 
-Prompt v24 配套改动后的 `site_ai_* + template_tree_* + codec_* + runtime_safety` 相关回归约 917 项全部通过，
+当前共享工作树的 `site_ai_* + template_tree_* + codec_* + runtime_safety` 相关回归合计 992 passed，
 `compileall` 与 `git diff --check` 通过。数据集 v12、speed v10 与 order-invariance 报告均 status=`ok`、
 `uses_real_llm=false`。当前未关闭项是 Newegg/小站性能、SWDE semantic projection 和 heldout drift/route coverage，
-不再包括输入顺序一致性；provider availability 属于真实 Codex 流程，r39--r45 记录在
+不再包括输入顺序一致性；provider availability 属于真实 Codex 流程，r46--r64 记录在
 `docs/site-ai-codex-prompt-evaluation.md`。
+
+## 15. Prompt v29 / Guide v25 对确定性 benchmark 的影响
+
+v25/v23 建立 compact author handoff、repair evidence 和 side-effect-free preflight；v27/v24 又修正 raw-text
+maximality evidence、ordered `common_shape` 与 repair progress。它们没有替换 production inducer 的 N-way/顺序
+契约，因此 §14 的 SWDE/Dragnet、speed 和 order-invariance 报告仍是最新已落盘确定性结果；但最新 raw-text audit
+变化尚未重跑 dataset/scaling，不能声称 §14 已覆盖该新边界。v29/v25 再增加 target-local repair 与 prompt budget
+fail-closed，同样不改变 induction 算法。当前冻结文本为：
+
+| 内容 | chars | SHA-256 |
+| --- | ---: | --- |
+| static select | 1163 | `2996e4922b7f63b3c0f06350994286ca9ea2ae95058b95f028162cb7d2c66c66` |
+| static write | 1388 | `a4563846d6afe9deed5eea34e573c779989d4ed21a61493a59fe9d02926b66be` |
+| Guide v25 content | 按 topic 披露 | `16641380157e6a294721bd3458cce6a790d8da168a7f3da8f03a964026e00a54` |
+
+### 15.1 Author brief 与预算
+
+supervisor 仍把完整 bootstrap manifest 保存在 audit/run-dir，但只向 author 发送自洽的
+`webarchiver-site-ai-author-brief-v1`：capture IDs/URLs、最多两个 generic rich semantic targets、markup-centered
+samples、codec path/hash、exact codec spans、target counts 和 all-pass validation summary。target 为零时 brief 进入
+`scaffold_only` 模式，不携带 targets。
+
+r50 的 `author_prompt` audit：
+
+| 指标 | 值 |
+| --- | ---: |
+| prompt bytes | 11,576 |
+| base prompt bytes | 1,281 |
+| guide bytes | 1,771 |
+| brief bytes | 8,422 |
+| repetition ratio | 0.001423 |
+| amplification ratio | 0.992285 |
+| hard budgets | 12,000 / 0.12 / 1.08 |
+
+同一 r50 run 的四个 prompt 文件合计 18,793 chars；相较 r43 的 31,603 chars，减少约 40.5%。该成本下降没有
+改变确定性 validation：fixed point、governance、全部 visible extraction 和 byte-exact round-trip 仍由程序执行。
+
+预算是发送前 hard gate，不是观测指标。程序在 author prompt 构造后、Codex author turn 之前要求 UTF-8 bytes
+不超过 12,000、16-token repetition ratio 不超过 0.12、amplification ratio 不超过 1.08；任一超限都会保存完整
+audit 和 SHA 后 fail-closed，不静默截断 targets。r64 BeachAudio 的六个 author targets 形成 9,627-byte brief、
+13,004-byte prompt，只触发 `bytes=13004>12000`，因此 0 author tools、0 validation revision。该结果暴露的是 author
+evidence 需要确定性压缩/分页，不是字段提取失败，也不能通过放宽 cap 改写 §14 数据集质量。
+
+### 15.2 MCP stdio surface 与 side-effect-free preflight
+
+v25 将 author 和 repair MCP surface 设为空；write 仍保留 supervisor bootstrap 的 9 个直接/meta tools。新增
+`mcp_stdio_probe.py` 在不调用 LLM、不调用 mutating tool 的前提下，对 select/write/author/repair 分别执行
+JSON-RPC `initialize` 与 `tools/list`，并把 artifact root 放在临时目录。
+
+r47/r48 因复用非空 evaluation workspace 在 provider 启动前 fail-closed；r49 修正后 preflight `ready`，四 phase
+均 `exact_surface=true`：select 4 tools、write 9 tools、author 0、repair 0。这消除了原先无法区分“进程内 schema
+正确”和“真实 stdio surface 正确”的测试缺口，但不保证 provider 一定会调用 author patch。
+
+### 15.3 Repair page 与 router contract
+
+repair report 现在显式记录 `repair_targets_total`、`repair_targets_omitted` 和
+`repair_target_page={limit,returned,total,omitted,has_more,page_complete,evidence_truncated}`。长 expected/observed
+保留 bounded excerpt，同时附原始长度、UTF-8 bytes、representation、SHA-256、`truncated` 与 first-difference
+span；超过 128 targets 时由下一次 deterministic validation page 继续，不静默丢失。
+
+新增 `router_contract` target：当历史样本无法加载或无法 route 时，向 fresh repair 提供完整 allowed script、sample
+URL、expected route 和 `replace_entire_file=true`，明确禁止在坏 router 后追加 alias。单元测试已覆盖长值 metadata、
+overflow page 和 replace-entire-file target；真实 LLM 首次使用该机制的是 r51，但在 select 阶段 900s/0 token 超时，
+所以 router repair 仍未有真实成功证据。
+
+### 15.4 v27/v24 raw-text 与 repair 边界
+
+BeachAudio r58 的 `region_49.script` 包含 JavaScript 字符串形式的 `<span>`/`<img>`，旧 audit 将它们误判为实际
+DOM shared markup。v27/v24 只排除 script/style/raw-text 与 embedded carrier 内的 tag-like data；真正 DOM hole
+中的重复 markup 仍必须按有序 `common_shape` lift，所以这不会削弱“找最大模板”的目标。当前 deterministic
+profiler 还把 attribute/comment field value 标为 non-DOM origin，并为截断的 `common_shape` 保留
+`total/truncated`，避免 tag 集合或截断前缀被误读为完整 DOM 结构。repair 侧新增 checkpoint、
+恰好一次成功 `file_change`、声明范围内真实变化、禁止其他 repair tool 和一次 fresh stall retry，防止无修改 turn
+继续消耗 validation revision。这些是生成期 deterministic evidence/gate，不是新的 SWDE field 或 induction speed
+结果。
+
+v29/v25 又把 repair 范围绑定到 target 本身：codec target 必须匹配 checkpoint source SHA，变更只能落在 supplied
+marker/literal span（block marker 扩展到平衡 block），相关 codec config 只能改动该 target field；router contract
+才允许 whole-file replacement。越界 codec/config 或 source mismatch 会先恢复 checkpoint，再给同一模型一次 fresh
+scope retry；同一 checkpoint 再犯则 `repair_scope_failure_count` fail-closed。额外 repair tool、无 accepted patch 等
+progress violation 走独立的 stall retry。两组计数分开，确保“改错地方”和“没有有效 patch”不会混在一起。
+
+v28 进一步让 author/repair handoff 明确其 webarchiver MCP surface 为 0，只能使用已给 brief/target 与 draft；r61
+验证了该 zero-MCP synthetic success，r62 则在同一 v28 gate 下因 repair stall fail-closed。v29/v25 的 r63 synthetic
+success 与 r64 prompt-budget fail-closed 均没有修改 §14 的 deterministic dataset/scaling/order 报告。
+
+### 15.5 对数据集结论的限制
+
+r46--r67 中 r55、r61、r63、r65 完成 synthetic staging；r56--r58、r62、r66、r67 BeachAudio repair 未 staging，r59
+是 provider author stall，r60 只有 preflight，r64 在 author prompt budget 前 fail-closed。它们没有修改 SWDE/Dragnet 输入、
+inducer 或 §14 报告，不能把 provider timeout、router/repair failure 或 prompt budget rejection 混入字段准确率或
+速度分母。下一次真实验收必须在同一 BeachAudio split 完成全历史 validation、visible/holdout hard gates 和 staging；
+随后仍需另行运行 `uses_real_llm=false` 的 dataset/scaling/order benchmark，不能用真实 Codex 成败替代模板质量结论。
+
+### 15.6 r61--r67 生成期结果摘要
+
+| run | fixture | Prompt / Guide | elapsed | tools / tokens | 生成期结论 |
+| --- | --- | --- | ---: | ---: | --- |
+| r61 | synthetic | v28 / v24 | 64.83s | 1 / 28,800 | staging 成功，visible/holdout 全部确定性 hard gates 为 1.0 |
+| r62 | BeachAudio | v28 / v24 | 731.37s | 5 / 548,424 | 3 validation failures、2 revisions；一次 stall retry 后 fail-closed |
+| r63 | synthetic | v29 / v25 | 54.57s | 1 / 28,592 | staging 成功，与 r61 相同的质量 hard gates 为 1.0 |
+| r64 | BeachAudio | v29 / v25 | 16.79s | 0 / 8,505 | `13,004>12,000` author prompt budget fail-closed，未进入 author/validation |
+| r65 | synthetic | v29 / v25 | 95.08s | 1 / 20,642 | staging 成功，visible/holdout 全部质量 hard gates 为 1.0 |
+| r66 | BeachAudio | v29 / v25 | 679.40s | 3 / 434,796 | budget 11,356 bytes pass；EOF newline scope violation retry 后 fail-closed，repair 未被 validation 接受 |
+| r67 | BeachAudio | v29 / v25 | 716.49s | 10 / 433,134 | EOF normalization verified；3 accepted revisions 后因非 EOF target-scope insert/delete fail-closed，未 staging |
+
+这张表只描述真实 Codex 生成流程。r61/r63/r65 的成功证明正常 zero-target author fast path 可用；r62 证明 v28 stall
+gate 会拒绝连续无 accepted patch，其旧 historical reporting 中 `slot_absent Description` 曾被两个级联 anchors
+隐藏，当前 causal-first reporting 已修正；r64 证明 v29 budget 在发送 author prompt 前拒绝超限 evidence。它们既不是新的
+SWDE/Dragnet field benchmark，也没有给 target-local gate 提供真实 BeachAudio repair 成功证据。
+
+r66 是 r64 的发送预算后续：相同 6 targets 经确定性压缩后 brief 为 7,979 bytes，author prompt 为 11,356 bytes，
+repetition 0.005622、amplification 0.992137，全部通过 hard budgets。首次 repair 随后删除 target span 外的 codec
+EOF newline，精确 violation 为 `0.codec.html:delete@43641:43642`；checkpoint restore 后 fresh scope retry 仍重复该
+删除，最终 scope retry/failure 各 1、validation revision 0。该结果只验证 fail-closed 范围门，不能据此评价修后
+BeachAudio field、assert 或 round-trip 质量。
+
+r67 保持相同 6-target、11,356-byte budget-pass author input。EOF normalization 后没有再出现
+`delete@43641:43642`；前三个 repair cycles 最终通过 gate 并形成 3 个 accepted validation revisions。第四轮随后先越界删除
+`delete@12484:12523`，scope retry 后最终越界插入 `insert@12527:12527`，因此 fail-closed、未 staging。该结果只
+验证 EOF normalization 和后续非 EOF target-local gate，不提供可接受的最终 BeachAudio template/field/round-trip
+质量结果。

@@ -1,8 +1,9 @@
 from __future__ import annotations
 
 import hashlib
-import re
 from html.parser import HTMLParser
+
+from webarchiver.scoring.text_tokens import text_tokens
 
 
 READABLE_TEXT_EXTRACTION_DESCRIPTOR = {
@@ -22,7 +23,6 @@ READABILITY_SIGNAL_VERSION = "2026-07-14.3"
 USEFUL_TEXT_SIGNATURE_PROFILE = "dragnet-inspired-readable-content-signature-v1"
 NEAR_DUPLICATE_SIGNATURE_PROFILE = "simhash-inspired-readable-near-duplicate-signature-v1"
 TEXT_BLOCK_DENSITY_PROFILE = "boilerpipe-inspired-readable-text-block-density-v1"
-_TOKEN_RE = re.compile(r"[\w]+", re.UNICODE)
 
 
 def readable_text_preview(value: str) -> str:
@@ -468,7 +468,7 @@ def _rounded_average(values: list[int]) -> float:
 
 
 def _readable_tokens(text: str) -> list[str]:
-    return [match.group(0).casefold() for match in _TOKEN_RE.finditer(text)]
+    return text_tokens(text)
 
 
 def _has_surrogate_code_point(text: str) -> bool:

@@ -12,6 +12,7 @@ from webarchiver.candidate_discovery.fast_feedback import FAST_LANE, choose_fast
 from webarchiver.candidate_discovery.frontier_gate import apex_domain_id, eligible_for_frontier
 from webarchiver.candidate_discovery.hard_filters import apply_hard_filters, is_asset_url
 from webarchiver.candidate_discovery.pending import PENDING_TRAINING_FEATURES
+from webarchiver.candidate_discovery.priority import fuse_priority
 from webarchiver.candidate_discovery.rule_scorer import score_candidate
 from webarchiver.candidate_discovery.types import HtmlDiscoveryContext, UrlCandidate
 from webarchiver.parsing.links import extract_links
@@ -356,8 +357,10 @@ def evaluate_html_url_candidate(
         source_page_score=context.source_page_score,
     )
     candidate.score.ml_score = predict_expected_reward(candidate.score.feature_vector)
-    candidate.score.priority_score = clamp_score(
-        candidate.score.rule_score + candidate.score.ml_score * 20.0
+    candidate.score.priority_score = fuse_priority(
+        candidate.score.rule_score,
+        candidate.score.ml_score,
+        scale=context.policy.ml_priority_scale,
     )
     return candidate
 

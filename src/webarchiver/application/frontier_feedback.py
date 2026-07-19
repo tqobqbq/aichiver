@@ -1,9 +1,5 @@
 from __future__ import annotations
 
-from collections import OrderedDict
-from threading import RLock
-
-
 def int_or_default(value: object, default: int) -> int:
     try:
         return int(value)
@@ -65,13 +61,15 @@ def shaped_training_reward(
     page_topic_score: int,
     page_quality: object,
     relevant_child_count: object,
-    duplicate: bool,
+    duplicate: bool = False,
 ) -> tuple[float, dict[str, object]]:
-    """reward = duplicate ? 0 : max(topic_reward × quality, hub_credit).
+    """Map page evidence to the bounded FTRL reward scale.
 
     Quality discounts only the topic term-count reward — hub credit already
     presumes a low-content page, discounting it twice would erase it.
-    Duplicates train at 0: recrawling mirrored content is a negative signal.
+    Duplicate content is an explicit negative signal when supplied by a
+    caller that has an exact-content duplicate decision; the default keeps
+    the reward path fail-open while that evidence remains shadow-only.
     """
     topic_reward = training_reward(page_topic_score)
     factor = quality_factor(page_quality)
@@ -93,41 +91,7 @@ def page_quality_evidence(readability_signal: object) -> dict[str, object] | Non
     return _impl(readability_signal)
 
 
-class RecentContentSignatureWindow:
-    """Bounded LRU of content signatures seen this process, keyed to the url
-    that first produced each. Catches short-range mirrors/duplicates only —
-    a deliberate limit: the full-history alternative is a get_urls index the
-    scale budget rejects (see grafts doc §3)."""
-
-    def __init__(self, *, capacity: int = 100_000) -> None:
-        self._capacity = capacity
-        self._first_seen_by: OrderedDict[str, int] = OrderedDict()
-        self._lock = RLock()
-
-    def seen_from_other_url(self, signature: str | None, *, url_id: int) -> bool:
-        if not signature:
-            return False
-        with self._lock:
-            owner = self._first_seen_by.get(signature)
-            if owner is not None:
-                self._first_seen_by.move_to_end(signature)
-                return owner != url_id
-            self._first_seen_by[signature] = url_id
-            while len(self._first_seen_by) > self._capacity:
-                self._first_seen_by.popitem(last=False)
-            return False
-
-    def clear(self) -> None:
-        with self._lock:
-            self._first_seen_by.clear()
-
-
-CONTENT_SIGNATURE_WINDOW = RecentContentSignatureWindow()
-
-
 __all__ = [
-    "CONTENT_SIGNATURE_WINDOW",
-    "RecentContentSignatureWindow",
     "hub_credit",
     "int_or_default",
     "page_quality_evidence",

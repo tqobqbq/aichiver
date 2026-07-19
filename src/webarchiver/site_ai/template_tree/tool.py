@@ -32,6 +32,9 @@ from webarchiver.site_ai.template_tree.render import render
 from webarchiver.site_ai.template_tree.safety import value_profile
 
 
+_NON_DOM_RAW_TEXT_ELEMENTS = frozenset({"pre", "script", "style", "textarea", "title"})
+
+
 def induce_page_codec(samples: list[dict]) -> dict:
     """Induce exactly one unified codec; multiple templates violate the engine contract."""
     templates = induce(samples)
@@ -141,7 +144,9 @@ def profile_codec_holes(codec_html: str, samples: list) -> dict:
     Read-only — whether a hole becomes {{@volatile:}} or opaque is the LLM's decision;
     this reports the quantities that decision needs, it never writes them."""
     sample_values, sample_reports = _sample_field_values(codec_html, samples)
-    embedded_origins = _embedded_value_origins(from_codec_html(codec_html))
+    template = from_codec_html(codec_html)
+    embedded_origins = _embedded_value_origins(template)
+    non_dom_origins = _non_dom_value_origins(template)
     names = sorted({name for values in sample_values for name in values})
     holes = []
     for name in names:
@@ -155,6 +160,7 @@ def profile_codec_holes(codec_html: str, samples: list) -> dict:
             ),
             None,
         )
+        non_dom_origin = non_dom_origins.get(name)
         row = {
             "field": name,
             "present_on": sum(1 for values in sample_values if any(v.strip() for v in values.get(name, ()))),
@@ -165,10 +171,16 @@ def profile_codec_holes(codec_html: str, samples: list) -> dict:
         }
         if embedded_origin is not None:
             row["value_origin"] = embedded_origin
+        elif non_dom_origin is not None:
+            row["value_origin"] = non_dom_origin
         markup = markup_profile(
             non_blank,
             excluded_reason=(
-                "embedded_data_value" if embedded_origin is not None else None
+                "embedded_data_value"
+                if embedded_origin is not None
+                else _non_dom_excluded_reason(non_dom_origin)
+                if non_dom_origin is not None
+                else None
             ),
         )
         if markup["tagged_values"]:
@@ -201,6 +213,179 @@ def _embedded_value_origins(template: Template) -> list[tuple[str, dict[str, str
     visit(template, "")
     origins.sort(key=lambda item: (-len(item[0]), item[0]))
     return origins
+
+
+def _non_dom_value_origins(template: Template) -> dict[str, dict[str, str]]:
+    markers: dict[str, str] = {}
+
+    def emit(current: Template, prefix: str) -> str:
+        out: list[str] = []
+        for part in current.parts:
+            if isinstance(part, str):
+                out.append(part)
+                continue
+            field_path = f"{prefix}.{part.field}" if prefix else part.field
+            children = tuple(part.subtemplates())
+            if not children:
+                marker = f"\x00WA_HOLE_{len(markers)}\x00"
+                markers[marker] = field_path
+                out.append(marker)
+                continue
+            child_prefix = prefix if part.kind == "scope" else field_path
+            out.extend(emit(child, child_prefix) for child in children)
+        return "".join(out)
+
+    skeleton = emit(template, "")
+    marker_origins = _marker_non_dom_origins(skeleton, tuple(markers))
+    field_origins: dict[str, list[dict[str, str] | None]] = {}
+    for marker, field in markers.items():
+        field_origins.setdefault(field, []).append(marker_origins.get(marker))
+
+    origins: dict[str, dict[str, str]] = {}
+    for field, occurrences in field_origins.items():
+        # A repeated field with any DOM occurrence still carries real DOM evidence.
+        # Exclude the aggregate only when every occurrence is non-DOM.
+        if occurrences and all(origin is not None for origin in occurrences):
+            origins[field] = min(
+                (origin for origin in occurrences if origin is not None),
+                key=lambda origin: (
+                    origin["kind"],
+                    origin.get("element", ""),
+                    origin.get("attribute", ""),
+                ),
+            )
+    return origins
+
+
+def _marker_non_dom_origins(
+    source: str,
+    markers: tuple[str, ...],
+) -> dict[str, dict[str, str]]:
+    positions = {marker: source.index(marker) for marker in markers}
+    origins: dict[str, dict[str, str]] = {}
+    tag_events: list[tuple[int, int, str, str]] = []
+    cursor = 0
+    while (start := source.find("<", cursor)) >= 0:
+        if source.startswith("<!--", start):
+            close = source.find("-->", start + 4)
+            end = len(source) if close < 0 else close + 3
+            for marker, position in positions.items():
+                if start <= position < end:
+                    origins[marker] = {"kind": "comment"}
+            cursor = end
+            continue
+        if not _looks_like_tag_start(source, start):
+            cursor = start + 1
+            continue
+        end = _complete_tag_end(source, start)
+        if end is None:
+            cursor = start + 1
+            continue
+        raw = source[start:end]
+        present = {
+            marker: f"data-wa-hole-{index}"
+            for index, marker in enumerate(markers)
+            if start <= positions[marker] < end
+        }
+        cleaned = raw
+        for marker, placeholder in present.items():
+            cleaned = cleaned.replace(marker, f" {placeholder} ")
+        token = next(
+            (
+                item
+                for item in tokenize(cleaned)
+                if item.kind in {"open", "close", "void"}
+            ),
+            None,
+        )
+        if token is not None:
+            tag_events.append((start, end, token.kind, token.name))
+            if token.kind in {"open", "void"}:
+                for marker, placeholder in present.items():
+                    origins[marker] = {
+                        "kind": "attribute",
+                        "element": token.name,
+                        "attribute": _marker_attribute(token, placeholder),
+                    }
+        cursor = end
+
+    intervals = _raw_text_intervals(tag_events, len(source))
+    for marker, position in positions.items():
+        containing = [
+            interval
+            for interval in intervals
+            if interval[0] <= position < interval[1]
+        ]
+        if containing:
+            _start, _end, element = max(
+                containing,
+                key=lambda interval: (interval[0], -interval[1]),
+            )
+            origins[marker] = {"kind": "raw_text", "element": element}
+    return origins
+
+
+def _complete_tag_end(source: str, start: int) -> int | None:
+    quote = ""
+    for index in range(start + 1, len(source)):
+        char = source[index]
+        if quote:
+            if char == quote:
+                quote = ""
+        elif char in "\"'":
+            quote = char
+        elif char == ">":
+            return index + 1
+    return None
+
+
+def _looks_like_tag_start(source: str, start: int) -> bool:
+    index = start + 2 if source.startswith("</", start) else start + 1
+    return index < len(source) and (source[index].isalpha() or source[index] in "!?")
+
+
+def _marker_attribute(token: Tok, placeholder: str) -> str:
+    for attribute, value, _quote in token.attrs:
+        if placeholder in value:
+            return attribute
+        if placeholder in attribute:
+            return "*"
+    return "*"
+
+
+def _raw_text_intervals(
+    events: list[tuple[int, int, str, str]],
+    source_length: int,
+) -> list[tuple[int, int, str]]:
+    active: dict[str, tuple[int, int]] = {}
+    intervals: list[tuple[int, int, str]] = []
+    for event_index, (start, end, kind, name) in enumerate(events):
+        if name not in _NON_DOM_RAW_TEXT_ELEMENTS:
+            continue
+        if kind == "open":
+            active.setdefault(name, (event_index, end))
+        elif kind == "close" and name in active:
+            _open_index, body_start = active.pop(name)
+            intervals.append((body_start, start, name))
+
+    # Do not let one malformed, unclosed carrier poison the rest of the page.
+    # It owns only the local text up to the next syntactic tag boundary.
+    for name, (event_index, body_start) in active.items():
+        body_end = (
+            events[event_index + 1][0]
+            if event_index + 1 < len(events)
+            else source_length
+        )
+        intervals.append((body_start, body_end, name))
+    return intervals
+
+
+def _non_dom_excluded_reason(origin: dict[str, str]) -> str:
+    return {
+        "attribute": "attribute_value",
+        "comment": "comment_value",
+        "raw_text": "raw_text_value",
+    }[origin["kind"]]
 
 
 def scan_codec_relations(codec_html: str, samples: list) -> dict:

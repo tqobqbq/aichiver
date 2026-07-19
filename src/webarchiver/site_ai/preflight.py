@@ -111,12 +111,7 @@ def _mcp_status() -> dict[str, object]:
             ),
             "write_critical_path": required_write <= write_names,
             "write_direct_schemas": _write_direct_schemas_ready(write_by_name),
-            "author_critical_path": {
-                *AUTHOR_DIRECT_TOOL_NAMES,
-                "list_tools",
-                "describe_tool",
-                "call_tool",
-            } <= author_names,
+            "author_critical_path": set(AUTHOR_DIRECT_TOOL_NAMES) == author_names,
             "author_direct_schemas": _author_direct_schemas_ready(author_by_name),
             "author_induction_blocked": not {
                 "induce_page_codec",
@@ -188,38 +183,7 @@ def _write_direct_schemas_ready(
 def _author_direct_schemas_ready(
     definitions: dict[str, dict[str, object]],
 ) -> bool:
-    expected = {
-        "read_generation_guide": ({"topic"}, {"topic"}),
-        "profile_codec_holes": (
-            {"codec_path", "capture_ids", "fields", "markup_offset"},
-            {"codec_path", "capture_ids"},
-        ),
-        "scan_codec_relations": (
-            {"codec_path", "capture_ids"},
-            {"codec_path", "capture_ids"},
-        ),
-        "validate_codec": (
-            {"codec_path", "capture_ids"},
-            {"codec_path", "capture_ids"},
-        ),
-    }
-    for name, (properties, required) in expected.items():
-        definition = definitions.get(name)
-        schema = definition.get("inputSchema") if isinstance(definition, dict) else None
-        if not isinstance(schema, dict) or schema.get("additionalProperties") is not False:
-            return False
-        raw_properties = schema.get("properties")
-        if not isinstance(raw_properties, dict) or set(raw_properties) != properties:
-            return False
-        if set(schema.get("required") or ()) != required:
-            return False
-    guide_schema = definitions["read_generation_guide"]["inputSchema"]
-    topic = guide_schema["properties"]["topic"]
-    return isinstance(topic, dict) and topic.get("enum") == [
-        "supervisor_write",
-        "plans",
-        "finish",
-    ]
+    return not definitions
 
 
 def _agent_db_status() -> dict[str, object]:

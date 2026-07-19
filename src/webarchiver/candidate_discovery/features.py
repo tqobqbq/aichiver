@@ -2,11 +2,11 @@ from __future__ import annotations
 
 import hashlib
 import math
-import re
 from urllib.parse import parse_qsl, urlsplit
 
 from webarchiver.candidate_discovery.types import SparseFeatureVector, UrlCandidate
 from webarchiver.scheduler.domain_identity import extract_apex_domain
+from webarchiver.scoring.text_tokens import text_tokens
 
 
 HASH_DIM = 2**22
@@ -53,14 +53,11 @@ def _hash_name(name: str) -> int:
 
 
 def _path_tokens(path: str) -> list[str]:
-    return [token for token in re.split(r"[\W_]+", path.lower()) if token]
+    return text_tokens(path)
 
 
 def _text_tokens(text: str | None) -> list[str]:
-    if not text:
-        return []
-    tokens = [token for token in re.split(r"[\W_]+", text.casefold()) if token]
-    return tokens[:_TEXT_TOKENS_PER_CHANNEL]
+    return text_tokens(text)[:_TEXT_TOKENS_PER_CHANNEL]
 
 
 def _suffix(path: str) -> str | None:

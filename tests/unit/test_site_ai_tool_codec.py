@@ -11,6 +11,10 @@ import pytest
 from webarchiver.site_ai import tool_codec
 from webarchiver.site_ai.path_safety import PathSafetyError
 from webarchiver.site_ai.template_tree.codec import to_codec_html
+from webarchiver.site_ai.template_tree.markup_audit import (
+    markup_profile,
+    shared_markup_candidate,
+)
 from webarchiver.site_ai.template_tree.model import Hole, Template
 
 
@@ -562,6 +566,37 @@ def test_validate_codec_reads_draft_path_and_returns_compact_batch(
     assert all(page["field_keys"] == ["slug", "title"] for page in full["pages"])
 
 
+def test_validate_codec_returns_bounded_round_trip_difference_in_both_details(
+    tmp_path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    codec_path = tmp_path / "0.codec.html"
+    codec_path.write_text(_codec(), encoding="utf-8")
+    _install_samples(monkeypatch)
+    monkeypatch.setattr(tool_codec, "residual_round_trip_equal", lambda *_args: False)
+    context = SimpleNamespace(
+        package_path=str(tmp_path), apex_hostname="example.com", storage=object()
+    )
+
+    compact = tool_codec._validate_codec(
+        context,
+        {"codec_path": "0.codec.html", "capture_ids": [11]},
+    )
+    full = tool_codec._validate_codec(
+        context,
+        {"codec_path": "0.codec.html", "capture_ids": [11], "detail": "full"},
+    )
+
+    compact_evidence = compact["pages"][0]["round_trip_difference"]
+    full_evidence = full["pages"][0]["round_trip_difference"]
+    assert compact_evidence == full_evidence
+    assert compact_evidence["reason"] == (
+        "round_trip_predicate_false_without_reconstruction_difference"
+    )
+    assert compact_evidence["original_page"]["truncated"] is True
+    assert "text" not in compact_evidence["original_page"]
+
+
 def test_validate_compact_has_exact_page_rows_and_byte_bound(
     tmp_path,
     monkeypatch: pytest.MonkeyPatch,
@@ -810,14 +845,301 @@ def test_profile_fields_focuses_mixed_markup_with_literal_context(
     assert [row["field"] for row in focused["holes"]] == ["region_1"]
     row = focused["holes"][0]
     assert row["literal_context"] == {"before": "Brand", "after": "SKU"}
-    assert row["markup"] == {
-        "profiled_values": 2,
-        "tagged_values": 2,
-        "shape_count": 1,
-        "common_tags": ["td", "th", "tr"],
-        "must_lift_shared_markup": True,
-    }
+    markup = row["markup"]
+    assert markup["profiled_values"] == 2
+    assert markup["tagged_values"] == 2
+    assert markup["shape_count"] == 1
+    assert markup["common_tags"] == ["td", "th", "tr"]
+    assert markup["must_lift_shared_markup"] is True
+    assert markup["common_shape"] == [
+        {"kind": "close", "tag": "td"},
+        {"kind": "close", "tag": "tr"},
+        {"kind": "open", "tag": "tr"},
+        {"kind": "open", "tag": "th"},
+        {"kind": "close", "tag": "th"},
+        {"kind": "open", "tag": "td"},
+    ]
     assert all("<th>Line</th>" in value for value in row["values"])
+
+
+def test_focused_profile_centers_long_nested_script_evidence_on_mid_value_markup(
+    tmp_path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    codec = to_codec_html(
+        Template(
+            parts=[
+                "<main>",
+                Hole(
+                    field="region_49",
+                    kind="opt",
+                    body=Template(
+                        parts=[
+                            "<script>prefix;",
+                            Hole(field="script", content_kind="rich_html"),
+                            ";suffix</script>",
+                        ]
+                    ),
+                ),
+                "</main>",
+            ]
+        )
+    )
+    (tmp_path / "0.codec.html").write_text(codec, encoding="utf-8")
+    values = {
+        capture_id: (
+            "x" * 1_200
+            + f'var card="<img src=\"/{capture_id}.jpg\" /><span>Camera {capture_id}</span>";'
+            + "y" * 1_200
+        )
+        for capture_id in (11, 12)
+    }
+    _install_samples(
+        monkeypatch,
+        {
+            capture_id: {
+                "capture_id": capture_id,
+                "html": f"<main><script>prefix;{value};suffix</script></main>",
+            }
+            for capture_id, value in values.items()
+        },
+    )
+
+    focused = tool_codec._profile_codec_holes(
+        SimpleNamespace(package_path=str(tmp_path), storage=object()),
+        {
+            "codec_path": "0.codec.html",
+            "capture_ids": [11, 12],
+            "fields": ["region_49.script"],
+        },
+    )
+
+    row = focused["holes"][0]
+    assert row["field"] == "region_49.script"
+    assert row["value_origin"] == {"kind": "raw_text", "element": "script"}
+    assert all("<img" not in excerpt for excerpt in row["values"])
+    assert row["markup"]["common_tags"] == ["img", "span"]
+    assert row["markup"]["must_lift_shared_markup"] is False
+    assert row["markup"]["excluded_reason"] == "raw_text_value"
+    samples = row["markup_samples"]
+    assert len(samples) == 2
+    for capture_id, sample in zip((11, 12), samples, strict=True):
+        assert sample["chars"] == len(values[capture_id])
+        assert sample["sha256"] == hashlib.sha256(values[capture_id].encode()).hexdigest()
+        assert sample["truncated"] is True
+        assert sample["range"][0] > 0
+        assert sample["anchor_tags"] == ["img", "span"]
+        assert "<img" in sample["excerpt"]
+        assert "<span>Camera" in sample["excerpt"]
+
+
+def test_unclosed_title_does_not_poison_later_dom_markup_origins(
+    tmp_path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    codec = to_codec_html(
+        Template(
+            parts=[
+                "<html><head><TITLE>",
+                Hole(field="page_title"),
+                "<script>head();</script></head><body><p>",
+                Hole(field="region_6", content_kind="rich_html"),
+                "</p><div>",
+                Hole(field="region_18", content_kind="rich_html"),
+                "</div>",
+                Hole(
+                    field="region_49",
+                    kind="opt",
+                    body=Template(
+                        parts=[
+                            "<script>prefix;",
+                            Hole(field="script", content_kind="rich_html"),
+                            ";suffix</script>",
+                        ]
+                    ),
+                ),
+                "</body></html>",
+            ]
+        )
+    )
+    (tmp_path / "0.codec.html").write_text(codec, encoding="utf-8")
+    pages = {
+        11: {
+            "capture_id": 11,
+            "html": (
+                "<html><head><TITLE>Alpha<script>head();</script></head><body>"
+                "<p><span>A</span><a>A</a></p>"
+                "<div><input><a><img></a></div>"
+                '<script>prefix;var card="<img><span>A</span>";suffix</script>'
+                "</body></html>"
+            ),
+        },
+        12: {
+            "capture_id": 12,
+            "html": (
+                "<html><head><TITLE>Beta<script>head();</script></head><body>"
+                "<p><span>B</span><div>X</div><a>B</a></p>"
+                "<div><input><div></div><a><img></a></div>"
+                '<script>prefix;var card="<img><span>B</span>";suffix</script>'
+                "</body></html>"
+            ),
+        },
+    }
+    _install_samples(monkeypatch, pages)
+
+    result = tool_codec._profile_codec_holes(
+        SimpleNamespace(package_path=str(tmp_path), storage=object()),
+        {
+            "codec_path": "0.codec.html",
+            "capture_ids": [11, 12],
+            "fields": ["page_title", "region_6", "region_18", "region_49.script"],
+        },
+    )
+
+    rows = {row["field"]: row for row in result["holes"]}
+    assert rows["page_title"]["value_origin"] == {
+        "kind": "raw_text",
+        "element": "title",
+    }
+    for field in ("region_6", "region_18"):
+        assert "value_origin" not in rows[field]
+        assert "excluded_reason" not in rows[field]["markup"]
+        assert rows[field]["markup"]["shape_count"] == 2
+        assert rows[field]["markup"]["common_shape"]
+        assert rows[field]["markup"]["must_lift_shared_markup"] is True
+    script = rows["region_49.script"]
+    assert script["value_origin"] == {"kind": "raw_text", "element": "script"}
+    assert script["markup"]["excluded_reason"] == "raw_text_value"
+    assert script["markup"]["must_lift_shared_markup"] is False
+
+
+def test_profile_excludes_attribute_and_comment_values_from_dom_shared_markup(
+    tmp_path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    codec = to_codec_html(
+        Template(
+            parts=[
+                '<main><a title="',
+                Hole(field="label"),
+                '"><!--',
+                Hole(field="note"),
+                "--></a></main>",
+            ]
+        )
+    )
+    (tmp_path / "0.codec.html").write_text(codec, encoding="utf-8")
+    _install_samples(
+        monkeypatch,
+        {
+            capture_id: {
+                "capture_id": capture_id,
+                "html": (
+                    f'<main><a title="<span>Label {capture_id}</span>">'
+                    f'<!--<img src="/{capture_id}.jpg">--></a></main>'
+                ),
+            }
+            for capture_id in (11, 12)
+        },
+    )
+
+    result = tool_codec._profile_codec_holes(
+        SimpleNamespace(package_path=str(tmp_path), storage=object()),
+        {
+            "codec_path": "0.codec.html",
+            "capture_ids": [11, 12],
+            "fields": ["label", "note"],
+        },
+    )
+
+    rows = {row["field"]: row for row in result["holes"]}
+    assert rows["label"]["value_origin"] == {
+        "kind": "attribute",
+        "element": "a",
+        "attribute": "title",
+    }
+    assert rows["label"]["markup"]["excluded_reason"] == "attribute_value"
+    assert rows["label"]["markup"]["must_lift_shared_markup"] is False
+    assert rows["note"]["value_origin"] == {"kind": "comment"}
+    assert rows["note"]["markup"]["excluded_reason"] == "comment_value"
+    assert rows["note"]["markup"]["must_lift_shared_markup"] is False
+
+
+def test_common_shape_reports_total_when_ordered_evidence_is_truncated() -> None:
+    value = "<i></i>" * 21
+
+    candidate = shared_markup_candidate(
+        {
+            "field": "region",
+            "present_on": 2,
+            "occurrences": 2,
+            "distinct": 1,
+            "values": [value, value],
+        }
+    )
+
+    assert candidate is not None
+    assert len(candidate["common_shape"]) == 40
+    assert candidate["common_shape_total"] == 42
+    assert candidate["common_shape_truncated"] is True
+
+
+def test_common_shape_is_balanced_deterministic_across_different_shapes() -> None:
+    values = [
+        "<div><span>A</span><i></i></div>",
+        "<div><span>B</span><b></b><em></em></div>",
+        "<div><span>C</span><strong></strong></div>",
+    ]
+
+    forward = markup_profile(values)
+    reverse = markup_profile(list(reversed(values)))
+
+    assert forward == reverse
+    assert forward["shape_count"] == 3
+    assert forward["common_tags"] == ["span"]
+    assert forward["common_shape"] == [
+        {"kind": "open", "tag": "span"},
+        {"kind": "close", "tag": "span"},
+    ]
+    assert forward["must_lift_shared_markup"] is True
+
+
+def test_common_shape_preserves_aligned_ababa_repetition() -> None:
+    repeated = "<img><br><img><br><img>"
+    profile = markup_profile([repeated, repeated + "<hr>"])
+
+    assert [item["tag"] for item in profile["common_shape"]] == [
+        "img",
+        "br",
+        "img",
+        "br",
+        "img",
+    ]
+    assert profile["common_shape_total"] == 5
+    assert profile["must_lift_shared_markup"] is True
+
+
+def test_shifted_ababa_does_not_create_false_mandatory_shape() -> None:
+    profile = markup_profile(
+        [
+            "<img><br><img><br><img>",
+            "<br><img><br><img><br>",
+        ]
+    )
+
+    assert profile["shape_count"] == 2
+    assert profile["common_shape"] == []
+    assert profile["common_tags"] == []
+    assert profile["must_lift_shared_markup"] is False
+
+
+def test_common_shape_scales_with_long_rich_shape_tokens() -> None:
+    base = "<span>x</span>" * 300
+    profile = markup_profile([base, base + "<em>tail</em>"])
+
+    assert profile["common_shape_total"] == 600
+    assert profile["common_shape_truncated"] is True
+    assert profile["must_lift_shared_markup"] is True
 
 
 def test_compact_profile_pages_markup_and_keeps_small_plain_semantic_digest(

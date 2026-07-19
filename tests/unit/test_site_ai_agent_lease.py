@@ -1,11 +1,14 @@
 from __future__ import annotations
 
+import hashlib
 import json
 from pathlib import Path
 
 import pytest
 from pydantic import ValidationError
 from unittest.mock import MagicMock
+
+import webarchiver.site_ai.agent_supervisor as agent_supervisor_module
 
 from webarchiver.runtime_safety import (
     SQLALCHEMY_CEXT_RUNTIME_DISABLED,
@@ -22,6 +25,7 @@ from webarchiver.site_ai.agent_lease import (
     parse_control_envelope_json,
 )
 from webarchiver.site_ai.agent_draft_validation import DraftValidationError
+from webarchiver.site_ai.agent_codex import CodexAgentTurnError
 from webarchiver.site_ai.agent_run import AgentRun, AgentRunError
 from webarchiver.site_ai.agent_supervisor import (
     AgentTurnResult,
@@ -32,6 +36,7 @@ from webarchiver.site_ai.agent_supervisor import (
     drive_agent_session,
 )
 from webarchiver.site_ai.agent_targets import build_db_target_validator
+from webarchiver.site_ai.codec_span_evidence import codec_marker_spans
 from webarchiver.site_ai.tool_catalog import SELECT_EVIDENCE_BOOTSTRAP_TOOL_NAME
 
 _ARTIFACTS = FinishArtifacts(scripts=["0.py"], codecs=["0.codec.html"], router="router.py")
@@ -293,10 +298,12 @@ class _FakeAgent:
         *,
         session_ids: list[str] | None = None,
         metrics: list[dict[str, object]] | None = None,
+        writes: list[dict[str, str] | None] | None = None,
     ) -> None:
         self.envelopes = list(envelopes)
         self.session_ids = list(session_ids or [])
         self.metrics = list(metrics or [])
+        self.writes = list(writes or [])
         self.calls: list[dict[str, object]] = []
 
     def __call__(self, *, phase, sandbox, cwd, resume_session, prompt, output_schema, add_dirs=None, mcp_env=None) -> AgentTurnResult:
@@ -313,6 +320,11 @@ class _FakeAgent:
             }
         )
         envelope = self.envelopes.pop(0)
+        writes = self.writes.pop(0) if self.writes else None
+        for relative, content in (writes or {}).items():
+            target = Path(cwd, relative)
+            target.parent.mkdir(parents=True, exist_ok=True)
+            target.write_text(content, encoding="utf-8")
         if isinstance(envelope, Exception):
             raise envelope
         session_id = self.session_ids.pop(0) if self.session_ids else "sess-1"
@@ -401,6 +413,617 @@ def test_supervisor_select_grant_write_finish_approve(tmp_path) -> None:
     assert sup.run.acquire_folder_lock("existing-123", lease_id="after-approve")
     audit = (sup.run.root / "audit" / "leases.jsonl").read_text(encoding="utf-8")
     assert "grant" in audit and "approve" in audit
+
+
+def test_supervisor_passes_select_timeout_only_to_capable_transport(tmp_path) -> None:
+    calls: list[dict[str, object]] = []
+
+    def agent(**kwargs):
+        calls.append(kwargs)
+        return AgentTurnResult(
+            envelope=ControlEnvelope(phase="select", action="no_write", reason="enough"),
+            session_id=None,
+        )
+
+    sup = SiteAiAgentSupervisor(
+        run=AgentRun(tmp_path / "runs", "timeout-capable"),
+        repo_root=tmp_path / "repo",
+        apex_domain_id=7,
+        apex_hostname="example.com",
+        agent_turn=agent,
+        validate_target=_existing_validator,
+        select_timeout_seconds=12.5,
+    )
+    (tmp_path / "repo").mkdir()
+
+    assert sup.select(prompt="explore").action == "no_write"
+    assert calls[0]["timeout"] == 12.5
+
+
+def test_repair_checkpoint_restores_the_previous_draft(tmp_path) -> None:
+    agent = _FakeAgent(
+        [
+            ControlEnvelope(
+                phase="select",
+                action="request_folder",
+                reason="pick",
+                folder=FolderRequest(choice="new", new_folder_name="checkpoint"),
+            )
+        ]
+    )
+    sup = _supervisor(
+        tmp_path,
+        agent,
+        lambda _request: ResolvedTarget(folder_key="new", source_dir=None),
+    )
+    lease = sup.grant(sup.select(prompt="explore"))
+    draft = Path(lease.draft_root)
+    (draft / "0.codec.html").write_text("valid codec", encoding="utf-8")
+    (draft / "router.py").write_text("valid router", encoding="utf-8")
+
+    sup.checkpoint_repair_draft()
+    (draft / "0.codec.html").write_text("broken codec", encoding="utf-8")
+    (draft / "router.py").unlink()
+    (draft / "unexpected.py").write_text("unexpected", encoding="utf-8")
+
+    assert sup.restore_repair_checkpoint(reason="codec parse failed") is True
+    assert (draft / "0.codec.html").read_text(encoding="utf-8") == "valid codec"
+    assert (draft / "router.py").read_text(encoding="utf-8") == "valid router"
+    assert not (draft / "unexpected.py").exists()
+    events = [
+        json.loads(line)
+        for line in (sup.run.root / "audit" / "supervisor_events.jsonl")
+        .read_text(encoding="utf-8")
+        .splitlines()
+    ]
+    assert [
+        event["event"]
+        for event in events
+        if event["event"].startswith("repair_checkpoint")
+    ] == ["repair_checkpoint", "repair_checkpoint_restore"]
+
+
+def test_repair_checkpoint_rejects_concurrent_source_change(
+    tmp_path,
+    monkeypatch,
+) -> None:
+    agent = _FakeAgent(
+        [
+            ControlEnvelope(
+                phase="select",
+                action="request_folder",
+                reason="pick",
+                folder=FolderRequest(choice="new", new_folder_name="checkpoint-race"),
+            )
+        ]
+    )
+    sup = _supervisor(
+        tmp_path,
+        agent,
+        lambda _request: ResolvedTarget(folder_key="new", source_dir=None),
+    )
+    lease = sup.grant(sup.select(prompt="explore"))
+    draft = Path(lease.draft_root)
+    (draft / "router.py").write_text("baseline", encoding="utf-8")
+    real_copytree = agent_supervisor_module.copytree_no_symlinks
+
+    def copy_then_mutate(source, destination):
+        real_copytree(source, destination)
+        Path(source, "router.py").write_text("concurrent", encoding="utf-8")
+
+    monkeypatch.setattr(
+        agent_supervisor_module,
+        "copytree_no_symlinks",
+        copy_then_mutate,
+    )
+
+    with pytest.raises(
+        SupervisorStateError,
+        match="changed while its checkpoint was being created",
+    ):
+        sup.checkpoint_repair_draft()
+
+    checkpoint_root = sup.run.root / "output" / "repair-checkpoints"
+    assert not any(checkpoint_root.iterdir())
+
+
+def _inspect_repair_progress(
+    tmp_path,
+    *,
+    artifacts: FinishArtifacts = _ARTIFACTS,
+    initial_codec: str = "codec",
+    repair_writes: dict[str, str],
+    repair_targets=(),
+    metrics: dict[str, object],
+    return_draft: bool = False,
+):
+    agent = _FakeAgent(
+        [
+            ControlEnvelope(
+                phase="select",
+                action="request_folder",
+                reason="pick",
+                folder=FolderRequest(choice="new", new_folder_name="repair-progress"),
+            ),
+            ControlEnvelope(
+                phase="write",
+                action="finish",
+                reason="repaired",
+                artifacts=artifacts,
+            ),
+        ],
+        metrics=[{}, metrics],
+        writes=[None, repair_writes],
+    )
+    sup = _supervisor(
+        tmp_path,
+        agent,
+        lambda _request: ResolvedTarget(folder_key="new", source_dir=None),
+    )
+    lease = sup.grant(sup.select(prompt="explore"))
+    draft = Path(lease.draft_root)
+    (draft / "0.py").write_text("script", encoding="utf-8")
+    (draft / "0.codec.html").write_text(initial_codec, encoding="utf-8")
+    baseline = sup.checkpoint_repair_draft()
+    result = sup.write(
+        prompt="repair",
+        repair_artifacts=artifacts,
+        fresh_session=True,
+    )
+    progress = sup.inspect_repair_progress(
+        result,
+        artifacts=artifacts,
+        baseline=baseline,
+        repair_targets=repair_targets,
+    )
+    return (progress, draft) if return_draft else progress
+
+
+def test_repair_progress_accepts_creation_of_normalized_declared_file(tmp_path) -> None:
+    artifacts = FinishArtifacts(
+        scripts=["0.py"],
+        codecs=["0.codec.html"],
+        router="./router.py",
+    )
+
+    progress = _inspect_repair_progress(
+        tmp_path,
+        artifacts=artifacts,
+        repair_writes={"router.py": "created"},
+        metrics={"tool_name_counts": {"file_change": 1}},
+    )
+
+    assert progress.accepted is True
+    assert progress.changed_paths == ("router.py",)
+    assert progress.declared_changed_paths == ("router.py",)
+    assert progress.successful_file_change_count == 1
+
+
+def test_repair_progress_does_not_count_empty_file_change_as_success(tmp_path) -> None:
+    progress = _inspect_repair_progress(
+        tmp_path,
+        repair_writes={"0.codec.html": "codec"},
+        metrics={"tool_name_counts": {"file_change": 1}},
+    )
+
+    assert progress.accepted is False
+    assert progress.successful_file_change_count == 0
+    assert "draft_unchanged" in progress.violations
+
+
+@pytest.mark.parametrize(
+    ("repair_writes", "metrics", "violation"),
+    [
+        (
+            {"router.py": "changed", "outside.txt": "outside"},
+            {"tool_name_counts": {"file_change": 1}},
+            "outside_repair_scope_changed",
+        ),
+        (
+            {"outside.txt": "outside"},
+            {"tool_name_counts": {"file_change": 1}},
+            "declared_artifacts_unchanged",
+        ),
+        (
+            {"router.py": "changed"},
+            {"tool_name_counts": {"file_change": 1, "validate_codec": 1}},
+            "forbidden_repair_tools:validate_codec",
+        ),
+        (
+            {"router.py": "changed"},
+            {
+                "tool_name_counts": {"file_change": 1},
+                "tool_error_name_counts": {"file_change": 1},
+            },
+            "file_change_must_succeed_exactly_once",
+        ),
+        (
+            {"router.py": "changed"},
+            {"tool_name_counts": {"file_change": 2}},
+            "file_change_must_succeed_exactly_once",
+        ),
+        (
+            {"router.py": "changed"},
+            {
+                "tool_name_counts": {"file_change": 1},
+                "tool_error_name_counts": {"read_notes": 1},
+            },
+            "forbidden_repair_tools:read_notes",
+        ),
+    ],
+)
+def test_repair_progress_rejects_scope_or_tool_violation(
+    tmp_path,
+    repair_writes,
+    metrics,
+    violation,
+) -> None:
+    progress = _inspect_repair_progress(
+        tmp_path,
+        repair_writes=repair_writes,
+        metrics=metrics,
+    )
+
+    assert progress.accepted is False
+    assert violation in progress.violations
+
+
+def _targeted_codec(
+    body: str,
+    *,
+    holes: dict[str, object] | None = None,
+    sample_count: int = 0,
+) -> str:
+    config = {
+        "codec_version": 1,
+        "page_type": "type-0",
+        "sample_count": sample_count,
+        "confidence": 1.0,
+        "url_patterns": [],
+        "holes": holes or {},
+    }
+    return (
+        '<script type="application/webarchiver+codec">\n'
+        + json.dumps(config, ensure_ascii=False, indent=1)
+        + "\n</script>\n"
+        + body
+    )
+
+
+def _marker_repair_target(
+    source: str,
+    *,
+    field: str = "region_18",
+    kind: str = "resolve_generic_field",
+) -> dict[str, object]:
+    return {
+        "codec": "0.codec.html",
+        "kind": kind,
+        "field": field,
+        "codec_sha256": hashlib.sha256(source.encode("utf-8")).hexdigest(),
+        "codec_span": codec_marker_spans(
+            source,
+            (field,),
+            context_chars=20,
+            max_spans=1,
+        )[field],
+    }
+
+
+def test_repair_progress_rejects_r62_style_marker_appended_outside_target(
+    tmp_path,
+) -> None:
+    source = _targeted_codec("<main>{{{region_18}}}</main>")
+    target = _marker_repair_target(source)
+
+    progress = _inspect_repair_progress(
+        tmp_path,
+        initial_codec=source,
+        repair_writes={
+            "0.codec.html": source + "\n<!-- repair: {{{Description}}} -->"
+        },
+        repair_targets=(target,),
+        metrics={"tool_name_counts": {"file_change": 1}},
+    )
+
+    assert progress.accepted is False
+    assert progress.target_scope_regressed is True
+    assert any("0.codec.html:insert@" in item for item in progress.target_scope_violations)
+
+
+def test_repair_progress_accepts_in_place_marker_rename_with_target_metadata(
+    tmp_path,
+) -> None:
+    source = _targeted_codec(
+        "<main>{{{region_18}}}</main>",
+        holes={"region_18": {"presence": 0.8}},
+    )
+    repaired = _targeted_codec(
+        "<main>{{{Description}}}</main>",
+        holes={"Description": {"presence": 0.8}},
+    )
+
+    progress = _inspect_repair_progress(
+        tmp_path,
+        initial_codec=source,
+        repair_writes={"0.codec.html": repaired},
+        repair_targets=(_marker_repair_target(source),),
+        metrics={"tool_name_counts": {"file_change": 1}},
+    )
+
+    assert progress.accepted is True
+    assert progress.target_scope_violations == ()
+
+
+@pytest.mark.parametrize("line_ending", ["\n", "\r\n"])
+def test_repair_progress_normalizes_only_codec_eof_newlines(
+    tmp_path,
+    line_ending,
+) -> None:
+    normalized = _targeted_codec("<main>{{{region_18}}}</main>\n")
+    source = normalized.replace("\n", line_ending)
+    repaired = source.replace("region_18", "Description").removesuffix(line_ending)
+
+    progress, draft = _inspect_repair_progress(
+        tmp_path,
+        initial_codec=source,
+        repair_writes={"0.codec.html": repaired},
+        repair_targets=(_marker_repair_target(normalized),),
+        metrics={"tool_name_counts": {"file_change": 1}},
+        return_draft=True,
+    )
+
+    assert progress.accepted is True
+    assert progress.target_scope_violations == ()
+    assert (draft / "0.codec.html").read_bytes() == (
+        repaired + line_ending
+    ).encode("utf-8")
+
+
+def test_repair_progress_treats_only_eof_newline_deletion_as_unchanged(
+    tmp_path,
+) -> None:
+    source = _targeted_codec("<main>{{{region_18}}}</main>\n")
+
+    progress, draft = _inspect_repair_progress(
+        tmp_path,
+        initial_codec=source,
+        repair_writes={"0.codec.html": source.removesuffix("\n")},
+        repair_targets=(_marker_repair_target(source),),
+        metrics={"tool_name_counts": {"file_change": 1}},
+        return_draft=True,
+    )
+
+    assert progress.accepted is False
+    assert progress.changed_paths == ()
+    assert "draft_unchanged" in progress.violations
+    assert (draft / "0.codec.html").read_bytes() == source.encode("utf-8")
+
+
+def test_repair_progress_still_rejects_content_appended_before_missing_eof_newline(
+    tmp_path,
+) -> None:
+    source = _targeted_codec("<main>{{{region_18}}}</main>\n")
+    repaired = (
+        source.replace("region_18", "Description").removesuffix("\n")
+        + "<!-- outside target -->"
+    )
+
+    progress = _inspect_repair_progress(
+        tmp_path,
+        initial_codec=source,
+        repair_writes={"0.codec.html": repaired},
+        repair_targets=(_marker_repair_target(source),),
+        metrics={"tool_name_counts": {"file_change": 1}},
+    )
+
+    assert progress.accepted is False
+    assert progress.target_scope_regressed is True
+    assert progress.target_scope_violations
+
+
+def test_plain_var_target_does_not_authorize_codec_config_changes(tmp_path) -> None:
+    source = _targeted_codec("<main>{{{region_18}}}</main>")
+    repaired = _targeted_codec(
+        "<main>{{{Description}}}</main>",
+        sample_count=1,
+    )
+
+    progress = _inspect_repair_progress(
+        tmp_path,
+        initial_codec=source,
+        repair_writes={"0.codec.html": repaired},
+        repair_targets=(_marker_repair_target(source),),
+        metrics={"tool_name_counts": {"file_change": 1}},
+    )
+
+    assert progress.accepted is False
+    assert any("0.codec.html:replace@" in item for item in progress.target_scope_violations)
+
+
+def test_repair_progress_rejects_unrelated_hole_metadata_change_during_rename(
+    tmp_path,
+) -> None:
+    source = _targeted_codec(
+        "<main>{{{region_18}}}{{other}}</main>",
+        holes={
+            "region_18": {"presence": 0.8},
+            "other": {"presence": 0.8},
+        },
+    )
+    repaired = _targeted_codec(
+        "<main>{{{Description}}}{{other}}</main>",
+        holes={
+            "Description": {"presence": 0.8},
+            "other": {"presence": 0.7},
+        },
+    )
+
+    progress = _inspect_repair_progress(
+        tmp_path,
+        initial_codec=source,
+        repair_writes={"0.codec.html": repaired},
+        repair_targets=(_marker_repair_target(source),),
+        metrics={"tool_name_counts": {"file_change": 1}},
+    )
+
+    assert progress.accepted is False
+    assert "0.codec.html:unrelated_codec_config" in progress.target_scope_violations
+
+
+def test_repair_progress_accepts_replacement_of_complete_structural_target(
+    tmp_path,
+) -> None:
+    source = _targeted_codec(
+        "<main>{{#if region_18}}<div>{{child}}</div>{{/if}}</main>"
+    )
+    repaired = _targeted_codec(
+        "<main><section>{{description}}</section></main>"
+    )
+
+    progress = _inspect_repair_progress(
+        tmp_path,
+        initial_codec=source,
+        repair_writes={"0.codec.html": repaired},
+        repair_targets=(_marker_repair_target(source),),
+        metrics={"tool_name_counts": {"file_change": 1}},
+    )
+
+    assert progress.accepted is True
+
+
+def test_repair_checkpoint_allows_one_stall_then_one_target_scope_retry(
+    tmp_path,
+) -> None:
+    source = _targeted_codec("<main>{{{region_18}}}</main>")
+    repaired = _targeted_codec("<main>{{{Description}}}</main>")
+    finish = ControlEnvelope(
+        phase="write",
+        action="finish",
+        reason="repair",
+        artifacts=_ARTIFACTS,
+    )
+    agent = _FakeAgent(
+        [
+            ControlEnvelope(
+                phase="select",
+                action="request_folder",
+                reason="pick",
+                folder=FolderRequest(choice="new", new_folder_name="target-retry"),
+            ),
+            finish,
+            finish,
+            finish,
+        ],
+        metrics=[
+            {},
+            {"tool_name_counts": {"file_change": 1}},
+            {"tool_name_counts": {"file_change": 1}},
+            {"tool_name_counts": {"file_change": 1}},
+        ],
+        writes=[
+            None,
+            None,
+            {"0.codec.html": source + "\n<!-- repair: {{{Description}}} -->"},
+            {"0.codec.html": repaired},
+        ],
+    )
+    sup = _supervisor(
+        tmp_path,
+        agent,
+        lambda _request: ResolvedTarget(folder_key="new", source_dir=None),
+    )
+    lease = sup.grant(sup.select(prompt="explore"))
+    draft = Path(lease.draft_root)
+    (draft / "0.py").write_text("script", encoding="utf-8")
+    (draft / "0.codec.html").write_text(source, encoding="utf-8")
+    target = _marker_repair_target(source)
+    baseline = sup.checkpoint_repair_draft()
+
+    result = sup.write(
+        prompt="repair",
+        repair_artifacts=_ARTIFACTS,
+        fresh_session=True,
+    )
+    progress = sup.inspect_repair_progress(
+        result,
+        artifacts=_ARTIFACTS,
+        baseline=baseline,
+        repair_targets=(target,),
+    )
+    result = sup.retry_repair_stall_if_safe(
+        previous=result,
+        prompt="retry stall",
+        artifacts=_ARTIFACTS,
+        baseline=baseline,
+        progress=progress,
+    )
+    assert result is not None
+    progress = sup.inspect_repair_progress(
+        result,
+        artifacts=_ARTIFACTS,
+        baseline=baseline,
+        repair_targets=(target,),
+    )
+    assert progress.target_scope_regressed is True
+
+    result = sup.retry_repair_scope_if_safe(
+        previous=result,
+        prompt="retry target",
+        artifacts=_ARTIFACTS,
+        baseline=baseline,
+        progress=progress,
+    )
+    assert result is not None
+    progress = sup.inspect_repair_progress(
+        result,
+        artifacts=_ARTIFACTS,
+        baseline=baseline,
+        repair_targets=(target,),
+    )
+
+    assert progress.accepted is True
+    assert sup.repair_stall_retry_count == 1
+    assert sup.repair_scope_retry_count == 1
+    assert (draft / "0.codec.html").read_text(encoding="utf-8") == repaired
+    assert sup.validation_revision_count == 0
+
+
+def test_drive_session_uses_only_explicit_select_timeout_fallback(tmp_path) -> None:
+    error = CodexAgentTurnError(
+        "codex agent turn timed out after 12s",
+        timed_out=True,
+        metrics={"timeout_seconds": 12.0},
+    )
+    agent = _FakeAgent(
+        [
+            error,
+            ControlEnvelope(
+                phase="write",
+                action="finish",
+                reason="done",
+                artifacts=_ARTIFACTS,
+            ),
+        ]
+    )
+    sup = _supervisor(tmp_path, agent, lambda _request: ResolvedTarget(folder_key="new", source_dir=None))
+    fallback = ControlEnvelope(
+        phase="select",
+        action="request_folder",
+        reason="deterministic fallback",
+        folder=FolderRequest(choice="new", new_folder_name="fallback"),
+    )
+
+    outcome = drive_agent_session(
+        sup,
+        select_prompt="explore",
+        write_prompt="edit",
+        select_fallback=lambda exc: fallback if getattr(exc, "timed_out", False) else None,
+    )
+
+    assert outcome.decision == "finished"
+    assert sup.select_protocol_retry_count == 0
+    assert sup.turn_metrics[0]["action"] == "transport_error"
 
 
 def test_supervisor_rejects_run_root_inside_repo(tmp_path) -> None:
@@ -891,7 +1514,7 @@ def test_drive_session_fresh_restarts_after_bootstrap_without_reinduction(
     assert "inspect the existing draft" in restart_prompt
     assert 'Preserve and reuse these completed codec files: ["0.codec.html"]' in restart_prompt
     assert "Do not call induce_page_codec or merge_page_codecs" in restart_prompt
-    assert "Author only missing crawler, router, or plans files" in restart_prompt
+    assert "Author the missing crawler, router, or plans files" in restart_prompt
     assert "validate the draft-relative codec(s), then finish" in restart_prompt
     assert "BOOTSTRAP_CODEC=0.codec.html" in restart_prompt
     assert "the next available pair is 0.py and 0.codec.html" in str(calls[1]["prompt"])
@@ -991,7 +1614,7 @@ def test_drive_session_fresh_retries_zero_tool_invalid_restart_write(
         select_prompt="explore",
         write_prompt="author",
         prepare_write_prompt=bootstrap,
-        retry_unchanged_finish=True,
+        enforce_author_progress=True,
     )
 
     assert outcome.decision == "finished"
@@ -2082,6 +2705,217 @@ def test_drive_session_does_not_retry_write_no_write_after_authoring_evidence(
     assert sup.write_no_write_retry_count == 0
 
 
+def test_drive_session_fresh_retries_unchanged_repair_without_spending_revision(
+    tmp_path,
+) -> None:
+    calls: list[dict[str, object]] = []
+    write_turn = 0
+
+    def agent(*, phase, cwd, prompt, resume_session, mcp_env, **_kwargs):
+        nonlocal write_turn
+        calls.append(
+            {
+                "phase": phase,
+                "prompt": prompt,
+                "resume": resume_session,
+                "mcp_phase": mcp_env["WEBARCHIVER_SITE_AI_MCP_PHASE"],
+            }
+        )
+        if phase == "select":
+            return AgentTurnResult(
+                envelope=ControlEnvelope(
+                    phase="select",
+                    action="request_folder",
+                    reason="pick",
+                    folder=FolderRequest(choice="existing", script_id=77),
+                ),
+                session_id="select",
+            )
+        write_turn += 1
+        draft = Path(cwd)
+        if write_turn == 1:
+            (draft / "0.py").write_text("initial script\n", encoding="utf-8")
+            (draft / "0.codec.html").write_text("initial codec\n", encoding="utf-8")
+            (draft / "router.py").write_text("initial router\n", encoding="utf-8")
+            metrics = {"tool_name_counts": {"file_change": 1}}
+        elif write_turn == 2:
+            metrics = {"tool_name_counts": {"list_mcp_resources": 1}}
+        else:
+            (draft / "router.py").write_text("repaired router\n", encoding="utf-8")
+            metrics = {"tool_name_counts": {"file_change": 1}}
+        return AgentTurnResult(
+            envelope=ControlEnvelope(
+                phase="write",
+                action="finish",
+                reason="done",
+                artifacts=_ARTIFACTS,
+            ),
+            session_id=f"write-{write_turn}",
+            metrics=metrics,
+        )
+
+    sup = _supervisor(tmp_path, agent, _existing_validator)
+    validations = 0
+
+    def validate(_lease, _envelope):
+        nonlocal validations
+        validations += 1
+        if validations == 1:
+            raise ValueError("repair router")
+        return {"status": "ok"}
+
+    outcome = drive_agent_session(
+        sup,
+        select_prompt="explore",
+        write_prompt="author",
+        validate_finish=validate,
+        max_validation_revisions=1,
+        enforce_author_progress=True,
+    )
+
+    assert validations == 2
+    assert outcome.validation_revisions == 1
+    assert sup.validation_revision_count == 1
+    assert sup.repair_stall_retry_count == 1
+    assert sup.repair_stall_failure_count == 0
+    assert [call["resume"] for call in calls[2:]] == [None, None]
+    assert [call["mcp_phase"] for call in calls[2:]] == ["repair", "repair"]
+    assert "REPAIR STALL RETRY (fresh)" in str(calls[3]["prompt"])
+    assert sup.run.read_output("validation-attempt-1.json") is not None
+    assert sup.run.read_output("validation-attempt-2.json") is None
+
+
+def test_drive_session_restores_shell_changed_repair_before_file_change_retry(
+    tmp_path,
+) -> None:
+    write_turn = 0
+    retry_saw_restored = False
+
+    def agent(*, phase, cwd, **_kwargs):
+        nonlocal retry_saw_restored, write_turn
+        if phase == "select":
+            return AgentTurnResult(
+                envelope=ControlEnvelope(
+                    phase="select",
+                    action="request_folder",
+                    reason="pick",
+                    folder=FolderRequest(choice="existing", script_id=77),
+                )
+            )
+        write_turn += 1
+        draft = Path(cwd)
+        if write_turn == 1:
+            for name in ("0.py", "0.codec.html", "router.py"):
+                (draft / name).write_text("baseline\n", encoding="utf-8")
+            metrics = {"tool_name_counts": {"file_change": 1}}
+        elif write_turn == 2:
+            (draft / "router.py").write_text("shell mutation\n", encoding="utf-8")
+            metrics = {"tool_name_counts": {"command_execution": 1}}
+        else:
+            retry_saw_restored = (
+                (draft / "router.py").read_text(encoding="utf-8") == "baseline\n"
+            )
+            (draft / "router.py").write_text("file_change repair\n", encoding="utf-8")
+            metrics = {"tool_name_counts": {"file_change": 1}}
+        return AgentTurnResult(
+            envelope=ControlEnvelope(
+                phase="write",
+                action="finish",
+                reason="done",
+                artifacts=_ARTIFACTS,
+            ),
+            metrics=metrics,
+        )
+
+    sup = _supervisor(tmp_path, agent, _existing_validator)
+    validations: list[str] = []
+
+    def validate(lease, _envelope):
+        router = Path(lease.draft_root, "router.py").read_text(encoding="utf-8")
+        validations.append(router)
+        if len(validations) == 1:
+            raise ValueError("repair router")
+        return {"status": "ok"}
+
+    outcome = drive_agent_session(
+        sup,
+        select_prompt="explore",
+        write_prompt="author",
+        validate_finish=validate,
+        max_validation_revisions=1,
+        enforce_author_progress=True,
+    )
+
+    assert retry_saw_restored is True
+    assert validations == ["baseline\n", "file_change repair\n"]
+    assert outcome.validation_revisions == 1
+
+
+def test_drive_session_fails_repeated_repair_stall_without_spending_revision(
+    tmp_path,
+) -> None:
+    write_turn = 0
+
+    def agent(*, phase, cwd, **_kwargs):
+        nonlocal write_turn
+        if phase == "select":
+            return AgentTurnResult(
+                envelope=ControlEnvelope(
+                    phase="select",
+                    action="request_folder",
+                    reason="pick",
+                    folder=FolderRequest(choice="existing", script_id=77),
+                )
+            )
+        write_turn += 1
+        draft = Path(cwd)
+        if write_turn == 1:
+            for name in ("0.py", "0.codec.html", "router.py"):
+                (draft / name).write_text("baseline\n", encoding="utf-8")
+        return AgentTurnResult(
+            envelope=ControlEnvelope(
+                phase="write",
+                action="finish",
+                reason="done",
+                artifacts=_ARTIFACTS,
+            ),
+            metrics=(
+                {"tool_name_counts": {"file_change": 1}}
+                if write_turn in {1, 3}
+                else {"tool_name_counts": {"list_mcp_resources": 1}}
+            ),
+        )
+
+    sup = _supervisor(tmp_path, agent, _existing_validator)
+    validations = 0
+
+    def validate(_lease, _envelope):
+        nonlocal validations
+        validations += 1
+        raise ValueError("repair router")
+
+    with pytest.raises(
+        SupervisorStateError,
+        match="without one in-scope declared-file file_change",
+    ):
+        drive_agent_session(
+            sup,
+            select_prompt="explore",
+            write_prompt="author",
+            validate_finish=validate,
+            max_validation_revisions=1,
+            enforce_author_progress=True,
+        )
+
+    assert validations == 1
+    assert sup.validation_revision_count == 0
+    assert sup.repair_stall_retry_count == 1
+    assert sup.repair_stall_failure_count == 1
+    assert sup.lease is not None and sup.lease.state is LeaseState.REVOKED
+    assert sup.run.read_output("validation-attempt-1.json") is not None
+    assert sup.run.read_output("validation-attempt-2.json") is None
+
+
 def test_drive_session_repairs_existing_zero_pair_in_fresh_bounded_session(
     tmp_path,
 ) -> None:
@@ -2092,22 +2926,56 @@ def test_drive_session_repairs_existing_zero_pair_in_fresh_bounded_session(
         Path(lease.draft_root, "0.codec.html").write_text("bootstrap", encoding="utf-8")
         return prompt + "\nBOOTSTRAP_CODEC=0.codec.html"
 
-    agent = _FakeAgent([
-        ControlEnvelope(
-            phase="select",
-            action="request_folder",
-            reason="pick",
-            folder=FolderRequest(choice="existing", script_id=77),
-        ),
-        ControlEnvelope(phase="write", action="finish", reason="first", artifacts=_ARTIFACTS),
-        ControlEnvelope(phase="write", action="finish", reason="fixed once", artifacts=_ARTIFACTS),
-        ControlEnvelope(phase="write", action="finish", reason="fixed twice", artifacts=_ARTIFACTS),
-    ], session_ids=[
-        "select-session",
-        "initial-write-session",
-        "repair-session",
-        "repair-session-2",
-    ])
+    agent = _FakeAgent(
+        [
+            ControlEnvelope(
+                phase="select",
+                action="request_folder",
+                reason="pick",
+                folder=FolderRequest(choice="existing", script_id=77),
+            ),
+            ControlEnvelope(
+                phase="write",
+                action="finish",
+                reason="first",
+                artifacts=_ARTIFACTS,
+            ),
+            ControlEnvelope(
+                phase="write",
+                action="finish",
+                reason="fixed once",
+                artifacts=_ARTIFACTS,
+            ),
+            ControlEnvelope(
+                phase="write",
+                action="finish",
+                reason="fixed twice",
+                artifacts=_ARTIFACTS,
+            ),
+        ],
+        session_ids=[
+            "select-session",
+            "initial-write-session",
+            "repair-session",
+            "repair-session-2",
+        ],
+        metrics=[
+            {},
+            {"tool_name_counts": {"file_change": 1}},
+            {"tool_name_counts": {"file_change": 1}},
+            {"tool_name_counts": {"file_change": 1}},
+        ],
+        writes=[
+            None,
+            {
+                "0.py": "authored\n",
+                "0.codec.html": "authored\n",
+                "router.py": "authored\n",
+            },
+            {"0.codec.html": "repair one\n"},
+            {"0.codec.html": "repair two\n"},
+        ],
+    )
     sup = _supervisor(tmp_path, agent, _existing_validator)
     validations = 0
 
@@ -2115,33 +2983,30 @@ def test_drive_session_repairs_existing_zero_pair_in_fresh_bounded_session(
         nonlocal validations
         validations += 1
         if validations == 1:
-            draft = Path(lease.draft_root)
-            for name in ("0.py", "0.codec.html", "router.py"):
-                (draft / name).write_text("authored\n", encoding="utf-8")
-                raise DraftValidationError(
-                    ["0.codec.html: region_5 needs focused semantic repair"],
-                    {
-                        "repair_targets": [
+            raise DraftValidationError(
+                ["0.codec.html: region_5 needs focused semantic repair"],
+                {
+                    "repair_targets": [
+                        {
+                            "codec": "0.codec.html",
+                            "kind": "unique_record_addresses",
+                            "addresses": [
+                                f"$.attr_{index}" for index in range(27)
+                            ],
+                            "count": 27,
+                        },
+                        *[
                             {
                                 "codec": "0.codec.html",
-                                "kind": "unique_record_addresses",
-                                "addresses": [
-                                    f"$.attr_{index}" for index in range(27)
-                                ],
-                                "count": 27,
-                            },
-                            *[
-                                {
-                                    "codec": "0.codec.html",
-                                    "kind": "identity_derive",
-                                    "source": f"left_{index}",
-                                    "field": f"right_{index}",
-                                }
-                                for index in range(4)
-                            ],
+                                "kind": "identity_derive",
+                                "source": f"left_{index}",
+                                "field": f"right_{index}",
+                            }
+                            for index in range(4)
                         ],
-                    },
-                )
+                    ],
+                },
+            )
         if validations == 2:
             raise ValueError("0.codec.html: region_5 still contains shared markup")
         return {"status": "ok", "profile": "fixture"}
@@ -2176,8 +3041,14 @@ def test_drive_session_repairs_existing_zero_pair_in_fresh_bounded_session(
     assert "ONLY writable scope remains" in repair_prompt
     assert 'Repair only the previously authored files in place: ["0.py","0.codec.html","router.py"]' in repair_prompt
     assert "Do not re-induce, create a new numbered pair" in repair_prompt
-    assert "complete bounded repair targets" in repair_prompt
-    assert "do not profile, scan, read guides, fetch HTML, or use shell" in repair_prompt
+    assert "bounded target page" in repair_prompt
+    assert "program will revalidate the whole draft" in repair_prompt
+    assert "do not profile, scan, read guides, or fetch html" in repair_prompt.lower()
+    assert "shell may only read" in repair_prompt.lower()
+    assert "repair turn has no webarchiver MCP tools" in repair_prompt
+    assert "Evidence is complete" not in repair_prompt
+    assert "FINAL REPAIR ACTION" in repair_prompt
+    assert "Shell must never write" in repair_prompt
     assert '"supersedes":{}' in repair_prompt
     assert "PROGRAM VALIDATION FAILED" in repair_prompt
     assert "region_5 needs focused semantic repair" in repair_prompt
@@ -2190,6 +3061,161 @@ def test_drive_session_repairs_existing_zero_pair_in_fresh_bounded_session(
     assert json.loads(sup.run.read_output("validation.json"))["status"] == "ok"
     assert sup.run.read_output("validation-attempt-1.json") is not None
     assert sup.run.read_output("validation-attempt-2.json") is not None
+
+
+def test_drive_session_discloses_paginated_repair_targets_and_revalidation(
+    tmp_path,
+) -> None:
+    agent = _FakeAgent(
+        [
+            ControlEnvelope(
+                phase="select",
+                action="request_folder",
+                reason="pick",
+                folder=FolderRequest(choice="existing", script_id=77),
+            ),
+            ControlEnvelope(
+                phase="write",
+                action="finish",
+                reason="first",
+                artifacts=_ARTIFACTS,
+            ),
+            ControlEnvelope(
+                phase="write",
+                action="finish",
+                reason="repaired page",
+                artifacts=_ARTIFACTS,
+            ),
+        ],
+        metrics=[
+            {},
+            {},
+            {"tool_name_counts": {"file_change": 1}},
+        ],
+            writes=[
+                None,
+                {
+                    "0.py": "authored",
+                    "0.codec.html": _targeted_codec("<main>{{left_0}}</main>"),
+                },
+                {
+                    "0.codec.html": _targeted_codec(
+                        "<main>{{left_0}}<aside>repaired page</aside></main>"
+                    ),
+                },
+            ],
+    )
+    sup = _supervisor(tmp_path, agent, _existing_validator)
+    validations = 0
+    targets = [
+        {
+            "codec": "0.codec.html",
+            "kind": "identity_derive",
+            "source": f"left_{index}",
+            "field": f"right_{index}",
+        }
+        for index in range(128)
+    ]
+    targets[0].update(
+        {
+            "expected": "bounded excerpt",
+            "expected_meta": {
+                "original_chars": 400,
+                "original_utf8_bytes": 400,
+                "sha256": "0" * 64,
+                "truncated": True,
+            },
+        }
+    )
+
+    def validate(_lease, _envelope):
+        nonlocal validations
+        validations += 1
+        if validations == 1:
+            raise DraftValidationError(
+                ["0.codec.html: more exact equal targets remain"],
+                {
+                    "repair_targets": targets,
+                    "repair_targets_total": 129,
+                    "repair_targets_omitted": 1,
+                    "repair_target_page": {
+                        "limit": 128,
+                        "returned": 128,
+                        "total": 129,
+                        "omitted": 1,
+                        "has_more": True,
+                        "page_complete": True,
+                        "evidence_truncated": True,
+                    },
+                },
+            )
+        return {"status": "ok"}
+
+    outcome = drive_agent_session(
+        sup,
+        select_prompt="explore",
+        write_prompt="author",
+        validate_finish=validate,
+        max_validation_revisions=1,
+    )
+
+    assert outcome.decision == "finished"
+    prompt = str(agent.calls[2]["prompt"])
+    assert "supplied complete target page" in prompt
+    assert "program will revalidate the whole draft" in prompt
+    assert '"returned":128,"total":129,"omitted":1,"has_more":true' in prompt
+    assert "Values marked truncated or carrying *_meta/value_metadata" in prompt
+    assert '"field":"right_127"' in prompt
+    assert '"field":"right_128"' not in prompt
+    assert "Evidence is complete" not in prompt
+
+
+def test_drive_session_fails_closed_on_unpaged_repair_target_overflow(
+    tmp_path,
+) -> None:
+    agent = _FakeAgent(
+        [
+            ControlEnvelope(
+                phase="select",
+                action="request_folder",
+                reason="pick",
+                folder=FolderRequest(choice="existing", script_id=77),
+            ),
+            ControlEnvelope(
+                phase="write",
+                action="finish",
+                reason="first",
+                artifacts=_ARTIFACTS,
+            ),
+        ]
+    )
+    sup = _supervisor(tmp_path, agent, _existing_validator)
+
+    def validate(_lease, _envelope):
+        raise DraftValidationError(
+            ["too many repair targets"],
+            {
+                "repair_targets": [
+                    {"codec": "0.codec.html", "kind": "x", "field": str(index)}
+                    for index in range(129)
+                ]
+            },
+        )
+
+    with pytest.raises(
+        SupervisorStateError,
+        match="exceeds the 128-target prompt page without pagination",
+    ):
+        drive_agent_session(
+            sup,
+            select_prompt="explore",
+            write_prompt="author",
+            validate_finish=validate,
+            max_validation_revisions=1,
+        )
+
+    assert len(agent.calls) == 2
+    assert sup.lease is not None and sup.lease.state is LeaseState.REVOKED
 
 
 def test_drive_session_fresh_retries_zero_tool_invalid_repair_envelope_once(
@@ -2230,7 +3256,20 @@ def test_drive_session_fresh_retries_zero_tool_invalid_repair_envelope_once(
         metrics=[
             {"usage": {"input_tokens": 10, "output_tokens": 1}},
             {"usage": {"input_tokens": 20, "output_tokens": 2}},
-            {"usage": {"input_tokens": 40, "output_tokens": 4}},
+            {
+                "tool_name_counts": {"file_change": 1},
+                "usage": {"input_tokens": 40, "output_tokens": 4},
+            },
+        ],
+        writes=[
+            None,
+            {
+                "0.py": "authored",
+                "0.codec.html": "authored",
+                "router.py": "authored",
+            },
+            None,
+            {"0.codec.html": "protocol repair"},
         ],
     )
     sup = _supervisor(tmp_path, agent, _existing_validator)
@@ -2397,6 +3436,22 @@ def test_fresh_repair_without_session_id_clears_old_lineage(tmp_path) -> None:
             ),
         ],
         session_ids=["select-session", "write-session", None, "repair-2"],
+        metrics=[
+            {},
+            {},
+            {"tool_name_counts": {"file_change": 1}},
+            {"tool_name_counts": {"file_change": 1}},
+        ],
+        writes=[
+            None,
+            {
+                "0.py": "authored",
+                "0.codec.html": "authored",
+                "router.py": "authored",
+            },
+            {"0.codec.html": "first repair"},
+            {"0.codec.html": "second repair"},
+        ],
     )
     sup = _supervisor(tmp_path, agent, _existing_validator)
     validations = 0
@@ -2839,6 +3894,7 @@ def test_select_gives_apex_and_mcp_and_write_carries_handoff(tmp_path) -> None:
     assert "HANDOFF" in str(write_call["prompt"])
     assert str(sup.run.draft_root("existing-5")) in str(write_call["prompt"])
     assert "folder_key=existing-5" in str(write_call["prompt"])
+    assert "author turn has no webarchiver MCP tools" in str(write_call["prompt"])
 
 
 def test_select_with_preloaded_evidence_does_not_request_an_mcp_bootstrap(tmp_path) -> None:

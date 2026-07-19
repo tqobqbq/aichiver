@@ -10,12 +10,7 @@ WRITE_DIRECT_TOOL_NAMES = (
     "scan_codec_relations",
     "validate_codec",
 )
-AUTHOR_DIRECT_TOOL_NAMES = (
-    "read_generation_guide",
-    "profile_codec_holes",
-    "scan_codec_relations",
-    "validate_codec",
-)
+AUTHOR_DIRECT_TOOL_NAMES: tuple[str, ...] = ()
 WRITE_DIRECT_PATH_TOOL_NAMES = (
     WRITE_EVIDENCE_BOOTSTRAP_TOOL_NAME,
     *WRITE_DIRECT_TOOL_NAMES,
@@ -122,6 +117,37 @@ def site_ai_tool_definitions() -> list[dict[str, object]]:
             required=["capture_id"],
         ),
         _tool("read_notes", "Read current local/global notes exposed to generation.", {}),
+        _tool(
+            "update_notes",
+            "Replace the persistent cross-site global notes with refined generation lessons. Read first via "
+            "read_notes, then write the complete improved text: keep it compact, general, and directly reusable "
+            "as prompt guidance for future site generations.",
+            {
+                "content": {
+                    "type": "string",
+                    "maxLength": 4000,
+                    "description": "Full replacement text for global notes (compact markdown).",
+                }
+            },
+            required=["content"],
+        ),
+        _tool(
+            "fetch_live_url",
+            "Live-explore one same-apex URL when stored evidence is absent or insufficient: fetches through the "
+            "shared proxy, stores a real capture row + artifact with fetch timestamps, and returns a bounded "
+            "summary with capture_id. transport 'http' is raw HTML (fast, no JS); use 'browser' only when the "
+            "rendered DOM differs and matters. Budgeted and rate-limited; every call spends budget, so plan "
+            "distinct representative URLs, never repeats.",
+            {
+                "url": {"type": "string", "minLength": 10, "maxLength": 500},
+                "transport": {
+                    "type": "string",
+                    "enum": ["http", "browser"],
+                    "default": "http",
+                },
+            },
+            required=["url"],
+        ),
         _tool(
             "induce_page_codec",
             "Induce one unified apex codec.html. Compact output is bounded and includes codec identity plus form, "

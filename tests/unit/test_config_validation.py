@@ -103,6 +103,7 @@ def _valid_policy_payload() -> dict[str, object]:
         "probabilistic_admit_per_page": 2,
         "page_admit_safety_limit": 300,
         "asset_cost_penalty": 10,
+        "ml_priority_scale": 40.0,
         "fast_feedback_probability": 0.9,
         "max_pending_training_features": 1024,
         "pending_training_per_domain": 16,

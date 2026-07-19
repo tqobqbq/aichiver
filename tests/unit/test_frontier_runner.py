@@ -92,19 +92,21 @@ def test_run_next_captures_and_stamps_success(db) -> None:
     assert row.last_error_kind is None
 
 
-def test_content_signature_comes_from_the_script_result(db) -> None:
-    """content_hash lives at the script result's top level, below the payload wrapper."""
+def test_content_signature_is_reserved_but_not_populated(db) -> None:
     (row,) = _seed(db)
+    readable_hash = "a" * 64
     runner = _runner(
         lambda session, *, url, url_id: _capture_result(
-            db, row, result={"status": "ok", "content_hash": "hash-of-body"}
+            db,
+            row,
+            result={"status": "ok", "readable_text_sha256": readable_hash},
         )
     )
 
     runner.run_next(db)
 
     db.refresh(row)
-    assert row.content_signature == "hash-of-body"
+    assert row.content_signature is None
 
 
 def test_run_next_returns_none_at_round_boundary_when_frontier_is_empty(db) -> None:

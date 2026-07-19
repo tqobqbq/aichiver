@@ -28,7 +28,7 @@ def test_preflight_rejects_a_widened_write_direct_schema() -> None:
     assert _write_direct_schemas_ready(widened) is False
 
 
-def test_preflight_rejects_author_induction_or_a_widened_direct_schema() -> None:
+def test_preflight_requires_an_empty_author_mcp_surface() -> None:
     definitions = {
         item["name"]: item
         for item in SiteAiMetaTools(
@@ -37,9 +37,15 @@ def test_preflight_rejects_author_induction_or_a_widened_direct_schema() -> None
     }
     assert _author_direct_schemas_ready(definitions) is True
 
-    widened = deepcopy(definitions)
-    widened["validate_codec"]["inputSchema"]["properties"]["detail"] = {
-        "type": "string"
+    widened = {
+        "validate_codec": {
+            "inputSchema": {
+                "type": "object",
+                "additionalProperties": False,
+                "properties": {},
+                "required": [],
+            }
+        }
     }
     assert _author_direct_schemas_ready(widened) is False
 

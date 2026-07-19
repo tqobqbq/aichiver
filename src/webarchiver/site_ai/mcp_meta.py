@@ -1,10 +1,9 @@
 """Progressive-disclosure MCP tools over the full site-AI tool surface.
 
 SELECT exposes one bounded evidence bootstrap. Bootstrap WRITE exposes induction plus its
-critical path; post-bootstrap AUTHOR removes induction and exposes only review/validation
-tools directly. Three meta-tools retain the phase-safe low-frequency surface as an escape
-hatch: ``list_tools`` (cheap menu), ``describe_tool`` (schema on demand), and ``call_tool``
-(invoke by name). Pure
+critical path and three low-frequency meta-tools. Post-bootstrap AUTHOR exposes no MCP
+tools: its deterministic brief is complete, so no discovery or validation escape hatch
+exists. Pure
 logic; the stdio transport lives in :mod:`webarchiver.site_ai.mcp_server`.
 """
 
@@ -87,6 +86,26 @@ WRITE_EVIDENCE_BOOTSTRAP_TOOL_DEFINITION: dict[str, Any] = {
     },
 }
 
+SELECT_LIVE_EXPLORE_TOOL_NAMES = (
+    "fetch_live_url",
+    "fetch_capture_summary",
+    "fetch_artifact_content",
+    "read_notes",
+    "update_notes",
+)
+
+_SELECT_LIVE_DESCRIPTIONS = {
+    "fetch_live_url": (
+        "EXPLORE. Fetch one same-apex URL live through the shared proxy and store a real capture "
+        "(budgeted + rate limited). transport http = raw HTML; browser = rendered DOM. Returns capture_id "
+        "+ bounded body head."
+    ),
+    "fetch_capture_summary": "EXPLORE. Compact decoded summary of one stored capture by capture_id.",
+    "fetch_artifact_content": "EXPLORE. Read one stored artifact's bounded decoded content by artifact_id.",
+    "read_notes": "EXPLORE. Read persistent cross-site generation notes before exploring or deciding.",
+    "update_notes": "EXPLORE. Persist refined cross-site generation lessons (full replacement, compact).",
+}
+
 _SELECT_CAPTURE_LIMIT = 10
 _SELECT_URL_CHARS = 300
 _SELECT_CONTENT_TYPE_CHARS = 100
@@ -100,12 +119,7 @@ _DIRECT_DESCRIPTIONS = {
     "validate_codec": "WRITE 6/6. Fail-closed validation over every selected capture; finish only if all pass.",
 }
 
-_AUTHOR_DIRECT_DESCRIPTIONS = {
-    "read_generation_guide": "AUTHOR 1/4. Read one supervisor-write or plans rule set only when needed.",
-    "profile_codec_holes": "AUTHOR 2/4. Focus only an evidence-named mandatory structural target.",
-    "scan_codec_relations": "AUTHOR 3/4. Recheck verified relations only after an allowed codec edit.",
-    "validate_codec": "AUTHOR 4/4. Batch-check the final draft codec over every selected capture.",
-}
+_AUTHOR_DIRECT_DESCRIPTIONS: dict[str, str] = {}
 
 
 def _one_line(text: str) -> str:
@@ -125,7 +139,21 @@ class SiteAiMetaTools:
     def mcp_tool_definitions(self) -> list[dict[str, Any]]:
         phase = str(self._phase or "").strip().lower()
         if phase == "select":
-            return [SELECT_EVIDENCE_BOOTSTRAP_TOOL_DEFINITION, *META_TOOL_DEFINITIONS]
+            from webarchiver.site_ai.tool_live_fetch import live_explore_enabled
+
+            live_tools = (
+                [
+                    self._select_live_tool_definition(name)
+                    for name in SELECT_LIVE_EXPLORE_TOOL_NAMES
+                ]
+                if live_explore_enabled()
+                else []
+            )
+            return [
+                SELECT_EVIDENCE_BOOTSTRAP_TOOL_DEFINITION,
+                *live_tools,
+                *META_TOOL_DEFINITIONS,
+            ]
         if phase == "write":
             return [
                 WRITE_EVIDENCE_BOOTSTRAP_TOOL_DEFINITION,
@@ -135,11 +163,24 @@ class SiteAiMetaTools:
         if phase == "author":
             return [
                 *(self._direct_tool_definition(name) for name in AUTHOR_DIRECT_TOOL_NAMES),
-                *META_TOOL_DEFINITIONS,
             ]
         if phase == "repair":
             return []
-        return list(META_TOOL_DEFINITIONS)
+        return []
+
+    @property
+    def phase(self) -> str:
+        return str(self._phase or "").strip().lower()
+
+    def _select_live_tool_definition(self, name: str) -> dict[str, Any]:
+        definition = self._defs[name]
+        return {
+            "name": name,
+            "description": _SELECT_LIVE_DESCRIPTIONS.get(
+                name, _one_line(definition.get("description", ""))
+            ),
+            "inputSchema": deepcopy(definition.get("parameters", {})),
+        }
 
     def _direct_tool_definition(self, name: str) -> dict[str, Any]:
         definition = self._defs[name]
@@ -380,6 +421,14 @@ def dispatch_meta_tool(meta: SiteAiMetaTools, name: str, arguments: dict[str, An
         return meta.inspect_write_evidence()
     if name in WRITE_DIRECT_TOOL_NAMES:
         return meta.call_direct_tool(name, args)
+    if name in SELECT_LIVE_EXPLORE_TOOL_NAMES and meta.phase == "select":
+        from webarchiver.site_ai.tool_live_fetch import live_explore_enabled
+
+        if not live_explore_enabled():
+            return {"status": "error", "error": "live_exploration_disabled", "tool": name}
+        return meta.call_tool(name, args)
+    if meta.phase not in {"select", "write"}:
+        return phase_blocked_error(meta.phase, name)
     if name == "list_tools":
         return meta.list_tools()
     if name == "describe_tool":

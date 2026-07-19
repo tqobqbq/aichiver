@@ -369,6 +369,10 @@ def _next_literal_chunk(chunks: list, start: int) -> str:
     return ""
 
 
+def _drift_field(path: str) -> str:
+    return path.rstrip(".") or "*"
+
+
 def _extract(
     parts: list,
     state: _ResidualState,
@@ -402,7 +406,14 @@ def _extract(
                 skipped = dynamic.part_count - 1
                 if match is None:
                     lit = _literal_anchor(p, plan)
-                    drift.append(DriftItem(path or "*", "anchor", "anchor_missing", expected=lit[:48]))
+                    drift.append(
+                        DriftItem(
+                            _drift_field(path),
+                            "anchor",
+                            "anchor_missing",
+                            expected=lit[:48],
+                        )
+                    )
                     miss += 1
                     rendered = _render_dynamic_anchor(dynamic, record, meta, mode, plan)
                     rend = rpos + len(rendered)
@@ -436,7 +447,14 @@ def _extract(
                 continue
             match = _match_anchor(p, plan, canon, pos, end)
             if match is None:
-                drift.append(DriftItem(path or "*", "anchor", "anchor_missing", expected=lit[:48]))
+                drift.append(
+                    DriftItem(
+                        _drift_field(path),
+                        "anchor",
+                        "anchor_missing",
+                        expected=lit[:48],
+                    )
+                )
                 miss += 1
                 state.op(rstart, rend, "", rendered=p)
                 rpos = rend

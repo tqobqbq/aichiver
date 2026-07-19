@@ -8,6 +8,7 @@ from webarchiver.candidate_discovery.config import policy_from_json
 from webarchiver.candidate_discovery.fast_feedback import FAST_LANE, FastFeedbackLane, choose_fast_feedback
 from webarchiver.candidate_discovery.hard_filters import apply_hard_filters, is_asset_url, normalize_url
 from webarchiver.candidate_discovery.pending import PENDING_TRAINING_FEATURES, PendingTrainingFeatureCache
+from webarchiver.candidate_discovery.priority import fuse_priority, ml_priority_adjustment
 from webarchiver.candidate_discovery.pipeline import (
     DiscoveredUrlIngestor,
     admit_probability,
@@ -582,6 +583,13 @@ def test_hashed_ftrl_updates_prediction_toward_reward() -> None:
     assert model.update_count == 8
 
 
+def test_priority_fusion_is_neutral_at_cold_start_and_bidirectional() -> None:
+    assert fuse_priority(40, 0.5, scale=40.0) == 40
+    assert fuse_priority(40, 1.0, scale=40.0) == 60
+    assert fuse_priority(40, 0.0, scale=40.0) == 20
+    assert ml_priority_adjustment(0.75, scale=40.0) == 10.0
+
+
 def test_policy_clamps_floor_below_threshold() -> None:
     policy = _policy(admit_threshold=50, admit_floor=90)
     assert policy.admit_floor == 49
@@ -614,13 +622,17 @@ def test_hashed_feature_vector_includes_text_channel_tokens_and_apex() -> None:
     assert _hash_name("apex=example.co.uk") in vector
 
 
-def test_hashed_feature_vector_cjk_anchor_is_single_token() -> None:
+def test_hashed_feature_vector_cjk_anchor_keeps_run_and_adds_bigrams() -> None:
     from webarchiver.candidate_discovery.features import _hash_name, hashed_feature_vector
 
-    candidate = _candidate("https://example.com/p", anchor_text="下一页")
+    candidate = _candidate("https://example.com/圣母在上", anchor_text="下一页")
     vector = set(hashed_feature_vector(candidate))
 
     assert _hash_name("anchor_token=下一页") in vector
+    assert _hash_name("anchor_token=下一") in vector
+    assert _hash_name("anchor_token=一页") in vector
+    assert _hash_name("path_token=圣母在上") in vector
+    assert _hash_name("path_token=圣母") in vector
 
 
 def test_hashed_feature_vector_caps_text_tokens_per_channel() -> None:

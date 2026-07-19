@@ -86,7 +86,9 @@ not a claim that it reproduces a project's operator-curated seed list.
 
 ## Baseline Snapshot
 
-The baseline generated on 2026-07-14 uses four leave-one-university-out folds
+The parity baseline uses the production priority-fusion function with an empty
+FTRL prediction of `0.5`, so the learned adjustment is exactly zero. It was
+regenerated on 2026-07-18 with four leave-one-university-out folds
 and budgets 5, 10, 25, 50, 100, and 200. Values below are fold means; page
 P/R/F1 use threshold 70, link P/R/F1 use threshold 60.
 

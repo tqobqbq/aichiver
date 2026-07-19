@@ -141,7 +141,10 @@ domain health 和持久 FTRL 权重因公共语料缺失而明确不模拟。
 | faculty | 0.103 / 0.144 / 0.042 / 0.389 | 0.276 / 0.330 / 0.045 / 0.622 |
 | student | 0.134 / 0.127 / 0.000 / 0.197 | 0.309 / 0.474 / 0.000 / 0.441 |
 
-`score_priority` 仅是反事实，不代表当前 scheduler。最重要的结论是 current admission
+以上 current admission 数字是在 production 与 benchmark 共享 centered fusion、空模型
+预测 0.5（ML 调整为 0）的 parity 修复后生成的；完整产物为
+`.artifacts/g2-benchmark/webkb-neutral-fusion-report.json`。`score_priority` 仅是反事实，
+不代表当前 scheduler。最重要的结论是 current admission
 在三类 topic 上都远低于不做 relevance admission 的 FIFO，并很快耗尽 frontier；
 student 完全没有找到 reachable positive。当前的 20/60 门槛、线性概率和每页 quota=2
 共同造成严重早期剪枝。

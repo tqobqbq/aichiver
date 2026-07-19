@@ -20,12 +20,9 @@ def _clear_process_caches():
     from webarchiver.db.codebooks import clear_codebook_caches
 
     def clear_all():
-        from webarchiver.application.frontier_feedback import CONTENT_SIGNATURE_WINDOW
-
         clear_codebook_caches()
         clear_apex_resolution_cache()
         clear_proxy_endpoint_cache()
-        CONTENT_SIGNATURE_WINDOW.clear()
 
     clear_all()
     # No rate-limit denials inside unrelated unit tests; limiter behavior itself

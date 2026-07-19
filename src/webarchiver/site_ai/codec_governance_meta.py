@@ -24,6 +24,13 @@ def derive_codec_meta(template: Template, *, apex_hostname: str | None = None) -
         meta["runtime_asserts"] = authored["runtime_asserts"]
     elif isinstance(authored.get("record_asserts"), dict):
         meta["runtime_asserts"] = authored["record_asserts"]
+    else:
+        # Machine-derived asserts must be satisfiable by the induction samples
+        # themselves: only require a non-empty body when the derived schema
+        # actually stores a required body-like field.
+        meta["runtime_asserts"] = {
+            "body_not_empty": _schema_requires_body(meta["record_schema"])
+        }
     if isinstance(authored.get("failure_policy"), dict):
         meta["failure_policy"] = authored["failure_policy"]
     derives = _derive_meta(template, authored.get("derives") if isinstance(authored.get("derives"), dict) else {})
@@ -41,6 +48,13 @@ def derive_codec_meta(template: Template, *, apex_hostname: str | None = None) -
     if isinstance(authored.get("owned_attr_prefixes"), list):
         meta["owned_attr_prefixes"] = authored["owned_attr_prefixes"]
     return meta
+
+
+def _schema_requires_body(schema: object) -> bool:
+    if isinstance(schema, dict) and isinstance(schema.get("oneof_forms"), dict):
+        return all(_schema_requires_body(form) for form in schema["oneof_forms"].values())
+    required = schema.get("required_fields", []) if isinstance(schema, dict) else []
+    return any(field in {"body", "content", "text"} for field in required)
 
 
 def _codec_record_fields(template: Template) -> set[str]:
@@ -95,6 +109,11 @@ def _hole_record_field_items(hole: object) -> list[tuple[str, bool]]:
             return _record_field_items(hole.body)
         return []
     fields = _stored_record_fields_for_hole(hole)
+    if hole.embedded and isinstance(hole.embedded_align, dict):
+        # Carrier presence proves the carrier, not each projected JSON path:
+        # live sessions drop individual paths (A/B flags, tokens), so machine
+        # projections are never runtime-required.
+        return [(field, False) for field in fields]
     required = hole.kind == "var" and hole.presence >= 1.0
     return [(field, required) for field in fields]
 

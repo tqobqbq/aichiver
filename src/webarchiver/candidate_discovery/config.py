@@ -31,6 +31,7 @@ class UrlFilterPolicy:
     probabilistic_admit_per_page: int
     page_admit_safety_limit: int
     asset_cost_penalty: int
+    ml_priority_scale: float
     fast_feedback_probability: float
     fast_feedback_uncertainty_weighting: bool
     max_pending_training_features: int
@@ -52,7 +53,7 @@ def policy_from_json(payload: dict[str, Any]) -> UrlFilterPolicy:
     admit_threshold = _positive_int(payload, "admit_threshold", 60)
     admit_floor = _nonnegative_int(payload, "admit_floor", 20)
     return UrlFilterPolicy(
-        version=_str(payload, "version", "url-filter-policy-v2"),
+        version=_str(payload, "version", "url-filter-policy-v3"),
         allowed_schemes=frozenset(_str_list(payload, "allowed_schemes", ["http", "https"])),
         asset_suffixes=tuple(_lower_list(payload, "asset_suffixes")),
         auth_path_tokens=tuple(_lower_list(payload, "auth_path_tokens")),
@@ -71,6 +72,7 @@ def policy_from_json(payload: dict[str, Any]) -> UrlFilterPolicy:
         probabilistic_admit_per_page=_nonnegative_int(payload, "probabilistic_admit_per_page", 2),
         page_admit_safety_limit=_positive_int(payload, "page_admit_safety_limit", 300),
         asset_cost_penalty=_nonnegative_int(payload, "asset_cost_penalty", 10),
+        ml_priority_scale=_nonnegative_float(payload, "ml_priority_scale", 40.0),
         fast_feedback_probability=_probability(payload, "fast_feedback_probability", 0.9),
         fast_feedback_uncertainty_weighting=_bool(payload, "fast_feedback_uncertainty_weighting", False),
         max_pending_training_features=_positive_int(payload, "max_pending_training_features", 1024),
@@ -125,3 +127,14 @@ def _probability(payload: dict[str, Any], key: str, fallback: float) -> float:
     except (TypeError, ValueError):
         return fallback
     return max(0.0, min(1.0, parsed))
+
+
+def _nonnegative_float(payload: dict[str, Any], key: str, fallback: float) -> float:
+    value = payload.get(key)
+    if isinstance(value, bool):
+        return fallback
+    try:
+        parsed = float(value)
+    except (TypeError, ValueError):
+        return fallback
+    return parsed if parsed >= 0.0 else fallback

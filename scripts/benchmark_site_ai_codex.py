@@ -3,6 +3,7 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
+import math
 import os
 import re
 import shutil
@@ -32,6 +33,8 @@ from webarchiver.site_ai.agent_codex import (
     SITE_AI_CODEX_FALLBACK_MODE,
     SITE_AI_CODEX_MODEL_ENV,
     SITE_AI_CODEX_REASONING_EFFORT,
+    SITE_AI_CODEX_SELECT_TIMEOUT_ENV,
+    SITE_AI_CODEX_SELECT_TIMEOUT_SECONDS,
     SITE_AI_CODEX_UNIFIED_EXEC,
     site_ai_codex_model_policy,
 )
@@ -45,14 +48,17 @@ from webarchiver.site_ai.generation_guide import (
     read_generation_guide,
 )
 from webarchiver.site_ai.agent_lease import control_envelope_schema
+from webarchiver.site_ai.mcp_stdio_probe import probe_mcp_stdio
 
 
 PROFILE = "webarchiver-site-ai-codex-eval-v1"
 DEFAULT_REPORT_ROOT = Path(".artifacts/site-ai-codex-eval")
+DEFAULT_NOTES_FILE = Path(".artifacts/site-ai-notes/global_notes.md")
 DEFAULT_SWDE_SITE = "camera/beachaudio"
 DEFAULT_SWDE_VISIBLE_IDS = ("0070", "0216", "0010", "0187", "0055")
 DEFAULT_SWDE_HOLDOUT_IDS = ("0200", "0238")
 _SAFE_LABEL_RE = re.compile(r"[^A-Za-z0-9_.-]+")
+_VALIDATION_ATTEMPT_RE = re.compile(r"validation-attempt-(\d+)\.json\Z")
 _ENV_KEYS = (
     "WEBARCHIVER_DATABASE_URL",
     "WEBARCHIVER_SITE_AI_AGENT_DATABASE_URL",
@@ -63,6 +69,7 @@ _ENV_KEYS = (
     "WEBARCHIVER_LLM_CLI_ROOT",
     "WEBARCHIVER_LLM_CLI_PROVIDER",
     "WEBARCHIVER_LLM_CLI_TIMEOUT_SECONDS",
+    SITE_AI_CODEX_SELECT_TIMEOUT_ENV,
     SITE_AI_CODEX_MODEL_ENV,
     "WEBARCHIVER_TRIAL_DATABASE_URL",
     "HTTP_PROXY",
@@ -205,11 +212,45 @@ def build_parser() -> argparse.ArgumentParser:
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--run", action="store_true", help="seed an isolated database and invoke real Codex generation")
     mode.add_argument("--preflight", action="store_true", help="validate configuration without invoking Codex (default)")
-    parser.add_argument("--fixture", choices=("synthetic", "swde"), default="synthetic")
+    parser.add_argument("--fixture", choices=("synthetic", "swde", "live"), default="synthetic")
     parser.add_argument("--swde-root", help="local SWDE root; required when --fixture=swde")
     parser.add_argument("--swde-site", default=DEFAULT_SWDE_SITE, help="one SWDE site selector")
     parser.add_argument("--visible-page-id", action="append", default=[], help="visible SWDE page id; repeatable")
     parser.add_argument("--holdout-page-id", action="append", default=[], help="holdout SWDE page id; repeatable")
+    parser.add_argument(
+        "--entry-url",
+        action="append",
+        default=[],
+        help="live fixture entry URL; repeatable, all must share one apex (required when --fixture=live)",
+    )
+    parser.add_argument(
+        "--mission",
+        default="",
+        help="short site mission passed to the live-explore agent context",
+    )
+    parser.add_argument(
+        "--live-max-fetches",
+        type=int,
+        help="live fixture: max live fetches for the whole evaluation (default 40)",
+    )
+    parser.add_argument(
+        "--live-min-interval-seconds",
+        type=float,
+        help="live fixture: minimum interval between live fetches (default 2.0)",
+    )
+    parser.add_argument(
+        "--notes-file",
+        help=(
+            "live fixture: persistent cross-site notes file seeded into the evaluation "
+            f"and harvested back after the run (default {DEFAULT_NOTES_FILE})"
+        ),
+    )
+    parser.add_argument(
+        "--live-execution-url",
+        action="append",
+        default=[],
+        help="live fixture: URL to execute through the staged package after staging; repeatable",
+    )
     parser.add_argument("--apex-hostname", help="expected apex hostname; normally derived from fixture URLs")
     parser.add_argument("--evaluation-id", help="filesystem-safe evaluation id")
     parser.add_argument("--workspace-root", help="fresh isolated runtime root outside the repository")
@@ -220,6 +261,14 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--baseline-report", help="prior report used for deterministic metric deltas")
     parser.add_argument("--proxy", help="optional HTTP(S) proxy, e.g. http://127.0.0.1:20171")
     parser.add_argument("--timeout-seconds", type=float, help="optional Codex turn timeout override")
+    parser.add_argument(
+        "--select-timeout-seconds",
+        type=float,
+        help=(
+            "optional independent Codex SELECT turn timeout override "
+            f"(default {SITE_AI_CODEX_SELECT_TIMEOUT_SECONDS:g}s)"
+        ),
+    )
     parser.add_argument(
         "--model",
         choices=SITE_AI_CODEX_ALLOWED_MODELS,
@@ -294,17 +343,33 @@ def run_benchmark(args: argparse.Namespace, *, paths: EvaluationPaths, started_a
         paths,
         proxy=args.proxy,
         timeout_seconds=args.timeout_seconds,
+        select_timeout_seconds=getattr(args, "select_timeout_seconds", None),
         model=args.model,
+        live=live_environment_settings(args),
     ):
-        preflight = build_evaluation_preflight(paths, fixture_manifest=fixture_manifest)
+        preflight = build_evaluation_preflight(
+            paths,
+            fixture_manifest=fixture_manifest,
+            live_args=args if args.fixture == "live" else None,
+        )
         if args.run and preflight["status"] == "ready":
             try:
-                run_payload = run_real_evaluation(
-                    paths,
-                    apex_hostname=apex_hostname,
-                    visible=visible,
-                    holdout=holdout,
-                    recorder=recorder,
+                run_payload = (
+                    run_live_evaluation(
+                        paths,
+                        apex_hostname=apex_hostname,
+                        entries=visible,
+                        recorder=recorder,
+                        args=args,
+                    )
+                    if args.fixture == "live"
+                    else run_real_evaluation(
+                        paths,
+                        apex_hostname=apex_hostname,
+                        visible=visible,
+                        holdout=holdout,
+                        recorder=recorder,
+                    )
                 )
             except Exception as exc:
                 run_payload = failed_real_evaluation_payload(recorder, exc)
@@ -340,6 +405,11 @@ def run_benchmark(args: argparse.Namespace, *, paths: EvaluationPaths, started_a
             "proxy_configured": bool(args.proxy),
             "proxy": proxy_audit(args.proxy),
             "model_argument": args.model,
+            "select_timeout_seconds": getattr(
+                args,
+                "select_timeout_seconds",
+                None,
+            ),
             "model": preflight.get("model"),
             "prompt": preflight.get("prompt"),
         },
@@ -417,9 +487,12 @@ def configured_environment(
     *,
     proxy: str | None,
     timeout_seconds: float | None,
+    select_timeout_seconds: float | None = None,
     model: str | None = None,
+    live: dict[str, str] | None = None,
 ) -> Iterable[None]:
     previous = {key: os.environ.get(key) for key in _ENV_KEYS}
+    previous.update({key: os.environ.get(key) for key in (live or {})})
     src_path = str(paths.repo_root / "src")
     existing_pythonpath = os.environ.get("PYTHONPATH", "")
     os.environ.update(
@@ -440,8 +513,14 @@ def configured_environment(
         if timeout_seconds <= 0:
             raise ValueError("timeout-seconds must be positive")
         os.environ["WEBARCHIVER_LLM_CLI_TIMEOUT_SECONDS"] = str(timeout_seconds)
+    if select_timeout_seconds is not None:
+        if not math.isfinite(select_timeout_seconds) or select_timeout_seconds <= 0:
+            raise ValueError("select-timeout-seconds must be positive")
+        os.environ[SITE_AI_CODEX_SELECT_TIMEOUT_ENV] = str(select_timeout_seconds)
     if model is not None:
         os.environ[SITE_AI_CODEX_MODEL_ENV] = model
+    if live:
+        os.environ.update(live)
     if proxy:
         for key in ("HTTP_PROXY", "HTTPS_PROXY", "http_proxy", "https_proxy"):
             os.environ[key] = proxy
@@ -470,15 +549,101 @@ def proxy_audit(proxy: str | None) -> dict[str, object]:
     }
 
 
+def live_environment_settings(args: argparse.Namespace) -> dict[str, str] | None:
+    """Environment overlay that arms bounded live exploration for one evaluation."""
+    if args.fixture != "live":
+        return None
+    from webarchiver.site_ai.tool_live_fetch import (
+        LIVE_EXPLORE_ENV,
+        LIVE_MAX_FETCHES_ENV,
+        LIVE_MIN_INTERVAL_ENV,
+    )
+
+    overlay = {LIVE_EXPLORE_ENV: "1"}
+    # Heavy SPA pages (e.g. pixiv) reach networkidle just around the default
+    # 30s Playwright budget through a proxy; give live browser fetches slack.
+    overlay.setdefault("WEBARCHIVER_DEFAULT_PLAYWRIGHT_TIMEOUT_SECONDS", "90")
+    # Autonomous exploration spends the select turn on many throttled real
+    # fetches plus reasoning; the stored-evidence default (180s) starves it.
+    # An explicit --select-timeout-seconds still wins (applied after overlay
+    # would be clobbered, so only default when the operator did not choose).
+    if getattr(args, "select_timeout_seconds", None) is None:
+        overlay.setdefault(SITE_AI_CODEX_SELECT_TIMEOUT_ENV, "3600")
+    if args.live_max_fetches is not None:
+        if args.live_max_fetches <= 0:
+            raise ValueError("live-max-fetches must be positive")
+        overlay[LIVE_MAX_FETCHES_ENV] = str(args.live_max_fetches)
+    if args.live_min_interval_seconds is not None:
+        if args.live_min_interval_seconds < 0:
+            raise ValueError("live-min-interval-seconds must be non-negative")
+        overlay[LIVE_MIN_INTERVAL_ENV] = str(args.live_min_interval_seconds)
+    return overlay
+
+
+def notes_file_path(args: argparse.Namespace, repo_root: Path) -> Path:
+    raw = getattr(args, "notes_file", None)
+    return (
+        Path(raw).expanduser().resolve(strict=False)
+        if raw
+        else (repo_root / DEFAULT_NOTES_FILE).resolve(strict=False)
+    )
+
+
+def seed_global_notes(paths: EvaluationPaths, *, notes_path: Path) -> dict[str, object]:
+    """Copy the persistent cross-site notes into the evaluation scripts root."""
+    from webarchiver.paths import site_packages_root_in
+
+    target = site_packages_root_in(paths.scripts_root) / "global_notes.md"
+    content = ""
+    if notes_path.is_file():
+        content = notes_path.read_text(encoding="utf-8")
+    target.parent.mkdir(parents=True, exist_ok=True)
+    target.write_text(content, encoding="utf-8")
+    encoded = content.encode("utf-8")
+    return {
+        "source": str(notes_path),
+        "seeded_path": str(target),
+        "bytes": len(encoded),
+        "sha256": hashlib.sha256(encoded).hexdigest(),
+    }
+
+
+def harvest_global_notes(paths: EvaluationPaths, *, notes_path: Path) -> dict[str, object]:
+    """Persist notes updated during the evaluation back to the repo-side file."""
+    from webarchiver.paths import site_packages_root_in
+
+    source = site_packages_root_in(paths.scripts_root) / "global_notes.md"
+    if not source.is_file():
+        return {"harvested": False, "reason": "no_notes_in_workspace"}
+    content = source.read_text(encoding="utf-8")
+    encoded = content.encode("utf-8")
+    previous = notes_path.read_text(encoding="utf-8") if notes_path.is_file() else ""
+    changed = content != previous
+    if changed:
+        notes_path.parent.mkdir(parents=True, exist_ok=True)
+        temporary = notes_path.with_name(f".{notes_path.name}.tmp")
+        temporary.write_text(content, encoding="utf-8")
+        os.replace(temporary, notes_path)
+    return {
+        "harvested": True,
+        "changed": changed,
+        "target": str(notes_path),
+        "bytes": len(encoded),
+        "sha256": hashlib.sha256(encoded).hexdigest(),
+    }
+
+
 def build_evaluation_preflight(
     paths: EvaluationPaths,
     *,
     fixture_manifest: Mapping[str, object],
+    live_args: argparse.Namespace | None = None,
 ) -> dict[str, object]:
     from webarchiver.ai.cli_runtime import codex_config_overrides
     from webarchiver.site_ai.preflight import build_site_ai_agent_preflight
 
     core = build_site_ai_agent_preflight()
+    mcp_stdio = probe_mcp_stdio(env=os.environ)
     model_policy = site_ai_codex_model_policy()
     selected_model = str(model_policy["model"])
     selected_model_index = (
@@ -491,6 +656,15 @@ def build_evaluation_preflight(
         if selected_model_index is not None
         else []
     )
+    raw_select_timeout = os.environ.get(SITE_AI_CODEX_SELECT_TIMEOUT_ENV, "").strip()
+    try:
+        select_timeout_seconds = (
+            SITE_AI_CODEX_SELECT_TIMEOUT_SECONDS
+            if not raw_select_timeout
+            else float(raw_select_timeout)
+        )
+    except ValueError:
+        select_timeout_seconds = None
     override_error = None
     try:
         overrides = codex_config_overrides()
@@ -509,7 +683,7 @@ def build_evaluation_preflight(
         "provider_is_codex": os.environ.get("WEBARCHIVER_LLM_CLI_PROVIDER") == "codex",
         "default_model_is_luna": SITE_AI_CODEX_DEFAULT_MODEL == "gpt-5.6-luna",
         "selected_model_allowed": bool(model_policy["selection_valid"]),
-        "exact_reasoning_effort": SITE_AI_CODEX_REASONING_EFFORT == "high",
+        "exact_reasoning_effort": SITE_AI_CODEX_REASONING_EFFORT == "xhigh",
         "unified_exec_enabled": SITE_AI_CODEX_UNIFIED_EXEC is True,
         "explicit_model_fallback_only": (
             model_policy["fallback_policy"]
@@ -524,7 +698,22 @@ def build_evaluation_preflight(
         "fixture_page_ids_disjoint": bool(fixture_manifest.get("page_ids_disjoint")),
         "workspace_outside_repo": not _is_relative_to(paths.workspace_root, paths.repo_root),
         "file_sqlite_database": paths.database_url.startswith("sqlite+pysqlite:////"),
+        "mcp_stdio_transport_ready": mcp_stdio.get("status") == "ok",
+        "select_timeout_configured": (
+            isinstance(select_timeout_seconds, float)
+            and math.isfinite(select_timeout_seconds)
+            and select_timeout_seconds > 0
+        ),
     }
+    live_preflight: dict[str, object] | None = None
+    if live_args is not None:
+        live_preflight = build_live_preflight(paths, live_args)
+        checks.update(
+            {
+                f"live_{name}": bool(value)
+                for name, value in live_preflight["checks"].items()
+            }
+        )
     reasons = [key for key, passed in checks.items() if not passed]
     return {
         "profile": "webarchiver-site-ai-codex-eval-preflight-v1",
@@ -532,6 +721,7 @@ def build_evaluation_preflight(
         "checks": checks,
         "reasons": reasons or ["real Codex evaluation preflight is ready"],
         "production": core,
+        "mcp_stdio": mcp_stdio,
         "model": {
             "provider": "codex-cli",
             **model_policy,
@@ -540,7 +730,14 @@ def build_evaluation_preflight(
             "unified_exec_enabled": SITE_AI_CODEX_UNIFIED_EXEC,
             "mcp_tool_transport": "unified_exec",
         },
+        "select": {
+            "timeout_seconds": select_timeout_seconds,
+            "timeout_env": SITE_AI_CODEX_SELECT_TIMEOUT_ENV,
+            "fallback": "canonical_apex_route_after_codex_timeout_with_complete_evidence",
+            "automatic_model_switch": False,
+        },
         "prompt": prompt_disclosure_fingerprint(),
+        **({"live": live_preflight} if live_preflight is not None else {}),
         "codex": {
             "binary_path": codex_path,
             "version": codex_version,
@@ -550,6 +747,69 @@ def build_evaluation_preflight(
             "override_error": override_error,
         },
         "git": _git_fingerprint(paths.repo_root),
+    }
+
+
+def build_live_preflight(
+    paths: EvaluationPaths,
+    args: argparse.Namespace,
+) -> dict[str, object]:
+    """Side-effect-free live-exploration readiness: proxy reachability, browser
+    availability, notes file, and entry URL apex consistency."""
+    import socket
+
+    from webarchiver.site_ai.tool_live_fetch import (
+        live_explore_enabled,
+        live_fetch_budget,
+        live_min_interval_seconds,
+    )
+
+    entries = [str(item).strip() for item in (args.entry_url or []) if str(item).strip()]
+    apexes = sorted({apex_from_url(url) for url in entries})
+    proxy_url = args.proxy or ""
+    proxy_reachable = False
+    proxy_error = None
+    if proxy_url:
+        parsed = urlsplit(proxy_url)
+        try:
+            with socket.create_connection(
+                (parsed.hostname or "", int(parsed.port or 0)),
+                timeout=5.0,
+            ):
+                proxy_reachable = True
+        except OSError as exc:
+            proxy_error = f"{type(exc).__name__}: {exc}"
+    try:
+        import playwright.sync_api  # noqa: F401
+
+        browser_available = True
+    except Exception:
+        browser_available = False
+    notes_path = notes_file_path(args, paths.repo_root)
+    checks = {
+        "explore_env_armed": live_explore_enabled(),
+        "entry_urls_present": bool(entries),
+        "entry_urls_one_apex": len(apexes) == 1 and bool(apexes[0]),
+        "proxy_configured": bool(proxy_url),
+        "proxy_reachable": proxy_reachable,
+        "browser_transport_available": browser_available,
+        "notes_parent_writable": os.access(notes_path.parent if notes_path.parent.exists() else notes_path.parent.parent, os.W_OK),
+    }
+    return {
+        "profile": "webarchiver-site-ai-live-preflight-v1",
+        "checks": checks,
+        "entry_urls": entries,
+        "apexes": apexes,
+        "budget": {
+            "max_fetches": live_fetch_budget(),
+            "min_interval_seconds": live_min_interval_seconds(),
+        },
+        "notes": {
+            "path": str(notes_path),
+            "exists": notes_path.is_file(),
+            "bytes": notes_path.stat().st_size if notes_path.is_file() else 0,
+        },
+        **({"proxy_error": proxy_error} if proxy_error else {}),
     }
 
 
@@ -572,7 +832,10 @@ def run_real_evaluation(
         wall_seconds = time.perf_counter() - started
         db_snapshot = database_snapshot(db, apex_hostname=apex_hostname)
         evaluation = evaluate_generated_package(service_result, visible=visible, holdout=holdout, apex_hostname=apex_hostname)
-        agent_result = summarize_agent_result(recorder.result)
+        agent_result = summarize_agent_result(
+            recorder.result,
+            agent_error=recorder.error,
+        )
         run_artifacts = summarize_agent_run(recorder.run_dir)
         workflow_metrics = summarize_generation_workflow(
             agent_result,
@@ -637,11 +900,498 @@ def run_real_evaluation(
         _clear_codebook_caches()
 
 
+def create_live_seeded_session(
+    paths: EvaluationPaths,
+    *,
+    apex_hostname: str,
+    entries: Sequence[EvaluationPage],
+    mission: str = "",
+) -> tuple[Any, Any, dict[str, object]]:
+    """Seed only the baseline script row, the apex, and the entry URLs — no
+    captures. Every capture in a live evaluation is produced by the exploring
+    agent through the real capture channel."""
+    from webarchiver.db.enums import ScriptStatus
+    from webarchiver.db.models import ApexDomain, CrawlerScript
+    from webarchiver.db.session import Base, build_session_factory
+    from webarchiver.storage.shared import get_or_create_url
+
+    paths.database_path.parent.mkdir(parents=True, exist_ok=True)
+    paths.artifact_root.mkdir(parents=True, exist_ok=True)
+    paths.scripts_root.mkdir(parents=True, exist_ok=True)
+    _clear_codebook_caches()
+    engine, factory = build_session_factory(paths.database_url)
+    Base.metadata.create_all(engine)
+    db = factory()
+    baseline_path = paths.repo_root / "scripts/system/baseline_script_base.py"
+    db.add(CrawlerScript(id=0, script_path=str(baseline_path), status=ScriptStatus.ACTIVE, is_active=True))
+    db.flush()
+    url_rows = []
+    for page in entries:
+        url = get_or_create_url(db, page.url)
+        url_rows.append({"page_id": page.page_id, "url_id": int(url.id), "url": page.url})
+    apex = db.query(ApexDomain).filter(ApexDomain.apex_hostname == apex_hostname).one()
+    if mission.strip():
+        apex.notes_json = {
+            **(apex.notes_json or {}),
+            "site_ai_mission": mission.strip()[:500],
+        }
+    db.commit()
+    return engine, db, {
+        "profile": "webarchiver-site-ai-codex-eval-live-seed-v1",
+        "apex_domain_id": int(apex.id),
+        "apex_hostname": apex.apex_hostname,
+        "entry_urls": url_rows,
+        "mission": mission.strip()[:500],
+        "seeded_capture_count": 0,
+        "database_bytes": paths.database_path.stat().st_size,
+    }
+
+
+def live_pages_from_database(
+    db: Any,
+    *,
+    apex_hostname: str,
+    storage: Any,
+    bootstrap_capture_ids: Sequence[int],
+) -> tuple[tuple[EvaluationPage, ...], tuple[EvaluationPage, ...]]:
+    """Reconstruct visible/holdout pages from agent-stored captures.
+
+    Visible = the captures induction actually consumed (the bootstrap set).
+    Holdout = every other successful HTML capture the exploration stored.
+    """
+    from webarchiver.capture.base import is_html_content_type
+    from webarchiver.db.models import (
+        ApexDomain,
+        Artifact,
+        ContentTypeCode,
+        FullDomain,
+        GetCapture,
+        GetUrl,
+    )
+
+    apex = db.query(ApexDomain).filter(ApexDomain.apex_hostname == apex_hostname).one()
+    rows = (
+        db.query(GetCapture, GetUrl, Artifact, ContentTypeCode.name)
+        .join(GetUrl, GetUrl.id == GetCapture.url_id)
+        .join(FullDomain, FullDomain.id == GetUrl.full_domain_id)
+        .join(Artifact, Artifact.id == GetCapture.artifact_id)
+        .outerjoin(ContentTypeCode, ContentTypeCode.id == GetCapture.content_type_code)
+        .filter(
+            FullDomain.apex_domain_id == apex.id,
+            GetCapture.is_deleted.is_(False),
+            GetCapture.http_status >= 200,
+            GetCapture.http_status < 300,
+            GetCapture.artifact_id.isnot(None),
+        )
+        .order_by(GetCapture.id.asc())
+        .all()
+    )
+    bootstrap = {int(item) for item in bootstrap_capture_ids}
+    visible: list[EvaluationPage] = []
+    holdout: list[EvaluationPage] = []
+    for capture, url, artifact, content_type in rows:
+        if not is_html_content_type(content_type or ""):
+            continue
+        try:
+            html = storage.get_bytes(artifact.storage_path).decode("utf-8", "surrogateescape")
+        except FileNotFoundError:
+            continue
+        page = EvaluationPage(
+            page_id=f"capture-{int(capture.id)}",
+            url=str(url.original_url),
+            html=html,
+        )
+        if int(capture.id) in bootstrap:
+            visible.append(page)
+        else:
+            holdout.append(page)
+    return tuple(visible), tuple(holdout)
+
+
+def bootstrap_capture_ids_from_run(run_dir: Path | None) -> list[int]:
+    """The capture ids induction consumed, from the durable bootstrap state."""
+    if run_dir is None or not run_dir.is_dir():
+        return []
+    for state_path in sorted(run_dir.glob("audit/write-bootstrap-*.json")):
+        try:
+            state = json.loads(state_path.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError):
+            continue
+        ids = state.get("capture_ids")
+        if isinstance(ids, list) and ids:
+            return [int(item) for item in ids if isinstance(item, int)]
+    return []
+
+
+def run_live_evaluation(
+    paths: EvaluationPaths,
+    *,
+    apex_hostname: str,
+    entries: Sequence[EvaluationPage],
+    recorder: GenerationRecorder,
+    args: argparse.Namespace,
+) -> dict[str, object]:
+    prepare_workspace(paths.workspace_root)
+    notes_path = notes_file_path(args, paths.repo_root)
+    notes_seed = seed_global_notes(paths, notes_path=notes_path)
+    engine, db, seed = create_live_seeded_session(
+        paths,
+        apex_hostname=apex_hostname,
+        entries=entries,
+        mission=str(args.mission or ""),
+    )
+    started = time.perf_counter()
+    try:
+        from webarchiver.site_ai.service import SiteAiCrawlerGenerationService
+        from webarchiver.storage.factory import build_artifact_storage
+
+        service = SiteAiCrawlerGenerationService(agent_generation_fn=recorder)
+        service_result = service.request_generation_for_apex(db, apex_hostname=apex_hostname)
+        wall_seconds = time.perf_counter() - started
+        db_snapshot = database_snapshot(db, apex_hostname=apex_hostname)
+        bootstrap_ids = bootstrap_capture_ids_from_run(recorder.run_dir)
+        storage = build_artifact_storage()
+        visible, holdout = live_pages_from_database(
+            db,
+            apex_hostname=apex_hostname,
+            storage=storage,
+            bootstrap_capture_ids=bootstrap_ids,
+        )
+        evaluation = (
+            evaluate_generated_package(
+                service_result,
+                visible=visible,
+                holdout=holdout,
+                apex_hostname=apex_hostname,
+            )
+            if visible
+            else {
+                "status": "not_evaluated",
+                "reason": "no_agent_stored_html_captures",
+                "visible": split_summary([], expected=0),
+                "holdout": split_summary([], expected=0),
+            }
+        )
+        agent_result = summarize_agent_result(recorder.result, agent_error=recorder.error)
+        run_artifacts = summarize_agent_run(recorder.run_dir)
+        workflow_metrics = summarize_generation_workflow(
+            agent_result,
+            run_artifacts,
+            agent_error=recorder.error,
+        )
+        visible_structural_gate = bool(evaluation.get("visible", {}).get("hard_gate_passed"))
+        codec_quality_gate = bool(evaluation.get("codec_quality_gate", {}).get("passed"))
+        route_specificity_gate = bool(evaluation.get("route_specificity", {}).get("passed"))
+        route_stability_gate = bool(evaluation.get("route_stability", {}).get("passed"))
+        visible_quality_gate = evaluation.get("status") == "ok"
+        staged = (
+            service_result.get("status") == "staging"
+            and db_snapshot.get("staging_package_count") == 1
+        )
+        live_execution: dict[str, object] | None = None
+        if staged:
+            live_execution = run_live_execution(
+                db,
+                paths=paths,
+                apex_hostname=apex_hostname,
+                service_result=service_result,
+                args=args,
+                visible=visible,
+            )
+        db_snapshot = database_snapshot(db, apex_hostname=apex_hostname)
+        exploration = live_exploration_summary(db, apex_hostname=apex_hostname)
+        notes_harvest = harvest_global_notes(paths, notes_path=notes_path)
+        live_execution_gate = (
+            bool(live_execution.get("passed")) if live_execution is not None else False
+        )
+        status = "ok" if staged and visible_quality_gate and live_execution_gate else "failed"
+        return {
+            "status": status,
+            "model_invoked": recorder.model_invoked,
+            "wall_seconds": wall_seconds,
+            "agent_wall_seconds": recorder.elapsed_seconds,
+            "seed": seed,
+            "notes": {"seed": notes_seed, "harvest": notes_harvest},
+            "exploration": exploration,
+            "service_result": json_safe(service_result),
+            "agent_generation": agent_result,
+            "agent_error": recorder.error,
+            "agent_run": run_artifacts,
+            "workflow_metrics": workflow_metrics,
+            "database": db_snapshot,
+            "deterministic_evaluation": evaluation,
+            "live_execution": live_execution
+            or {"status": "not_started", "reason": "not_staged"},
+            "staging_gate": {
+                "service_status_staging": service_result.get("status") == "staging",
+                "one_staging_package": db_snapshot.get("staging_package_count") == 1,
+                "visible_assert_and_round_trip": visible_structural_gate,
+                "canonical_governance_stable_codecs": codec_quality_gate,
+                "negative_route_specificity": route_specificity_gate,
+                "query_fragment_route_invariance": route_stability_gate,
+                "holdout_is_diagnostic_only": True,
+                "passed": (
+                    staged
+                    and visible_structural_gate
+                    and codec_quality_gate
+                    and route_specificity_gate
+                    and route_stability_gate
+                ),
+            },
+            "benchmark_quality_gate": {
+                "codec_quality": codec_quality_gate,
+                "visible_structural": visible_structural_gate,
+                "negative_route_specificity": route_specificity_gate,
+                "query_fragment_route_invariance": route_stability_gate,
+                "live_execution": live_execution_gate,
+                "holdout_expansion_ready": evaluation.get("expansion_ready"),
+                "passed": status == "ok",
+            },
+        }
+    finally:
+        db.close()
+        engine.dispose()
+        _clear_codebook_caches()
+
+
+def live_exploration_summary(db: Any, *, apex_hostname: str) -> dict[str, object]:
+    """Bounded audit of what the exploring agent actually fetched and stored."""
+    from webarchiver.db.models import ApexDomain, ContentTypeCode, FullDomain, GetCapture, GetUrl
+
+    apex = db.query(ApexDomain).filter(ApexDomain.apex_hostname == apex_hostname).one()
+    rows = (
+        db.query(GetCapture, GetUrl, ContentTypeCode.name)
+        .join(GetUrl, GetUrl.id == GetCapture.url_id)
+        .join(FullDomain, FullDomain.id == GetUrl.full_domain_id)
+        .outerjoin(ContentTypeCode, ContentTypeCode.id == GetCapture.content_type_code)
+        .filter(
+            FullDomain.apex_domain_id == apex.id,
+            GetCapture.is_deleted.is_(False),
+        )
+        .order_by(GetCapture.id.asc())
+        .all()
+    )
+    content_types: Counter[str] = Counter()
+    statuses: Counter[str] = Counter()
+    fetches = []
+    for capture, url, content_type in rows:
+        kind = str(content_type or "unknown").split(";")[0].strip()
+        content_types[kind] += 1
+        raw_status = capture.status.value if hasattr(capture.status, "value") else capture.status
+        statuses[str(raw_status)] += 1
+        fetches.append(
+            {
+                "capture_id": int(capture.id),
+                "url": str(url.original_url)[:220],
+                "http_status": capture.http_status,
+                "content_type": kind[:60],
+                "started_at": capture.started_at.isoformat() if capture.started_at else None,
+                "finished_at": capture.finished_at.isoformat() if capture.finished_at else None,
+            }
+        )
+    return {
+        "fetch_count": len(fetches),
+        "content_type_counts": dict(sorted(content_types.items())),
+        "status_counts": dict(sorted(statuses.items())),
+        "fetches": fetches[:60],
+    }
+
+
+def run_live_execution(
+    db: Any,
+    *,
+    paths: EvaluationPaths,
+    apex_hostname: str,
+    service_result: Mapping[str, object],
+    args: argparse.Namespace,
+    visible: Sequence[EvaluationPage],
+) -> dict[str, object]:
+    """Execute the staged package against the real site: routed captures land
+    real records (with timestamps), and every declared plan runs one bounded
+    slice through the real PlanRunner. Stays inside the isolated evaluation
+    workspace; nothing is promoted."""
+    from webarchiver.application.crawl_plans import PlanRunner, register_plan
+    from webarchiver.application.script_execution import ScriptExecutionService
+    from webarchiver.capture.proxy_context import use_capture_proxy
+    from webarchiver.db.enums import ScriptStatus
+    from webarchiver.db.models import ApexDomain, CrawlPlan, CrawlerScript, SiteAiRecordView
+
+    folder = service_result.get("script_folder")
+    if not isinstance(folder, Mapping):
+        return {"status": "failed", "reason": "no_staging_folder", "passed": False}
+    package_dir = Path(str(folder["folder_path"])).resolve(strict=False)
+    proxy = str(args.proxy or "") or None
+
+    execution_urls = [str(item).strip() for item in (args.live_execution_url or []) if str(item).strip()]
+    if not execution_urls:
+        seen: set[str] = set()
+        for page in visible:
+            if page.url not in seen:
+                execution_urls.append(page.url)
+                seen.add(page.url)
+            if len(execution_urls) >= 2:
+                break
+    apex = db.query(ApexDomain).filter(ApexDomain.apex_hostname == apex_hostname).one()
+    service = ScriptExecutionService()
+    captures: list[dict[str, object]] = []
+    for url in execution_urls:
+        started = time.perf_counter()
+        try:
+            with use_capture_proxy(proxy):
+                outcome = service._site_ai_execution().execute_controlled_apex(
+                    db,
+                    apex=apex,
+                    url=url,
+                )
+            row: dict[str, object] = {
+                "url": url[:220],
+                "status": "ok",
+                "outcome_kind": type(outcome).__name__ if outcome is not None else None,
+                "elapsed_seconds": round(time.perf_counter() - started, 3),
+            }
+            for attr in ("package_id", "trial_run_id"):
+                value = getattr(outcome, attr, None)
+                if isinstance(value, int):
+                    row[attr] = value
+        except Exception as exc:
+            db.rollback()
+            row = {
+                "url": url[:220],
+                "status": "failed",
+                "error_kind": type(exc).__name__,
+                "message": str(exc)[:500],
+                "elapsed_seconds": round(time.perf_counter() - started, 3),
+            }
+        captures.append(row)
+
+    manifest_plans = []
+    manifest = folder.get("manifest_path")
+    if manifest:
+        try:
+            manifest_payload = json.loads(Path(str(manifest)).read_text(encoding="utf-8"))
+            raw_plans = manifest_payload.get("plans")
+            if isinstance(raw_plans, list):
+                manifest_plans = [item for item in raw_plans if isinstance(item, dict)]
+        except (OSError, json.JSONDecodeError):
+            manifest_plans = []
+
+    plan_rows: list[dict[str, object]] = []
+    script_id = int(folder.get("script_id") or 0)
+    if manifest_plans and script_id:
+        plans_path = package_dir / "plans.py"
+        plans_script = (
+            db.query(CrawlerScript)
+            .filter(CrawlerScript.script_path == str(plans_path))
+            .one_or_none()
+        )
+        if plans_script is not None and plans_script.status != ScriptStatus.ACTIVE:
+            plans_script.status = ScriptStatus.ACTIVE
+            plans_script.is_active = True
+            db.flush()
+        runner = PlanRunner(package_dir_for=lambda _script_id: package_dir)
+        for declaration in manifest_plans:
+            entry = str(declaration.get("entry") or "")
+            if not entry:
+                continue
+            try:
+                plan = register_plan(
+                    db,
+                    route_script_id=script_id,
+                    entrypoint=entry,
+                    interval_seconds=declaration.get("interval_seconds"),
+                )
+                db.commit()
+                with use_capture_proxy(proxy):
+                    outcome = runner.run_plan_id(db, int(plan.id), force=True)
+                plan_rows.append(
+                    {
+                        "entry": entry,
+                        "status": outcome.status,
+                        "error": outcome.error,
+                    }
+                )
+            except Exception as exc:
+                db.rollback()
+                plan_rows.append(
+                    {
+                        "entry": entry,
+                        "status": "failed",
+                        "error_kind": type(exc).__name__,
+                        "message": str(exc)[:500],
+                    }
+                )
+
+    records = (
+        db.query(SiteAiRecordView)
+        .filter(SiteAiRecordView.apex_domain_id == apex.id)
+        .order_by(SiteAiRecordView.id.asc())
+        .all()
+    )
+    record_rows = [
+        {
+            "id": int(row.id),
+            "stage": row.stage,
+            "record_type": row.record_type,
+            "source_url": str(row.source_url)[:220],
+            "record_key": str(row.record_key)[:120],
+            "created_at": row.created_at.isoformat() if row.created_at else None,
+            "field_count": len(row.record_json) if isinstance(row.record_json, dict) else None,
+        }
+        for row in records[:20]
+    ]
+    plan_states = [
+        {
+            "id": int(row.id),
+            "entrypoint": row.entrypoint,
+            "status": row.status,
+            "interval_seconds": row.interval_seconds,
+            "last_run_at": row.last_run_at.isoformat() if row.last_run_at else None,
+            "next_run_at": row.next_run_at.isoformat() if row.next_run_at else None,
+            "consecutive_failures": row.consecutive_failures,
+        }
+        for row in db.query(CrawlPlan).order_by(CrawlPlan.id.asc()).all()
+    ]
+    captures_ok = bool(captures) and all(row.get("status") == "ok" for row in captures)
+    plans_ok = all(
+        row.get("status") in {"completed", "continued", "rescheduled"}
+        for row in plan_rows
+    )
+    sample_record = next(
+        (
+            json_safe(dict(row.record_json))
+            for row in records
+            if isinstance(row.record_json, dict)
+        ),
+        None,
+    )
+    return {
+        "status": "ok" if captures_ok and plans_ok else "failed",
+        "proxy_used": bool(proxy),
+        "execution_urls": execution_urls,
+        "captures": captures,
+        "declared_plans": manifest_plans,
+        "plan_runs": plan_rows,
+        "crawl_plans": plan_states,
+        "stored_record_count": len(records),
+        "stored_records": record_rows,
+        "sample_record": sample_record,
+        "records_have_timestamps": all(
+            row.get("created_at") for row in record_rows
+        )
+        if record_rows
+        else False,
+        "passed": captures_ok and plans_ok and bool(records),
+    }
+
+
 def failed_real_evaluation_payload(
     recorder: GenerationRecorder,
     exc: Exception,
 ) -> dict[str, object]:
-    agent_result = summarize_agent_result(recorder.result)
+    agent_result = summarize_agent_result(
+        recorder.result,
+        agent_error=recorder.error,
+    )
     run_artifacts = summarize_agent_run(recorder.run_dir)
     workflow_metrics = summarize_generation_workflow(
         agent_result,
@@ -1248,23 +1998,34 @@ def score_gold_fields(
     }
 
 
-def summarize_agent_result(result: Mapping[str, object] | None) -> dict[str, object] | None:
-    if result is None:
+def summarize_agent_result(
+    result: Mapping[str, object] | None,
+    *,
+    agent_error: Mapping[str, object] | None = None,
+) -> dict[str, object] | None:
+    source = dict(result) if isinstance(result, Mapping) else {}
+    raw_agent = source.get("agent")
+    if not isinstance(raw_agent, Mapping) and isinstance(agent_error, Mapping):
+        transport_metrics = agent_error.get("transport_metrics")
+        if isinstance(transport_metrics, Mapping):
+            raw_agent = transport_metrics
+            source["agent"] = transport_metrics
+            source.setdefault("status", "failed")
+    if not source:
         return None
-    raw_agent = result.get("agent")
     agent = dict(raw_agent) if isinstance(raw_agent, Mapping) else raw_agent
     completed_items = exact_completed_item_telemetry(raw_agent)
     if isinstance(agent, dict) and completed_items is not None:
         agent.update(completed_items)
     return json_safe(
         {
-            "status": result.get("status"),
-            "target_script_id": result.get("target_script_id"),
-            "validation": result.get("validation"),
+            "status": source.get("status"),
+            "target_script_id": source.get("target_script_id"),
+            "validation": source.get("validation"),
             "agent": agent,
-            "authored": result.get("authored"),
-            "lease": result.get("lease"),
-            "refusal": result.get("refusal"),
+            "authored": source.get("authored"),
+            "lease": source.get("lease"),
+            "refusal": source.get("refusal"),
         }
     )
 
@@ -1408,7 +2169,147 @@ def summarize_agent_run(run_dir: Path | None) -> dict[str, object] | None:
         "authored_files": authored,
         "authored_file_count": len(authored),
         "audit": jsonl_summary(audit_path),
+        "author_prompt": author_prompt_summary(audit_path),
+        "validation_attempts": validation_attempt_summary(run_dir / "output"),
         "write_bootstrap": write_bootstrap_summary(audit_path),
+    }
+
+
+def author_prompt_summary(path: Path) -> dict[str, object]:
+    prompts: list[dict[str, object]] = []
+    status_counts: Counter[str] = Counter()
+    if path.is_file():
+        for line in path.read_text(encoding="utf-8").splitlines():
+            try:
+                event = json.loads(line)
+            except json.JSONDecodeError:
+                continue
+            if not isinstance(event, Mapping) or event.get("event") != "author_prompt":
+                continue
+            status = str(event.get("status") or "unknown")
+            status_counts[status] += 1
+            row = {
+                key: json_safe(event[key])
+                for key in (
+                    "profile",
+                    "status",
+                    "prompt_bytes",
+                    "base_prompt_bytes",
+                    "guide_bytes",
+                    "brief_bytes",
+                    "content_bytes",
+                    "source_bytes",
+                    "framing_bytes",
+                    "amplification_ratio",
+                    "repetition_ratio",
+                    "target_count",
+                    "zero_target",
+                    "prompt_sha256",
+                    "brief_sha256",
+                    "max_prompt_bytes",
+                    "max_repetition_ratio",
+                    "max_amplification_ratio",
+                    "violations",
+                )
+                if key in event
+            }
+            prompts.append(row)
+    return {
+        "profile": "webarchiver-author-prompt-summary-v1",
+        "event_count": len(prompts),
+        "status_counts": dict(sorted(status_counts.items())),
+        "failure_count": len(prompts) - int(status_counts["ok"]),
+        "max_observed_prompt_bytes": max(
+            (int(row.get("prompt_bytes") or 0) for row in prompts),
+            default=0,
+        ),
+        "max_observed_repetition_ratio": max(
+            (float(row.get("repetition_ratio") or 0.0) for row in prompts),
+            default=0.0,
+        ),
+        "max_observed_amplification_ratio": max(
+            (float(row.get("amplification_ratio") or 0.0) for row in prompts),
+            default=0.0,
+        ),
+        "prompts": prompts,
+    }
+
+
+def validation_attempt_summary(output_dir: Path) -> dict[str, object]:
+    candidates: list[tuple[int, Path]] = []
+    if output_dir.is_dir():
+        for path in output_dir.iterdir():
+            match = _VALIDATION_ATTEMPT_RE.fullmatch(path.name)
+            if match is not None and path.is_file() and not path.is_symlink():
+                candidates.append((int(match.group(1)), path))
+
+    attempts: list[dict[str, object]] = []
+    invalid_count = 0
+    for filename_attempt, path in sorted(candidates):
+        payload_bytes = path.read_bytes()
+        row: dict[str, object] = {
+            "name": path.name,
+            "bytes": len(payload_bytes),
+            "sha256": hashlib.sha256(payload_bytes).hexdigest(),
+            "filename_attempt": filename_attempt,
+        }
+        try:
+            payload = json.loads(payload_bytes.decode("utf-8"))
+        except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+            invalid_count += 1
+            row.update(
+                {
+                    "artifact_status": "invalid",
+                    "error_kind": type(exc).__name__,
+                }
+            )
+            attempts.append(row)
+            continue
+        if not isinstance(payload, Mapping):
+            invalid_count += 1
+            row.update(
+                {
+                    "artifact_status": "invalid",
+                    "error_kind": "NonObjectPayload",
+                }
+            )
+            attempts.append(row)
+            continue
+
+        declared_attempt = payload.get("attempt")
+        issues = payload.get("issues")
+        report = payload.get("report")
+        report = report if isinstance(report, Mapping) else {}
+        repair_targets = report.get("repair_targets")
+        row.update(
+            {
+                "artifact_status": "valid",
+                "profile": payload.get("profile"),
+                "attempt": declared_attempt,
+                "attempt_matches_filename": declared_attempt == filename_attempt,
+                "maximum_attempts": payload.get("maximum_attempts"),
+                "error_kind": payload.get("error_kind"),
+                "issue_count": len(issues) if isinstance(issues, list) else 0,
+                "repair_target_count": (
+                    len(repair_targets) if isinstance(repair_targets, list) else 0
+                ),
+                "repair_target_total": report.get("repair_targets_total"),
+                "repair_targets_omitted": report.get("repair_targets_omitted"),
+            }
+        )
+        attempts.append(row)
+
+    return {
+        "profile": "webarchiver-validation-attempt-summary-v1",
+        "artifact_count": len(attempts),
+        "valid_artifact_count": len(attempts) - invalid_count,
+        "failure_count": len(attempts),
+        "invalid_artifact_count": invalid_count,
+        "issue_count": sum(int(row.get("issue_count") or 0) for row in attempts),
+        "repair_target_count": sum(
+            int(row.get("repair_target_count") or 0) for row in attempts
+        ),
+        "attempts": attempts,
     }
 
 
@@ -1489,7 +2390,8 @@ def summarize_generation_workflow(
     raw_agent = agent_result.get("agent") if isinstance(agent_result, Mapping) else None
     if not isinstance(raw_agent, Mapping) and isinstance(agent_error, Mapping):
         raw_agent = agent_error.get("transport_metrics")
-    tool_counts = raw_agent.get("tool_name_counts") if isinstance(raw_agent, Mapping) else None
+    raw_agent = raw_agent if isinstance(raw_agent, Mapping) else {}
+    tool_counts = raw_agent.get("tool_name_counts")
     tool_counts = tool_counts if isinstance(tool_counts, Mapping) else {}
     llm_induction_attempts = sum(
         int(tool_counts.get(name) or 0)
@@ -1497,8 +2399,24 @@ def summarize_generation_workflow(
     )
     bootstrap = run_artifacts.get("write_bootstrap") if isinstance(run_artifacts, Mapping) else None
     bootstrap = bootstrap if isinstance(bootstrap, Mapping) else {}
+    validation = run_artifacts.get("validation_attempts") if isinstance(run_artifacts, Mapping) else None
+    validation = validation if isinstance(validation, Mapping) else {}
     return {
         "profile": "webarchiver-site-ai-generation-workflow-v1",
+        "validation_revisions": int(raw_agent.get("validation_revisions") or 0),
+        "validation_failure_count": int(validation.get("failure_count") or 0),
+        "repair_stall_retry_count": int(
+            raw_agent.get("repair_stall_retry_count") or 0
+        ),
+        "repair_stall_failure_count": int(
+            raw_agent.get("repair_stall_failure_count") or 0
+        ),
+        "repair_scope_retry_count": int(
+            raw_agent.get("repair_scope_retry_count") or 0
+        ),
+        "repair_scope_failure_count": int(
+            raw_agent.get("repair_scope_failure_count") or 0
+        ),
         "supervisor_induction_attempt_count": int(
             bootstrap.get("supervisor_induction_attempt_count") or 0
         ),
@@ -1542,11 +2460,40 @@ def compare_with_baseline(report: Mapping[str, object], baseline_path: Path) -> 
         "uncached_input_tokens": ("run", "agent_generation", "agent", "usage", "uncached_input_tokens"),
         "output_tokens": ("run", "agent_generation", "agent", "usage", "output_tokens"),
         "validation_revisions": ("run", "agent_generation", "agent", "validation_revisions"),
+        "validation_failure_count": (
+            "run",
+            "workflow_metrics",
+            "validation_failure_count",
+        ),
         "repair_protocol_retry_count": (
             "run",
             "agent_generation",
             "agent",
             "repair_protocol_retry_count",
+        ),
+        "repair_stall_retry_count": (
+            "run",
+            "agent_generation",
+            "agent",
+            "repair_stall_retry_count",
+        ),
+        "repair_stall_failure_count": (
+            "run",
+            "agent_generation",
+            "agent",
+            "repair_stall_failure_count",
+        ),
+        "repair_scope_retry_count": (
+            "run",
+            "agent_generation",
+            "agent",
+            "repair_scope_retry_count",
+        ),
+        "repair_scope_failure_count": (
+            "run",
+            "agent_generation",
+            "agent",
+            "repair_scope_failure_count",
         ),
         "write_stall_retry_count": (
             "run",
@@ -1655,15 +2602,15 @@ def compare_with_baseline(report: Mapping[str, object], baseline_path: Path) -> 
     }
     rows: dict[str, object] = {}
     for name, path in metrics.items():
-        before = nested_value(baseline, path)
-        after = nested_value(report, path)
+        before = benchmark_metric_value(baseline, path)
+        after = benchmark_metric_value(report, path)
         delta = after - before if isinstance(before, (int, float)) and isinstance(after, (int, float)) else None
         rows[name] = {"baseline": before, "current": after, "delta": delta}
     baseline_items = exact_completed_item_telemetry(
-        nested_value(baseline, ("run", "agent_generation", "agent"))
+        benchmark_agent_metrics(baseline)
     )
     current_items = exact_completed_item_telemetry(
-        nested_value(report, ("run", "agent_generation", "agent"))
+        benchmark_agent_metrics(report)
     )
     for name in ("completed_item_count", "completed_agent_message_item_count"):
         before = baseline_items.get(name) if baseline_items is not None else None
@@ -1699,6 +2646,33 @@ def compare_with_baseline(report: Mapping[str, object], baseline_path: Path) -> 
     }
 
 
+def benchmark_metric_value(
+    payload: Mapping[str, object],
+    path: Sequence[str],
+) -> object:
+    value = nested_value(payload, path)
+    if value is not None:
+        return value
+    if tuple(path) == ("run", "workflow_metrics", "validation_failure_count"):
+        return nested_value(
+            payload,
+            ("run", "agent_run", "audit", "event_name_counts", "validation_attempt"),
+        )
+    if tuple(path[:3]) != ("run", "agent_generation", "agent"):
+        return None
+    return nested_value(
+        payload,
+        ("run", "agent_error", "transport_metrics", *path[3:]),
+    )
+
+
+def benchmark_agent_metrics(payload: Mapping[str, object]) -> object:
+    agent = nested_value(payload, ("run", "agent_generation", "agent"))
+    if isinstance(agent, Mapping):
+        return agent
+    return nested_value(payload, ("run", "agent_error", "transport_metrics"))
+
+
 def nested_value(payload: Mapping[str, object], path: Sequence[str]) -> object:
     current: object = payload
     for key in path:
@@ -1711,6 +2685,23 @@ def nested_value(payload: Mapping[str, object], path: Sequence[str]) -> object:
 def load_evaluation_pages(
     args: argparse.Namespace,
 ) -> tuple[tuple[EvaluationPage, ...], tuple[EvaluationPage, ...], dict[str, object]]:
+    if args.fixture == "live":
+        entries = [str(item).strip() for item in (args.entry_url or []) if str(item).strip()]
+        if not entries:
+            raise ValueError("--entry-url is required at least once when --fixture=live")
+        apexes = {apex_from_url(url) for url in entries}
+        if len(apexes) != 1 or not next(iter(apexes)):
+            raise ValueError(f"live entry URLs must share exactly one apex, got {sorted(apexes)}")
+        pages = tuple(
+            EvaluationPage(page_id=f"entry-{index}", url=url, html="")
+            for index, url in enumerate(entries, start=1)
+        )
+        return pages, (), {
+            "name": "live-exploration-v1",
+            "source": "live-agent-fetches",
+            "entry_urls": entries,
+            "mission": str(args.mission or ""),
+        }
     if args.fixture == "synthetic":
         pages = synthetic_pages()
         return pages[:5], pages[5:], {"name": "synthetic-compact-article-v1", "source": "generated-in-harness"}

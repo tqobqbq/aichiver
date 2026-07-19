@@ -4,6 +4,7 @@ import errno
 import hashlib
 import json
 import os
+import re
 import secrets
 import stat
 from collections import Counter
@@ -22,6 +23,7 @@ from webarchiver.replay.render_interpretation import _decode_with_charset_detect
 from webarchiver.site_ai.codec_governance import prepare_codec_template
 from webarchiver.site_ai.drift_hints import drift_hint
 from webarchiver.site_ai.path_safety import PathSafetyError, resolve_under
+from webarchiver.site_ai.round_trip_evidence import round_trip_difference
 from webarchiver.site_ai.round_trip_samples import is_html_content_type
 from webarchiver.site_ai.template_tree.codec import from_codec_html, to_codec_html
 from webarchiver.site_ai.template_tree.extract import assert_extract
@@ -64,6 +66,7 @@ _COMPACT_INDUCTION_DECISION_LIMIT = 4
 _COMPACT_INDUCTION_FORM_LIMIT = 12
 _COMPACT_INDUCTION_VARIANT_LIMIT = 3
 _FOCUSED_SAMPLE_TEXT_LIMIT = 480
+_FOCUSED_MARKUP_SAMPLE_LIMIT = 480
 _TEXT_LIMIT = 160
 
 
@@ -588,16 +591,32 @@ def _validate_page(
     html = str(sample.get("html") or "")
     result = assert_extract(plan, html)
     round_trip: bool | None = None
+    round_trip_difference_evidence: dict[str, object] | None = None
     if result.status == "ok":
         try:
+            rendered = render(plan, result.extracted)
             round_trip = residual_round_trip_equal(
-                render(plan, result.extracted),
+                rendered,
                 html,
                 result.residual,
                 result.masks,
             )
-        except (KeyError, TypeError, ValueError):
+            if not round_trip:
+                round_trip_difference_evidence = round_trip_difference(
+                    rendered,
+                    html,
+                    result.residual,
+                    result.masks,
+                )
+        except (KeyError, TypeError, ValueError) as exc:
             round_trip = False
+            round_trip_difference_evidence = {
+                "reason": "round_trip_evidence_error",
+                "error": {
+                    "type": type(exc).__name__,
+                    "message": str(exc)[:160],
+                },
+            }
     drift = [item.to_json() for item in result.drift]
     field_keys = _field_keys(result.extracted)
     page: dict[str, object] = {
@@ -621,6 +640,8 @@ def _validate_page(
             "unexplained_bytes": result.residual_breakdown.get("unexplained_bytes", 0),
         },
     }
+    if round_trip_difference_evidence is not None:
+        page["round_trip_difference"] = round_trip_difference_evidence
     if detail == "full":
         page["field_keys"] = field_keys[:80]
         page["assertion"] = result.to_json()
@@ -740,6 +761,14 @@ def _focused_profile_row(
     extra: dict[str, object] = {}
     if markup["tagged_values"]:
         extra["markup"] = markup
+        extra["markup_samples"] = [
+            _markup_centered_sample(
+                value,
+                common_tags=markup["common_tags"],
+                limit=_FOCUSED_MARKUP_SAMPLE_LIMIT,
+            )
+            for value in values[:3]
+        ]
     if field in contexts:
         extra["literal_context"] = contexts[field]
     return {
@@ -749,6 +778,7 @@ def _focused_profile_row(
             "present_on": row.get("present_on"),
             "occurrences": row.get("occurrences"),
             "distinct": row.get("distinct"),
+            "value_origin": row.get("value_origin"),
             "values": [
                 _bounded_excerpt(value, limit=_FOCUSED_SAMPLE_TEXT_LIMIT)
                 for value in values[:3]
@@ -933,6 +963,80 @@ def _bounded_excerpt(value: object, *, limit: int) -> str:
         return text
     head = (limit - 5) // 2
     return f"{text[:head]} ... {text[-(limit - head - 5):]}"
+
+
+def _markup_centered_sample(
+    value: object,
+    *,
+    common_tags: object,
+    limit: int,
+) -> dict[str, object]:
+    """Return a bounded excerpt around real shared markup, including mid-value tags."""
+    raw = str(value)
+    text = " ".join(raw.split())
+    tags = [
+        str(tag).strip().lower()
+        for tag in (common_tags if isinstance(common_tags, list) else [])
+        if str(tag).strip()
+    ]
+    occurrences: list[tuple[int, str]] = []
+    for tag in dict.fromkeys(tags):
+        occurrences.extend(
+            (match.start(), tag)
+            for match in re.finditer(
+                rf"<\s*/?\s*{re.escape(tag)}\b",
+                text,
+                flags=re.IGNORECASE,
+            )
+        )
+    occurrences.sort()
+    start = 0
+    if len(text) > limit:
+        if occurrences:
+            radius = limit // 2
+            candidates = []
+            for position, _tag in occurrences:
+                candidate_start = min(
+                    max(0, position - radius),
+                    len(text) - limit,
+                )
+                candidate_end = candidate_start + limit
+                window = [
+                    (offset, tag)
+                    for offset, tag in occurrences
+                    if candidate_start <= offset < candidate_end
+                ]
+                candidates.append(
+                    (
+                        len({tag for _offset, tag in window}),
+                        len(window),
+                        -candidate_start,
+                        candidate_start,
+                    )
+                )
+            start = max(candidates)[-1]
+        end = start + limit
+        excerpt = text[start:end]
+        if start:
+            excerpt = "..." + excerpt[3:]
+        if end < len(text):
+            excerpt = excerpt[:-3] + "..."
+    else:
+        end = len(text)
+        excerpt = text
+    anchored = list(
+        dict.fromkeys(
+            tag for offset, tag in occurrences if start <= offset < end
+        )
+    )
+    return {
+        "chars": len(raw),
+        "sha256": hashlib.sha256(raw.encode("utf-8")).hexdigest(),
+        "truncated": len(text) > limit,
+        "range": [start, end],
+        "anchor_tags": anchored,
+        "excerpt": excerpt,
+    }
 
 
 def _compact_relations(

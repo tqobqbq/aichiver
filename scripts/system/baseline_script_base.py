@@ -16,7 +16,11 @@ from webarchiver.candidate_discovery.pipeline import (
     extract_html_url_candidates,
 )
 from webarchiver.candidate_discovery.types import HtmlDiscoveryContext, UrlCandidate
-from webarchiver.extract.readable_text import page_quality_evidence, readability_signal, readable_text_preview
+from webarchiver.extract.readable_text import (
+    page_quality_evidence,
+    readable_text_preview,
+    readability_signal,
+)
 from webarchiver.parsing.html import parse_html
 from webarchiver.replay.render_context import RenderContext, render_context_message
 from webarchiver.replay.render_interpretation import build_render_context
@@ -343,7 +347,8 @@ class CapturePipeline:
             if is_html:
                 source_html = capture_result.html or capture_result.text_content or ""
                 page_topic_score = score_topic_page(source_html, self._load_topic_profile_or_none(db))
-                page_quality = page_quality_evidence(readability_signal(source_html))
+                readability = readability_signal(source_html)
+                page_quality = page_quality_evidence(readability)
             discovered = (
                 self.discover_urls(ctx, url, capture_result, page_topic_score=page_topic_score or 0)
                 if is_html
