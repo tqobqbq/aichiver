@@ -181,6 +181,9 @@ class ScriptBase(CapturePipeline):
                     "request_content_type",
                     "request_kind",
                     "request_cost",
+                    # Capture orchestration policy; never leak scheduling
+                    # strategy into the HTTP transport request spec.
+                    "discover",
                     "force",
                 }
             },
@@ -286,7 +289,14 @@ class ScriptBase(CapturePipeline):
                 result = updated
         return result
 
-    def capture_url(self, script_id: int, url: str, **kwargs) -> object:
+    def capture_url(
+        self,
+        script_id: int,
+        url: str,
+        *,
+        discover: bool | None = None,
+        **kwargs,
+    ) -> object:
         request_spec = self.request_spec(url, **kwargs)
         if request_spec.method == "get":
             decision = self.decide_capture(
@@ -300,7 +310,12 @@ class ScriptBase(CapturePipeline):
                         f"capture decision {decision.action} requires an existing capture"
                     )
                 return self._record_reused_capture(script_id, decision)
-        return self.standard_capture(url, script_id=script_id, request_spec=request_spec)
+        return self.standard_capture(
+            url,
+            script_id=script_id,
+            request_spec=request_spec,
+            discover=discover,
+        )
 
     def _record_reused_capture(self, script_id: int, decision) -> RecordedCapture:
         recorded = RecordedCapture(

@@ -75,12 +75,26 @@ class FrontierRunner:
     def flush(self, db: Session) -> int:
         return self.sweep.flush(db)
 
-    def run_next(self, db: Session) -> dict[str, object] | None:
-        selected = self.select_next(db)
-        if selected is None:
-            return None
+    def run_next(
+        self,
+        db: Session,
+        *,
+        discover: bool | None = None,
+        exclude_url_ids: AbstractSet[int] | None = None,
+    ) -> dict[str, object] | None:
+        if exclude_url_ids is None:
+            selected = self.select_next(db)
+            if selected is None:
+                return None
+        else:
+            poll = self.poll_next(db, exclude_url_ids=exclude_url_ids)
+            if poll.kind != "item" or poll.item is None:
+                return None
+            selected = poll.item
         try:
-            return self.run_selected(db, selected)
+            if discover is None:
+                return self.run_selected(db, selected)
+            return self.run_selected(db, selected, discover=bool(discover))
         except Exception:
             # run_selected records every URL outcome itself; reaching here
             # means recording was pre-empted (e.g. the rollback raised).
@@ -143,15 +157,25 @@ class FrontierRunner:
             else:
                 self._fast_lane_missing_since.pop(fast_id, None)
 
-    def run_selected(self, db: Session, selected: SweepItem) -> dict[str, object]:
+    def run_selected(
+        self,
+        db: Session,
+        selected: SweepItem,
+        *,
+        discover: bool | None = None,
+    ) -> dict[str, object]:
         """Execute one already-selected item and record its outcome."""
 
         run_now = datetime.now(UTC)
         try:
+            execution_kwargs: dict[str, object] = {}
+            if discover is not None:
+                execution_kwargs["discover"] = bool(discover)
             result = self.script_execution.execute_url(
                 db,
                 url=selected.url,
                 url_id=selected.url_id,
+                **execution_kwargs,
             )
         except RateLimitDeferred as exc:
             # The routed script's reserve hook is authoritative: it may replace

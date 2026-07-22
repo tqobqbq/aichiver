@@ -15,7 +15,6 @@ import random
 import re
 from statistics import mean
 from typing import Iterable, Sequence
-from urllib.parse import urlparse
 
 from webarchiver.candidate_discovery.config import cached_url_filter_policy
 from webarchiver.candidate_discovery.hard_filters import apply_hard_filters
@@ -29,7 +28,9 @@ from webarchiver.g2_benchmarks.metrics import (
     ranking_metrics,
 )
 from webarchiver.g2_benchmarks.webkb import WebKBDataset, WebKBLink, WebKBPage
+from webarchiver.parsing.html import parse_html
 from webarchiver.scoring.link_features import compute_features
+from webarchiver.scoring.link_context import LinkDomContext
 from webarchiver.scoring.term_mining import MinedDocument, TermMiningParameters, mine_terms
 from webarchiver.scoring.topic_link_scorer import score_topic_link
 from webarchiver.scoring.topic_profile import TopicProfile, TopicSeedUrl
@@ -37,7 +38,7 @@ from webarchiver.scoring.topic_terms import any_term_matches
 from webarchiver.scoring.topic_page_scorer import score_topic_page
 
 
-BENCHMARK_PROFILE = "g2-webkb-ilp-frontier-v1"
+BENCHMARK_PROFILE = "g2-webkb-visible-dom-frontier-v2"
 DEFAULT_SEED = 20260714
 DEFAULT_TOPICS = ("course", "faculty", "student")
 DEFAULT_BUDGETS = (5, 10, 25, 50, 100, 200)
@@ -258,12 +259,11 @@ def evaluate_link_fold(
     for link in all_links:
         target = page_map.get(link.target_url)
         source_score = source_scores[link.source_url]
+        context_text = _visible_fragment_text(link.neighborhood_text)
         features = compute_features(
-            source_url=link.source_url,
-            target_url=link.target_url,
             anchor_text=link.anchor_text,
-            surrounding_text=link.neighborhood_text,
-            dom_region=_infer_dom_region(link.neighborhood_text),
+            surrounding_text=context_text,
+            dom=LinkDomContext.bounded(region=_infer_dom_region(link.neighborhood_text)),
             source_page_score=source_score,
         )
         current = score_topic_link(profile, features)
@@ -282,7 +282,7 @@ def evaluate_link_fold(
                     "score": current.hit_score,
                     "priority_score": priority_score,
                     "hard_accepted": hard_accepted,
-                    "uncertainty": current.uncertainty_score,
+                    "rule_gap_score": current.rule_gap_score,
                     "target": None,
                     "known": False,
                     "features": features,
@@ -296,7 +296,7 @@ def evaluate_link_fold(
                 "score": current.hit_score,
                 "priority_score": priority_score,
                 "hard_accepted": hard_accepted,
-                "uncertainty": current.uncertainty_score,
+                "rule_gap_score": current.rule_gap_score,
                 "target": target,
                 "known": True,
                 "positive": target.label == topic,
@@ -316,7 +316,7 @@ def evaluate_link_fold(
     rows = [_link_row(row) for row in known]
     report: dict[str, object] = {
         "heldout_university": heldout_university,
-        "task": "link_scorer",
+        "task": "link_scorer_visible_text_dom_only",
         "label_alignment": "exact target page-text directory label; unknown targets excluded from supervised metrics",
         "sample_count": len(known),
         "positive_count": sum(labels),
@@ -326,7 +326,10 @@ def evaluate_link_fold(
         "unknown_target_count": len(all_links) - len(known),
         "unknown_target_rate": (len(all_links) - len(known)) / len(all_links) if all_links else 0.0,
         "anchor_nonempty_rate": sum(bool(row["link"].anchor_text.strip()) for row in scored) / len(scored) if scored else 0.0,
-        "neighborhood_nonempty_rate": sum(bool(row["link"].neighborhood_text.strip()) for row in scored) / len(scored) if scored else 0.0,
+        "visible_context_nonempty_rate": sum(
+            bool(row["features"].surrounding_text)
+            for row in scored
+        ) / len(scored) if scored else 0.0,
         "metrics": {**classification, "ranking": ranking},
         "ablations": ablations,
         "slices": slices,
@@ -355,7 +358,6 @@ def evaluate_term_fold(
     documents = [
         MinedDocument(
             text=readable_text_preview(page.html),
-            host=urlparse(page.url).hostname or page.university,
             topic_score=90 if page.label == topic else 5,
         )
         for page in train
@@ -364,7 +366,6 @@ def evaluate_term_fold(
         positive_threshold=70,
         background_threshold=20,
         min_positive_doc_freq=3,
-        min_hosts=2,
         top_k=max(1, int(top_k)),
     )
     mined = mine_terms(documents, params)
@@ -382,7 +383,11 @@ def evaluate_term_fold(
                 "train_score": term.score,
                 "positive_doc_freq": term.positive_doc_freq,
                 "background_doc_freq": term.background_doc_freq,
-                "host_count": term.host_count,
+                "positive_occurrences": term.positive_occurrences,
+                "background_occurrences": term.background_occurrences,
+                "positive_doc_rate": term.positive_doc_rate,
+                "background_doc_rate": term.background_doc_rate,
+                "document_rate_lift": term.document_rate_lift,
                 "boundary_entropy": term.boundary_entropy if math.isfinite(term.boundary_entropy) else None,
                 "heldout_positive_rate": pos_rate,
                 "heldout_negative_rate": neg_rate,
@@ -406,11 +411,10 @@ def evaluate_term_fold(
             "mean_heldout_lift": mean([float(row["heldout_lift"]) for row in term_rows]) if term_rows else 0.0,
             "mean_positive_rate": mean([float(row["heldout_positive_rate"]) for row in term_rows]) if term_rows else 0.0,
             "mean_negative_rate": mean([float(row["heldout_negative_rate"]) for row in term_rows]) if term_rows else 0.0,
-            "host_coverage_mean": mean([term.host_count for term in mined]) if mined else 0.0,
+            "positive_document_frequency_mean": mean([term.positive_doc_freq for term in mined]) if mined else 0.0,
         },
         "failure_slices": {
             "unsupported_top_terms": [row for row in term_rows if not row["heldout_support"]][:10],
-            "single_host_leakage": [row for row in term_rows if int(row["host_count"]) < 2][:10],
         },
     }
     if include_rows:
@@ -581,8 +585,10 @@ def _infer_dom_region(fragment: str) -> str | None:
         return "nav"
     if re.search(r"<\s*footer\b", lower):
         return "footer"
-    if re.search(r"<\s*(main|article|section)\b", lower):
+    if re.search(r"<\s*main\b", lower):
         return "main"
+    if re.search(r"<\s*article\b", lower):
+        return "article"
     if re.search(r"<\s*(aside|ul|ol|li)\b", lower):
         return "related"
     return None
@@ -601,8 +607,8 @@ def _cold_start_priority(
         source_selector="a[href]",
         raw_value=link.target_url,
         anchor_text=link.anchor_text,
-        surrounding_text=link.neighborhood_text,
-        dom_region=_infer_dom_region(link.neighborhood_text),
+        surrounding_text=_visible_fragment_text(link.neighborhood_text),
+        dom=LinkDomContext.bounded(region=_infer_dom_region(link.neighborhood_text)),
     )
     candidate = apply_hard_filters(candidate, cached_url_filter_policy())
     if not candidate.accepted:
@@ -617,6 +623,7 @@ def _cold_start_priority(
         fuse_priority(
             candidate.score.rule_score,
             NEUTRAL_EXPECTED_REWARD,
+            confidence=0.0,
             scale=policy.ml_priority_scale,
         )
     ), True
@@ -636,11 +643,10 @@ def _link_row(row: dict[str, object]) -> dict[str, object]:
         "score": row["score"],
         "priority_score": row["priority_score"],
         "hard_accepted": row["hard_accepted"],
-        "uncertainty": row["uncertainty"],
-        "link_tag": link.link_tag,
-        "same_domain": features.same_domain,
+        "rule_gap_score": row["rule_gap_score"],
+        "dom_region": features.dom.region,
         "anchor_chars": len(link.anchor_text),
-        "neighborhood_chars": len(link.neighborhood_text),
+        "context_chars": len(features.surrounding_text or ""),
     }
 
 
@@ -649,22 +655,30 @@ def _link_ablations(profile: TopicProfile, rows: Sequence[dict[str, object]]) ->
     labels = [int(row["positive"]) for row in rows]
     current = [float(row["score"]) for row in rows]
     anchor = [40.0 if any_term_matches(row["link"].anchor_text, terms) else 0.0 for row in rows]
-    url = [20.0 if any_term_matches(row["features"].target_url_text, terms) else 0.0 for row in rows]
+    context = [25.0 if any_term_matches(row["features"].surrounding_text, terms) else 0.0 for row in rows]
+    dom = [_dom_only_score(row["features"].dom.region) for row in rows]
+    visible_text = [anchor_score + context_score for anchor_score, context_score in zip(anchor, context)]
     return {
         "current": {**classification_metrics(labels, current, threshold=60), "ranking": ranking_metrics(labels, current)},
         "anchor_only": {**classification_metrics(labels, anchor, threshold=40), "ranking": ranking_metrics(labels, anchor)},
-        "url_only": {**classification_metrics(labels, url, threshold=20), "ranking": ranking_metrics(labels, url)},
+        "context_only": {**classification_metrics(labels, context, threshold=25), "ranking": ranking_metrics(labels, context)},
+        "dom_only": {**classification_metrics(labels, dom, threshold=10), "ranking": ranking_metrics(labels, dom)},
+        "visible_text_only": {
+            **classification_metrics(labels, visible_text, threshold=40),
+            "ranking": ranking_metrics(labels, visible_text),
+        },
     }
 
 
 def _link_slices(rows: Sequence[dict[str, object]], topic: str) -> dict[str, object]:
     result: dict[str, object] = {}
     for name, predicate in (
-        ("same_domain", lambda row: bool(row["features"].same_domain)),
-        ("cross_domain", lambda row: not bool(row["features"].same_domain)),
         ("anchor_empty", lambda row: not bool(row["link"].anchor_text.strip())),
         ("anchor_nonempty", lambda row: bool(row["link"].anchor_text.strip())),
-        ("link_tag_offsite", lambda row: row["link"].link_tag == "offsite"),
+        ("context_empty", lambda row: not bool(row["features"].surrounding_text)),
+        ("context_nonempty", lambda row: bool(row["features"].surrounding_text)),
+        ("dom_content", lambda row: row["features"].dom.region in {"main", "article"}),
+        ("dom_boilerplate", lambda row: row["features"].dom.region in {"nav", "aside", "footer", "related"}),
     ):
         selected = [row for row in rows if predicate(row)]
         labels = [int(row["positive"]) for row in selected]
@@ -675,6 +689,20 @@ def _link_slices(rows: Sequence[dict[str, object]], topic: str) -> dict[str, obj
             "metrics": {**classification_metrics(labels, scores, threshold=60), "ranking": ranking_metrics(labels, scores)},
         }
     return result
+
+
+def _dom_only_score(region: str) -> float:
+    return 10.0 if region in {"main", "article"} else 0.0
+
+
+def _visible_fragment_text(fragment: str) -> str:
+    if not fragment:
+        return ""
+    document = parse_html(fragment)
+    for node in document.css("script,style,noscript,template"):
+        node.decompose()
+    root = document.root
+    return root.text(separator=" ", strip=True) if root is not None else ""
 
 
 def _link_failure_slices(rows: Sequence[dict[str, object]], topic: str) -> dict[str, object]:
@@ -720,26 +748,22 @@ def _term_rate(pages: Sequence[WebKBPage], term: str) -> float:
 
 
 def _choose_seeds(pages: dict[str, WebKBPage], adjacency: dict[str, list[WebKBLink]], count: int = 3) -> list[str]:
-    # Prefer shallow structural roots, then high-outdegree pages.  Gold page
-    # labels are deliberately not consulted here: seed selection must not leak
-    # the held-out target class into the replay policy.
-    candidates = [url for url in pages if urlparse(url).scheme in {"http", "https"}]
-    if not candidates:
-        candidates = list(pages)
+    # Prefer high-outdegree structural roots while preserving dataset order for
+    # ties. Gold labels and URL syntax are deliberately absent from selection.
+    indegree = {url: 0 for url in pages}
+    for links in adjacency.values():
+        for link in links:
+            if link.target_url in indegree:
+                indegree[link.target_url] += 1
     ranked = sorted(
-        candidates,
+        pages,
         key=lambda url: (
-            _url_depth(url),
+            indegree[url] > 0,
+            indegree[url],
             -len(adjacency.get(url, ())),
-            url,
         ),
     )
     return ranked[: max(1, min(count, len(ranked)))]
-
-
-def _url_depth(url: str) -> int:
-    path = urlparse(url).path.strip("/")
-    return len([part for part in path.split("/") if part])
 
 
 def _reachable(
@@ -884,8 +908,8 @@ def _admitted_source_links(
     floor: int = 20,
     quota: int = 2,
 ) -> list[WebKBLink]:
-    # The production pipeline de-duplicates target URLs before scoring, sorts
-    # accepted candidates by (-priority, URL), admits the >=60 band, then
+    # The production pipeline de-duplicates target URLs before scoring, keeps
+    # discovery order within equal-priority candidates, admits the >=60 band, then
     # shuffles [20,60) before drawing until two successful probabilistic
     # admissions have been consumed.  A per-source RNG makes that contract
     # deterministic without coupling the result to another replay policy.
@@ -896,7 +920,7 @@ def _admitted_source_links(
             for link in first_by_target.values()
             if hard_accepted.get((source, link.target_url), False)
         ),
-        key=lambda link: (-score_cache.get((source, link.target_url), 0.0), link.target_url),
+        key=lambda link: -score_cache.get((source, link.target_url), 0.0),
     )
     admitted: list[WebKBLink] = []
     banded: list[tuple[WebKBLink, float]] = []
@@ -1069,7 +1093,7 @@ def _find_improvements(tasks: dict[str, object]) -> list[dict[str, object]]:
                     "area": "term_mining",
                     "severity": "medium",
                     "evidence": {"heldout_occurrence_lift_precision_mean": term_precision},
-                    "action": "Increase cross-host diversity and review mined terms before profile approval; current vocabulary has weak held-out lift.",
+                    "action": "Increase document support and contrastive separation, then review mined terms before profile approval; current vocabulary has weak held-out lift.",
                 }
             )
     return improvements

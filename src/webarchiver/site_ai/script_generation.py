@@ -14,7 +14,7 @@ from webarchiver.ai.generated_policy import (
     validate_generated_transport,
 )
 from webarchiver.paths import DEFAULT_GENERATED_SCRIPTS_DIR
-from webarchiver.script_runtime.templates import write_script_template
+from webarchiver.script_runtime.templates import validate_script_template_logic, write_script_template
 from webarchiver.settings import get_settings
 
 
@@ -62,6 +62,7 @@ def _extra_logic_with_capability_policy(
     extra_logic: dict | None,
 ) -> dict:
     normalized = dict(extra_logic or {})
+    validate_script_template_logic(normalized)
     existing_policy = normalized.get("capability_policy")
     if existing_policy is not None:
         if not isinstance(existing_policy, dict) or existing_policy.get("status") != "allowed":

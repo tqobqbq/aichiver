@@ -18,6 +18,7 @@ def capture_with_playwright(
     proxy: str | None = None,
     user_agent: str | None = None,
     fallback_to_requests: bool = True,
+    ignore_capture_proxy: bool = False,
 ) -> CaptureResult:
     """Render ``url`` in headless Chromium.
 
@@ -33,7 +34,13 @@ def capture_with_playwright(
     except Exception as exc:
         if not fallback_to_requests:
             raise RuntimeError("Playwright is unavailable") from exc
-        result = fetch_url(url, proxy=proxy, user_agent=user_agent)
+        fetch_kwargs: dict[str, object] = {
+            "proxy": proxy,
+            "user_agent": user_agent,
+        }
+        if ignore_capture_proxy:
+            fetch_kwargs.update(trust_env=False, ignore_capture_proxy=True)
+        result = fetch_url(url, **fetch_kwargs)
         result.metadata.update(
             {
                 "requested_transport": "playwright",
@@ -53,7 +60,7 @@ def capture_with_playwright(
     route_discovered_urls: list[str] = []
     with sync_playwright() as playwright:
         launch_kwargs: dict[str, object] = {"headless": True}
-        proxy_url = proxy or current_capture_proxy()
+        proxy_url = None if ignore_capture_proxy else proxy or current_capture_proxy()
         if proxy_url:
             launch_kwargs["proxy"] = {"server": proxy_url}
         browser = playwright.chromium.launch(**launch_kwargs)

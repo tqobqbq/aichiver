@@ -119,7 +119,7 @@ def test_validation_rejects_unsafe_table_name(db) -> None:
 
 
 def test_validation_rejects_unknown_column_type(db) -> None:
-    with pytest.raises(CustomTableError):
+    with pytest.raises(CustomTableError, match="use one of:.*integer"):
         ensure_custom_table(db, script_id=1, name="t", columns={"a": "blob"})
 
 
@@ -131,6 +131,29 @@ def test_validation_rejects_reserved_id_column(db) -> None:
 def test_validation_requires_at_least_one_column(db) -> None:
     with pytest.raises(CustomTableError):
         ensure_custom_table(db, script_id=1, name="t", columns={})
+
+
+def test_validation_accepts_common_sql_type_aliases(db) -> None:
+    result = ensure_custom_table(
+        db,
+        script_id=1,
+        name="t",
+        columns={
+            "count": "INTEGER",
+            "enabled": "BOOLEAN",
+            "payload": "JSONB",
+        },
+    )
+    assert result["status"] == "skipped"
+    assert result["columns"] == ["count", "enabled", "payload"]
+    assert result["sql_preview"] == (
+        'CREATE TABLE IF NOT EXISTS "t" (id BIGSERIAL PRIMARY KEY, '
+        '"count" BIGINT, "enabled" BOOLEAN, "payload" JSONB)'
+    )
+    assert result["migration_id"] == preview_custom_table_ddl(
+        name="t",
+        columns={"count": "int", "enabled": "bool", "payload": "json"},
+    )["migration_id"]
 
 
 def test_authorize_trial_sandbox_allows_without_production_gate(db) -> None:

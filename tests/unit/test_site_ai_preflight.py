@@ -6,9 +6,27 @@ from types import SimpleNamespace
 from webarchiver.site_ai.mcp_meta import SiteAiMetaTools
 from webarchiver.site_ai.preflight import (
     _author_direct_schemas_ready,
+    _build_direct_schemas_ready,
     _write_direct_schemas_ready,
     build_site_ai_agent_preflight,
 )
+
+
+def test_preflight_rejects_a_widened_build_validation_schema() -> None:
+    definitions = {
+        item["name"]: item
+        for item in SiteAiMetaTools(
+            SimpleNamespace(phase="build")
+        ).mcp_tool_definitions()
+    }
+    assert _build_direct_schemas_ready(definitions) is True
+
+    widened = deepcopy(definitions)
+    widened["validate_draft"]["inputSchema"]["properties"]["draft_root"] = {
+        "type": "string"
+    }
+
+    assert _build_direct_schemas_ready(widened) is False
 
 
 def test_preflight_rejects_a_widened_write_direct_schema() -> None:
@@ -75,6 +93,8 @@ def test_site_ai_agent_preflight_ready(monkeypatch, tmp_path) -> None:
         "author_critical_path": True,
         "author_direct_schemas": True,
         "author_induction_blocked": True,
+        "build_critical_path": True,
+        "build_direct_schemas": True,
         "phase_scoped_direct_surface": True,
         "select_evidence_bootstrap": True,
         "write_critical_path": True,

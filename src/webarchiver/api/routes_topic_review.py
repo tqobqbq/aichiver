@@ -64,7 +64,10 @@ def mine_term_candidates(
 ) -> dict[str, object]:
     body = payload or {}
     limit = _required_int(body.get("limit", 50), field_name="limit")
-    return {"items": topic_review_service.mine_term_candidates(db, limit=limit)}
+    try:
+        return topic_review_service.mine_content_term_candidates(db, limit=limit)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
 
 
 @router.post("/term-candidates/{candidate_id}/decision")

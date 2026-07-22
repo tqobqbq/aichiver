@@ -158,6 +158,11 @@ def validate_codec_round_trip_samples(template: Template | Plan, samples: list[d
             raise SitePackageError(f"codec round-trip sample {index} for {label} failed status {status}")
         if observation["round_trip_equal"] is not True:
             raise SitePackageError(f"codec round-trip sample {index} for {label} did not reconstruct masked byte-exact")
+        if observation.get("failure_reason") == "unexplained_residual":
+            raise SitePackageError(
+                f"codec round-trip sample {index} for {label} contains unexplained residual; "
+                "declare the changing region as semantic data or an explicit ignored/volatile scope"
+            )
 
 
 def observe_codec_round_trip_samples(
@@ -213,6 +218,16 @@ def _observe_codec_round_trip_sample(
         observation = _round_trip_observation(
             index, url, result.status, equal, drift, hint, capture_id=capture_id
         )
+        if bool(result.quality.get("has_unexplained_residual", False)):
+            observation["quality"] = {
+                "residual_ratio": result.quality.get("residual_ratio", 0.0),
+                "has_unexplained_residual": True,
+                "unexplained_bytes": result.residual_breakdown.get(
+                    "unexplained_bytes", 0
+                ),
+            }
+            observation["passed"] = False
+            observation["failure_reason"] = "unexplained_residual"
         if not equal:
             observation["round_trip_difference"] = round_trip_difference(
                 rendered,

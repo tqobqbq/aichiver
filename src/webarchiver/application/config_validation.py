@@ -5,7 +5,7 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import urlparse
 
-from webarchiver.candidate_discovery.config import load_url_filter_policy
+from webarchiver.candidate_discovery.config import URL_FILTER_POLICY_FIELDS, load_url_filter_policy
 from webarchiver.scoring.topic_profile import load_topic_profile
 from webarchiver.settings import Settings, get_settings
 
@@ -15,14 +15,12 @@ _TOPIC_REQUIRED_LISTS = (
     "negative_terms",
     "approved_terms",
 )
-_TOPIC_SEED_URL_FIELDS = frozenset({"url", "source", "priority", "language", "site_type"})
+_TOPIC_SEED_URL_FIELDS = frozenset({"url", "source", "priority", "language"})
 _POLICY_REQUIRED_LISTS = (
     "allowed_schemes",
-    "asset_suffixes",
     "auth_path_tokens",
     "utility_path_tokens",
     "trap_path_tokens",
-    "search_query_keys",
     "tracking_query_keys",
     "session_query_keys",
 )
@@ -35,7 +33,6 @@ _POLICY_POSITIVE_INTS = (
     "admit_threshold",
     "page_admit_safety_limit",
     "max_pending_training_features",
-    "pending_training_per_domain",
     "pending_training_ttl_seconds",
 )
 _POLICY_NONNEGATIVE_INTS = (
@@ -43,8 +40,6 @@ _POLICY_NONNEGATIVE_INTS = (
     "probabilistic_admit_per_page",
     "asset_cost_penalty",
 )
-
-
 def validate_config(settings: Settings | None = None, *, url_filter_policy_path: str | Path | None = None) -> dict[str, object]:
     settings = settings or get_settings()
     topic_path = Path(settings.topic_profile_path)
@@ -122,7 +117,7 @@ def _validate_seed_urls(value: object) -> list[dict[str, str]]:
             errors.append({"scope": "topic_profile", "field": f"{field}.url", "message": "must be a non-empty string"})
         elif not _is_http_url(url):
             errors.append({"scope": "topic_profile", "field": f"{field}.url", "message": "must be an absolute http(s) URL"})
-        for key in ("source", "language", "site_type"):
+        for key in ("source", "language"):
             metadata = seed_url.get(key)
             if metadata is not None and (not isinstance(metadata, str) or not metadata.strip()):
                 errors.append({"scope": "topic_profile", "field": f"{field}.{key}", "message": "must be a non-empty string when present"})
@@ -134,6 +129,15 @@ def _validate_seed_urls(value: object) -> list[dict[str, str]]:
 
 def _validate_policy_payload(payload: dict[str, Any]) -> list[dict[str, str]]:
     errors: list[dict[str, str]] = []
+    unknown = sorted(set(payload) - URL_FILTER_POLICY_FIELDS)
+    if unknown:
+        errors.append(
+            {
+                "scope": "url_filter_policy",
+                "field": "$",
+                "message": "unknown fields: " + ", ".join(unknown),
+            }
+        )
     version = payload.get("version")
     if not isinstance(version, str) or not version.strip():
         errors.append({"scope": "url_filter_policy", "field": "version", "message": "must be a non-empty string"})

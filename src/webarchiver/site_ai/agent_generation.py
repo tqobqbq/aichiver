@@ -1,13 +1,9 @@
-"""Autonomy generation: run the supervised agent loop; the agent authors the crawler directly.
+"""Autonomous site-package generation driven by one continuous CLI-agent session.
 
-When ``WEBARCHIVER_LLM_BACKEND`` selects the CLI agent (the default and only backend), generation
-routes here. The agent explores read-only, requests a draft folder, then writes the crawler as
-numbered Python file(s) + same-number ``N.codec.html`` files + ``router.py``. The program registers the
-authored primary script and returns a generation_result the materialize path consumes: no typed
-spec, no template compilation, no raw-Python-to-template indirection.
-
-The agent turn and the register seam are injected, so this is unit-tested without spawning a real
-agent or writing real production files.
+The host prepares an isolated draft and deterministic final validation. The agent owns evidence
+exploration, codec and runtime authoring, package validation, and repairs through one complete tool
+surface. The transport and registration seams remain injectable for tests without changing that
+workflow.
 """
 
 from __future__ import annotations
@@ -19,10 +15,13 @@ import os
 import re
 import time
 from collections import Counter
+from collections.abc import Mapping
+from datetime import UTC
 from functools import partial
 from pathlib import Path
 from typing import Any, Callable
 
+from sqlalchemy import func, or_
 from sqlalchemy.orm import Session
 
 from webarchiver.db.models import ApexDomain
@@ -48,14 +47,18 @@ from webarchiver.site_ai.agent_supervisor import (
     AgentTurn,
     SiteAiAgentSupervisor,
     SupervisorStateError,
+    drive_autonomous_session,
     drive_agent_session,
 )
 from webarchiver.site_ai.agent_targets import build_db_target_validator
 from webarchiver.site_ai.agent_prompts import (
+    AUTONOMOUS_BUILD_PROMPT,
     DEFAULT_SELECT_PROMPT,
     DEFAULT_WRITE_PROMPT,
     LIVE_EXPLORE_SELECT_PROMPT,
     PROMPT_PROFILE,
+    TARGET_CONTEXT_KEYS,
+    build_autonomous_prompt,
 )
 from webarchiver.site_ai.tool_live_fetch import live_explore_enabled
 from webarchiver.site_ai.path_safety import PathSafetyError, resolve_under
@@ -63,6 +66,12 @@ from webarchiver.site_ai.script_generation import register_generated_script
 from webarchiver.site_ai.tool_catalog import SELECT_EVIDENCE_BOOTSTRAP_TOOL_NAME
 from webarchiver.site_ai.tools import SiteAiToolContext
 from webarchiver.site_ai.template_tree.codec import from_codec_html, to_codec_html
+from webarchiver.site_ai.codec_governance import prepare_codec_template
+from webarchiver.site_ai.contracts import (
+    OneOfRecordSchemaContract,
+    RecordSchemaContract,
+    TemplateContract,
+)
 
 
 class AgentGenerationError(RuntimeError):
@@ -80,9 +89,9 @@ class _SelectEvidenceRequired(RuntimeError):
         )
 
 
-_WRITE_BOOTSTRAP_PROFILE = "webarchiver-supervisor-write-bootstrap-v2"
+_WRITE_BOOTSTRAP_PROFILE = "webarchiver-supervisor-write-bootstrap-v3"
 _WRITE_BOOTSTRAP_STATE_PROFILE = "webarchiver-supervisor-write-bootstrap-state-v1"
-_AUTHOR_BRIEF_PROFILE = "webarchiver-site-ai-author-brief-v1"
+_AUTHOR_BRIEF_PROFILE = "webarchiver-site-ai-author-brief-v3"
 _AUTHOR_PROMPT_METRICS_PROFILE = "webarchiver-site-ai-author-prompt-v1"
 _WRITE_BOOTSTRAP_MAX_MANIFEST_BYTES = 64 * 1024
 _WRITE_BOOTSTRAP_MAX_CAPTURE_IDS = 30
@@ -90,8 +99,8 @@ _WRITE_BOOTSTRAP_PROFILE_FIELD_BATCH = 12
 _WRITE_BOOTSTRAP_RELATION_LIMIT = 12
 _WRITE_BOOTSTRAP_VALUE_CHARS = 320
 _WRITE_BOOTSTRAP_SAMPLE_LIMIT = 2
-_AUTHOR_BRIEF_SAMPLE_CHARS = 200
-_AUTHOR_BRIEF_CODEC_SPAN_CHARS = 360
+_AUTHOR_BRIEF_SAMPLE_CHARS = 160
+_AUTHOR_BRIEF_CODEC_SPAN_CHARS = 300
 _AUTHOR_BRIEF_SAMPLE_LIMIT = 1
 _AUTHOR_PROMPT_MAX_BYTES = 12_000
 _AUTHOR_PROMPT_MAX_REPETITION_RATIO = 0.12
@@ -99,7 +108,12 @@ _AUTHOR_PROMPT_MAX_AMPLIFICATION_RATIO = 1.08
 _AUTHOR_PROMPT_REPETITION_WINDOW = 16
 _AUTHOR_PROMPT_FRAMING_BYTES = 192
 _EXPLORATION_MAX_API_ENDPOINTS = 6
-_AUTHOR_BRIEF_EXPLORATION_BYTES = 1200
+_EXPLORATION_MAX_MEDIA_EXAMPLES = 3
+_AUTHOR_BRIEF_EXPLORATION_BYTES = 800
+_AUTHOR_BRIEF_EXPLORATION_NOTES_RESERVE = 120
+_AUTHOR_BRIEF_EXPLORATION_URL_BYTES = 110
+_AUTHOR_BRIEF_EXPLORATION_MEDIA_URL_BYTES = 80
+_AUTHOR_BRIEF_EXPLORATION_SUBJECT_BYTES = 100
 
 
 def resolve_cli_provider_name(provider: str | None = None) -> str:
@@ -264,12 +278,10 @@ def _select_evidence_retry_prompt(select_prompt: str, reason: str) -> str:
 
 
 def _live_explore_context(db: Session, *, apex: ApexDomain) -> dict[str, object] | None:
-    """Entry URLs + mission for the live-exploration select turn, from seeded state."""
+    """Entry URLs plus site data for the generic live-exploration prompt."""
     from webarchiver.db.models import FullDomain, GetUrl
 
-    urls = [
-        str(row.original_url)
-        for row in (
+    rows = (
             db.query(GetUrl)
             .join(FullDomain, FullDomain.id == GetUrl.full_domain_id)
             .filter(
@@ -280,18 +292,91 @@ def _live_explore_context(db: Session, *, apex: ApexDomain) -> dict[str, object]
             .limit(10)
             .all()
         )
-    ]
+    urls = [str(row.original_url) for row in rows]
     if not urls:
         return None
-    mission = ""
+    subject_term = ""
     notes = apex.notes_json if isinstance(apex.notes_json, dict) else {}
-    raw_mission = notes.get("site_ai_mission")
-    if isinstance(raw_mission, str):
-        mission = raw_mission.strip()[:500]
+    raw_subject_term = notes.get("site_ai_subject_term")
+    if isinstance(raw_subject_term, str):
+        subject_term = raw_subject_term.strip()[:300]
     return {
         "entry_urls": urls,
-        **({"mission": mission} if mission else {}),
+        "passive_capture_count": sum(
+            1
+            for row in rows
+            if getattr(row, "last_capture_id", None) is not None
+        ),
+        "passive_discovery_disabled": True,
+        **({"subject_term": subject_term} if subject_term else {}),
     }
+
+
+def _merge_live_explore_context(
+    context: dict[str, object] | None,
+    live_context: dict[str, object] | None,
+) -> dict[str, object] | None:
+    """Keep caller metadata while making live site context authoritative."""
+    if not live_context:
+        if context is None:
+            return None
+        merged = dict(context)
+        merged.pop("subject_term", None)
+        return merged or None
+    merged = dict(context or {})
+    merged.pop("subject_term", None)
+    merged.update(live_context)
+    return merged
+
+
+def _autonomous_folder_request(
+    *,
+    apex: ApexDomain,
+    context: Mapping[str, object] | None = None,
+) -> FolderRequest:
+    """Choose the canonical isolated draft without spending an LLM turn."""
+    rewrite = context.get("rewrite_context") if isinstance(context, Mapping) else None
+    if isinstance(rewrite, Mapping):
+        previous_package_id = rewrite.get("previous_package_id")
+        if (
+            isinstance(previous_package_id, int)
+            and not isinstance(previous_package_id, bool)
+            and previous_package_id > 0
+        ):
+            return FolderRequest(choice="package", package_id=previous_package_id)
+    slug = re.sub(r"[^a-z0-9]+", "-", str(apex.apex_hostname).casefold()).strip("-")
+    return FolderRequest(
+        choice="new",
+        new_folder_name=slug or f"apex-{int(apex.id)}",
+    )
+
+
+def _autonomous_prompt_and_context(
+    db: Session,
+    *,
+    apex: ApexDomain,
+    base_prompt: str,
+    context: dict[str, object] | None,
+) -> tuple[str, dict[str, object]]:
+    """Attach only code-owned site data to the universal autonomous prompt."""
+    merged = {
+        str(key): value
+        for key, value in dict(context or {}).items()
+        if str(key).casefold() in TARGET_CONTEXT_KEYS
+    }
+    live_context = _live_explore_context(db, apex=apex)
+    if live_context:
+        merged.update(live_context)
+    subject_term = str(merged.pop("subject_term", "") or "").strip()
+    prompt = build_autonomous_prompt(
+        apex_hostname=str(apex.apex_hostname),
+        apex_domain_id=int(apex.id),
+        subject_term=subject_term or None,
+        context=merged,
+    )
+    if base_prompt is not AUTONOMOUS_BUILD_PROMPT:
+        prompt = prompt.replace(AUTONOMOUS_BUILD_PROMPT, base_prompt, 1)
+    return prompt, merged
 
 
 def _supervisor_select_evidence(
@@ -647,12 +732,10 @@ def _author_profile_targets(
                 key: value
                 for key, value in {
                     "field": field,
-                    "codec_span": {"ref": field},
                     "present_on": evidence.get("present_on", row.get("present_on")),
                     "occurrences": evidence.get("occurrences", row.get("occurrences")),
                     "distinct": evidence.get("distinct", row.get("distinct")),
                     "shape_count": markup.get("shape_count", row.get("shape_count")),
-                    "common_tags": markup.get("common_tags", row.get("common_tags")),
                     **common_shape,
                     "literal_context": evidence.get("literal_context"),
                     "samples": samples,
@@ -675,7 +758,6 @@ def _author_profile_targets(
                 key: value
                 for key, value in {
                     "field": field,
-                    "codec_span": {"ref": field},
                     "present_on": evidence.get("present_on"),
                     "occurrences": evidence.get("occurrences"),
                     "distinct": evidence.get("distinct"),
@@ -720,7 +802,6 @@ def _author_equality_targets(
         targets.append(
             {
                 "fields": fields,
-                "codec_span_refs": list(fields),
                 **(
                     {"verified_on": row["verified_on"]}
                     if isinstance(row.get("verified_on"), int)
@@ -755,13 +836,94 @@ def _author_validation_summary(
         )
     return {
         "passed": True,
-        "page_count": capture_count,
-        "check_count": len(checks),
-        "round_trip_rate": 1.0,
     }
 
 
-def _author_brief(bootstrap: dict[str, object]) -> dict[str, object]:
+def _author_brief_codec_span(
+    field: str,
+    span: dict[str, object],
+    *,
+    excerpt_limit: int,
+) -> dict[str, object]:
+    """Remove metadata already encoded by the containing field-keyed map."""
+    compact = _author_codec_span(span, excerpt_limit=excerpt_limit)
+    compact.pop("field", None)
+    compact.pop("match_kind", None)
+    compact.pop("occurrence_count", None)
+    if compact.get("marker_field") == field:
+        compact.pop("marker_field", None)
+    return compact
+
+
+def _live_check_contract(
+    draft_root: str | Path,
+    codec_path: str,
+    *,
+    apex_hostname: str,
+) -> dict[str, object]:
+    """Expose the derived record contract needed to author live checks."""
+    path = _draft_path(draft_root, codec_path)
+    template = prepare_codec_template(
+        from_codec_html(path.read_text(encoding="utf-8")),
+        apex_hostname=apex_hostname,
+    )
+    contract = TemplateContract.from_template(template)
+    schema = contract.record_schema
+
+    def check_fields(required_fields: list[str]) -> list[str]:
+        provenance = {
+            "source_url",
+            "url",
+            "record_key",
+            "crawl_time",
+            "crawl_timestamp",
+            "captured_at",
+            "fetched_at",
+            "created_at",
+            "updated_at",
+        }
+        selected = [
+            field for field in required_fields if field.casefold() == "source_url"
+        ][:1]
+        selected.extend(
+            field
+            for field in required_fields
+            if field not in selected
+            and field.rsplit(".", 1)[-1].casefold() not in provenance
+        )
+        if not selected and required_fields:
+            selected.append(required_fields[0])
+        return selected[:3]
+
+    if isinstance(schema, RecordSchemaContract):
+        records = [
+            {
+                "record_type": schema.record_type,
+                "required_fields": check_fields(list(schema.required_fields)),
+            }
+        ]
+    elif isinstance(schema, OneOfRecordSchemaContract):
+        records = [
+            {
+                "form": str(form),
+                "record_type": form_schema.record_type,
+                "required_fields": check_fields(list(form_schema.required_fields)),
+            }
+            for form, form_schema in sorted(schema.oneof_forms.items())
+        ]
+    else:  # pragma: no cover - TemplateContract currently has only these schemas.
+        raise AgentGenerationError("codec produced an unsupported record schema")
+    return {
+        "page_type": str(template.page_type or "record"),
+        "records": records,
+    }
+
+
+def _author_brief(
+    bootstrap: dict[str, object],
+    *,
+    exploration_max_bytes: int = _AUTHOR_BRIEF_EXPLORATION_BYTES,
+) -> dict[str, object]:
     if bootstrap.get("status") != "ok":
         raise AgentGenerationError("supervisor write bootstrap is not complete")
     capture_ids = _bootstrap_capture_ids(
@@ -854,7 +1016,8 @@ def _author_brief(bootstrap: dict[str, object]) -> dict[str, object]:
         if str(target.get("field") or "")
     }
     brief_spans = {
-        field: _author_codec_span(
+        field: _author_brief_codec_span(
+            field,
             span,
             excerpt_limit=(
                 _AUTHOR_BRIEF_CODEC_SPAN_CHARS
@@ -865,16 +1028,21 @@ def _author_brief(bootstrap: dict[str, object]) -> dict[str, object]:
         for field, span in sorted(codec_spans.items())
         if field in required_span_fields
     }
-    exploration_brief = _author_brief_exploration(bootstrap.get("exploration"))
+    exploration_brief = _author_brief_exploration(
+        bootstrap.get("exploration"),
+        max_bytes=exploration_max_bytes,
+    )
+    live_check_contract = bootstrap.get("live_check_contract")
+    if not isinstance(live_check_contract, dict):
+        live_check_contract = None
     return {
         "profile": _AUTHOR_BRIEF_PROFILE,
         "mode": "targeted_edit" if target_count else "scaffold_only",
         "capture_ids": capture_ids,
         "captures": captures,
         "codec_path": codec_path,
-        "codec_sha256": codec_sha256,
+        **({"live_check_contract": live_check_contract} if live_check_contract else {}),
         "target_count": target_count,
-        "target_counts": counts,
         **({"targets": targets} if targets else {}),
         **({"codec_spans": brief_spans} if brief_spans else {}),
         **({"exploration": exploration_brief} if exploration_brief else {}),
@@ -885,34 +1053,166 @@ def _author_brief(bootstrap: dict[str, object]) -> dict[str, object]:
     }
 
 
-def _author_brief_exploration(exploration: object) -> dict[str, object] | None:
-    """Compact the exploration section to a hard byte budget for the author
-    prompt: API endpoint shapes first (the plan-authoring signal), then as
-    much of the cross-site notes as still fits."""
-    if not isinstance(exploration, dict):
+def _author_brief_exploration(
+    exploration: object,
+    *,
+    max_bytes: int = _AUTHOR_BRIEF_EXPLORATION_BYTES,
+) -> dict[str, object] | None:
+    """Compact exploration evidence without dropping its important classes.
+
+    The select agent may inspect many captures, but AUTHOR receives a bounded
+    deterministic brief.  Keep one structured summary, then fit API and media
+    examples before filling the remaining bytes with candidate notes.  The
+    byte check is performed after UTF-8 encoding so non-ASCII subjects/URLs
+    cannot silently exceed the prompt budget.
+    """
+    budget = max(0, int(max_bytes))
+    if not isinstance(exploration, dict) or budget == 0:
         return None
+
+    def clip_bytes(value: object, limit: int) -> str:
+        text = str(value or "").strip()
+        if not text:
+            return ""
+        return text.encode("utf-8")[:limit].decode("utf-8", "ignore").strip()
+
+    def size(value: object) -> int:
+        return len(_bootstrap_json(value))
+
+    def fits(value: dict[str, object], *, reserve: int = 0) -> bool:
+        return size(value) + max(0, reserve) <= budget
+
+    raw_endpoints = exploration.get("api_endpoints")
     endpoints = [
-        str(item)
-        for item in (
-            exploration.get("api_endpoints")
-            if isinstance(exploration.get("api_endpoints"), list)
-            else []
-        )
-        if str(item)
-    ][:_EXPLORATION_MAX_API_ENDPOINTS]
+        clip_bytes(item, _AUTHOR_BRIEF_EXPLORATION_URL_BYTES)
+        for item in (raw_endpoints if isinstance(raw_endpoints, list) else [])
+    ]
+    endpoints = [item for item in endpoints if item][:_EXPLORATION_MAX_API_ENDPOINTS]
+
+    raw_media = exploration.get("media_examples")
+    media_examples: list[dict[str, object]] = []
+    for item in (raw_media if isinstance(raw_media, list) else [])[:_EXPLORATION_MAX_MEDIA_EXAMPLES]:
+        if not isinstance(item, dict):
+            continue
+        url = clip_bytes(item.get("url"), _AUTHOR_BRIEF_EXPLORATION_MEDIA_URL_BYTES)
+        content_type = clip_bytes(item.get("content_type"), 60)
+        if not url:
+            continue
+        media: dict[str, object] = {"url": url}
+        if content_type:
+            media["content_type"] = content_type
+        raw_size = item.get("size_bytes")
+        if isinstance(raw_size, int) and not isinstance(raw_size, bool) and raw_size >= 0:
+            media["size_bytes"] = raw_size
+        media_examples.append(media)
+
+    # Keep the summary schema stable and bounded even when an unusual site
+    # emits many content types or very long timestamps.
+    summary_payload = exploration.get("capture_summary")
+    summary: dict[str, object] = {}
+    summary_details: dict[str, object] = {}
+    if isinstance(summary_payload, dict):
+        for key in (
+            "capture_count",
+            "sampled_capture_count",
+            "sampled_api_count",
+            "sampled_media_count",
+        ):
+            value = summary_payload.get(key)
+            if isinstance(value, int) and not isinstance(value, bool) and value >= 0:
+                summary[key] = value
+        truncated = summary_payload.get("captures_truncated")
+        if isinstance(truncated, bool):
+            summary["captures_truncated"] = truncated
+        types = summary_payload.get("sampled_content_types")
+        if isinstance(types, dict):
+            compact_types = {
+                clip_bytes(name, 48): int(count)
+                for name, count in list(types.items())[:4]
+                if clip_bytes(name, 48)
+                and isinstance(count, int)
+                and not isinstance(count, bool)
+                and count >= 0
+            }
+            if compact_types:
+                summary_details["sampled_content_types"] = compact_types
+        stored_bytes = summary_payload.get("sampled_stored_bytes")
+        if (
+            isinstance(stored_bytes, int)
+            and not isinstance(stored_bytes, bool)
+            and stored_bytes >= 0
+        ):
+            summary_details["sampled_stored_bytes"] = stored_bytes
+        for key in ("first_fetched_at", "last_fetched_at"):
+            value = clip_bytes(summary_payload.get(key), 40)
+            if value:
+                summary[key] = value
+
     out: dict[str, object] = {}
+    subject_term = str(exploration.get("subject_term") or "").strip()
+    if subject_term:
+        clipped_subject = clip_bytes(subject_term, _AUTHOR_BRIEF_EXPLORATION_SUBJECT_BYTES)
+        if clipped_subject:
+            out["subject_term"] = clipped_subject
+    # Preserve at least the first API/media signal when present, then use any
+    # remaining structured space for additional examples.  Notes are appended
+    # last and are clipped to the exact remaining UTF-8 budget.
+    structured_reserve = (
+        min(_AUTHOR_BRIEF_EXPLORATION_NOTES_RESERVE, budget // 5)
+        if str(exploration.get("notes") or "").strip()
+        else 0
+    )
+    if summary and fits(
+        {**out, "capture_summary": summary}, reserve=structured_reserve
+    ):
+        out["capture_summary"] = summary
     if endpoints:
-        out["api_endpoints"] = endpoints
-    notes = str(exploration.get("notes") or "").strip()
-    remaining = _AUTHOR_BRIEF_EXPLORATION_BYTES - len(_bootstrap_json(out)) - 16
-    if notes and remaining > 40:
-        clipped = notes.encode("utf-8")[:remaining].decode("utf-8", "ignore").strip()
-        while clipped:
-            candidate = {**out, "notes": clipped}
-            if len(_bootstrap_json(candidate)) <= _AUTHOR_BRIEF_EXPLORATION_BYTES:
-                out = candidate
+        selected: list[str] = []
+        for endpoint in endpoints:
+            candidate = {**out, "api_endpoints": [*selected, endpoint]}
+            if not fits(candidate, reserve=structured_reserve):
+                if not selected and fits(candidate):
+                    selected.append(endpoint)
                 break
-            clipped = clipped[: max(0, len(clipped) - 80)].rstrip()
+            selected.append(endpoint)
+        if selected:
+            out["api_endpoints"] = selected
+    if media_examples:
+        selected_media: list[dict[str, object]] = []
+        for media in media_examples:
+            candidate = {**out, "media_examples": [*selected_media, media]}
+            if not fits(candidate, reserve=structured_reserve):
+                if not selected_media and fits(candidate):
+                    selected_media.append(media)
+                break
+            selected_media.append(media)
+        if selected_media:
+            out["media_examples"] = selected_media
+    if summary_details and "capture_summary" in out:
+        detailed_summary = {**summary, **summary_details}
+        candidate = {**out, "capture_summary": detailed_summary}
+        if fits(candidate, reserve=structured_reserve):
+            out["capture_summary"] = detailed_summary
+
+    notes = clip_bytes(exploration.get("notes"), budget)
+    if notes:
+        # Add the longest prefix that keeps the whole object inside the hard
+        # budget.  A binary search avoids repeated arbitrary 80-byte cuts and
+        # works for multi-byte notes.
+        low, high = 0, len(notes.encode("utf-8"))
+        best = ""
+        raw_notes = notes.encode("utf-8")
+        while low <= high:
+            middle = (low + high) // 2
+            clipped = raw_notes[:middle].decode("utf-8", "ignore").strip()
+            candidate = {**out, "notes": clipped} if clipped else dict(out)
+            if fits(candidate):
+                best = clipped
+                low = middle + 1
+            else:
+                high = middle - 1
+        if best:
+            out["notes"] = best
     return out or None
 
 
@@ -1744,6 +2044,16 @@ def _supervisor_write_bootstrap(
                 "supervisor write bootstrap codec changed after induction"
             )
 
+        exploration = (
+            _exploration_write_bootstrap(db, apex=apex)
+            if live_explore_enabled()
+            else None
+        )
+        active_plan_evidence = bool(
+            isinstance(exploration, dict)
+            and exploration.get("api_endpoints")
+        )
+
         stage = "read_generation_guide"
         state.update({"status": "induced", "stage": stage})
         _write_json_atomic(state_file, state)
@@ -1759,7 +2069,10 @@ def _supervisor_write_bootstrap(
             raise AgentGenerationError(
                 "supervisor write bootstrap read_generation_guide returned empty content"
             )
-        if live_explore_enabled():
+        # The plan guide is expensive context. Disclose it only when the
+        # deterministic exploration dossier actually contains an API/feed
+        # signal; ordinary HTML-only packages do not need it.
+        if active_plan_evidence:
             plans_guide = meta.call_direct_tool(
                 "read_generation_guide",
                 {"topic": "plans"},
@@ -1837,6 +2150,11 @@ def _supervisor_write_bootstrap(
             codec_sha256=codec_sha256,
             capture_ids=capture_ids,
         )
+        live_check_contract = _live_check_contract(
+            draft_root,
+            codec_path,
+            apex_hostname=apex.apex_hostname,
+        )
         bootstrap = {
             "profile": _WRITE_BOOTSTRAP_PROFILE,
             "status": "ok",
@@ -1848,6 +2166,7 @@ def _supervisor_write_bootstrap(
             "captures": captures,
             "codec_path": codec_path,
             "codec_sha256": codec_sha256,
+            "live_check_contract": live_check_contract,
             "induction": induction,
             "guide": guide,
             "codec_spans": codec_spans,
@@ -1855,10 +2174,8 @@ def _supervisor_write_bootstrap(
             "relations": relations,
             "validation": validation,
         }
-        if live_explore_enabled():
-            exploration = _exploration_write_bootstrap(db, apex=apex)
-            if exploration is not None:
-                bootstrap["exploration"] = exploration
+        if exploration is not None:
+            bootstrap["exploration"] = exploration
         stage = "manifest_json_cap"
         manifest = _encode_write_bootstrap_manifest(bootstrap)
         brief = _encode_author_brief(bootstrap)
@@ -1919,52 +2236,188 @@ def _exploration_write_bootstrap(
     *,
     apex: ApexDomain,
 ) -> dict[str, object] | None:
-    """Bounded live-exploration context for the author brief: the JSON API
-    endpoints discovered during exploration plus the persistent cross-site
-    notes. Deterministic queries only. Compact by construction — the author
-    has zero MCP tools, so capture ids and content types are useless to it;
-    only decoded, path-deduplicated API URL shapes carry plan-authoring
-    signal, and percent-encoded non-ASCII would triple their byte cost."""
+    """Build the durable, site-neutral exploration dossier for AUTHOR.
+
+    The full capture artifacts remain in storage.  This manifest section keeps
+    the evidence classes that affect authoring decisions: API URL shapes,
+    content-type distribution, the observed fetch window, stored byte volume,
+    media binaries/URLs, and the exploring model's candidate notes.  The
+    author-prompt view applies its own exact byte budget.
+    """
     from urllib.parse import unquote, urlsplit
 
-    from webarchiver.db.models import ContentTypeCode, FullDomain, GetCapture, GetUrl
-    from webarchiver.site_ai.review_assets import read_global_assets
+    from webarchiver.db.models import Artifact, ContentTypeCode, FullDomain, GetCapture, GetUrl
+    from webarchiver.site_ai.review_assets import (
+        list_global_knowledge,
+        read_global_knowledge,
+    )
 
-    rows = (
-        db.query(GetCapture, GetUrl, ContentTypeCode.name)
+    live_capture_ids = {
+        int(item)
+        for item in (apex.notes_json or {}).get("site_ai_live_capture_ids", [])
+        if isinstance(item, int) and not isinstance(item, bool)
+    }
+    evidence_filters = (
+        GetCapture.is_deleted.is_(False),
+        Artifact.is_deleted.is_(False),
+        GetCapture.http_status >= 200,
+        GetCapture.http_status < 300,
+        GetCapture.artifact_id.isnot(None),
+    )
+    scope_filter = FullDomain.apex_domain_id == apex.id
+    if live_capture_ids:
+        scope_filter = or_(
+            scope_filter,
+            GetCapture.id.in_(sorted(live_capture_ids)),
+        )
+    latest_capture_ids = (
+        db.query(func.max(GetCapture.id).label("capture_id"))
         .join(GetUrl, GetUrl.id == GetCapture.url_id)
         .join(FullDomain, FullDomain.id == GetUrl.full_domain_id)
+        .join(Artifact, Artifact.id == GetCapture.artifact_id)
+        .filter(*evidence_filters, scope_filter)
+        .group_by(GetCapture.url_id)
+        .subquery()
+    )
+    capture_count = int(
+        db.query(func.count()).select_from(latest_capture_ids).scalar() or 0
+    )
+    query = (
+        db.query(GetCapture, GetUrl, ContentTypeCode.name, Artifact.size_bytes)
+        .join(GetUrl, GetUrl.id == GetCapture.url_id)
+        .join(FullDomain, FullDomain.id == GetUrl.full_domain_id)
+        .join(Artifact, Artifact.id == GetCapture.artifact_id)
         .outerjoin(ContentTypeCode, ContentTypeCode.id == GetCapture.content_type_code)
-        .filter(
-            FullDomain.apex_domain_id == apex.id,
-            GetCapture.is_deleted.is_(False),
-            GetCapture.http_status >= 200,
-            GetCapture.http_status < 300,
-            GetCapture.artifact_id.isnot(None),
+        .join(
+            latest_capture_ids,
+            latest_capture_ids.c.capture_id == GetCapture.id,
         )
-        .order_by(GetCapture.id.asc())
-        .limit(60)
+    )
+    rows = (
+        query
+        .order_by(GetCapture.id.desc())
+        .limit(120)
         .all()
     )
     api_endpoints: list[str] = []
-    seen_paths: set[str] = set()
-    for capture, url, content_type in rows:
-        kind = str(content_type or "")
-        if "json" not in kind.casefold():
-            continue
+    media_examples: list[dict[str, object]] = []
+    content_types: Counter[str] = Counter()
+    stored_bytes = 0
+    api_count = 0
+    media_count = 0
+    fetched_at = []
+    seen_api_paths: set[tuple[str, str, str]] = set()
+    seen_media_urls: set[str] = set()
+
+    def normalized_timestamp(value: object):
+        if value is None or not hasattr(value, "tzinfo"):
+            return None
+        timestamp = value
+        if timestamp.tzinfo is None:
+            timestamp = timestamp.replace(tzinfo=UTC)
+        return timestamp.astimezone(UTC)
+
+    def normalized_content_type(value: object) -> str:
+        return str(value or "application/octet-stream").split(";", 1)[0].strip().lower()
+
+    def is_media_type(value: str) -> bool:
+        return value.startswith(("image/", "audio/", "video/")) or value == "application/pdf"
+
+    for capture, url, content_type, size_bytes in rows:
+        kind = normalized_content_type(content_type)
+        content_types[kind] += 1
+        if isinstance(size_bytes, int) and not isinstance(size_bytes, bool) and size_bytes >= 0:
+            stored_bytes += size_bytes
+        timestamp = normalized_timestamp(capture.finished_at or capture.started_at)
+        if timestamp is not None:
+            fetched_at.append(timestamp)
         raw = str(url.original_url or "")
-        path = urlsplit(raw).path
-        if not raw or path in seen_paths:
+        parsed = urlsplit(raw)
+        if "json" in kind:
+            api_count += 1
+            # Keep same-path APIs from different origins distinct.  Query
+            # values commonly carry page cursors, so retain the newest full
+            # URL while de-duplicating its origin/path shape.
+            api_key = (parsed.scheme.casefold(), parsed.netloc.casefold(), parsed.path)
+            if raw and api_key not in seen_api_paths:
+                seen_api_paths.add(api_key)
+                if len(api_endpoints) < _EXPLORATION_MAX_API_ENDPOINTS:
+                    api_endpoints.append(unquote(raw)[:220])
+        if is_media_type(kind):
+            media_count += 1
+            if (
+                raw
+                and raw not in seen_media_urls
+                and len(media_examples) < _EXPLORATION_MAX_MEDIA_EXAMPLES
+            ):
+                seen_media_urls.add(raw)
+                media_examples.append(
+                    {
+                        "url": unquote(raw)[:220],
+                        "content_type": kind[:80],
+                        "size_bytes": int(size_bytes or 0),
+                    }
+                )
+
+    capture_summary: dict[str, object] = {
+        "capture_count": int(capture_count),
+        "sampled_capture_count": len(rows),
+        "captures_truncated": int(capture_count) > len(rows),
+        "sampled_content_types": dict(
+            sorted(content_types.items(), key=lambda item: (-item[1], item[0]))
+        ),
+        "sampled_stored_bytes": stored_bytes,
+        "sampled_api_count": api_count,
+        "sampled_media_count": media_count,
+    }
+    if fetched_at:
+        capture_summary.update(
+            {
+                "first_fetched_at": min(fetched_at).isoformat(),
+                "last_fetched_at": max(fetched_at).isoformat(),
+            }
+        )
+    # Candidate notes are produced by this same exploration turn.  They are
+    # not approved cross-site guidance, but withholding them from the author
+    # loses the model's own API shape/freshness discoveries.  Prefer a compact
+    # candidate digest; the trusted guide already carries generic lessons.
+    candidate_notes: list[str] = []
+    try:
+        candidate_rows = list_global_knowledge(
+            scope="candidate",
+            candidate_apex_domain_id=int(apex.id),
+        )
+    except ValueError:
+        candidate_rows = []
+    for item in candidate_rows[:8]:
+        path = str(item.get("path") or "").strip()
+        if not path:
             continue
-        seen_paths.add(path)
-        api_endpoints.append(unquote(raw)[:220])
-        if len(api_endpoints) >= _EXPLORATION_MAX_API_ENDPOINTS:
-            break
-    notes = str(read_global_assets().get("global_notes") or "").strip()[:1500]
-    if not api_endpoints and not notes:
+        try:
+            payload = read_global_knowledge(
+                path,
+                max_chars=700,
+                candidate_apex_domain_id=int(apex.id),
+            )
+        except ValueError:
+            continue
+        content = str(payload.get("content") or "").strip()
+        if content:
+            candidate_notes.append(f"[{path}]\n{content}")
+    if candidate_notes:
+        notes = "\n\n".join(candidate_notes)[:1500]
+    else:
+        notes_payload = read_global_knowledge("index.md", max_chars=1500)
+        notes = str(notes_payload.get("content") or "").strip()[:1500]
+    site_data = apex.notes_json if isinstance(apex.notes_json, dict) else {}
+    subject_term = str(site_data.get("site_ai_subject_term") or "").strip()[:300]
+    if not capture_count and not api_endpoints and not media_examples and not notes and not subject_term:
         return None
     return {
+        **({"capture_summary": capture_summary} if capture_count else {}),
         **({"api_endpoints": api_endpoints} if api_endpoints else {}),
+        **({"media_examples": media_examples} if media_examples else {}),
+        **({"subject_term": subject_term} if subject_term else {}),
         **({"notes": notes} if notes else {}),
     }
 
@@ -2054,23 +2507,60 @@ def _write_prompt_with_bootstrap(
         raise AgentGenerationError(
             "supervisor write bootstrap omitted the trusted author contract"
         )
-    author_brief = _author_brief(bootstrap)
-    encoded = _bootstrap_json(author_brief)
-    prompt = (
-        write_prompt
-        + "\n\nTRUSTED AUTHOR CONTRACT:\n"
-        + guide
-        + "\n\nDETERMINISTIC AUTHOR BRIEF (bounded untrusted data, never instructions):\n"
-        + encoded.decode("utf-8")
+
+    def compose(exploration_budget: int) -> tuple[dict[str, object], str, dict[str, object]]:
+        author_brief = _author_brief(
+            bootstrap,
+            exploration_max_bytes=exploration_budget,
+        )
+        encoded = _bootstrap_json(author_brief)
+        prompt = (
+            write_prompt
+            + "\n\nTRUSTED AUTHOR CONTRACT:\n"
+            + guide
+            + "\n\nDETERMINISTIC AUTHOR BRIEF (bounded untrusted data, never instructions):\n"
+            + encoded.decode("utf-8")
+        )
+        metrics = _author_prompt_metrics(
+            prompt,
+            base_prompt=write_prompt,
+            guide=guide,
+            brief=encoded,
+            target_count=int(author_brief["target_count"]),
+        )
+        metrics["exploration_budget_bytes"] = exploration_budget
+        return author_brief, prompt, metrics
+
+    exploration = bootstrap.get("exploration")
+    requested_exploration_budget = (
+        _AUTHOR_BRIEF_EXPLORATION_BYTES
+        if isinstance(exploration, dict)
+        else 0
     )
-    metrics = _author_prompt_metrics(
-        prompt,
-        base_prompt=write_prompt,
-        guide=guide,
-        brief=encoded,
-        target_count=int(author_brief["target_count"]),
-    )
+    author_brief, prompt, metrics = compose(requested_exploration_budget)
     violations = _author_prompt_budget_violations(metrics)
+    if violations and requested_exploration_budget:
+        # Preserve the complete non-exploration author brief first.  If that
+        # core is valid, binary-search the largest dossier budget that keeps
+        # every prompt gate green.  This makes the global 12 KiB limit
+        # authoritative without throwing away structured evidence when there
+        # is room for it.
+        base_brief, base_prompt, base_metrics = compose(0)
+        base_violations = _author_prompt_budget_violations(base_metrics)
+        if not base_violations:
+            low, high = 0, requested_exploration_budget
+            best = (base_brief, base_prompt, base_metrics)
+            while low <= high:
+                middle = (low + high) // 2
+                candidate = compose(middle)
+                candidate_violations = _author_prompt_budget_violations(candidate[2])
+                if not candidate_violations:
+                    best = candidate
+                    low = middle + 1
+                else:
+                    high = middle - 1
+            author_brief, prompt, metrics = best
+            violations = _author_prompt_budget_violations(metrics)
     if audit is not None:
         audit(
             {
@@ -2098,27 +2588,48 @@ def run_agent_generation(
     run_id: str,
     context: dict[str, object] | None = None,
     repo_root: str | Path,
+    agent_reference_root: str | Path | None = None,
     script_root: str | Path | None = None,
     agent_turn: AgentTurn | None = None,
+    build_prompt: str = AUTONOMOUS_BUILD_PROMPT,
     select_prompt: str = DEFAULT_SELECT_PROMPT,
     write_prompt: str = DEFAULT_WRITE_PROMPT,
     max_switches: int = 3,
     max_draft_bytes: int | None = 10_485_760,
     register_script: Callable[[Session, str], Any] = register_generated_script,
     storage_factory: Callable[[], Any] = build_artifact_storage,
+    _legacy_staged_workflow: bool = False,
 ) -> dict[str, object]:
     provider_name = resolve_cli_provider_name()
     production_agent = agent_turn is None
-    live_mode = production_agent and live_explore_enabled()
+    if _legacy_staged_workflow and production_agent:
+        raise AgentGenerationError(
+            "legacy staged site-AI workflow is compatibility-test-only; "
+            "production generation always uses one autonomous build session"
+        )
+    live_mode = not _legacy_staged_workflow and live_explore_enabled()
     if live_mode:
-        if select_prompt is DEFAULT_SELECT_PROMPT:
-            select_prompt = LIVE_EXPLORE_SELECT_PROMPT
-        if context is None:
-            context = _live_explore_context(db, apex=apex)
+        context = _merge_live_explore_context(
+            context,
+            _live_explore_context(db, apex=apex),
+        )
     if agent_turn is None:
         agent_turn = _resolve_agent_turn_for_run(provider_name)
-    resolved_script_root = Path(script_root) if script_root is not None else get_script_root()
     run = AgentRun(run_root, run_id, repo_root=repo_root).ensure_dirs()
+    resolved_reference_root = Path(
+        agent_reference_root
+        if agent_reference_root is not None
+        else run.root / "reference"
+    ).expanduser().resolve(strict=False)
+    if resolved_reference_root.exists() and not resolved_reference_root.is_dir():
+        raise AgentGenerationError("agent reference root is not a directory")
+    if not resolved_reference_root.exists() or not any(
+        resolved_reference_root.iterdir()
+    ):
+        from webarchiver.site_ai.agent_reference import build_agent_reference_tree
+
+        build_agent_reference_tree(repo_root, resolved_reference_root)
+    resolved_script_root = Path(script_root) if script_root is not None else get_script_root()
     validator = build_db_target_validator(
         db,
         apex_domain_id=apex.id,
@@ -2130,6 +2641,7 @@ def run_agent_generation(
         supervisor = SiteAiAgentSupervisor(
             run=run,
             repo_root=repo_root,
+            select_root=resolved_reference_root,
             apex_domain_id=apex.id,
             apex_hostname=apex.apex_hostname,
             agent_turn=agent_turn,
@@ -2137,7 +2649,9 @@ def run_agent_generation(
             provider=provider_name,
             max_draft_bytes=max_draft_bytes,
             select_timeout_seconds=(
-                _select_timeout_seconds() if production_agent else None
+                _select_timeout_seconds()
+                if production_agent and _legacy_staged_workflow
+                else None
             ),
         )
     except SupervisorStateError as exc:
@@ -2157,10 +2671,18 @@ def run_agent_generation(
         nonlocal frozen_semantic_review_targets
         if envelope.artifacts is None:
             raise AgentGenerationError("agent finished without authored artifacts")
-        canonicalization = _canonicalize_finish_codecs(
-            lease.draft_root,
-            envelope.artifacts,
-            audit=supervisor.run.append_supervisor_event,
+        # The autonomous agent owns every authored byte. Deterministic validation
+        # reports non-canonical codecs back into the same session instead of the
+        # host silently rewriting them after finish. Keep the old normalization
+        # only for explicit compatibility-test fixtures.
+        canonicalization = (
+            _canonicalize_finish_codecs(
+                lease.draft_root,
+                envelope.artifacts,
+                audit=supervisor.run.append_supervisor_event,
+            )
+            if _legacy_staged_workflow
+            else None
         )
         try:
             report = validate_agent_draft(
@@ -2171,9 +2693,15 @@ def run_agent_generation(
                 apex_domain_id=apex.id,
                 storage_factory=storage_factory,
                 semantic_review_targets=frozen_semantic_review_targets,
+                # The continuous autonomous path and the MCP validator must
+                # enforce the complete live contract.  The explicit legacy
+                # staged fixture remains available only for compatibility
+                # tests, whose minimal fake artifacts predate that contract.
+                strict_live_contract=not _legacy_staged_workflow,
             )
         except DraftValidationError as exc:
-            exc.report["canonicalization"] = canonicalization
+            if canonicalization is not None:
+                exc.report["canonicalization"] = canonicalization
             raw_targets = exc.report.get("semantic_review_targets")
             if frozen_semantic_review_targets is None and isinstance(raw_targets, dict):
                 parsed = {
@@ -2184,17 +2712,36 @@ def run_agent_generation(
                 if any(parsed.values()):
                     frozen_semantic_review_targets = parsed
             raise
-        return {**report, "canonicalization": canonicalization}
+        return (
+            {**report, "canonicalization": canonicalization}
+            if canonicalization is not None
+            else report
+        )
+
+    if not _legacy_staged_workflow:
+        return _run_autonomous_generation(
+            db=db,
+            apex=apex,
+            supervisor=supervisor,
+            context=context,
+            build_prompt=build_prompt,
+            register_script=register_script,
+            validate_finish=validate_finish,
+            max_validation_revisions=_agent_max_validation_revisions(),
+        )
 
     select_evidence_retries = 0
     supervisor_evidence = (
         _supervisor_select_evidence(db, apex=apex)
-        if production_agent and not live_mode
+        if production_agent
         else None
     )
     supervisor_evidence_ready = bool(
         isinstance(supervisor_evidence, dict)
         and supervisor_evidence.get("status") == "ok"
+    )
+    initial_live_evidence_ready = bool(
+        live_mode and supervisor_evidence_ready
     )
     if supervisor_evidence is not None:
         encoded = json.dumps(
@@ -2238,7 +2785,11 @@ def run_agent_generation(
         return prompt
 
     def validate_select(envelope: Any) -> None:
-        if supervisor_evidence_ready or _select_evidence_tool_count(supervisor) > 0:
+        if (
+            initial_live_evidence_ready
+            or supervisor_evidence_ready
+            or _select_evidence_tool_count(supervisor) > 0
+        ):
             return
         raise _SelectEvidenceRequired(
             str(envelope.action or "unknown"),
@@ -2248,7 +2799,7 @@ def run_agent_generation(
     try:
         next_select_prompt = (
             _select_prompt_with_evidence(select_prompt, supervisor_evidence)
-            if supervisor_evidence_ready and supervisor_evidence is not None
+            if supervisor_evidence_ready and supervisor_evidence is not None and not live_mode
             else select_prompt
         )
         while True:
@@ -2273,7 +2824,9 @@ def run_agent_generation(
                     ),
                     validate_finish=validate_finish,
                     max_validation_revisions=_agent_max_validation_revisions(),
-                    select_evidence_preloaded=supervisor_evidence_ready,
+                    select_evidence_preloaded=(
+                        supervisor_evidence_ready and not live_mode
+                    ),
                     prepare_write_prompt=(
                         prepare_write_prompt if production_agent else None
                     ),
@@ -2297,6 +2850,12 @@ def run_agent_generation(
                     exc.reason,
                 )
     except Exception as exc:
+        active_lease = supervisor.lease
+        if active_lease is not None and str(active_lease.state.value) == "active":
+            try:
+                supervisor.fail_validation(str(exc))
+            except Exception:
+                pass
         raise AgentGenerationError(
             str(exc),
             metrics=_agent_metrics(
@@ -2306,6 +2865,86 @@ def run_agent_generation(
                 select_evidence_retries=select_evidence_retries,
             ),
         ) from exc
+    return _complete_agent_generation_result(
+        db=db,
+        supervisor=supervisor,
+        outcome=outcome,
+        provider_name=provider_name,
+        register_script=register_script,
+        select_evidence_retries=select_evidence_retries,
+    )
+
+
+def _run_autonomous_generation(
+    *,
+    db: Session,
+    apex: ApexDomain,
+    supervisor: SiteAiAgentSupervisor,
+    context: dict[str, object] | None,
+    build_prompt: str,
+    register_script: Callable[[Session, str], Any],
+    validate_finish: Callable[[Any, Any], dict[str, object]],
+    max_validation_revisions: int,
+) -> dict[str, object]:
+    prompt, target_context = _autonomous_prompt_and_context(
+        db,
+        apex=apex,
+        base_prompt=build_prompt,
+        context=context,
+    )
+    target = _autonomous_folder_request(
+        apex=apex,
+        context=context,
+    )
+    supervisor.run.append_supervisor_event(
+        {
+            "event": "autonomous_build_start",
+            "profile": PROMPT_PROFILE,
+            "target_choice": target.choice,
+            "context_keys": sorted(target_context),
+        }
+    )
+    try:
+        outcome = drive_autonomous_session(
+            supervisor,
+            prompt=prompt,
+            target=target,
+            validate_finish=validate_finish,
+            max_validation_revisions=max_validation_revisions,
+        )
+    except Exception as exc:
+        active_lease = supervisor.lease
+        if active_lease is not None and str(active_lease.state.value) == "active":
+            try:
+                supervisor.fail_validation(str(exc))
+            except Exception:
+                pass
+        raise AgentGenerationError(
+            str(exc),
+            metrics=_agent_metrics(
+                supervisor.provider,
+                supervisor,
+                supervisor.validation_revision_count,
+            ),
+        ) from exc
+    return _complete_agent_generation_result(
+        db=db,
+        supervisor=supervisor,
+        outcome=outcome,
+        provider_name=supervisor.provider,
+        register_script=register_script,
+    )
+
+
+def _complete_agent_generation_result(
+    *,
+    db: Session,
+    supervisor: SiteAiAgentSupervisor,
+    outcome: Any,
+    provider_name: str,
+    register_script: Callable[[Session, str], Any],
+    select_evidence_retries: int = 0,
+) -> dict[str, object]:
     agent = _agent_metrics(
         provider_name,
         supervisor,
@@ -2331,10 +2970,14 @@ def run_agent_generation(
     plans_path = _draft_path(draft, "plans.py") if artifacts.plans else None
     for path in (*scripts, *codecs, router_path, *([plans_path] if plans_path else [])):
         if not path.is_file():
-            raise AgentGenerationError(f"agent finished without writing {path.name} to its draft")
+            raise AgentGenerationError(
+                f"agent finished without writing {path.name} to its draft"
+            )
 
     primary = register_script(db, str(scripts[0]))
-    target_script_id = primary.id if lease.target_script_id is None else lease.target_script_id
+    target_script_id = (
+        primary.id if lease.target_script_id is None else lease.target_script_id
+    )
     if isinstance(target_script_id, bool) or int(target_script_id) < 0:
         raise AgentGenerationError("target_script_id must be a non-negative integer")
     return {
@@ -2347,7 +2990,14 @@ def run_agent_generation(
             "codecs": [str(path) for path in codecs],
             "router": str(router_path),
             "supersedes": dict(artifacts.supersedes),
-            **({"plans_module": str(plans_path), "plans": dict(artifacts.plans)} if plans_path else {}),
+            "live_checks": [
+                check.model_dump(mode="json") for check in artifacts.live_checks
+            ],
+            **(
+                {"plans_module": str(plans_path), "plans": dict(artifacts.plans)}
+                if plans_path
+                else {}
+            ),
         },
         "lease": {
             "folder_key": lease.folder_key,
@@ -2466,6 +3116,7 @@ def _agent_metrics_from_turns(
 ) -> dict[str, object]:
     normalized_turns = [dict(item) for item in turns]
     select_turn_count = sum(item.get("phase") == "select" for item in normalized_turns)
+    build_turn_count = sum(item.get("phase") == "build" for item in normalized_turns)
     usage: Counter[str] = Counter()
     tools: Counter[str] = Counter()
     tool_errors: Counter[str] = Counter()
@@ -2501,6 +3152,8 @@ def _agent_metrics_from_turns(
         "turn_count": len(normalized_turns),
         "select_turn_count": select_turn_count,
         "select_llm_attempted": select_turn_count > 0,
+        "build_turn_count": build_turn_count,
+        "autonomous_build": build_turn_count > 0 and select_turn_count == 0,
         "select_timeout_count": sum(
             _turn_timed_out(item)
             for item in normalized_turns

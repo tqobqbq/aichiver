@@ -1,43 +1,71 @@
-"""Bounded live-fetch exploration for the site-AI SELECT phase.
+"""Live-fetch exploration and anonymous network routes for an autonomous build.
 
 When an apex has no stored evidence yet (live evaluation / bootstrap), the
-select-phase agent may fetch a small, rate-limited set of pages itself. Every
+build agent may fetch pages itself. Every
 fetch lands through the real capture channel — ``get_urls`` + ``artifacts`` +
 ``get_captures`` with real timestamps — so induction and all downstream
 deterministic gates keep operating on stored captures only. The tool is an
 evidence *producer*; it never bypasses the stored-evidence contract.
 
-Fail-closed boundaries:
+Network routes are intentionally opaque to the model. ``list_fetch_routes``
+exposes direct access, automatic pool selection, and stable anonymous endpoint
+handles without returning proxy URLs, hosts, ports, labels, or credentials.
+``fetch_live_url`` resolves the selected handle server-side and records the
+chosen ``proxy_endpoint_id`` on the capture.
 
-- disabled unless ``WEBARCHIVER_SITE_AI_LIVE_EXPLORE=1`` (set per evaluation);
-- same-apex URLs only (registrable-domain match against the tool context);
-- a durable fetch budget counted from the database (``get_captures`` rows for
-  the apex), so restarts and fresh sessions cannot re-arm it;
-- a minimum interval between live fetches (politeness floor).
-
-HTTP(S) proxy comes from the standard environment variables, which the
-benchmark harness sets for the whole evaluation.
+Exploration is disabled unless ``WEBARCHIVER_SITE_AI_LIVE_EXPLORE=1``. There is
+no default fetch-count or pacing limit; deployments may set the compatibility
+environment controls when they explicitly need one. Cross-origin HTTP(S) URLs
+are accepted so an agent can inspect public API and media origins discovered
+while understanding a site.
 """
 
 from __future__ import annotations
 
+import hashlib
+import hmac
 import os
+import secrets
 import threading
 import time
+from dataclasses import dataclass
 from datetime import UTC, datetime
 from typing import Any
 from urllib.parse import urlsplit
 
+from sqlalchemy import func
+
 LIVE_EXPLORE_ENV = "WEBARCHIVER_SITE_AI_LIVE_EXPLORE"
 LIVE_MAX_FETCHES_ENV = "WEBARCHIVER_SITE_AI_LIVE_MAX_FETCHES"
 LIVE_MIN_INTERVAL_ENV = "WEBARCHIVER_SITE_AI_LIVE_MIN_INTERVAL_SECONDS"
-DEFAULT_LIVE_MAX_FETCHES = 40
-DEFAULT_LIVE_MIN_INTERVAL_SECONDS = 2.0
+DEFAULT_LIVE_MAX_FETCHES: int | None = None
+DEFAULT_LIVE_MIN_INTERVAL_SECONDS = 0.0
+DIRECT_FETCH_ROUTE_ID = "direct"
+AUTO_POOL_FETCH_ROUTE_ID = "pool:auto"
+DEFAULT_FETCH_ROUTE_ID = AUTO_POOL_FETCH_ROUTE_ID
 _BODY_HEAD_CHARS = 1200
 _URL_CHARS = 500
+_ROUTE_ID_CHARS = 100
+_ROUTE_TOKEN_KEY = secrets.token_bytes(32)
+_TRANSPORT_ALIASES = {"playwright": "browser"}
+_VALID_TRANSPORTS = frozenset({"http", "browser"})
+# These statuses indicate that the selected route itself is the likely
+# failure surface. Other HTTP responses still prove that the request reached
+# the target and must not poison a shared proxy's health.
+_ROUTE_BLOCK_STATUSES = frozenset({403, 407, 429})
 
 _throttle_lock = threading.Lock()
 _last_fetch_monotonic: float | None = None
+
+
+@dataclass(slots=True)
+class _ResolvedFetchRoute:
+    route_id: str
+    proxy_url: str | None = None
+    proxy_endpoint_id: int | None = None
+    pool: Any | None = None
+    session_store: Any | None = None
+    session_state: Any | None = None
 
 
 def live_explore_enabled(env: dict[str, str] | None = None) -> bool:
@@ -45,14 +73,16 @@ def live_explore_enabled(env: dict[str, str] | None = None) -> bool:
     return str(source.get(LIVE_EXPLORE_ENV, "")).strip() == "1"
 
 
-def live_fetch_budget(env: dict[str, str] | None = None) -> int:
+def live_fetch_budget(env: dict[str, str] | None = None) -> int | None:
     source = os.environ if env is None else env
     raw = str(source.get(LIVE_MAX_FETCHES_ENV, "")).strip()
+    if not raw or raw.casefold() in {"0", "none", "unlimited", "infinite"}:
+        return None
     try:
-        value = int(raw) if raw else DEFAULT_LIVE_MAX_FETCHES
+        value = int(raw)
     except ValueError:
         return DEFAULT_LIVE_MAX_FETCHES
-    return value if value > 0 else DEFAULT_LIVE_MAX_FETCHES
+    return value if value > 0 else None
 
 
 def live_min_interval_seconds(env: dict[str, str] | None = None) -> float:
@@ -65,32 +95,45 @@ def live_min_interval_seconds(env: dict[str, str] | None = None) -> float:
     return value if value >= 0 else DEFAULT_LIVE_MIN_INTERVAL_SECONDS
 
 
-def _proxy_from_env() -> str | None:
-    for key in ("HTTPS_PROXY", "https_proxy", "HTTP_PROXY", "http_proxy"):
-        value = os.environ.get(key, "").strip()
-        if value:
-            return value
-    return None
-
-
 def _apex_capture_count(context: Any) -> int:
-    from webarchiver.db.models import FullDomain, GetCapture, GetUrl
+    from webarchiver.db.enums import TriggerType
+    from webarchiver.db.models import ApexDomain, FullDomain, GetCapture, GetUrl
 
-    # Budget counts every live-era row, including superseded (soft-deleted)
-    # ones, so re-fetching one URL cannot recycle budget.
-    return (
-        context.db.query(GetCapture)
-        .join(GetUrl, GetUrl.id == GetCapture.url_id)
-        .join(FullDomain, FullDomain.id == GetUrl.full_domain_id)
-        .filter(FullDomain.apex_domain_id == context.apex_domain_id)
-        .count()
+    apex = (
+        context.db.query(ApexDomain)
+        .filter(ApexDomain.id == int(context.apex_domain_id))
+        .one_or_none()
     )
+    tracked_ids = {
+        int(item)
+        for item in ((apex.notes_json or {}).get("site_ai_live_capture_ids", []) if apex else [])
+        if isinstance(item, int) and not isinstance(item, bool)
+    }
+    # Backfill compatibility for MANUAL live rows written before the durable
+    # per-generation ID list existed. Passive seed captures and another apex's
+    # exploration must not spend this generation's optional budget.
+    current_apex_ids = {
+        int(capture_id)
+        for (capture_id,) in (
+            context.db.query(GetCapture.id)
+            .join(GetUrl, GetUrl.id == GetCapture.url_id)
+            .join(FullDomain, FullDomain.id == GetUrl.full_domain_id)
+            .filter(
+                FullDomain.apex_domain_id == int(context.apex_domain_id),
+                GetCapture.script_id == 0,
+                GetCapture.trigger_type == TriggerType.MANUAL,
+            )
+            .all()
+        )
+    }
+    return len(tracked_ids | current_apex_ids)
 
 
 def _supersede_previous_live_captures(context: Any, url_id: int) -> int:
     """Exploration re-fetches refresh the URL's view instead of archiving
     versions: soft-delete this URL's earlier live captures (script_id=0) so
     induction and historical validation see exactly one DOM per URL."""
+    from webarchiver.db.enums import TriggerType
     from webarchiver.db.models import GetCapture
 
     superseded = 0
@@ -99,6 +142,7 @@ def _supersede_previous_live_captures(context: Any, url_id: int) -> int:
         .filter(
             GetCapture.url_id == url_id,
             GetCapture.script_id == 0,
+            GetCapture.trigger_type == TriggerType.MANUAL,
             GetCapture.is_deleted.is_(False),
         )
         .all()
@@ -107,13 +151,6 @@ def _supersede_previous_live_captures(context: Any, url_id: int) -> int:
         row.is_deleted = True
         superseded += 1
     return superseded
-
-
-def _same_apex(url: str, apex_hostname: str) -> bool:
-    from webarchiver.scheduler.domain_identity import extract_domain_parts
-
-    apex, _subdomain = extract_domain_parts(url)
-    return bool(apex) and apex == apex_hostname
 
 
 def _throttle(min_interval: float) -> None:
@@ -148,51 +185,289 @@ def _decoded_body_head(capture_result: Any) -> str:
     return (text or "")[:_BODY_HEAD_CHARS]
 
 
+def _opaque_route_id(proxy_endpoint_id: int, proxy_url: str) -> str:
+    material = f"webarchiver-site-ai-route-v1\0{proxy_endpoint_id}\0{proxy_url}".encode(
+        "utf-8", errors="surrogateescape"
+    )
+    digest = hmac.new(_ROUTE_TOKEN_KEY, material, hashlib.sha256).hexdigest()
+    return f"pool:{digest[:20]}"
+
+
+def _as_utc(value: datetime | None) -> datetime | None:
+    if value is None or value.tzinfo is not None:
+        return value
+    return value.replace(tzinfo=UTC)
+
+
+def _endpoint_availability(row: Any, *, pool_enabled: bool, now: datetime) -> tuple[bool, str]:
+    if not pool_enabled:
+        return False, "pool_disabled"
+    if bool(row.is_deleted):
+        return False, "deleted"
+    if not bool(row.enabled):
+        return False, "disabled"
+    if str(row.health or "").casefold() == "dead":
+        return False, "dead"
+    cooldown_until = _as_utc(row.cooldown_until)
+    if cooldown_until is not None and cooldown_until > now:
+        return False, "cooldown"
+    return True, "ready"
+
+
+def _proxy_rows(context: Any) -> list[Any]:
+    from webarchiver.db.models import ProxyEndpoint
+
+    return (
+        context.db.query(ProxyEndpoint)
+        .filter(ProxyEndpoint.is_deleted.is_(False))
+        .order_by(ProxyEndpoint.id.asc())
+        .all()
+    )
+
+
+def _successful_route_observations(context: Any) -> dict[int | None, int]:
+    """Count successful stored captures by anonymous network-route class."""
+    from webarchiver.db.models import FullDomain, GetCapture, GetUrl
+
+    rows = (
+        context.db.query(GetCapture.proxy_endpoint_id, func.count(GetCapture.id))
+        .join(GetUrl, GetUrl.id == GetCapture.url_id)
+        .join(FullDomain, FullDomain.id == GetUrl.full_domain_id)
+        .filter(
+            FullDomain.apex_domain_id == int(context.apex_domain_id),
+            GetCapture.is_deleted.is_(False),
+            GetCapture.http_status >= 200,
+            GetCapture.http_status < 300,
+        )
+        .group_by(GetCapture.proxy_endpoint_id)
+        .all()
+    )
+    return {
+        (int(endpoint_id) if endpoint_id is not None else None): int(count or 0)
+        for endpoint_id, count in rows
+    }
+
+
+def list_fetch_routes(context: Any, _arguments: dict[str, object] | None = None) -> dict[str, object]:
+    """List usable network routes without revealing proxy endpoint material."""
+    if not live_explore_enabled():
+        return {"status": "error", "error": "live_exploration_disabled"}
+
+    from webarchiver.settings import get_settings
+
+    settings = get_settings()
+    now = datetime.now(UTC)
+    rows = _proxy_rows(context)
+    observations = _successful_route_observations(context)
+    endpoint_routes: list[dict[str, object]] = []
+    available_count = 0
+    for row in rows:
+        available, availability = _endpoint_availability(
+            row,
+            pool_enabled=bool(settings.proxy_pool_enabled),
+            now=now,
+        )
+        if available:
+            available_count += 1
+        endpoint_routes.append(
+            {
+                "route_id": _opaque_route_id(int(row.id), str(row.proxy_url)),
+                "kind": "proxy_endpoint",
+                "available": available,
+                "availability": availability,
+                "health": str(row.health or "unknown")[:32],
+                "success_count": int(row.success_count or 0),
+                "failure_count": int(row.failure_count or 0),
+                "observed_apex_success_count": int(observations.get(int(row.id), 0)),
+            }
+        )
+
+    auto_available = bool(settings.proxy_pool_enabled) and available_count > 0
+    direct_successes = int(observations.get(None, 0))
+    pool_successes = sum(
+        count for endpoint_id, count in observations.items() if endpoint_id is not None
+    )
+    default_route_id = AUTO_POOL_FETCH_ROUTE_ID if auto_available else DIRECT_FETCH_ROUTE_ID
+    recommended_route_id = (
+        DIRECT_FETCH_ROUTE_ID
+        if direct_successes > pool_successes
+        else AUTO_POOL_FETCH_ROUTE_ID
+        if auto_available
+        else DIRECT_FETCH_ROUTE_ID
+    )
+    direct_route = {
+        "route_id": DIRECT_FETCH_ROUTE_ID,
+        "kind": "direct",
+        "available": True,
+        "availability": "unprobed" if direct_successes == 0 else "observed_success",
+        "observed_apex_success_count": direct_successes,
+    }
+    auto_route = {
+        "route_id": AUTO_POOL_FETCH_ROUTE_ID,
+        "kind": "proxy_pool_auto",
+        "available": auto_available,
+        "availability": (
+            "observed_success"
+            if auto_available and pool_successes > 0
+            else "ready"
+            if auto_available
+            else "pool_disabled"
+            if not settings.proxy_pool_enabled
+            else "no_available_endpoints"
+        ),
+        "available_endpoint_count": available_count,
+        "endpoint_count": len(rows),
+        "observed_apex_success_count": pool_successes,
+    }
+    primary = auto_route if recommended_route_id == AUTO_POOL_FETCH_ROUTE_ID else direct_route
+    secondary = direct_route if primary is auto_route else auto_route
+    routes: list[dict[str, object]] = [primary, secondary, *endpoint_routes]
+    return {
+        "status": "ok",
+        "default_route_id": default_route_id,
+        "recommended_route_id": recommended_route_id,
+        "probe_guidance": (
+            "Representative success can justify reusing a route for similar requests. "
+            "On connect, timeout, TLS, or blocking failure, retry through another available route."
+        ),
+        "routes": routes,
+    }
+
+
+def _resolve_fetch_route(context: Any, route_id: str) -> tuple[_ResolvedFetchRoute | None, dict[str, object] | None]:
+    normalized = route_id.strip() or DEFAULT_FETCH_ROUTE_ID
+    if normalized == DIRECT_FETCH_ROUTE_ID:
+        return _ResolvedFetchRoute(route_id=DIRECT_FETCH_ROUTE_ID), None
+
+    from webarchiver.capture.escalation.proxy_pool import ProxyPool
+    from webarchiver.capture.escalation.session import ApexSessionStore
+    from webarchiver.settings import get_settings
+
+    settings = get_settings()
+    if not settings.proxy_pool_enabled:
+        return None, {
+            "status": "error",
+            "error": "fetch_route_unavailable",
+            "route_id": normalized[:_ROUTE_ID_CHARS],
+            "reason": "pool_disabled",
+        }
+
+    pool = ProxyPool(context.db, settings)
+    store = ApexSessionStore(context.db)
+    state = store.load(int(context.apex_domain_id))
+    if normalized != AUTO_POOL_FETCH_ROUTE_ID:
+        matching = next(
+            (
+                row
+                for row in _proxy_rows(context)
+                if _opaque_route_id(int(row.id), str(row.proxy_url)) == normalized
+            ),
+            None,
+        )
+        if matching is None:
+            return None, {
+                "status": "error",
+                "error": "unknown_fetch_route",
+                "route_id": normalized[:_ROUTE_ID_CHARS],
+            }
+        available, reason = _endpoint_availability(
+            matching,
+            pool_enabled=True,
+            now=datetime.now(UTC),
+        )
+        if not available:
+            return None, {
+                "status": "error",
+                "error": "fetch_route_unavailable",
+                "route_id": normalized[:_ROUTE_ID_CHARS],
+                "reason": reason,
+            }
+        state.sticky_proxy_id = int(matching.id)
+
+    candidate = pool.select_for_apex(state)
+    if candidate is None or (
+        normalized != AUTO_POOL_FETCH_ROUTE_ID
+        and _opaque_route_id(candidate.id, candidate.proxy_url) != normalized
+    ):
+        return None, {
+            "status": "error",
+            "error": "fetch_route_unavailable",
+            "route_id": normalized[:_ROUTE_ID_CHARS],
+            "reason": "no_available_endpoints",
+        }
+    resolved_id = (
+        AUTO_POOL_FETCH_ROUTE_ID
+        if normalized == AUTO_POOL_FETCH_ROUTE_ID
+        else _opaque_route_id(candidate.id, candidate.proxy_url)
+    )
+    return (
+        _ResolvedFetchRoute(
+            route_id=resolved_id,
+            proxy_url=candidate.proxy_url,
+            proxy_endpoint_id=int(candidate.id),
+            pool=pool,
+            session_store=store,
+            session_state=state,
+        ),
+        None,
+    )
+
+
 def fetch_live_url(context: Any, arguments: dict[str, object]) -> dict[str, object]:
-    """Fetch one same-apex URL live and store it through the real capture channel."""
+    """Fetch one HTTP(S) URL through a selected anonymous network route."""
     if not live_explore_enabled():
         return {"status": "error", "error": "live_exploration_disabled"}
     url = str(arguments.get("url") or "").strip()
-    transport = str(arguments.get("transport") or "http").strip().lower()
-    if not url.startswith(("http://", "https://")):
+    requested_transport = str(arguments.get("transport") or "http").strip().lower()
+    transport = _TRANSPORT_ALIASES.get(requested_transport, requested_transport)
+    route_id = str(arguments.get("route_id") or DEFAULT_FETCH_ROUTE_ID).strip()
+    if urlsplit(url).scheme.casefold() not in {"http", "https"}:
         return {"status": "error", "error": "invalid_url", "url": url[:_URL_CHARS]}
-    if transport not in {"http", "browser"}:
-        return {"status": "error", "error": "invalid_transport", "transport": transport[:40]}
-    if not _same_apex(url, context.apex_hostname):
+    if transport not in _VALID_TRANSPORTS:
         return {
             "status": "error",
-            "error": "url_outside_apex",
-            "apex_hostname": context.apex_hostname,
-            "url": url[:_URL_CHARS],
+            "error": "invalid_transport",
+            "transport": requested_transport[:40],
         }
     budget = live_fetch_budget()
     used = _apex_capture_count(context)
-    if used >= budget:
+    if budget is not None and used >= budget:
         return {
             "status": "error",
             "error": "live_fetch_budget_exhausted",
             "budget": {"used": used, "limit": budget},
         }
 
-    proxy = _proxy_from_env()
+    route, route_error = _resolve_fetch_route(context, route_id)
+    if route_error is not None:
+        return route_error
+    assert route is not None
+
     _throttle(live_min_interval_seconds())
     started_at = datetime.now(UTC)
     try:
         if transport == "browser":
             from webarchiver.capture.playwright_capture import capture_with_playwright
 
-            capture_result = capture_with_playwright(
-                url,
-                proxy=proxy,
-                fallback_to_requests=False,
-            )
+            browser_kwargs: dict[str, object] = {
+                "proxy": route.proxy_url,
+                "fallback_to_requests": False,
+            }
+            if route.proxy_endpoint_id is None:
+                browser_kwargs["ignore_capture_proxy"] = True
+            capture_result = capture_with_playwright(url, **browser_kwargs)
         else:
             from webarchiver.capture.requests_capture import fetch_url
 
-            capture_result = fetch_url(url, proxy=proxy)
+            fetch_kwargs: dict[str, object] = {"proxy": route.proxy_url}
+            if route.proxy_endpoint_id is None:
+                fetch_kwargs.update(trust_env=False, ignore_capture_proxy=True)
+            capture_result = fetch_url(url, **fetch_kwargs)
     except Exception as exc:
         capture_result = None
-        fetch_error = f"{type(exc).__name__}: {str(exc)[:200]}"
+        # Exception messages may contain the resolved proxy URL. Keep route
+        # output credential-safe while preserving the actionable error kind.
+        fetch_error = type(exc).__name__
     else:
         fetch_error = None
     finished_at = datetime.now(UTC)
@@ -204,7 +479,6 @@ def fetch_live_url(context: Any, arguments: dict[str, object]) -> dict[str, obje
 
     try:
         url_row = get_or_create_url(context.db, url)
-        superseded = _supersede_previous_live_captures(context, int(url_row.id))
         artifact = None
         content_type = None
         http_status = None
@@ -226,10 +500,19 @@ def fetch_live_url(context: Any, arguments: dict[str, object]) -> dict[str, obje
             and 200 <= http_status < 300
             and artifact is not None
         )
+        # A failed refresh must not discard the last useful exploration
+        # capture. The next successful refresh supersedes all older MANUAL
+        # attempts for this URL, including intervening failures.
+        superseded = (
+            _supersede_previous_live_captures(context, int(url_row.id))
+            if succeeded
+            else 0
+        )
         capture = GetCapture(
             url_id=url_row.id,
             script_id=0,
             artifact_id=artifact.id if artifact is not None else None,
+            proxy_endpoint_id=route.proxy_endpoint_id,
             trigger_type=TriggerType.MANUAL,
             status=CaptureStatus.COMPLETED if succeeded else CaptureStatus.FAILED,
             http_status=http_status,
@@ -244,6 +527,33 @@ def fetch_live_url(context: Any, arguments: dict[str, object]) -> dict[str, obje
         )
         context.db.add(capture)
         context.db.flush()
+        from webarchiver.db.models import ApexDomain
+
+        apex_row = (
+            context.db.query(ApexDomain)
+            .filter(ApexDomain.id == int(context.apex_domain_id))
+            .one_or_none()
+        )
+        if apex_row is not None:
+            notes = dict(apex_row.notes_json or {})
+            capture_ids = [
+                int(item)
+                for item in notes.get("site_ai_live_capture_ids", [])
+                if isinstance(item, int) and not isinstance(item, bool)
+            ]
+            if int(capture.id) not in capture_ids:
+                capture_ids.append(int(capture.id))
+            notes["site_ai_live_capture_ids"] = capture_ids
+            apex_row.notes_json = notes
+        if route.proxy_endpoint_id is not None:
+            route_response_ok = _route_response_ok(capture_result, http_status)
+            reporter = (
+                route.pool.report_success
+                if route_response_ok
+                else route.pool.report_failure
+            )
+            reporter(route.proxy_endpoint_id, now=finished_at)
+            route.session_store.save(route.session_state)
         url_row.last_capture_id = capture.id
         url_row.last_http_status = http_status
         url_row.last_attempted_at = finished_at
@@ -263,6 +573,7 @@ def fetch_live_url(context: Any, arguments: dict[str, object]) -> dict[str, obje
         "capture_id": int(capture.id),
         "url_id": int(url_row.id),
         "transport": transport,
+        "route_id": route.route_id,
         "http_status": http_status,
         "content_type": (content_type or "")[:100] or None,
         "final_url": (final_url or "")[:_URL_CHARS] or None,
@@ -289,13 +600,28 @@ def fetch_live_url(context: Any, arguments: dict[str, object]) -> dict[str, obje
     return payload
 
 
+def _route_response_ok(capture_result: object, http_status: object) -> bool:
+    """Whether a response proves the route worked independently of capture quality."""
+
+    return (
+        capture_result is not None
+        and isinstance(http_status, int)
+        and not isinstance(http_status, bool)
+        and http_status not in _ROUTE_BLOCK_STATUSES
+    )
+
+
 __all__ = [
+    "AUTO_POOL_FETCH_ROUTE_ID",
+    "DEFAULT_FETCH_ROUTE_ID",
     "DEFAULT_LIVE_MAX_FETCHES",
     "DEFAULT_LIVE_MIN_INTERVAL_SECONDS",
+    "DIRECT_FETCH_ROUTE_ID",
     "LIVE_EXPLORE_ENV",
     "LIVE_MAX_FETCHES_ENV",
     "LIVE_MIN_INTERVAL_ENV",
     "fetch_live_url",
+    "list_fetch_routes",
     "live_explore_enabled",
     "live_fetch_budget",
     "live_min_interval_seconds",

@@ -13,7 +13,6 @@ from webarchiver.candidate_discovery.types import SparseFeatureVector
 @dataclass(slots=True)
 class PendingTrainingFeature:
     url_id: int
-    apex_domain_id: int | None
     created_at: datetime
     x: SparseFeatureVector
 
@@ -26,16 +25,14 @@ class PendingTrainingFeatureCache:
         self._rows: OrderedDict[int, PendingTrainingFeature] = OrderedDict()
         self._lock = RLock()
 
-    def put(self, url_id: int, *, apex_domain_id: int | None, x: Iterable[int]) -> None:
+    def put(self, url_id: int, *, x: Iterable[int]) -> None:
         now = datetime.now(UTC)
         with self._lock:
             self._evict_expired(now)
             self._rows.pop(url_id, None)
-            self._evict_domain_if_needed(apex_domain_id)
             self._evict_global_if_needed()
             self._rows[url_id] = PendingTrainingFeature(
                 url_id=url_id,
-                apex_domain_id=apex_domain_id,
                 created_at=now,
                 x=tuple(sorted({int(index) for index in x})),
             )
@@ -63,14 +60,6 @@ class PendingTrainingFeatureCache:
     def _evict_global_if_needed(self) -> None:
         while len(self._rows) >= self.policy.max_pending_training_features:
             self._rows.popitem(last=False)
-
-    def _evict_domain_if_needed(self, apex_domain_id: int | None) -> None:
-        if apex_domain_id is None:
-            return
-        domain_rows = [url_id for url_id, row in self._rows.items() if row.apex_domain_id == apex_domain_id]
-        overflow = len(domain_rows) - self.policy.pending_training_per_domain + 1
-        for url_id in domain_rows[:overflow]:
-            self._rows.pop(url_id, None)
 
 
 PENDING_TRAINING_FEATURES = PendingTrainingFeatureCache()

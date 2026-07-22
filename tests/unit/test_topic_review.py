@@ -1,21 +1,37 @@
 from __future__ import annotations
 
+from webarchiver.application import topic_review
 from webarchiver.application.topic_review import TopicReviewService
 from webarchiver.db.enums import TopicPageLabel, TopicTermStatus
 from webarchiver.db.models import GetUrl, TopicPageLabelRecord, TopicTermCandidate
 
 
-def test_mine_term_candidates_uses_labeled_pages() -> None:
-    url = _url(10, "https://example.com/maria-sama/yumi", path="/maria-sama/yumi", topic_score=80)
-    label = TopicPageLabelRecord(url_id=10, label=TopicPageLabel.STRONG)
-    db = _Db({(GetUrl, TopicPageLabelRecord): [(url, label)], (TopicTermCandidate,): []})
+def test_mine_content_term_candidates_delegates_to_content_miner(monkeypatch) -> None:
+    db = object()
+    observed: dict[str, object] = {}
 
-    result = TopicReviewService().mine_term_candidates(db, limit=5)
+    def fake_mine(session, *, parameters):
+        observed["session"] = session
+        observed["top_k"] = parameters.top_k
+        return {"profile": "content-term-mining-v3", "new_candidates": 1}
 
-    assert result
-    assert {item["term"] for item in result} >= {"/maria-sama/yumi"}
-    assert db.committed is True
-    assert all(item["status"] == TopicTermStatus.PENDING.value for item in result)
+    service = TopicReviewService()
+    monkeypatch.setattr(topic_review, "mine_topic_terms_from_content", fake_mine)
+    monkeypatch.setattr(
+        service,
+        "list_term_candidates",
+        lambda session, *, limit: [
+            {"id": 9, "term": "福沢祐巳", "status": TopicTermStatus.PENDING.value, "limit": limit}
+        ],
+    )
+
+    result = service.mine_content_term_candidates(db, limit=5)
+
+    assert observed == {"session": db, "top_k": 5}
+    assert result == {
+        "run": {"profile": "content-term-mining-v3", "new_candidates": 1},
+        "items": [{"id": 9, "term": "福沢祐巳", "status": "pending", "limit": 5}],
+    }
 
 
 def test_review_queue_serializes_reviewable_candidates() -> None:

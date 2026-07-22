@@ -1,10 +1,10 @@
 """End-to-end live-fixture pipeline smoke: scripted agent, real pixiv fetches.
 
-Drives run_agent_generation with WEBARCHIVER_SITE_AI_LIVE_EXPLORE=1 against a
-scripted agent_turn that (1) explores via the real MCP tool executor (live
-fetches through the 20171 proxy land real captures), then requests the apex
-folder; (2) authors N.py/router.py/plans.py around the supervisor-induced
-codec. The harness then evaluates staging and runs the live execution stage.
+Drives run_agent_generation with WEBARCHIVER_SITE_AI_LIVE_EXPLORE=1 against one
+scripted autonomous build turn. The turn explores through the real MCP tool
+executor (live fetches through the 20171 proxy land real captures), authors the
+codec/package/plan in the host-granted draft, and returns one build envelope.
+The harness then evaluates staging and runs the live execution stage.
 
 Run inside the repo:  python3 scripts/dev_live_smoke.py
 """
@@ -49,6 +49,7 @@ def main() -> int:
             "WEBARCHIVER_SITE_AI_LIVE_EXPLORE": "1",
             "WEBARCHIVER_SITE_AI_LIVE_MAX_FETCHES": "8",
             "WEBARCHIVER_SITE_AI_LIVE_MIN_INTERVAL_SECONDS": "1.5",
+            "WEBARCHIVER_PROXY_POOL_ENABLED": "true",
             "WEBARCHIVER_DEFAULT_PLAYWRIGHT_TIMEOUT_SECONDS": "90",
             "HTTP_PROXY": PROXY,
             "HTTPS_PROXY": PROXY,
@@ -61,10 +62,13 @@ def main() -> int:
     get_settings.cache_clear()
 
     from webarchiver.db.enums import ScriptStatus
-    from webarchiver.db.models import ApexDomain, CrawlerScript
+    from webarchiver.db.models import ApexDomain, CrawlerScript, GetCapture, GetUrl, ProxyEndpoint
     from webarchiver.db.session import Base, build_session_factory
     from webarchiver.storage.shared import get_or_create_url
-    from webarchiver.site_ai.agent_lease import ControlEnvelope, FinishArtifacts, FolderRequest
+    from webarchiver.site_ai.agent_lease import ControlEnvelope, FinishArtifacts
+    from webarchiver.site_ai.contracts import LiveCheck, TemplateContract
+    from webarchiver.site_ai.codec_governance import prepare_codec_template
+    from webarchiver.site_ai.template_tree.codec import from_codec_html
     from webarchiver.site_ai.agent_supervisor import AgentTurnResult
     from webarchiver.site_ai.mcp_meta import SiteAiMetaTools, dispatch_meta_tool
     from webarchiver.site_ai.tools import SiteAiToolContext
@@ -79,6 +83,14 @@ def main() -> int:
             script_path=str(REPO / "scripts/system/baseline_script_base.py"),
             status=ScriptStatus.ACTIVE,
             is_active=True,
+        )
+    )
+    db.add(
+        ProxyEndpoint(
+            proxy_url=PROXY,
+            label="smoke-route",
+            enabled=True,
+            health="unknown",
         )
     )
     db.flush()
@@ -105,49 +117,52 @@ def main() -> int:
         model=None,
     ) -> AgentTurnResult:
         turn_log.append(phase)
+        if phase != "build":
+            raise RuntimeError(f"autonomous smoke expected build, got {phase!r}")
         meta = SiteAiMetaTools(
             SiteAiToolContext(
                 db=db,
                 apex_domain_id=apex_id,
                 apex_hostname="pixiv.net",
-                phase="select",
+                phase="build",
                 storage=build_artifact_storage(),
             )
         )
-        if phase == "select":
-            tool_counts: dict[str, int] = {}
-            for url in ENTRIES:
-                result = dispatch_meta_tool(meta, "fetch_live_url", {"url": url, "transport": "http"})
-                print(f"  explore http {result.get('http_status')} capture={result.get('capture_id')} {url[:80]}")
-                tool_counts["fetch_live_url"] = tool_counts.get("fetch_live_url", 0) + 1
-                if result.get("status") != "ok":
-                    raise RuntimeError(f"live fetch failed: {result}")
-            notes = dispatch_meta_tool(
+        tool_counts: dict[str, int] = {"list_fetch_routes": 1}
+        routes = dispatch_meta_tool(meta, "list_fetch_routes", {})
+        if routes.get("status") != "ok":
+            raise RuntimeError(f"route listing failed: {routes}")
+        route_id = str(routes.get("default_route_id") or "direct")
+        for url in ENTRIES:
+            result = dispatch_meta_tool(
                 meta,
-                "update_notes",
-                {"content": "# Smoke notes\n- pixiv tag pages are Next.js; ajax JSON carries content."},
+                "fetch_live_url",
+                {"url": url, "transport": "http", "route_id": route_id},
             )
-            print(f"  notes -> {notes.get('status')} {notes.get('path')}")
-            tool_counts["update_notes"] = 1
-            envelope = ControlEnvelope(
-                phase="select",
-                action="request_folder",
-                reason="smoke: explored entries via live fetches; apex package supported",
-                folder=FolderRequest(choice="apex", apex_domain_id=apex_id),
-            )
-            return AgentTurnResult(
-                envelope=envelope,
-                session_id="smoke-select",
-                metrics={
-                    "phase": "select",
-                    "tool_call_count": sum(tool_counts.values()),
-                    "tool_name_counts": tool_counts,
-                    "usage": {"input_tokens": 0, "output_tokens": 0},
-                },
-            )
-        # author turn: induce the codec through the write-phase MCP surface
-        # (production runs get this from the supervisor bootstrap), then write
-        # N.py + router.py + plans.py next to it.
+            if result.get("status") != "ok" and route_id != "direct":
+                routes = dispatch_meta_tool(meta, "list_fetch_routes", {})
+                tool_counts["list_fetch_routes"] += 1
+                route_id = "direct"
+                result = dispatch_meta_tool(
+                    meta,
+                    "fetch_live_url",
+                    {"url": url, "transport": "http", "route_id": route_id},
+                )
+                tool_counts["fetch_live_url"] = tool_counts.get("fetch_live_url", 0) + 1
+            print(f"  explore http {result.get('http_status')} capture={result.get('capture_id')} {url[:80]}")
+            tool_counts["fetch_live_url"] = tool_counts.get("fetch_live_url", 0) + 1
+            if result.get("status") != "ok":
+                raise RuntimeError(f"live fetch failed: {result}")
+        notes = dispatch_meta_tool(
+            meta,
+            "update_notes",
+            {"content": "# Smoke notes\n- pixiv tag pages are Next.js; ajax JSON carries content."},
+        )
+        print(f"  notes -> {notes.get('status')} {notes.get('path')}")
+        tool_counts["update_notes"] = 1
+
+        # The host has already granted the isolated draft. Continue in this
+        # same autonomous build turn through codec induction and authoring.
         lease_root = None
         run_root = Path(os.environ["WEBARCHIVER_SITE_AI_RUN_ROOT"])
         for candidate in sorted(run_root.glob("*/drafts/*")):
@@ -160,15 +175,15 @@ def main() -> int:
                 db=db,
                 apex_domain_id=apex_id,
                 apex_hostname="pixiv.net",
-                phase="write",
+                phase="build",
                 storage=build_artifact_storage(),
                 package_path=str(lease_root),
             )
         )
-        evidence = dispatch_meta_tool(write_meta, "inspect_write_evidence", {})
-        if evidence.get("status") != "ok":
-            raise RuntimeError(f"write evidence not ready: {evidence}")
-        capture_ids = [int(item) for item in evidence["capture_ids"]]
+        evidence = dispatch_meta_tool(write_meta, "inspect_apex_evidence", {})
+        if evidence.get("status") != "ok" or not evidence.get("ready_for_induction"):
+            raise RuntimeError(f"build evidence not ready: {evidence}")
+        capture_ids = [int(item) for item in evidence["html_capture_ids"]]
         number = "0"
         if not (lease_root / f"{number}.codec.html").is_file():
             induced = dispatch_meta_tool(
@@ -202,6 +217,32 @@ def main() -> int:
             "render_capture = _SCRIPT.render_capture\n"
         )
         (lease_root / f"{number}.py").write_text(scaffold, encoding="utf-8")
+        # The codec compiler is authoritative for the generated record schema.
+        # Build the live check from that contract instead of assuming a site or
+        # crawler-specific record type/field set.
+        template = prepare_codec_template(
+            from_codec_html(
+                (lease_root / f"{number}.codec.html").read_text(encoding="utf-8")
+            ),
+            apex_hostname=apex.apex_hostname,
+        )
+        contract = TemplateContract.from_template(template)
+        schema = contract.record_schema
+        if hasattr(schema, "record_type"):
+            record_types = [str(schema.record_type)]
+            required_fields = [str(field) for field in schema.required_fields]
+            page_type = str(schema.record_type)
+        else:
+            forms = getattr(schema, "oneof_forms", {})
+            record_types = sorted(str(name) for name in forms)
+            required_sets = [set(str(field) for field in item.required_fields) for item in forms.values()]
+            common_required = set.intersection(*required_sets) if required_sets else set()
+            required_fields = sorted(common_required) or ["source_url"]
+            page_type = "record"
+        print(
+            f"generated contract record_types={record_types} "
+            f"required_fields={required_fields}"
+        )
         router = (
             "from urllib.parse import urlsplit\n"
             "def route_url(url):\n"
@@ -242,7 +283,7 @@ def main() -> int:
         )
         (lease_root / "plans.py").write_text(plans, encoding="utf-8")
         envelope = ControlEnvelope(
-            phase="write",
+            phase="build",
             action="finish",
             reason="smoke: authored scaffold crawler, router, and JSON-API plan",
             artifacts=FinishArtifacts(
@@ -251,15 +292,33 @@ def main() -> int:
                 router="router.py",
                 supersedes={},
                 plans={"plans.py:refresh_novels": 3600},
+                live_checks=[
+                    LiveCheck(
+                        url=ENTRIES[0],
+                        page_type=page_type,
+                        crawler=f"{number}.py",
+                        source_capture_ids=capture_ids,
+                        record_types=record_types,
+                        required_fields=required_fields,
+                        min_records=1,
+                        reason="representative generated-contract detail capture",
+                    )
+                ],
             ),
         )
         return AgentTurnResult(
             envelope=envelope,
-            session_id="smoke-write",
+            session_id="smoke-build",
             metrics={
-                "phase": "write",
-                "tool_call_count": 1,
-                "tool_name_counts": {"file_change": 1},
+                "phase": "build",
+                "tool_call_count": sum(tool_counts.values()) + 4,
+                "tool_name_counts": {
+                    **tool_counts,
+                    "inspect_apex_evidence": 1,
+                    "induce_page_codec": 1,
+                    "validate_codec": 1,
+                    "file_change": 1,
+                },
                 "usage": {"input_tokens": 0, "output_tokens": 0},
             },
         )
@@ -271,8 +330,6 @@ def main() -> int:
         return run_agent_generation(
             inner_db,
             agent_turn=scripted_agent_turn,
-            select_prompt="SMOKE-LIVE-SELECT",
-            write_prompt="SMOKE-LIVE-WRITE",
             **kwargs,
         )
 
@@ -300,9 +357,18 @@ def main() -> int:
     import benchmark_site_ai_codex as benchmark
 
     exec_args = argparse.Namespace(proxy=PROXY, live_execution_url=[])
-    visible_pages = [
-        benchmark.EvaluationPage(page_id=f"entry-{index}", url=url, html="")
-        for index, url in enumerate(ENTRIES, start=1)
+    entry_capture_ids = [
+        int(capture_id)
+        for (capture_id,) in (
+            db.query(GetCapture.id)
+            .join(GetUrl, GetUrl.id == GetCapture.url_id)
+            .filter(
+                GetUrl.original_url.in_(ENTRIES),
+                GetCapture.is_deleted.is_(False),
+            )
+            .order_by(GetCapture.id.asc())
+            .all()
+        )
     ]
     live_execution = benchmark.run_live_execution(
         db,
@@ -310,7 +376,7 @@ def main() -> int:
         apex_hostname="pixiv.net",
         service_result=service_result,
         args=exec_args,
-        visible=visible_pages,
+        bootstrap_capture_ids=entry_capture_ids,
     )
     print("live_execution:")
     print(
@@ -323,6 +389,7 @@ def main() -> int:
                     "execution_urls",
                     "captures",
                     "plan_runs",
+                    "live_check_coverage",
                     "crawl_plans",
                     "stored_record_count",
                     "records_have_timestamps",

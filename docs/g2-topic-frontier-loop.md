@@ -2,6 +2,11 @@
 
 最后更新：2026-07-12（GET/POST 分离 + 轮转扫描重构后校订）
 
+> **2026-07-20 相关性契约**：候选主题判断与在线学习只使用链接可见文本、
+> 可见上下文和有限 DOM 布局。URL/host/apex/path/query、same-domain、
+> `title`/`aria-label` 等不可见属性不进入规则分、FTRL 特征或 term mining；
+> 现行细节见 `docs/candidate-discovery-learning1.md`。
+
 ## 目的
 
 支柱 2 把 topic profile 的 seed URL 扩展成一个可持续的主题 frontier：脚本发现链接，评分器给链接打 topic score（发现时概率准入），frontier runner 按轮转扫描顺序选择下一条 URL 执行。执行反馈只走一条通道：页面级 topic 评分驱动 FTRL 在线模型。
@@ -41,7 +46,7 @@ G2 不维护任何持久执行控制表。执行事实整体收敛进 `get_urls`
 
 调度是轮转扫描（sweep，`application/sweep_frontier.py`）。选取只存在于当前进程的内存队列 + fast lane 里，按 id 升序游标（`id > scan_id`）从 `get_urls` 补批，轮次判据是 `last_attempted_at IS NULL OR last_attempted_at < sweep_started_at`——本轮没碰过的行才入队，topic_score 只在发现时准入过滤、不参与选取排序。互斥由进程内锁 + 单爬取进程契约承担，网络前不写任何东西。
 
-完成回写是纯事实攒批：成功清 `last_error_kind`、写 `last_success_at`；失败即完成——写 `last_attempted_at`（+error kind）并自增 `consecutive_failures`，本轮不重试，下轮自然再试。限速拒绝是例外：实际 routed script 的发送前 reserve 是权威判断，协调器不做全局 policy peek；拒绝项以 non-durable outcome 原子回到普通 FIFO 队尾，不写失败事实。同一 admission cycle 每个 URL 最多派发一次，所有异步 worker 完成归类后只有整圈全拒才等最早 retry。限速 policy 是一组 `(duration_seconds, capacity)` windows；document/未知意图 cost=10，明确 CSS/asset cost=1。拒绝只阻止下一次 ladder attempt；GET 的前一 tier 可能已经发出，回尾后可能重复首个 GET，POST 则不会进入第二次发送。缓冲按条数/时间上限用 executemany 批量刷库（postgres 上 `synchronous_commit=off`），且**与持久化的完成水位 cursor 在同一事务**中推进。cursor 存在单行 meta 表 `sweep_state`（cursor、sweep_started_at、round_number）：它是连续完成水位，仅当其之下所有已选取项都已刷库时才前进。并发是单进程线程池 + routed-script per-apex fixed-window reserve。FTRL 模型是单一内存副本 + 单个 `data/frontier-model.waft` 二进制文件。
+完成回写是纯事实攒批：成功清 `last_error_kind`、写 `last_success_at`；失败即完成——写 `last_attempted_at`（+error kind）并自增 `consecutive_failures`，本轮不重试，下轮自然再试。限速拒绝是例外：实际 routed script 的发送前 reserve 是权威判断，协调器不做全局 policy peek；拒绝项以 non-durable outcome 原子回到普通 FIFO 队尾，不写失败事实。同一 admission cycle 每个 URL 最多派发一次，所有异步 worker 完成归类后只有整圈全拒才等最早 retry。限速 policy 是一组 `(duration_seconds, capacity)` windows；document/未知意图 cost=10，明确 CSS/asset cost=1。拒绝只阻止下一次 ladder attempt；GET 的前一 tier 可能已经发出，回尾后可能重复首个 GET，POST 则不会进入第二次发送。缓冲按条数/时间上限用 executemany 批量刷库（postgres 上 `synchronous_commit=off`），且**与持久化的完成水位 cursor 在同一事务**中推进。cursor 存在单行 meta 表 `sweep_state`（cursor、sweep_started_at、round_number）：它是连续完成水位，仅当其之下所有已选取项都已刷库时才前进。并发是单进程线程池 + routed-script per-apex fixed-window reserve。FTRL 模型是单一内存副本 + 单个 `data/frontier-visible-dom-v1.waft` 二进制文件。
 
 这与 `docs/persistence-principles.md` 的原则一致：不新增持久队列表；`get_urls` 只记事实，调度协调整体在进程内存。
 

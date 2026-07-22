@@ -7,11 +7,16 @@ from uuid import uuid4
 
 from sqlalchemy.orm import Session
 
+from webarchiver.capture.base import is_html_content_type
 from webarchiver.db.models import Artifact, GetCapture, PostCapture, SiteAiPackage
 from webarchiver.replay.render_interpretation import _decode_with_charset_detection
 from webarchiver.site_ai.codec_loader import load_codec
+from webarchiver.site_ai.contracts import TemplateContract
 from webarchiver.site_ai.drift_hints import drift_hint
-from webarchiver.site_ai.runtime_assertions import SiteAiAssertionError
+from webarchiver.site_ai.runtime_assertions import (
+    SiteAiAssertionError,
+    project_record_view,
+)
 from webarchiver.site_ai.template_tree import assert_extract
 
 
@@ -64,10 +69,49 @@ def records_with_codec_extraction(
     payload: dict[str, object],
     url: str,
     script_id: int,
+    runtime_enrichment_fields: tuple[str, ...] | list[str] = (),
+    codec_owned_fields: tuple[str, ...] | list[str] = (),
+    contract: TemplateContract | None = None,
 ) -> list[dict[str, Any]]:
     extracted = codec_assert.get("extracted")
-    if not isinstance(extracted, dict) or not extracted:
-        return records
+    if not isinstance(extracted, dict):
+        extracted = {}
+    raw_extracted = extracted
+    can_project = contract is not None and callable(
+        getattr(contract, "resolve_record", None)
+    )
+    if can_project:
+        # Resolve root-oneof forms and discard mechanical codec paths before
+        # merging into the public record.  The codec assertion remains the
+        # source of truth for reconstruction; the contract is the source of
+        # truth for what is persisted.
+        projected = project_record_view(
+            {"source_url": url, **extracted},
+            contract,
+        )
+        extracted = {
+            key: value
+            for key, value in projected.items()
+            if key not in {"source_url", "artifact_refs", "crawl_time", "_codec_quality"}
+            and not key.startswith("_")
+        }
+    if not extracted and not codec_owned_fields:
+        return (
+            [project_record_view(record, contract) for record in records]
+            if can_project
+            else records
+        )
+    overlap = sorted(set(raw_extracted) & set(runtime_enrichment_fields))
+    if overlap:
+        raise SiteAiAssertionError(
+            "runtime enrichment collides with codec-owned fields",
+            failure_kind="record_assert_fail",
+            evidence={
+                "url": url,
+                "status": "runtime_enrichment_codec_collision",
+                "fields": overlap,
+            },
+        )
     if len(records) > 1:
         raise SiteAiAssertionError(
             "site AI codec extracted one record but script produced multiple record_view rows",
@@ -81,8 +125,14 @@ def records_with_codec_extraction(
         )
     out = records or [{"source_url": url}]
     artifact_id = artifact_id_from_ref(payload.get("artifact_id"))
-    for record in out:
+    for index, record in enumerate(out):
         record.setdefault("source_url", url)
+        # The script may return its first-pass codec record, but the platform's
+        # independently asserted extraction is authoritative. Remove every
+        # declared codec-owned field before applying verified values so a
+        # missing optional extraction cannot be filled by runtime code.
+        for field in codec_owned_fields:
+            record.pop(field, None)
         if artifact_id is not None:
             record.setdefault(
                 "artifact_refs",
@@ -97,6 +147,8 @@ def records_with_codec_extraction(
         for field, value in extracted.items():
             if value is not None and value != "":
                 record[field] = value
+        if can_project:
+            out[index] = project_record_view(record, contract)
     return out
 
 
@@ -119,16 +171,29 @@ def assert_codec_capture(
             assert_codec_structure(package, fallback_html, url=url, script_path=script_path)
         return None
     _capture, artifact_id, content_type = capture_artifact_ref(db, capture_kind=capture_kind, capture_id=capture_id)
-    html = _decoded_artifact_html(
-        db,
-        artifact_id=artifact_id,
-        content_type=content_type,
-        capture_kind=capture_kind,
-        capture_id=capture_id,
-        url=url,
-        package=package,
-        artifact_storage_factory=artifact_storage_factory,
-        required=True,
+    # Codec-backed crawlers may intentionally store a compact useful JSON
+    # artifact while retaining the raw response HTML in the execution payload.
+    # The codec asserts the raw page shape, never the derived useful artifact.
+    use_fallback_html = bool(
+        fallback_html
+        and fallback_html.strip()
+        and content_type
+        and not is_html_content_type(content_type)
+    )
+    html = (
+        fallback_html
+        if use_fallback_html
+        else _decoded_artifact_html(
+            db,
+            artifact_id=artifact_id,
+            content_type=content_type,
+            capture_kind=capture_kind,
+            capture_id=capture_id,
+            url=url,
+            package=package,
+            artifact_storage_factory=artifact_storage_factory,
+            required=True,
+        )
     )
     if html is None:
         if fallback_html and fallback_html.strip():
@@ -317,7 +382,7 @@ def assert_codec_result(
 def artifact_exists(db: Session, ref: object) -> bool:
     artifact_id = artifact_id_from_ref(ref)
     if artifact_id is None:
-        return True
+        return False
     return db.query(Artifact).filter(Artifact.id == artifact_id, Artifact.is_deleted.is_(False)).one_or_none() is not None
 
 
@@ -327,7 +392,9 @@ def artifact_id_from_ref(ref: object) -> int | None:
     if isinstance(ref, int) and ref > 0:
         return ref
     if isinstance(ref, dict):
-        return artifact_id_from_ref(ref.get("artifact_id"))
+        return artifact_id_from_ref(
+            ref.get("artifact_id", ref.get("response_artifact_id"))
+        )
     if isinstance(ref, str) and ref.startswith("artifact-pack://"):
         parts = ref.removeprefix("artifact-pack://").split("/", 1)
         try:

@@ -246,14 +246,20 @@ def test_topic_review_term_candidate_mine_endpoint_returns_mined_candidates(monk
     client = TestClient(app)
 
     monkeypatch.setattr(
-        "webarchiver.api.routes_topic_review.topic_review_service.mine_term_candidates",
-        lambda db, limit=50: [{"id": 9, "term": "福沢祐巳", "status": "pending", "limit": limit}],
+        "webarchiver.api.routes_topic_review.topic_review_service.mine_content_term_candidates",
+        lambda db, limit=50: {
+            "run": {"profile": "content-term-mining-v3", "new_candidates": 1},
+            "items": [{"id": 9, "term": "福沢祐巳", "status": "pending", "limit": limit}],
+        },
     )
 
     response = client.post("/api/topic-review/term-candidates/mine", json={"limit": 10})
 
     assert response.status_code == 200
-    assert response.json() == {"items": [{"id": 9, "term": "福沢祐巳", "status": "pending", "limit": 10}]}
+    assert response.json() == {
+        "run": {"profile": "content-term-mining-v3", "new_candidates": 1},
+        "items": [{"id": 9, "term": "福沢祐巳", "status": "pending", "limit": 10}],
+    }
 
 
 def test_topic_review_term_candidate_mine_rejects_invalid_limit() -> None:
@@ -321,5 +327,3 @@ def test_topic_review_training_examples_snapshot_rejects_invalid_limit() -> None
 
     assert response.status_code == 400
     assert response.json() == {"detail": "limit must be an integer"}
-
-

@@ -3,12 +3,35 @@ from __future__ import annotations
 
 SELECT_EVIDENCE_BOOTSTRAP_TOOL_NAME = "inspect_select_evidence"
 WRITE_EVIDENCE_BOOTSTRAP_TOOL_NAME = "inspect_write_evidence"
+BUILD_EVIDENCE_BOOTSTRAP_TOOL_NAME = "inspect_apex_evidence"
 WRITE_DIRECT_TOOL_NAMES = (
     "induce_page_codec",
     "read_generation_guide",
     "profile_codec_holes",
     "scan_codec_relations",
+    "canonicalize_codec",
+    "edit_codec_contract",
     "validate_codec",
+)
+BUILD_DIRECT_TOOL_NAMES = (
+    "list_fetch_routes",
+    "fetch_live_url",
+    "fetch_capture_summary",
+    "fetch_artifact_content",
+    "read_notes",
+    "list_knowledge",
+    "read_knowledge",
+    "update_notes",
+    "list_reference_files",
+    "read_reference_file",
+    "read_generation_guide",
+    "induce_page_codec",
+    "profile_codec_holes",
+    "scan_codec_relations",
+    "canonicalize_codec",
+    "edit_codec_contract",
+    "validate_codec",
+    "validate_draft",
 )
 AUTHOR_DIRECT_TOOL_NAMES: tuple[str, ...] = ()
 WRITE_DIRECT_PATH_TOOL_NAMES = (
@@ -16,29 +39,54 @@ WRITE_DIRECT_PATH_TOOL_NAMES = (
     *WRITE_DIRECT_TOOL_NAMES,
 )
 AUTHOR_DIRECT_PATH_TOOL_NAMES = AUTHOR_DIRECT_TOOL_NAMES
+BUILD_DIRECT_PATH_TOOL_NAMES = (
+    BUILD_EVIDENCE_BOOTSTRAP_TOOL_NAME,
+    *BUILD_DIRECT_TOOL_NAMES,
+)
+
+
+def autonomous_tool_prompt_hint() -> str:
+    """Return the compact, code-owned unified-exec tool map for autonomous builds."""
+
+    direct_names = ", ".join(BUILD_DIRECT_PATH_TOOL_NAMES)
+    return (
+        "Invoke the registered Codex custom tool `exec` with JavaScript; only inside that real call use "
+        "`tools.mcp__webarchiver__<name>({...})`. "
+        "Direct names: "
+        + direct_names
+        + ". Inside `exec`, edit with `tools.apply_patch` and inspect/test with `tools.exec_command`. Never put "
+        "`to=...`, tool JavaScript, patches, or commands in assistant text; wait for tool output to confirm execution. "
+        "Shell paths stay inside draft `.`; read production code only with the MCP reference tools. For a missing "
+        "named capability, call `tools.mcp__webarchiver__list_tools({})`, then "
+        "`tools.mcp__webarchiver__describe_tool`/`tools.mcp__webarchiver__call_tool`. The map covers "
+        "normal work; use tools in any evidence-driven order without scanning ALL_TOOLS or the runtime registry."
+    )
 
 
 def site_ai_tool_definitions() -> list[dict[str, object]]:
     return [
         _tool(
             "read_generation_guide",
-            "Read one short, versioned authoring rule set only when that topic is needed.",
+            "Read one short, versioned authoring rule set only when needed; omit topic for the index. "
+            "crawler aliases package, maximal_templates aliases codec, and validation aliases finish.",
             {
                 "topic": {
                     "type": "string",
                     "enum": [
-                        "mission",
+                        "index",
                         "evidence",
-                        "package",
+                        "knowledge",
                         "codec",
-                        "write",
-                        "supervisor_write",
+                        "package",
                         "plans",
                         "finish",
+                        "crawler",
+                        "maximal_templates",
+                        "validation",
                     ],
                 }
             },
-            required=["topic"],
+            required=[],
         ),
         _tool(
             "query_apex_urls",
@@ -51,7 +99,7 @@ def site_ai_tool_definitions() -> list[dict[str, object]]:
         _tool("count_apex_evidence", "Count URLs and successful captures for the current apex.", {}),
         _tool(
             "query_captures",
-            "List successful GET captures for the current apex without raw HTML.",
+            "List GET captures for the current apex with status, artifact presence, and capture timestamps, without raw HTML.",
             {
                 "limit": {"type": "integer", "minimum": 1, "maximum": 50},
                 "offset": {"type": "integer", "minimum": 0},
@@ -101,56 +149,198 @@ def site_ai_tool_definitions() -> list[dict[str, object]]:
         ),
         _tool(
             "fetch_artifact_content",
-            "Raw-content escape for codec authoring only after profile_codec_holes(fields:[one exact unresolved field]) "
-            "remains insufficient. Load one smallest relevant artifact once; never bulk-fetch or repeat captures.",
+            "Focused artifact escape when compact summaries leave an exact gap unresolved. Prefer json_path with a "
+            "schema path returned by fetch_capture_summary to project structured JSON/state values; dot fields and [] "
+            "array wildcards are supported, with match_offset pagination. Otherwise prefer query for a literal location "
+            "with bounded excerpts. Raw byte ranges remain fully reachable with offset, but use the smaller default page "
+            "and avoid sequential whole-document scans; disclosed raw ranges cannot overlap.",
             {
                 "artifact_id": {"type": "integer", "minimum": 1},
-                "max_bytes": {"type": "integer", "minimum": 1, "maximum": 1000000},
+                "offset": {"type": "integer", "minimum": 0, "default": 0},
+                "max_bytes": {"type": "integer", "minimum": 1, "maximum": 32000, "default": 8000},
                 "content_type": {"type": "string"},
+                "json_path": {
+                    "type": "string",
+                    "minLength": 1,
+                    "maxLength": 500,
+                    "description": "Structured path from a capture summary, for example props.items[].body; mutually exclusive with query.",
+                },
+                "query": {
+                    "type": "string",
+                    "minLength": 1,
+                    "maxLength": 200,
+                    "description": "Literal text to locate when structured projection is unavailable; mutually exclusive with json_path.",
+                },
+                "match_offset": {
+                    "type": "integer",
+                    "minimum": 0,
+                    "default": 0,
+                    "description": "Occurrence offset for paginating query matches.",
+                },
+                "max_matches": {
+                    "type": "integer",
+                    "minimum": 1,
+                    "maximum": 20,
+                    "default": 5,
+                },
+                "context_chars": {
+                    "type": "integer",
+                    "minimum": 20,
+                    "maximum": 1000,
+                    "default": 240,
+                },
+                "case_sensitive": {"type": "boolean", "default": False},
+                "max_value_chars": {
+                    "type": "integer",
+                    "minimum": 64,
+                    "maximum": 32000,
+                    "default": 4000,
+                    "description": "Per-match JSON projection size; increase only when the projected value itself needs more detail.",
+                },
             },
             required=["artifact_id"],
         ),
         _tool(
             "fetch_capture_summary",
-            "Return a compact decoded summary for one capture in the current apex.",
+            "Return a compact decoded summary for one capture, including capture timestamps, bounded document metadata, "
+            "links, public API candidates, media URLs, embedded JSON carriers, and identifier samples. Prefer this bounded view whenever "
+            "raw artifact bytes are unnecessary.",
             {"capture_id": {"type": "integer", "minimum": 1}},
             required=["capture_id"],
         ),
-        _tool("read_notes", "Read current local/global notes exposed to generation.", {}),
+        _tool(
+            "read_notes",
+            "Read current local assets and the approved knowledge index exposed to generation.",
+            {},
+        ),
+        _tool(
+            "list_knowledge",
+            "List compact metadata for knowledge topics without loading their contents. Approved topics are the "
+            "default cross-site guidance; candidate paths are private to the current apex. Explicitly choose "
+            "candidate or all only when reviewing this apex's proposals.",
+            {
+                "scope": {
+                    "type": "string",
+                    "enum": ["approved", "candidate", "all"],
+                    "default": "approved",
+                },
+                "limit": {
+                    "type": "integer",
+                    "minimum": 1,
+                    "maximum": 200,
+                    "default": 50,
+                },
+                "offset": {"type": "integer", "minimum": 0, "default": 0},
+            },
+        ),
+        _tool(
+            "read_knowledge",
+            "Read one markdown topic from the global knowledge directory with pagination. "
+            "Start from the approved index and load only relevant topics; candidate paths resolve only within "
+            "the current apex.",
+            {
+                "path": {"type": "string", "default": "index.md"},
+                "offset": {"type": "integer", "minimum": 0, "default": 0},
+                "max_chars": {
+                    "type": "integer",
+                    "minimum": 1,
+                    "maximum": 50000,
+                    "default": 12000,
+                },
+            },
+        ),
         _tool(
             "update_notes",
-            "Replace the persistent cross-site global notes with refined generation lessons. Read first via "
-            "read_notes, then write the complete improved text: keep it compact, general, and directly reusable "
-            "as prompt guidance for future site generations.",
+            "Replace one current-apex candidate knowledge topic. Read the approved index first, keep reusable "
+            "lessons compact, separate site-specific facts, and include evidence provenance; human review may "
+            "later promote generic lessons to approved cross-site guidance.",
             {
+                "path": {
+                    "type": "string",
+                    "default": "candidate/general.md",
+                    "description": "Virtual markdown path inside this apex's private candidate namespace; approved topics are read-only.",
+                },
                 "content": {
                     "type": "string",
-                    "maxLength": 4000,
-                    "description": "Full replacement text for global notes (compact markdown).",
+                    "description": "Full replacement markdown for this topic; no total storage cap.",
                 }
             },
             required=["content"],
         ),
         _tool(
-            "fetch_live_url",
-            "Live-explore one same-apex URL when stored evidence is absent or insufficient: fetches through the "
-            "shared proxy, stores a real capture row + artifact with fetch timestamps, and returns a bounded "
-            "summary with capture_id. transport 'http' is raw HTML (fast, no JS); use 'browser' only when the "
-            "rendered DOM differs and matters. Budgeted and rate-limited; every call spends budget, so plan "
-            "distinct representative URLs, never repeats.",
+            "list_reference_files",
+            "Return the compact role/symbol entrypoint map at the root without enumerating the tree. Choose one "
+            "relevant entrypoint, then use a narrow non-empty prefix and pagination for file metadata; absolute paths "
+            "and parent traversal are never accepted or returned.",
             {
-                "url": {"type": "string", "minLength": 10, "maxLength": 500},
+                "prefix": {"type": "string", "default": ""},
+                "limit": {
+                    "type": "integer",
+                    "minimum": 1,
+                    "maximum": 200,
+                    "default": 100,
+                },
+                "offset": {"type": "integer", "minimum": 0, "default": 0},
+            },
+        ),
+        _tool(
+            "read_reference_file",
+            "Read one UTF-8 allowlisted reference file by relative path with character pagination. "
+            "Load code only when guides and tool schemas leave a concrete interface question unresolved.",
+            {
+                "path": {"type": "string", "minLength": 1},
+                "offset": {"type": "integer", "minimum": 0, "default": 0},
+                "max_chars": {
+                    "type": "integer",
+                    "minimum": 1,
+                    "maximum": 50000,
+                    "default": 12000,
+                },
+            },
+            required=["path"],
+        ),
+        _tool(
+            "list_fetch_routes",
+            "EXPLORE. List direct access, automatic proxy-pool selection, and anonymous endpoint route IDs. "
+            "The result never includes proxy URLs, hosts, ports, labels, or credentials. Returned IDs are the valid "
+            "route_id values for fetch_live_url; recommended_route_id is useful for a representative probe, and another "
+            "route can be selected after connect/timeout/TLS/blocking failure. direct bypasses environment proxy settings.",
+            {},
+        ),
+        _tool(
+            "fetch_live_url",
+            "EXPLORE. Fetch one public HTTP(S) URL and store a real capture row + artifact with timestamps. "
+            "Cross-origin API and media URLs are allowed. route_id must be direct, pool:auto, or an opaque endpoint ID "
+            "returned by list_fetch_routes. direct explicitly bypasses environment proxy "
+            "settings; pool:auto selects a healthy configured endpoint. transport 'http' is the raw response (fast); "
+            "use 'browser' only when rendered DOM differs and matters; 'playwright' is an accepted alias whose result "
+            "is normalized to 'browser'. Representative success can support route reuse. "
+            "Fetches are not count-limited by default; avoid redundant requests and summarize useful evidence as you explore.",
+            {
+                "url": {"type": "string", "minLength": 1},
+                "route_id": {
+                    "type": "string",
+                    "minLength": 1,
+                    "maxLength": 100,
+                    "default": "pool:auto",
+                    "description": "direct, pool:auto, or an opaque route_id returned by list_fetch_routes.",
+                },
                 "transport": {
                     "type": "string",
-                    "enum": ["http", "browser"],
+                    "enum": ["http", "browser", "playwright"],
                     "default": "http",
+                    "description": (
+                        "http returns the raw response; browser renders the DOM. "
+                        "playwright is an input alias for browser; output transport is canonicalized to browser."
+                    ),
                 },
             },
             required=["url"],
         ),
         _tool(
             "induce_page_codec",
-            "Induce one unified apex codec.html. Compact output is bounded and includes codec identity plus form, "
+            "Induce one unified codec.html from at least two different capture IDs in one same-structure evidence group; "
+            "mixed route/DOM groups are rejected with group IDs and a recovery action. Compact output is bounded and includes codec identity plus form, "
             "structural, and hole summaries with review candidates and omission cursors; use focused profile tools "
             "for field values. Full output includes structural_decisions and the recursive region_digest. Pass "
             "output_path as the same-number N.codec.html "
@@ -194,11 +384,110 @@ def site_ai_tool_definitions() -> list[dict[str, object]]:
             required=["codec_html", "capture_id"],
         ),
         _tool(
+            "canonicalize_codec",
+            "Parse and atomically rewrite one existing draft-relative codec into the exact canonical text expected by "
+            "the fixed-point gate. This only normalizes codec syntax; run validate_codec afterwards for governance, "
+            "extraction, round-trip, and shared-markup checks.",
+            {
+                "codec_path": {
+                    "type": "string",
+                    "minLength": 12,
+                    "pattern": "\\.codec\\.html$",
+                    "description": "Existing codec path relative to the active draft root.",
+                }
+            },
+            required=["codec_path"],
+        ),
+        _tool(
+            "edit_codec_contract",
+            "Atomically apply structured contract and hole edits to an existing draft codec. "
+            "Use this for page_type/record_schema/runtime metadata, verified field renames, "
+            "explicitly irrelevant opaque/noextract/volatile fields, and exact equal derives; "
+            "it parses and revalidates the result before writing, so do not hand-edit the large "
+            "codec config block. Run validate_codec afterwards.",
+            {
+                "codec_path": {
+                    "type": "string",
+                    "minLength": 12,
+                    "pattern": "\\.codec\\.html$",
+                    "description": "Existing codec path relative to the active draft root.",
+                },
+                "page_type": {
+                    "type": "string",
+                    "minLength": 1,
+                    "description": "Semantic page type, not type-N.",
+                },
+                "url_patterns": {
+                    "type": "array",
+                    "items": {"type": "string", "minLength": 1},
+                    "uniqueItems": True,
+                },
+                "contract": {
+                    "type": "object",
+                    "additionalProperties": True,
+                    "description": (
+                        "Partial replacement for record_schema, record_identity, semantic_policy, "
+                        "record_asserts, runtime_enrichment, runtime_asserts, failure_policy, defaults, or volatiles."
+                    ),
+                },
+                "field_actions": {
+                    "type": "array",
+                    "maxItems": 64,
+                    "items": {
+                        "type": "object",
+                        "additionalProperties": False,
+                        "properties": {
+                            "action": {
+                                "type": "string",
+                                "enum": [
+                                    "rename",
+                                    "opaque",
+                                    "noextract",
+                                    "volatile",
+                                    "derive_identity",
+                                ],
+                            },
+                            "field": {"type": "string", "minLength": 1},
+                            "new_field": {"type": "string", "minLength": 1},
+                            "source_field": {"type": "string", "minLength": 1},
+                        },
+                        "required": ["action", "field"],
+                    },
+                },
+                "equal_relations": {
+                    "type": "array",
+                    "maxItems": 64,
+                    "items": {
+                        "type": "object",
+                        "additionalProperties": False,
+                        "properties": {
+                            "source_field": {"type": "string", "minLength": 1},
+                            "target_field": {"type": "string", "minLength": 1},
+                        },
+                        "required": ["source_field", "target_field"],
+                    },
+                },
+                "capture_ids": {
+                    "type": "array",
+                    "items": {"type": "integer", "minimum": 1},
+                    "minItems": 2,
+                    "maxItems": 30,
+                    "uniqueItems": True,
+                    "description": "Required when equal_relations is non-empty; every relation is verified on these captures.",
+                },
+            },
+        ),
+        _tool(
             "validate_codec",
             "Validate one authored codec against a batch of stored captures. Pass exactly one of codec_path "
             "(relative to the active draft) or codec_html. Compact output reports fixed point, governance, compile, "
-            "stored-address collision targets, per-capture assert/round-trip, field-key counts, drift hints, and one "
-            "aggregate field-key union plus quality totals. Full output retains per-page field keys and assertions.",
+            "stored-address collision targets, per-capture assert/round-trip, field-key counts, drift hints, and the "
+            "shared-markup maximality gate. live_contract.record_types/fields are exact flat declarations for live "
+            "checks; compact returns a bounded priority page (key, required, runtime, then optional fields). Follow "
+            "live_contract.next_offset with contract_offset to read every field without loss; contract_limit may only "
+            "reduce the strict 64-field maximum. Extraction paths are not valid declarations. A whole-page rich "
+            "variable fails shared_markup even when byte round-trip succeeds. Full output retains the complete contract, "
+            "per-page field keys, and assertions.",
             {
                 **_codec_source_properties(),
                 "capture_ids": {
@@ -209,6 +498,19 @@ def site_ai_tool_definitions() -> list[dict[str, object]]:
                     "uniqueItems": True,
                 },
                 "limit": {"type": "integer", "minimum": 1, "maximum": 30},
+                "contract_offset": {
+                    "type": "integer",
+                    "minimum": 0,
+                    "default": 0,
+                    "description": "Compact live_contract field offset; continue from live_contract.next_offset.",
+                },
+                "contract_limit": {
+                    "type": "integer",
+                    "minimum": 1,
+                    "maximum": 64,
+                    "default": 64,
+                    "description": "Compact live_contract field page size; values above 64 are never returned.",
+                },
                 "detail": {
                     "type": "string",
                     "enum": ["compact", "full"],
@@ -277,10 +579,31 @@ def site_ai_tool_definitions() -> list[dict[str, object]]:
             "scan_codec_relations",
             "Read-only cross-field relation candidates verified on every stored capture that matches an inline or draft-relative "
             "codec: exact equal pairs and selected derive relations (each with fields, fn, verified_on), plus "
-            "skipped-sample counts. Use it to decide derives / record_asserts annotations yourself; nothing is "
-            "auto-edited or applied.",
+            "skipped-sample counts. Compact output is paged across all candidates; continue from next_relation_offset "
+            "or pass fields for a focused scan. Use it to decide derives / record_asserts annotations yourself; "
+            "nothing is auto-edited or applied.",
             {
                 **_codec_source_properties(),
+                "fields": {
+                    "type": "array",
+                    "items": {"type": "string"},
+                    "minItems": 1,
+                    "maxItems": 12,
+                    "uniqueItems": True,
+                    "description": "Optional exact field paths; return only relations touching one of them.",
+                },
+                "relation_offset": {
+                    "type": "integer",
+                    "minimum": 0,
+                    "maximum": 1000000,
+                    "default": 0,
+                },
+                "relation_limit": {
+                    "type": "integer",
+                    "minimum": 1,
+                    "maximum": 40,
+                    "default": 12,
+                },
                 "capture_ids": {
                     "type": "array",
                     "items": {"type": "integer", "minimum": 1},
@@ -296,6 +619,13 @@ def site_ai_tool_definitions() -> list[dict[str, object]]:
                 },
             },
         ),
+        _tool(
+            "validate_draft",
+            "Run the same fail-closed package validation used by final handoff against the active draft. "
+            "Pass the exact artifacts object intended for finish; fix every reported issue and rerun until status=ok.",
+            {"artifacts": _finish_artifacts_schema()},
+            required=["artifacts"],
+        ),
     ]
 
 
@@ -306,6 +636,110 @@ def _codec_source_properties() -> dict[str, object]:
             "description": "Path relative to the active draft root.",
         },
         "codec_html": {"type": "string", "description": "Inline codec.html content."},
+    }
+
+
+def _finish_artifacts_schema() -> dict[str, object]:
+    string_list = {
+        "type": "array",
+        "items": {"type": "string", "minLength": 1},
+        "minItems": 1,
+        "uniqueItems": True,
+    }
+    live_check = {
+        "type": "object",
+        "additionalProperties": False,
+        "properties": {
+            "url": {"type": "string", "minLength": 1},
+            "page_type": {"type": "string", "minLength": 1},
+            "page_role": {
+                "type": "string",
+                "enum": ["listing", "detail", "other"],
+                "description": "Semantic route role. Use detail for a reader-facing entity/item page, listing for discovery/index pages, otherwise other.",
+            },
+            "crawler": {"type": "string", "minLength": 1},
+            "source_capture_ids": {
+                "type": "array",
+                "items": {"type": "integer", "minimum": 1},
+                "minItems": 1,
+                "uniqueItems": True,
+            },
+            "record_types": string_list,
+            "required_fields": string_list,
+            "primary_content_fields": {
+                "type": "array",
+                "items": {"type": "string", "minLength": 1},
+                "uniqueItems": True,
+                "default": [],
+                "description": "Exact codec record fields containing the reader-facing body, structured content, or core media. Required for detail; exclude title/summary/document metadata.",
+            },
+            "min_records": {"type": "integer", "minimum": 1, "default": 1},
+            "expect_media": {"type": "boolean", "default": False},
+            "media_fields": {
+                "type": "array",
+                "items": {"type": "string", "minLength": 1},
+                "uniqueItems": True,
+                "default": [],
+            },
+            "reason": {"type": "string", "default": ""},
+        },
+        "required": [
+            "url",
+            "page_type",
+            "page_role",
+            "crawler",
+            "source_capture_ids",
+            "record_types",
+            "required_fields",
+        ],
+    }
+    plan_declaration = {
+        "anyOf": [
+            {"type": "null"},
+            {"type": "integer", "minimum": 1},
+            {
+                "type": "object",
+                "additionalProperties": False,
+                "properties": {
+                    "interval_seconds": {
+                        "anyOf": [
+                            {"type": "null"},
+                            {"type": "integer", "minimum": 1},
+                        ]
+                    },
+                    "max_run_seconds": {"type": "number", "exclusiveMinimum": 0},
+                    "no_progress_seconds": {
+                        "type": "number",
+                        "exclusiveMinimum": 0,
+                    },
+                },
+            },
+        ]
+    }
+    return {
+        "type": "object",
+        "additionalProperties": False,
+        "properties": {
+            "scripts": string_list,
+            "codecs": string_list,
+            "router": {"type": "string", "minLength": 1},
+            "supersedes": {
+                "type": "object",
+                "additionalProperties": {"type": "integer", "minimum": 0},
+                "default": {},
+            },
+            "plans": {
+                "type": "object",
+                "additionalProperties": plan_declaration,
+                "default": {},
+            },
+            "live_checks": {
+                "type": "array",
+                "items": live_check,
+                "minItems": 1,
+            },
+        },
+        "required": ["scripts", "codecs", "router", "live_checks"],
     }
 
 

@@ -1,5 +1,12 @@
 # 主线二：链接主题相关性、页型预测与在线学习设计
 
+> **2026-07-20 整体取代**：本文是早期设计草案，其中的 URL token、
+> path/query、host/site 模板记忆、page-role/site-type 多头以及
+> `title`/`aria-label` 等通道不再采用。当前实现只以链接可见文本、可见
+> 上下文和有限 DOM 布局判断相关性，term mining 只对正文做无 host 对比
+> 统计；现行设计见 `docs/2026-07-20-visible-dom-topic-learning-design.md`。
+> 本文仅作历史记录，不是施工依据。
+
 > 状态：设计草案  
 > 目标模块：WebArchiver 主线二  
 > 建议项目路径：`docs/design/mainline2-link-learning.md`

@@ -58,7 +58,6 @@ def _test_ingestor(**policy_overrides) -> DiscoveredUrlIngestor:
     policy = policy_from_json(
         {
             "version": "test",
-            "asset_suffixes": [".png", ".js"],
             "admit_threshold": 10,
             "admit_floor": 1,
             "fast_feedback_probability": 0.0,
@@ -270,7 +269,30 @@ def test_record_discovered_urls_scores_topic_links_above_plain_links(monkeypatch
     plain = by_url["https://example.com/plain"]
     assert topic["priority_score"] > plain["priority_score"]
     assert topic["topic_score"] > plain["topic_score"]
-    assert topic["uncertainty_score"] < plain["uncertainty_score"]
+    assert topic["ml_confidence"] == plain["ml_confidence"] == 0.0
+    assert topic["uncertainty_score"] == plain["uncertainty_score"] == 100
+
+
+def test_visible_hub_credit_count_ignores_target_url_safety_outcome() -> None:
+    module = _load_baseline_module()
+    profile = _profile()
+    safe_html = '<main><p>Read <a href="/story">マリみて</a> coverage.</p></main>'
+    rejected_html = '<main><p>Read <a href="/calendar">マリみて</a> coverage.</p></main>'
+
+    safe_count = module._visible_relevant_child_count(
+        "https://example.com/start",
+        safe_html,
+        profile,
+        0,
+    )
+    rejected_count = module._visible_relevant_child_count(
+        "https://example.com/start",
+        rejected_html,
+        profile,
+        0,
+    )
+
+    assert safe_count == rejected_count == 1
 
 
 def test_script_can_refine_candidate_judgment_with_html_structure() -> None:

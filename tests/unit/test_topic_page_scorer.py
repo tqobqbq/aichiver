@@ -45,6 +45,22 @@ def test_score_topic_page_without_profile_is_neutral_and_empty_text_is_zero() ->
     assert score_topic_page("<script>var x=1;</script>", _profile()) == 0
 
 
+def test_score_topic_page_ignores_title_and_non_visible_link_attributes() -> None:
+    profile = _profile()
+    first = (
+        "<head><title>Maria-sama ga Miteru</title></head>"
+        '<main><a href="/plain" title="Maria-sama ga Miteru" '
+        'aria-label="Maria-sama ga Miteru" rel="nofollow">Yumi</a></main>'
+    )
+    second = (
+        "<head><title>Unrelated browser title</title></head>"
+        '<main><a href="https://other.example/random" title="other" '
+        'aria-label="other" rel="external">Yumi</a></main>'
+    )
+
+    assert score_topic_page(first, profile) == score_topic_page(second, profile) == 10
+
+
 def test_training_reward_bands_match_page_score_thresholds() -> None:
     assert training_reward(100) == 1.0
     assert training_reward(70) == 1.0

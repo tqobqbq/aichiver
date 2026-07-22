@@ -75,7 +75,6 @@ def _valid_topic_payload() -> dict[str, object]:
                 "source": "official-index",
                 "priority": 10,
                 "language": "en",
-                "site_type": "index",
             }
         ],
         "approved_terms": ["example"],
@@ -86,11 +85,9 @@ def _valid_policy_payload() -> dict[str, object]:
     return {
         "version": "url-filter-policy-v2",
         "allowed_schemes": ["http", "https"],
-        "asset_suffixes": [".jpg"],
         "auth_path_tokens": ["/login"],
         "utility_path_tokens": ["/feed"],
         "trap_path_tokens": ["/calendar"],
-        "search_query_keys": ["q"],
         "tracking_query_keys": ["utm_source"],
         "session_query_keys": ["sid"],
         "max_url_length": 2048,
@@ -106,7 +103,6 @@ def _valid_policy_payload() -> dict[str, object]:
         "ml_priority_scale": 40.0,
         "fast_feedback_probability": 0.9,
         "max_pending_training_features": 1024,
-        "pending_training_per_domain": 16,
         "pending_training_ttl_seconds": 300,
     }
 
@@ -128,3 +124,46 @@ def test_validate_config_rejects_inverted_admission_band(tmp_path) -> None:
     assert result["status"] == "invalid"
     fields = {error["field"] for error in result["errors"]}
     assert {"admit_floor", "fast_feedback_probability"} <= fields
+
+
+def test_validate_config_rejects_removed_url_suffix_policy(tmp_path) -> None:
+    topic_path = tmp_path / "topic-profile.json"
+    policy_path = tmp_path / "url-filter-policy.json"
+    topic_path.write_text(json.dumps(_valid_topic_payload()), encoding="utf-8")
+    policy_payload = _valid_policy_payload()
+    policy_payload["asset_suffixes"] = [".js"]
+    policy_path.write_text(json.dumps(policy_payload), encoding="utf-8")
+
+    result = validate_config(
+        Settings(topic_profile_path=str(topic_path)),
+        url_filter_policy_path=policy_path,
+    )
+
+    assert result["status"] == "invalid"
+    assert any("unknown fields: asset_suffixes" in error["message"] for error in result["errors"])
+
+
+def test_validate_config_rejects_removed_url_learning_policy_fields(tmp_path) -> None:
+    topic_path = tmp_path / "topic-profile.json"
+    policy_path = tmp_path / "url-filter-policy.json"
+    topic_path.write_text(json.dumps(_valid_topic_payload()), encoding="utf-8")
+    policy_payload = _valid_policy_payload()
+    policy_payload["asset_suffixes"] = [".jpg"]
+    policy_payload["search_query_keys"] = ["q"]
+    policy_payload["pending_training_per_domain"] = 16
+    policy_path.write_text(json.dumps(policy_payload), encoding="utf-8")
+
+    result = validate_config(
+        Settings(topic_profile_path=str(topic_path)),
+        url_filter_policy_path=policy_path,
+    )
+
+    assert result["status"] == "invalid"
+    assert {
+        "scope": "url_filter_policy",
+        "field": "$",
+        "message": (
+            "unknown fields: asset_suffixes, pending_training_per_domain, "
+            "search_query_keys"
+        ),
+    } in result["errors"]

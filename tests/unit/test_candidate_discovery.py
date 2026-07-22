@@ -3,10 +3,12 @@ from __future__ import annotations
 import random
 from types import SimpleNamespace
 
-from webarchiver.ai.online_model import HashedFtrlModel
+import pytest
+
+from webarchiver.ai.online_model import HashedFtrlModel, ModelPrediction
 from webarchiver.candidate_discovery.config import policy_from_json
 from webarchiver.candidate_discovery.fast_feedback import FAST_LANE, FastFeedbackLane, choose_fast_feedback
-from webarchiver.candidate_discovery.hard_filters import apply_hard_filters, is_asset_url, normalize_url
+from webarchiver.candidate_discovery.hard_filters import apply_hard_filters, normalize_url
 from webarchiver.candidate_discovery.pending import PENDING_TRAINING_FEATURES, PendingTrainingFeatureCache
 from webarchiver.candidate_discovery.priority import fuse_priority, ml_priority_adjustment
 from webarchiver.candidate_discovery.pipeline import (
@@ -15,18 +17,17 @@ from webarchiver.candidate_discovery.pipeline import (
     evaluate_html_url_candidate,
     extract_html_url_candidates,
 )
-from webarchiver.candidate_discovery.types import CandidateScore, UrlCandidate
+from webarchiver.candidate_discovery.types import CandidateScore, HtmlDiscoveryContext, UrlCandidate
+from webarchiver.scoring.link_context import LinkDomContext
 from webarchiver.scoring.topic_profile import TopicProfile, TopicSeedUrl
 
 
 def _policy(**overrides):
     payload = {
         "version": "test",
-        "asset_suffixes": [".png", ".js"],
         "auth_path_tokens": ["/login"],
         "utility_path_tokens": ["/feed"],
         "trap_path_tokens": ["/calendar"],
-        "search_query_keys": ["q"],
         "tracking_query_keys": ["utm_source"],
         "session_query_keys": ["sid"],
         **overrides,
@@ -95,26 +96,21 @@ def test_normalize_strips_tracking_and_session_keys_and_sorts_query() -> None:
     )
     assert candidate.decision == "accepted"
     assert candidate.url == "https://example.com/page?a=1&b=2"
-    assert candidate.penalty_reasons == ()
+    assert not hasattr(candidate, "penalty_reasons")
 
 
-def test_asset_suffix_is_not_rejected_and_is_detected() -> None:
+def test_asset_like_suffix_is_only_a_fetch_identity_detail() -> None:
     policy = _policy()
     asset = apply_hard_filters(_candidate("https://example.com/logo.png", source_attr="src"), policy)
     assert asset.decision == "accepted"
-    assert is_asset_url(asset.url, policy)
-    assert not is_asset_url("https://example.com/page", policy)
+    assert not hasattr(policy, "asset_suffixes")
 
 
-def test_nofollow_and_search_become_penalties_not_rejects() -> None:
+def test_fetch_safety_filters_do_not_create_relevance_metadata() -> None:
     policy = _policy()
-    nofollow = apply_hard_filters(_candidate("https://example.com/page", rel="nofollow"), policy)
-    assert nofollow.decision == "accepted"
-    assert "nofollow" in nofollow.penalty_reasons
-
     search = apply_hard_filters(_candidate("https://example.com/find?q=maria"), policy)
     assert search.decision == "accepted"
-    assert "search-results" in search.penalty_reasons
+    assert not hasattr(search, "penalty_reasons")
 
 
 def test_local_and_unsafe_urls_are_hard_rejected() -> None:
@@ -292,6 +288,25 @@ def test_admission_probability_not_selected_and_safety_limit() -> None:
     assert second.admission_reason == "safety-limit"
 
 
+def test_equal_priority_safety_limit_preserves_dom_discovery_order() -> None:
+    policy = _policy(
+        admit_threshold=60,
+        admit_floor=20,
+        page_admit_safety_limit=1,
+    )
+    ingestor = DiscoveredUrlIngestor(policy=policy, rng=_FixedRandom(0.0))
+    ctx = _Context()
+    first = _candidate("https://z.example/path")
+    first.score = CandidateScore(priority_score=80)
+    second = _candidate("https://a.example/path")
+    second.score = CandidateScore(priority_score=80)
+
+    admitted = ingestor._admit(ctx, [first, second])
+
+    assert admitted == [first]
+    assert second.admission_reason == "safety-limit"
+
+
 def test_banned_domain_never_admits() -> None:
     policy = _policy()
     ingestor = DiscoveredUrlIngestor(policy=policy, rng=_FixedRandom(0.0))
@@ -392,12 +407,12 @@ def test_ingest_html_links_exposes_html_context_to_script_hooks() -> None:
         observed.append(
             (
                 candidate.anchor_text,
-                candidate.dom_region,
+                candidate.dom.region if candidate.dom else None,
                 context.document.css_first("main") is not None,
             )
         )
         candidate = evaluate_html_url_candidate(candidate, context)
-        if candidate.dom_region == "nav":
+        if candidate.dom is not None and candidate.dom.region == "nav":
             candidate.decision = "script_rejected"
             candidate.reject_reason = "site-navigation"
         return candidate
@@ -452,13 +467,72 @@ def test_diagnostics_show_admission_stage() -> None:
     assert blocked["decision"] == "hard_rejected"
     assert blocked["steps"][1]["stage"] == "normalize_filter"
     assert blocked["steps"][2]["stage"] == "score"
-    assert blocked["steps"][2]["status"] == "skipped"
-    assert blocked["steps"][2]["reason"] == "auth-or-account"
+    assert blocked["steps"][2]["status"] == "scored_then_rejected"
+    assert blocked["steps"][2]["reason"] == "rule_ml_scored_before_safety_gate"
     assert blocked["steps"][-1]["stage"] == "admission"
     assert blocked["steps"][-1]["status"] == "not_admitted"
     admitted = next(item for item in result.diagnostics if item["url"].endswith("/topic/x"))
     assert admitted["admitted"] is True
     assert admitted["steps"][-1]["status"] == "admitted"
+    assert {
+        "ml_confidence",
+        "ml_evidence_count",
+        "ml_feature_coverage",
+        "ml_estimated_accuracy",
+    } <= admitted.keys()
+    assert {
+        "ml_confidence",
+        "ml_evidence_count",
+        "ml_feature_coverage",
+        "ml_estimated_accuracy",
+    } <= result.discovered[0].keys()
+
+
+def test_anchor_score_and_features_ignore_url_and_link_metadata() -> None:
+    policy = _policy()
+
+    def evaluated(source_url: str, html: str) -> UrlCandidate:
+        context = HtmlDiscoveryContext(
+            source_url=source_url,
+            html=html,
+            source_page_score=80,
+            topic_profile=_profile(),
+            policy=policy,
+        )
+        [candidate] = extract_html_url_candidates(context)
+        return evaluate_html_url_candidate(candidate, context)
+
+    first = evaluated(
+        "https://source-one.example/start?tracking=1",
+        (
+            '<main><p>Read <a href="https://target-one.example/Maria-sama?q=topic" '
+            'title="Maria-sama ga Miteru" aria-label="topic" rel="nofollow">'
+            "Maria-sama ga Miteru</a> coverage.</p></main>"
+        ),
+    )
+    second = evaluated(
+        "https://source-two.example/entirely/different",
+        (
+            '<main><p>Read <a href="https://unrelated.example/assets/random.png?campaign=2" '
+            'title="unrelated" aria-label="different" rel="external">'
+            "Maria-sama ga Miteru</a> coverage.</p></main>"
+        ),
+    )
+    safety_rejected = evaluated(
+        "https://source-two.example/entirely/different",
+        '<main><p>Read <a href="/calendar">Maria-sama ga Miteru</a> coverage.</p></main>',
+    )
+
+    assert first.dom == second.dom
+    assert first.score.relevance_score == second.score.relevance_score
+    assert first.score.rule_score == second.score.rule_score
+    assert first.score.feature_vector == second.score.feature_vector
+    assert first.score.priority_score == second.score.priority_score
+    assert safety_rejected.reject_reason == "path-trap"
+    assert safety_rejected.score.relevance_score == first.score.relevance_score
+    assert safety_rejected.score.rule_score == first.score.rule_score
+    assert safety_rejected.score.feature_vector == first.score.feature_vector
+    assert safety_rejected.score.priority_score == first.score.priority_score
 
 
 # --- fast feedback -------------------------------------------------------------
@@ -475,12 +549,51 @@ def _admitted(url: str, url_id: int, priority: int, uncertainty: int = 100) -> U
     return candidate
 
 
-def test_choose_fast_feedback_skips_assets_and_has_no_min_score() -> None:
+def test_choose_fast_feedback_skips_resource_nodes_and_has_no_min_score() -> None:
     policy = _policy(fast_feedback_probability=1.0)
-    low_score_page = _admitted("https://example.com/low", 1, 0)
-    asset = _admitted("https://example.com/app.js", 2, 90)
-    choice = choose_fast_feedback([low_score_page, asset], policy=policy, rng=_FixedRandom(0.0))
-    assert choice is low_score_page
+    anchor_with_asset_suffix = _admitted("https://example.com/app.js", 1, 0)
+    resource = _admitted("https://example.com/runtime", 2, 90)
+    resource.source_attr = "src"
+    resource.source_selector = "script[src]"
+
+    choice = choose_fast_feedback(
+        [anchor_with_asset_suffix, resource],
+        policy=policy,
+        rng=_FixedRandom(0.0),
+    )
+
+    assert choice is anchor_with_asset_suffix
+
+
+def test_default_evaluation_exposes_cold_model_confidence(monkeypatch) -> None:
+    policy = _policy()
+    context = HtmlDiscoveryContext(
+        source_url="https://source.example/start",
+        html='<main><a href="/topic">Maria-sama ga Miteru</a></main>',
+        source_page_score=80,
+        topic_profile=_profile(),
+        policy=policy,
+    )
+    [candidate] = extract_html_url_candidates(context)
+    monkeypatch.setattr(
+        "webarchiver.candidate_discovery.pipeline.predict_reward",
+        lambda _features: ModelPrediction(
+            expected_reward=0.5,
+            confidence=0.0,
+            evidence_count=0,
+            feature_coverage=0.0,
+            estimated_accuracy=0.0,
+        ),
+    )
+
+    evaluated = evaluate_html_url_candidate(candidate, context)
+
+    assert evaluated.score.relevance_score > 0
+    assert evaluated.score.priority_score == evaluated.score.rule_score
+    assert evaluated.score.uncertainty_score == 100
+    assert evaluated.score.ml_confidence == 0.0
+    assert evaluated.score.ml_feature_coverage == 0.0
+    assert evaluated.score.ml_estimated_accuracy == 0.0
 
 
 def test_choose_fast_feedback_respects_probability_gate() -> None:
@@ -552,19 +665,21 @@ def test_full_fast_lane_means_no_pending_features_are_cached() -> None:
     FAST_LANE.clear()
 
 
-def test_pending_training_cache_evicts_by_domain_and_capacity() -> None:
-    policy = _policy(max_pending_training_features=3, pending_training_per_domain=1, pending_training_ttl_seconds=60)
+def test_pending_training_cache_evicts_oldest_by_capacity() -> None:
+    policy = _policy(max_pending_training_features=3, pending_training_ttl_seconds=60)
     cache = PendingTrainingFeatureCache(policy=policy)
 
-    cache.put(1, apex_domain_id=1, x=(1,))
-    cache.put(2, apex_domain_id=1, x=(2,))
-    cache.put(3, apex_domain_id=2, x=(3, 3, 1))
+    cache.put(1, x=(1,))
+    cache.put(2, x=(2,))
+    cache.put(3, x=(3, 3, 1))
+    cache.put(4, x=(4,))
 
     assert cache.pop(1) is None
     assert cache.pop(2) is not None
     row = cache.pop(3)
     assert row is not None
     assert row.x == (1, 3)
+    assert cache.pop(4) is not None
 
 
 # --- model ----------------------------------------------------------------------
@@ -583,11 +698,12 @@ def test_hashed_ftrl_updates_prediction_toward_reward() -> None:
     assert model.update_count == 8
 
 
-def test_priority_fusion_is_neutral_at_cold_start_and_bidirectional() -> None:
-    assert fuse_priority(40, 0.5, scale=40.0) == 40
-    assert fuse_priority(40, 1.0, scale=40.0) == 60
-    assert fuse_priority(40, 0.0, scale=40.0) == 20
-    assert ml_priority_adjustment(0.75, scale=40.0) == 10.0
+def test_priority_fusion_is_neutral_at_cold_start_and_confidence_weighted() -> None:
+    assert fuse_priority(40, 0.5, confidence=0.0, scale=40.0) == 40
+    assert fuse_priority(40, 1.0, confidence=1.0, scale=40.0) == 60
+    assert fuse_priority(40, 0.0, confidence=1.0, scale=40.0) == 20
+    assert ml_priority_adjustment(0.75, confidence=1.0, scale=40.0) == 10.0
+    assert ml_priority_adjustment(0.75, confidence=0.0, scale=40.0) == 0.0
 
 
 def test_policy_clamps_floor_below_threshold() -> None:
@@ -601,25 +717,46 @@ def test_policy_accepts_zero_floor() -> None:
     assert policy.admit_floor == 0
 
 
+def test_policy_rejects_removed_url_learning_fields() -> None:
+    for field in ("asset_suffixes", "search_query_keys", "pending_training_per_domain"):
+        payload = {
+            "version": "test",
+            "allowed_schemes": ["http", "https"],
+            field: [],
+        }
+
+        with pytest.raises(ValueError, match="unknown URL filter policy fields"):
+            policy_from_json(payload)
+
+
 # --- hashed features ---------------------------------------------------------
 
 
-def test_hashed_feature_vector_includes_text_channel_tokens_and_apex() -> None:
+def test_hashed_feature_vector_includes_visible_text_and_dom_layout_channels() -> None:
     from webarchiver.candidate_discovery.features import _hash_name, hashed_feature_vector
 
     candidate = _candidate(
         "https://forum.example.co.uk/post/1",
         anchor_text="Next Page",
         surrounding_text="more Maria articles",
-        title_text="Full Article Title",
+        dom=LinkDomContext.bounded(
+            region="main",
+            tag_path=("main", "article", "p", "a"),
+            container_tag="p",
+            link_position="first",
+            link_count_bucket="2-3",
+            container_text_length_bucket="40-159",
+        ),
     )
     vector = set(hashed_feature_vector(candidate))
 
     assert _hash_name("anchor_token=next") in vector
     assert _hash_name("anchor_token=page") in vector
     assert _hash_name("context_token=maria") in vector
-    assert _hash_name("title_token=article") in vector
-    assert _hash_name("apex=example.co.uk") in vector
+    assert _hash_name("dom_region=main") in vector
+    assert _hash_name("dom_path=main/article/p/a") in vector
+    assert _hash_name("container_tag=p") in vector
+    assert _hash_name("link_position=first") in vector
 
 
 def test_hashed_feature_vector_cjk_anchor_keeps_run_and_adds_bigrams() -> None:
@@ -631,8 +768,6 @@ def test_hashed_feature_vector_cjk_anchor_keeps_run_and_adds_bigrams() -> None:
     assert _hash_name("anchor_token=下一页") in vector
     assert _hash_name("anchor_token=下一") in vector
     assert _hash_name("anchor_token=一页") in vector
-    assert _hash_name("path_token=圣母在上") in vector
-    assert _hash_name("path_token=圣母") in vector
 
 
 def test_hashed_feature_vector_caps_text_tokens_per_channel() -> None:
@@ -647,9 +782,11 @@ def test_hashed_feature_vector_caps_text_tokens_per_channel() -> None:
 
 
 def test_hashed_feature_vector_absent_text_adds_no_channel_features() -> None:
-    from webarchiver.candidate_discovery.features import hashed_feature_vector
+    from webarchiver.candidate_discovery.features import _hash_name, hashed_feature_vector
 
     bare = _candidate("https://example.com/p")
     with_text = _candidate("https://example.com/p", anchor_text="maria")
 
-    assert set(hashed_feature_vector(bare)) < set(hashed_feature_vector(with_text))
+    assert set(hashed_feature_vector(bare)) != set(hashed_feature_vector(with_text))
+    assert _hash_name("anchor_present=False") in set(hashed_feature_vector(bare))
+    assert _hash_name("anchor_present=True") in set(hashed_feature_vector(with_text))

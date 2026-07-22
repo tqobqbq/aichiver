@@ -47,6 +47,11 @@ class ScriptRuntime:
     # scheduler transaction instead of committing independently.
     defer_commit: bool = False
     captures: list[RecordedCapture] = field(default_factory=list)
+    # A caller can disable URL discovery for one capture execution while
+    # retaining the normal fetch/store path.  This policy lives on the
+    # runtime rather than the HTTP request spec so transport providers never
+    # see scheduling strategy as request data.
+    discovery_enabled: bool = True
 
     def child(self, *, script_id: int, script_path: str, action: str, url: str) -> "ScriptRuntime":
         frame = (action, url, script_path)

@@ -46,7 +46,7 @@ def hub_credit(relevant_child_count: object) -> float:
     """Expander credit: a page whose own text is off-topic still deserves
     reward when it linked to rule-relevant children, else FTRL is trained to
     avoid hubs and starves discovery. Capped below a true topical hit (1.0).
-    Counts come from the rule score only (anchor/url lexicon matches), never
+    Counts come from the visible anchor/context and DOM rule score only, never
     ml_score, so the model cannot inflate its own reward."""
     count = int_or_default(relevant_child_count, 0)
     if count <= 0:

@@ -1,16 +1,16 @@
 from __future__ import annotations
 
 import random
-from dataclasses import dataclass, field
 from collections.abc import Callable
+from dataclasses import dataclass, field
 from typing import Any
 from urllib.parse import urljoin
 
-from webarchiver.ai.online_model import predict_expected_reward
+from webarchiver.ai.online_model import predict_reward
 from webarchiver.candidate_discovery.config import UrlFilterPolicy, cached_url_filter_policy
 from webarchiver.candidate_discovery.fast_feedback import FAST_LANE, choose_fast_feedback
-from webarchiver.candidate_discovery.frontier_gate import apex_domain_id, eligible_for_frontier
-from webarchiver.candidate_discovery.hard_filters import apply_hard_filters, is_asset_url
+from webarchiver.candidate_discovery.frontier_gate import eligible_for_frontier
+from webarchiver.candidate_discovery.hard_filters import apply_hard_filters
 from webarchiver.candidate_discovery.pending import PENDING_TRAINING_FEATURES
 from webarchiver.candidate_discovery.priority import fuse_priority
 from webarchiver.candidate_discovery.rule_scorer import score_candidate
@@ -142,7 +142,7 @@ class DiscoveredUrlIngestor:
         admitted: list[UrlCandidate] = []
         candidates = sorted(
             (candidate for candidate in scored if candidate.accepted),
-            key=lambda candidate: (-candidate.score.priority_score, candidate.url),
+            key=lambda candidate: -candidate.score.priority_score,
         )
         banded: list[tuple[UrlCandidate, float]] = []
         for candidate in candidates:
@@ -209,7 +209,6 @@ class DiscoveredUrlIngestor:
             return None
         PENDING_TRAINING_FEATURES.put(
             choice.url_id,
-            apex_domain_id=apex_domain_id(ctx, choice.url),
             x=choice.score.feature_vector,
         )
         return choice.url_id
@@ -225,6 +224,10 @@ class DiscoveredUrlIngestor:
             "priority_score": candidate.score.priority_score,
             "topic_score": candidate.score.relevance_score,
             "uncertainty_score": candidate.score.uncertainty_score,
+            "ml_confidence": candidate.score.ml_confidence,
+            "ml_evidence_count": candidate.score.ml_evidence_count,
+            "ml_feature_coverage": candidate.score.ml_feature_coverage,
+            "ml_estimated_accuracy": candidate.score.ml_estimated_accuracy,
         }
 
     def _diagnose_candidates(
@@ -307,9 +310,7 @@ def extract_html_url_candidates(context: HtmlDiscoveryContext) -> list[UrlCandid
                 raw_value=link.raw_href,
                 anchor_text=link.anchor_text,
                 surrounding_text=link.surrounding_text,
-                title_text=link.title_text,
-                dom_region=link.dom_region,
-                rel=link.rel,
+                dom=link.dom,
             )
         )
     for selector, attr in (
@@ -339,12 +340,12 @@ def evaluate_html_url_candidate(
     candidate: UrlCandidate,
     context: HtmlDiscoveryContext,
 ) -> UrlCandidate:
-    """Apply the default safety, relevance, structure, and online-model judgment."""
+    """Score visible link evidence independently from the URL safety gate."""
 
-    candidate = apply_hard_filters(candidate, context.policy)
-    if candidate.rejected:
-        return candidate
-    if is_asset_url(candidate.url, context.policy):
+    if candidate.source_selector != "a[href]":
+        candidate = apply_hard_filters(candidate, context.policy)
+        if candidate.rejected:
+            return candidate
         asset_score = clamp_score(
             context.source_page_score - context.policy.asset_cost_penalty
         )
@@ -356,13 +357,22 @@ def evaluate_html_url_candidate(
         topic_profile=context.topic_profile,
         source_page_score=context.source_page_score,
     )
-    candidate.score.ml_score = predict_expected_reward(candidate.score.feature_vector)
+    prediction = predict_reward(candidate.score.feature_vector)
+    candidate.score.ml_score = prediction.expected_reward
+    candidate.score.ml_confidence = prediction.confidence
+    candidate.score.ml_evidence_count = prediction.evidence_count
+    candidate.score.ml_feature_coverage = prediction.feature_coverage
+    candidate.score.ml_estimated_accuracy = prediction.estimated_accuracy
+    candidate.score.uncertainty_score = round((1.0 - prediction.confidence) * 100)
     candidate.score.priority_score = fuse_priority(
         candidate.score.rule_score,
         candidate.score.ml_score,
+        confidence=candidate.score.ml_confidence,
         scale=context.policy.ml_priority_scale,
     )
-    return candidate
+    # Safety filtering is deliberately last: it may prevent a fetch, but it
+    # must not erase the DOM-only topic judgment or turn it into a negative.
+    return apply_hard_filters(candidate, context.policy)
 
 
 def _candidate_diagnostic(
@@ -372,7 +382,8 @@ def _candidate_diagnostic(
     extract_stage: str,
 ) -> dict[str, object]:
     admitted = candidate.url_id is not None
-    if candidate.rejected:
+    has_topic_score = bool(candidate.score.feature_vector)
+    if candidate.rejected and not has_topic_score:
         score_step: dict[str, object] = {
             "stage": "score",
             "status": "skipped",
@@ -381,23 +392,30 @@ def _candidate_diagnostic(
     else:
         score_step = {
             "stage": "score",
-            "status": "scored",
-            "reason": "rule_ml_scored",
+            "status": "scored" if candidate.accepted else "scored_then_rejected",
+            "reason": "rule_ml_scored" if candidate.accepted else "rule_ml_scored_before_safety_gate",
             "rule_score": candidate.score.rule_score,
             "ml_score": candidate.score.ml_score,
+            "ml_confidence": candidate.score.ml_confidence,
+            "ml_evidence_count": candidate.score.ml_evidence_count,
+            "ml_feature_coverage": candidate.score.ml_feature_coverage,
+            "ml_estimated_accuracy": candidate.score.ml_estimated_accuracy,
         }
     return {
         "url": candidate.url,
         "raw_value": candidate.raw_value,
         "source_attr": candidate.source_attr,
         "source_selector": candidate.source_selector,
-        "dom_region": candidate.dom_region,
+        "dom_region": candidate.dom.region if candidate.dom else None,
         "decision": candidate.decision,
         "reject_reason": candidate.reject_reason,
-        "penalties": list(candidate.penalty_reasons),
         "priority_score": candidate.score.priority_score,
         "topic_score": candidate.score.relevance_score,
         "uncertainty_score": candidate.score.uncertainty_score,
+        "ml_confidence": candidate.score.ml_confidence,
+        "ml_evidence_count": candidate.score.ml_evidence_count,
+        "ml_feature_coverage": candidate.score.ml_feature_coverage,
+        "ml_estimated_accuracy": candidate.score.ml_estimated_accuracy,
         "admitted": admitted,
         "admission_reason": candidate.admission_reason,
         "fast_feedback": admitted and candidate.url_id == fast_feedback_url_id,

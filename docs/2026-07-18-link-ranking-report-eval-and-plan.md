@@ -4,6 +4,12 @@
 评估对象:`docs/Deep Research Report on Link Importance and Topical Relevance Ranking for WebArchiver.txt`(下称"报告")
 代码核查基线:本地 working tree(main,f1d2e7f 之后未提交改动)
 
+> **2026-07-20 取代注**：本文评估的是 visible-DOM 重构前的实现快照。
+> URL/path/query、host/apex、same-domain、site-type、`title`/`aria-label`
+> 特征以及 host-coverage term gate 均已废止；当前契约见
+> `docs/2026-07-20-visible-dom-topic-learning-design.md`。正文中的旧指标、
+> file:line 和施工优先级按历史原样保留，不应作为现行实现说明。
+
 > 版本说明:v1 经复审发现五处实质错误(漏掉 g2-dataset-benchmark 实证、
 > 误判签名数据流已接通、"delta 训练"表述错误、未声明推翻多跳拒绝决策、
 > 对报告过度反驳)。v2 修正后再次复审,又发现一处关键问题:
@@ -38,7 +44,7 @@
 | 哈希稀疏特征(URL/DOM 区域/anchor/context/title/惩罚) | `candidate_discovery/features.py:16` | 准确 |
 | 加权水库采样 + 不确定度加权默认关 | `candidate_discovery/fast_feedback.py:21` | 准确 |
 | shaped reward:duplicate→0、hub_credit 封顶 | `application/frontier_feedback.py:63` | 准确 |
-| term miner:host coverage + weighted log-odds + 边界熵 | `scoring/term_mining.py:98` | 准确 |
+| term miner:contrastive occurrence/document frequency + weighted log-odds + 边界熵 | `scoring/term_mining.py` | 当前无 host evidence/coverage gate；旧结论已取代 |
 | "打分器仍以规则为主"([76]) | `pipeline.py:359`(ml 仅 0–20 加分) | 基本准确 |
 | "内容层去重弱于 URL 层"([79]) | 签名数据流断裂,见下第 3 条 | 准确 |
 

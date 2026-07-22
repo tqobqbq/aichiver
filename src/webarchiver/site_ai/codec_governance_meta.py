@@ -20,10 +20,24 @@ def derive_codec_meta(template: Template, *, apex_hostname: str | None = None) -
         meta["semantic_policy"] = authored["semantic_policy"]
     if isinstance(authored.get("record_asserts"), list):
         meta["record_asserts"] = authored["record_asserts"]
+    if isinstance(authored.get("runtime_enrichment"), dict):
+        meta["runtime_enrichment"] = authored["runtime_enrichment"]
+    authored_runtime_asserts: object = None
     if isinstance(authored.get("runtime_asserts"), dict):
-        meta["runtime_asserts"] = authored["runtime_asserts"]
+        authored_runtime_asserts = authored["runtime_asserts"]
     elif isinstance(authored.get("record_asserts"), dict):
-        meta["runtime_asserts"] = authored["record_asserts"]
+        # ``record_asserts`` was the name used by an early contract draft.
+        # Keep accepting it, but apply the same default merge as the current
+        # spelling instead of allowing Pydantic's model defaults to silently
+        # turn a listing into a body-bearing record.
+        authored_runtime_asserts = authored["record_asserts"]
+    if isinstance(authored_runtime_asserts, dict):
+        runtime_asserts = dict(authored_runtime_asserts)
+        runtime_asserts.setdefault(
+            "body_not_empty",
+            _schema_requires_body(meta["record_schema"]),
+        )
+        meta["runtime_asserts"] = runtime_asserts
     else:
         # Machine-derived asserts must be satisfiable by the induction samples
         # themselves: only require a non-empty body when the derived schema

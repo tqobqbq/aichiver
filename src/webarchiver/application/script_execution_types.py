@@ -47,12 +47,17 @@ class TrialExecutionError(RuntimeError):
         trial_run_id: int,
         url: str,
         error_kind: str,
+        evidence: dict[str, object] | None = None,
+        failure_message: str | None = None,
     ) -> None:
-        super().__init__(f"Trial execution failed for package {package_id} run {trial_run_id}: {error_kind}")
+        message = failure_message or error_kind
+        super().__init__(f"Trial execution failed for package {package_id} run {trial_run_id}: {message}")
         self.package_id = package_id
         self.trial_run_id = trial_run_id
         self.url = url
         self.error_kind = error_kind
+        self.evidence = dict(evidence or {})
+        self.failure_message = str(message)[:1000]
         self.reason = "trial_execution_failed"
 
 

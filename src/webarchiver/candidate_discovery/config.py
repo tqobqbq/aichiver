@@ -9,16 +9,41 @@ from typing import Any
 
 _DEFAULT_POLICY_PATH = Path(__file__).resolve().parents[3] / "config" / "url-filter-policy.json"
 
+URL_FILTER_POLICY_FIELDS = frozenset(
+    {
+        "version",
+        "allowed_schemes",
+        "auth_path_tokens",
+        "utility_path_tokens",
+        "trap_path_tokens",
+        "tracking_query_keys",
+        "session_query_keys",
+        "max_url_length",
+        "max_query_length",
+        "query_trap_total_value_threshold",
+        "query_trap_repeated_value_threshold",
+        "max_repeated_path_segment",
+        "admit_threshold",
+        "admit_floor",
+        "probabilistic_admit_per_page",
+        "page_admit_safety_limit",
+        "asset_cost_penalty",
+        "ml_priority_scale",
+        "fast_feedback_probability",
+        "fast_feedback_uncertainty_weighting",
+        "max_pending_training_features",
+        "pending_training_ttl_seconds",
+    }
+)
+
 
 @dataclass(frozen=True, slots=True)
 class UrlFilterPolicy:
     version: str
     allowed_schemes: frozenset[str]
-    asset_suffixes: tuple[str, ...]
     auth_path_tokens: tuple[str, ...]
     utility_path_tokens: tuple[str, ...]
     trap_path_tokens: tuple[str, ...]
-    search_query_keys: frozenset[str]
     tracking_query_keys: frozenset[str]
     session_query_keys: frozenset[str]
     max_url_length: int
@@ -35,7 +60,6 @@ class UrlFilterPolicy:
     fast_feedback_probability: float
     fast_feedback_uncertainty_weighting: bool
     max_pending_training_features: int
-    pending_training_per_domain: int
     pending_training_ttl_seconds: int
 
 
@@ -50,16 +74,17 @@ def cached_url_filter_policy(path: str | None = None) -> UrlFilterPolicy:
 
 
 def policy_from_json(payload: dict[str, Any]) -> UrlFilterPolicy:
+    unknown = sorted(set(payload) - URL_FILTER_POLICY_FIELDS)
+    if unknown:
+        raise ValueError("unknown URL filter policy fields: " + ", ".join(unknown))
     admit_threshold = _positive_int(payload, "admit_threshold", 60)
     admit_floor = _nonnegative_int(payload, "admit_floor", 20)
     return UrlFilterPolicy(
-        version=_str(payload, "version", "url-filter-policy-v3"),
+        version=_str(payload, "version", "url-filter-policy-v4"),
         allowed_schemes=frozenset(_str_list(payload, "allowed_schemes", ["http", "https"])),
-        asset_suffixes=tuple(_lower_list(payload, "asset_suffixes")),
         auth_path_tokens=tuple(_lower_list(payload, "auth_path_tokens")),
         utility_path_tokens=tuple(_lower_list(payload, "utility_path_tokens")),
         trap_path_tokens=tuple(_lower_list(payload, "trap_path_tokens")),
-        search_query_keys=frozenset(_lower_list(payload, "search_query_keys")),
         tracking_query_keys=frozenset(_lower_list(payload, "tracking_query_keys")),
         session_query_keys=frozenset(_lower_list(payload, "session_query_keys")),
         max_url_length=_positive_int(payload, "max_url_length", 2048),
@@ -76,7 +101,6 @@ def policy_from_json(payload: dict[str, Any]) -> UrlFilterPolicy:
         fast_feedback_probability=_probability(payload, "fast_feedback_probability", 0.9),
         fast_feedback_uncertainty_weighting=_bool(payload, "fast_feedback_uncertainty_weighting", False),
         max_pending_training_features=_positive_int(payload, "max_pending_training_features", 1024),
-        pending_training_per_domain=_positive_int(payload, "pending_training_per_domain", 16),
         pending_training_ttl_seconds=_positive_int(payload, "pending_training_ttl_seconds", 300),
     )
 

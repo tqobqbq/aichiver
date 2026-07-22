@@ -20,6 +20,8 @@ from typing import Literal, Mapping
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
+from webarchiver.site_ai.contracts import LiveCheck
+
 
 class LeaseState(str, Enum):
     REQUESTED = "requested"
@@ -80,6 +82,7 @@ class FinishArtifacts(BaseModel):
     # Legacy values remain ``int | None``; a mapping may additionally carry
     # max_run_seconds/no_progress_seconds for the isolated plan supervisor.
     plans: dict[str, int | None | dict[str, object]] = Field(default_factory=dict)
+    live_checks: list[LiveCheck] = Field(min_length=1)
 
     @field_validator("supersedes")
     @classmethod
@@ -136,13 +139,34 @@ class FinishArtifacts(BaseModel):
                 out[str(entry).strip()] = None if interval is None else int(interval)
         return out
 
+    @model_validator(mode="after")
+    def _validate_live_checks(self) -> "FinishArtifacts":
+        script_names = set(self.scripts)
+        checked_crawlers = {check.crawler for check in self.live_checks}
+        unknown = sorted(
+            check.crawler
+            for check in self.live_checks
+            if check.crawler not in script_names
+        )
+        if unknown:
+            raise ValueError(f"live_checks reference unknown crawler(s): {unknown}")
+        uncovered = sorted(script_names - checked_crawlers)
+        if uncovered:
+            raise ValueError(f"live_checks do not cover authored crawler(s): {uncovered}")
+        return self
+
 
 class ControlEnvelope(BaseModel):
-    """The agent's per-turn control request (its schema-constrained final message)."""
+    """A validated agent result.
+
+    ``phase`` remains an internal compatibility discriminator for the legacy
+    staged driver.  The autonomous production wire omits it and receives the
+    ``build`` default after parsing.
+    """
 
     model_config = ConfigDict(extra="forbid")
 
-    phase: Literal["select", "write"]
+    phase: Literal["select", "write", "build"] = "build"
     action: Literal[
         "request_folder",
         "no_write",
@@ -180,7 +204,7 @@ class ControlEnvelope(BaseModel):
         return self
 
 
-_CONTROL_PHASES = ("select", "write")
+_CONTROL_PHASES = ("select", "write", "build")
 _CONTROL_ACTIONS = (
     "request_folder",
     "no_write",
@@ -192,7 +216,7 @@ _CONTROL_ACTIONS = (
 
 def control_envelope_schema(
     *,
-    phase: Literal["select", "write"] | None = None,
+    phase: Literal["select", "write", "build"] | None = None,
     actions: Sequence[
         Literal[
             "request_folder",
@@ -203,6 +227,7 @@ def control_envelope_schema(
         ]
     ]
     | None = None,
+    include_phase: bool = True,
 ) -> dict[str, object]:
     """Small provider-facing schema; :class:`ControlEnvelope` remains the strict gate.
 
@@ -213,6 +238,8 @@ def control_envelope_schema(
     """
     if phase is not None and phase not in _CONTROL_PHASES:
         raise ValueError(f"unknown control envelope phase: {phase}")
+    if not include_phase and phase not in (None, "build"):
+        raise ValueError("only the autonomous build wire may omit phase")
     phases = list(_CONTROL_PHASES if phase is None else (phase,))
     allowed_actions = list(
         _CONTROL_ACTIONS if actions is None else dict.fromkeys(actions)
@@ -225,21 +252,28 @@ def control_envelope_schema(
     payload_description = "JSON-encoded action payload object."
     if "finish" in allowed_actions:
         payload_description += (
-            " Finish uses only scripts, codecs, router, supersedes, and plans; "
+            " Finish uses only scripts, codecs, router, supersedes, plans, and live_checks; "
             "no wrapper, summary, or risks."
         )
+    properties: dict[str, object] = {
+        "action": {
+            "type": "string",
+            "enum": allowed_actions,
+        },
+        "reason": {"type": "string", "description": "Concise top-level outcome."},
+        "payload_json": {"type": "string", "description": payload_description},
+    }
+    required = ["action", "reason", "payload_json"]
+    if include_phase:
+        properties = {
+            "phase": {"type": "string", "enum": phases},
+            **properties,
+        }
+        required.insert(0, "phase")
     return {
         "type": "object",
-        "properties": {
-            "phase": {"type": "string", "enum": phases},
-            "action": {
-                "type": "string",
-                "enum": allowed_actions,
-            },
-            "reason": {"type": "string", "description": "Concise top-level outcome."},
-            "payload_json": {"type": "string", "description": payload_description},
-        },
-        "required": ["phase", "action", "reason", "payload_json"],
+        "properties": properties,
+        "required": required,
         "additionalProperties": False,
     }
 

@@ -13,7 +13,7 @@ from webarchiver.script_runtime.routing import RouteResolver
 from webarchiver.worker.contracts import ApplySchemaRequest, CaptureRequest, TrialCaptureRequest, WorkerResult
 
 
-_CAPTURE_RESERVED_KEYS = {"script_id", "url"}
+_CAPTURE_RESERVED_KEYS = {"script_id", "url", "discover"}
 
 
 def _capture_payload(runtime: ScriptRuntime, returned: object) -> dict:
@@ -54,6 +54,7 @@ def run_capture(db: Session, request: CaptureRequest) -> WorkerResult:
             script_path=script.script_path,
             scripts_root=get_script_root(),
             route_resolver=RouteResolver(get_script_root()),
+            discovery_enabled=bool(request.discover),
         )
         with bind_runtime(runtime):
             returned = capture_fn(
@@ -97,6 +98,7 @@ def run_trial_capture(request: TrialCaptureRequest) -> WorkerResult:
             script_path=script_path,
             scripts_root=get_script_root(),
             route_resolver=RouteResolver(get_script_root()),
+            discovery_enabled=bool(request.discover),
         )
         with bind_runtime(runtime):
             returned = capture_fn(

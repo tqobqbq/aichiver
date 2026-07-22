@@ -2,6 +2,13 @@
 
 > **2026-07-11 取代注**:本方案中的 urls 单表 + `state` 状态机 DDL、CAS claim 租约与 `RuntimeFrontierQueue` 投影队列已被 2026-07-10 GET/POST 分离 + 轮转扫描方案取代(`docs/2026-07-10-get-post-split-and-sweep-frontier-design.md`):`get_urls`/`post_urls` 两表、无 state/claim、sweep 完成水位 + 轮次屏障、单进程线程池。概率准入、fast lane、WAFT 模型文件等其余定稿内容仍有效。
 
+> **2026-07-20 相关性取代注**：概率准入、fast-feedback 和单文件 FTRL
+> 训练闭环仍有效，但本文中的 URL/path/query/suffix、host/apex、same-domain、
+> `title`/`aria-label` 相关评分或采样设想均已废止。普通 `a[href]` 只按
+> 可见文本、可见上下文与有限 DOM 布局评分；嵌入资源按来源 selector/响应
+> content type 分流，不以目标 URL 后缀改变主题相关性。现行细节见
+> `docs/candidate-discovery-learning1.md`。
+
 最后更新:2026-07-06(施工落地后的 as-built 修正)
 
 v1(2026-06-27)经代码逐条核查后修订为本 v2。v2 的每条"现状"描述均以 `文件:行号` 为准;所有开放决策已于 2026-07-02/03 拍板,本文即施工依据。

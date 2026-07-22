@@ -16,17 +16,18 @@ def test_generate_script_file_returns_generated_path() -> None:
     assert path.endswith('tmp_generated_example.py')
 
 
-def test_generate_script_file_supports_extra_logic() -> None:
+def test_generate_script_file_rejects_url_path_bias_hints() -> None:
     with patch('webarchiver.site_ai.script_generation.write_script_template') as mock_write:
         mock_write.side_effect = lambda **kwargs: kwargs['file_path']
 
-        path = generate_script_file(
-            'tmp_generated_logic',
-            'webarchiver.capture.requests_capture.fetch_url',
-            extra_logic={'thread_bias': True, 'article_bias': True},
-        )
+        with pytest.raises(ValueError, match="URL path bias template hints"):
+            generate_script_file(
+                'tmp_generated_logic',
+                'webarchiver.capture.requests_capture.fetch_url',
+                extra_logic={'thread_bias': True, 'article_bias': True},
+            )
 
-    assert path.endswith('tmp_generated_logic.py')
+    mock_write.assert_not_called()
 
 
 def test_generate_script_file_injects_default_allowed_capability_policy() -> None:

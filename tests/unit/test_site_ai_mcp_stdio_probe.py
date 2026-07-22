@@ -6,7 +6,7 @@ import pytest
 from webarchiver.site_ai import mcp_stdio_probe
 
 
-def test_stdio_probe_matches_every_phase_without_exposing_environment() -> None:
+def test_stdio_probe_matches_autonomous_build_without_exposing_environment() -> None:
     calls: list[dict[str, object]] = []
 
     def runner(argv, **kwargs):
@@ -32,15 +32,10 @@ def test_stdio_probe_matches_every_phase_without_exposing_environment() -> None:
     )
 
     assert result["status"] == "ok"
-    assert [row["phase"] for row in result["phases"]] == [
-        "select",
-        "write",
-        "author",
-        "repair",
-    ]
+    assert [row["phase"] for row in result["phases"]] == ["build"]
     assert all(row["exact_surface"] is True for row in result["phases"])
     assert all("PRIVATE_VALUE" not in json.dumps(row) for row in result["phases"])
-    assert len(calls) == 4
+    assert len(calls) == 1
     assert all(call["argv"][-1] == "webarchiver.site_ai.mcp_server" for call in calls)
     assert all('"method":"tools/list"' in call["input"] for call in calls)
 

@@ -3,6 +3,7 @@ from __future__ import annotations
 import math
 import os
 import struct
+import tempfile
 from dataclasses import dataclass, field
 from pathlib import Path
 from threading import Lock, RLock
@@ -12,10 +13,32 @@ from webarchiver.candidate_discovery.features import HASH_DIM
 
 
 _MAGIC = b"WAFT"
-_FORMAT_VERSION = 1
-_HEADER = struct.Struct("<4sHIffffQI")
-_RECORD = struct.Struct("<Iff")
+_FORMAT_VERSION = 3
+FEATURE_SCHEMA_VERSION = 3
+_HEADER = struct.Struct("<4sHHIffffQIQd")
+_RECORD = struct.Struct("<IffQ")
 _HYPERPARAMS = struct.Struct("<4f")
+
+_CONFIDENCE_EVIDENCE_SCALE = 8.0
+_CONFIDENCE_UPDATE_SCALE = 32.0
+
+
+@dataclass(frozen=True, slots=True)
+class ModelPrediction:
+    """A reward prediction plus an evidence-backed estimate of reliability.
+
+    ``expected_reward`` is the FTRL probability-like output.  ``confidence``
+    is deliberately zero before any labeled update and grows only when the
+    current features have been observed and the prequential predictions have
+    been reliable.  ``estimated_accuracy`` is the smoothed historical
+    classification accuracy used by that confidence estimate.
+    """
+
+    expected_reward: float
+    confidence: float
+    evidence_count: int
+    feature_coverage: float
+    estimated_accuracy: float
 
 
 @dataclass(slots=True)
@@ -32,19 +55,53 @@ class HashedFtrlModel:
     l2: float = 1.0
     z: dict[int, float] = field(default_factory=dict)
     n: dict[int, float] = field(default_factory=dict)
+    feature_observations: dict[int, int] = field(default_factory=dict)
     update_count: int = 0
+    correct_count: int = 0
+    absolute_error_sum: float = 0.0
     _lock: RLock = field(default_factory=RLock)
+    _save_lock: Lock = field(default_factory=Lock)
 
     def predict(self, x: Iterable[int]) -> float:
         with self._lock:
-            margin = sum(self._weight(index) for index in x)
-        return 1.0 / (1.0 + math.exp(-max(-35.0, min(35.0, margin))))
+            return self._predict_unlocked(_unique_indices(x))
+
+    def predict_with_confidence(self, x: Iterable[int]) -> ModelPrediction:
+        indices = _unique_indices(x)
+        with self._lock:
+            expected_reward = self._predict_unlocked(indices)
+            evidence_count, feature_coverage, feature_support = _feature_support(
+                self.feature_observations,
+                indices,
+            )
+            estimated_accuracy = self._estimated_accuracy_unlocked(feature_support)
+            confidence = self._confidence_unlocked(feature_support)
+        return ModelPrediction(
+            expected_reward=expected_reward,
+            confidence=confidence,
+            evidence_count=evidence_count,
+            feature_coverage=feature_coverage,
+            estimated_accuracy=estimated_accuracy,
+        )
 
     def update(self, x: Iterable[int], reward: float) -> float:
-        bounded_reward = max(0.0, min(1.0, float(reward)))
+        prediction, _update_count = self._update_with_count(x, reward)
+        return prediction
+
+    def _update_with_count(self, x: Iterable[int], reward: float) -> tuple[float, int]:
+        """Train once and return the sequence number assigned by that update."""
+        reward_value = float(reward)
+        if not math.isfinite(reward_value):
+            raise ValueError("reward must be finite")
+        bounded_reward = max(0.0, min(1.0, reward_value))
+        indices = _unique_indices(x)
         with self._lock:
-            indices = tuple(x)
-            prediction = self.predict(indices)
+            prediction = self._predict_unlocked(indices)
+            predicted_positive = prediction >= 0.5
+            actual_positive = bounded_reward >= 0.5
+            if predicted_positive == actual_positive:
+                self.correct_count += 1
+            self.absolute_error_sum += abs(prediction - bounded_reward)
             gradient = prediction - bounded_reward
             for index in indices:
                 old_n = self.n.get(index, 0.0)
@@ -52,60 +109,156 @@ class HashedFtrlModel:
                 sigma = (math.sqrt(new_n) - math.sqrt(old_n)) / self.alpha
                 self.z[index] = self.z.get(index, 0.0) + gradient - sigma * self._weight(index)
                 self.n[index] = new_n
+                self.feature_observations[index] = self.feature_observations.get(index, 0) + 1
             self.update_count += 1
-            return prediction
+            return prediction, self.update_count
 
     def save(self, path: str | Path) -> None:
         """Atomically persist the model: tmp file + os.replace, single artifact on disk."""
         target = Path(path)
-        with self._lock:
-            indices = sorted(self.z.keys() | self.n.keys())
-            blob = bytearray(
-                _HEADER.pack(
-                    _MAGIC,
-                    _FORMAT_VERSION,
-                    HASH_DIM,
-                    self.alpha,
-                    self.beta,
-                    self.l1,
-                    self.l2,
-                    self.update_count,
-                    len(indices),
+        with self._save_lock:
+            with self._lock:
+                indices = sorted(self.z.keys() | self.n.keys() | self.feature_observations.keys())
+                blob = bytearray(
+                    _HEADER.pack(
+                        _MAGIC,
+                        _FORMAT_VERSION,
+                        FEATURE_SCHEMA_VERSION,
+                        HASH_DIM,
+                        self.alpha,
+                        self.beta,
+                        self.l1,
+                        self.l2,
+                        self.update_count,
+                        len(indices),
+                        self.correct_count,
+                        self.absolute_error_sum,
+                    )
                 )
+                for index in indices:
+                    blob += _RECORD.pack(
+                        index,
+                        self.z.get(index, 0.0),
+                        self.n.get(index, 0.0),
+                        self.feature_observations.get(index, 0),
+                    )
+            target.parent.mkdir(parents=True, exist_ok=True)
+            descriptor, tmp_name = tempfile.mkstemp(
+                dir=target.parent,
+                prefix=f".{target.name}.",
+                suffix=".tmp",
             )
-            for index in indices:
-                blob += _RECORD.pack(index, self.z.get(index, 0.0), self.n.get(index, 0.0))
-        target.parent.mkdir(parents=True, exist_ok=True)
-        tmp = target.with_name(target.name + ".tmp")
-        tmp.write_bytes(blob)
-        os.replace(tmp, target)
+            try:
+                with os.fdopen(descriptor, "wb") as stream:
+                    stream.write(blob)
+                    stream.flush()
+                    os.fsync(stream.fileno())
+                os.replace(tmp_name, target)
+            except BaseException:
+                try:
+                    os.close(descriptor)
+                except OSError:
+                    pass
+                Path(tmp_name).unlink(missing_ok=True)
+                raise
 
     def load(self, path: str | Path) -> bool:
         """Load persisted weights; on any mismatch start from zero (lossable by design)."""
         try:
             blob = Path(path).read_bytes()
         except OSError:
-            return False
+            return self._reset_after_failed_load()
         if len(blob) < _HEADER.size:
-            return False
-        magic, version, hash_dim, alpha, beta, l1, l2, update_count, feature_count = _HEADER.unpack_from(blob)
-        if magic != _MAGIC or version != _FORMAT_VERSION or hash_dim != HASH_DIM:
-            return False
+            return self._reset_after_failed_load()
+        (
+            magic,
+            version,
+            feature_schema,
+            hash_dim,
+            alpha,
+            beta,
+            l1,
+            l2,
+            update_count,
+            feature_count,
+            correct_count,
+            absolute_error_sum,
+        ) = _HEADER.unpack_from(blob)
+        if (
+            magic != _MAGIC
+            or version != _FORMAT_VERSION
+            or feature_schema != FEATURE_SCHEMA_VERSION
+            or hash_dim != HASH_DIM
+        ):
+            return self._reset_after_failed_load()
         if _HYPERPARAMS.pack(alpha, beta, l1, l2) != _HYPERPARAMS.pack(self.alpha, self.beta, self.l1, self.l2):
-            return False
-        if len(blob) != _HEADER.size + feature_count * _RECORD.size:
-            return False
+            return self._reset_after_failed_load()
+        if (
+            len(blob) != _HEADER.size + feature_count * _RECORD.size
+            or correct_count > update_count
+            or not math.isfinite(absolute_error_sum)
+            or absolute_error_sum < 0.0
+            or absolute_error_sum > update_count + 1e-6
+        ):
+            return self._reset_after_failed_load()
         z: dict[int, float] = {}
         n: dict[int, float] = {}
+        feature_observations: dict[int, int] = {}
+        seen_indices: set[int] = set()
         for offset in range(_HEADER.size, len(blob), _RECORD.size):
-            index, z_value, n_value = _RECORD.unpack_from(blob, offset)
+            index, z_value, n_value, observation_count = _RECORD.unpack_from(blob, offset)
+            if (
+                index >= HASH_DIM
+                or index in seen_indices
+                or not math.isfinite(z_value)
+                or not math.isfinite(n_value)
+                or n_value < 0.0
+                or observation_count > update_count
+            ):
+                return self._reset_after_failed_load()
+            seen_indices.add(index)
             z[index] = z_value
             n[index] = n_value
+            if observation_count:
+                feature_observations[index] = observation_count
         with self._lock:
             self.z = z
             self.n = n
+            self.feature_observations = feature_observations
             self.update_count = int(update_count)
+            self.correct_count = int(correct_count)
+            self.absolute_error_sum = float(absolute_error_sum)
         return True
+
+    def _predict_unlocked(self, indices: tuple[int, ...]) -> float:
+        margin = sum(self._weight(index) for index in indices)
+        return 1.0 / (1.0 + math.exp(-max(-35.0, min(35.0, margin))))
+
+    def _estimated_accuracy_unlocked(self, feature_support: float) -> float:
+        if self.update_count <= 0 or feature_support <= 0.0:
+            return 0.0
+        # Laplace smoothing keeps a tiny sample from claiming certainty.
+        empirical_accuracy = (self.correct_count + 1.0) / (self.update_count + 2.0)
+        return max(0.0, min(1.0, empirical_accuracy * feature_support))
+
+    def _confidence_unlocked(self, feature_support: float) -> float:
+        if self.update_count <= 0 or feature_support <= 0.0:
+            return 0.0
+        update_support = 1.0 - math.exp(-self.update_count / _CONFIDENCE_UPDATE_SCALE)
+        accuracy = (self.correct_count + 1.0) / (self.update_count + 2.0)
+        mae_reliability = 1.0 - min(1.0, self.absolute_error_sum / self.update_count)
+        reliability = 0.5 * accuracy + 0.5 * mae_reliability
+        return max(0.0, min(1.0, feature_support * update_support * reliability))
+
+    def _reset_after_failed_load(self) -> bool:
+        with self._lock:
+            self.z.clear()
+            self.n.clear()
+            self.feature_observations.clear()
+            self.update_count = 0
+            self.correct_count = 0
+            self.absolute_error_sum = 0.0
+        return False
 
     def _weight(self, index: int) -> float:
         z_value = self.z.get(index, 0.0)
@@ -127,11 +280,16 @@ def predict_expected_reward(x: Iterable[int]) -> float:
     return MODEL.predict(x)
 
 
+def predict_reward(x: Iterable[int]) -> ModelPrediction:
+    _ensure_loaded()
+    return MODEL.predict_with_confidence(x)
+
+
 def update_expected_reward(x: Iterable[int], reward: float) -> float:
     """Train in place; every `frontier_model_save_every_updates` updates hit disk once."""
     _ensure_loaded()
-    prediction = MODEL.update(x, reward)
-    if MODEL.update_count % _settings().frontier_model_save_every_updates == 0:
+    prediction, update_count = MODEL._update_with_count(x, reward)
+    if update_count % _settings().frontier_model_save_every_updates == 0:
         save_model()
     return prediction
 
@@ -150,6 +308,40 @@ def _ensure_loaded() -> None:
         if not _loaded:
             MODEL.load(_settings().frontier_model_path)
             _loaded = True
+
+
+def _unique_indices(values: Iterable[int]) -> tuple[int, ...]:
+    indices: list[int] = []
+    seen: set[int] = set()
+    for value in values:
+        if not isinstance(value, int) or isinstance(value, bool):
+            raise TypeError("feature indices must be integers")
+        if value < 0 or value >= HASH_DIM:
+            raise ValueError(f"feature index must be in [0, {HASH_DIM})")
+        if value not in seen:
+            seen.add(value)
+            indices.append(value)
+    return tuple(indices)
+
+
+def _feature_support(
+    observations: dict[int, int],
+    indices: tuple[int, ...],
+) -> tuple[int, float, float]:
+    if not indices:
+        return 0, 0.0, 0.0
+    counts = [observations.get(index, 0) for index in indices]
+    ordered = sorted(counts)
+    evidence_count = ordered[(len(ordered) - 1) // 2]
+    feature_coverage = sum(count > 0 for count in counts) / len(counts)
+    mean_support = sum(
+        1.0 - math.exp(-count / _CONFIDENCE_EVIDENCE_SCALE)
+        for count in counts
+    ) / len(counts)
+    # Coverage is applied separately so a handful of very frequent structural
+    # features cannot make a mostly unseen text context look familiar.
+    feature_support = mean_support * feature_coverage
+    return evidence_count, feature_coverage, feature_support
 
 
 def _settings():

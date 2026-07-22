@@ -2,6 +2,12 @@
 
 > **2026-07-11 取代注**：本报告写作时的 scorer-version 机制（`topic_scorer_versions` 表 / `topic_scorer_training.py` / `topic_scorer_versions.py` 默认权重版本化）已删除——规则打分权重/阈值现为代码常量，FTRL 权重持久化为单个 WAFT 文件；`urls` 单表已拆为 `get_urls`/`post_urls`（`docs/2026-07-10-get-post-split-and-sweep-frontier-design.md`）。下文相关文件/机制引用按写作原样保留，仅作研究背景。
 
+> **2026-07-20 相关性取代注**：本报告关于 URL token、path/query、
+> same-domain、host/apex 记忆、site-type 以及 `title`/`aria-label` 特征的
+> 现状描述和建议均已被 `docs/2026-07-20-visible-dom-topic-learning-design.md`
+> 取代。当前相关性只使用链接可见文本、可见上下文和有限 DOM 布局；下文
+> URL-aware 内容仅保留为历史研究记录，不是现行实现或后续施工依据。
+
 ## 执行摘要
 
 `tqobqbq/webarchiver` 已经不是一个“从零开始”的主题爬虫原型，而是一个**已具备单主题 frontier、规则相关性打分、在线 FTRL 优先级修正、人审标注表、fast-feedback 训练通道**的归档爬虫骨架。README 明确写到项目当前的 Stage 1 topic frontier 会读取 `config/topic-profile.json`，按主题相关性对发现的 URL 排序，并通过 `/api/topic-review/queue` 与 `/api/topic-review/labels` 支持人工复核；同时仓库也明确承认“目标态与过渡实现并存”，代码与主文档冲突默认视为实现债务。

@@ -263,6 +263,62 @@ def test_platform_fake_db_fallback_reuses_script_codec_assert_without_rerunning(
     assert "_site_ai_codec_assert" not in result.result
 
 
+def test_platform_uses_raw_html_fallback_when_capture_artifact_is_derived_json(
+    tmp_path,
+    monkeypatch,
+):
+    from sqlalchemy import create_engine
+    from sqlalchemy.orm import sessionmaker
+
+    from webarchiver.db.session import Base
+    from webarchiver.site_ai import execution_assertions
+
+    engine = create_engine("sqlite+pysqlite:///:memory:", future=True)
+    Base.metadata.create_all(engine)
+    db = sessionmaker(bind=engine, future=True)()
+    seen: dict[str, object] = {}
+
+    class _AssertResult:
+        def to_json(self):
+            return {"status": "ok", "drift": [], "extracted": {"title": "Item"}}
+
+    monkeypatch.setattr(
+        execution_assertions,
+        "capture_artifact_ref",
+        lambda *_args, **_kwargs: (
+            object(),
+            7,
+            "application/json; profile=webarchiver.site-ai-useful-artifact-v1",
+        ),
+    )
+    monkeypatch.setattr(execution_assertions, "load_codec", lambda *_args, **_kwargs: object())
+
+    def assert_extract(_codec, html):
+        seen["html"] = html
+        return _AssertResult()
+
+    monkeypatch.setattr(execution_assertions, "assert_extract", assert_extract)
+    try:
+        result = execution_assertions.assert_codec_capture(
+            db,
+            url="https://shop.example/p/1",
+            package=SimpleNamespace(id=1, package_path=str(tmp_path)),
+            capture_kind="get",
+            capture_id=9,
+            script_path="0.py",
+            artifact_storage_factory=lambda: (_ for _ in ()).throw(
+                AssertionError("derived artifact must not be decoded as HTML")
+            ),
+            fallback_html="<html><h1>Item</h1></html>",
+        )
+    finally:
+        db.close()
+        engine.dispose()
+
+    assert seen["html"] == "<html><h1>Item</h1></html>"
+    assert result["status"] == "ok"
+
+
 def test_record_json_preserves_only_codec_quality_private_field():
     from webarchiver.site_ai.records import _record_json
 
@@ -332,6 +388,194 @@ def test_derive_codec_meta_preserves_codec_contract_fields():
     assert meta["volatiles"]["csrf"]["min_len"] == 16
     assert meta["defaults"] == {"ad_slot": ""}
     assert meta["schema_migration"]["renamed"] == {"name": "title"}
+
+
+def test_codec_governance_accepts_and_round_trips_runtime_enrichment() -> None:
+    from webarchiver.site_ai.codec_governance import prepare_codec_template
+    from webarchiver.site_ai.template_tree.codec import from_codec_html
+
+    template = Template(
+        parts=["<main><h1>", Hole(field="title"), "</h1></main>"],
+        meta={
+            "record_schema": {
+                "record_type": "article",
+                "required_fields": ["source_url", "title", "body"],
+                "optional_fields": ["media"],
+                "key_fields": ["source_url"],
+            },
+            "semantic_policy": {"useful_data": ["title", "body", "media"]},
+            "runtime_enrichment": {"fields": ["body", "media"]},
+            "runtime_asserts": {
+                "body_not_empty": True,
+                "render_must_include": ["title", "body", "media"],
+            },
+        },
+    )
+
+    prepared = prepare_codec_template(template, apex_hostname="example.com")
+    source = to_codec_html(prepared)
+    parsed = from_codec_html(source)
+
+    assert parsed.meta["runtime_enrichment"] == {"fields": ["body", "media"]}
+    assert to_codec_html(parsed) == source
+
+
+@pytest.mark.parametrize(
+    ("runtime_fields", "message"),
+    [
+        (["title"], "overlap codec-owned fields"),
+        (["body"], "absent from record_schema"),
+    ],
+)
+def test_codec_governance_rejects_invalid_runtime_enrichment(
+    runtime_fields: list[str],
+    message: str,
+) -> None:
+    from webarchiver.site_ai.codec_governance import prepare_codec_template
+    from webarchiver.site_ai.errors import SitePackageError
+
+    template = Template(
+        parts=["<h1>", Hole(field="title"), "</h1>"],
+        meta={
+            "record_schema": {
+                "record_type": "article",
+                "required_fields": ["source_url", "title"],
+                "optional_fields": [],
+                "key_fields": ["source_url"],
+            },
+            "semantic_policy": {"useful_data": ["title"]},
+            "runtime_enrichment": {"fields": runtime_fields},
+        },
+    )
+
+    with pytest.raises(SitePackageError, match=message):
+        prepare_codec_template(template, apex_hostname="example.com")
+
+
+def test_codec_merge_keeps_runtime_fields_and_discards_unverified_codec_values() -> None:
+    from webarchiver.site_ai.execution_assertions import records_with_codec_extraction
+
+    records = [
+        {
+            "source_url": "https://example.com/a",
+            "title": "unverified script title",
+            "summary": "unverified optional codec value",
+            "body": "complete API body",
+        }
+    ]
+    merged = records_with_codec_extraction(
+        records,
+        {"extracted": {"title": "HTML title"}},
+        payload={},
+        url="https://example.com/a",
+        script_id=3,
+        runtime_enrichment_fields=["body"],
+        codec_owned_fields=["title", "summary"],
+    )
+
+    assert merged == [
+        {
+            "source_url": "https://example.com/a",
+            "title": "HTML title",
+            "body": "complete API body",
+        }
+    ]
+
+
+def test_codec_merge_projects_mechanical_extraction_fields_out_of_public_record() -> None:
+    from webarchiver.site_ai.codec_governance import prepare_codec_template
+    from webarchiver.site_ai.contracts import TemplateContract
+    from webarchiver.site_ai.execution_assertions import records_with_codec_extraction
+
+    template = Template(
+        parts=["<h1>", Hole(field="title"), "</h1>", Hole(field="region_71")],
+        meta={
+            "record_schema": {
+                "record_type": "article",
+                "required_fields": ["source_url", "title"],
+                "optional_fields": [],
+                "key_fields": ["source_url"],
+            },
+            "semantic_policy": {"useful_data": ["title"]},
+            "runtime_asserts": {"body_not_empty": False},
+        },
+    )
+    contract = TemplateContract.from_template(
+        prepare_codec_template(template, apex_hostname="example.com")
+    )
+    merged = records_with_codec_extraction(
+        [{
+            "source_url": "https://example.com/a",
+            "title": "unverified",
+            "region_71": "script value",
+        }],
+        {"extracted": {"title": "HTML title", "region_71": "mechanical"}},
+        payload={},
+        url="https://example.com/a",
+        script_id=3,
+        codec_owned_fields=["title"],
+        contract=contract,
+    )
+
+    assert merged == [{"source_url": "https://example.com/a", "title": "HTML title"}]
+
+
+def test_codec_merge_rejects_codec_output_for_runtime_owned_field() -> None:
+    from webarchiver.site_ai.execution_assertions import records_with_codec_extraction
+    from webarchiver.site_ai.runtime_assertions import SiteAiAssertionError
+
+    with pytest.raises(SiteAiAssertionError, match="runtime enrichment collides"):
+        records_with_codec_extraction(
+            [{"source_url": "https://example.com/a", "body": "api"}],
+            {"extracted": {"body": "html"}},
+            payload={},
+            url="https://example.com/a",
+            script_id=3,
+            runtime_enrichment_fields=["body"],
+            codec_owned_fields=[],
+        )
+
+
+def test_derive_codec_meta_defaults_body_assert_from_schema_when_omitted():
+    listing = Template(
+        parts=["<h1>", Hole(field="title"), "</h1>"],
+        meta={"runtime_asserts": {"title_min_chars": 1}},
+    )
+    detail = Template(
+        parts=["<article>", Hole(field="body"), "</article>"],
+        meta={
+            "record_schema": {
+                "record_type": "article",
+                "required_fields": ["source_url", "body"],
+                "optional_fields": [],
+                "key_fields": ["source_url"],
+            },
+            "runtime_asserts": {"render_must_include": ["body"]},
+        },
+    )
+
+    listing_meta = derive_codec_meta(listing, apex_hostname="shop.example")
+    detail_meta = derive_codec_meta(detail, apex_hostname="shop.example")
+
+    assert listing_meta["runtime_asserts"] == {
+        "title_min_chars": 1,
+        "body_not_empty": False,
+    }
+    assert detail_meta["runtime_asserts"] == {
+        "render_must_include": ["body"],
+        "body_not_empty": True,
+    }
+
+
+def test_derive_codec_meta_preserves_explicit_body_assert():
+    template = Template(
+        parts=["<article>", Hole(field="body"), "</article>"],
+        meta={"runtime_asserts": {"body_not_empty": False}},
+    )
+
+    assert derive_codec_meta(template, apex_hostname="shop.example")[
+        "runtime_asserts"
+    ]["body_not_empty"] is False
 
 
 def test_prepare_codec_template_preserves_owned_attr_prefixes():

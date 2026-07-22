@@ -3,6 +3,8 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any
 
+from webarchiver.scoring.link_context import LinkDomContext
+
 if TYPE_CHECKING:
     from selectolax.parser import HTMLParser
 
@@ -44,9 +46,12 @@ class HtmlDiscoveryContext:
 class CandidateScore:
     relevance_score: int = 0
     discovery_score: int = 0
-    cost_penalty: int = 0
     rule_score: int = 0
-    ml_score: float = 0.0
+    ml_score: float = 0.5
+    ml_confidence: float = 0.0
+    ml_evidence_count: int = 0
+    ml_feature_coverage: float = 0.0
+    ml_estimated_accuracy: float = 0.0
     priority_score: int = 0
     uncertainty_score: int = 100
     breakdown: dict[str, int] = field(default_factory=dict)
@@ -63,13 +68,10 @@ class UrlCandidate:
     raw_value: str
     anchor_text: str | None = None
     surrounding_text: str | None = None
-    title_text: str | None = None
-    dom_region: str | None = None
-    rel: str | None = None
+    dom: LinkDomContext | None = None
     canonical_key: str | None = None
     decision: str = "accepted"
     reject_reason: str | None = None
-    penalty_reasons: tuple[str, ...] = ()
     admission_reason: str | None = None
     url_id: int | None = None
     score: CandidateScore = field(default_factory=CandidateScore)
@@ -81,3 +83,9 @@ class UrlCandidate:
     @property
     def rejected(self) -> bool:
         return self.decision != "accepted"
+
+    @property
+    def dom_region(self) -> str | None:
+        """Region shorthand retained for discovery hook ergonomics."""
+
+        return self.dom.region if self.dom is not None else None

@@ -10,6 +10,9 @@ class CaptureRequest:
     route_id: int | None = None
     trigger: str = "manual"
     extra: dict[str, object] = field(default_factory=dict)
+    # Per-execution capture policy.  Kept out of ``extra`` so it cannot be
+    # mistaken for an HTTP request option by script transports.
+    discover: bool = True
 
 
 @dataclass(slots=True)
@@ -22,6 +25,7 @@ class TrialCaptureRequest:
     route_id: int | None = None
     trigger: str = "trial"
     extra: dict[str, object] = field(default_factory=dict)
+    discover: bool = True
 
 
 @dataclass(slots=True)

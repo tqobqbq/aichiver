@@ -32,18 +32,6 @@ class DdlMode(str, Enum):
     ENABLED = "enabled"
 
 
-class PageType(str, Enum):
-    HOME = "home"
-    LISTING = "listing"
-    ARTICLE = "article"
-    THREAD = "thread"
-    AUTHOR = "author"
-    TAG = "tag"
-    ARCHIVE = "archive"
-    SEARCH = "search"
-    OTHER = "other"
-
-
 class TopicPageLabel(str, Enum):
     STRONG = "strong"
     WEAK = "weak"

@@ -192,7 +192,20 @@ class _FakeAgent:
                 phase="write",
                 action="finish",
                 reason="authored",
-                artifacts=FinishArtifacts(scripts=["0.py"], codecs=["0.codec.html"], router="router.py"),
+                artifacts=FinishArtifacts(
+                    scripts=["0.py"],
+                    codecs=["0.codec.html"],
+                    router="router.py",
+                    live_checks=[{
+                        "url": "https://example.com/",
+                        "page_type": "page",
+                        "crawler": "0.py",
+                        "source_capture_ids": [1],
+                        "record_types": ["page"],
+                        "required_fields": ["source_url", "title"],
+                        "min_records": 1,
+                    }],
+                ),
             )
         return AgentTurnResult(envelope=envelope, session_id="dry-run")
 

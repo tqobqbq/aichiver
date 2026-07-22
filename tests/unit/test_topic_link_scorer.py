@@ -1,4 +1,5 @@
 from webarchiver.scoring.link_features import compute_features
+from webarchiver.scoring.link_context import LinkDomContext
 from webarchiver.scoring.topic_link_scorer import (
     DEFAULT_TOPIC_SCORER_PARAMETERS,
     TopicScorerParameters,
@@ -11,6 +12,10 @@ from webarchiver.scoring.topic_profile import TopicProfile, TopicSeedUrl
 
 def _seed_urls() -> tuple[TopicSeedUrl, ...]:
     return (TopicSeedUrl("https://example.com/topic/maria-sama"),)
+
+
+def _dom(region: str = "body") -> LinkDomContext:
+    return LinkDomContext.bounded(region=region)
 
 
 def test_any_term_matches_accepts_text_then_terms() -> None:
@@ -28,18 +33,16 @@ def test_score_topic_link_rewards_alias_matches_and_main_content_context() -> No
         approved_terms=("福沢祐巳",),
     )
     features = compute_features(
-        source_url="https://example.com/post/1",
-        target_url="https://other.example.org/topic/maria-sama",
         anchor_text="マリみて",
         surrounding_text="マリア様がみてるのまとめ",
-        dom_region="main",
+        dom=_dom("main"),
         source_page_score=80,
     )
 
     result = score_topic_link(profile, features)
 
     assert result.hit_score >= 70
-    assert result.uncertainty_score <= 30
+    assert result.rule_gap_score <= 30
     assert result.breakdown["anchor_match"] > 0
     assert result.breakdown["surrounding_text_match"] > 0
     assert result.breakdown["main_region_bonus"] > 0
@@ -55,28 +58,27 @@ def test_score_topic_link_exposes_reproducible_feature_log() -> None:
         approved_terms=(),
     )
     features = compute_features(
-        source_url="https://example.com/post/1",
-        target_url="https://example.com/search?q=maria-sama",
         anchor_text="マリみて",
         surrounding_text="マリみて search result",
-        dom_region="related",
+        dom=_dom("related"),
         source_page_score=70,
     )
 
     result = score_topic_link(profile, features)
 
     assert result.feature_log == {
-        "same_domain": True,
-        "likely_content_path": False,
-        "looks_like_trap": True,
         "dom_region": "related",
+        "dom_path": (),
+        "container_tag": "unknown",
+        "link_position": "unknown",
+        "container_link_count": "0",
+        "container_text_length": "0",
         "source_page_score": 70,
         "matched_signals": [
             "anchor_match",
             "surrounding_text_match",
             "boilerplate_region_penalty",
             "source_page_bonus",
-            "trap_penalty",
         ],
     }
 
@@ -91,11 +93,9 @@ def test_score_topic_link_penalizes_footer_and_negative_term_collisions() -> Non
         approved_terms=(),
     )
     features = compute_features(
-        source_url="https://example.com/",
-        target_url="https://example.com/search?q=maria-sama+fanfiction",
         anchor_text="fanfiction",
         surrounding_text="fanfiction links",
-        dom_region="footer",
+        dom=_dom("footer"),
         source_page_score=10,
     )
 
@@ -119,11 +119,9 @@ def test_score_topic_link_penalizes_boilerplate_context_regions() -> None:
     scored_regions = {}
     for region in ("nav", "aside", "sidebar", "related", "comment"):
         features = compute_features(
-            source_url="https://example.com/",
-            target_url="https://example.com/topic/maria-sama",
             anchor_text="マリア様がみてる",
             surrounding_text="マリア様がみてる related links",
-            dom_region=region,
+            dom=_dom(region),
         )
 
         result = score_topic_link(profile, features)
@@ -134,15 +132,34 @@ def test_score_topic_link_penalizes_boilerplate_context_regions() -> None:
     main_result = score_topic_link(
         profile,
         compute_features(
-            source_url="https://example.com/",
-            target_url="https://example.com/topic/maria-sama",
             anchor_text="マリア様がみてる",
             surrounding_text="マリア様がみてる article body",
-            dom_region="main",
+            dom=_dom("main"),
         ),
     )
 
     assert all(score < main_result.hit_score for score in scored_regions.values())
+
+
+def test_score_topic_link_rewards_article_content_region() -> None:
+    profile = TopicProfile(
+        canonical_name="Maria-sama ga Miteru",
+        aliases=("マリア様がみてる",),
+        transliterations=(),
+        negative_terms=(),
+        seed_urls=_seed_urls(),
+        approved_terms=(),
+    )
+
+    result = score_topic_link(
+        profile,
+        compute_features(
+            anchor_text="マリア様がみてる",
+            dom=_dom("article"),
+        ),
+    )
+
+    assert result.breakdown["main_region_bonus"] > 0
 
 
 def test_score_topic_link_counts_approved_terms_as_positive_topic_terms() -> None:
@@ -155,8 +172,6 @@ def test_score_topic_link_counts_approved_terms_as_positive_topic_terms() -> Non
         approved_terms=("福沢祐巳",),
     )
     features = compute_features(
-        source_url="https://example.com/post/1",
-        target_url="https://example.com/topic/maria-sama",
         anchor_text="福沢祐巳",
         surrounding_text="福沢祐巳の登場回まとめ",
         source_page_score=0,
@@ -169,7 +184,7 @@ def test_score_topic_link_counts_approved_terms_as_positive_topic_terms() -> Non
     assert result.breakdown["approved_term_match"] == 10
 
 
-def test_score_topic_link_rewards_topic_terms_in_target_url_tokens() -> None:
+def test_score_topic_link_uses_only_visible_text_not_target_identity() -> None:
     profile = TopicProfile(
         canonical_name="Maria-sama ga Miteru",
         aliases=(),
@@ -179,18 +194,16 @@ def test_score_topic_link_rewards_topic_terms_in_target_url_tokens() -> None:
         approved_terms=("Fukuzawa Yumi",),
     )
     features = compute_features(
-        source_url="https://example.com/post/1",
-        target_url="https://other.example.org/wiki/Fukuzawa-Yumi",
         anchor_text="Profile",
         surrounding_text="Character profile",
-        dom_region="main",
+        dom=_dom("main"),
         source_page_score=0,
     )
 
     result = score_topic_link(profile, features)
 
-    assert result.breakdown["url_token_match"] == 20
-    assert result.hit_score == 30
+    assert result.hit_score == 10
+    assert "url_token_match" not in result.breakdown
 
 
 def test_score_topic_link_does_not_penalize_negative_source_page_score() -> None:
@@ -203,8 +216,6 @@ def test_score_topic_link_does_not_penalize_negative_source_page_score() -> None
         approved_terms=(),
     )
     features = compute_features(
-        source_url="https://example.com/post/1",
-        target_url="https://example.com/topic/maria-sama",
         anchor_text="マリみて",
         source_page_score=-1,
     )
@@ -226,11 +237,9 @@ def test_parameterized_scorer_reproduces_default_rule_version() -> None:
         approved_terms=("福沢祐巳",),
     )
     features = compute_features(
-        source_url="https://example.com/post/1",
-        target_url="https://example.com/wiki/Fukuzawa-Yumi",
         anchor_text="マリみて",
         surrounding_text="福沢祐巳",
-        dom_region="main",
+        dom=_dom("main"),
         source_page_score=80,
     )
 
@@ -238,41 +247,6 @@ def test_parameterized_scorer_reproduces_default_rule_version() -> None:
     parameterized = score_topic_link_with_parameters(profile, features, DEFAULT_TOPIC_SCORER_PARAMETERS)
 
     assert parameterized == legacy
-
-
-def test_default_scorer_applies_trap_penalty() -> None:
-    profile = TopicProfile(
-        canonical_name="Maria-sama ga Miteru",
-        aliases=("マリみて",),
-        transliterations=(),
-        negative_terms=(),
-        seed_urls=_seed_urls(),
-        approved_terms=(),
-    )
-    features = compute_features(
-        source_url="https://example.com/post/1",
-        target_url="https://example.com/search?q=maria-sama",
-        anchor_text="マリみて",
-    )
-
-    result = score_topic_link(profile, features)
-
-    assert result.breakdown["anchor_match"] == 40
-    assert result.breakdown["trap_penalty"] == -25
-    assert result.hit_score == 15
-
-
-def test_compute_features_flags_repeated_query_parameter_traps() -> None:
-    features = compute_features(
-        source_url="https://example.com/post/1",
-        target_url=(
-            "https://example.com/products?color=red&color=blue&color=green&color=black&"
-            "sort=price&view=grid&session=abc&ref=nav"
-        ),
-        anchor_text="Products",
-    )
-
-    assert features.looks_like_trap is True
 
 
 def test_custom_parameters_change_score_breakdown() -> None:
@@ -285,13 +259,10 @@ def test_custom_parameters_change_score_breakdown() -> None:
         approved_terms=(),
     )
     features = compute_features(
-        source_url="https://example.com/post/1",
-        target_url="https://example.com/topic/maria-sama",
         anchor_text="マリみて",
     )
     params = TopicScorerParameters(
         weights={**DEFAULT_TOPIC_SCORER_PARAMETERS.weights, "anchor_match": 55},
-        thresholds=DEFAULT_TOPIC_SCORER_PARAMETERS.thresholds,
     )
 
     result = score_topic_link_with_parameters(profile, features, params)

@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 from pathlib import Path
-from typing import Any, Callable
+from typing import AbstractSet, Any, Callable
 
 from sqlalchemy.orm import Session
 
@@ -111,6 +111,7 @@ class ArchiveService:
         url: str,
         *,
         proxy_url: str | None = None,
+        discover: bool | None = None,
         request_method: str | None = None,
         request_body: object | None = None,
         request_content_type: str | None = None,
@@ -124,6 +125,8 @@ class ArchiveService:
                     capture_extra["request_body"] = request_body
                 if request_content_type is not None:
                     capture_extra["request_content_type"] = request_content_type
+                if discover is not None:
+                    capture_extra["discover"] = bool(discover)
                 result = self.script_execution.execute_url(db, url=url, **capture_extra)
         except TrialExecutionError as exc:
             return failure_payload(
@@ -169,8 +172,18 @@ class ArchiveService:
         script_id: int,
         use_worker: bool = False,
         include_readability_signal: bool = False,
+        discover: bool | None = None,
     ) -> dict[str, object]:
-        result = self.script_execution.execute_with_script(db, url=url, script_id=script_id, use_worker=use_worker)
+        capture_kwargs: dict[str, object] = {}
+        if discover is not None:
+            capture_kwargs["discover"] = bool(discover)
+        result = self.script_execution.execute_with_script(
+            db,
+            url=url,
+            script_id=script_id,
+            use_worker=use_worker,
+            **capture_kwargs,
+        )
         _index_capture_for_replay(db, result)
         payload = _capture_result_payload(url, result)
         if include_readability_signal and isinstance(result.capture_id, int) and result.capture_kind:
@@ -198,9 +211,16 @@ class ArchiveService:
         db: Session,
         *,
         proxy_url: str | None = None,
+        discover: bool | None = None,
+        exclude_url_ids: AbstractSet[int] | None = None,
     ) -> dict[str, object] | None:
+        runner_kwargs: dict[str, object] = {}
+        if exclude_url_ids is not None:
+            runner_kwargs["exclude_url_ids"] = exclude_url_ids
+        if discover is not None:
+            runner_kwargs["discover"] = bool(discover)
         with use_capture_proxy(proxy_url):
-            result = self.frontier_runner.run_next(db)
+            result = self.frontier_runner.run_next(db, **runner_kwargs)
         if isinstance(result, dict):
             self._attach_site_ai_generation(db, result)
         return result

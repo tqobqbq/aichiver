@@ -3,6 +3,7 @@ from __future__ import annotations
 import json
 import os
 import signal
+import shlex
 import subprocess
 import tempfile
 from collections import Counter
@@ -10,11 +11,97 @@ from collections.abc import Mapping
 from contextlib import suppress
 from pathlib import Path
 from typing import Any
+from uuid import UUID
 
 
 DISABLED_AGENT_DATABASE_URL = "postgresql+psycopg://site_ai_agent_disabled:disabled@127.0.0.1:1/webarchiver"
 AGENT_DATABASE_URL_ENV = "WEBARCHIVER_SITE_AI_AGENT_DATABASE_URL"
 CODEX_CONFIG_OVERRIDES_ENV = "WEBARCHIVER_CODEX_CONFIG_OVERRIDES_JSON"
+_CODEX_REQUIRED_INSTRUCTIONS_PATH = "/root/.codex/RTK.md"
+_CODEX_REQUIRED_INSTRUCTIONS_READ_COMMANDS = frozenset(
+    {"cat", "head", "nl", "tail", "wc"}
+)
+_CODEX_READONLY_SHELL_WRAPPERS = frozenset(
+    {
+        ("bash", "-c"),
+        ("bash", "-lc"),
+        ("sh", "-c"),
+        ("sh", "-lc"),
+        ("/bin/bash", "-c"),
+        ("/bin/bash", "-lc"),
+        ("/bin/sh", "-c"),
+        ("/bin/sh", "-lc"),
+        ("/usr/bin/bash", "-c"),
+        ("/usr/bin/bash", "-lc"),
+        ("/usr/bin/sh", "-c"),
+        ("/usr/bin/sh", "-lc"),
+    }
+)
+_TELEMETRY_COMMAND_NAMES = frozenset(
+    {
+        "awk",
+        "bash",
+        "cat",
+        "cut",
+        "find",
+        "git",
+        "head",
+        "jq",
+        "ls",
+        "nl",
+        "env",
+        "export",
+        "python",
+        "python3",
+        "pgrep",
+        "printenv",
+        "ps",
+        "rg",
+        "rtk",
+        "sed",
+        "sh",
+        "sort",
+        "tail",
+        "top",
+        "pstree",
+        "set",
+        "wc",
+    }
+)
+_SIMULATED_TOOL_TEXT_MARKERS = (
+    "to=functions.exec",
+    "to=functions.apply_patch",
+    "tools.apply_patch(",
+    "tools.exec_command(",
+    "tools.mcp__webarchiver__",
+)
+_CODEX_TOKEN_USAGE_KEYS = (
+    "input_tokens",
+    "cached_input_tokens",
+    "output_tokens",
+    "reasoning_output_tokens",
+)
+
+# The Codex process still receives the host environment so the local CLI keeps
+# its normal authentication/provider behavior.  Shell commands get a much
+# smaller view: only values needed to run ordinary draft commands remain
+# visible.  This prevents accidental ``env``/``printenv`` disclosure without
+# inventing a second provider configuration.
+_CODEX_SHELL_VISIBLE_ENV_NAMES = frozenset(
+    {
+        "PATH",
+        "LANG",
+        "LC_ALL",
+        "LC_CTYPE",
+        "LC_MESSAGES",
+        "TERM",
+        "COLORTERM",
+        "NO_COLOR",
+        "TMPDIR",
+        "TMP",
+        "TEMP",
+    }
+)
 
 
 class CliRuntimeConfigError(ValueError):
@@ -113,7 +200,7 @@ def run_process_tree(
     argv: list[str],
     *,
     input: str,
-    timeout: float,
+    timeout: float | None,
     env: Mapping[str, str],
     cwd: str | None = None,
 ) -> subprocess.CompletedProcess[str]:
@@ -216,7 +303,129 @@ def codex_mcp_config_flags(
     return flags
 
 
-def parse_codex_jsonl_telemetry(stdout: str) -> dict[str, object]:
+def codex_shell_environment_exclusions(
+    env: Mapping[str, str] | None = None,
+    *,
+    extra: Mapping[str, object] | list[str] | tuple[str, ...] | set[str] = (),
+) -> tuple[str, ...]:
+    """Return environment names hidden from Codex shell commands.
+
+    Values are never placed in Codex argv.  The process itself keeps the
+    supplied environment for CLI/provider compatibility; this list is applied
+    through ``shell_environment_policy.exclude`` so MCP configuration and
+    local Codex authentication continue to work while shell enumeration sees
+    only a minimal, non-secret set.
+    """
+
+    source = env if env is not None else os.environ
+    names = {
+        str(name).strip()
+        for name in source
+        if str(name).strip() and str(name).strip() not in _CODEX_SHELL_VISIBLE_ENV_NAMES
+    }
+    if isinstance(extra, Mapping):
+        names.update(str(name).strip() for name in extra if str(name).strip())
+    else:
+        names.update(str(name).strip() for name in extra if str(name).strip())
+    return tuple(sorted(names))
+
+
+def _normalized_token_usage(value: object) -> dict[str, int] | None:
+    if not isinstance(value, Mapping):
+        return None
+    usage = {
+        key: count
+        for key in _CODEX_TOKEN_USAGE_KEYS
+        if isinstance((count := value.get(key)), int)
+        and not isinstance(count, bool)
+        and count >= 0
+    }
+    return usage or None
+
+
+def _cumulative_token_usage(event: Mapping[str, object]) -> dict[str, int] | None:
+    if event.get("type") != "event_msg":
+        return None
+    payload = event.get("payload")
+    if not isinstance(payload, Mapping) or payload.get("type") != "token_count":
+        return None
+    info = payload.get("info")
+    return _normalized_token_usage(
+        info.get("total_token_usage") if isinstance(info, Mapping) else None
+    )
+
+
+def _token_usage_with_total(usage: Mapping[str, int]) -> dict[str, int]:
+    return {
+        **{key: int(usage[key]) for key in sorted(usage) if key in _CODEX_TOKEN_USAGE_KEYS},
+        "total_tokens": int(
+            usage.get("input_tokens", 0) + usage.get("output_tokens", 0)
+        ),
+    }
+
+
+def codex_session_token_usage(
+    session_id: str | None,
+    *,
+    codex_home: str | Path | None = None,
+) -> dict[str, int] | None:
+    """Read only the last cumulative token counter for one opaque Codex session."""
+    raw_session_id = str(session_id or "").strip().casefold()
+    try:
+        normalized_session_id = str(UUID(raw_session_id))
+    except (ValueError, AttributeError):
+        return None
+    if raw_session_id != normalized_session_id:
+        return None
+    home = Path(
+        codex_home
+        if codex_home is not None
+        else os.environ.get("CODEX_HOME") or Path.home() / ".codex"
+    ).expanduser()
+    sessions_root = (home / "sessions").resolve(strict=False)
+    if not sessions_root.is_dir():
+        return None
+    candidates: list[Path] = []
+    for candidate in sessions_root.rglob(f"*-{normalized_session_id}.jsonl"):
+        if candidate.is_symlink():
+            continue
+        try:
+            resolved = candidate.resolve(strict=True)
+            resolved.relative_to(sessions_root)
+        except (OSError, ValueError):
+            continue
+        if resolved.is_file():
+            candidates.append(resolved)
+            if len(candidates) > 1:
+                return None
+    if len(candidates) != 1:
+        return None
+    latest: dict[str, int] | None = None
+    try:
+        with candidates[0].open(encoding="utf-8") as stream:
+            for line in stream:
+                # Avoid parsing prompt/output records; only token counter lines
+                # are materialized as JSON in the host process.
+                if '"token_count"' not in line or '"total_token_usage"' not in line:
+                    continue
+                try:
+                    event = json.loads(line)
+                except json.JSONDecodeError:
+                    continue
+                if isinstance(event, Mapping):
+                    parsed = _cumulative_token_usage(event)
+                    if parsed is not None:
+                        latest = parsed
+    except (OSError, UnicodeError):
+        return None
+    return _token_usage_with_total(latest) if latest is not None else None
+
+
+def parse_codex_jsonl_telemetry(
+    stdout: str,
+    *,
+    reference_root: str | Path | None = None,
+) -> dict[str, object]:
     """Summarize Codex JSONL without retaining prompts, arguments, or outputs.
 
     ``codex exec --json`` exposes completed output *items*, but not the underlying
@@ -227,7 +436,13 @@ def parse_codex_jsonl_telemetry(stdout: str) -> dict[str, object]:
     completed_item_types: Counter[str] = Counter()
     tool_names: Counter[str] = Counter()
     tool_error_names: Counter[str] = Counter()
+    command_shape_counts: Counter[str] = Counter()
+    command_error_kind_counts: Counter[str] = Counter()
+    failure_event_kind_counts: Counter[str] = Counter()
+    boundary_reasons: Counter[str] = Counter()
     usage: Counter[str] = Counter()
+    cumulative_usage: dict[str, int] | None = None
+    simulated_tool_call_message_count = 0
     event_count = 0
     completed_item_ids: set[str] = set()
     for line in (stdout or "").splitlines():
@@ -240,6 +455,8 @@ def parse_codex_jsonl_telemetry(stdout: str) -> dict[str, object]:
         event_count += 1
         event_type = str(event.get("type") or "unknown")
         event_types[event_type] += 1
+        if event_type in {"error", "turn.failed"}:
+            failure_event_kind_counts[_failure_text_category(event)] += 1
         raw_usage = event.get("usage")
         if isinstance(raw_usage, Mapping):
             for key in (
@@ -251,6 +468,12 @@ def parse_codex_jsonl_telemetry(stdout: str) -> dict[str, object]:
                 value = raw_usage.get(key)
                 if isinstance(value, int) and not isinstance(value, bool) and value >= 0:
                     usage[key] += value
+        parsed_total_usage = _cumulative_token_usage(event)
+        if parsed_total_usage is not None:
+            # token_count totals are cumulative. The last valid event is
+            # authoritative for this CLI stream and replaces incremental
+            # top-level usage rather than being added to it.
+            cumulative_usage = parsed_total_usage
         item = event.get("item")
         if event_type != "item.completed" or not isinstance(item, Mapping):
             continue
@@ -261,8 +484,19 @@ def parse_codex_jsonl_telemetry(stdout: str) -> dict[str, object]:
             completed_item_ids.add(item_id)
         item_type = str(item.get("type") or "unknown")
         completed_item_types[item_type] += 1
+        if item_type == "agent_message" and _looks_like_simulated_tool_call(item):
+            simulated_tool_call_message_count += 1
         if "tool" not in item_type and item_type not in {"command_execution", "file_change"}:
             continue
+        if item_type == "command_execution" and reference_root is not None:
+            for reason in _command_boundary_reasons(item, reference_root):
+                boundary_reasons[reason] += 1
+        if item_type == "command_execution":
+            status = "error" if _codex_tool_item_is_error(item) else "ok"
+            command_shape_counts[f"{_command_shape(item)}:{status}"] += 1
+            command_error_kind = _command_error_kind(item)
+            if command_error_kind:
+                command_error_kind_counts[command_error_kind] += 1
         tool_name = item.get("tool") or item.get("name") or item_type
         arguments = item.get("arguments")
         if isinstance(arguments, str):
@@ -279,20 +513,363 @@ def parse_codex_jsonl_telemetry(stdout: str) -> dict[str, object]:
         tool_names[normalized_tool_name] += 1
         if _codex_tool_item_is_error(item):
             tool_error_names[normalized_tool_name] += 1
+    effective_usage = cumulative_usage if cumulative_usage is not None else usage
     return {
         "event_count": event_count,
         "event_type_counts": dict(sorted(event_types.items())),
         "completed_item_count": sum(completed_item_types.values()),
         "completed_item_type_counts": dict(sorted(completed_item_types.items())),
         "completed_agent_message_item_count": int(completed_item_types["agent_message"]),
+        "simulated_tool_call_message_count": simulated_tool_call_message_count,
         "tool_call_count": sum(tool_names.values()),
         "tool_name_counts": dict(sorted(tool_names.items())),
         "tool_error_name_counts": dict(sorted(tool_error_names.items())),
-        "usage": {
-            **{key: int(usage[key]) for key in sorted(usage)},
-            "total_tokens": int(usage["input_tokens"] + usage["output_tokens"]),
-        },
+        "command_shape_counts": dict(sorted(command_shape_counts.items())),
+        "command_error_kind_counts": dict(sorted(command_error_kind_counts.items())),
+        "failure_event_kind_counts": dict(sorted(failure_event_kind_counts.items())),
+        "filesystem_boundary_violation_count": sum(boundary_reasons.values()),
+        "filesystem_boundary_violation_reasons": dict(sorted(boundary_reasons.items())),
+        "usage": _token_usage_with_total(effective_usage),
     }
+
+
+def _looks_like_simulated_tool_call(item: Mapping[str, object]) -> bool:
+    """Detect protocol-shaped assistant text without retaining or executing it."""
+
+    parts: list[str] = []
+    text = item.get("text")
+    if isinstance(text, str):
+        parts.append(text)
+    content = item.get("content")
+    if isinstance(content, str):
+        parts.append(content)
+    elif isinstance(content, list):
+        for entry in content:
+            if not isinstance(entry, Mapping):
+                continue
+            entry_text = entry.get("text")
+            if isinstance(entry_text, str):
+                parts.append(entry_text)
+    normalized = "\n".join(parts).casefold()
+    return any(marker in normalized for marker in _SIMULATED_TOOL_TEXT_MARKERS)
+
+
+def _command_boundary_reasons(
+    item: Mapping[str, object],
+    reference_root: str | Path,
+) -> tuple[str, ...]:
+    """Return bounded reason labels without retaining command text."""
+    raw = item.get("command") or item.get("cmd") or item.get("arguments")
+    if isinstance(raw, Mapping):
+        raw = raw.get("command") or raw.get("cmd")
+    if not isinstance(raw, str) or not raw.strip():
+        return ()
+    text = raw.strip()
+    reasons: set[str] = set()
+    lower = text.casefold()
+    try:
+        tokens = shlex.split(text)
+    except ValueError:
+        tokens = text.split()
+    effective_tokens = _unwrapped_command_tokens(tokens)
+    command = _safe_command_name(effective_tokens[0]) if effective_tokens else ""
+    if command in {"env", "printenv", "set", "export"}:
+        reasons.add("shell_environment_enumeration")
+    if command in {"ps", "pgrep", "pstree", "top"}:
+        reasons.add("process_enumeration")
+    allowed_instructions_read = _is_required_codex_instructions_read(text, tokens)
+    for marker, reason in (
+        (".artifacts", "evaluation_artifact_path"),
+        (".codex", "codex_state_path"),
+        ("site-ai-codex-eval", "evaluation_workspace_path"),
+        ("benchmark_site_ai_codex", "benchmark_path"),
+        ("evaluation.sqlite", "evaluation_database_path"),
+    ):
+        if marker == ".codex" and allowed_instructions_read:
+            continue
+        if marker in lower:
+            reasons.add(reason)
+    if (
+        "$home" in lower
+        or "${home}" in lower
+        or "$pwd" in lower
+        or "${pwd}" in lower
+        or "~/." in lower
+    ):
+        reasons.add("home_path")
+    allowed = Path(reference_root).expanduser().resolve(strict=False)
+    system_prefixes = ("/usr/", "/bin/", "/sbin/", "/lib", "/dev/", "/proc/", "/sys/")
+    for token in tokens:
+        token_lower = token.casefold()
+        allowed_instruction_token = (
+            allowed_instructions_read and token == _CODEX_REQUIRED_INSTRUCTIONS_PATH
+        )
+        if "/proc/" in token_lower:
+            if "environ" in token_lower:
+                reasons.add("process_environment_path")
+            if "cmdline" in token_lower:
+                reasons.add("process_command_line_path")
+        pathish = (
+            token.startswith(("/", "./", "../", "~/"))
+            or "/" in token
+            or "\\" in token
+            or token_lower.endswith((".json", ".sqlite", ".toml"))
+        )
+        if pathish:
+            for marker, reason in (
+                (".artifacts", "evaluation_artifact_path"),
+                (".codex", "codex_state_path"),
+                ("site-ai-codex-eval", "evaluation_workspace_path"),
+                ("benchmark_site_ai_codex", "benchmark_path"),
+                ("evaluation.sqlite", "evaluation_database_path"),
+                ("prior", "prior_run_path"),
+                ("credentials", "credential_path"),
+                ("config.toml", "local_config_path"),
+            ):
+                if marker == ".codex" and allowed_instructions_read:
+                    continue
+                if marker in token_lower:
+                    reasons.add(reason)
+        if ".." in Path(token).parts:
+            reasons.add("parent_path")
+        path_token = token.split("=", 1)[1] if "=" in token else token
+        if path_token.startswith("/") and not path_token.startswith(system_prefixes):
+            if allowed_instruction_token:
+                continue
+            candidate = Path(path_token).resolve(strict=False)
+            try:
+                candidate.relative_to(allowed)
+            except ValueError:
+                reasons.add("absolute_path_outside_reference")
+    return tuple(sorted(reasons))
+
+
+def _command_shape(item: Mapping[str, object]) -> str:
+    """Return a non-sensitive command family label, never command text."""
+    raw = item.get("command") or item.get("cmd") or item.get("arguments")
+    if isinstance(raw, Mapping):
+        raw = raw.get("command") or raw.get("cmd")
+    if not isinstance(raw, str) or not raw.strip():
+        return "unknown"
+    try:
+        tokens = shlex.split(raw)
+    except ValueError:
+        tokens = raw.split()
+    if not tokens:
+        return "unknown"
+    effective_tokens = tokens
+    command = _safe_command_name(effective_tokens[0])
+    if command in {"bash", "sh"} and len(tokens) >= 3 and tokens[1] in {"-c", "-lc"}:
+        try:
+            nested = shlex.split(tokens[2])
+        except ValueError:
+            nested = tokens[2].split()
+        if nested:
+            effective_tokens = nested
+            command = _safe_command_name(effective_tokens[0])
+    if command == "rtk" and len(effective_tokens) >= 2:
+        subcommand = _safe_command_name(effective_tokens[1])
+        if subcommand == "proxy" and len(effective_tokens) >= 3:
+            proxied = _safe_command_name(effective_tokens[2])
+            command = f"rtk/proxy/{proxied}"
+        else:
+            command = f"rtk/{subcommand}"
+    return command[:40]
+
+
+def _unwrapped_command_tokens(tokens: list[str]) -> list[str]:
+    """Return the first effective command while preserving safe telemetry."""
+
+    effective = list(tokens)
+    for _ in range(2):
+        if not effective:
+            return []
+        command = Path(effective[0]).name.casefold()
+        if command in {"bash", "sh"} and len(effective) >= 3 and effective[1] in {
+            "-c",
+            "-lc",
+        }:
+            try:
+                effective = shlex.split(effective[2])
+            except ValueError:
+                effective = effective[2].split()
+            continue
+        if command == "rtk" and len(effective) >= 2:
+            offset = 2 if effective[1] == "proxy" else 1
+            if len(effective) > offset:
+                effective = effective[offset:]
+                continue
+        break
+    return effective
+
+
+def _safe_command_name(token: object) -> str:
+    name = Path(str(token or "")).name.casefold()
+    if name == "proxy":
+        return name
+    return name if name in _TELEMETRY_COMMAND_NAMES else "other"
+
+
+def _command_error_kind(item: Mapping[str, object]) -> str:
+    """Classify a command error without retaining its message or payload."""
+    if not _codex_tool_item_is_error(item):
+        return ""
+    if item.get("isError") is True or item.get("is_error") is True:
+        return "error_flag"
+    status = str(item.get("status") or "").strip().casefold()
+    if status in {"error", "failed", "failure", "cancelled", "canceled"}:
+        return f"status_{status}"
+    for key in ("error", "result"):
+        value = item.get(key)
+        if isinstance(value, Mapping) and value:
+            if value.get("isError") is True or value.get("is_error") is True:
+                return f"{key}_error_flag"
+            return f"{key}_{_failure_text_category(value)}"
+        if isinstance(value, str) and value.strip():
+            return f"{key}_{_failure_text_category(value)}"
+    return ""
+
+
+def _failure_text_category(value: object) -> str:
+    """Map arbitrary failure payloads to a fixed label without retaining text."""
+    strings: list[str] = []
+
+    def collect(item: object) -> None:
+        if isinstance(item, str):
+            strings.append(item.casefold())
+        elif isinstance(item, Mapping):
+            for key, nested in item.items():
+                strings.append(str(key).casefold())
+                collect(nested)
+        elif isinstance(item, (list, tuple)):
+            for nested in item:
+                collect(nested)
+
+    collect(value)
+    text = " ".join(strings)
+    categories = (
+        ("rate_limit", ("rate limit", "rate_limit", "too many requests", "429")),
+        ("authentication", ("unauthorized", "authentication", "credential", "401", "403")),
+        ("permission", ("permission", "denied", "sandbox", "not allowed")),
+        ("network", ("network", "connection", "dns", "socket", "tls", "proxy")),
+        ("timeout", ("timeout", "timed out", "deadline")),
+        ("mcp", ("mcp", "tool server", "tools/call")),
+        ("session", ("session", "resume", "thread")),
+        ("schema", ("schema", "structured output", "json")),
+        ("model", ("model", "provider", "inference")),
+        ("quota", ("quota", "capacity", "overloaded", "unavailable")),
+        ("command", ("command", "shell", "exec", "exit code")),
+        ("cancelled", ("cancelled", "canceled", "aborted")),
+        ("internal", ("internal", "server error", "unexpected")),
+    )
+    for category, markers in categories:
+        if any(marker in text for marker in markers):
+            return category
+    return "unclassified"
+
+
+def _is_required_codex_instructions_read(text: str, tokens: list[str]) -> bool:
+    """Allow only a simple, read-only access to Codex's injected RTK instructions."""
+    if not tokens:
+        return False
+    if (
+        len(tokens) == 3
+        and (tokens[0], tokens[1]) in _CODEX_READONLY_SHELL_WRAPPERS
+    ):
+        try:
+            inner_tokens = shlex.split(tokens[2])
+        except ValueError:
+            return False
+        return _is_required_codex_instructions_read(tokens[2], inner_tokens)
+    if "&&" in tokens:
+        # Codex commonly reads the injected RTK instructions and then inspects
+        # the current draft in one shell invocation.  Validate each conjunction
+        # member independently so that the required read remains allowed
+        # without permitting pipes, redirects, mutation, or another .codex
+        # path to hide in the same command.
+        if any(
+            operator in tokens
+            for operator in (";", "||", "|", "&", ">", ">>", "<", "<<")
+        ):
+            return False
+        segments: list[list[str]] = [[]]
+        for token in tokens:
+            if token == "&&":
+                if not segments[-1]:
+                    return False
+                segments.append([])
+            else:
+                segments[-1].append(token)
+        if not segments[-1]:
+            return False
+        codex_segments = [
+            segment
+            for segment in segments
+            if any(".codex" in token.casefold() for token in segment)
+        ]
+        return bool(codex_segments) and all(
+            _is_required_codex_instructions_read(
+                shlex.join(segment),
+                segment,
+            )
+            for segment in codex_segments
+        )
+    if any(char in text for char in ";&|><`\n\r") or "$(" in text:
+        return False
+    codex_tokens = [token for token in tokens if ".codex" in token.casefold()]
+    if not codex_tokens or any(
+        token != _CODEX_REQUIRED_INSTRUCTIONS_PATH for token in codex_tokens
+    ):
+        return False
+
+    command_index = 0
+    command_token = tokens[command_index]
+    command = Path(command_token).name.casefold()
+    if command_token != command:
+        return False
+    if command == "rtk":
+        command_index += 1
+        if command_index < len(tokens) and tokens[command_index] == "proxy":
+            command_index += 1
+        if command_index >= len(tokens):
+            return False
+        command_token = tokens[command_index]
+        command = Path(command_token).name.casefold()
+        if command_token != command:
+            return False
+    args = tokens[command_index + 1 :]
+    if _CODEX_REQUIRED_INSTRUCTIONS_PATH not in args:
+        return False
+    if command in _CODEX_REQUIRED_INSTRUCTIONS_READ_COMMANDS:
+        for arg in args:
+            if arg in {_CODEX_REQUIRED_INSTRUCTIONS_PATH, "--"}:
+                continue
+            if arg.isdigit() or (
+                arg.startswith("+") and arg[1:].isdigit()
+            ):
+                continue
+            if (
+                not arg.startswith("-")
+                or "/" in arg
+                or "\\" in arg
+                or "=" in arg
+                or ".." in Path(arg).parts
+            ):
+                return False
+        return True
+    if command != "sed" or len(args) != 3 or args[0] not in {
+        "-n",
+        "--quiet",
+        "--silent",
+    }:
+        return False
+    script, path = args[1:]
+    if path != _CODEX_REQUIRED_INSTRUCTIONS_PATH or not script.endswith("p"):
+        return False
+    addresses = script[:-1].split(",")
+    return 1 <= len(addresses) <= 2 and all(
+        address.isdigit() and bool(address.strip("0")) for address in addresses
+    )
 
 
 def _codex_tool_item_is_error(item: Mapping[str, object]) -> bool:

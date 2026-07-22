@@ -514,6 +514,126 @@ def test_align_keeps_present_in_some_paths():
     assert "a" in out["data_paths"] and out["constant"] == {"b": 2}   # optional path kept, not dropped
 
 
+def test_align_ignores_operational_experiment_paths_as_non_structure():
+    from webarchiver.site_ai.template_tree import embedded
+
+    out = embedded.align(
+        [
+            {"kind": "product", "test": {"ab": {"rollout": True}}},
+            {"kind": "product", "test": {"ab": {"rollout": True}}},
+        ]
+    )
+
+    assert out["constant"] == {"kind": "product"}
+    assert out["data_paths"] == []
+    assert "test.ab.rollout" in out["ignored_paths"]
+
+
+def test_align_ignores_sensitive_and_transport_paths_as_residual_data():
+    from webarchiver.site_ai.template_tree import embedded
+
+    out = embedded.align(
+        [
+            {
+                "kind": "product",
+                "meta": {
+                    "apiClient": {
+                        "cookie": "session-cookie",
+                        "token": "api-token",
+                        "userAgent": "client",
+                        "clientRealIP": "192.0.2.1",
+                    }
+                },
+            },
+            {
+                "kind": "product",
+                "meta": {
+                    "apiClient": {
+                        "cookie": "other-cookie",
+                        "token": "other-token",
+                        "userAgent": "client",
+                        "clientRealIP": "192.0.2.2",
+                    }
+                },
+            },
+        ]
+    )
+
+    assert out["constant"] == {"kind": "product"}
+    assert out["data_paths"] == []
+    assert {
+        "meta.apiClient.cookie",
+        "meta.apiClient.token",
+        "meta.apiClient.userAgent",
+        "meta.apiClient.clientRealIP",
+    } <= set(out["ignored_paths"])
+
+
+def test_align_ignores_camel_case_sensitive_and_transport_paths():
+    from webarchiver.site_ai.template_tree import embedded
+
+    out = embedded.align(
+        [
+            {
+                "kind": "product",
+                "authState": {"accessToken": "one", "sessionId": "s1"},
+                "requestContext": {
+                    "userAgent": "client-a",
+                    "clientRealIP": "192.0.2.1",
+                },
+            },
+            {
+                "kind": "product",
+                "authState": {"accessToken": "two", "sessionId": "s2"},
+                "requestContext": {
+                    "userAgent": "client-b",
+                    "clientRealIP": "192.0.2.2",
+                },
+            },
+        ]
+    )
+
+    assert out["constant"] == {"kind": "product"}
+    assert out["data_paths"] == []
+    assert {
+        "authState.accessToken",
+        "authState.sessionId",
+        "requestContext.userAgent",
+        "requestContext.clientRealIP",
+    } <= set(out["ignored_paths"])
+
+
+def test_missing_operational_experiment_path_does_not_create_json_drift():
+    from webarchiver.site_ai.template_tree import embedded
+
+    align = embedded.align(
+        [
+            {"kind": "product", "test": {"toggle": {"new_ui": True}}},
+            {"kind": "product", "test": {"toggle": {"new_ui": True}}},
+        ]
+    )
+    template = Template(
+        parts=[
+            '<script type="application/json">',
+            Hole(
+                field="carrier",
+                content_kind="rich_html",
+                embedded="json",
+                embedded_align=align,
+            ),
+            "</script>",
+        ]
+    )
+
+    result = assert_extract(
+        template,
+        '<script type="application/json">{"kind":"product"}</script>',
+    )
+
+    assert result.status == "ok"
+    assert not result.drift
+
+
 def test_equality_assert_on_missing_field_is_drift():
     t = Template(parts=["<span>", Hole(field="a"), "</span>"], confidence=1.0,
                  meta={"record_asserts": [{"assert": "equal", "fields": ["a", "b"], "tol": "exact"}]})

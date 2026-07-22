@@ -1,4 +1,4 @@
-"""Deterministic stdio smoke probe for the phase-scoped Site-AI MCP server.
+"""Deterministic stdio smoke probe for the Site-AI MCP server.
 
 This probe starts the project's MCP process directly and performs only the JSON-RPC
 handshake plus ``tools/list``.  It never invokes an LLM or a mutating tool and does
@@ -19,7 +19,8 @@ from typing import Any
 from webarchiver.runtime_safety import sqlalchemy_cext_disabled_env
 
 _PROFILE = "webarchiver-site-ai-mcp-stdio-probe-v1"
-_PHASES = ("select", "write", "author", "repair")
+_SUPPORTED_PHASES = ("build", "select", "write", "author", "repair")
+_DEFAULT_PHASES = ("build",)
 
 
 def _requests() -> str:
@@ -79,7 +80,7 @@ def _parse_tools(stdout: str) -> tuple[str, ...]:
 
 def probe_mcp_stdio(
     *,
-    phases: Sequence[str] = _PHASES,
+    phases: Sequence[str] = _DEFAULT_PHASES,
     runner: Any = subprocess.run,
     env: Mapping[str, str] | None = None,
     timeout_seconds: float = 8.0,
@@ -87,7 +88,7 @@ def probe_mcp_stdio(
     """Run a no-LLM initialize/tools-list probe for each requested phase."""
 
     requested = tuple(dict.fromkeys(str(phase).strip().lower() for phase in phases))
-    invalid = sorted(set(requested) - set(_PHASES))
+    invalid = sorted(set(requested) - set(_SUPPORTED_PHASES))
     if invalid:
         raise ValueError(f"unsupported MCP probe phase(s): {', '.join(invalid)}")
 

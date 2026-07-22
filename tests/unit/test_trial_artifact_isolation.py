@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from contextlib import contextmanager
+from datetime import UTC, datetime
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -13,7 +14,8 @@ from webarchiver.application.script_execution_types import (
     TrialCapturedResult,
     TrialExecutionError,
 )
-from webarchiver.db.models import Artifact, ArtifactFile
+from webarchiver.db.enums import CaptureStatus
+from webarchiver.db.models import Artifact, ArtifactFile, GetCapture
 from webarchiver.db.session import (
     bind_trial_schema,
     current_trial_schema,
@@ -555,6 +557,22 @@ def test_trial_artifacts_are_promoted_and_rewritten_before_public_record_write(
         try:
             trial_artifact = store_artifact(trial_db, b"trial-only", None)
             trial_db.commit()
+            GetCapture.__table__.create(trial_engine)
+            captured_at = datetime(2026, 7, 21, 12, 34, 56, tzinfo=UTC)
+            trial_db.add(
+                GetCapture(
+                    id=41,
+                    url_id=1,
+                    script_id=7,
+                    artifact_id=trial_artifact.id,
+                    artifact_processor_script_id=0,
+                    status=CaptureStatus.COMPLETED,
+                    http_status=200,
+                    started_at=captured_at,
+                    finished_at=captured_at,
+                )
+            )
+            trial_db.commit()
         finally:
             reset_trial_schema(token)
         assert trial_artifact.id == production_artifact.id == 1
@@ -670,6 +688,7 @@ def test_trial_artifacts_are_promoted_and_rewritten_before_public_record_write(
         assert record["capture_id"] == 41
         assert record["request_body_id"] == 19
         assert record["body"] == f"literal {trial_artifact.storage_path}"
+        assert record["crawl_time"] == captured_at.isoformat()
         assert public_db.get(Artifact, production_artifact.id) is cached_production
         public_storage = build_artifact_storage()
         assert public_storage.get_bytes(cached_production.storage_path) == b"production"

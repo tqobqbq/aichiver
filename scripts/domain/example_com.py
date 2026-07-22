@@ -13,25 +13,6 @@ class ExampleComScript(ScriptBase):
     def capture_transport(self, url: str):
         return fetch_url(url)
 
-    def evaluate_url_candidate(self, candidate, context):
-        candidate = super().evaluate_url_candidate(candidate, context)
-        if candidate.rejected:
-            return candidate
-        adjustment = 0
-        if '/thread/' in candidate.url or '/topic/' in candidate.url:
-            adjustment += 25
-        if '/post/' in candidate.url or '/article/' in candidate.url:
-            adjustment += 20
-        if '/tag/' in candidate.url or '/archive/' in candidate.url:
-            adjustment += 10
-        if '/feed' in candidate.url or '/rss' in candidate.url:
-            adjustment += 5
-        if adjustment:
-            candidate.score.rule_score = min(100, candidate.score.rule_score + adjustment)
-            candidate.score.priority_score = min(100, candidate.score.priority_score + adjustment)
-            candidate.score.breakdown["script_adjustment"] = adjustment
-        return candidate
-
     def analyze_html(self, script_id: int, capture_kind: str, capture_id: int) -> dict:
         from webarchiver.db.models import GetCapture, Artifact
         from webarchiver.db.session import SessionLocal
@@ -52,26 +33,12 @@ class ExampleComScript(ScriptBase):
             tree = HTMLParser(html) if html else None
             title = tree.css_first('title').text(strip=True) if tree and tree.css_first('title') else None
             body_len = len(tree.body.text(strip=True)) if tree and tree.body else 0
-            page_hint = 'listing'
-            priority = 40
-            render_hint = 'prefer_raw_html'
-            if capture.final_url and ('/post/' in capture.final_url or '/thread/' in capture.final_url or '/article/' in capture.final_url):
-                page_hint = 'detail'
-                priority = 85
-                render_hint = 'detail_focus'
-            elif capture.final_url and ('/tag/' in capture.final_url or '/archive/' in capture.final_url):
-                page_hint = 'index'
-                priority = 55
-                render_hint = 'index_focus'
             return {
                 'capture_kind': capture_kind,
                 'capture_id': capture_id,
                 'status': 'stored',
                 'title': title,
-                'page_hint': page_hint,
                 'body_length': body_len,
-                'suggested_priority': priority,
-                'render_hint': render_hint,
             }
         finally:
             db.close()

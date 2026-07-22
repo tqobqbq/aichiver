@@ -16,6 +16,7 @@ from webarchiver.script_api import (
     fetch_http,
     fetch_playwright,
     network_gateway,
+    require_rate_limit,
     reserve_rate_limit,
     store_artifact,
 )
@@ -184,6 +185,20 @@ def test_active_rate_limit_rejects_invalid_cost_before_apex_write() -> None:
     with bind_runtime(_runtime(db)), pytest.raises(ValueError, match="request cost"):
         reserve_rate_limit("https://example.com/data", cost=0)
     assert db.flushes == 0
+
+
+def test_require_rate_limit_returns_allowed_or_raises_plan_defer() -> None:
+    from webarchiver.capture.politeness import RateLimitDeferred
+    from webarchiver.script_runtime.contracts import RateLimitDecision
+
+    allowed = RateLimitDecision(17, True, True, 0.0, cost=1)
+    denied = RateLimitDecision(17, False, False, 4.5, cost=10)
+
+    assert require_rate_limit(allowed) is allowed
+    with pytest.raises(RateLimitDeferred) as raised:
+        require_rate_limit(denied, sent_count=2)
+    assert raised.value.decision is denied
+    assert raised.value.sent_count == 2
 
 
 def test_gateway_charges_active_plan_budget_before_transport(monkeypatch) -> None:

@@ -7,6 +7,13 @@ from urllib.parse import urljoin
 from selectolax.parser import HTMLParser, Node
 
 from webarchiver.parsing.html import parse_html
+from webarchiver.scoring.link_context import (
+    LinkDomContext,
+    bounded_dom_tag,
+    link_count_bucket,
+    link_position,
+    text_length_bucket,
+)
 
 
 @dataclass(slots=True)
@@ -16,9 +23,14 @@ class ExtractedLink:
     raw_href: str
     anchor_text: str | None
     surrounding_text: str | None
-    dom_region: str
-    rel: str | None
-    title_text: str | None = None
+    dom: LinkDomContext
+
+
+@dataclass(slots=True)
+class _ContainerMetrics:
+    link_positions: dict[int, int]
+    link_count: int
+    text_length: int
 
 
 MAX_SURROUNDING_TEXT_LENGTH = 500
@@ -26,6 +38,7 @@ CONTEXT_TAGS = {"article", "aside", "blockquote", "dd", "div", "dl", "dt", "foot
 NON_VISIBLE_TEXT_TAGS = {"script", "style", "noscript", "template"}
 TAG_REGIONS = {
     "main": "main",
+    "article": "article",
     "nav": "nav",
     "footer": "footer",
     "aside": "aside",
@@ -147,8 +160,7 @@ def _bounded_surrounding_text(before_text: str, anchor_text: str | None, after_t
     return _normalize_whitespace(" ".join(part for part in [before_slice, anchor, after_slice] if part))[:MAX_SURROUNDING_TEXT_LENGTH].rstrip()
 
 
-def _surrounding_text(node: Node) -> str | None:
-    anchor_text = _normalized_or_none(node.text())
+def _surrounding_text(node: Node, anchor_text: str | None) -> str | None:
     ancestor = _meaningful_ancestor(node)
     if ancestor is None:
         return None
@@ -221,6 +233,63 @@ def _dom_region(node: Node) -> str:
     return "body"
 
 
+def _layout_container(node: Node) -> Node:
+    current = node.parent
+    fallback = current or node
+    while current is not None:
+        if current.tag in CONTEXT_TAGS:
+            return current
+        if current.tag == "body":
+            return fallback
+        if current.tag not in {"html", "-undef"}:
+            fallback = current
+        current = current.parent
+    return fallback
+
+
+def _tag_path(node: Node) -> tuple[str, ...]:
+    tags: list[str] = []
+    current: Node | None = node
+    while current is not None and current.tag not in {"html", "-undef"}:
+        tags.append(bounded_dom_tag(current.tag))
+        current = current.parent
+    return tuple(reversed(tags))
+
+
+def _container_metrics(
+    container: Node,
+    cache: dict[int, _ContainerMetrics],
+) -> _ContainerMetrics:
+    cached = cache.get(container.mem_id)
+    if cached is not None:
+        return cached
+    links = container.css("a[href]")
+    metrics = _ContainerMetrics(
+        link_positions={link.mem_id: index for index, link in enumerate(links)},
+        link_count=len(links),
+        text_length=len(_visible_subtree_text(container)),
+    )
+    cache[container.mem_id] = metrics
+    return metrics
+
+
+def _link_dom_context(
+    node: Node,
+    metrics_cache: dict[int, _ContainerMetrics],
+) -> LinkDomContext:
+    container = _layout_container(node)
+    metrics = _container_metrics(container, metrics_cache)
+    index = metrics.link_positions.get(node.mem_id, -1)
+    return LinkDomContext.bounded(
+        region=_dom_region(node),
+        tag_path=_tag_path(node),
+        container_tag=container.tag,
+        link_position=link_position(index, metrics.link_count),
+        link_count_bucket=link_count_bucket(metrics.link_count),
+        container_text_length_bucket=text_length_bucket(metrics.text_length),
+    )
+
+
 def extract_links(
     base_url: str,
     html: str,
@@ -229,20 +298,20 @@ def extract_links(
 ) -> list[ExtractedLink]:
     tree = document if document is not None else parse_html(html)
     links: list[ExtractedLink] = []
+    metrics_cache: dict[int, _ContainerMetrics] = {}
     for node in tree.css("a[href]"):
         href = node.attributes.get("href")
         if not href:
             continue
+        anchor_text = _normalized_or_none(_visible_subtree_text(node))
         links.append(
             ExtractedLink(
                 source_url=base_url,
                 target_url=urljoin(base_url, href),
                 raw_href=href,
-                anchor_text=_normalized_or_none(node.text()),
-                surrounding_text=_surrounding_text(node),
-                dom_region=_dom_region(node),
-                rel=_normalized_or_none(node.attributes.get("rel")),
-                title_text=_normalized_or_none(node.attributes.get("title")) or _normalized_or_none(node.attributes.get("aria-label")),
+                anchor_text=anchor_text,
+                surrounding_text=_surrounding_text(node, anchor_text),
+                dom=_link_dom_context(node, metrics_cache),
             )
         )
     return links

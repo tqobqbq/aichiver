@@ -103,7 +103,7 @@ def test_benchmark_reports_slices_cost_fallback_and_reward_invariants(tmp_path: 
     assert summary["token_pooled"]["tp"] > 0
     assert summary["content_plus_comments_token_pooled"]["fn"] >= 4
     assert summary["raw_html_fallback_count"] == 0
-    assert summary["empty_output_count"] == 2
+    assert summary["empty_output_count"] == 0
     assert summary["runtime"]["html_bytes"] > 0
     assert summary["runtime"]["total_pages_per_second"] > 0
     assert "en" in summary["slices"]["language_bucket"]
@@ -121,7 +121,7 @@ def test_benchmark_reports_slices_cost_fallback_and_reward_invariants(tmp_path: 
         "hub_weak": 1.0,
         "malformed_quality_fails_open": 1.0,
     }
-    assert any(item["area"] == "empty extraction" for item in report["improvements"])
+    assert not any(item["area"] == "empty extraction" for item in report["improvements"])
     assert not any(item["area"] == "attribute noise scope" for item in report["improvements"])
     assert len(report["rows"]) == 3
 

@@ -56,21 +56,11 @@ class GeneratedScriptFileService:
         if not path.exists():
             raise FileNotFoundError("generated script not found")
         source = path.read_text(encoding="utf-8")
-        logic_summary = {
-            "thread_bias": "/thread/" in source or "/topic/" in source,
-            "article_bias": "/post/" in source or "/article/" in source,
-            "tag_bias": "/tag/" in source,
-            "archive_bias": "/archive/" in source,
-        }
         return {
             "script_name": script_name,
             "script_path": str(path),
             "source": source,
-            "logic_summary": logic_summary,
-            "review_summary": {
-                "has_specialized_bias": any(logic_summary.values()),
-                "has_source": True,
-            },
+            "review_summary": {"has_source": True},
         }
 
     def diff_generated_scripts(self, script_name: str, other_script_name: str) -> dict[str, object]:

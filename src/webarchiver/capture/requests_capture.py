@@ -21,6 +21,8 @@ def request_url(
     cookies: httpx.Cookies | None = None,
     proxy: str | None = None,
     user_agent: str | None = None,
+    trust_env: bool = True,
+    ignore_capture_proxy: bool = False,
     **request_kwargs: object,
 ) -> CaptureResult:
     """Capture a GET or POST with the shared httpx session behavior."""
@@ -37,7 +39,12 @@ def request_url(
         # leak an Idempotency-Key to another origin.
         "follow_redirects": normalized_method == "GET",
     }
-    proxy_url = proxy or current_capture_proxy()
+    # The site-AI route tool passes ``False`` for an explicit direct route.
+    # Keep the keyword absent for normal captures so existing client adapters
+    # retain their historical constructor contract.
+    if not trust_env:
+        client_kwargs["trust_env"] = False
+    proxy_url = None if ignore_capture_proxy else proxy or current_capture_proxy()
     if proxy_url:
         client_kwargs["proxy"] = proxy_url
     if cookies is None:
@@ -105,16 +112,22 @@ def fetch_url(
     cookies: httpx.Cookies | None = None,
     proxy: str | None = None,
     user_agent: str | None = None,
+    trust_env: bool = True,
+    ignore_capture_proxy: bool = False,
 ) -> CaptureResult:
     """GET-only compatibility wrapper around :func:`request_url`."""
 
-    return request_url(
-        url,
-        method="get",
-        cookies=cookies,
-        proxy=proxy,
-        user_agent=user_agent,
-    )
+    kwargs: dict[str, object] = {
+        "method": "get",
+        "cookies": cookies,
+        "proxy": proxy,
+        "user_agent": user_agent,
+    }
+    if not trust_env:
+        kwargs["trust_env"] = False
+    if ignore_capture_proxy:
+        kwargs["ignore_capture_proxy"] = True
+    return request_url(url, **kwargs)
 
 
 def _normalize_post_content_type(

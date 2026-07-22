@@ -650,6 +650,13 @@ def _field(h: Hole, *, address: str, address_parts: list[dict], path: tuple[str,
             "decode": decode_paths,
             "tree": _json_path_tree(data_paths=data_paths, constant_paths=constant_paths, decode_paths=decode_paths),
         }
+        ignored_paths = sorted(
+            str(path)
+            for path in h.embedded_align.get("ignored_paths", ()) or ()
+            if str(path)
+        )
+        if ignored_paths:
+            out["json_paths"]["ignored"] = ignored_paths
     if h.count is not None:
         out["count"] = {
             "observed_min": h.count[0],

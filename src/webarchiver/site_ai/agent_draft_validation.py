@@ -24,6 +24,16 @@ from webarchiver.site_ai.package_crawlers import (
     sample_html,
 )
 from webarchiver.site_ai.path_safety import PathSafetyError, resolve_under
+from webarchiver.site_ai.contracts import (
+    OneOfRecordSchemaContract,
+    TemplateContract,
+)
+from webarchiver.site_ai.runtime_assertions import (
+    SiteAiAssertionError,
+    assert_record_view,
+    assert_render_contains_record,
+    project_record_view,
+)
 from webarchiver.site_ai.round_trip_samples import (
     historical_html_samples_for_apex,
     route_samples_to_codecs,
@@ -45,6 +55,8 @@ from webarchiver.site_ai.template_tree.record_addresses import (
     validate_stored_record_addresses,
 )
 from webarchiver.site_ai.template_tree.relations import collapse_exact_equal_fields
+from webarchiver.site_ai.template_tree.render import render
+from webarchiver.site_ai.template_tree.safety import sanitize
 from webarchiver.site_ai.template_tree.tool import profile_codec_holes
 
 REQUIRED_CRAWLER_EXPORTS = frozenset(
@@ -59,15 +71,56 @@ REQUIRED_CRAWLER_EXPORTS = frozenset(
     }
 )
 _GENERIC_FIELD_RE = re.compile(r"region_(\d+)\Z")
+_GENERIC_HTML_FIELD_RE = re.compile(
+    r"(?:"
+    r"(?:meta_content|link_href|a_href|img_(?:src|alt)|"
+    r"(?:script|head|body|html|li|ul|ol|p|div|span|section|main|nav|"
+    r"header|footer|button|input|form|svg|path)_(?:items|opt|structure|"
+    r"id|defer|class|href|src|alt|content))"
+    r"(?:_\d+)?"
+    r"|(?:script)(?:_\d+)?"
+    r"|(?:sc|text|size|border|flex|grid)-[A-Za-z0-9_.-]+"
+    r")\Z"
+)
+_PROVISIONAL_PAGE_TYPE_RE = re.compile(r"type-\d+\Z", re.IGNORECASE)
 _MARKUP_KINDS = frozenset({"open", "close", "void"})
-_MAX_PLAIN_REVIEW_FIELDS = 3
-_MAX_MARKUP_REVIEW_FIELDS = 2
+_MAX_PLAIN_REVIEW_FIELDS = 24
+_MAX_MARKUP_REVIEW_FIELDS = 8
+_MAX_DISPLAY_REVIEW_FIELDS = 4
 _MAX_VALIDATION_ISSUE_CHARS = 300
 _MAX_REPAIR_TARGETS = 128
 _MAX_REPAIR_VALUE_CHARS = 160
 _MAX_REPAIR_MARKUP_SAMPLE_CHARS = 200
 _MAX_REPAIR_MARKUP_SAMPLES = 2
 _REPAIR_DIFF_CONTEXT_CHARS = 48
+_PRIMARY_METADATA_TAGS = frozenset({"base", "link", "meta", "style", "title"})
+_PRIMARY_METADATA_FIELD_LEAVES = frozenset(
+    {"title", "headline", "summary", "excerpt", "label"}
+)
+_PRIMARY_METADATA_FIELD_PREFIXES = frozenset(
+    {"meta", "metadata", "og", "opengraph", "open_graph", "twitter", "head"}
+)
+_NON_DOM_RAW_TEXT_TAGS = frozenset({"pre", "script", "style", "textarea", "title"})
+_CODEC_MARKER_FIELD_RE = re.compile(
+    r"(?<!\\)\{\{\{?([A-Za-z0-9_.-]+)\}?\}\}"
+)
+_CODEC_CONTROL_FIELD_RES = (
+    re.compile(r"(?<!\\)\{\{#(?:each|if|oneof)\s+([A-Za-z0-9_.-]+)\}\}"),
+    re.compile(r"(?<!\\)\{\{@(?:opaque|default|volatile):([A-Za-z0-9_.-]+)\}\}"),
+)
+_LIVE_PROVENANCE_FIELDS = frozenset(
+    {
+        "source_url",
+        "url",
+        "record_key",
+        "crawl_time",
+        "crawl_timestamp",
+        "captured_at",
+        "fetched_at",
+        "created_at",
+        "updated_at",
+    }
+)
 
 
 class DraftValidationError(RuntimeError):
@@ -88,6 +141,7 @@ def validate_agent_draft(
     apex_domain_id: int | None = None,
     storage_factory: Callable[[], Any] | None = None,
     semantic_review_targets: dict[str, tuple[str, ...]] | None = None,
+    strict_live_contract: bool = False,
 ) -> dict[str, object]:
     root = Path(draft_root)
     issues: list[str] = []
@@ -122,6 +176,8 @@ def validate_agent_draft(
     plans_by_codec: dict[str, Plan] = {}
     templates_by_codec: dict[str, Template] = {}
     codec_sources: dict[str, str] = {}
+    live_check_contract_issues: list[str] = []
+    live_check_contracts: list[dict[str, object]] = []
     duplicate_stored_addresses: dict[str, list[dict[str, object]]] = {}
     duplicate_stored_address_targets: dict[str, list[str]] = {}
     duplicate_stored_address_counts: dict[str, int] = {}
@@ -151,6 +207,13 @@ def validate_agent_draft(
         except Exception as exc:
             issues.append(f"{path.name}: {type(exc).__name__}: {str(exc)[:240]}")
 
+    if strict_live_contract and templates_by_codec:
+        live_check_contract_issues, live_check_contracts = _validate_live_check_contracts(
+            artifacts,
+            templates_by_codec,
+        )
+        issues.extend(live_check_contract_issues)
+
     historical_sample_count = 0
     review_targets: dict[str, list[str]] = {}
     exact_equal_relation_targets: dict[str, list[dict[str, str]]] = {}
@@ -161,7 +224,11 @@ def validate_agent_draft(
     shared_markup_evidence: dict[str, list[dict[str, object]]] = {}
     semantic_review_evidence: dict[str, list[dict[str, object]]] = {}
     historical_round_trip_failures: dict[str, list[dict[str, object]]] = {}
+    runtime_contract_checks: list[dict[str, object]] = []
+    runtime_contract_issues: list[dict[str, object]] = []
     router_repair_targets: list[dict[str, object]] = []
+    primary_content_evidence: list[dict[str, object]] = []
+    primary_content_issues: list[str] = []
     if (
         isinstance(db, Session)
         and isinstance(apex_domain_id, int)
@@ -211,6 +278,15 @@ def validate_agent_draft(
                 )
             )
         else:
+            if strict_live_contract:
+                primary_content_issues, primary_content_evidence = (
+                    _validate_primary_content_samples(
+                        artifacts,
+                        plans_by_codec,
+                        grouped,
+                    )
+                )
+                issues.extend(primary_content_issues)
             for codec_name in sorted(grouped):
                 codec_samples = grouped[codec_name]
                 observations = observe_codec_round_trip_samples(
@@ -222,6 +298,22 @@ def validate_agent_draft(
                     historical_round_trip_failures[codec_name] = failures
                     issues.append(_historical_round_trip_issue(codec_name, failures))
                     continue
+
+                if strict_live_contract:
+                    contract_checks, contract_failures = (
+                        _validate_runtime_contract_samples(
+                            codec_name,
+                            templates_by_codec[codec_name],
+                            plans_by_codec[codec_name],
+                            codec_samples,
+                        )
+                    )
+                    runtime_contract_checks.extend(contract_checks)
+                    runtime_contract_issues.extend(contract_failures)
+                    issues.extend(
+                        _runtime_contract_issue(row)
+                        for row in contract_failures
+                    )
 
                 profile_rows: list[dict[str, object]] = []
                 must_lift: list[dict[str, object]] = []
@@ -354,6 +446,8 @@ def validate_agent_draft(
         "codec_count": len(codecs),
         "historical_sample_count": historical_sample_count,
         "historical_round_trip_failures": historical_round_trip_failures,
+        "runtime_contract_checks": runtime_contract_checks,
+        "runtime_contract_issues": runtime_contract_issues,
         "semantic_review_targets": review_targets,
         "semantic_review_evidence": semantic_review_evidence,
         "shared_markup_targets": shared_markup_targets,
@@ -370,6 +464,10 @@ def validate_agent_draft(
         "repair_targets_omitted": repair_target_page["omitted"],
         "repair_target_page": repair_target_page,
         "router_repair_targets": router_repair_targets,
+        "live_check_contracts": live_check_contracts,
+        "live_check_contract_issues": live_check_contract_issues,
+        "primary_content_evidence": primary_content_evidence,
+        "primary_content_issues": primary_content_issues,
         "artifact_sha256": {
             path.name: _sha256(path)
             for path in (
@@ -384,6 +482,463 @@ def validate_agent_draft(
     if issues:
         raise DraftValidationError(issues, report)
     return report
+
+
+def _validate_live_check_contracts(
+    artifacts: FinishArtifacts,
+    templates_by_codec: Mapping[str, Template],
+) -> tuple[list[str], list[dict[str, object]]]:
+    """Check declared live expectations against the codec contract they exercise.
+
+    Live checks are authored by the model, so syntactic validation alone can
+    accept a plausible but unexecutable contract (for example ``record_types``
+    copied from a page label or a raw ``script.props[...]`` path).  The runtime
+    record view is flat at codec boundaries; require names that the derived
+    schema can actually expose and keep raw embedded/markup names out of the
+    live gate.
+    """
+    issues: list[str] = []
+    summaries: list[dict[str, object]] = []
+    for check in artifacts.live_checks:
+        crawler = str(check.crawler)
+        codec_name = f"{Path(crawler).stem}.codec.html"
+        template = templates_by_codec.get(codec_name)
+        if template is None:
+            issue = f"live check {crawler}: no matching codec contract"
+            issues.append(issue)
+            summaries.append({"crawler": crawler, "codec": codec_name, "issues": [issue]})
+            continue
+
+        record_types, known_fields = _codec_live_contract(template)
+        runtime_enrichment = TemplateContract.from_template(
+            template
+        ).runtime_enrichment.fields
+        check_issues: list[str] = []
+        provisional_types = sorted(
+            record_type
+            for record_type in record_types
+            if _PROVISIONAL_PAGE_TYPE_RE.fullmatch(record_type)
+        )
+        page_type = str(template.page_type or "")
+        if _PROVISIONAL_PAGE_TYPE_RE.fullmatch(page_type) or provisional_types:
+            check_issues.append(
+                f"live check {crawler}: codec page/record type is provisional "
+                f"({page_type!r}, {provisional_types}); use evidence-derived semantic names"
+            )
+        missing_types = sorted(set(str(item) for item in check.record_types) - record_types)
+        if missing_types:
+            check_issues.append(
+                f"live check {crawler}: record_types {missing_types} do not match codec types {sorted(record_types)}"
+            )
+
+        for kind, fields in (
+            ("required_fields", check.required_fields),
+            ("media_fields", check.media_fields),
+            ("primary_content_fields", check.primary_content_fields),
+        ):
+            for field in fields:
+                reason = (
+                    _primary_field_contract_reason(
+                        template,
+                        str(field),
+                        known_fields,
+                    )
+                    if kind == "primary_content_fields"
+                    else _live_field_contract_reason(str(field), known_fields)
+                )
+                if reason is None:
+                    continue
+                check_issues.append(
+                    f"live check {crawler}: {kind} field {field!r} is {reason}; "
+                    "choose a flat declaration from live_check_contracts.known_fields "
+                    "(the same list as validate_codec.live_contract.fields)"
+                )
+        if check.page_role == "detail" and not check.primary_content_fields:
+            check_issues.append(
+                f"live check {crawler}: detail page has no primary_content_fields; "
+                "metadata-only fields do not prove detail completeness"
+            )
+        elif (
+            check.page_role == "detail"
+            and check.primary_content_fields
+            and all(
+                _looks_like_metadata_primary_field(field)
+                for field in check.primary_content_fields
+            )
+        ):
+            check_issues.append(
+                f"live check {crawler}: primary_content_fields are metadata-only; "
+                "declare the reader-facing body, structured content, or core media"
+            )
+
+        issues.extend(check_issues)
+        summary = {
+            "crawler": crawler,
+            "codec": codec_name,
+            "record_types": sorted(record_types),
+            "known_fields": sorted(known_fields),
+            "known_field_count": len(known_fields),
+            "issues": check_issues,
+        }
+        if runtime_enrichment:
+            summary["runtime_enrichment_fields"] = list(runtime_enrichment)
+        summaries.append(summary)
+    return issues, summaries
+
+
+def _codec_live_contract(template: Template) -> tuple[set[str], set[str]]:
+    meta = template.meta if isinstance(template.meta, dict) else {}
+    schema = meta.get("record_schema")
+    record_types: set[str] = set()
+    fields: set[str] = set()
+
+    def add_schema(value: object, *, fallback_type: str | None = None) -> None:
+        if not isinstance(value, dict):
+            return
+        record_type = value.get("record_type") or fallback_type
+        if record_type:
+            record_types.add(str(record_type))
+        for key in ("required_fields", "optional_fields", "key_fields"):
+            raw = value.get(key)
+            if isinstance(raw, list):
+                fields.update(str(item) for item in raw if str(item).strip())
+
+    if isinstance(schema, dict) and isinstance(schema.get("oneof_forms"), dict):
+        for name, form in schema["oneof_forms"].items():
+            add_schema(form, fallback_type=str(name))
+    else:
+        add_schema(schema, fallback_type=str(meta.get("page_type") or "record"))
+    fields.add("source_url")
+    return record_types, fields
+
+
+def _live_field_contract_reason(field: str, known_fields: set[str]) -> str | None:
+    value = str(field or "").strip()
+    if not value:
+        return "empty"
+    if value.casefold() in _LIVE_PROVENANCE_FIELDS:
+        return None
+    # Raw embedded paths and array-address syntax are not resolvable by the
+    # record-view live checker and usually indicate an unprojected JSON blob.
+    if value.startswith(("script.", "head.", "body.", "html.")) or any(
+        marker in value for marker in ("[", "]", "~")
+    ):
+        return "a raw embedded path"
+    leaf = value.rsplit(".", 1)[-1]
+    if _is_generic_field_name(value) or _is_generic_field_name(leaf):
+        return "a provisional generic name"
+    if value in known_fields:
+        return None
+    return "not a flat field declared by the codec schema"
+
+
+def _primary_field_contract_reason(
+    template: Template,
+    field: str,
+    known_fields: set[str],
+) -> str | None:
+    reason = _live_field_contract_reason(field, known_fields)
+    if reason is not None:
+        return reason
+    contexts = _codec_field_tag_contexts(template)
+    locations = contexts.get(field, ())
+    if locations and all(
+        any(tag in _PRIMARY_METADATA_TAGS for tag in location)
+        for location in locations
+    ):
+        return "present only in document metadata tags"
+    return None
+
+
+def _looks_like_metadata_primary_field(field: str) -> bool:
+    parts = [part for part in re.split(r"[._-]+", str(field).strip().casefold()) if part]
+    if not parts:
+        return True
+    return (
+        parts[-1] in _PRIMARY_METADATA_FIELD_LEAVES
+        or bool(set(parts[:-1]) & _PRIMARY_METADATA_FIELD_PREFIXES)
+    )
+
+
+def _validate_primary_content_samples(
+    artifacts: FinishArtifacts,
+    plans_by_codec: Mapping[str, Plan],
+    grouped_samples: Mapping[str, list[dict | str]],
+) -> tuple[list[str], list[dict[str, object]]]:
+    """Prove declared detail content is actually extracted from routed evidence."""
+    issues: list[str] = []
+    evidence: list[dict[str, object]] = []
+    for check in artifacts.live_checks:
+        if check.page_role != "detail":
+            continue
+        crawler = str(check.crawler)
+        codec_name = f"{Path(crawler).stem}.codec.html"
+        plan = plans_by_codec.get(codec_name)
+        samples = list(grouped_samples.get(codec_name, ()))
+        runtime_fields = (
+            set(
+                TemplateContract.from_template(plan.template)
+                .runtime_enrichment.fields
+            )
+            if plan is not None
+            else set()
+        )
+        codec_primary_fields = [
+            field
+            for field in check.primary_content_fields
+            if field not in runtime_fields
+        ]
+        deferred_primary_fields = sorted(
+            set(check.primary_content_fields) & runtime_fields
+        )
+        row: dict[str, object] = {
+            "crawler": crawler,
+            "codec": codec_name,
+            "primary_content_fields": list(check.primary_content_fields),
+            "sample_count": len(samples),
+            "missing_by_sample": [],
+        }
+        if deferred_primary_fields:
+            row["codec_primary_content_fields"] = codec_primary_fields
+            row["runtime_enrichment_fields_deferred_to_live"] = (
+                deferred_primary_fields
+            )
+        if plan is None or not samples:
+            issue = (
+                f"live check {crawler}: detail primary content has no routed "
+                "historical HTML evidence"
+            )
+            issues.append(issue)
+            row["issues"] = [issue]
+            evidence.append(row)
+            continue
+
+        missing_by_sample: list[dict[str, object]] = []
+        extraction_errors: list[dict[str, object]] = []
+        for index, sample in enumerate(samples):
+            try:
+                record = assert_extract(plan, sample_html(sample)).extracted
+                flattened = _flatten_record(record)
+            except Exception as exc:
+                extraction_errors.append(
+                    {
+                        "index": index,
+                        "capture_id": (
+                            sample.get("capture_id")
+                            if isinstance(sample, dict)
+                            else None
+                        ),
+                        "error": f"{type(exc).__name__}: {str(exc)[:160]}",
+                    }
+                )
+                continue
+            missing = [
+                field
+                for field in codec_primary_fields
+                if not any(
+                    str(value).strip()
+                    for value in flattened.get(str(field), ())
+                )
+            ]
+            if missing:
+                missing_by_sample.append(
+                    {
+                        "index": index,
+                        "capture_id": (
+                            sample.get("capture_id")
+                            if isinstance(sample, dict)
+                            else None
+                        ),
+                        "fields": missing,
+                    }
+                )
+        row["missing_by_sample"] = missing_by_sample
+        if extraction_errors:
+            row["extraction_errors"] = extraction_errors
+        if missing_by_sample or extraction_errors:
+            issue = (
+                f"live check {crawler}: primary_content_fields are not present "
+                f"on every routed detail sample"
+            )
+            issues.append(issue)
+            row["issues"] = [issue]
+        else:
+            row["issues"] = []
+        evidence.append(row)
+    return issues, evidence
+
+
+def _validate_runtime_contract_samples(
+    codec_name: str,
+    template: Template,
+    plan: Plan,
+    samples: Sequence[dict | str],
+) -> tuple[list[dict[str, object]], list[dict[str, object]]]:
+    """Exercise record and render assertions on routed historical evidence.
+
+    Round-trip validation proves reconstruction, but it does not prove that
+    runtime defaults accept the extracted record or that the declared render
+    fields survive public sanitization.  This deterministic audit uses only the
+    codec-owned data path, so it is safe during draft validation and catches
+    contract failures before staging/live execution.
+    """
+
+    contract = TemplateContract.from_template(template)
+    enrichment_fields = tuple(contract.runtime_enrichment.fields)
+    historical_contract = _contract_without_runtime_enrichment(contract)
+    checks: list[dict[str, object]] = []
+    failures: list[dict[str, object]] = []
+    for index, sample in enumerate(samples):
+        capture_id = sample.get("capture_id") if isinstance(sample, dict) else None
+        source_url = str(sample.get("url") or "") if isinstance(sample, dict) else ""
+        row: dict[str, object] = {
+            "codec": codec_name,
+            "sample_index": index,
+            "capture_id": capture_id,
+            "url": source_url[:300],
+            "record_view": False,
+            "render": False,
+        }
+        try:
+            extracted = assert_extract(plan, sample_html(sample)).extracted
+            record = project_record_view(
+                {"source_url": source_url, **extracted},
+                historical_contract,
+            )
+            assert_record_view(record, historical_contract)
+            row["record_view"] = True
+            if enrichment_fields:
+                row["runtime_enrichment_fields_deferred_to_live"] = list(
+                    enrichment_fields
+                )
+            rendered = {
+                "html": sanitize(render(plan, record)),
+                "record_keys": [source_url],
+                "record_type": contract.record_schema_for(record).record_type,
+                "template_version": "codec.html",
+            }
+            assert_render_contains_record(rendered, record, historical_contract)
+            row["render"] = True
+            row["status"] = "ok"
+        except Exception as exc:
+            failure_kind = (
+                exc.failure_kind
+                if isinstance(exc, SiteAiAssertionError)
+                else type(exc).__name__
+            )
+            failure: dict[str, object] = {
+                **row,
+                "status": "failed",
+                "failure_kind": failure_kind,
+                "message": str(exc)[:_MAX_VALIDATION_ISSUE_CHARS],
+            }
+            if isinstance(exc, SiteAiAssertionError) and exc.evidence:
+                failure["evidence"] = exc.evidence
+            failures.append(failure)
+            row = failure
+        checks.append(row)
+    return checks, failures
+
+
+def _contract_without_runtime_enrichment(
+    contract: TemplateContract,
+) -> TemplateContract:
+    """Project a contract onto what historical HTML can prove deterministically."""
+
+    runtime_fields = set(contract.runtime_enrichment.fields)
+    if not runtime_fields:
+        return contract
+    meta = contract.meta.model_copy(deep=True)
+    schemas = (
+        list(meta.record_schema.oneof_forms.values())
+        if isinstance(meta.record_schema, OneOfRecordSchemaContract)
+        else [meta.record_schema]
+    )
+    for schema in schemas:
+        schema.required_fields = [
+            field for field in schema.required_fields if field not in runtime_fields
+        ]
+        schema.optional_fields = [
+            field for field in schema.optional_fields if field not in runtime_fields
+        ]
+        schema.key_fields = [
+            field for field in schema.key_fields if field not in runtime_fields
+        ] or ["source_url"]
+    projected_fields = {
+        field
+        for schema in schemas
+        for field in (*schema.required_fields, *schema.optional_fields)
+    }
+    if not projected_fields & {"body", "content", "text"}:
+        meta.runtime_asserts.body_not_empty = False
+        meta.runtime_asserts.body_min_chars = 0
+    if "title" not in projected_fields:
+        meta.runtime_asserts.title_min_chars = 0
+    meta.runtime_asserts.render_must_include = [
+        field
+        for field in meta.runtime_asserts.render_must_include
+        if field not in runtime_fields
+    ]
+    return TemplateContract(
+        meta=meta,
+        oneof_field=getattr(contract, "_oneof_field", None),
+    )
+
+
+def _runtime_contract_issue(row: Mapping[str, object]) -> str:
+    codec = str(row.get("codec") or "codec")
+    capture_id = row.get("capture_id")
+    sample = (
+        f"capture {capture_id}"
+        if isinstance(capture_id, int) and not isinstance(capture_id, bool)
+        else f"sample {row.get('sample_index')}"
+    )
+    kind = str(row.get("failure_kind") or "runtime_contract")
+    message = str(row.get("message") or "runtime contract failed")
+    return f"{codec}: historical runtime contract {sample} failed {kind}: {message}"[
+        :_MAX_VALIDATION_ISSUE_CHARS
+    ]
+
+
+def _codec_field_tag_contexts(template: Template) -> dict[str, tuple[tuple[str, ...], ...]]:
+    """Return enclosing HTML tag names for each rendered codec marker.
+
+    This intentionally inspects only the renderable body, not the JSON config
+    block. A primary field is valid when it is backed by a reader-facing body,
+    structured carrier, or media marker; a marker that occurs solely in
+    ``meta``, ``link``, ``title`` (or equivalent document metadata tags) is not
+    sufficient evidence for a detail contract.
+    """
+    source = to_codec_html(template)
+    body = source.split("</script>\n", 1)[1] if "</script>\n" in source else source
+    contexts: dict[str, list[tuple[str, ...]]] = {}
+    stack: list[str] = []
+
+    def record(raw: str, tags: tuple[str, ...]) -> None:
+        for match in _CODEC_MARKER_FIELD_RE.finditer(raw):
+            contexts.setdefault(match.group(1), []).append(tags)
+        for pattern in _CODEC_CONTROL_FIELD_RES:
+            for match in pattern.finditer(raw):
+                contexts.setdefault(match.group(1), []).append(tags)
+
+    for token in tokenize(body):
+        if token.kind == "open":
+            tags = (*stack, token.name)
+            record(token.raw, tags)
+            stack.append(token.name)
+        elif token.kind == "void":
+            record(token.raw, (*stack, token.name))
+        elif token.kind == "rawtext":
+            record(token.raw, (*stack, token.name))
+        elif token.kind == "close":
+            record(token.raw, tuple(stack))
+            for index in range(len(stack) - 1, -1, -1):
+                if stack[index] == token.name:
+                    del stack[index:]
+                    break
+        else:
+            record(token.raw, tuple(stack))
+    return {field: tuple(locations) for field, locations in contexts.items()}
 
 
 def _historical_round_trip_issue(
@@ -530,6 +1085,7 @@ def _repair_targets(
                         "codec": codec_name,
                         "kind": "resolve_generic_field",
                         "field": field,
+                        "required_action": "semantic_name_or_nonstored_boilerplate",
                         "evidence": evidence.get(_leaf_name(field)),
                     }.items()
                     if value not in (None, [], {})
@@ -1037,9 +1593,19 @@ def _semantic_review_issue(
         return None, ()
 
     generic_leaves = {
-        field for field in leaf_holes if _GENERIC_FIELD_RE.fullmatch(field)
+        field for field in leaf_holes if _is_generic_field_name(field)
     }
-    all_leaves_generic = len(generic_leaves) == len(leaf_holes)
+    tag_contexts = _codec_field_tag_contexts(template)
+    raw_text_only = {
+        field
+        for field in generic_leaves
+        if (locations := tag_contexts.get(field))
+        and all(
+            any(tag in _NON_DOM_RAW_TEXT_TAGS for tag in location)
+            for location in locations
+        )
+    }
+    generic_leaves.difference_update(raw_text_only)
     if excluded_fields:
         generic_leaves.difference_update(excluded_fields)
     if not generic_leaves:
@@ -1066,10 +1632,8 @@ def _semantic_review_issue(
         markup_columns = [[_contains_markup(value) for value in column] for column in columns]
         present_samples = sum(bool(column) for column in columns)
         evidence_floor = min(2, len(columns))
-        if (
-            all_leaves_generic
-            and present_samples >= evidence_floor
-            and not any(any(flags) for flags in markup_columns)
+        if present_samples >= evidence_floor and not any(
+            any(flags) for flags in markup_columns
         ):
             stable_plain.append(field)
         is_rich = any(hole.content_kind == "rich_html" for hole in leaf_holes[field])
@@ -1084,7 +1648,12 @@ def _semantic_review_issue(
 
     def ranked(field: str) -> tuple[bool, int, str]:
         match = _GENERIC_FIELD_RE.fullmatch(field)
-        return (field not in contexts, int(match.group(1)) if match else 0, field)
+        trailing = re.search(r"(?:_|-)(\d+)\Z", field)
+        return (
+            field not in contexts,
+            int(match.group(1)) if match else int(trailing.group(1)) if trailing else 0,
+            field,
+        )
 
     stable_plain = sorted(stable_plain, key=ranked)[:_MAX_PLAIN_REVIEW_FIELDS]
     markup = sorted(markup, key=ranked)[:_MAX_MARKUP_REVIEW_FIELDS]
@@ -1098,21 +1667,40 @@ def _semantic_review_issue(
 
     parts = [f"{codec_name}:"]
     if stable_plain:
-        candidates = ", ".join(
-            _field_hint(field, contexts)
-            for field in stable_plain
-        )
-        parts.append(f"Rename plain [{candidates}].")
-    if markup:
-        candidates = ", ".join(
-            _field_hint(field, contexts) for field in markup
-        )
+        shown = stable_plain[:_MAX_DISPLAY_REVIEW_FIELDS]
+        candidates = ", ".join(_field_hint(field, contexts) for field in shown)
+        omitted = len(stable_plain) - len(shown)
+        suffix = f" (+{omitted} structured targets)" if omitted else ""
         parts.append(
-            f"Rich [{candidates}]: each must leave region_N by finish; shared/separable => "
+            "Rename plain ["
+            + candidates
+            + "]"
+            + suffix
+            + "; keep a useful leaf semantic, or make confirmed boilerplate "
+            "non-stored/opaque."
+        )
+    if markup:
+        shown = markup[:_MAX_DISPLAY_REVIEW_FIELDS]
+        candidates = ", ".join(_field_hint(field, contexts) for field in shown)
+        omitted = len(markup) - len(shown)
+        suffix = f" (+{omitted} structured targets)" if omitted else ""
+        parts.append(
+            f"Rich [{candidates}]"
+            + suffix
+            + ": each must leave a semantic name or become non-stored/opaque by finish; shared/separable => "
             "literal/opt + named leaves; focused evidence proves indivisible => one rich "
             "var renamed by adjacent label."
         )
     return " ".join(parts), selected
+
+
+def _is_generic_field_name(field: str) -> bool:
+    """Recognize provisional names emitted from markup rather than page meaning."""
+    value = str(field or "").strip()
+    return bool(
+        _GENERIC_FIELD_RE.fullmatch(value)
+        or _GENERIC_HTML_FIELD_RE.fullmatch(value)
+    )
 
 
 def _flatten_record(record: dict[str, object]) -> dict[str, list[str]]:
@@ -1147,7 +1735,7 @@ def _leaf_literal_contexts(template: Template) -> dict[str, str]:
         for index, part in enumerate(current.parts):
             if not isinstance(part, Hole):
                 continue
-            if part.kind == "var" and _GENERIC_FIELD_RE.fullmatch(part.field):
+            if part.kind == "var" and _is_generic_field_name(part.field):
                 before = (
                     current.parts[index - 1]
                     if index and isinstance(current.parts[index - 1], str)

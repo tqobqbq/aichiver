@@ -68,6 +68,7 @@ class ScriptExecutionService:
         url: str,
         *,
         url_id: int | None = None,
+        discover: bool | None = None,
         **capture_kwargs: object,
     ) -> ScriptExecutionResult | TrialBlockedResult | TrialCapturedResult:
         if url_id is not None:
@@ -76,19 +77,35 @@ class ScriptExecutionService:
         apex_row = db.query(ApexDomain).filter(ApexDomain.apex_hostname == apex).one_or_none()
         if apex_row is not None:
             site_ai = self._site_ai_execution()
+            execution_kwargs = dict(capture_kwargs)
+            if discover is not None:
+                execution_kwargs["discover"] = bool(discover)
             site_ai_result = site_ai.execute_controlled_apex(
                 db,
                 apex=apex_row,
                 url=url,
-                **capture_kwargs,
+                **execution_kwargs,
             )
             if site_ai_result is not None:
                 return site_ai_result
-            site_ai_package_result = site_ai.try_execute_route_script(db, apex=apex_row, url=url, **capture_kwargs)
+            site_ai_package_result = site_ai.try_execute_route_script(
+                db,
+                apex=apex_row,
+                url=url,
+                **execution_kwargs,
+            )
             if site_ai_package_result is not None:
                 return site_ai_package_result
         route_script_id = route_script_id_for_apex(apex_row) if apex_row is not None else DEFAULT_ROUTE_SCRIPT_ID
-        return self.execute_route_folder(db, url=url, route_script_id=route_script_id, **capture_kwargs)
+        route_kwargs = dict(capture_kwargs)
+        if discover is not None:
+            route_kwargs["discover"] = bool(discover)
+        return self.execute_route_folder(
+            db,
+            url=url,
+            route_script_id=route_script_id,
+            **route_kwargs,
+        )
 
     @staticmethod
     def _verify_frontier_url_identity(db: Session, *, url: str, url_id: int) -> None:
@@ -118,15 +135,19 @@ class ScriptExecutionService:
         *,
         url: str,
         route_script_id: int,
+        discover: bool | None = None,
         **capture_kwargs: object,
     ) -> ScriptExecutionResult:
         routed = self._route_resolver().resolve(db, url, route_script_id=route_script_id)
+        execution_kwargs = dict(capture_kwargs)
+        if discover is not None:
+            execution_kwargs["discover"] = bool(discover)
         return self.execute_with_script(
             db,
             url=url,
             script_id=routed.script_id,
             script_path=str(routed.script_path),
-            **capture_kwargs,
+            **execution_kwargs,
         )
 
     def _registered_routed_script(
@@ -160,6 +181,7 @@ class ScriptExecutionService:
         is_trial: bool = False,
         trial_run_id: int | None = None,
         use_worker: bool = False,
+        discover: bool | None = None,
         **capture_kwargs: object,
     ) -> ScriptExecutionResult:
         if script_path is None:
@@ -174,10 +196,16 @@ class ScriptExecutionService:
                 script_path=script_path,
                 is_trial=is_trial,
                 trial_run_id=trial_run_id,
+                discover=True if discover is None else bool(discover),
                 extra=capture_kwargs,
             )
         module = self._load_script_module(script_path)
-        runtime = self._runtime(db, script_id=script_id, script_path=script_path)
+        runtime = self._runtime(
+            db,
+            script_id=script_id,
+            script_path=script_path,
+            discovery_enabled=True if discover is None else bool(discover),
+        )
         with bind_runtime(runtime):
             returned = module.capture_url(script_id=script_id, url=url, **capture_kwargs)
             if runtime.url_pool.flush(db):
@@ -225,9 +253,15 @@ class ScriptExecutionService:
         script_path: str,
         is_trial: bool,
         trial_run_id: int | None,
+        discover: bool,
         extra: dict[str, object] | None = None,
     ) -> ScriptExecutionResult:
-        request = CaptureRequest(url=url, script_id=script_id, extra=dict(extra or {}))
+        request = CaptureRequest(
+            url=url,
+            script_id=script_id,
+            discover=bool(discover),
+            extra=dict(extra or {}),
+        )
         if self.worker_execution is not None:
             worker_result = self.worker_execution.execute_capture(request)
         else:
@@ -323,13 +357,21 @@ class ScriptExecutionService:
             )
         return result if isinstance(result, RenderResult) else RenderResult.model_validate(result)
 
-    def _runtime(self, db: Session, *, script_id: int, script_path: str) -> ScriptRuntime:
+    def _runtime(
+        self,
+        db: Session,
+        *,
+        script_id: int,
+        script_path: str,
+        discovery_enabled: bool = True,
+    ) -> ScriptRuntime:
         return ScriptRuntime(
             db=db,
             script_id=script_id,
             script_path=script_path,
             scripts_root=self._get_script_root(),
             route_resolver=self._route_resolver(),
+            discovery_enabled=bool(discovery_enabled),
         )
 
 

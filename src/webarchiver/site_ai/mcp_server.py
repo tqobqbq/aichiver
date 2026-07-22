@@ -2,9 +2,8 @@
 
 Run as ``python -m webarchiver.site_ai.mcp_server``. The CLI agent registers this as an MCP
 server (see :func:`webarchiver.ai.cli_runtime.codex_mcp_config_flags` /
-:func:`build_claude_argv`). It serves the progressive-disclosure meta-tools plus phase-specific
-SELECT and WRITE critical-path tools from :mod:`webarchiver.site_ai.mcp_meta`, reconstructing a
-read-only :class:`SiteAiToolContext`
+:func:`build_claude_argv`). It serves the autonomous ``build`` surface plus legacy phase surfaces
+from :mod:`webarchiver.site_ai.mcp_meta`, reconstructing a scoped :class:`SiteAiToolContext`
 from per-run environment variables. The DB session uses whatever ``WEBARCHIVER_DATABASE_URL``
 the agent env carries — the low-privilege ``site_ai_agent`` role when provisioned, else a
 deliberately-unreachable DSN (queries then fail closed).
@@ -97,6 +96,7 @@ def build_context_from_env() -> Any:
         storage=build_artifact_storage(),
         archive_service=ArchiveService(),
         package_path=os.environ.get("WEBARCHIVER_SITE_AI_MCP_PACKAGE_PATH") or None,
+        reference_root=os.environ.get("WEBARCHIVER_SITE_AI_MCP_REFERENCE_ROOT") or None,
         script_table_names=script_tables,
     )
 

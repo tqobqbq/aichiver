@@ -22,6 +22,7 @@ from webarchiver.db.models import (
 from webarchiver.replay.render_interpretation import _decode_with_charset_detection
 from webarchiver.site_ai.codec_governance import prepare_codec_template
 from webarchiver.site_ai.drift_hints import drift_hint
+from webarchiver.site_ai.induction_groups import induction_capture_groups
 from webarchiver.site_ai.path_safety import PathSafetyError, resolve_under
 from webarchiver.site_ai.round_trip_evidence import round_trip_difference
 from webarchiver.site_ai.round_trip_samples import is_html_content_type
@@ -30,6 +31,7 @@ from webarchiver.site_ai.template_tree.extract import assert_extract
 from webarchiver.site_ai.template_tree.lex import tokenize
 from webarchiver.site_ai.template_tree.markup_audit import (
     SHARED_MARKUP_PAGE_SIZE,
+    audit_shared_markup_rows,
     row_markup_profile,
     shared_markup_candidate,
     shared_markup_candidate_page,
@@ -59,15 +61,34 @@ from webarchiver.site_ai.tool_queries_support import (
 
 _MAX_CAPTURE_IDS = 30
 _MAX_PROFILE_FIELDS = 12
-_COMPACT_PROFILE_PAGE_SIZE = SHARED_MARKUP_PAGE_SIZE
-_COMPACT_PROFILE_ALERT_LIMIT = _MAX_PROFILE_FIELDS
+_COMPACT_PROFILE_PAGE_SIZE = min(6, SHARED_MARKUP_PAGE_SIZE)
+_COMPACT_PROFILE_ALERT_LIMIT = 6
+_COMPACT_RELATION_PAGE_SIZE = 12
+_COMPACT_RELATION_MAX_PAGE_SIZE = 40
+_COMPACT_VALIDATION_FIELD_LIMIT = 16
+_COMPACT_LIVE_CONTRACT_FIELD_LIMIT = 64
+_COMPACT_LIVE_CONTRACT_FIELD_BYTES = 4_096
 _COMPACT_INDUCTION_CANDIDATE_LIMIT = 8
 _COMPACT_INDUCTION_DECISION_LIMIT = 4
 _COMPACT_INDUCTION_FORM_LIMIT = 12
 _COMPACT_INDUCTION_VARIANT_LIMIT = 3
-_FOCUSED_SAMPLE_TEXT_LIMIT = 480
-_FOCUSED_MARKUP_SAMPLE_LIMIT = 480
+_FOCUSED_SAMPLE_TEXT_LIMIT = 280
+_FOCUSED_MARKUP_SAMPLE_LIMIT = 360
 _TEXT_LIMIT = 160
+_EDIT_CODEC_ACTION_LIMIT = 64
+_EDIT_CODEC_CONTRACT_KEYS = frozenset(
+    {
+        "record_schema",
+        "record_identity",
+        "semantic_policy",
+        "record_asserts",
+        "runtime_enrichment",
+        "runtime_asserts",
+        "failure_policy",
+        "defaults",
+        "volatiles",
+    }
+)
 
 
 def _induce_page_codec(context: Any, arguments: dict[str, object]) -> dict[str, object]:
@@ -94,11 +115,26 @@ def _induce_page_codec(context: Any, arguments: dict[str, object]) -> dict[str, 
                 "sample_count": len(samples),
                 "capture_ids_used": _sample_capture_ids(samples),
                 "reason": "need_at_least_two_html_captures",
+                "next_action": (
+                    "collect at least two different successful HTML captures from one same-structure "
+                    "route/DOM group"
+                ),
             }
+        structure_groups = induction_capture_groups(samples)
+        if (
+            len(structure_groups) != 1
+            or not bool(structure_groups[0].get("ready_for_induction"))
+        ):
+            return _mixed_induction_groups_result(
+                capture_ids_requested=capture_ids,
+                samples=samples,
+                groups=structure_groups,
+            )
         result = induce_page_codec(samples)
         result = {
             **result,
             "capture_ids_used": _sample_capture_ids(samples),
+            "structure_group_id": structure_groups[0]["group_id"],
             "detail": detail,
         }
         codec_html = result.get("codec_html")
@@ -134,7 +170,10 @@ def _induction_output(
         if "overwrite" in arguments:
             raise ValueError("overwrite requires output_path")
         return None
-    if str(getattr(context, "phase", "") or "").strip().lower() != "write":
+    if str(getattr(context, "phase", "") or "").strip().lower() not in {
+        "build",
+        "write",
+    }:
         raise ValueError("output_path requires an active write draft")
     root_value = getattr(context, "package_path", None)
     if not isinstance(root_value, str) or not root_value.strip():
@@ -313,15 +352,365 @@ def _assert_codec(context: Any, arguments: dict[str, object]) -> dict[str, objec
     return assert_codec(codec_html, target)
 
 
+def _canonicalize_codec(
+    context: Any, arguments: dict[str, object]
+) -> dict[str, object]:
+    """Atomically replace one draft codec with its parser's canonical text.
+
+    This is deliberately narrower than a generic file writer: it accepts only
+    an existing regular ``.codec.html`` file inside the active write draft,
+    parses before writing, and reuses the no-symlink descriptor walk used by
+    induction.  The caller still runs ``validate_codec`` afterwards because
+    canonical spelling alone says nothing about extraction quality.
+    """
+
+    raw_path = _required_text(arguments.get("codec_path"), "codec_path")
+    output = _induction_output(
+        context,
+        {"output_path": raw_path, "overwrite": True},
+    )
+    if output is None:  # pragma: no cover - the required path makes this impossible
+        raise RuntimeError("canonicalize_codec did not resolve an output")
+    root_fd, relative, relative_text, _overwrite = output
+    try:
+        parent_fd = _open_output_parent(root_fd, relative)
+        try:
+            fd = os.open(
+                relative.name,
+                os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC,
+                dir_fd=parent_fd,
+            )
+            with os.fdopen(fd, "rb") as handle:
+                before_bytes = handle.read()
+        finally:
+            os.close(parent_fd)
+        before = before_bytes.decode("utf-8")
+        after = to_codec_html(from_codec_html(before))
+        changed = after != before
+        if changed:
+            _atomic_write_codec(root_fd, relative, after, overwrite=True)
+        return {
+            "status": "ok",
+            "codec_path": relative_text,
+            "changed": changed,
+            "before_sha256": hashlib.sha256(before_bytes).hexdigest(),
+            "after_sha256": hashlib.sha256(after.encode("utf-8")).hexdigest(),
+            "before_chars": len(before),
+            "after_chars": len(after),
+            "text_fixed_point": to_codec_html(from_codec_html(after)) == after,
+            "next_tool": "validate_codec",
+        }
+    finally:
+        os.close(root_fd)
+
+
+def _edit_codec_contract(
+    context: Any, arguments: dict[str, object]
+) -> dict[str, object]:
+    """Apply structured, verified edits to one draft codec atomically.
+
+    This is intentionally narrower than a file editor.  It gives the agent a
+    stable way to change semantic metadata and hole visibility without
+    hand-editing the large serialized HTML/JSON artifact.
+    """
+
+    raw_path = _required_text(arguments.get("codec_path"), "codec_path")
+    if not raw_path.endswith(".codec.html"):
+        raise ValueError("codec_path must name a .codec.html file")
+    codec_html, reference = _codec_source(context, {"codec_path": raw_path})
+    template = from_codec_html(codec_html)
+    actions = arguments.get("field_actions", [])
+    if not isinstance(actions, list):
+        raise ValueError("field_actions must be a list")
+    if len(actions) > _EDIT_CODEC_ACTION_LIMIT:
+        raise ValueError(
+            f"field_actions exceeds the {_EDIT_CODEC_ACTION_LIMIT}-action limit; group only verified edits"
+        )
+
+    applied: list[dict[str, object]] = []
+    for raw_action in actions:
+        if not isinstance(raw_action, dict):
+            raise ValueError("each field_actions item must be an object")
+        action = str(raw_action.get("action") or "").strip().lower()
+        if action not in {"rename", "opaque", "noextract", "volatile", "derive_identity"}:
+            raise ValueError(
+                "field action must be one of rename, opaque, noextract, volatile, derive_identity"
+            )
+        requested = _required_text(raw_action.get("field"), "field_actions.field")
+        paths = _codec_hole_paths(template)
+        path, hole = _resolve_codec_hole(paths, requested)
+        old_field = hole.field
+        if action == "rename":
+            new_field = _required_text(
+                raw_action.get("new_field"), "field_actions.new_field"
+            )
+            if not re.fullmatch(r"[A-Za-z0-9_.-]+", new_field):
+                raise ValueError("new_field must be a marker-safe [A-Za-z0-9_.-] token")
+            if new_field == old_field:
+                raise ValueError("new_field must differ from the existing field")
+            if sum(candidate.field == old_field for candidate in template.walk_holes()) != 1:
+                raise ValueError(
+                    f"rename requires a unique codec field; {old_field!r} appears more than once"
+                )
+            _replace_codec_field_references(template, old_field, new_field)
+            applied.append({"action": action, "path": path, "old_field": old_field, "new_field": new_field})
+        elif action == "opaque":
+            hole.opaque = True
+            hole.default = False
+            hole.volatile = False
+            hole.derive = None
+            applied.append({"action": action, "path": path, "field": old_field})
+        elif action == "noextract":
+            if hole.kind != "scope":
+                raise ValueError(
+                    f"field {requested!r} is not a scope; noextract requires a bounded scope node"
+                )
+            hole.extract = False
+            applied.append({"action": action, "path": path, "field": old_field})
+        elif action == "volatile":
+            hole.volatile = True
+            hole.default = False
+            hole.opaque = False
+            hole.derive = None
+            applied.append({"action": action, "path": path, "field": old_field})
+        else:
+            source = _required_text(
+                raw_action.get("source_field"),
+                "field_actions.source_field",
+            )
+            _source_path, source_hole = _resolve_codec_hole(paths, source)
+            source_field = source_hole.field
+            if source_field == old_field:
+                raise ValueError("derive_identity source_field must differ from field")
+            hole.derive = ["identity", {"field": source_field}]
+            hole.opaque = False
+            hole.default = False
+            hole.volatile = False
+            applied.append(
+                {
+                    "action": action,
+                    "path": path,
+                    "field": old_field,
+                    "source_field": source_field,
+                }
+            )
+
+    raw_relations = arguments.get("equal_relations", [])
+    if raw_relations not in (None, []):
+        if not isinstance(raw_relations, list):
+            raise ValueError("equal_relations must be a list")
+        if len(raw_relations) > _EDIT_CODEC_ACTION_LIMIT:
+            raise ValueError(
+                f"equal_relations exceeds the {_EDIT_CODEC_ACTION_LIMIT}-relation limit"
+            )
+        capture_ids = _capture_ids(arguments.get("capture_ids"), minimum=2)
+        samples = _selected_html_samples(
+            context,
+            len(capture_ids),
+            capture_ids,
+        )
+        if len(samples) != len(capture_ids):
+            raise ValueError("equal_relations requires every requested capture_id")
+        plan = compile_codec_html(to_codec_html(template), cache=False)
+        extracted_rows = [
+            assert_extract(plan, str(sample.get("html") or "")).extracted
+            for sample in samples
+        ]
+        for raw_relation in raw_relations:
+            if not isinstance(raw_relation, dict):
+                raise ValueError("each equal_relations item must be an object")
+            source = _required_text(raw_relation.get("source_field"), "equal_relations.source_field")
+            target = _required_text(raw_relation.get("target_field"), "equal_relations.target_field")
+            paths = _codec_hole_paths(template)
+            _source_path, source_hole = _resolve_codec_hole(paths, source)
+            target_path, target_hole = _resolve_codec_hole(paths, target)
+            source_field = source_hole.field
+            target_field = target_hole.field
+            if source_field == target_field:
+                raise ValueError("equal relation fields must differ")
+            values = [_codec_value(row, source_field) for row in extracted_rows]
+            target_values = [_codec_value(row, target_field) for row in extracted_rows]
+            if any(value is None for value in (*values, *target_values)):
+                raise ValueError(
+                    f"equal relation {source_field!r} -> {target_field!r} is absent from at least one capture"
+                )
+            if not all(value == target_value for value, target_value in zip(values, target_values)):
+                raise ValueError(
+                    f"equal relation {source_field!r} -> {target_field!r} is not exact on every capture"
+                )
+            target_hole.derive = ["identity", {"field": source_field}]
+            target_hole.opaque = False
+            target_hole.default = False
+            target_hole.volatile = False
+            applied.append(
+                {
+                    "action": "derive_identity",
+                    "path": target_path,
+                    "field": target_hole.field,
+                    "source_field": source_field,
+                    "verified_capture_ids": list(capture_ids),
+                }
+            )
+
+    if "page_type" in arguments:
+        page_type = _required_text(arguments.get("page_type"), "page_type")
+        template.page_type = page_type
+    if "url_patterns" in arguments:
+        raw_patterns = arguments.get("url_patterns")
+        if not isinstance(raw_patterns, list) or not all(
+            isinstance(item, str) and item.strip() for item in raw_patterns
+        ):
+            raise ValueError("url_patterns must be a list of non-empty strings")
+        template.url_patterns = tuple(str(item) for item in raw_patterns)
+
+    contract_patch = arguments.get("contract")
+    if contract_patch is not None:
+        if not isinstance(contract_patch, dict):
+            raise ValueError("contract must be an object")
+        unknown = sorted(set(contract_patch) - _EDIT_CODEC_CONTRACT_KEYS)
+        if unknown:
+            raise ValueError(f"contract contains unsupported keys: {unknown}")
+        for key, value in contract_patch.items():
+            if not isinstance(value, (dict, list)):
+                raise ValueError(f"contract.{key} must be an object or list")
+            template.meta[key] = value
+
+    prepared = prepare_codec_template(
+        template,
+        apex_hostname=str(getattr(context, "apex_hostname", "") or "") or None,
+    )
+    after = to_codec_html(prepared)
+    output = _induction_output(
+        context,
+        {"output_path": raw_path, "overwrite": True},
+    )
+    if output is None:  # pragma: no cover
+        raise RuntimeError("edit_codec_contract did not resolve an output")
+    root_fd, relative, relative_text, _overwrite = output
+    try:
+        changed = after != codec_html
+        if changed:
+            _atomic_write_codec(root_fd, relative, after, overwrite=True)
+    finally:
+        os.close(root_fd)
+    return {
+        **reference,
+        "status": "ok",
+        "changed": changed,
+        "codec_path": relative_text,
+        "after_sha256": hashlib.sha256(after.encode("utf-8")).hexdigest(),
+        "after_chars": len(after),
+        "page_type": prepared.page_type,
+        "applied": applied,
+        "contract_fields": sorted(
+            key
+            for key in prepared.meta
+            if key in _EDIT_CODEC_CONTRACT_KEYS
+        ),
+        "next_tool": "validate_codec",
+    }
+
+
+def _codec_hole_paths(template: Any) -> dict[str, Any]:
+    paths: dict[str, Any] = {}
+
+    def visit(current: Any, prefix: str) -> None:
+        for hole in current.parts:
+            if isinstance(hole, str):
+                continue
+            path = f"{prefix}/{hole.field}" if prefix else hole.field
+            paths[path] = hole
+            for child in (hole.item, hole.separator, hole.body):
+                if child is not None:
+                    visit(child, path)
+            for name, arm in hole.arms or ():
+                visit(arm, f"{path}/{name}")
+
+    visit(template, "")
+    return paths
+
+
+def _resolve_codec_hole(paths: dict[str, Any], requested: str) -> tuple[str, Any]:
+    if requested in paths:
+        return requested, paths[requested]
+    matches = [(path, hole) for path, hole in paths.items() if hole.field == requested]
+    if len(matches) == 1:
+        return matches[0]
+    if not matches:
+        raise ValueError(f"codec hole not found: {requested}")
+    raise ValueError(
+        f"codec hole {requested!r} is ambiguous; use one exact path: "
+        + ", ".join(path for path, _hole in matches[:8])
+    )
+
+
+def _replace_codec_field_references(template: Any, old: str, new: str) -> None:
+    template.meta = _replace_codec_field_value(template.meta, old, new)
+    for hole in template.walk_holes():
+        if hole.field == old:
+            hole.field = new
+        if hole.derive is not None:
+            hole.derive = _replace_codec_field_value(hole.derive, old, new)
+        if hole.embedded_align is not None:
+            hole.embedded_align = _replace_codec_field_value(
+                hole.embedded_align,
+                old,
+                new,
+            )
+
+
+def _replace_codec_field_value(value: Any, old: str, new: str) -> Any:
+    if isinstance(value, list):
+        for index, item in enumerate(value):
+            value[index] = _replace_codec_field_value(item, old, new)
+        return value
+    if isinstance(value, dict):
+        for key in list(value):
+            replacement = new if key == old else key
+            item = value.pop(key)
+            value[replacement] = _replace_codec_field_value(item, old, new)
+        return value
+    return new if value == old else value
+
+
+def _codec_value(record: object, field: str) -> object:
+    if isinstance(record, dict):
+        if field in record:
+            return record[field]
+        for value in record.values():
+            found = _codec_value(value, field)
+            if found is not None:
+                return found
+    elif isinstance(record, list):
+        for value in record:
+            found = _codec_value(value, field)
+            if found is not None:
+                return found
+    return None
+
+
 def _validate_codec(context: Any, arguments: dict[str, object]) -> dict[str, object]:
     codec_html, reference = _codec_source(context, arguments)
     detail = _detail(arguments)
+    contract_offset = _bounded_int(
+        arguments.get("contract_offset"),
+        default=0,
+        minimum=0,
+        maximum=1_000_000,
+    )
+    contract_limit = _bounded_int(
+        arguments.get("contract_limit"),
+        default=_COMPACT_LIVE_CONTRACT_FIELD_LIMIT,
+        minimum=1,
+        maximum=_COMPACT_LIVE_CONTRACT_FIELD_LIMIT,
+    )
     checks: dict[str, bool | None] = {
         "parse": False,
         "text_fixed_point": None,
         "stored_addresses": None,
         "governance": None,
         "compile": None,
+        "shared_markup": None,
     }
     response: dict[str, object] = {**reference, "detail": detail, "checks": checks}
 
@@ -403,9 +792,38 @@ def _validate_codec(context: Any, arguments: dict[str, object]) -> dict[str, obj
             "capture_ids_requested": requested or [],
             "capture_ids_used": _sample_capture_ids(samples),
             "pages": pages,
-            "quality": _validation_quality(pages, page_field_keys),
+            "live_contract": _codec_live_contract_summary(
+                prepared,
+                detail=detail,
+                offset=contract_offset,
+                limit=contract_limit,
+            ),
+            "quality": _validation_quality(
+                pages,
+                page_field_keys,
+                detail=detail,
+            ),
         }
     )
+    try:
+        profile = profile_codec_holes(to_codec_html(prepared), samples)
+        profile_rows = [
+            row
+            for row in profile.get("holes", [])
+            if isinstance(row, dict)
+        ]
+        shared_markup = audit_shared_markup_rows(
+            profile_rows,
+            page_size=SHARED_MARKUP_PAGE_SIZE,
+        )
+        checks["shared_markup"] = int(shared_markup["must_lift_count"]) == 0
+        response["shared_markup"] = _compact_shared_markup_audit(
+            shared_markup,
+            detail=detail,
+        )
+    except Exception as exc:
+        checks["shared_markup"] = False
+        return _invalid_codec_response(response, "shared_markup", exc)
     checks_ok = all(value is True for value in checks.values())
     if not pages:
         response["status"] = "insufficient_samples"
@@ -416,7 +834,188 @@ def _validate_codec(context: Any, arguments: dict[str, object]) -> dict[str, obj
         response["status"] = "validation_failed"
         if checks["text_fixed_point"] is False:
             response["reason"] = "codec_text_fixed_point_failed"
+        elif checks["shared_markup"] is False:
+            response["reason"] = "shared_markup_must_be_lifted"
+        elif any(
+            isinstance(page.get("quality"), dict)
+            and bool(page["quality"].get("has_unexplained_residual"))
+            for page in pages
+        ):
+            response["reason"] = "unexplained_residual_must_be_declared"
+    return response if detail == "full" else _compact_validation_response(response)
+
+
+def _codec_live_contract_summary(
+    template: Any,
+    *,
+    detail: str = "compact",
+    offset: int = 0,
+    limit: int = _COMPACT_LIVE_CONTRACT_FIELD_LIMIT,
+) -> dict[str, object]:
+    """Expose the flat declaration namespace consumed by live-check gates."""
+    meta = template.meta if isinstance(template.meta, dict) else {}
+    schema = meta.get("record_schema")
+    record_types: set[str] = set()
+    fields: set[str] = {"source_url"}
+    required_fields: set[str] = {"source_url"}
+    key_fields: set[str] = set()
+
+    def add_schema(value: object, *, fallback_type: str | None = None) -> None:
+        if not isinstance(value, dict):
+            return
+        record_type = value.get("record_type") or fallback_type
+        if record_type:
+            record_types.add(str(record_type))
+        for name in ("required_fields", "optional_fields", "key_fields"):
+            raw = value.get(name)
+            if isinstance(raw, list):
+                values = {str(item) for item in raw if str(item).strip()}
+                fields.update(values)
+                if name == "required_fields":
+                    required_fields.update(values)
+                elif name == "key_fields":
+                    key_fields.update(values)
+
+    if isinstance(schema, dict) and isinstance(schema.get("oneof_forms"), dict):
+        for name, form in schema["oneof_forms"].items():
+            add_schema(form, fallback_type=str(name))
+    else:
+        add_schema(schema, fallback_type=str(meta.get("page_type") or "record"))
+    runtime_enrichment = meta.get("runtime_enrichment")
+    runtime_fields = set()
+    if isinstance(runtime_enrichment, dict):
+        raw = runtime_enrichment.get("fields")
+        if isinstance(raw, list):
+            runtime_fields = {str(item) for item in raw if str(item).strip()}
+    fields.update(runtime_fields)
+    ordered_fields = _prioritized_contract_fields(
+        fields,
+        required_fields=required_fields,
+        key_fields=key_fields,
+        runtime_fields=runtime_fields,
+    )
+    response: dict[str, object] = {
+        "record_types": sorted(record_types),
+        "field_namespace": "flat_record_schema",
+        "extraction_paths_are_not_declaration_fields": True,
+    }
+    if detail == "full":
+        response.update(
+            {
+                "fields": sorted(fields),
+                "field_count": len(fields),
+                "offset": 0,
+                "returned": len(fields),
+                "omitted": 0,
+                "next_offset": None,
+            }
+        )
+        if runtime_fields:
+            response["runtime_enrichment_fields"] = sorted(runtime_fields)
+        return response
+
+    page, page_offset, next_offset = _compact_contract_field_page(
+        ordered_fields,
+        offset=offset,
+        limit=limit,
+    )
+    response.update(
+        {
+            "fields": page,
+            "field_count": len(ordered_fields),
+            "offset": page_offset,
+            "returned": len(page),
+            "omitted": len(ordered_fields) - page_offset - len(page),
+            "next_offset": next_offset,
+        }
+    )
     return response
+
+
+def _prioritized_contract_fields(
+    fields: set[str],
+    *,
+    required_fields: set[str],
+    key_fields: set[str],
+    runtime_fields: set[str],
+) -> list[str]:
+    """Put identity and operational declarations before optional bulk fields."""
+
+    ordered: list[str] = []
+    seen: set[str] = set()
+    for group in (key_fields, required_fields, runtime_fields, fields):
+        for field in sorted(group):
+            if field in fields and field not in seen:
+                seen.add(field)
+                ordered.append(field)
+    return ordered
+
+
+def _compact_contract_field_page(
+    fields: list[str],
+    *,
+    offset: int,
+    limit: int,
+) -> tuple[list[str], int, int | None]:
+    start = min(max(offset, 0), len(fields))
+    bounded_limit = min(
+        max(limit, 1),
+        _COMPACT_LIVE_CONTRACT_FIELD_LIMIT,
+    )
+    page: list[str] = []
+    page_bytes = 2  # JSON list brackets.
+    for field in fields[start : start + bounded_limit]:
+        encoded_bytes = len(
+            json.dumps(field, ensure_ascii=False, separators=(",", ":")).encode(
+                "utf-8"
+            )
+        )
+        candidate_bytes = page_bytes + encoded_bytes + (1 if page else 0)
+        if page and candidate_bytes > _COMPACT_LIVE_CONTRACT_FIELD_BYTES:
+            break
+        page.append(field)
+        page_bytes = candidate_bytes
+    end = start + len(page)
+    return page, start, end if end < len(fields) else None
+
+
+def _compact_shared_markup_audit(
+    audit: dict[str, object],
+    *,
+    detail: str = "compact",
+) -> dict[str, object]:
+    raw = audit.get("must_lift_shared_markup")
+    targets = [row for row in raw if isinstance(row, dict)] if isinstance(raw, list) else []
+    compact_targets = [
+        {
+            key: row[key]
+            for key in (
+                "field",
+                "present_on",
+                "markup_values",
+                "common_tags",
+                "common_shape_total",
+                "common_shape_truncated",
+            )
+            if key in row
+        }
+        for row in targets[:SHARED_MARKUP_PAGE_SIZE]
+    ]
+    all_fields = [str(row.get("field") or "") for row in targets]
+    visible_fields = (
+        all_fields
+        if detail == "full"
+        else all_fields[:SHARED_MARKUP_PAGE_SIZE]
+    )
+    return {
+        "candidate_count": int(audit.get("candidate_count") or 0),
+        "must_lift_count": int(audit.get("must_lift_count") or 0),
+        "must_lift_fields": visible_fields,
+        "must_lift_fields_omitted": len(all_fields) - len(visible_fields),
+        "targets": compact_targets,
+        "targets_omitted": max(0, len(targets) - len(compact_targets)),
+        "instruction": "lift shared DOM tags/literals into codec structure; a whole-page rich var is not semantic coverage",
+    }
 
 
 def _render_codec_preview(arguments: dict[str, object]) -> dict[str, object]:
@@ -507,10 +1106,39 @@ def _scan_codec_relations(
             **reference,
         }
     result = scan_codec_relations(codec_html, samples)
+    fields = _profile_fields(arguments.get("fields"))
+    if fields is not None:
+        selected = set(fields)
+        for key in ("equal_pairs", "derive_candidates"):
+            result[key] = [
+                row
+                for row in result.get(key, [])
+                if isinstance(row, dict) and _relation_mentions_any(row, selected)
+            ]
+        result["requested_fields"] = fields
     result.update(reference)
     result["capture_ids_used"] = _sample_capture_ids(samples)
     result["detail"] = _detail(arguments)
-    return result if result["detail"] == "full" else _compact_relations(result, samples)
+    return (
+        result
+        if result["detail"] == "full"
+        else _compact_relations(
+            result,
+            samples,
+            offset=_bounded_int(
+                arguments.get("relation_offset"),
+                default=0,
+                minimum=0,
+                maximum=1_000_000,
+            ),
+            limit=_bounded_int(
+                arguments.get("relation_limit"),
+                default=_COMPACT_RELATION_PAGE_SIZE,
+                minimum=1,
+                maximum=_COMPACT_RELATION_MAX_PAGE_SIZE,
+            ),
+        )
+    )
 
 
 def _codec_and_samples(
@@ -619,11 +1247,18 @@ def _validate_page(
             }
     drift = [item.to_json() for item in result.drift]
     field_keys = _field_keys(result.extracted)
+    has_unexplained_residual = bool(
+        result.quality.get("has_unexplained_residual", False)
+    )
     page: dict[str, object] = {
         "capture_id": sample.get("capture_id"),
         "status": result.status,
         "round_trip": round_trip,
-        "passed": result.status == "ok" and round_trip is True,
+        "passed": (
+            result.status == "ok"
+            and round_trip is True
+            and not has_unexplained_residual
+        ),
         "drift_count": len(drift),
         "drift": [
             {key: item.get(key) for key in ("field", "kind", "reason")}
@@ -640,6 +1275,8 @@ def _validate_page(
             "unexplained_bytes": result.residual_breakdown.get("unexplained_bytes", 0),
         },
     }
+    if has_unexplained_residual:
+        page["failure_reason"] = "unexplained_residual"
     if round_trip_difference_evidence is not None:
         page["round_trip_difference"] = round_trip_difference_evidence
     if detail == "full":
@@ -668,7 +1305,10 @@ def _missing_capture_result(
 
 
 def _validation_quality(
-    pages: list[dict[str, object]], page_field_keys: list[list[str]]
+    pages: list[dict[str, object]],
+    page_field_keys: list[list[str]],
+    *,
+    detail: str,
 ) -> dict[str, object]:
     statuses = Counter(str(page.get("status") or "unknown") for page in pages)
     checked = sum(page.get("round_trip") is not None for page in pages)
@@ -679,6 +1319,7 @@ def _validation_quality(
         if isinstance((quality := page.get("quality")), dict)
     ]
     fields = sorted({field for field_keys in page_field_keys for field in field_keys})
+    field_limit = 80 if detail == "full" else _COMPACT_VALIDATION_FIELD_LIMIT
     return {
         "capture_count": len(pages),
         "passed_count": sum(page.get("passed") is True for page in pages),
@@ -692,8 +1333,44 @@ def _validation_quality(
             and bool(page["quality"].get("has_unexplained_residual"))
             for page in pages
         ),
-        "field_keys": fields[:80],
+        "field_key_count": len(fields),
+        "field_keys": fields[:field_limit],
+        "field_keys_omitted": max(0, len(fields) - field_limit),
     }
+
+
+def _compact_validation_response(
+    response: dict[str, object],
+) -> dict[str, object]:
+    compact_pages: list[dict[str, object]] = []
+    for raw in response.get("pages", []):
+        if not isinstance(raw, dict):
+            continue
+        page = {
+            key: raw[key]
+            for key in (
+                "capture_id",
+                "status",
+                "round_trip",
+                "passed",
+                "drift_count",
+                "field_key_count",
+            )
+            if key in raw
+        }
+        if raw.get("passed") is not True:
+            for key in (
+                "drift",
+                "drift_hint",
+                "quality",
+                "round_trip_difference",
+                "failure_reason",
+            ):
+                value = raw.get(key)
+                if value not in (None, "", [], {}):
+                    page[key] = value
+        compact_pages.append(page)
+    return {**response, "pages": compact_pages}
 
 
 def _field_keys(record: object) -> list[str]:
@@ -1039,14 +1716,58 @@ def _markup_centered_sample(
     }
 
 
-def _compact_relations(
-    result: dict[str, object], samples: list[dict[str, object]]
-) -> dict[str, object]:
-    return {
-        **_compact_evidence(result, samples),
-        "equal_pairs": result.get("equal_pairs", []),
-        "derive_candidates": result.get("derive_candidates", []),
+def _relation_mentions_any(row: dict[str, object], fields: set[str]) -> bool:
+    names = {
+        str(value)
+        for value in row.get("fields", [])
+        if isinstance(value, str)
     }
+    if isinstance(row.get("field"), str):
+        names.add(str(row["field"]))
+    return bool(names & fields)
+
+
+def _compact_relations(
+    result: dict[str, object],
+    samples: list[dict[str, object]],
+    *,
+    offset: int,
+    limit: int,
+) -> dict[str, object]:
+    equal_pairs = [
+        row for row in result.get("equal_pairs", []) if isinstance(row, dict)
+    ]
+    derive_candidates = [
+        row
+        for row in result.get("derive_candidates", [])
+        if isinstance(row, dict)
+    ]
+    tagged = [
+        ("equal", row) for row in equal_pairs
+    ] + [
+        ("derive", row) for row in derive_candidates
+    ]
+    page = tagged[offset : offset + limit]
+    end = offset + len(page)
+    compact = {
+        **_compact_evidence(result, samples),
+        "equal_pairs": [row for kind, row in page if kind == "equal"],
+        "derive_candidates": [row for kind, row in page if kind == "derive"],
+        "relation_summary": {
+            "equal_pair_count": len(equal_pairs),
+            "derive_candidate_count": len(derive_candidates),
+            "relation_count": len(tagged),
+            "offset": offset,
+            "returned": len(page),
+            "omitted_before": min(offset, len(tagged)),
+            "omitted_after": max(0, len(tagged) - end),
+        },
+    }
+    if end < len(tagged):
+        compact["relation_summary"]["next_relation_offset"] = end
+    if "requested_fields" in result:
+        compact["requested_fields"] = result["requested_fields"]
+    return compact
 
 
 def _compact_evidence(
@@ -1103,6 +1824,7 @@ def _compact_induction_result(result: dict[str, object]) -> dict[str, object]:
         "sample_count",
         "samples_used",
         "capture_ids_used",
+        "structure_group_id",
         "codec_source",
         "codec_path",
         "codec_sha256",
@@ -1406,6 +2128,52 @@ def _sample_capture_ids(samples: list[dict[str, object]]) -> list[int]:
         for sample in samples
         if isinstance(sample.get("capture_id"), int)
     ]
+
+
+def _mixed_induction_groups_result(
+    *,
+    capture_ids_requested: list[int] | None,
+    samples: list[dict[str, object]],
+    groups: list[dict[str, object]],
+) -> dict[str, object]:
+    """Fail closed when selected captures do not prove one DOM/route structure."""
+
+    compact_groups = [
+        {
+            key: group[key]
+            for key in (
+                "group_id",
+                "route_pattern",
+                "dom_shape_sha256",
+                "capture_ids",
+                "capture_count",
+                "ready_for_induction",
+            )
+            if key in group
+        }
+        for group in groups
+    ]
+    mixed = len(compact_groups) > 1
+    return {
+        "status": "error",
+        "error": (
+            "mixed_structure_groups"
+            if mixed
+            else "insufficient_same_structure_samples"
+        ),
+        "reason": (
+            "capture_ids_span_multiple_route_or_dom_structures"
+            if mixed
+            else "selected_captures_do_not_prove_one_route_and_dom_structure"
+        ),
+        "capture_ids_requested": list(capture_ids_requested or []),
+        "capture_ids_used": _sample_capture_ids(samples),
+        "induction_groups": compact_groups,
+        "next_action": (
+            "choose at least two different capture IDs from one same-structure group; if no group "
+            "has two, fetch another successful HTML instance matching one route and DOM shape"
+        ),
+    }
 
 
 def _apex_html_samples(

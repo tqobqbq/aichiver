@@ -1,4 +1,5 @@
 from webarchiver.parsing.links import extract_links
+from webarchiver.scoring.link_context import LinkDomContext
 from webarchiver.scoring.link_features import compute_features
 
 
@@ -24,25 +25,24 @@ def test_extract_links_returns_anchor_context_and_dom_region() -> None:
     assert links[0].raw_href == "/article/1"
     assert links[0].anchor_text == "first article"
     assert links[0].surrounding_text == "Read the first article for context."
-    assert links[0].dom_region == "main"
-    assert links[0].rel == "bookmark"
+    assert links[0].dom.region == "main"
+    assert links[0].dom.link_position == "only"
+    assert links[0].dom.container_tag == "p"
     assert links[1].target_url == "https://example.org/about"
-    assert links[1].dom_region == "footer"
+    assert links[1].dom.region == "footer"
 
 
 def test_compute_features_includes_context_fields() -> None:
     features = compute_features(
-        "https://example.com/",
-        "https://example.com/article/context",
         anchor_text="Context",
         surrounding_text="Read the Context article.",
-        dom_region="main",
+        dom=LinkDomContext.bounded(region="main"),
         source_page_score=42,
     )
 
     assert features.anchor_text == "Context"
     assert features.surrounding_text == "Read the Context article."
-    assert features.dom_region == "main"
+    assert features.dom.region == "main"
     assert features.source_page_score == 42
 
 
@@ -160,7 +160,7 @@ def test_extract_links_detects_role_class_and_id_regions() -> None:
 
     links = extract_links("https://example.com/", html)
 
-    assert [link.dom_region for link in links] == ["nav", "aside", "sidebar", "comment", "related"]
+    assert [link.dom.region for link in links] == ["nav", "aside", "sidebar", "comment", "related"]
 
 
 def test_extract_links_avoids_false_positive_region_substring_matches() -> None:
@@ -175,7 +175,7 @@ def test_extract_links_avoids_false_positive_region_substring_matches() -> None:
 
     links = extract_links("https://example.com/", html)
 
-    assert [link.dom_region for link in links] == ["body", "body", "body", "aside"]
+    assert [link.dom.region for link in links] == ["body", "body", "body", "aside"]
 
 
 def test_extract_links_prefers_landmark_ancestor_over_anchor_class() -> None:
@@ -183,13 +183,22 @@ def test_extract_links_prefers_landmark_ancestor_over_anchor_class() -> None:
 
     links = extract_links("https://example.com/", html)
 
-    assert links[0].dom_region == "main"
+    assert links[0].dom.region == "main"
+
+
+def test_extract_links_marks_article_as_content_region() -> None:
+    links = extract_links(
+        "https://example.com/",
+        '<article><p><a href="/story">Story</a></p></article>',
+    )
+
+    assert links[0].dom.region == "article"
 
 
 def test_extract_links_uses_body_region_fallback() -> None:
     links = extract_links("https://example.com/", '<div><a href="/plain">Plain link</a></div>')
 
-    assert links[0].dom_region == "body"
+    assert links[0].dom.region == "body"
 
 
 def test_extract_links_excludes_script_like_sibling_text_from_surrounding_text() -> None:
@@ -229,16 +238,30 @@ def test_extract_links_excludes_hidden_descendants_inside_visible_siblings() -> 
     assert links[0].surrounding_text == "Before context Topic link after context"
 
 
+def test_extract_links_excludes_non_text_tags_inside_anchor() -> None:
+    html = """
+    <main>
+      <p><a href="/topic">Visible <script>hidden script</script>
+        <style>.hidden { color: red; }</style><span>anchor</span></a></p>
+    </main>
+    """
+
+    links = extract_links("https://example.com/", html)
+
+    assert links[0].anchor_text == "Visible anchor"
+    assert links[0].surrounding_text == "Visible anchor"
+
+
 def test_compute_features_defaults_for_context_fields() -> None:
-    features = compute_features("https://example.com/", "https://example.com/post/defaults")
+    features = compute_features()
 
     assert features.anchor_text is None
     assert features.surrounding_text is None
-    assert features.dom_region is None
+    assert features.dom.region == "unknown"
     assert features.source_page_score == 0
 
 
-def test_extract_links_captures_title_and_aria_label() -> None:
+def test_extract_links_ignores_non_visible_link_attributes() -> None:
     html = """
     <main>
       <p><a href="/a" title="Full Article Title">read</a>
@@ -249,14 +272,6 @@ def test_extract_links_captures_title_and_aria_label() -> None:
 
     links = extract_links("https://example.com/", html)
 
-    assert links[0].title_text == "Full Article Title"
-    assert links[1].title_text == "Open profile page"
-    assert links[2].title_text is None
-
-
-def test_extract_links_title_wins_over_aria_label() -> None:
-    html = '<p><a href="/a" title="Title Attr" aria-label="Aria Attr">x</a></p>'
-
-    links = extract_links("https://example.com/", html)
-
-    assert links[0].title_text == "Title Attr"
+    assert [link.anchor_text for link in links] == ["read", "icon", "plain"]
+    assert all(not hasattr(link, "title_text") for link in links)
+    assert all(not hasattr(link, "rel") for link in links)

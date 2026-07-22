@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from typing import Any, Literal
+from urllib.parse import urlsplit
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
@@ -8,6 +9,22 @@ from pydantic import BaseModel, ConfigDict, Field, field_validator, model_valida
 PackageStatus = Literal["draft", "staging", "candidate", "approved", "finalized", "frozen", "refused"]
 Decision = Literal["generate", "rewrite", "refuse", "refuse_generation", "migrate", "hold_for_human"]
 _MATCH_MODES = {"exact", "normalized", "numeric", "regex"}
+_LIVE_CHECK_PROVENANCE_FIELDS = frozenset(
+    {
+        "source_url",
+        "url",
+        "record_key",
+        "crawl_time",
+        "crawl_timestamp",
+        "captured_at",
+        "fetched_at",
+        "created_at",
+        "updated_at",
+    }
+)
+_MEDIA_FIELD_HINTS = frozenset(
+    {"asset", "audio", "cover", "download", "file", "image", "illustration", "media", "manga", "thumbnail", "video"}
+)
 
 # Package statuses whose script serves live production traffic (vs trial/staging).
 PRODUCTION_PACKAGE_STATUSES = ("approved", "finalized")
@@ -70,6 +87,131 @@ class PlanRegistration(BaseModel):
         return str(value).strip()
 
 
+class LiveCheck(BaseModel):
+    """One evidence-backed URL the staged package must execute successfully.
+
+    The author declares representative checks instead of leaving the harness to
+    guess from capture order. Expectations stay compact and site-neutral so the
+    same contract works for HTML pages, JSON-backed pages, and media-bearing
+    records without encoding one site's schema in the platform.
+    """
+
+    model_config = ConfigDict(extra="forbid")
+
+    url: str
+    page_type: str
+    page_role: Literal["listing", "detail", "other"] = "other"
+    crawler: str
+    source_capture_ids: list[int] = Field(min_length=1)
+    record_types: list[str] = Field(min_length=1)
+    required_fields: list[str] = Field(min_length=1)
+    primary_content_fields: list[str] = Field(default_factory=list)
+    min_records: int = Field(default=1, ge=1)
+    expect_media: bool = False
+    media_fields: list[str] = Field(default_factory=list)
+    reason: str = ""
+
+    @field_validator("url")
+    @classmethod
+    def _validate_url(cls, value: str) -> str:
+        text = str(value or "").strip()
+        parsed = urlsplit(text)
+        if parsed.scheme not in {"http", "https"} or not parsed.netloc:
+            raise ValueError("live check url must be an absolute HTTP(S) URL")
+        return text
+
+    @field_validator("page_type")
+    @classmethod
+    def _validate_page_type(cls, value: str) -> str:
+        return _required_text(value)
+
+    @field_validator("record_types", "required_fields")
+    @classmethod
+    def _normalize_required_expectations(cls, value: list[str]) -> list[str]:
+        normalized = _dedupe_non_empty(value)
+        if not normalized:
+            raise ValueError("live check expectations must contain a non-empty value")
+        return normalized
+
+    @field_validator("media_fields", "primary_content_fields")
+    @classmethod
+    def _normalize_optional_fields(cls, value: list[str]) -> list[str]:
+        return _dedupe_non_empty(value)
+
+    @field_validator("source_capture_ids")
+    @classmethod
+    def _normalize_capture_ids(cls, value: list[int]) -> list[int]:
+        out: list[int] = []
+        for item in value:
+            if isinstance(item, bool) or int(item) <= 0:
+                raise ValueError("source_capture_ids must contain positive integers")
+            if int(item) not in out:
+                out.append(int(item))
+        return out
+
+    @model_validator(mode="after")
+    def _require_meaningful_output(self) -> "LiveCheck":
+        meaningful = [
+            field
+            for field in self.required_fields
+            if field.rsplit(".", 1)[-1].strip().casefold()
+            not in _LIVE_CHECK_PROVENANCE_FIELDS
+        ]
+        if self.expect_media and not self.media_fields:
+            raise ValueError("live checks with expect_media must declare media_fields")
+        declared_output_fields = {*self.required_fields, *self.media_fields}
+        unknown_primary = sorted(
+            set(self.primary_content_fields) - declared_output_fields
+        )
+        if unknown_primary:
+            raise ValueError(
+                "primary_content_fields must also be declared in required_fields "
+                f"or media_fields: {unknown_primary}"
+            )
+        url_primary = [
+            field
+            for field in self.primary_content_fields
+            if _looks_like_media_url_field(field)
+        ]
+        if url_primary and (
+            not self.expect_media
+            or any(field not in self.media_fields for field in url_primary)
+        ):
+            raise ValueError(
+                "media URL fields cannot prove detail primary content without "
+                "expect_media=true and matching media_fields: "
+                f"{url_primary}"
+            )
+        if self.page_role == "detail" and not self.primary_content_fields:
+            raise ValueError(
+                "detail live checks must declare primary_content_fields; title, "
+                "summary, and document metadata alone do not prove detail completeness"
+            )
+        if not meaningful and not self.media_fields:
+            raise ValueError(
+                "live check must require at least one content/metadata field "
+                "beyond provenance fields, or declare media_fields"
+            )
+        return self
+
+    @field_validator("crawler")
+    @classmethod
+    def _normalize_crawler(cls, value: str) -> str:
+        return _required_text(value)
+
+    @field_validator("min_records", mode="before")
+    @classmethod
+    def _validate_min_records(cls, value: object) -> object:
+        if isinstance(value, bool):
+            raise ValueError("min_records must be an integer greater than zero")
+        return value
+
+    @field_validator("reason")
+    @classmethod
+    def _normalize_reason(cls, value: str) -> str:
+        return str(value or "").strip()
+
+
 class CrawlerArtifactManifest(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
@@ -107,6 +249,7 @@ class SiteAiPackageManifest(BaseModel):
     )
     storage_policy: StoragePolicy = Field(default_factory=StoragePolicy)
     plans: list[PlanRegistration] = Field(default_factory=list)
+    live_checks: list[LiveCheck] = Field(default_factory=list)
     trial_policy: dict[str, int] = Field(default_factory=lambda: {"required_consecutive_successes": 10, "max_rewrites": 5})
     review_policy: dict[str, object] = Field(
         default_factory=lambda: {
@@ -141,6 +284,24 @@ class SiteAiPackageManifest(BaseModel):
         entries = [plan.entry for plan in self.plans]
         if len(entries) != len(set(entries)):
             raise ValueError("plans entries must be unique per package")
+        urls = [check.url for check in self.live_checks]
+        if len(urls) != len(set(urls)):
+            raise ValueError("live check urls must be unique per package")
+        script_names = {crawler.script for crawler in self.crawlers}
+        checked_crawlers = {check.crawler for check in self.live_checks}
+        unknown = sorted(
+            check.crawler
+            for check in self.live_checks
+            if check.crawler not in script_names
+        )
+        if unknown:
+            raise ValueError(f"live checks reference unknown crawler(s): {unknown}")
+        if self.live_checks:
+            uncovered = sorted(script_names - checked_crawlers)
+            if uncovered:
+                raise ValueError(
+                    f"live checks do not cover package crawler(s): {uncovered}"
+                )
         return self
 
 
@@ -256,6 +417,35 @@ class RuntimeRecordAsserts(BaseModel):
         return _dedupe_non_empty(value)
 
 
+class RuntimeEnrichmentContract(BaseModel):
+    """Fields supplied by deterministic crawler/API work instead of the HTML codec.
+
+    Codec fields remain authoritative. Declaring a field here only permits the
+    record schema to require it from the runtime record; it never lets runtime
+    code replace a same-named codec extraction.
+    """
+
+    model_config = ConfigDict(extra="forbid")
+
+    fields: list[str] = Field(default_factory=list)
+
+    @field_validator("fields")
+    @classmethod
+    def _normalize_fields(cls, value: list[str]) -> list[str]:
+        fields = _dedupe_non_empty(value)
+        reserved = sorted(
+            field
+            for field in fields
+            if field in {"source_url", "form"} or field.startswith("_")
+        )
+        if reserved:
+            raise ValueError(
+                "runtime_enrichment.fields contains reserved fields: "
+                + ", ".join(reserved)
+            )
+        return fields
+
+
 class RecordRelationAssert(BaseModel):
     model_config = ConfigDict(extra="forbid", populate_by_name=True)
 
@@ -354,6 +544,9 @@ class TemplateContractMeta(BaseModel):
     record_identity: RecordIdentityContract = Field(default_factory=RecordIdentityContract)
     semantic_policy: SemanticPolicyContract
     record_asserts: list[RecordRelationAssert] = Field(default_factory=list)
+    runtime_enrichment: RuntimeEnrichmentContract = Field(
+        default_factory=RuntimeEnrichmentContract
+    )
     runtime_asserts: RuntimeRecordAsserts = Field(default_factory=RuntimeRecordAsserts)
     failure_policy: FailurePolicy = Field(default_factory=FailurePolicy)
     derives: dict[str, DeriveRule] = Field(default_factory=dict)
@@ -449,6 +642,10 @@ class TemplateContract:
     @property
     def record_asserts(self) -> list[RecordRelationAssert]:
         return self.meta.record_asserts
+
+    @property
+    def runtime_enrichment(self) -> RuntimeEnrichmentContract:
+        return self.meta.runtime_enrichment
 
     @property
     def runtime_asserts(self) -> RuntimeRecordAsserts:
@@ -560,6 +757,16 @@ class RenderResult(BaseModel):
     @classmethod
     def _normalize_strings(cls, value: list[str]) -> list[str]:
         return _dedupe_non_empty(value)
+
+
+def _looks_like_media_url_field(value: object) -> bool:
+    text = str(value or "").strip().casefold()
+    if not text or text in _LIVE_CHECK_PROVENANCE_FIELDS:
+        return False
+    parts = [part for part in text.replace("-", "_").replace(".", "_").split("_") if part]
+    if not parts or parts[-1] not in {"href", "src", "url", "urls"}:
+        return False
+    return bool(set(parts[:-1]) & _MEDIA_FIELD_HINTS)
 
 
 def _required_text(value: str) -> str:

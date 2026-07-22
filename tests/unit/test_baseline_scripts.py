@@ -37,7 +37,7 @@ def test_all_route_modules_expose_kind_aware_render_capture() -> None:
         assert "render_capture = _SCRIPT.render_capture" in module.read_text(), module
 
 
-def test_generated_style_script_artifact_payload_keeps_useful_text_not_template_html() -> None:
+def test_generated_style_script_artifact_payload_keeps_simple_visible_dom_text() -> None:
     from scripts.system.baseline_script_base import BaselineCrawlerScript
     from webarchiver.capture.base import CaptureResult
 
@@ -64,7 +64,7 @@ def test_generated_style_script_artifact_payload_keeps_useful_text_not_template_
     assert content_type.startswith("application/json")
     assert processor_script_id == 17
     assert "Useful body text here." in payload["useful_text"]
-    assert "Home Menu" not in payload["useful_text"]
+    assert "Home Menu" in payload["useful_text"]
 
 
 def test_baseline_render_returns_no_capture_result_for_unknown_url() -> None:
@@ -294,7 +294,8 @@ def test_baseline_discovered_url_preview_includes_topic_scores() -> None:
     assert [item["url"] for item in discovered] == ["https://example.com/topic/maria"]
     assert discovered[0]["admission"] == "score-threshold"
     assert discovered[0]["topic_score"] >= 70
-    assert discovered[0]["uncertainty_score"] <= 30
+    assert discovered[0]["ml_confidence"] == 0.0
+    assert discovered[0]["uncertainty_score"] == 100
     assert discovered[0]["priority_score"] >= 70
 
 
@@ -396,3 +397,109 @@ def test_baseline_capture_fetches_network_resource_again_without_pending_cache(m
     assert result.result["artifact_id"] == 34
     assert FakeContext.artifact_bytes == b"console.log('refetched')"
     assert session_factory.db.committed is True
+
+
+def test_standard_capture_discovery_policy_controls_all_frontier_side_effects(monkeypatch) -> None:
+    from types import SimpleNamespace
+
+    import scripts.system.baseline_script_base as baseline_module
+    from scripts.system.baseline_script_base import BaselineCrawlerScript
+    from webarchiver.candidate_discovery.fast_feedback import FAST_LANE
+    from webarchiver.capture.base import CaptureResult
+    from webarchiver.script_runtime.binding import RecordedCapture, ScriptRuntime, bind_runtime
+
+    class FakeDb:
+        def commit(self) -> None:
+            pass
+
+        def rollback(self) -> None:
+            pass
+
+    class FakeUrlPool:
+        def flush(self, db):
+            return {}
+
+        def invalidate(self, url: str) -> None:
+            pass
+
+    class FakeContext:
+        def __init__(self, db, script_id: int) -> None:
+            self.db = db
+            self.script_id = script_id
+
+        def record_trial(self, **kwargs) -> None:
+            pass
+
+        def get_or_create_full_domain(self, url: str):
+            return SimpleNamespace(id=1)
+
+        def get_or_create_apex_domain(self, url: str):
+            return SimpleNamespace(
+                id=2,
+                crawl_count=0,
+                success_count=0,
+                failure_count=0,
+            )
+
+    discovered_urls: list[str] = []
+
+    class Script(BaselineCrawlerScript):
+        def fetch(self, url: str, *, db=None, **kwargs):
+            html = '<html><body><a href="/child">child</a></body></html>'
+            return CaptureResult(
+                request_url=url,
+                final_url=url,
+                status_code=200,
+                content_type="text/html",
+                html=html,
+                raw_bytes=html.encode(),
+                metadata={},
+            )
+
+        def store_capture(self, ctx, url, capture_result, *, request_spec=None):
+            return RecordedCapture(
+                kind="get",
+                id=1,
+                result={"capture_kind": "get", "capture_id": 1},
+            )
+
+        def discover_urls(self, ctx, url, capture_result, *, page_topic_score=0):
+            child = "https://example.com/child"
+            discovered_urls.append(child)
+            FAST_LANE.push(321)
+            return [{"url": child, "topic_score": 50}]
+
+        def _load_topic_profile_or_none(self, db=None):
+            return None
+
+        def _record_url_capture_state(self, *args, **kwargs) -> None:
+            pass
+
+    monkeypatch.setattr(baseline_module, "ScriptContext", FakeContext)
+    monkeypatch.setattr(baseline_module, "score_topic_page", lambda *_args: 50)
+    FAST_LANE.clear()
+    db = FakeDb()
+    runtime = ScriptRuntime(
+        db=db,
+        script_id=7,
+        script_path="/tmp/test.py",
+        scripts_root=Path("/tmp"),
+        route_resolver=object(),
+        url_pool=FakeUrlPool(),
+    )
+
+    with bind_runtime(runtime):
+        enabled = Script().standard_capture("https://example.com/", script_id=7)
+
+    assert enabled.result["discovered_count"] == 1
+    assert discovered_urls == ["https://example.com/child"]
+    assert FAST_LANE.pop() == 321
+
+    discovered_urls.clear()
+    runtime.discovery_enabled = False
+    with bind_runtime(runtime):
+        disabled = Script().standard_capture("https://example.com/", script_id=7)
+
+    assert disabled.result["discovered_count"] == 0
+    assert discovered_urls == []
+    assert FAST_LANE.pop() is None

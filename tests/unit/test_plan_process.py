@@ -194,6 +194,7 @@ def test_manifest_contract_accepts_legacy_and_watchdog_plan_declarations() -> No
                 "no_progress_seconds": 15,
             },
         },
+        live_checks=[{"url": "https://example.test/", "page_type": "page", "crawler": "1.py", "source_capture_ids": [1], "record_types": ["page"], "required_fields": ["source_url", "title"], "min_records": 1}],
     )
     assert artifacts.plans["plans.py:full"] is None
     assert artifacts.plans["plans.py:incremental"] == {

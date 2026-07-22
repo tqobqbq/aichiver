@@ -1,16 +1,21 @@
 # Site-AI Codex 真实生成评测与 Prompt 改进记录
 
-最后更新：2026-07-19（live 自主探索评测 r68–r73 收口，见 §18）
+最后更新：2026-07-20（live 自主探索评测 r90 与 autonomous prompt v38/guide v33，见 §18.15）
 
-当前运行时冻结版本是 `site-ai-agent-progressive-v29` + `site-ai-generation-guide-v25`。static select/write
-分别为 `1163/1388` chars；生产真实 LLM 仍只允许本机 Codex CLI，模型按 Luna -> Terra -> Sol 独立 fresh
-fallback，reasoning 固定 `high`，本轮网络代理为 `http://127.0.0.1:20171`，且从未使用第二个 LLM judge。
-author 与 repair 的 webarchiver MCP surface 均为空；v28 进一步让动态 handoff 与该事实一致，只允许使用已给
-prompt/target、draft 和一次 `file_change`；v29 继续保留该 zero-MCP surface，并增加 target-local repair scope gate。
+当前开发冻结版本是 `site-ai-agent-autonomous-v38` + `site-ai-generation-guide-v33`。当前主线固定使用本机
+Codex CLI、`gpt-5.6-luna/xhigh`，不在单轮内自动换模，也不使用第二个 LLM judge；生产生成是一个连续的
+autonomous build 会话，LLM 在同一会话中自主探索、写入、验证和修正，旧的 select/write/repair 阶段只保留为
+legacy 兼容测试。`mission` 参数和站点特异 prompt 已移除；主题词只由代码写入结构化 `TARGET CONTEXT.subject_term`，
+通用 prompt 对所有网站相同。代理 `http://127.0.0.1:20171` 只进入匿名代理池，模型只能看到 `direct`、`pool:auto`
+和不透明 route id。
 
-最新完整成功的真实生成闭环现为 synthetic r65：Luna/high 在独立 fresh evaluation 中用 95.08s、20,642 tokens
-和一次 `file_change` 完成一次 supervisor induction、零 LLM induction、零 validation revision；visible 5/5、
-holdout 2/2 assert 与 byte-exact round-trip、字段、route specificity/stability 和 staging gate 全部通过。r52--r55
+最新一次真实网站 autonomous build 尝试是 r90（Luna/xhigh，fresh workspace）；它完成了连续探索、codec induction、
+文件生成和两次工具层 draft validation，但在 Host 最终确定性复验、staging/live execution 之前被 RTK 对
+`/root/.codex/RTK.md` 的审计误报判为失败，因此不能记为完整成功闭环。r91 尚未完成，本文不预写其结果。
+synthetic r65 仍是最近的完整成功基准：Luna/high
+在独立 fresh evaluation 中用 95.08s、20,642 tokens 和一次 `file_change` 完成一次 supervisor induction、零 LLM induction、
+零 validation revision；visible 5/5、holdout 2/2 assert 与 byte-exact round-trip、字段、route specificity/stability 和
+staging gate 全部通过。r52--r55
 严格按 Luna -> Terra -> Sol 另起 evaluation：r52 暴露 select timeout fallback callback 的参数错误，r53 Luna
 在确定性 select fallback 后 author timeout，r54 Terra 已产生 patch 但 author 未收尾，r55 Sol 才成功。它们不是
 单 run 自动换模，也没有引入 LLM judge。
@@ -141,7 +146,8 @@ r4、r7、r8、r11 都证明完整 gate 会拒绝错误 payload，而不是“�
 `initialize + tools/list` probe 确认精确工具数：
 
 - select：4 个，包括 evidence bootstrap 与 `list_tools/describe_tool/call_tool`；只允许 count、URL、capture/artifact
-  summary、notes 等 evidence，guide 只允许 `mission/evidence`，禁止 induction、authoring 和 bulk HTML；
+  summary、notes 等 evidence，当前 guide 只允许通用 evidence 读取，禁止 induction、authoring 和 bulk HTML；旧版
+  `mission` topic 仅作为历史评测记录，不再存在于当前 schema、guide 或 prompt；
 - write：9 个，包括 supervisor bootstrap、induction/profile/relation/validate 与 meta tools；
 - author：0 个，模型只消费 trusted AUTHOR CONTRACT/BRIEF 并通过 file patch 写 draft；
 - repair：0 个，模型只消费 deterministic repair target page 并通过 file patch 写已 authored 文件。
@@ -1416,12 +1422,15 @@ byte-exact round-trip；字段/hole/form signature 因完整 serialized codec by
 
 ## 18. Live 自主探索评测（pixiv，r68 起）
 
-2026-07-18 起新增 live fixture 评测线：不预置任何页面证据，只登记入口 URL；select 阶段的真实 LLM 通过
+2026-07-18 起新增 live fixture 评测线：不预置任何页面证据，只登记入口 URL；早期 r68–r87 的历史路径由
+select 阶段真实 LLM 通过
 有界 `fetch_live_url` MCP 工具自主探索站点（http 原始 HTML / browser 渲染 DOM 两种 transport），每次抓取
 经真实 capture 通道落成 `get_urls + artifacts + get_captures` 行（含 started_at/finished_at 抓取时间戳），
 induction 与全部确定性门继续只消费存量 capture。终点从 review staging 扩展到真实抓取落库：staging 通过后
 harness 在隔离 workspace 内用 staged 包对真实 URL 执行（staging trial 语义，产生 site_ai_record_views），
-并将 manifest.plans 注册进隔离库 crawl_plans、用 PlanRunner 立即跑一有界切片。仍不 promote。
+并将 manifest.plans 注册进隔离库 crawl_plans、用 PlanRunner 立即跑一有界切片。仍不 promote。自 v38 起，
+生产路径改为单一 autonomous build 会话；本节早期的 select/write/staging 分段描述均是历史记录，不能当作当前
+LLM 的执行阶段。
 
 ### 18.1 固定参数（用户 2026-07-18 拍板）
 
@@ -1433,16 +1442,23 @@ harness 在隔离 workspace 内用 staged 包对真实 URL 执行（staging tria
 - 完全 LLM 自主探索：只给入口 URL；无预置证据、无 SELECT 证据预载路径（live 模式下 evidence bootstrap
   被探索取代，`inspect_select_evidence` 与 `fetch_live_url` 成功计数都可满足 select 证据门）。
 
-### 18.2 新机制（Prompt v30 / mainline 代码）
+以上“无预置证据/SELECT”描述只适用于早期 r68–r73。当前 v38/v33 评测先按真实被动调度抓取三个入口
+（`discover=false`，不衍生 URL），再把这些 capture 作为 autonomous build 的起始证据；之后由同一 LLM 会话
+自行补充详情/API/媒体证据。
+
+### 18.2 历史机制（Prompt v30 / mainline 代码；legacy）
+
+以下条目记录 r68–r87 使用过的渐进披露与 staged 兼容路径；生产主线已由 v38/v33 的单一 autonomous build
+会话取代，保留这些内容仅用于解释历史报告和迁移决策。
 
 - `fetch_live_url`（select 直连）：同 apex 门（registrable domain）、DB 计数预算（默认 40，跨 turn/重启不
   重置；软删除行也计入，重抓无法回收预算）、最小间隔节流（默认 2s）、代理取环境变量；成功落 COMPLETED
   capture+artifact，失败也落 FAILED capture 行；同 URL 重抓 supersede（软删）旧 live capture，保证 induction
   与 historical 验证每 URL 只见一个 DOM（最新渲染视图获胜），round-trip 一致性由此保住。
-- `update_notes`（select 直连）+ 既有 `read_notes`：跨站点持久全局笔记（scripts_root/site_packages/
-  global_notes.md，≤4000B 全量替换）。benchmark 在 run 前从 repo 侧 `.artifacts/site-ai-notes/global_notes.md`
-  播种进隔离 workspace，run 后收割回 repo 并报告 sha256/changed——笔记跨 run 跨站点存活，作为后续站点的
-  prompt 增强。
+- `update_notes`（select 直连）+ 既有 `read_notes`：跨站点持久全局知识（scripts_root/site_packages/knowledge/）。
+  旧 v30 的单文件 `global_notes.md`/≤4000B 全量替换仅保留在历史记录；当前目录入口与主题文件按需渐进读取，
+  不设总字节上限。benchmark 在 run 前播种 approved，run 后只归档当前 Apex 的 candidate，避免站点发现污染后续
+  网站的 approved prompt。
 - live 模式 author 契约 = `supervisor_write` + `plans` 两个 guide topic 拼接（author 仍零 MCP，主动计划语法
   必须在契约内给足）；author brief 增加 `exploration` 节（≤10 行非 HTML capture 概要——即探索发现的 JSON
   API 证据——加 ≤1500 字符全局笔记）。12,000-byte author prompt hard cap 不变。
@@ -1453,9 +1469,9 @@ harness 在隔离 workspace 内用 staged 包对真实 URL 执行（staging tria
 - 隔离协议不变：file SQLite、workspace 外置、fail-closed 语义、无第二个 LLM judge 全部保留；1538 项
   存量单测保持绿（新增 live-fetch 单测 12 项）。
 
-### 18.3 确定性冒烟（scripted agent，先于 r68 真实 LLM run）
+### 18.3 历史确定性冒烟（scripted agent，先于 r68 真实 LLM run）
 
-脚本化 agent_turn 走完整生产链(真实 pixiv 抓取经 20171 代理):live fetch(http+browser)→真实 capture 落库
+脚本化 agent_turn 走当时的 staged 兼容链（真实 pixiv 抓取经 20171 代理）：live fetch(http+browser)→真实 capture 落库
 →supervisor induction→author scaffold+router+plans→draft validation→staging→live execution。该冒烟用于把
 基础设施缺陷与 LLM 行为缺陷分离,暴露并修复了五个真实问题:
 
@@ -1589,7 +1605,7 @@ run 结束后按签名分类:`success` 停机、`gateway`(select no_write+零工
 （收口更新:常驻重启器随后连续探针 8 个周期(13:16–14:27)均不健康,按用户指示于 14:3x 停机收口;
 r74+ 未启动。重启器脚本保留在 `$CLAUDE_JOB_DIR/tmp/r74_persistent_launch.sh` 可随时重启。）
 
-### 18.10 本轮收口总结(2026-07-19,r68–r73)
+### 18.10 历史收口总结(2026-07-19,r68–r73)
 
 **目标回顾**:Luna/xhigh 完全自主探索 pixiv 三 tag 入口 → 生成包 staging → 隔离环境真实抓取落库。
 六轮真实 run 尚未到达完整闭环,但每一轮失败都被精确归因并转化为平台修复;整条 live 链路的确定性
@@ -1600,7 +1616,7 @@ r74+ 未启动。重启器脚本保留在 `$CLAUDE_JOB_DIR/tmp/r74_persistent_la
 1. **live 评测基础设施全量建成**(§18.2):`fetch_live_url`/`update_notes` select 直连工具、supersede
    语义、笔记播种/收割、live fixture 编排(preflight→生成→staging 评估→live execution→双 gate)、
    select timeout live overlay 3600s。
-2. **确定性冒烟整链绿**(§18.3):scripted agent 走生产链对真实 pixiv:staging→live execution passed
+2. **确定性冒烟整链绿**(§18.3):scripted agent 走当时的 staged 兼容链对真实 pixiv:staging→live execution passed
    (trial captures 2/2、plans 真实打 `/ajax/search/novels` JSON API、site_ai_record_views 落库带
    created_at 时间戳、crawl_plans 注册+排程)。终点语义(真实抓取落库+爬取时间+主动计划)已被
    平台层证明可达。
@@ -1624,11 +1640,10 @@ r74+ 未启动。重启器脚本保留在 `$CLAUDE_JOB_DIR/tmp/r74_persistent_la
 **复跑指引**(网关恢复后):
 
 ```
-bash /root/.claude/jobs/9fc60ac8/tmp/r74_persistent_launch.sh   # 常驻:探针健康→自动跑 r74+
-# 或手动单轮:
-python3 scripts/benchmark_site_ai_codex.py --run --fixture live \
-  --entry-url <三个 tag URL> --proxy http://127.0.0.1:20171 \
-  --mission '<归档任务>' --evaluation-id pixiv-luna-v30-guide-v25-r74-live-real
+rtk proxy python3 scripts/benchmark_site_ai_codex.py --run --fixture live \
+  --entry-url <入口1> --entry-url <入口2> --entry-url <入口3> \
+  --proxy http://127.0.0.1:20171 --model gpt-5.6-luna \
+  --evaluation-id <全新ID>
 ```
 
 **制度化教训**:
@@ -1640,3 +1655,359 @@ python3 scripts/benchmark_site_ai_codex.py --run --fixture live \
   local_config_compat 降级重试——工作正常但浪费一次进程启动,且 strict 校验从未真正生效。
 - 失败分类要看签名不看结论:同是 "no_write",r70/r72/r73(零工具+unavailable)是环境,若带着工具
   调用与探索证据则是模型决策——混淆两者会把网关抖动误记成模型退步。
+
+### 18.11 r74–r81：移除 mission、真实 passive seed 与模型侧 MCP 探针
+
+用户进一步收紧输入契约：不得再有站点任务 `mission`；主题词必须是代码数据，除 apex、apex_id、入口 URL、
+subject_term 等站点数据外，所有网站使用同一套 prompt。对应改动如下：
+
+1. 删除 benchmark `--mission`，将测试主题词配置为代码映射并写入 apex 结构化数据；select prompt 最终以
+   `TARGET CONTEXT` JSON 拼接，明确 subject_term 仅用于内容相关性筛选，绝不是指令。
+2. `CORE_MISSION`/`SELECT_MISSION` 改为通用 policy；删除 generation guide 的 `mission` topic、tool enum 和
+   select phase allowlist，冻结为 prompt v32/guide v27；后续 guide v28/v29 仅补充通用运行接口说明。基础 prompt 不含
+   Pixiv、主题词或历史站点词汇。
+3. LLM reference tree 改为显式 allowlist，只复制实际运行接口、脚本 scaffold、prompt/guide 和必要 runtime；
+   不复制 benchmark、评测报告、旧 package、配置或凭据。审计未发现 mission、Pixiv、主题词、BeachAudio 泄露。
+4. 代理不再经 prompt 暴露地址。数据库代理池登记 20171，`list_fetch_routes` 只返回 direct、pool:auto 与匿名
+   route id；`fetch_live_url` 可自行选路由并支持跨域 API/媒体、HTTP/browser 与真实 capture 时间戳。
+5. 全局单文件 notes 改为 approved/candidate knowledge 目录：入口 index 小而稳定，模型按需渐进读取子文件，
+   只能写 candidate；每轮结束收割候选，不会直接污染后续批准 prompt。
+
+r74/r75 暴露隔离 workspace 未激活复制的 `scripts.system` runtime，随后以显式 runtime activation 修复。
+r77 首次跑通三个真实 passive seed，随后新增的 Luna/xhigh 模型侧 MCP 探针在 600 秒内只有
+`thread.started/turn.started`、零 token/零 item/零工具；这证明 stdio server 健康不等于模型实际看见工具。
+
+r78 使用 v32/v27，新 mission-free 流程在第三个 passive seed 首次 TLS 超时后连续命中 rate limit；harness
+立即重试而不等待 `retry_after_seconds`，把三轮尝试额度耗在零发送结果上。通用修复是在真实 passive frontier
+返回限速时等待其窗口并审计累计等待秒数，再进入下一次尝试。对应单测覆盖 sweep rollover、等待与 discover=false。
+
+r79 验证该修复：三个入口 3/3 成功，数据库仍只有三个 seed URL，未做 discover fanout。之后 Luna/xhigh MCP
+探针再次 `request_started=true`、`response_observed=false`、`zero_progress_timeout=true`，600 秒零 token/零 item/
+零工具。额外用同一 Codex CLI、同 Luna/xhigh 做无 MCP 的 90 秒最小结构化调用，签名完全相同。因此当前阻塞是
+整个上游 Luna 响应通道零进展，不是 MCP 注入、proxy pool 或 v32 prompt；r77/r79 均不能计入 prompt 质量样本。
+
+r80 在相同三入口和代理池配置下再次完成 passive seed 3/3；模型侧探针将 watchdog 收紧为 180 秒，仍为
+`request_started=true`、`response_observed=false`、`zero_progress_timeout=true`，没有任何 token、item 或工具调用。
+这次结果同样只记录为 provider 可用性阻塞，不计入生成质量样本；180 秒只约束探针，不约束后续真实探索。
+
+r81 使用 v32/guide v28 复核当前工作区：preflight 全部 ready，三个入口再次 3/3 passive capture，URL 总数仍为 3、
+discover fanout 为 0；Luna/xhigh 探针随后仍在 180 秒零 token/零 item/零工具。reference allowlist 本身未命中
+Pixiv、主题词、代理端口或旧任务文本。guide v29 在该次运行后补充 active plan 的 `FetchResponse.body` 与
+`store_artifact` 二进制持久化接口，因此 r81 仍只属于 v28 provider-availability 样本，不能冒充 v29 生成质量样本。
+
+随后 v33 只增加一条通用泄露边界：live SELECT 使用 MCP 探索，shell 读取仅限 cwd reference tree 的缺失接口核对，
+不得访问父目录、绝对路径、旧评测或旧站点包；Codex 子进程 cwd 同时固定到该 root，并移除 `PWD/OLDPWD` 路径提示。
+JSONL telemetry 不保存命令原文，只记录越界原因计数；命中 `..`、越界绝对路径、`.artifacts/.codex`、旧评测/
+配置等标记时 turn fail-closed。站点数据和主题词仍只来自代码注入的 untrusted JSON。reference v2 的 README
+也纳入内容 fingerprint，不再有一个未哈希的入口说明文件。
+
+### 18.12 历史可复现状态与下一步 gate（v33/v29；legacy）
+
+- 全量 pytest 在 mission surface 移除后通过；后续 passive wait、probe diagnostics、TARGET CONTEXT、meaningful-field/
+  media gate 与 live prompt
+  fingerprint 的定向测试继续通过。`compileall`、`git diff --check` 通过。
+- preflight report 现在分别记录 static select、live select、write 和完整 guide 的版本/hash/bytes；不能再用 static
+  select hash 代替实际 live prompt 身份。
+- 网关恢复后的下一轮必须使用全新 evaluation ID。只有模型探针真实成功调用 `list_fetch_routes` 才进入正式
+  select；正式 trace 需要检查三类入口、详情/API/媒体探索、candidate knowledge、完整内容/metadata/media/
+  crawl timestamp、active plan 决策、staging live checks 和隔离 live execution。
+- Luna/xhigh 完整 staging+live execution 闭环前，不启动 Luna/Terra/Sol 与 effort 对比矩阵。
+- AUTHOR BRIEF 使用 `webarchiver-site-ai-author-brief-v3`：保留字段级 codec span、API/媒体/抓取时间和候选
+  知识，按剩余 prompt 空间动态压缩探索 dossier；核心证据超限时 fail-closed。普通 HTML artifact 不再满足
+  `expect_media` 的媒体门，必须有非 HTML artifact ref 或声明的媒体字段。
+- prompt fingerprint 记录 static select、live select、write 和完整 guide 的精确 bytes/hash；plans topic 仅在
+  API/feed 证据存在时披露，并明确二进制应通过 `store_artifact` 保存 artifact id，而不是内联到记录。
+
+### 18.13 v33/v29、r82 与同轮数据完整性门（历史）
+
+在 r81 后完成三组通用收口，不包含任何 Pixiv 专用生成指令：
+
+1. **读取边界可审计**：live SELECT 明确只可在 cwd reference tree 内按需核对接口；Codex 子进程 OS cwd 与
+   `--cd` 同时指向该 root，并删除 `PWD/OLDPWD`。reference v2 将 `AGENT_REFERENCE.md` 纳入文件 hash。JSONL
+   telemetry 只保存越界原因计数，不保存命令原文；父路径、越界绝对路径、`.artifacts/.codex`、旧评测和本地
+   配置路径会使 turn fail-closed。
+2. **active plan 接口补全**：guide v29 精确说明 `FetchResponse.body`、`status_code/content_type/cookies` 和
+   `store_artifact`；只有 API/feed 证据存在才披露 plans topic。后续 live gate 要求计划不只是返回 completed，
+   还必须产生 fetch、当前轮 capture 或 record 增量，并验证周期计划实际写入 `last_run_at/next_run_at`。
+3. **live 数据绑定当前轮**：声明 URL 必须产生本轮新增的 completed 2xx capture；record 必须属于当前
+   `site_package_id/staging` 且本轮新增或更新，旧记录和旧时间戳不能兜底。required field 逐 record 非空；source
+   captures 必须真实存在、成功且属于当前 apex。`expect_media` 还要求当前轮 capture 可追溯的真实 artifact、
+   非 HTML bytes，并由 media MIME 或文件签名确认；普通 useful HTML、虚假 capture/artifact id 均失败。
+4. **knowledge 生命周期隔离**：approved 输入只复制目录内常规 Markdown，明确跳过保留的 `candidate/` 命名空间
+   和 symlink，且不设总字节上限；round 结束只收割当前 `apex_domain_id` 的 candidate 主题，不再把 approved
+   `index.md` 或其他 Apex 候选混入归档。没有候选主题时报告 `harvested=false/changed=false`，避免空轮次伪装成
+   全局 prompt 更新。候选仍需选择性 review/promotion 后才进入后续网站的 approved 渐进式知识入口。
+
+当前 prompt fingerprint 为：static select `1163B`、live select `2763B`、write `1488B`、完整 guide topics
+`16973B`；AUTHOR 仍按实际剩余空间压缩 exploration dossier，最大输入门为 `12000B`（等于上限合法）。全量
+pytest、`compileall`、`git diff --check` 均通过。
+
+r82 使用全新 workspace 和 `gpt-5.6-luna/xhigh`：preflight ready；三个入口 passive capture `3/3`，
+`discover=false`、URL 总数 `3`、无重试等待；reference v2 共 `72` 个已哈希文件，禁用词扫描无命中。模型侧
+180 秒探针仍为 `request_started=true`、`response_observed=false`、`zero_progress_timeout=true`，只有
+`thread.started/turn.started`，0 token、0 item、0 tool，且 `filesystem_boundary_violation_count=0`。报告：
+`.artifacts/site-ai-codex-eval/pixiv-luna-v33-guide-v29-r82-live-real.json`。因此 r82 仍是 provider availability
+失败，不是 prompt、MCP、代理池或数据门失败；在 Luna 完整 staging + live execution 前继续不启动模型/effort
+对比矩阵。
+
+r83 在同一 v33/v29 prompt 和全新 workspace 上复核了本轮 knowledge 边界修复：preflight ready，三入口 passive
+capture `3/3`，`discover=false`、URL 总数仍为 `3`；Luna/xhigh 模型侧探针再次在 180 秒内只产生
+`thread.started/turn.started`，0 token、0 item、0 tool，`filesystem_boundary_violation_count=0`，所以未进入
+正式 SELECT。报告：`.artifacts/site-ai-codex-eval/pixiv-luna-v33-guide-v29-r83-live-real.json`。本轮同时验证
+approved seed 会排除 `candidate/` 与 symlink，harvest 只归档当前 Apex candidate，空候选报告
+`harvested=false/changed=false`；这不改变 provider availability 的结论，也不启动模型/effort 对比矩阵。
+
+r84 首次暴露 passive retry 的通用调度缺陷：前两条入口已成功后仍在后续轮次被重新选择，各自重复 3 次，第三条
+连续 TLS handshake timeout，最终 passive fail-closed；报告已包含空 candidate harvest 的完整结果。修复为让
+`FrontierRunner.run_next`/`ArchiveService.run_next_frontier` 接受调用方排除集合，并让 passive seed 同时排除已成功
+及已耗尽重试的 URL。r85 复核后三条入口均一次成功（`attempt_counts={1:1,2:1,3:1}`、`results_count=3`、
+`url_count_after=3`、`discover_disabled=true`），随后 Luna/xhigh 探针仍在 180 秒内零 token/零 item/零 tool。
+报告：`.artifacts/site-ai-codex-eval/pixiv-luna-v33-guide-v29-r85-live-real.json`。因此调度与数据边界已通过
+真实网络轮次验证，当前唯一阻塞仍是上游 Luna 响应通道，模型/effort 对比矩阵继续不启动。
+历史健康对照 r68 的原始 Codex rollout 在约 9.5 秒出现首个 reasoning item、约 12.7 秒发出首个工具调用，
+所以 180 秒探针远高于已观测健康 TTFT；r83/r85 的全窗零 item 不是正常 xhigh 思考延迟。
+
+r86 继续使用全新 workspace、同一 v33/v29 和 Luna/xhigh：三入口 passive 各一次成功，URL 总数 `3`；模型侧
+探针仍为 `request_started=true`、`response_observed=false`、`zero_progress_timeout=true`，180 秒零 item/零 tool，
+文件边界违规 `0`。额外用本机 Codex CLI `0.144.5` 在 `/tmp`、无 MCP、无项目内容下请求同一 Luna/xhigh，约
+180 秒也只有 `thread.started/turn.started`；8317 网关 `/v1/models` 同时明确列出 `gpt-5.6-luna`。报告：
+`.artifacts/site-ai-codex-eval/pixiv-luna-v33-guide-v29-r86-live-real.json`。因此模型别名存在，阻塞进一步收敛到
+本机 8317 后方的 Luna provider/credential retry 通道；项目 prompt、MCP 注入、reference、proxy pool 与 passive
+调度均没有进入故障路径。
+
+### 18.14 v34/v30、contract 渐进披露、r87 与 deterministic live gate（历史）
+
+本轮把 live check 的平台派生信息加入 WRITE bootstrap，而不是让作者猜内部 record 名称：induction 后按实际 codec
+治理结果生成 `live_check_contract`，AUTHOR BRIEF 只披露 `page_type`、每个 `record_type` 和最多三个可用于检查的
+schema 字段；完整 codec 仍由 staging governance/extraction 负责。guide v30 要求作者从该 contract 复制类型、
+页面类别和字段，业务 URL、媒体要求、抓取时间、active plan 仍由 LLM 根据证据决定。prompt fingerprint 为 static
+select `1163B`、live select `2763B`、write `1488B`、完整 guide `17473B`；profile 为 v34，guide 为 v30，生产
+prompt/reference 禁词扫描无命中。
+
+deterministic `scripts/dev_live_smoke.py` 走真实 Pixiv 网络和 20171 代理池：route list 后先用池默认 route，失败时
+重新列 route 并允许 direct fallback；两条 detail capture、codec induction/validation、staging、live execution 和
+active plan 全部通过。live check 从派生 contract 得到 `record_type=type-0`，当前轮产生 capture、record 和时间戳，
+plan 实际写入 `last_run_at/next_run_at`，最终 `passed=true`。
+
+r87 使用全新 evaluation ID、三条指定 tag 入口、`gpt-5.6-luna/xhigh`、无 live fetch 数量上限和 20171 代理池。
+报告 `.artifacts/site-ai-codex-eval/pixiv-luna-v34-guide-v30-r87-live-real.json` 显示：三入口均一次成功、HTTP 200、
+`discover=false`、URL 总数 `3`；preflight、MCP stdio surface、reference 72 文件和文件边界审计均通过。随后模型
+可见性探针确实启动 Luna，但 180 秒仅有 `thread.started/turn.started`，`response_observed=false`、0 token、
+0 tool、`filesystem_boundary_violation_count=0`，因此未进入正式 SELECT、staging 或 live execution。r87 是
+provider availability 样本，不计入 prompt 质量；Luna 完整闭环前仍不启动 Terra/Sol 或 effort 矩阵。全量
+pytest、compileall、`git diff --check` 在 v34/v30 代码上通过。
+
+### 18.15 autonomous v38/v33、r90 与当前基线
+
+生产主线现为：`run_agent_generation -> _run_autonomous_generation -> drive_autonomous_session -> supervisor.build`。
+Host 只负责在隔离 workspace 创建 draft、注入代码拥有的 apex/入口/主题上下文，以及最终确定性复验和
+staging/live execution；LLM 在同一个 Codex 会话里一次获得 evidence、live fetch、knowledge、codec、文件和
+draft validation 全套工具，自主决定探索、写入、验证和修正顺序。模型可见的 autonomous wire 不再暴露 phase；
+内部 `build` 仅用于 host/MCP 兼容路由。旧 SELECT/WRITE/REPAIR 驱动只允许 legacy 测试显式启用，生产 transport
+不得回退到该路径。
+
+当前 fingerprint 为 `site-ai-agent-autonomous-v38` + `site-ai-generation-guide-v33`：autonomous build prompt
+`4267B`，guide topics 合计 `11246B`；兼容字段中的 select/live-select/write 当前都指向同一个 build prompt，
+不代表模型被分成三个阶段。Prompt 保持站点无关，`apex/apex_id/entry_urls/subject_term` 仅由代码拼接；代理端口
+不进入 prompt，LLM 只能通过 route-list 工具选择 `direct`、`pool:auto` 或不透明 route id。
+
+r90 使用当时的 autonomous v35/guide v31、全新 workspace 和 `gpt-5.6-luna/xhigh`。报告：
+`.artifacts/site-ai-codex-eval/pixiv-luna-autonomous-v35-guide-v31-r90-live-real.json`；对应 rollout：
+`/root/.codex/sessions/2026/07/20/rollout-2026-07-20T11-08-25-019f7f36-7d67-7293-b3f7-da3328ef035c.jsonl`。
+单一 build turn 运行约 `1314.5s`，报告约 `3.57M` tokens（其中约 `3.23M` cached），共 100 次工具操作：
+77 MCP、21 shell、2 file changes；包含 11 次 live fetch、8 次 codec induction、10 次 codec validation、
+2 次 `validate_draft`。模型生成 `0.py`–`4.py`、对应五个 codec、`router.py` 和 `plans.py`，覆盖三类列表、
+小说详情、artwork 详情和周期发现计划。
+
+r90 未成为完整 staging+live 成功样本：子 Codex 按 workspace `AGENTS.md` 强制读取 `/root/.codex/RTK.md`，旧审计
+把这一次简单只读操作误报为 `codex_state_path`，Host 因而 fail-closed。该误报已修为只允许精确的
+`/root/.codex/RTK.md` 简单只读命令，仍拒绝其他 `.codex`、config、session、credential、重定向、复合或写操作。
+因此 r90 证明了单会话自主生成可以完成深度探索与多 codec package 构建，但没有证明最终 staging/live execution
+通过。
+
+r90 同时暴露三类通用质量缺口，均按站点无关方式收口到 v38/v33：
+
+1. `meta_content`、`link_href`、`*_items`、CSS-like 等 markup 派生字段不能因 round-trip 成功就视为语义完成；
+   draft validator 现在要求有用字段语义重命名，无关导航/布局/analytics/auth/challenge 变为 non-stored/opaque。
+2. detail live check 新增 `page_role` 与 `primary_content_fields`：详情必须声明 codec schema 中真实的 reader-facing
+   body、结构化内容或核心媒体；仅 title/summary/OG/Twitter/document metadata 会被拒绝，且 strict draft gate 会在
+   routed historical samples 上逐条执行 extraction 证明主内容非空。
+3. media URL 不是二进制归档。若核心媒体必须保存，crawler/plan 必须通过公开 runtime fetch/store 接口保存 bytes，
+   将 `artifact_id` 写入该记录的 `artifact_refs`，并由 live gate 校验本轮非 HTML artifact、MIME/文件签名和记录绑定。
+
+r91 必须使用 fresh workspace 在 v38/v33 上重新执行三入口 passive capture、单一 autonomous build、staging 和 live
+execution，并复核详情主内容、敏感嵌入路径、媒体 bytes、分页/新鲜度和 active plan 完整性。本文最后更新时 r91
+尚未完成，因此没有 r91 成本、质量或成功结论；Luna/Terra/Sol 与 effort 对比矩阵仍应等待一个真实完整闭环后再启动。
+
+### 18.16 r100-r104 的真实闭环结果与本轮终止点
+
+本节覆盖 r100 至 r104 的实际结果，并取代前文“下一轮尚未完成”的临时状态。按照本轮最后约束，r104 之后不再启动新的
+LLM 评估、不再继续网站探索，只做结果审计、文档固化和聚焦测试。所有正式生成均使用真实 Codex CLI、单一自主会话和
+代码注入的站点上下文；没有把网站任务拆成由 Host 驱动的 SELECT/WRITE/REPAIR 阶段。
+
+| run | 模型/effort | profile/guide | 总耗时 | token | 工具调用 | staging | live/plan 结果 |
+| --- | --- | --- | ---: | ---: | ---: | --- | --- |
+| r100 | Sol / xhigh | v45 / v38 | 约 6840 s | 22,683,283 | 265 | pass | 3 个 live check 全失败，records=0；plan 新增 85 URLs，无 capture/record 增量 |
+| r102 | Luna / xhigh | v47 / v40 | 约 1685 s | 9,867,628 | 193 | pass | 4 个 source-capture provenance mismatch 在 live 前阻断；records=0 |
+| r103 | Luna / xhigh | v47 / v41 | 约 1529 s | 8,973,654 | 125 | pass | live 因 naive/aware datetime 比较 TypeError 全失败；plan 因 `INTEGER` custom column type 失败 |
+| r104 | Luna / xhigh | v49 / v42 | 总计 7235.66 s（agent turn 7192.94 s） | 11,490,002 | 251 | pass | 4/4 live check 全失败；plan 运行但没有 record/capture 增量；最终 status=`failed` |
+
+r100、r102、r103、r104 都出现同一类重要分离：`validate_draft` 和 staging gate 可以通过，但真实 live execution
+没有产生可用记录。因此这些运行不能被记为“网站脚本生成成功”，也不能作为后续模型/effort 质量比较的通过样本。四轮
+最终存储记录均为 0，且都没有形成可复用 candidate knowledge。Luna 完成一个真实的 staging+live 通过样本之前，仍不启动
+Luna/Terra/Sol 或 low/medium/high/xhigh/max/ultra 的成本质量矩阵。
+
+### 18.17 r104 的输入、探索和自主会话轨迹
+
+**运行配置。** r104 使用 evaluation id
+`pixiv-luna-autonomous-v49-guide-v42-r104-live-real`，模型为 `gpt-5.6-luna`、reasoning effort=`xhigh`，provider 为
+本机 Codex CLI（版本 `0.144.6`），MCP 走 unified-exec。第一次 CLI 启动因本机配置中存在未知字段而失败，兼容性重试后
+成功；这不是模型自动降级，模型仍是 Luna/xhigh。总 wall time 为 7235.656915 秒，报告和 rollout 分别为：
+
+- report：`.artifacts/site-ai-codex-eval/pixiv-luna-autonomous-v49-guide-v42-r104-live-real.json`
+- rollout：`/root/.codex/sessions/2026/07/22/rollout-2026-07-22T02-15-27-019f879b-43eb-7e02-ac27-7c32281b79b6.jsonl`
+- 隔离运行目录：`/root/python_project/.webarchiver-site-ai-runtime/2d0b4cb4696f4a25b3e36d36e2080c0c`
+
+模型侧是一个 build turn、一个自主工具循环和一个最终 finish envelope；legacy select/write/repair turn 数为 0。共记录
+251 个工具调用（MCP 146、shell 96、file change 9），累计 token 为 11,490,002，其中 cached input 10,155,520、
+uncached input 1,198,000、output 136,482、reasoning output 19,556。发生 8 个工具/命令失败，但没有触发新的模型阶段；
+`validation_revisions=0`，finish 后 Host 才进行 staging/live，失败结果没有回送同一模型会话。
+
+**被动入口。** 代码注入的三个入口是：
+
+```text
+https://www.pixiv.net/tags/マリア様がみてる/novels
+https://www.pixiv.net/tags/マリア様がみてる/manga
+https://www.pixiv.net/tags/マリア様がみてる/illustrations
+```
+
+三个入口均一次 HTTP 200；`discover=false`，被动调度没有从入口衍生 URL，入口 URL 总数保持为 3。主题词只在代码拥有的
+apex context 中注入，LLM 没有收到名为 `mission` 的任务字段，也没有收到代理地址。
+
+**LLM 自主探索。** LLM 调用 `fetch_live_url` 13 次，其中成功 5 次，capture id 为 4、5、6、12、13；失败 8 次，
+包括错误的小说 id 导致 404（capture 7）、后续连接/超时失败（capture 8-11）以及 3 次 route unavailable（没有产生
+capture row）。数据库最终有 17 行 capture：1-6、12-13 和 14-17 成功，7-11 失败；14-17 是 Host 在 finish 后执行
+staging/live 的 JSON/API capture，不应算作 LLM 13 次探索的成功结果。LLM 实际使用了代理池，但 rollout 和模型可见工具
+输入中没有代理端口、代理 URL 或凭据。
+
+模型生成了四组 crawler/codec pair 及 `router.py`、`plans.py`：
+
+- illustration：capture `[3, 4]`
+- manga：capture `[2, 12]`
+- novel：capture `[1, 13]`
+- artwork detail：capture `[5, 6]`
+
+没有生成可工作的 novel detail route。codec induction 共 8 次：前 4 次因遗漏 `output_path` 失败，后 4 次成功。模型随后
+通过 `canonicalize_codec`、局部 contract 修复和 bounded `data-wa--assert-depth="none"` scope 处理了 meta wrapper、
+逗号/括号、fixed-point、runtime-enrichment 字段重叠等错误；这说明自主会话确实能探索、编辑和迭代，但也暴露出当前
+codec 编辑接口容易诱导大范围手工修补。
+
+### 18.18 r104 的验证、真实失败和数据完整性审计
+
+**静态/历史验证。** 最终报告显示四个 codec 的 `validate_codec` 均为 `ok`，8/8 historical runtime checks 通过，
+`validate_draft=status=ok`，staging gate 通过，`repair_targets_total=0`，`semantic_review_targets` 为空。这个结果不能直接
+解释成语义完整：四个 codec 的 `field_key_count=0`，8 个 visible sample 的 `extracted_field_keys=[]`，listing mask
+count 为 6、detail mask count 为 8。也就是说，过宽的 `assert-depth=none` scope 把结构性残留隐藏在 round-trip 成功
+之下，形成了静态验证假阳性。
+
+**真实 live execution。** 四个 live check 全部 `record_count=0`，没有当前轮新增 record，也没有可信的 record timestamp：
+
+1. illustration、manga、novel 三个 listing check 均失败于 `record_view body is empty`。对应 crawler 只写入语义 enrichment，
+   没有写入与 `body_not_empty=true` 一致的 body/content/text。
+2. artwork detail check 失败于 `record_view is missing required fields`，主要缺少 `creator_name` 和 `tags`；该请求还经历一
+   次 rate-limit retry，等待约 25.51 秒。
+3. artwork check 声明的 URL 属于 capture 5，却把 source captures 写成 `[5, 6]`；capture 6 是另一 artwork。这是通用的
+   record-to-capture provenance 风险，不能靠“同一页面类型”兜底。
+4. `expect_media=true` 没有得到本轮非 HTML artifact 或真实媒体 bytes；只有媒体 URL 不能算归档媒体，`artifact_refs` 也没有
+   可验证的 bytes 绑定。
+
+从隔离 draft 复核到的通用代码缺陷是：`0.py`、`1.py`、`2.py` 的 `record_view` 缺 body，`crawl_timestamp` 可回退到
+`datetime.now(UTC)`；`3.py` 的 `tags` 可为空，creator 解析脆弱，媒体 URL 正则包含过度转义的 `\\.`，并只保存 URL、没有
+调用公开 runtime 的 bytes fetch/store。详情页面也没有 reader-facing novel body。这些缺陷解释了为什么 historical
+projection 能通过而真实 live gate 仍全部失败。
+
+**主动计划和 bookkeeping。** 模型生成并实际执行 `plans.py:incremental_discovery`，interval 为 21600 秒，计划状态为
+`rescheduled`。本次执行做了 3 次 fetch，产生约 116 个候选 URL（数据库 id 11-126），但没有新 capture 或 record，
+`record_delta=false`。计划只提交 artwork URL，跳过 novel detail；固定 page 1-20 循环、只保存 cursor，没有实体级记录、
+freshness、幂等键或稳健的失败/限速退避。执行失败后 package 仍停在 `staging`，trial 仍是 `running`，acceptance 仍为
+`not_evaluated/no_trial_urls_executed`，与报告中已发生的四次 trial failure 不一致。这是 controller finalize 路径的通用
+bookkeeping 缺陷，而不是 Pixiv 特例。
+
+**knowledge。** 本轮没有调用 `update_notes`；harvest 结果为 `no_candidate_knowledge`，全局、局部和 failure notes 只有
+标题，没有可供后续网站复用的验证结论。提示词虽已允许渐进式 approved/candidate knowledge，但没有把“实质修复后必须更新，
+若无候选必须写明原因”做成 finish gate。
+
+### 18.19 泄露和协议审计
+
+对最终报告、rollout 以及模型工具输入（排除加密 reasoning）进行只读审计，结果如下：
+
+- `filesystem_boundary_violation_count=0`；没有访问父目录、旧 evaluation、旧 package、仓库绝对路径、数据库环境变量、
+  registry scan 或凭据。
+- 未命中 `20171`、`127.0.0.1`、代理 URL、代理凭据、`OPENAI_API_KEY`、旧 evaluation id 或旧 runtime 路径。两次绝对路径
+  命中都只是允许的精确只读 `/root/.codex/RTK.md`，没有向模型泄露代理池实现。
+- Pixiv 入口 URL 与主题词是代码注入的目标数据，属于预期上下文；基础 prompt/guide 没有 Pixiv、主题词、代理端口或其他站点
+  特异指令，也没有恢复 `mission` 字段。
+- 模型两次使用 `sed -i`，违反“手工编辑只能用 `tools.apply_patch`”协议。该问题已记录为 protocol compliance finding，
+  本收尾轮不再改动历史 rollout 或启动新运行。
+
+因此，当前工具暴露和读取边界基本符合设计，主要风险在生成质量、finish 后闭环和协议可执行性，而不是敏感信息泄露。
+
+### 18.20 当前未测试基线与后续改进清单
+
+共享工作区已经推进到 `PROMPT_PROFILE=site-ai-agent-autonomous-v51`、
+`GENERATION_GUIDE_VERSION=site-ai-generation-guide-v43`，但 v51/v43 **本轮没有真实 LLM 评估**。只读计算得到的 prompt
+fingerprint 如下；它们用于以后复现实验，不是质量成绩：
+
+```text
+profile: site-ai-agent-autonomous-v51
+workflow: autonomous_build
+build/select/live_select/write: 8009 B（四者是同一自主 prompt，不代表阶段）
+build/select/live_select/write SHA256: 6b612d4e2d16bd31271dd1efc7d73765478d10675db9f19fc9b934e202e38d27
+generation guide: site-ai-generation-guide-v43
+canonical topic JSON: 15273 B
+generation guide SHA256: 56010d6c52d4858a0ac8cd18c7ddb36d70b938578a82f9234289b9bc1713ec51
+build control schema SHA256: 7e2267e95d9234efe13524d10c4557080e3a920298d840966f089a7bd0dace72
+select control schema SHA256: de6ed910204322a4406abfa10b83aa75f0bed2be8c4d75bee14e08f6f05503c6
+write control schema SHA256: 75355cb87f6793aeab1d363af4a4ca09e4821719e2af1f11f2b09a47d565d360
+```
+
+下一次允许继续工作时，优先做以下站点无关改进，再重新评估；本节只记录决策，不在本轮实施：
+
+1. 把 staging、live check 和 active plan 作为同一自主会话可调用的闭环工具；live 失败必须把结构化失败结果送回原会话，
+   允许模型修复后再 finish，而不是 finish 后永久终止。
+2. 将 codec/crawler pair 的真实 runtime execution 前移到 draft gate；`body_not_empty`、逐 record required fields、
+   capture provenance、可信 `fetched_at`、非 HTML media bytes 和 `artifact_refs` 绑定都必须在 staging 前确定性失败或通过。
+3. 增加 anti-overmask gate：`extracted_field_keys=[]`、`field_key_count=0`、异常高 mask coverage、过宽
+   `assert-depth=none` 和只靠 runtime enrichment 的 primary content 都不能通过。
+4. 为媒体、novel/detail body、creator/tags 等常见实体契约提供结构化校验和原子 codec scope/contract mutation 工具，减少
+   模型手工编辑大块 HTML codec 的机会；明确 `validate_draft({artifacts})` 的调用形状。
+5. 计划必须保存实体内容、freshness、幂等键和退避状态；空抓取或只推进 cursor 不得算成功，package/trial/acceptance 必须在
+   任一 live/plan 失败路径完成一致 finalize。
+6. 对 knowledge 做 finish-time 生命周期门：有实质通用修复就提交 candidate topic；没有候选则写明“无候选及原因”，避免空 harvest
+   被误认为知识沉淀。
+7. 保留代理池匿名 route id 和代码注入主题词的设计；继续用 rollout 审计验证端口、凭据、旧评估和工作区路径不泄露。
+
+本节完成后，本轮状态固定为：r104 是最新真实 Luna/xhigh 样本，结果为“自主探索和静态构建成功、真实 live 数据质量失败”；
+v51/v43 是未测试代码基线。之后只保留必要的测试和工作区一致性检查，不再继续挖掘或启动新的模型运行。
+
+### 18.21 本轮收尾验证
+
+本轮没有启动新的 Codex/LLM 或网络评估。仅运行与本次 prompt、reference、codec、代理路由、来源 provenance 和隔离执行
+相关的聚焦单元测试：
+
+```text
+rtk proxy pytest -q \
+  tests/unit/test_site_ai_agent_prompts.py \
+  tests/unit/test_site_ai_agent_reference.py \
+  tests/unit/test_site_ai_agent_codex.py \
+  tests/unit/test_site_ai_agent_draft_validation.py \
+  tests/unit/test_site_ai_codec_extraction.py \
+  tests/unit/test_site_ai_induction_groups.py \
+  tests/unit/test_site_ai_source_capture_provenance.py \
+  tests/unit/test_site_ai_fetch_routes.py \
+  tests/unit/test_escalation_proxy_pool.py \
+  tests/unit/test_trial_artifact_isolation.py
+```
+
+上述指定测试文件全部通过；随后执行 `rtk git diff --check`，无 whitespace/error 输出。工作区仍保留此前已有的其他修改，
+本轮只追加了本文档的结果记录，没有撤销或重写其他文件。

@@ -23,7 +23,6 @@ def test_load_topic_profile_uses_injected_settings_path(tmp_path) -> None:
                         "source": "official-index",
                         "priority": 10,
                         "language": "en",
-                        "site_type": "index",
                     },
                     {"url": "https://example.com/about"},
                 ],
@@ -45,7 +44,6 @@ def test_load_topic_profile_uses_injected_settings_path(tmp_path) -> None:
             source="official-index",
             priority=10,
             language="en",
-            site_type="index",
         ),
         TopicSeedUrl(url="https://example.com/about"),
     )

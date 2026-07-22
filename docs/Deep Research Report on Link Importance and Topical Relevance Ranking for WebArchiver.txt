@@ -1,5 +1,13 @@
 ﻿Deep Research Report on Link Importance and Topical Relevance Ranking for WebArchiver
-Local repository audit correction (2026-07-18, authoritative for implementation)
+SUPERSEDED FOR IMPLEMENTATION (2026-07-20)
+
+This is a historical research snapshot. Its URL/path/domain/title features,
+host-aware term mining, site-type heads and long-term site adaptation are
+explicitly rejected by the current requirements. The authoritative design is
+docs/2026-07-20-visible-dom-topic-learning-design.md; where this report differs,
+the 2026-07-20 design wins.
+
+Local repository audit correction (2026-07-18, historical context only)
 
 This report remains useful as a literature survey, but its repository review was based on an incomplete snapshot and must not be used as the execution plan without the corrections below. The local audit baseline is commit f1d2e7f in /root/python_project/webarchiver. When this correction conflicts with a later section, this correction wins.
 

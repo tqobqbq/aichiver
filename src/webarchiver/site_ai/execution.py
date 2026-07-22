@@ -2,6 +2,7 @@ from __future__ import annotations
 
 from contextlib import nullcontext
 from dataclasses import dataclass
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any, Callable
 
@@ -15,8 +16,15 @@ from webarchiver.application.script_execution_types import (
     TrialExecutionError,
 )
 from webarchiver.capture.politeness import RateLimitDeferred
-from webarchiver.db.enums import ScriptStatus
-from webarchiver.db.models import ApexDomain, Artifact, CrawlerScript, SiteAiPackage
+from webarchiver.db.enums import CaptureStatus, ScriptStatus
+from webarchiver.db.models import (
+    ApexDomain,
+    Artifact,
+    CrawlerScript,
+    GetCapture,
+    PostCapture,
+    SiteAiPackage,
+)
 from webarchiver.db.session import current_trial_schema
 from webarchiver.route_packages.trial_staging import RoutePackageTrialStaging
 from webarchiver.script_runtime.loader import ScriptNotFoundError
@@ -274,11 +282,19 @@ class SiteAiExecutionService:
         except Exception as exc:
             if stage == STAGING_STAGE and trial is not None:
                 record_trial_failure(db, package=package, trial=trial, failure=exc)
+                raw_evidence = getattr(exc, "evidence", None)
+                evidence = (
+                    dict(raw_evidence)
+                    if isinstance(raw_evidence, dict)
+                    else {"error": str(exc)[:500]}
+                )
                 raise TrialExecutionError(
                     package_id=package.id,
                     trial_run_id=trial.id,
                     url=url,
                     error_kind=str(getattr(exc, "failure_kind", type(exc).__name__)),
+                    evidence=evidence,
+                    failure_message=str(exc)[:1000],
                 ) from exc
             freeze_package_for_failure(db, package=package, failure=exc)
             raise
@@ -455,12 +471,18 @@ def _validated_site_ai_records(
         return [], False, ()
     records = record_views_from_result(payload, url=url)
     if isinstance(codec_assert, dict):
+        runtime_enrichment_fields, codec_owned_fields = (
+            _contract_record_field_sources(contract)
+        )
         records = execution_assertions.records_with_codec_extraction(
             records,
             codec_assert,
             payload=payload,
             url=url,
             script_id=script_id,
+            runtime_enrichment_fields=runtime_enrichment_fields,
+            codec_owned_fields=codec_owned_fields,
+            contract=contract,
         )
     if not records:
         raise SiteAiAssertionError(
@@ -468,6 +490,17 @@ def _validated_site_ai_records(
             failure_kind="record_assert_fail",
             evidence={"url": url, "package_id": package.id},
         )
+    if isinstance(db, Session):
+        crawl_time = _trusted_capture_crawl_time(
+            db,
+            result=result,
+            url=url,
+            package_id=package.id,
+        )
+        for record in records:
+            # Capture metadata is platform-owned. Never trust an authored
+            # script's wall clock or a crawl_time copied from page content.
+            record["crawl_time"] = crawl_time
     if isinstance(codec_assert, dict):
         execution_assertions.assert_codec_result(
             codec_assert,
@@ -493,7 +526,137 @@ def _validated_site_ai_records(
         if current_trial_schema() is not None
         else ()
     )
+    if isinstance(payload.get("record_view"), dict):
+        payload["record_view"] = dict(records[0])
+    if isinstance(payload.get("saved_records"), list):
+        payload["saved_records"] = [dict(record) for record in records]
+    result.result = payload
     return records, True, trial_artifacts
+
+
+def _trusted_capture_crawl_time(
+    db: Session,
+    *,
+    result: ScriptExecutionResult,
+    url: str,
+    package_id: int,
+) -> str:
+    capture_kind = str(result.capture_kind or "").strip().casefold()
+    capture_id = result.capture_id
+    capture_model = (
+        GetCapture
+        if capture_kind == "get"
+        else PostCapture
+        if capture_kind == "post"
+        else None
+    )
+    capture = None
+    if capture_model is not None and _is_positive_int(capture_id):
+        capture = (
+            db.query(capture_model)
+            .filter(
+                capture_model.id == int(capture_id),
+                capture_model.is_deleted.is_(False),
+            )
+            .one_or_none()
+        )
+    if capture is None:
+        raise SiteAiAssertionError(
+            "site AI record requires its stored primary capture",
+            failure_kind="record_assert_fail",
+            evidence={
+                "url": url,
+                "package_id": package_id,
+                "capture_kind": capture_kind or None,
+                "capture_id": capture_id,
+                "status": "record_capture_missing",
+            },
+        )
+
+    artifact_field = (
+        "artifact_id" if capture_model is GetCapture else "response_artifact_id"
+    )
+    artifact_id = getattr(capture, artifact_field, None)
+    capture_status = getattr(capture, "status", None)
+    capture_status_value = getattr(capture_status, "value", capture_status)
+    http_status = getattr(capture, "http_status", None)
+    http_succeeded = (
+        isinstance(http_status, int)
+        and not isinstance(http_status, bool)
+        and 200 <= http_status < 300
+    )
+    if (
+        capture_status != CaptureStatus.COMPLETED
+        or not http_succeeded
+        or not _is_positive_int(artifact_id)
+    ):
+        raise SiteAiAssertionError(
+            "site AI record requires a successful primary capture",
+            failure_kind="record_assert_fail",
+            evidence={
+                "url": url,
+                "package_id": package_id,
+                "capture_kind": capture_kind,
+                "capture_id": int(capture_id),
+                "status": "record_capture_unsuccessful",
+                "capture_status": capture_status_value,
+                "http_status": http_status,
+                "artifact_field": artifact_field,
+                "artifact_id": artifact_id,
+            },
+        )
+
+    finished_at = getattr(capture, "finished_at", None)
+    if not isinstance(finished_at, datetime):
+        raise SiteAiAssertionError(
+            "site AI record capture is missing finished_at",
+            failure_kind="record_assert_fail",
+            evidence={
+                "url": url,
+                "package_id": package_id,
+                "capture_kind": capture_kind,
+                "capture_id": int(capture_id),
+                "status": "record_capture_finished_at_missing",
+            },
+        )
+    normalized = (
+        finished_at.replace(tzinfo=UTC)
+        if finished_at.tzinfo is None
+        else finished_at.astimezone(UTC)
+    )
+    return normalized.isoformat()
+
+
+def _contract_record_field_sources(
+    contract: Any,
+) -> tuple[list[str], list[str]]:
+    """Return runtime-owned and codec-owned flat schema fields."""
+
+    runtime_fields = {
+        str(field)
+        for field in getattr(
+            getattr(contract, "runtime_enrichment", None),
+            "fields",
+            (),
+        )
+    }
+    schema = getattr(contract, "record_schema", None)
+    forms = getattr(schema, "oneof_forms", None)
+    schemas = list(forms.values()) if isinstance(forms, dict) else [schema]
+    declared: set[str] = set()
+    for record_schema in schemas:
+        if record_schema is None:
+            continue
+        declared.update(
+            str(field)
+            for field in getattr(record_schema, "required_fields", ())
+        )
+        declared.update(
+            str(field)
+            for field in getattr(record_schema, "optional_fields", ())
+        )
+    codec_fields = declared - runtime_fields - {"source_url", "form"}
+    return sorted(runtime_fields), sorted(codec_fields)
 
 
 _ARTIFACT_ID_KEYS = frozenset({"artifact_id", "response_artifact_id"})

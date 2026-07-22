@@ -145,6 +145,32 @@ def test_execute_with_script_can_run_capture_in_worker_boundary() -> None:
     assert request.script_id == 7
 
 
+def test_execute_with_script_worker_keeps_discovery_policy_out_of_extra() -> None:
+    from webarchiver.worker.contracts import WorkerResult
+
+    worker = MagicMock()
+    worker.execute_capture.return_value = WorkerResult(
+        ok=True,
+        payload={"capture_id": 77, "capture_kind": "get"},
+    )
+    script = SimpleNamespace(id=7, script_path="/tmp/generated.py")
+    db = MagicMock()
+    db.query.return_value.filter.return_value.one_or_none.return_value = script
+    service = ScriptExecutionService(worker_execution=worker)
+
+    service.execute_with_script(
+        db,
+        url="https://example.com",
+        script_id=7,
+        use_worker=True,
+        discover=False,
+    )
+
+    request = worker.execute_capture.call_args.args[0]
+    assert request.discover is False
+    assert "discover" not in request.extra
+
+
 def test_execute_with_script_honors_explicit_recorded_capture_return() -> None:
     recorded = RecordedCapture(
         kind="get",
@@ -170,6 +196,39 @@ def test_execute_with_script_honors_explicit_recorded_capture_return() -> None:
     assert result.capture_id == 77
     assert result.capture_kind == "get"
     assert result.result == {"capture_kind": "get", "capture_id": 77, "artifact_id": 12}
+    fake_module.capture_url.assert_called_once_with(script_id=7, url="https://example.com")
+
+
+def test_execute_with_script_keeps_discovery_policy_on_runtime() -> None:
+    fake_runtime = SimpleNamespace(
+        discovery_enabled=False,
+        url_pool=SimpleNamespace(flush=MagicMock(return_value={})),
+        primary_capture=MagicMock(return_value=None),
+    )
+    fake_module = SimpleNamespace(
+        __file__="/tmp/generated.py",
+        capture_url=MagicMock(return_value={}),
+    )
+    service = ScriptExecutionService(
+        load_script_module_fn=MagicMock(return_value=fake_module),
+    )
+    service._runtime = MagicMock(return_value=fake_runtime)
+    db = MagicMock()
+
+    service.execute_with_script(
+        db,
+        url="https://example.com",
+        script_id=7,
+        script_path="/tmp/generated.py",
+        discover=False,
+    )
+
+    service._runtime.assert_called_once_with(
+        db,
+        script_id=7,
+        script_path="/tmp/generated.py",
+        discovery_enabled=False,
+    )
     fake_module.capture_url.assert_called_once_with(script_id=7, url="https://example.com")
 
 

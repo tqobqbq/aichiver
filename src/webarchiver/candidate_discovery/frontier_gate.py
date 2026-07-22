@@ -4,9 +4,8 @@ Apex resolution (hostname -> (id, status)) is the hottest repeated read on the
 discovery path: every extracted link consults it. Entries are plain values,
 bucketed by trial schema (trial staging clones ``apex_domains`` with different
 ids) and expire after ``_TTL_SECONDS``, so an operator pause/ban propagates
-within one TTL. Cached ids are used only for admission checks and in-memory
-training bookkeeping — never written to the database — so an id observed from
-a transaction that later rolls back cannot become a foreign-key ghost. The
+within one TTL. The cache is only an operational admission gate; it never enters
+link features, training-sample retention, model updates, or term mining. The
 crawl-time freeze gate does not rely on this cache: sweep refill and fast-lane
 revalidation re-read apex status directly.
 """

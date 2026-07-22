@@ -1,11 +1,11 @@
 from __future__ import annotations
 
 import re
+import unicodedata
 
 
 HIGH_TOPIC_THRESHOLD = 50
 UNCERTAIN_TOPIC_THRESHOLD = 50
-TERM_STOPWORDS = {"about", "click here", "continue", "home", "next", "previous", "read more", "search"}
 LABEL_STUDIO_IMPORT_PROFILE = "label-studio-inspired-topic-review-annotation-import-v1"
 
 
@@ -196,40 +196,8 @@ def serialize_term_candidate(candidate: object) -> dict[str, object]:
     }
 
 
-def candidate_terms_from_url(url: object) -> list[str]:
-    terms: list[str] = []
-    for value in (getattr(url, "path", None),):
-        term = normalize_candidate_term(str(value) if value is not None else None)
-        if term is not None:
-            terms.append(term)
-    return list(dict.fromkeys(terms))
-
-
-def normalize_candidate_term(text: str | None) -> str | None:
-    if text is None:
-        return None
-    term = re.sub(r"\s+", " ", text).strip()
-    if not 2 <= len(term) <= 80:
-        return None
-    if term.lower() in TERM_STOPWORDS:
-        return None
-    if term.startswith(("http://", "https://")):
-        return None
-    if len(term.split()) > 6:
-        return None
-    return term
-
-
 def normalize_term_key(term: str | None) -> str:
-    return re.sub(r"\s+", " ", term or "").strip().casefold()
-
-
-def term_example(url: object) -> dict[str, object]:
-    return {
-        "url_id": getattr(url, "id"),
-        "url": getattr(url, "original_url"),
-        "topic_score": int(getattr(url, "topic_score", 0) or 0),
-    }
+    return re.sub(r"\s+", " ", unicodedata.normalize("NFKC", term or "")).strip().casefold()
 
 
 def _averages_by_label(totals: dict[str, int], counts: dict[str, int]) -> dict[str, int]:

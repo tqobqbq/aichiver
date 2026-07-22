@@ -1,8 +1,9 @@
 from __future__ import annotations
 
+import unicodedata
 
 def normalize_term(value: str) -> str:
-    return " ".join(value.casefold().split())
+    return " ".join(unicodedata.normalize("NFKC", value).casefold().split())
 
 
 def any_term_matches(text: str | None, terms: tuple[str, ...]) -> bool:

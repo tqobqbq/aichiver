@@ -71,11 +71,16 @@ def _mcp_status() -> dict[str, object]:
         from webarchiver.site_ai.mcp_meta import SiteAiMetaTools
         from webarchiver.site_ai.tool_catalog import (
             AUTHOR_DIRECT_TOOL_NAMES,
+            BUILD_DIRECT_TOOL_NAMES,
+            BUILD_EVIDENCE_BOOTSTRAP_TOOL_NAME,
             SELECT_EVIDENCE_BOOTSTRAP_TOOL_NAME,
             WRITE_DIRECT_TOOL_NAMES,
             WRITE_EVIDENCE_BOOTSTRAP_TOOL_NAME,
         )
 
+        build_defs = SiteAiMetaTools(
+            SimpleNamespace(phase="build")
+        ).mcp_tool_definitions()
         select_defs = SiteAiMetaTools(
             SimpleNamespace(phase="select")
         ).mcp_tool_definitions()
@@ -88,6 +93,10 @@ def _mcp_status() -> dict[str, object]:
         author_defs = SiteAiMetaTools(
             SimpleNamespace(phase="author")
         ).mcp_tool_definitions()
+        build_by_name = {
+            str(item.get("name") or ""): item for item in build_defs
+        }
+        build_names = set(build_by_name)
         select_names = {str(item.get("name") or "") for item in select_defs}
         write_by_name = {
             str(item.get("name") or ""): item for item in write_defs
@@ -105,7 +114,16 @@ def _mcp_status() -> dict[str, object]:
             "describe_tool",
             "call_tool",
         }
+        required_build = {
+            BUILD_EVIDENCE_BOOTSTRAP_TOOL_NAME,
+            *BUILD_DIRECT_TOOL_NAMES,
+            "list_tools",
+            "describe_tool",
+            "call_tool",
+        }
         checks = {
+            "build_critical_path": required_build == build_names,
+            "build_direct_schemas": _build_direct_schemas_ready(build_by_name),
             "select_evidence_bootstrap": (
                 SELECT_EVIDENCE_BOOTSTRAP_TOOL_NAME in select_names
             ),
@@ -137,6 +155,7 @@ def _mcp_status() -> dict[str, object]:
         "module": module,
         "entrypoint": "python -m webarchiver.site_ai.mcp_server",
         "checks": checks,
+        "build_tool_count": len(build_names),
         "select_tool_count": len(select_names),
         "write_tool_count": len(write_names),
         "author_tool_count": len(author_names),
@@ -147,7 +166,7 @@ def _write_direct_schemas_ready(
     definitions: dict[str, dict[str, object]],
 ) -> bool:
     expected = {
-        "read_generation_guide": ({"topic"}, {"topic"}),
+        "read_generation_guide": ({"topic"}, set()),
         "induce_page_codec": (
             {"capture_ids", "output_path"},
             {"capture_ids", "output_path"},
@@ -157,11 +176,18 @@ def _write_direct_schemas_ready(
             {"codec_path", "capture_ids"},
         ),
         "scan_codec_relations": (
-            {"codec_path", "capture_ids"},
+            {
+                "codec_path",
+                "capture_ids",
+                "fields",
+                "relation_offset",
+                "relation_limit",
+            },
             {"codec_path", "capture_ids"},
         ),
+        "canonicalize_codec": ({"codec_path"}, {"codec_path"}),
         "validate_codec": (
-            {"codec_path", "capture_ids"},
+            {"codec_path", "capture_ids", "contract_offset", "contract_limit"},
             {"codec_path", "capture_ids"},
         ),
     }
@@ -177,7 +203,89 @@ def _write_direct_schemas_ready(
             return False
     guide_schema = definitions["read_generation_guide"]["inputSchema"]
     topic = guide_schema["properties"]["topic"]
-    return isinstance(topic, dict) and topic.get("enum") == ["write", "plans"]
+    return isinstance(topic, dict) and set(topic.get("enum") or ()) == {
+        "codec",
+        "package",
+        "plans",
+        "finish",
+        "crawler",
+        "maximal_templates",
+        "validation",
+    }
+
+
+def _build_direct_schemas_ready(
+    definitions: dict[str, dict[str, object]],
+) -> bool:
+    expected = {
+        "read_generation_guide": ({"topic"}, set()),
+        "induce_page_codec": (
+            {"capture_ids", "output_path"},
+            {"capture_ids", "output_path"},
+        ),
+        "profile_codec_holes": (
+            {"codec_path", "capture_ids", "fields", "markup_offset"},
+            {"codec_path", "capture_ids"},
+        ),
+        "scan_codec_relations": (
+            {
+                "codec_path",
+                "capture_ids",
+                "fields",
+                "relation_offset",
+                "relation_limit",
+            },
+            {"codec_path", "capture_ids"},
+        ),
+        "canonicalize_codec": ({"codec_path"}, {"codec_path"}),
+        "validate_codec": (
+            {"codec_path", "capture_ids", "contract_offset", "contract_limit"},
+            {"codec_path", "capture_ids"},
+        ),
+        "validate_draft": ({"artifacts"}, {"artifacts"}),
+        "list_reference_files": (
+            {"prefix", "limit", "offset"},
+            set(),
+        ),
+        "read_reference_file": (
+            {"path", "offset", "max_chars"},
+            {"path"},
+        ),
+    }
+    for name, (properties, required) in expected.items():
+        definition = definitions.get(name)
+        schema = definition.get("inputSchema") if isinstance(definition, dict) else None
+        if not isinstance(schema, dict) or schema.get("additionalProperties") is not False:
+            return False
+        raw_properties = schema.get("properties")
+        if not isinstance(raw_properties, dict) or set(raw_properties) != properties:
+            return False
+        if set(schema.get("required") or ()) != required:
+            return False
+    guide_schema = definitions["read_generation_guide"]["inputSchema"]
+    topic = guide_schema["properties"]["topic"]
+    if not isinstance(topic, dict) or set(topic.get("enum") or ()) != {
+        "index",
+        "evidence",
+        "knowledge",
+        "codec",
+        "package",
+        "plans",
+        "finish",
+        "crawler",
+        "maximal_templates",
+        "validation",
+    }:
+        return False
+    artifacts = definitions["validate_draft"]["inputSchema"]["properties"][
+        "artifacts"
+    ]
+    return isinstance(artifacts, dict) and set(artifacts.get("required") or ()) == {
+        "scripts",
+        "codecs",
+        "router",
+        "live_checks",
+    }
 
 
 def _author_direct_schemas_ready(

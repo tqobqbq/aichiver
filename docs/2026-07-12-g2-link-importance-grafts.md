@@ -1,5 +1,12 @@
 # G2 链接重要性与主题相关性改进清单（2026-07-12）
 
+> **2026-07-20 取代注**：本文是 visible-DOM 重构前的历史施工记录。
+> P1 中的 `title`/`aria-label`/path token、P3 apex/host 记忆、P5 跨 host
+> coverage，以及任何 URL-derived relevance 信号均已删除；不建立 site-type、
+> page-role 或长期站点自适应模型。现行方案见
+> `docs/2026-07-20-visible-dom-topic-learning-design.md`，下文保留用于说明
+> 决策演进，不再是待恢复功能清单。
+
 > **实施状态（2026-07-12 当日）**：P1+A、P1′、P2（含 C）、P3、P4、P5（含 B）已全部实现并通过测试（1476 unit + 4 integration 绿）。P6 仍按计划挂起待 P2 效果评估。下文各节的"现状/复杂度"保留评估时的"未实现"措辞作为决策记录；以本注为准。
 > 落地位置：P1/P3 = `candidate_discovery/features.py` + `parsing/links.py`（title/aria）；P1′ = `topic_link_scorer.py` trap_penalty=-25；P2+C = `application/frontier_feedback.py`（shaped_training_reward + RecentContentSignatureWindow）+ `frontier.py::_train_if_pending`（profile 升级为 fast-feedback-training-v2）+ `baseline_script_base.py`（page_quality / relevant_child_count）+ `extract/readable_text.py::page_quality_evidence`；P4 = `fast_feedback.py::fast_feedback_weight` + policy 键 `fast_feedback_uncertainty_weighting`（默认 false）；P5+B = `scoring/term_mining.py`（纯核心）+ `application/topic_term_mining.py`（作业）+ CLI `mine-topic-terms-content`。
 

@@ -97,6 +97,28 @@ def reserve_rate_limit(
     return network_gateway().reserve_rate_limit(url, windows=windows, cost=cost)
 
 
+def require_rate_limit(
+    decision: RateLimitDecision,
+    *,
+    sent_count: int = 0,
+) -> RateLimitDecision:
+    """Return an allowed reservation or defer the current plan slice.
+
+    A denied reservation is operational backpressure, not an empty result.  By
+    raising the platform sentinel, ``PlanRunner`` commits cursor/data progress
+    already made in this slice and schedules the next run after the reported
+    retry interval without counting a package failure.
+    """
+
+    if not isinstance(decision, RateLimitDecision):
+        raise TypeError("decision must be a RateLimitDecision")
+    if decision.allowed:
+        return decision
+    from webarchiver.capture.politeness import RateLimitDeferred
+
+    raise RateLimitDeferred(decision, sent_count)
+
+
 def store_artifact(data: bytes | bytearray | memoryview, content_type: str | None = None) -> int:
     """Store bytes in shared artifact storage and return the artifact id."""
 
@@ -143,6 +165,12 @@ def database_pool_status() -> dict[str, object]:
 
 
 def table_ensure(name: str, columns: Mapping[str, str] | Sequence[tuple[str, str]]) -> dict[str, object]:
+    """Ensure a custom state table using safe logical column types.
+
+    Accepted names are ``text``, ``int``/``integer``, ``float``/``double``,
+    ``bool``/``boolean``, ``json``/``jsonb``, and
+    ``timestamp``/``timestamptz``; matching is case-insensitive.
+    """
     return _ctx().ensure_custom_table(name, columns)
 
 
@@ -195,6 +223,7 @@ __all__ = [
     "network_gateway",
     "plan_progress",
     "render_routed_url",
+    "require_rate_limit",
     "reserve_rate_limit",
     "store_artifact",
     "submit_url",

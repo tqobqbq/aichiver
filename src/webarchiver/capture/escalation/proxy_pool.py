@@ -76,7 +76,8 @@ class ProxyPool:
     def select_for_apex(self, state: ApexSessionState, *, now: datetime | None = None) -> ProxyCandidate | None:
         if not self.settings.proxy_pool_enabled:
             return None
-        now = now or datetime.now(UTC)
+        now = _as_utc(now or datetime.now(UTC))
+        assert now is not None
         available = self._available(now)
         if not available:
             return None
@@ -87,7 +88,8 @@ class ProxyPool:
     def rotate(self, state: ApexSessionState, *, exclude_id: int | None, now: datetime | None = None) -> ProxyCandidate | None:
         if not self.settings.proxy_pool_enabled:
             return None
-        now = now or datetime.now(UTC)
+        now = _as_utc(now or datetime.now(UTC))
+        assert now is not None
         available = [row for row in self._available(now) if row.id != exclude_id]
         if not available:
             state.sticky_proxy_id = None
@@ -101,14 +103,15 @@ class ProxyPool:
         row.success_count += 1
         row.health = "healthy"
         row.cooldown_until = None
-        row.last_used_at = now or datetime.now(UTC)
+        row.last_used_at = _as_utc(now or datetime.now(UTC))
         _update_cached(row.id, health="healthy", cooldown_until=None, last_used_at=row.last_used_at)
 
     def report_failure(self, proxy_id: int | None, *, now: datetime | None = None) -> None:
         row = self._row(proxy_id)
         if row is None:
             return
-        now = now or datetime.now(UTC)
+        now = _as_utc(now or datetime.now(UTC))
+        assert now is not None
         row.failure_count += 1
         row.last_failed_at = now
         row.health = "degraded"
@@ -118,6 +121,8 @@ class ProxyPool:
     # --- internals --------------------------------------------------------
 
     def _available(self, now: datetime) -> list[ProxyCandidate]:
+        now = _as_utc(now)
+        assert now is not None
         return [
             candidate
             for candidate in self._candidates()
@@ -145,8 +150,12 @@ class ProxyPool:
                 proxy_url=row.proxy_url,
                 weight=row.weight,
                 health=row.health,
-                cooldown_until=row.cooldown_until,
-                last_used_at=row.last_used_at,
+                # SQLite round-trips timezone-aware columns as naive values.
+                # Normalize at the cache boundary so concurrent route calls
+                # never compare persisted naive timestamps with UTC clock
+                # values or process-local cooldown state.
+                cooldown_until=_as_utc(row.cooldown_until),
+                last_used_at=_as_utc(row.last_used_at),
             )
             for row in rows
         }
@@ -193,14 +202,25 @@ def _update_cached(proxy_id: int, **changes: object) -> ProxyCandidate | None:
 
 
 def _later(left: datetime | None, right: datetime | None) -> bool:
+    left = _as_utc(left)
+    right = _as_utc(right)
     if left is None:
         return False
     return right is None or left > right
 
 
+def _as_utc(value: datetime | None) -> datetime | None:
+    if value is None:
+        return None
+    if value.tzinfo is None:
+        return value.replace(tzinfo=UTC)
+    return value.astimezone(UTC)
+
+
 def build_proxy_pool_status(db: Session, settings: Settings | None = None, *, now: datetime | None = None) -> dict[str, object]:
     settings = settings or get_settings()
-    now = now or datetime.now(UTC)
+    now = _as_utc(now or datetime.now(UTC))
+    assert now is not None
     base = db.query(ProxyEndpoint).filter(ProxyEndpoint.is_deleted.is_(False))
     total_count = base.count()
     enabled_count = base.filter(ProxyEndpoint.enabled.is_(True)).count()

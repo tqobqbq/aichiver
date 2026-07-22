@@ -16,7 +16,9 @@ from webarchiver.g2_benchmarks.webkb import (
 from webarchiver.g2_benchmarks.webkb_benchmark import (
     BenchmarkConfig,
     _admitted_source_links,
+    _choose_seeds,
     _harvest_auc,
+    _visible_fragment_text,
     evaluate_frontier_fold,
     evaluate_link_fold,
     evaluate_page_fold,
@@ -60,6 +62,12 @@ def test_loader_uses_page_directory_labels_and_discards_predictions(tmp_path: Pa
     assert dataset.pages[0].html.startswith("<html>")
     assert dataset.links[0].anchor_text == "Course syllabus"
     assert dataset.links[0].neighborhood_text.startswith("<main>")
+
+
+def test_benchmark_context_uses_visible_text_not_html_attributes() -> None:
+    assert _visible_fragment_text(
+        '<main><a href="/course/syllabus" title="course syllabus">Profile</a></main>'
+    ) == "Profile"
 
 
 def test_metrics_expose_auc_calibration_and_ranking_cutoffs() -> None:
@@ -106,6 +114,17 @@ def test_all_webkb_tasks_are_reproducible_on_fixed_fold() -> None:
     assert link["sample_count"] == 2
     assert link["duplicate_target_count"] == 1
     assert "ranking" in link["metrics"]
+    assert set(link["ablations"]) == {
+        "current",
+        "anchor_only",
+        "context_only",
+        "dom_only",
+        "visible_text_only",
+    }
+    assert "same_domain" not in link["slices"]
+    assert "cross_domain" not in link["slices"]
+    assert "url_only" not in link["ablations"]
+    assert link["visible_context_nonempty_rate"] == 1.0
     assert "failure_slices" in term
     assert frontier["seed_urls"]
     assert set(frontier["policies"]) == {"random", "sweep_fifo", "sweep_admission", "score_priority"}
@@ -157,3 +176,25 @@ def test_harvest_auc_uses_requested_budget_when_frontier_exhausts() -> None:
     ]
 
     assert _harvest_auc(curve, max_budget=10) == 0.375
+
+
+def test_seed_selection_uses_graph_structure_not_url_depth() -> None:
+    root = "https://z.example/deep/path/that/looks/nonroot"
+    child = "https://a.example/"
+    leaf = "https://m.example/shallow"
+    pages = {
+        root: WebKBPage(root, "cornell", "other", "root", "root"),
+        child: WebKBPage(child, "cornell", "other", "child", "child"),
+        leaf: WebKBPage(leaf, "cornell", "other", "leaf", "leaf"),
+    }
+    adjacency = {
+        root: [
+            WebKBLink("G1", "cornell", root, child, "down", "Child", "<main>Child</main>"),
+            WebKBLink("G2", "cornell", root, leaf, "down", "Leaf", "<main>Leaf</main>"),
+        ],
+        child: [
+            WebKBLink("G3", "cornell", child, leaf, "down", "Leaf", "<main>Leaf</main>"),
+        ],
+    }
+
+    assert _choose_seeds(pages, adjacency, count=1) == [root]

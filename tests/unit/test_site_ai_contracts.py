@@ -3,8 +3,11 @@ from pydantic import ValidationError
 
 from webarchiver.site_ai.contracts import (
     ChangePlan,
+    CrawlerArtifactManifest,
+    LiveCheck,
     PlanRegistration,
     RecordSchemaContract,
+    RuntimeEnrichmentContract,
     SemanticPolicyContract,
     SiteAiPackageManifest,
     StoragePolicy,
@@ -15,8 +18,10 @@ from webarchiver.site_ai.runtime_assertions import (
     SiteAiAssertionError,
     UnknownRoute,
     assert_record_view,
+    assert_render_contains_record,
     assert_render_result,
     freeze_decision_for_failure,
+    project_record_view,
 )
 
 
@@ -55,6 +60,173 @@ def test_site_ai_manifest_declares_package_freedom() -> None:
     assert manifest.entrypoints == {"router": "router.py"}
     assert manifest.storage_policy.use_custom_tables is True
     assert manifest.storage_policy.use_global_url_table is False
+
+
+def test_live_check_requires_executable_evidence_and_record_expectations() -> None:
+    check = LiveCheck(
+        url="https://example.com/items/1",
+        page_type="item",
+        crawler="0.py",
+        source_capture_ids=[7, 7],
+        record_types=["item", "item"],
+        required_fields=["source_url", "title"],
+    )
+
+    assert check.crawler == "0.py"
+    assert check.source_capture_ids == [7]
+    assert check.record_types == ["item"]
+    assert check.min_records == 1
+    assert check.page_role == "other"
+    assert check.primary_content_fields == []
+
+
+@pytest.mark.parametrize(
+    ("field", "value"),
+    [
+        ("crawler", ""),
+        ("source_capture_ids", []),
+        ("record_types", []),
+        ("record_types", [" "]),
+        ("required_fields", []),
+        ("required_fields", [" "]),
+        ("min_records", 0),
+        ("min_records", True),
+    ],
+)
+def test_live_check_rejects_empty_author_contract_fields(field: str, value: object) -> None:
+    payload = {
+        "url": "https://example.com/items/1",
+        "page_type": "item",
+        "crawler": "0.py",
+        "source_capture_ids": [7],
+        "record_types": ["item"],
+        "required_fields": ["source_url", "title"],
+        field: value,
+    }
+
+    with pytest.raises(ValidationError):
+        LiveCheck(**payload)
+
+
+@pytest.mark.parametrize(
+    "missing",
+    ["crawler", "source_capture_ids", "record_types", "required_fields"],
+)
+def test_live_check_requires_author_contract_fields(missing: str) -> None:
+    payload = {
+        "url": "https://example.com/items/1",
+        "page_type": "item",
+        "crawler": "0.py",
+        "source_capture_ids": [7],
+        "record_types": ["item"],
+        "required_fields": ["source_url", "title"],
+    }
+    payload.pop(missing)
+
+    with pytest.raises(ValidationError):
+        LiveCheck(**payload)
+
+
+def test_live_check_requires_meaningful_data_or_declared_media_fields() -> None:
+    base = {
+        "url": "https://example.com/items/1",
+        "page_type": "item",
+        "crawler": "0.py",
+        "source_capture_ids": [7],
+        "record_types": ["item"],
+        "required_fields": ["source_url"],
+    }
+
+    with pytest.raises(ValidationError, match="content/metadata field"):
+        LiveCheck(**base)
+    with pytest.raises(ValidationError, match="must declare media_fields"):
+        LiveCheck(**base, expect_media=True)
+
+    media = LiveCheck(
+        **base,
+        expect_media=True,
+        media_fields=["media.original"],
+    )
+    assert media.media_fields == ["media.original"]
+
+
+def test_detail_live_check_requires_declared_primary_content() -> None:
+    base = {
+        "url": "https://example.com/items/1",
+        "page_type": "item-detail",
+        "page_role": "detail",
+        "crawler": "0.py",
+        "source_capture_ids": [7],
+        "record_types": ["item"],
+        "required_fields": ["source_url", "title", "body"],
+    }
+
+    with pytest.raises(ValidationError, match="must declare primary_content_fields"):
+        LiveCheck(**base)
+    with pytest.raises(ValidationError, match="required_fields or media_fields"):
+        LiveCheck(**base, primary_content_fields=["undeclared_body"])
+
+    check = LiveCheck(**base, primary_content_fields=["body"])
+    assert check.page_role == "detail"
+    assert check.primary_content_fields == ["body"]
+
+
+def test_manifest_keeps_legacy_empty_live_checks_valid() -> None:
+    crawler = CrawlerArtifactManifest(
+        script_id=1,
+        script="0.py",
+        codec="0.codec.html",
+    )
+    omitted = SiteAiPackageManifest(apex_hostname="example.com", crawlers=[crawler])
+    explicit = SiteAiPackageManifest.model_validate(
+        {
+            "apex_hostname": "example.com",
+            "crawlers": [crawler.model_dump(mode="json")],
+            "live_checks": [],
+        }
+    )
+
+    assert omitted.live_checks == []
+    assert explicit.live_checks == []
+
+
+def test_nonempty_manifest_live_checks_cover_every_crawler() -> None:
+    crawlers = [
+        CrawlerArtifactManifest(script_id=1, script="0.py", codec="0.codec.html"),
+        CrawlerArtifactManifest(script_id=2, script="1.py", codec="1.codec.html"),
+    ]
+    check = {
+        "url": "https://example.com/items/1",
+        "page_type": "item",
+        "crawler": "0.py",
+        "source_capture_ids": [7],
+        "record_types": ["item"],
+        "required_fields": ["source_url", "title"],
+        "min_records": 1,
+    }
+
+    with pytest.raises(ValidationError, match="do not cover package crawler"):
+        SiteAiPackageManifest(
+            apex_hostname="example.com",
+            crawlers=crawlers,
+            live_checks=[check],
+        )
+
+    manifest = SiteAiPackageManifest(
+        apex_hostname="example.com",
+        crawlers=crawlers,
+        live_checks=[
+            check,
+            {
+                **check,
+                "url": "https://example.com/articles/1",
+                "page_type": "article",
+                "crawler": "1.py",
+                "record_types": ["article"],
+            },
+        ],
+    )
+    assert {item.crawler for item in manifest.live_checks} == {"0.py", "1.py"}
 
 
 def test_plan_registration_accepts_entry_and_optional_interval() -> None:
@@ -129,6 +301,54 @@ def test_record_and_render_assertions_freeze_on_bad_output() -> None:
     }
 
 
+def test_record_assertion_ignores_private_runtime_fields_only() -> None:
+    contract = _contract()
+    record = {
+        "source_url": "https://example.com/a",
+        "title": "A",
+        "body": "Article body",
+        "_field_sources": {"title": "h1", "body": "article"},
+    }
+
+    assert_record_view(record, contract)
+
+    with pytest.raises(SiteAiAssertionError) as exc:
+        assert_record_view({**record, "undeclared_summary": "not in schema"}, contract)
+
+    assert exc.value.failure_kind == "record_assert_fail"
+    assert exc.value.evidence == {
+        "undeclared_fields": ["undeclared_summary"],
+        "record_type": "article",
+    }
+
+
+def test_record_projection_keeps_only_semantic_platform_and_private_fields() -> None:
+    contract = _contract()
+    projected = project_record_view(
+        {
+            "source_url": "https://example.com/a",
+            "title": "A",
+            "body": "Article body",
+            "author": "Writer",
+            "region_71": "codec reconstruction only",
+            "script.props.pageProps": {"large": "state"},
+            "artifact_refs": {"useful_payload": {"artifact_id": 7}},
+            "_field_sources": {"title": "h1"},
+        },
+        contract,
+    )
+
+    assert projected == {
+        "source_url": "https://example.com/a",
+        "title": "A",
+        "body": "Article body",
+        "author": "Writer",
+        "artifact_refs": {"useful_payload": {"artifact_id": 7}},
+        "_field_sources": {"title": "h1"},
+    }
+    assert_record_view(projected, contract)
+
+
 def test_unknown_route_carries_unrouted_status() -> None:
     decision = freeze_decision_for_failure(UnknownRoute("https://example.com/missing"))
 
@@ -151,6 +371,96 @@ def test_render_assertion_validates_stable_render_interface() -> None:
 
     assert result.record_keys == ["https://example.com/a"]
     assert result.record_type == "article"
+
+
+def test_render_assertion_accepts_safely_escaped_record_text() -> None:
+    contract = _contract()
+    contract.runtime_asserts.render_must_include = ["body"]
+    body = 'First & <second> "quoted"\nNext line'
+
+    result = assert_render_contains_record(
+        {
+            "html": (
+                "<main><article><p>First &amp; &lt;second&gt; "
+                "&quot;quoted&quot;<br>Next line</p></article></main>"
+            ),
+            "record_keys": ["https://example.com/a"],
+            "record_type": "article",
+        },
+        {
+            "source_url": "https://example.com/a",
+            "title": "A",
+            "body": body,
+        },
+        contract,
+    )
+
+    assert result.record_type == "article"
+
+
+def test_render_assertion_rejects_field_label_without_record_value() -> None:
+    contract = _contract()
+    contract.runtime_asserts.render_must_include = ["body"]
+
+    with pytest.raises(SiteAiAssertionError, match="missing required record values"):
+        assert_render_contains_record(
+            {
+                "html": "<main><p>body</p></main>",
+                "record_keys": ["https://example.com/a"],
+                "record_type": "article",
+            },
+            {
+                "source_url": "https://example.com/a",
+                "title": "A",
+                "body": "The complete article text",
+            },
+            contract,
+        )
+
+
+def test_render_assertion_requires_structured_media_url_not_numeric_leaf() -> None:
+    contract = _contract()
+    contract.record_schema.optional_fields.append("media")
+    contract.runtime_asserts.render_must_include = ["media"]
+    record = {
+        "source_url": "https://example.com/a",
+        "title": "A",
+        "body": "Article body",
+        "media": [{"page": 0, "url": "https://cdn.example.com/image.jpg"}],
+    }
+
+    result = assert_render_contains_record(
+        {
+            "html": '<main><img src="https://cdn.example.com/image.jpg"></main>',
+            "record_keys": ["https://example.com/a"],
+            "record_type": "article",
+        },
+        record,
+        contract,
+    )
+    assert result.record_type == "article"
+
+    with pytest.raises(SiteAiAssertionError, match="missing required record values"):
+        assert_render_contains_record(
+            {
+                "html": "<main><p>media page 0</p></main>",
+                "record_keys": ["https://example.com/a"],
+                "record_type": "article",
+            },
+            record,
+            contract,
+        )
+
+
+def test_runtime_enrichment_contract_normalizes_and_rejects_reserved_fields() -> None:
+    enrichment = RuntimeEnrichmentContract(
+        fields=[" body ", "media", "body"]
+    )
+    assert enrichment.fields == ["body", "media"]
+
+    for reserved in ("source_url", "form", "_private"):
+        with pytest.raises(ValidationError, match="reserved fields"):
+            RuntimeEnrichmentContract(fields=[reserved])
 
 
 def test_template_contract_meta_carries_codec_contract_fields() -> None:

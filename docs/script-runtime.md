@@ -52,6 +52,7 @@ from webarchiver.script_api import (
     lookup_url,
     network_gateway,
     plan_progress,
+    require_rate_limit,
     reserve_rate_limit,
     render_routed_url,
     store_artifact,
@@ -80,8 +81,12 @@ as passive capture: document/HTML or unknown intent costs 10, while a known
 non-document costs 1. An explicit positive integer overrides that classification.
 A cost larger than any selected window capacity is invalid and raises
 `ValueError`, because waiting cannot make such a request admissible. The helpers
-do not create URL, capture, artifact, or escalation-learning rows. The
-HTTP transport does not auto-escalate to a browser; the Playwright
+do not create URL, capture, artifact, or escalation-learning rows.
+Use `require_rate_limit(decision)` immediately after a reservation when the
+request is required: a denied decision raises the platform's deferred-plan
+signal so prior durable progress is committed and the next slice is scheduled;
+do not turn denial into an empty successful result.
+The HTTP transport does not auto-escalate to a browser; the Playwright
 transport fails if Playwright is unavailable instead of silently becoming an
 HTTP fetch. `store_artifact` is a separate explicit persistence choice.
 For rendered HTML, Playwright's `page.content()` is encoded as UTF-8 and the

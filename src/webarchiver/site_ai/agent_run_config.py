@@ -24,6 +24,14 @@ def agent_repo_root() -> str:
     return git_toplevel(configured) or configured
 
 
+def agent_reference_root() -> str | None:
+    configured = os.environ.get(
+        "WEBARCHIVER_SITE_AI_AGENT_REFERENCE_ROOT",
+        "",
+    ).strip()
+    return configured or None
+
+
 def git_toplevel(start: str) -> str | None:
     try:
         result = subprocess.run(
@@ -41,7 +49,7 @@ def git_toplevel(start: str) -> str | None:
 
 def agent_run_id(apex: object, now: datetime) -> str:
     slug = re.sub(r"[^a-z0-9]+", "-", (getattr(apex, "apex_hostname", None) or "apex").lower()).strip("-") or "apex"
-    return f"wa-siteai-{slug}-select-{now.strftime('%Y%m%dT%H%M%SZ')}-{uuid4().hex[:8]}"
+    return f"wa-siteai-{slug}-build-{now.strftime('%Y%m%dT%H%M%SZ')}-{uuid4().hex[:8]}"
 
 
 def agent_max_switches() -> int:

@@ -18,10 +18,16 @@ from webarchiver.script_runtime.helpers import can_enable_real_ddl
 ALLOWED_COLUMN_TYPES: dict[str, str] = {
     "text": "TEXT",
     "int": "BIGINT",
+    "integer": "BIGINT",
+    "bigint": "BIGINT",
     "float": "DOUBLE PRECISION",
+    "double": "DOUBLE PRECISION",
     "bool": "BOOLEAN",
+    "boolean": "BOOLEAN",
     "json": "JSONB",
+    "jsonb": "JSONB",
     "timestamp": "TIMESTAMPTZ",
+    "timestamptz": "TIMESTAMPTZ",
 }
 
 DDL_ENV_FLAG = "WEBARCHIVER_SITE_AI_APPLY_SCRIPT_DDL"
@@ -272,7 +278,11 @@ def _validate_columns(columns: Mapping[str, str] | Sequence[tuple[str, str]]) ->
             continue
         sql_type = ALLOWED_COLUMN_TYPES.get(str(logical_type).strip().lower())
         if sql_type is None:
-            raise CustomTableError(f"unsupported custom column type: {logical_type!r}")
+            allowed = ", ".join(sorted(ALLOWED_COLUMN_TYPES))
+            raise CustomTableError(
+                f"unsupported custom column type: {logical_type!r}; "
+                f"use one of: {allowed}"
+            )
         seen.add(safe_column)
         defs.append((safe_column, sql_type))
     if not defs:

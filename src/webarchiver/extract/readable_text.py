@@ -8,10 +8,10 @@ from webarchiver.scoring.text_tokens import text_tokens
 
 READABLE_TEXT_EXTRACTION_DESCRIPTOR = {
     "extractor": "webarchiver-readable-html-text-fallback",
-    "version": "2026-07-14.3",
+    "version": "2026-07-20.1",
     "input": "artifact_preview",
     "template_noise_policy": (
-        "skip_script_style_title_nav_header_footer_and_common_boilerplate_attributes_record_basic_meta_language_hash_and_simhash_readable_text"
+        "skip_script_style_noscript_template_head_title_record_basic_meta_language_hash_and_simhash_readable_text"
     ),
     "retention_policy": "diagnostic_response_only",
     "content_indexing": "disabled",
@@ -19,7 +19,7 @@ READABLE_TEXT_EXTRACTION_DESCRIPTOR = {
 }
 
 
-READABILITY_SIGNAL_VERSION = "2026-07-14.3"
+READABILITY_SIGNAL_VERSION = "2026-07-20.1"
 USEFUL_TEXT_SIGNATURE_PROFILE = "dragnet-inspired-readable-content-signature-v1"
 NEAR_DUPLICATE_SIGNATURE_PROFILE = "simhash-inspired-readable-near-duplicate-signature-v1"
 TEXT_BLOCK_DENSITY_PROFILE = "boilerpipe-inspired-readable-text-block-density-v1"
@@ -114,47 +114,23 @@ def _is_probably_readable(
 
 
 class _ReadableHtmlTextParser(HTMLParser):
-    _SKIP_TAGS = {"script", "style", "template", "noscript", "svg", "head", "title", "nav", "header", "footer"}
-    _VISIBLE_TEMPLATE_NOISE_TAGS = {"nav", "header", "footer"}
+    # This is deliberately a cheap DOM approximation.  CSS visibility and
+    # presentation metadata are outside the topic evidence contract.
+    _SKIP_TAGS = {"script", "style", "template", "noscript", "head", "title"}
     _BLOCK_TAGS = {"article", "main", "section", "div", "p", "br", "li", "tr", "h1", "h2", "h3", "h4", "h5", "h6"}
-    _ATTRIBUTE_SUPPRESSION_ROOT_TAGS = {"html", "body", "main", "article"}
-    _SKIP_ATTRIBUTE_TOKENS = {
-        "ad",
-        "ads",
-        "advert",
-        "advertisement",
-        "aside",
-        "comment",
-        "comments",
-        "complementary",
-        "newsletter",
-        "promo",
-        "promoted",
-        "related",
-        "share",
-        "sharing",
-        "sidebar",
-        "sponsor",
-        "sponsored",
-    }
 
-    def __init__(self) -> None:
+    def __init__(self, *, extra_skip_tags: set[str] | None = None) -> None:
         super().__init__(convert_charrefs=True)
+        self._skip_tags = self._SKIP_TAGS | set(extra_skip_tags or ())
         self._skip_stack: list[str] = []
         self._parts: list[str] = []
 
     def handle_starttag(self, tag: str, attrs) -> None:
         tag_name = tag.lower()
-        if tag_name in self._SKIP_TAGS:
+        if tag_name in self._skip_tags:
             self._skip_stack.append(tag_name)
             return
         if self._skip_stack:
-            return
-        if tag_name not in self._ATTRIBUTE_SUPPRESSION_ROOT_TAGS and _has_template_noise_attributes(
-            attrs,
-            self._SKIP_ATTRIBUTE_TOKENS,
-        ):
-            self._skip_stack.append(tag_name)
             return
         if tag_name in self._BLOCK_TAGS:
             self._parts.append(" ")
@@ -185,7 +161,10 @@ class _ReadabilitySignalParser(HTMLParser):
 
     def __init__(self) -> None:
         super().__init__(convert_charrefs=True)
-        self._text_parser = _ReadableHtmlTextParser()
+        self._text_parser = _ReadableHtmlTextParser(
+            extra_skip_tags={"nav", "header", "footer", "aside"},
+        )
+        self._skip_tags = self._text_parser._skip_tags
         self._skip_stack: list[str] = []
         self._block_stack: list[dict[str, object]] = []
         self._content_blocks: list[str] = []
@@ -207,17 +186,11 @@ class _ReadabilitySignalParser(HTMLParser):
             self._record_meta(attrs)
         if tag_name == "title":
             self._in_title = True
-        if not self._skip_stack and (
-            tag_name in _ReadableHtmlTextParser._VISIBLE_TEMPLATE_NOISE_TAGS
-            or (
-                tag_name not in _ReadableHtmlTextParser._ATTRIBUTE_SUPPRESSION_ROOT_TAGS
-                and _has_template_noise_attributes(attrs, _ReadableHtmlTextParser._SKIP_ATTRIBUTE_TOKENS)
-            )
-        ):
+        if not self._skip_stack and tag_name in {"nav", "header", "footer", "aside"}:
             self._skip_stack.append(tag_name)
             self._template_noise_stack.append({"tag": tag_name, "parts": []})
             return
-        if tag_name in _ReadableHtmlTextParser._SKIP_TAGS:
+        if tag_name in self._skip_tags:
             self._skip_stack.append(tag_name)
             return
         if self._skip_stack:
@@ -484,22 +457,6 @@ def _utf8_bytes(text: str) -> bytes:
         # Isolated high surrogates are not surrogateescape bytes.  They remain
         # malformed input, but diagnostic hashing must still fail closed.
         return text.encode("utf-8", errors="replace")
-
-
-def _has_template_noise_attributes(attrs, skip_tokens: set[str]) -> bool:
-    values = []
-    for name, value in attrs:
-        if name is None or value is None:
-            continue
-        attr_name = str(name).lower()
-        if attr_name not in {"class", "id", "role", "aria-label"}:
-            continue
-        values.append(str(value))
-    if not values:
-        return False
-    normalized = " ".join(values).lower().replace("_", "-")
-    tokens = [part for part in normalized.replace("-", " ").split() if part]
-    return any(token in skip_tokens for token in tokens)
 
 
 def _normalize_language_tag(value: str) -> str | None:

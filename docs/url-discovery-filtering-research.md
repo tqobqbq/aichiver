@@ -4,6 +4,12 @@
 
 > **2026-07 取代注**：本报告是 g2 fast-feedback 定稿方案的思想前身；核心建议（入库前过滤、双目标规则分、hashed FTRL、每页一条加权训练样本、0-100 钳制、不建边表）均已落地。与 `docs/g2-fast-feedback-frontier-plan.md` 冲突处**以后者为准**，主要包括：`topic_frontier_states`/`frontier_attempts` 两表已删除（现由 `get_urls` 单表承载 frontier 事实，模型持久化为单个 WAFT 文件而非 `topic_scorer_versions.weights_json`）；robots/politeness 准入门已删除；每页 top-K 桶准入被概率带准入取代；结构化 Thompson 探索与 propensity/off-policy 评估未建、被概率准入取代。**2026-07-11 追加**：scorer 版本机制整体删除（`topic_scorer_versions` 表 + `topic_scorer_training.py` 训练/激活链路 + `/api/topic-review/scorer-versions*` 路由），规则权重/阈值回归代码常量；`urls` 单表进一步拆为 `get_urls`/`post_urls` 并去除 `state` 状态机（`docs/2026-07-10-get-post-split-and-sweep-frontier-design.md`）。下文相关表述按写作原样保留。
 
+> **2026-07-20 追加取代注**：文中的 URL lexical、path signature、
+> domain/path prior、apex/host arm 和 URL-derived hard/soft relevance 建议
+> 不再属于主题学习契约。现行相关性及 term mining 均只使用可见 DOM/文本
+> 与页面正文，详见 `docs/2026-07-20-visible-dom-topic-learning-design.md`；
+> 下文相关内容仅用于追溯早期方案。
+
 ## 目的
 
 本文记录外部成熟爬虫、搜索产品和 focused crawling 研究中，如何从一个网页发现的大量 URL 中过滤无用 URL，并优先筛选主题相关或有助于发现更多主题相关页面的 URL。结论面向 WebArchiver 当时架构：避免保存全量 URL 边，优先在发现阶段过滤和评分，只把值得进入 frontier 的候选 URL 落库（写作时为 `topic_frontier_states`，现为 `urls` 单表）。

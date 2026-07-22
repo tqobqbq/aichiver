@@ -10,6 +10,7 @@ from webarchiver.db.models import ApexDomain, CrawlPlan, SiteAiPackage
 from webarchiver.site_ai.agent_run_config import (
     agent_max_draft_bytes,
     agent_max_switches,
+    agent_reference_root,
     agent_repo_root,
     agent_review_package_root,
     agent_run_id,
@@ -62,6 +63,7 @@ def generate_for_apex(
             run_root=agent_run_root(),
             run_id=agent_run_id(apex, now_fn()),
             repo_root=agent_repo_root(),
+            agent_reference_root=agent_reference_root(),
             max_switches=agent_max_switches(),
             max_draft_bytes=agent_max_draft_bytes(),
         )
@@ -189,6 +191,7 @@ def rewrite_frozen_package(
         run_id=agent_run_id(apex, now_fn()),
         context={"rewrite_context": rewrite_context},
         repo_root=agent_repo_root(),
+        agent_reference_root=agent_reference_root(),
         max_switches=agent_max_switches(),
         max_draft_bytes=agent_max_draft_bytes(),
     )
@@ -300,6 +303,11 @@ def _materialize_generation_result(
         crawler_supersedes=crawler_supersedes(authored),
         plans_module_path=str(authored["plans_module"]) if authored.get("plans_module") else None,
         plans=authored.get("plans") if isinstance(authored.get("plans"), dict) else None,
+        live_checks=(
+            authored.get("live_checks")
+            if isinstance(authored.get("live_checks"), list)
+            else None
+        ),
     )
     return script_id, folder
 

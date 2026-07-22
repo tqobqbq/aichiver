@@ -194,6 +194,7 @@ _CONTRACT_KEYS = (
     "record_identity",
     "semantic_policy",
     "record_asserts",
+    "runtime_enrichment",
     "runtime_asserts",
     "failure_policy",
     "derives",

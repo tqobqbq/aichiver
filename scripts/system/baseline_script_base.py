@@ -22,13 +22,16 @@ from webarchiver.extract.readable_text import (
     readability_signal,
 )
 from webarchiver.parsing.html import parse_html
+from webarchiver.parsing.links import extract_links
 from webarchiver.replay.render_context import RenderContext, render_context_message
 from webarchiver.replay.render_interpretation import build_render_context
+from webarchiver.scoring.link_features import compute_features
+from webarchiver.scoring.topic_link_scorer import score_topic_link
 from webarchiver.scoring.topic_page_scorer import score_topic_page
 from webarchiver.script_runtime.binding import RecordedCapture
 from webarchiver.script_runtime.context import ScriptContext
 from webarchiver.settings import get_settings
-from webarchiver.scoring.topic_profile import TopicProfile, load_topic_profile
+from webarchiver.scoring.topic_profile import TopicProfile, load_topic_profile, with_approved_terms
 
 
 def is_html_capture(capture_result: object) -> bool:
@@ -296,6 +299,9 @@ class CapturePipeline:
         *,
         page_topic_score: int = 0,
     ) -> list[dict[str, object]]:
+        runtime = _current_runtime_or_none(ctx.script_id)
+        if runtime is not None and not bool(getattr(runtime, "discovery_enabled", True)):
+            return []
         discovered = self._record_discovered_urls(
             ctx,
             source_url=capture_result.final_url or url,
@@ -311,13 +317,33 @@ class CapturePipeline:
         )
         return discovered
 
-    def capture_url(self, script_id: int, url: str, **kwargs) -> object:
+    def capture_url(
+        self,
+        script_id: int,
+        url: str,
+        *,
+        discover: bool | None = None,
+        **kwargs,
+    ) -> object:
         _ = kwargs
-        return self.standard_capture(url, script_id=script_id)
+        return self.standard_capture(
+            url,
+            script_id=script_id,
+            discover=discover,
+        )
 
-    def standard_capture(self, url: str, *, script_id: int, request_spec=None) -> RecordedCapture:
+    def standard_capture(
+        self,
+        url: str,
+        *,
+        script_id: int,
+        request_spec=None,
+        discover: bool | None = None,
+    ) -> RecordedCapture:
         """Fetch, store, and discover in one call — the common capture flow.
 
+        ``discover=False`` keeps the same fetch/store behavior while skipping
+        both HTML/network candidate ingestion and fast-feedback publication.
         Records the capture on the runtime and returns it, so a caller (e.g. a
         listing-page script) can read the extracted record. Nested captures
         (script routed from script) open a savepoint so a child failure cannot
@@ -327,6 +353,9 @@ class CapturePipeline:
         capture_kind = str(getattr(request_spec, "method", "get")).lower()
         self._last_codec_assert = None
         runtime = _current_runtime_or_none(script_id)
+        discovery_enabled = bool(getattr(runtime, "discovery_enabled", True)) and (
+            True if discover is None else bool(discover)
+        )
         owns_session = runtime is None
         db = SessionLocal() if owns_session else runtime.db
         nested = runtime is not None and (runtime.transaction_depth > 0 or runtime.defer_commit)
@@ -344,14 +373,22 @@ class CapturePipeline:
             is_html = is_html_capture(capture_result)
             page_topic_score = None
             page_quality = None
+            relevant_child_count = 0
             if is_html:
                 source_html = capture_result.html or capture_result.text_content or ""
-                page_topic_score = score_topic_page(source_html, self._load_topic_profile_or_none(db))
+                topic_profile = self._load_topic_profile_or_none(db)
+                page_topic_score = score_topic_page(source_html, topic_profile)
+                relevant_child_count = _visible_relevant_child_count(
+                    capture_result.final_url or url,
+                    source_html,
+                    topic_profile,
+                    page_topic_score,
+                )
                 readability = readability_signal(source_html)
                 page_quality = page_quality_evidence(readability)
             discovered = (
                 self.discover_urls(ctx, url, capture_result, page_topic_score=page_topic_score or 0)
-                if is_html
+                if is_html and discovery_enabled
                 else []
             )
             capture_succeeded = _capture_succeeded(capture_result)
@@ -398,7 +435,7 @@ class CapturePipeline:
             if page_quality is not None:
                 result["page_quality"] = page_quality
             if is_html:
-                result["relevant_child_count"] = _relevant_child_count(discovered)
+                result["relevant_child_count"] = relevant_child_count
             escalation = capture_result.metadata.get("escalation") if isinstance(capture_result.metadata, dict) else None
             if escalation:
                 result["escalation"] = escalation
@@ -601,25 +638,13 @@ class CapturePipeline:
         except Exception:
             return profile
 
-        approved_terms = list(profile.approved_terms)
-        seen_terms = {term.strip().casefold() for term in approved_terms if term.strip()}
-        for candidate in candidates:
-            if getattr(candidate, "status", None) != TopicTermStatus.APPROVED:
-                continue
-            term = str(getattr(candidate, "term", "") or "").strip()
-            term_key = term.casefold()
-            if term and term_key not in seen_terms:
-                approved_terms.append(term)
-                seen_terms.add(term_key)
-        if tuple(approved_terms) == profile.approved_terms:
-            return profile
-        return TopicProfile(
-            canonical_name=profile.canonical_name,
-            aliases=profile.aliases,
-            transliterations=profile.transliterations,
-            negative_terms=profile.negative_terms,
-            seed_urls=profile.seed_urls,
-            approved_terms=tuple(approved_terms),
+        return with_approved_terms(
+            profile,
+            (
+                str(getattr(candidate, "term", "") or "")
+                for candidate in candidates
+                if getattr(candidate, "status", None) == TopicTermStatus.APPROVED
+            ),
         )
 
     def _source_page_topic_score(self, db, source_url: str) -> int:
@@ -816,21 +841,35 @@ def _capture_succeeded(capture_result: CaptureResult) -> bool:
 _HUB_RELEVANT_CHILD_TOPIC_SCORE = 40
 
 
-def _relevant_child_count(discovered: list[dict[str, object]]) -> int:
-    """Admitted children whose rule-only topic score clears the weak band.
+def _visible_relevant_child_count(
+    source_url: str,
+    html: str,
+    topic_profile: TopicProfile | None,
+    source_page_score: int,
+) -> int:
+    """Count visible link evidence without consulting admission or URL gates.
 
-    Feeds the frontier's expander credit (graft C): a hub page that itself
-    reads off-topic still earns bounded reward when it surfaced relevant
-    links. Uses the discovered dict's `topic_score` (= candidate rule
-    relevance_score, never ml_score) so the model cannot inflate its own
-    reward through this channel.
+    The count is bounded reward evidence for an off-topic hub page. It is
+    intentionally computed from every ``a[href]`` DOM node before canonical
+    deduplication, safety filtering, domain gating, and probabilistic
+    admission. Target addresses are used only to parse the link identity;
+    ``score_topic_link`` receives no URL field.
     """
-    count = 0
-    for item in discovered:
-        score = item.get("topic_score")
-        if isinstance(score, int) and not isinstance(score, bool) and score >= _HUB_RELEVANT_CHILD_TOPIC_SCORE:
-            count += 1
-    return count
+    if topic_profile is None or not html:
+        return 0
+    return sum(
+        score_topic_link(
+            topic_profile,
+            compute_features(
+                anchor_text=link.anchor_text,
+                surrounding_text=link.surrounding_text,
+                dom=link.dom,
+                source_page_score=source_page_score,
+            ),
+        ).hit_score
+        >= _HUB_RELEVANT_CHILD_TOPIC_SCORE
+        for link in extract_links(source_url, html)
+    )
 
 
 BaselineCrawlerScript = CapturePipeline

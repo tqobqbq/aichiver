@@ -18,7 +18,7 @@ from webarchiver.application.script_execution_types import (
     TrialCapturedResult,
     TrialExecutionError,
 )
-from webarchiver.db.enums import ScriptStatus
+from webarchiver.db.enums import CaptureStatus, ScriptStatus
 from webarchiver.db.models import (
     ApexDomain,
     Artifact,
@@ -27,6 +27,7 @@ from webarchiver.db.models import (
     CrawlPlan,
     FullDomain,
     GetCapture,
+    PostCapture,
     SiteAiPackage,
     SiteAiRecordView,
     SiteAiTrialRun,
@@ -52,7 +53,10 @@ from webarchiver.site_ai.production_review import run_due_production_review
 from webarchiver.site_ai.runtime_assertions import SiteAiAssertionError
 from webarchiver.site_ai.codec_loader import load_template_contract
 from webarchiver.site_ai.errors import SitePackageError
-from webarchiver.site_ai.execution import store_site_ai_result
+from webarchiver.site_ai.execution import (
+    _trusted_capture_crawl_time,
+    store_site_ai_result,
+)
 from webarchiver.site_ai.package_materialization import materialize_site_package
 from webarchiver.site_ai.template_tree.codec import to_codec_html
 from webarchiver.site_ai.template_tree.model import Hole, Template
@@ -1888,6 +1892,7 @@ def test_unknown_route_fails_platform_route_assert(db, tmp_path) -> None:
         service.execute_url(db, "https://example.com/other")
 
     assert exc.value.error_kind == "unknown_route"
+    assert exc.value.evidence["status"] == "unrouted"
 
 
 def test_trial_uses_routed_numbered_script_for_render_assert(db, tmp_path) -> None:
@@ -2014,6 +2019,239 @@ def test_platform_record_view_uses_capture_codec_extraction_over_script_payload(
     assert row.record_json["title"] == "Title"
     assert row.record_json["body"] == f"Body text for {url}"
     assert row.record_json["artifact_refs"]["useful_payload"]["artifact_id"] == artifact.id
+    assert result.result["record_view"]["title"] == "Title"
+    assert result.result["record_view"]["body"] == f"Body text for {url}"
+
+
+def test_platform_overwrites_script_crawl_time_from_capture_finished_at(
+    db,
+    tmp_path,
+) -> None:
+    package, script, _router_path, crawler_path = _create_site_ai_package(
+        db,
+        tmp_path,
+    )
+    url = "https://example.com/trusted-crawl-time"
+    html = _matching_codec_html(url)
+    apex = db.query(ApexDomain).filter(ApexDomain.id == package.apex_domain_id).one()
+    artifact = _add_html_capture_for_apex(
+        db,
+        apex,
+        html,
+        url=url,
+        content_hash="trusted-crawl-time",
+    )
+    capture = db.query(GetCapture).filter(GetCapture.artifact_id == artifact.id).one()
+    capture.finished_at = datetime(2026, 7, 21, 12, 34, 56, 789000)
+    result = ScriptExecutionResult(
+        script_path=str(crawler_path),
+        capture_id=capture.id,
+        capture_kind="get",
+        script_id=script.id,
+        result={
+            "artifact_id": artifact.id,
+            "record_view": {
+                "source_url": url,
+                "title": "Script Title",
+                "body": "script body",
+                "crawl_time": "1900-01-01T00:00:00Z",
+            },
+            "_site_ai_assert_html": html,
+        },
+    )
+
+    records = store_site_ai_result(
+        db,
+        url=url,
+        package=package,
+        contract=load_template_contract(
+            Path(package.package_path),
+            script_path=crawler_path,
+        ),
+        result=result,
+        stage=STAGING_STAGE,
+        staging_run_id=package.staging_run_id or "",
+        route_name="0",
+        script_id=script.id,
+        script_path=str(crawler_path),
+        artifact_storage_factory=_artifact_storage_factory(
+            {artifact.storage_path: html.encode("utf-8")}
+        ),
+    )
+
+    expected = "2026-07-21T12:34:56.789000+00:00"
+    row = db.query(SiteAiRecordView).filter(SiteAiRecordView.source_url == url).one()
+    assert records[0]["crawl_time"] == expected
+    assert row.record_json["crawl_time"] == expected
+    assert result.result["record_view"]["crawl_time"] == expected
+
+
+def test_platform_rejects_record_when_capture_finished_at_is_missing(
+    db,
+    tmp_path,
+) -> None:
+    package, script, _router_path, crawler_path = _create_site_ai_package(
+        db,
+        tmp_path,
+    )
+    url = "https://example.com/missing-crawl-time"
+    html = _matching_codec_html(url)
+    apex = db.query(ApexDomain).filter(ApexDomain.id == package.apex_domain_id).one()
+    artifact = _add_html_capture_for_apex(
+        db,
+        apex,
+        html,
+        url=url,
+        content_hash="missing-crawl-time",
+    )
+    capture = db.query(GetCapture).filter(GetCapture.artifact_id == artifact.id).one()
+    capture.finished_at = None
+    result = ScriptExecutionResult(
+        script_path=str(crawler_path),
+        capture_id=capture.id,
+        capture_kind="get",
+        script_id=script.id,
+        result={
+            "artifact_id": artifact.id,
+            "record_view": {
+                "source_url": url,
+                "title": "Script Title",
+                "body": "script body",
+            },
+            "_site_ai_assert_html": html,
+        },
+    )
+
+    with pytest.raises(SiteAiAssertionError) as exc:
+        store_site_ai_result(
+            db,
+            url=url,
+            package=package,
+            contract=load_template_contract(
+                Path(package.package_path),
+                script_path=crawler_path,
+            ),
+            result=result,
+            stage=STAGING_STAGE,
+            staging_run_id=package.staging_run_id or "",
+            route_name="0",
+            script_id=script.id,
+            script_path=str(crawler_path),
+            artifact_storage_factory=_artifact_storage_factory(
+                {artifact.storage_path: html.encode("utf-8")}
+            ),
+        )
+
+    assert exc.value.failure_kind == "record_assert_fail"
+    assert exc.value.evidence["status"] == "record_capture_finished_at_missing"
+    assert (
+        db.query(SiteAiRecordView)
+        .filter(SiteAiRecordView.source_url == url)
+        .count()
+        == 0
+    )
+
+
+@pytest.mark.parametrize(
+    ("field", "value", "expected_status"),
+    [
+        ("status", CaptureStatus.FAILED, "record_capture_unsuccessful"),
+        ("http_status", 500, "record_capture_unsuccessful"),
+        ("artifact_id", None, "record_capture_unsuccessful"),
+        ("is_deleted", True, "record_capture_missing"),
+    ],
+)
+def test_trusted_crawl_time_rejects_unsuccessful_get_capture(
+    db,
+    tmp_path,
+    field: str,
+    value: object,
+    expected_status: str,
+) -> None:
+    package, script, _router_path, crawler_path = _create_site_ai_package(
+        db,
+        tmp_path,
+    )
+    url = "https://example.com/untrusted-get-capture"
+    html = _matching_codec_html(url)
+    apex = db.query(ApexDomain).filter(ApexDomain.id == package.apex_domain_id).one()
+    artifact = _add_html_capture_for_apex(
+        db,
+        apex,
+        html,
+        url=url,
+        content_hash=f"untrusted-get-{field}",
+    )
+    capture = db.query(GetCapture).filter(GetCapture.artifact_id == artifact.id).one()
+    setattr(capture, field, value)
+    db.flush()
+
+    with pytest.raises(SiteAiAssertionError) as exc:
+        _trusted_capture_crawl_time(
+            db,
+            result=ScriptExecutionResult(
+                script_path=str(crawler_path),
+                capture_id=capture.id,
+                capture_kind="get",
+                script_id=script.id,
+                result={},
+            ),
+            url=url,
+            package_id=package.id,
+        )
+
+    assert exc.value.failure_kind == "record_assert_fail"
+    assert exc.value.evidence["status"] == expected_status
+
+
+def test_trusted_crawl_time_uses_successful_post_response_artifact(
+    db,
+    tmp_path,
+) -> None:
+    package, script, _router_path, crawler_path = _create_site_ai_package(
+        db,
+        tmp_path,
+    )
+    artifact = _add_artifact(db, "{}", content_hash="trusted-post-response")
+    captured_at = datetime(2026, 7, 21, 13, 14, 15, tzinfo=UTC)
+    capture = PostCapture(
+        url_id=1,
+        script_id=script.id,
+        request_body_id=1,
+        response_artifact_id=artifact.id,
+        status=CaptureStatus.COMPLETED,
+        http_status=204,
+        started_at=captured_at,
+        finished_at=captured_at,
+    )
+    db.add(capture)
+    db.flush()
+    result = ScriptExecutionResult(
+        script_path=str(crawler_path),
+        capture_id=capture.id,
+        capture_kind="post",
+        script_id=script.id,
+        result={},
+    )
+
+    assert _trusted_capture_crawl_time(
+        db,
+        result=result,
+        url="https://example.com/trusted-post-capture",
+        package_id=package.id,
+    ) == "2026-07-21T13:14:15+00:00"
+
+    capture.response_artifact_id = None
+    db.flush()
+    with pytest.raises(SiteAiAssertionError) as exc:
+        _trusted_capture_crawl_time(
+            db,
+            result=result,
+            url="https://example.com/trusted-post-capture",
+            package_id=package.id,
+        )
+    assert exc.value.evidence["status"] == "record_capture_unsuccessful"
+    assert exc.value.evidence["artifact_field"] == "response_artifact_id"
 
 
 def test_platform_rejects_script_multiple_record_rows_for_single_codec_record(db, tmp_path) -> None:
@@ -2210,13 +2448,17 @@ def _add_html_capture_for_apex(
     )
     db.add(url_row)
     db.flush()
+    captured_at = datetime.now(UTC)
     db.add(
         GetCapture(
             url_id=url_row.id,
             script_id=0,
             artifact_id=artifact.id,
+            status=CaptureStatus.COMPLETED,
             http_status=200,
             final_url=url,
+            started_at=captured_at,
+            finished_at=captured_at,
         )
     )
     db.flush()

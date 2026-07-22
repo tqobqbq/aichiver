@@ -69,12 +69,12 @@ def _samples() -> dict[int, dict[str, object]]:
     return {
         11: {
             "capture_id": 11,
-            "url": "https://example.com/a",
+            "url": "https://example.com/items/11",
             "html": "<main><h1>Alpha</h1><span>alpha</span></main>",
         },
         12: {
             "capture_id": 12,
-            "url": "https://example.com/b",
+            "url": "https://example.com/items/12?view=full#record",
             "html": "<main><h1>Beta</h1><span>beta</span></main>",
         },
     }
@@ -211,6 +211,48 @@ def test_compact_induction_requires_written_codec_reference(
             SimpleNamespace(storage=object()),
             {"capture_ids": [11, 12], "detail": "compact"},
         )
+
+
+def test_induce_page_codec_rejects_capture_ids_from_mixed_structure_groups(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    pages = {
+        21: {
+            "capture_id": 21,
+            "url": "https://example.com/tags/topic/novels",
+            "html": "<main><h1>Novels</h1></main>",
+        },
+        22: {
+            "capture_id": 22,
+            "url": "https://example.com/tags/topic/manga",
+            "html": "<main><h1>Manga</h1></main>",
+        },
+    }
+    _install_samples(monkeypatch, pages)
+    monkeypatch.setattr(
+        tool_codec,
+        "induce_page_codec",
+        lambda _samples: pytest.fail("mixed groups must be rejected before induction"),
+    )
+
+    result = tool_codec._induce_page_codec(
+        SimpleNamespace(storage=object()),
+        {"capture_ids": [21, 22], "detail": "full"},
+    )
+
+    assert result["status"] == "error"
+    assert result["error"] == "mixed_structure_groups"
+    assert result["capture_ids_requested"] == [21, 22]
+    assert result["capture_ids_used"] == [21, 22]
+    assert [group["capture_ids"] for group in result["induction_groups"]] == [
+        [22],
+        [21],
+    ]
+    assert all(group["group_id"] for group in result["induction_groups"])
+    assert "at least two different capture IDs" in result["next_action"]
+    encoded = json.dumps(result)
+    assert "Novels" not in encoded and "Manga" not in encoded
+    assert "html" not in encoded
 
 
 def test_induce_page_codec_atomically_writes_draft_relative_output_without_inlining(
@@ -491,6 +533,17 @@ def test_induce_page_codec_output_requires_safe_active_write_draft(tmp_path) -> 
     finally:
         os.close(root_fd)
 
+    build_root_fd, build_path, _build_relative, _build_overwrite = (
+        tool_codec._induction_output(
+            SimpleNamespace(phase="build", package_path=str(tmp_path)),
+            {"output_path": "nested/1.codec.html"},
+        )
+    )
+    try:
+        assert build_path == Path("nested/1.codec.html")
+    finally:
+        os.close(build_root_fd)
+
 
 def test_atomic_codec_write_rejects_parent_replaced_by_symlink(tmp_path) -> None:
     draft = tmp_path / "draft"
@@ -541,6 +594,7 @@ def test_validate_codec_reads_draft_path_and_returns_compact_batch(
         "stored_addresses": True,
         "governance": True,
         "compile": True,
+        "shared_markup": True,
     }
     assert result["codec_source"] == "path"
     assert result["codec_path"] == "0.codec.html"
@@ -554,6 +608,29 @@ def test_validate_codec_reads_draft_path_and_returns_compact_batch(
     assert all(page["field_key_count"] == 2 for page in result["pages"])
     assert result["quality"]["round_trip_rate"] == 1.0
     assert result["quality"]["field_keys"] == ["slug", "title"]
+    assert result["live_contract"] == {
+        "record_types": ["type-0"],
+        "fields": ["source_url", "slug", "title"],
+        "field_count": 3,
+        "offset": 0,
+        "returned": 3,
+        "omitted": 0,
+        "next_offset": None,
+        "field_namespace": "flat_record_schema",
+        "extraction_paths_are_not_declaration_fields": True,
+    }
+    assert result["shared_markup"] == {
+        "candidate_count": 0,
+        "must_lift_count": 0,
+        "must_lift_fields": [],
+        "must_lift_fields_omitted": 0,
+        "targets": [],
+        "targets_omitted": 0,
+        "instruction": (
+            "lift shared DOM tags/literals into codec structure; "
+            "a whole-page rich var is not semantic coverage"
+        ),
+    }
 
     full = tool_codec._validate_codec(
         context,
@@ -564,6 +641,223 @@ def test_validate_codec_reads_draft_path_and_returns_compact_batch(
         },
     )
     assert all(page["field_keys"] == ["slug", "title"] for page in full["pages"])
+    assert full["live_contract"]["fields"] == ["slug", "source_url", "title"]
+    assert full["live_contract"]["returned"] == 3
+    assert full["live_contract"]["omitted"] == 0
+
+
+def test_canonicalize_codec_atomically_rewrites_existing_draft_codec(
+    tmp_path,
+) -> None:
+    path = tmp_path / "0.codec.html"
+    canonical = _codec()
+    noncanonical = canonical.replace(
+        '"codec_version": 1',
+        '"codec_version":1',
+        1,
+    )
+    assert noncanonical != canonical
+    path.write_text(noncanonical, encoding="utf-8")
+    context = SimpleNamespace(
+        phase="build",
+        package_path=str(tmp_path),
+        apex_hostname="example.com",
+    )
+
+    result = tool_codec._canonicalize_codec(
+        context,
+        {"codec_path": "0.codec.html"},
+    )
+    again = tool_codec._canonicalize_codec(
+        context,
+        {"codec_path": "0.codec.html"},
+    )
+
+    assert result["status"] == "ok"
+    assert result["changed"] is True
+    assert result["before_sha256"] != result["after_sha256"]
+    assert result["text_fixed_point"] is True
+    assert result["next_tool"] == "validate_codec"
+    assert path.read_text(encoding="utf-8") == canonical
+    assert again["changed"] is False
+    assert again["before_sha256"] == again["after_sha256"]
+
+
+def test_canonicalize_codec_is_confined_to_active_write_draft(tmp_path) -> None:
+    context = SimpleNamespace(
+        phase="build",
+        package_path=str(tmp_path),
+        apex_hostname="example.com",
+    )
+
+    with pytest.raises(ValueError, match="must not contain"):
+        tool_codec._canonicalize_codec(
+            context,
+            {"codec_path": "../escape.codec.html"},
+        )
+    with pytest.raises(FileNotFoundError):
+        tool_codec._canonicalize_codec(
+            context,
+            {"codec_path": "missing.codec.html"},
+        )
+
+
+def test_edit_codec_contract_applies_semantic_contract_and_field_actions(
+    tmp_path,
+) -> None:
+    path = tmp_path / "0.codec.html"
+    path.write_text(_codec(), encoding="utf-8")
+    context = SimpleNamespace(
+        phase="build",
+        package_path=str(tmp_path),
+        apex_hostname="example.com",
+    )
+
+    result = tool_codec._edit_codec_contract(
+        context,
+        {
+            "codec_path": "0.codec.html",
+            "page_type": "article-detail",
+            "field_actions": [
+                {"action": "rename", "field": "title", "new_field": "headline"},
+                {"action": "opaque", "field": "slug"},
+            ],
+            "contract": {
+                "record_schema": {
+                    "record_type": "article",
+                    "required_fields": ["source_url", "headline"],
+                    "optional_fields": [],
+                    "key_fields": ["source_url"],
+                },
+                "semantic_policy": {
+                    "useful_data": ["headline"],
+                    "noise_even_if_variable": ["slug"],
+                },
+                "runtime_asserts": {"body_not_empty": False},
+            },
+        },
+    )
+    edited = tool_codec.from_codec_html(path.read_text(encoding="utf-8"))
+    holes = {hole.field: hole for hole in edited.walk_holes()}
+
+    assert result["status"] == "ok"
+    assert result["changed"] is True
+    assert result["page_type"] == "article-detail"
+    assert result["next_tool"] == "validate_codec"
+    assert edited.page_type == "article-detail"
+    assert edited.meta["record_schema"]["required_fields"] == [
+        "source_url",
+        "headline",
+    ]
+    assert "headline" in holes
+    assert holes["slug"].opaque is True
+
+
+def test_edit_codec_contract_verifies_equal_relations_before_deriving(
+    tmp_path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    path = tmp_path / "0.codec.html"
+    path.write_text(
+        to_codec_html(
+            Template(
+                parts=[
+                    "<main><b>",
+                    Hole(field="first"),
+                    "</b><i>",
+                    Hole(field="second"),
+                    "</i></main>",
+                ]
+            )
+        ),
+        encoding="utf-8",
+    )
+    _install_samples(
+        monkeypatch,
+        {
+            11: {
+                "capture_id": 11,
+                "url": "https://example.com/11",
+                "html": "<main><b>A</b><i>A</i></main>",
+            },
+            12: {
+                "capture_id": 12,
+                "url": "https://example.com/12",
+                "html": "<main><b>B</b><i>B</i></main>",
+            },
+        },
+    )
+    context = SimpleNamespace(
+        phase="build",
+        package_path=str(tmp_path),
+        apex_hostname="example.com",
+        storage=object(),
+    )
+
+    result = tool_codec._edit_codec_contract(
+        context,
+        {
+            "codec_path": "0.codec.html",
+            "capture_ids": [11, 12],
+            "equal_relations": [
+                {"source_field": "first", "target_field": "second"}
+            ],
+        },
+    )
+    edited = tool_codec.from_codec_html(path.read_text(encoding="utf-8"))
+    target = next(hole for hole in edited.walk_holes() if hole.field == "second")
+
+    assert result["status"] == "ok"
+    assert target.derive == ["identity", {"field": "first"}]
+    assert result["applied"] == [
+        {
+            "action": "derive_identity",
+            "path": "second",
+            "field": "second",
+            "source_field": "first",
+            "verified_capture_ids": [11, 12],
+        }
+    ]
+
+
+def test_validate_codec_rejects_unexplained_round_trip_residual(
+    tmp_path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    item = Template(parts=['<li class="known">', Hole(field="value"), "</li>"])
+    codec = to_codec_html(
+        Template(
+            parts=[
+                "<main><ul>",
+                Hole(field="items", kind="iter", item=item, count=(0, 0, 2)),
+                "</ul></main>",
+            ]
+        )
+    )
+    (tmp_path / "0.codec.html").write_text(codec, encoding="utf-8")
+    _install_samples(
+        monkeypatch,
+        {
+            11: {
+                "capture_id": 11,
+                "url": "https://example.com/11",
+                "html": '<main><ul><li class="new">X</li></ul></main>',
+            }
+        },
+    )
+    result = tool_codec._validate_codec(
+        SimpleNamespace(
+            package_path=str(tmp_path),
+            apex_hostname="example.com",
+            storage=object(),
+        ),
+        {"codec_path": "0.codec.html", "capture_ids": [11]},
+    )
+
+    assert result["status"] == "validation_failed"
+    assert result["reason"] == "unexplained_residual_must_be_declared"
+    assert result["pages"][0]["passed"] is False
+    assert result["pages"][0]["failure_reason"] == "unexplained_residual"
 
 
 def test_validate_codec_returns_bounded_round_trip_difference_in_both_details(
@@ -635,14 +929,102 @@ def test_validate_compact_has_exact_page_rows_and_byte_bound(
     assert len(result["pages"]) == 30
     assert all("field_keys" not in page for page in result["pages"])
     assert all(page["field_key_count"] == field_count for page in result["pages"])
-    assert result["quality"]["field_keys"] == [
+    all_fields = [
         f"field_{index}"
         for index in sorted(range(field_count), key=lambda i: f"field_{i}")
     ]
+    assert result["quality"]["field_key_count"] == field_count
+    assert result["quality"]["field_keys"] == all_fields[:16]
+    assert result["quality"]["field_keys_omitted"] == field_count - 16
     payload = json.dumps(
         result, ensure_ascii=False, sort_keys=True, separators=(",", ":")
     ).encode("utf-8")
-    assert len(payload) <= 12_288
+    assert len(payload) <= 6_144
+
+
+def test_compact_live_contract_pages_five_thousand_fields_without_loss() -> None:
+    bulk_fields = [
+        f"optional_{index:04d}_{'x' * 120}"
+        for index in range(4_996)
+    ]
+    runtime_fields = ["runtime_primary", "runtime_secondary"]
+    template = SimpleNamespace(
+        meta={
+            "record_schema": {
+                "record_type": "large_record",
+                "required_fields": ["required_primary", "source_url"],
+                "optional_fields": [*runtime_fields, *bulk_fields],
+                "key_fields": ["source_url"],
+            },
+            "runtime_enrichment": {"fields": runtime_fields},
+        }
+    )
+    expected_fields = {
+        "source_url",
+        "required_primary",
+        *runtime_fields,
+        *bulk_fields,
+    }
+
+    first = tool_codec._codec_live_contract_summary(
+        template,
+        detail="compact",
+    )
+
+    assert first["record_types"] == ["large_record"]
+    assert first["field_count"] == 5_000
+    assert first["fields"][:4] == [
+        "source_url",
+        "required_primary",
+        "runtime_primary",
+        "runtime_secondary",
+    ]
+    assert first["returned"] < 64  # The byte budget binds before the count cap.
+    assert first["omitted"] == 5_000 - first["returned"]
+    assert first["next_offset"] == first["returned"]
+    assert len(
+        json.dumps(
+            first,
+            ensure_ascii=False,
+            sort_keys=True,
+            separators=(",", ":"),
+        ).encode("utf-8")
+    ) <= 6_144
+
+    seen: list[str] = []
+    offset = 0
+    while True:
+        page = tool_codec._codec_live_contract_summary(
+            template,
+            detail="compact",
+            offset=offset,
+        )
+        assert page["offset"] == offset
+        assert page["returned"] == len(page["fields"])
+        assert page["field_count"] == offset + page["returned"] + page["omitted"]
+        seen.extend(page["fields"])
+        next_offset = page["next_offset"]
+        if next_offset is None:
+            break
+        assert isinstance(next_offset, int) and next_offset > offset
+        offset = next_offset
+
+    assert len(seen) == 5_000
+    assert len(set(seen)) == 5_000
+    assert set(seen) == expected_fields
+
+    full = tool_codec._codec_live_contract_summary(
+        template,
+        detail="full",
+        offset=4_999,
+        limit=1,
+    )
+    assert full["fields"] == sorted(expected_fields)
+    assert full["field_count"] == full["returned"] == 5_000
+    assert full["offset"] == 0
+    assert full["omitted"] == 0
+    assert full["next_offset"] is None
+    assert full["runtime_enrichment_fields"] == runtime_fields
 
 
 def test_validate_codec_rejects_r17_style_duplicate_attr_addresses(
@@ -664,6 +1046,7 @@ def test_validate_codec_rejects_r17_style_duplicate_attr_addresses(
         "stored_addresses": False,
         "governance": None,
         "compile": None,
+        "shared_markup": None,
     }
     assert result["error"]["stage"] == "stored_addresses"
     assert "prove equal => keep first stored" in result["error"]["message"]
@@ -681,6 +1064,101 @@ def test_validate_codec_rejects_r17_style_duplicate_attr_addresses(
         "returned": 1,
         "truncated": False,
     }
+
+
+def test_validate_codec_rejects_whole_page_rich_var_with_shared_markup(
+    tmp_path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    codec = to_codec_html(
+        Template(
+            parts=["<main>", Hole(field="content", content_kind="rich_html"), "</main>"]
+        )
+    )
+    (tmp_path / "0.codec.html").write_text(codec, encoding="utf-8")
+    pages = {
+        11: {
+            "capture_id": 11,
+            "url": "https://example.com/a",
+            "html": "<main><article><h1>Alpha</h1><p>Body A</p></article></main>",
+        },
+        12: {
+            "capture_id": 12,
+            "url": "https://example.com/b",
+            "html": "<main><article><h1>Beta</h1><p>Body B</p></article></main>",
+        },
+    }
+    _install_samples(monkeypatch, pages)
+    context = SimpleNamespace(
+        package_path=str(tmp_path), apex_hostname="example.com", storage=object()
+    )
+
+    result = tool_codec._validate_codec(
+        context,
+        {"codec_path": "0.codec.html", "capture_ids": [11, 12]},
+    )
+
+    # Round-trip alone can succeed while a single variable stores the entire
+    # article DOM.  The shared-markup audit turns that into a repairable fail.
+    assert result["status"] == "validation_failed"
+    assert result["reason"] == "shared_markup_must_be_lifted"
+    assert result["checks"]["shared_markup"] is False
+    assert all(page["passed"] is True for page in result["pages"])
+    assert result["live_contract"]["fields"] == ["source_url", "content"]
+    assert result["shared_markup"] == {
+        "candidate_count": 1,
+        "must_lift_count": 1,
+        "must_lift_fields": ["content"],
+        "must_lift_fields_omitted": 0,
+        "targets": [
+            {
+                "field": "content",
+                "present_on": 2,
+                "markup_values": 2,
+                "common_tags": ["article", "h1", "p"],
+                "common_shape_total": 6,
+                "common_shape_truncated": False,
+            }
+        ],
+        "targets_omitted": 0,
+        "instruction": (
+            "lift shared DOM tags/literals into codec structure; "
+            "a whole-page rich var is not semantic coverage"
+        ),
+    }
+
+
+def test_compact_shared_markup_field_echo_is_bounded_but_full_is_complete() -> None:
+    targets = [
+        {
+            "field": f"field_{index:04d}",
+            "present_on": 2,
+            "markup_values": 2,
+        }
+        for index in range(5_000)
+    ]
+    audit = {
+        "candidate_count": len(targets),
+        "must_lift_count": len(targets),
+        "must_lift_shared_markup": targets,
+    }
+
+    compact = tool_codec._compact_shared_markup_audit(audit, detail="compact")
+    full = tool_codec._compact_shared_markup_audit(audit, detail="full")
+
+    assert compact["must_lift_fields"] == [
+        f"field_{index:04d}" for index in range(12)
+    ]
+    assert compact["must_lift_fields_omitted"] == 4_988
+    assert len(compact["targets"]) == 12
+    assert compact["targets_omitted"] == 4_988
+    assert len(
+        json.dumps(compact, sort_keys=True, separators=(",", ":")).encode("utf-8")
+    ) <= 4_096
+    assert full["must_lift_fields"] == [
+        f"field_{index:04d}" for index in range(5_000)
+    ]
+    assert full["must_lift_fields_omitted"] == 0
 
 
 def test_validate_codec_returns_all_r17_scale_collision_targets() -> None:
@@ -784,6 +1262,92 @@ def test_profile_and_relation_scan_accept_codec_path_and_default_compact(
     assert relations["equal_pairs"]
     assert "vocabulary" not in relations
     assert "vocabulary" in full_relations
+
+
+def test_compact_relation_scan_pages_and_focuses_without_losing_candidates(
+    tmp_path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    (tmp_path / "0.codec.html").write_text(_codec(), encoding="utf-8")
+    _install_samples(monkeypatch)
+    equal_pairs = [
+        {
+            "assert": "equal",
+            "fields": [f"field_{index}", f"copy_{index}"],
+            "verified_on": 2,
+        }
+        for index in range(18)
+    ]
+    derive_candidates = [
+        {
+            "field": f"derived_{index}",
+            "fn": ["urljoin"],
+            "fields": [f"base_{index}", f"path_{index}"],
+            "verified_on": 2,
+        }
+        for index in range(7)
+    ]
+    monkeypatch.setattr(
+        tool_codec,
+        "scan_codec_relations",
+        lambda _codec, _samples: {
+            "status": "ok",
+            "sample_count": 2,
+            "equal_pairs": equal_pairs,
+            "derive_candidates": derive_candidates,
+            "vocabulary": {"urljoin": [2, 2]},
+        },
+    )
+    context = SimpleNamespace(package_path=str(tmp_path), storage=object())
+
+    first = tool_codec._scan_codec_relations(
+        context,
+        {"codec_path": "0.codec.html", "capture_ids": [11, 12]},
+    )
+    second = tool_codec._scan_codec_relations(
+        context,
+        {
+            "codec_path": "0.codec.html",
+            "capture_ids": [11, 12],
+            "relation_offset": first["relation_summary"]["next_relation_offset"],
+        },
+    )
+    third = tool_codec._scan_codec_relations(
+        context,
+        {
+            "codec_path": "0.codec.html",
+            "capture_ids": [11, 12],
+            "relation_offset": second["relation_summary"]["next_relation_offset"],
+        },
+    )
+    focused = tool_codec._scan_codec_relations(
+        context,
+        {
+            "codec_path": "0.codec.html",
+            "capture_ids": [11, 12],
+            "fields": ["copy_4"],
+        },
+    )
+
+    assert first["relation_summary"] == {
+        "equal_pair_count": 18,
+        "derive_candidate_count": 7,
+        "relation_count": 25,
+        "offset": 0,
+        "returned": 12,
+        "omitted_before": 0,
+        "omitted_after": 13,
+        "next_relation_offset": 12,
+    }
+    returned = sum(
+        len(page["equal_pairs"]) + len(page["derive_candidates"])
+        for page in (first, second, third)
+    )
+    assert returned == 25
+    assert "next_relation_offset" not in third["relation_summary"]
+    assert focused["requested_fields"] == ["copy_4"]
+    assert focused["equal_pairs"] == [equal_pairs[4]]
+    assert focused["derive_candidates"] == []
 
 
 def test_profile_fields_focuses_mixed_markup_with_literal_context(
@@ -1190,6 +1754,14 @@ def test_compact_profile_pages_markup_and_keeps_small_plain_semantic_digest(
         {
             "codec_path": "0.codec.html",
             "capture_ids": [11, 12],
+            "markup_offset": 6,
+        },
+    )
+    third = tool_codec._profile_codec_holes(
+        context,
+        {
+            "codec_path": "0.codec.html",
+            "capture_ids": [11, 12],
             "markup_offset": 12,
         },
     )
@@ -1197,25 +1769,28 @@ def test_compact_profile_pages_markup_and_keeps_small_plain_semantic_digest(
     summary = first["hole_summary"]
     assert summary["hole_count"] == plain_count + markup_count
     assert summary["plain_candidate_count"] == plain_count
-    assert summary["plain_candidates_omitted"] == 0
+    assert summary["plain_candidates_omitted"] == 1
     assert [row["field"] for row in summary["plain_candidates"]] == [
-        f"region_{index}" for index in range(1, plain_count + 1)
+        f"region_{index}" for index in range(1, 7)
     ]
     assert all(row.get("literal_context") for row in summary["plain_candidates"])
     assert summary["markup_candidate_count"] == markup_count
-    assert summary["markup_returned"] == 12
-    assert summary["next_markup_offset"] == 12
-    assert len(first["holes"]) == 12
-    assert len(second["holes"]) == 3
-    assert "next_markup_offset" not in second["hole_summary"]
+    assert summary["markup_returned"] == 6
+    assert summary["next_markup_offset"] == 6
+    assert len(first["holes"]) == 6
+    assert len(second["holes"]) == 6
+    assert second["hole_summary"]["next_markup_offset"] == 12
+    assert len(third["holes"]) == 3
+    assert "next_markup_offset" not in third["hole_summary"]
     assert {
-        row["field"] for row in [*first["holes"], *second["holes"]]
+        row["field"]
+        for row in [*first["holes"], *second["holes"], *third["holes"]]
     } == {f"region_{100 + index}" for index in range(markup_count)}
     assert all(
         "values" not in row and "profile" not in row
-        for row in [*first["holes"], *second["holes"]]
+        for row in [*first["holes"], *second["holes"], *third["holes"]]
     )
-    assert len(json.dumps(first, ensure_ascii=False)) < 7000
+    assert len(json.dumps(first, ensure_ascii=False)) < 4500
 
     focused = tool_codec._profile_codec_holes(
         context,

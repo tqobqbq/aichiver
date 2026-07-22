@@ -6,20 +6,20 @@ def test_readable_text_preview_returns_plain_text_unchanged() -> None:
     assert readable_text_preview("plain body text") == "plain body text"
 
 
-def test_readable_text_preview_skips_obvious_template_tags() -> None:
+def test_readable_text_preview_keeps_ordinary_dom_text_and_skips_only_non_text_tags() -> None:
     html = (
         "<html><head><title>Template title</title><script>track()</script></head>"
         "<body><header>Site navigation</header><main><h1>Article</h1><p>Useful body.</p></main>"
         "<footer>Footer links</footer></body></html>"
     )
 
-    assert readable_text_preview(html) == "Article Useful body."
+    assert readable_text_preview(html) == "Site navigation Article Useful body. Footer links"
 
 
 def test_readable_text_preview_fails_closed_for_html_without_readable_nodes() -> None:
     html = "<html><head><script>topic poisoning</script></head><body><nav>Links</nav></body></html>"
 
-    assert readable_text_preview(html) == ""
+    assert readable_text_preview(html) == "Links"
 
 
 def test_readable_text_preview_preserves_content_under_root_layout_classes() -> None:
@@ -32,7 +32,7 @@ def test_readable_text_preview_preserves_content_under_root_layout_classes() -> 
     assert readable_text_preview(html) == "Useful title Useful article body."
 
 
-def test_readable_text_preview_skips_obvious_template_noise_by_attributes() -> None:
+def test_readable_text_preview_does_not_use_layout_attributes_to_suppress_text() -> None:
     html = (
         "<html><body>"
         "<aside class='related-links'>Related story that should not rank</aside>"
@@ -43,7 +43,10 @@ def test_readable_text_preview_skips_obvious_template_noise_by_attributes() -> N
         "</body></html>"
     )
 
-    assert readable_text_preview(html) == "Useful title Useful article body."
+    assert readable_text_preview(html) == (
+        "Related story that should not rank Share this article Sidebar newsletter signup "
+        "Useful title Useful article body. Reader comments template"
+    )
 
 
 def test_readability_signal_marks_article_like_html_as_probably_readable() -> None:
@@ -61,7 +64,7 @@ def test_readability_signal_marks_article_like_html_as_probably_readable() -> No
 
     signal = readable_text.readability_signal(html)
 
-    assert signal["version"] == "2026-07-14.3"
+    assert signal["version"] == "2026-07-20.1"
     assert signal["is_probably_readable"] is True
     assert signal["text_length"] >= 180
     assert signal["paragraph_count"] == 2
@@ -331,9 +334,9 @@ def test_readability_signal_includes_compact_near_duplicate_signature() -> None:
 
 def test_readable_text_extraction_descriptor_is_versioned() -> None:
     assert READABLE_TEXT_EXTRACTION_DESCRIPTOR["extractor"] == "webarchiver-readable-html-text-fallback"
-    assert READABLE_TEXT_EXTRACTION_DESCRIPTOR["version"] == "2026-07-14.3"
+    assert READABLE_TEXT_EXTRACTION_DESCRIPTOR["version"] == "2026-07-20.1"
     assert READABLE_TEXT_EXTRACTION_DESCRIPTOR["template_noise_policy"] == (
-        "skip_script_style_title_nav_header_footer_and_common_boilerplate_attributes_record_basic_meta_language_hash_and_simhash_readable_text"
+        "skip_script_style_noscript_template_head_title_record_basic_meta_language_hash_and_simhash_readable_text"
     )
     assert READABLE_TEXT_EXTRACTION_DESCRIPTOR["retention_policy"] == "diagnostic_response_only"
     assert READABLE_TEXT_EXTRACTION_DESCRIPTOR["content_indexing"] == "disabled"

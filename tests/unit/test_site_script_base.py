@@ -122,6 +122,36 @@ def test_site_script_request_spec_distinguishes_get_and_post_identity_inputs() -
     assert not hasattr(post_spec, "idempotency_key")
 
 
+def test_discovery_policy_stays_out_of_http_request_spec() -> None:
+    script = SiteScript()
+
+    spec = script.request_spec("https://example.com/articles/7", discover=False)
+
+    assert spec.extra == {}
+
+
+def test_capture_url_forwards_explicit_discovery_policy_to_orchestrator() -> None:
+    observed: dict[str, object] = {}
+    script = SiteScript()
+
+    def standard_capture(url, *, script_id, request_spec=None, discover=None):
+        observed.update(
+            url=url,
+            script_id=script_id,
+            request_spec=request_spec,
+            discover=discover,
+        )
+        return "captured"
+
+    script.standard_capture = standard_capture
+
+    result = script.capture_url(7, "https://example.com/articles/7", discover=False)
+
+    assert result == "captured"
+    assert observed["discover"] is False
+    assert observed["request_spec"].extra == {}
+
+
 def test_request_spec_classifies_send_intent_before_response() -> None:
     script = SiteScript()
 

@@ -57,7 +57,7 @@ def test_claude_agent_turn_write_resumes_session(monkeypatch, tmp_path) -> None:
     monkeypatch.setattr(
         agent_claude,
         "run_process_tree",
-        _fake_claude_run(captured, {"phase": "write", "action": "finish", "reason": "done", "artifacts": {"scripts": ["0.py"], "codecs": ["0.codec.html"], "router": "router.py"}}),
+        _fake_claude_run(captured, {"phase": "write", "action": "finish", "reason": "done", "artifacts": {"scripts": ["0.py"], "codecs": ["0.codec.html"], "router": "router.py", "live_checks": [{"url": "https://example.test/", "page_type": "page", "crawler": "0.py", "source_capture_ids": [1], "record_types": ["page"], "required_fields": ["source_url", "title"], "min_records": 1}]}}),
     )
 
     result = claude_agent_turn(
@@ -84,7 +84,7 @@ def test_claude_agent_turn_falls_back_to_fresh_when_resume_errors(monkeypatch, t
             stdout = json.dumps({"type": "result", "is_error": True, "result": "boom", "session_id": "s"})
         else:
             stdout = json.dumps(
-                {"type": "result", "is_error": False, "result": {"phase": "write", "action": "finish", "reason": "fresh", "artifacts": {"scripts": ["0.py"], "codecs": ["0.codec.html"], "router": "router.py"}}, "session_id": "s2"}
+                {"type": "result", "is_error": False, "result": {"phase": "write", "action": "finish", "reason": "fresh", "artifacts": {"scripts": ["0.py"], "codecs": ["0.codec.html"], "router": "router.py", "live_checks": [{"url": "https://example.test/", "page_type": "page", "crawler": "0.py", "source_capture_ids": [1], "record_types": ["page"], "required_fields": ["source_url", "title"], "min_records": 1}]}}, "session_id": "s2"}
             )
         return SimpleNamespace(returncode=0, stdout=stdout, stderr="resume unsupported")
 

@@ -21,7 +21,7 @@ _IPV4_NUMBER_DIGITS = {
 
 
 def apply_hard_filters(candidate: UrlCandidate, policy: UrlFilterPolicy) -> UrlCandidate:
-    """Normalize the candidate URL, hard-reject the unfetchable, record soft penalties."""
+    """Normalize the candidate URL and hard-reject unsafe or unusable targets."""
     normalized, reason = normalize_url(candidate.url, policy)
     candidate.url = normalized or candidate.url
     candidate.canonical_key = normalized
@@ -30,16 +30,10 @@ def apply_hard_filters(candidate: UrlCandidate, policy: UrlFilterPolicy) -> UrlC
         path = (parts.path or "/").lower()
         query = parse_qs(parts.query, keep_blank_values=True)
         reason = _hard_reject_reason(path, parts.query, query, policy)
-        candidate.penalty_reasons = _penalty_reasons(path, parts.query, query, candidate, policy)
     if reason is not None:
         candidate.decision = "hard_rejected"
         candidate.reject_reason = reason
     return candidate
-
-
-def is_asset_url(url: str, policy: UrlFilterPolicy) -> bool:
-    """Suffix heuristic, computed on the fly and never persisted."""
-    return (urlsplit(url).path or "").lower().endswith(policy.asset_suffixes)
 
 
 def normalize_url(url: str, policy: UrlFilterPolicy) -> tuple[str | None, str | None]:
@@ -103,26 +97,6 @@ def _hard_reject_reason(
     if _max_repeated_path_segment(path) > policy.max_repeated_path_segment:
         return "path-repetition"
     return None
-
-
-def _penalty_reasons(
-    path: str,
-    raw_query: str,
-    query: dict[str, list[str]],
-    candidate: UrlCandidate,
-    policy: UrlFilterPolicy,
-) -> tuple[str, ...]:
-    reasons: list[str] = []
-    if any(key.lower() in policy.search_query_keys for key in query):
-        reasons.append("search-results")
-    if str(candidate.rel or "").lower() == "nofollow":
-        reasons.append("nofollow")
-    total_values = sum(len(values) for values in query.values())
-    if len(raw_query) > policy.max_query_length // 2 or total_values >= max(2, policy.query_trap_total_value_threshold // 2):
-        reasons.append("query-heavy")
-    if _max_repeated_path_segment(path) == policy.max_repeated_path_segment:
-        reasons.append("repeated-path")
-    return tuple(reasons)
 
 
 def _is_local_host(host: str) -> bool:

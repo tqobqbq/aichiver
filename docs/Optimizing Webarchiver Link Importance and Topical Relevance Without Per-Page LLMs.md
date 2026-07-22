@@ -1,4 +1,14 @@
 Optimizing Webarchiver Link Importance and Topical Relevance Without Per-Page LLMs
+
+> **Superseded for implementation (2026-07-20):** this is an external research
+> snapshot, not the current WebArchiver architecture. Its URL-only classifier,
+> URL/path features, same-host signals, host memory, site-type model and
+> invisible-attribute recommendations are intentionally not implemented. The
+> current contract uses visible link text, visible context and bounded DOM
+> layout only, with content-based no-host term mining; see
+> `docs/2026-07-20-visible-dom-topic-learning-design.md`. The body is preserved
+> unchanged as research provenance.
+
 Executive assessment
 Yes: the core of what you want is achievable without using an LLM on every page, and it can be done in a way that is both elegant and efficient if you frame the problem as a streaming, weakly supervised, multi-stage classification and prioritization system rather than as “semantic understanding of the whole web.” The relevant literature is mature in focused crawling, URL/page/site classification, boilerplate removal, near-duplicate detection, phrase mining, and Chinese word discovery. In particular, focused crawling has long used classifiers to score links and pages, best-first queueing, and special handling for delayed reward along crawl paths; web page classification work has shown that URL features, anchor text, neighboring pages, HTML structure, and visual/layout cues all materially help classification; and stream-learning toolkits now make online adaptation practical. [1]
 The strongest non-LLM conclusion is this: site type, page type, topic relevance, duplicate/noise detection, and lexicon expansion should be treated as related but separate subproblems with different cost envelopes. A cheap URL-only model can act before fetch; a post-fetch structural/text model can refine the label; a link-context model can score children; a host-level model can accumulate site priors over time; and a phrase/term miner can continuously update topic vocabulary from high-confidence positives versus background negatives. That is much closer to how mature crawlers and search products are engineered than a single heavyweight classifier. [2]

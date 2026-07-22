@@ -1,52 +1,149 @@
 # Candidate Discovery Learning
 
-最后更新：2026-07-05
+最后更新：2026-07-20
 
-## 原则
-
-候选 URL 发现不保存 source-target 关系，也不保存 compact feature snapshot。系统只持久化 `get_urls` 行（身份 + score/topic_score/uncertainty，无 state 列）和 FTRL 模型单文件（WAFT）。模型训练需要的 `x` 只在进程内 pending cache 中短暂停留。
+本文是当前实现的运行契约。主题相关性只读取来源页面的可见 anchor 文本、
+可见上下文和有限 DOM 结构；URL 仍由抓取层保存和规范化，但不进入主题词、
+规则分、FTRL 特征或 term mining。
 
 ## 流程
 
 ```text
-source page captured (仅 HTML 响应)
-  -> score_topic_page 给源页打 0-100 topic 分
-  -> extract URL candidates
-  -> hard filters from config/url-filter-policy.json
-     (安全门: local-address / credentials / control-chars / malformed;
-      软惩罚: search-results / nofollow / query-heavy / repeated-path)
-  -> rule scorer: relevance + discovery - penalty; 资产 = 源页分 - asset_cost_penalty
-  -> 概率准入: >=admit_threshold 全收; [admit_floor, threshold) 线性概率、
-     每页配额 probabilistic_admit_per_page; <floor 丢弃; 每页上限 page_admit_safety_limit
-  -> canonical 去重后写 get_urls 行, 分数直接落在 url 行上
-  -> 已准入的 HTML 链接里用 k=1 加权蓄水池(权重下限 1.0, 无最低分门槛)
-     以 fast_feedback_probability 选出至多 1 条 fast-feedback URL
-  -> push 进程内 fast lane + pending cache 只留模型输入 x
-  -> run_next 优先消费 fast lane(重新校验 get_urls 行与 apex 状态门后直接执行)
-  -> 抓取成功且响应是 HTML 时: page_topic_score -> reward(>=70→1.0, >=40→0.4, 否则 0)
-     -> FTRL update(单内存副本, 每 N 次更新原子落盘一次)
-  -> 失败/parked/非 HTML/TTL/容量淘汰: 丢弃 x, 不训练
+source HTML captured
+  -> readable page_topic_score (正文 + 当前词表)
+  -> extract a[href] + embedded resource candidates
+  -> simple DOM text/context extraction
+       (skip script/style/noscript/template and non-body head/title)
+  -> URL safety/identity gate and canonical de-duplication
+  -> visible-link rule score + DOM discovery score
+  -> visible DOM/text hashed FTRL prediction + confidence attenuation
+  -> probability admission into get_urls
+  -> at most one admitted HTML candidate enters fast-feedback
+  -> pending cache keeps only the feature vector and scheduler identity
+  -> successful HTML fetch -> page_topic_score -> shaped reward -> FTRL update
 ```
 
-## 组件
+The safety/identity gate may use protocol, credentials, local-address, malformed
+encoding, canonicalization, tracking/session cleanup, request routing and resource
+handling. Path/query policy gates are independent crawl-safety decisions; their
+reasons never become a topic penalty or model feature. A URL rewrite therefore
+cannot change a scored link's visible evidence.
 
-- `config/url-filter-policy.json`：hard-filter、准入带、ML 融合 scale 与 fast-feedback 参数（url-filter-policy-v3）。
-- `candidate_discovery/hard_filters.py`：normalize、tracking/session 参数剔除、安全硬门与软惩罚、`is_asset_url` 后缀启发。
-- `candidate_discovery/frontier_gate.py`：domain status（banned/paused）admission。
-- `candidate_discovery/rule_scorer.py`：主题相关分 + 发现分 − 惩罚，`clamp_score` 收敛到 0-100。
-- `candidate_discovery/features.py`：固定维度 hashed sparse feature vector（`SparseFeatureVector` 类型定义在 `candidate_discovery/types.py`）。
-- `ai/online_model.py`：Hashed FTRL 单内存副本；`save`/`load` 走 WAFT 二进制单文件，超参不匹配即弃用重训。
-- `candidate_discovery/fast_feedback.py`：k=1 加权蓄水池选样 + 进程内 `FAST_LANE`。
-- `candidate_discovery/pending.py`：只存 fast-feedback 的 `x`，受 `max_pending_training_features`、`pending_training_per_domain`、`pending_training_ttl_seconds` 限制。
-- `candidate_discovery/pipeline.py`：抽链 → 过滤 → 打分 → 概率准入 → fast-feedback 选样的完整 admission path。
-- `candidate_discovery/types.py::HtmlDiscoveryContext`：同一来源页共享的原始 HTML、惰性 DOM、主题画像和页面分；避免把整页证据复制到每个候选。
-- 默认脚本扩展点：`extract_url_candidates(context)` 负责抽取，`evaluate_url_candidate(candidate, context)` 负责逐候选判断；`discover_urls(...)` 保留整页去重、配额和写入编排。
-- `scoring/topic_page_scorer.py`：页面级 0-100 规则评分，是唯一的 reward 来源。
+## Evidence Contract
 
-## 约束
+`UrlCandidate` contains the fetch identity and a separate `LinkDomContext`:
 
-- 每个 source page 最多选 1 条 fast-feedback URL，且只从已准入的 HTML 链接里选（资产不参与）。
-- fast lane 是进程内 deque，不落盘；崩溃即失，队列语义可从 get_urls 重建。
-- 没有 `kind` 列：抓取前用后缀启发算资产成本，抓取后由响应 content-type 决定处理路径（非 HTML 只存 bytes）。
-- 训练门是单一字段：payload 带整型 `page_topic_score` ⟺ 响应是 HTML 且已评分；pending 命中但无此字段时静默丢弃。
-- 所有分数经 `scoring/scale.py::clamp_score` 收敛到 0-100。
+- normalized anchor node text;
+- surrounding text from the nearest meaningful DOM container and siblings;
+- region bucket (`main`, `article`, `nav`, `aside`, `footer`, `comment`, `related`, ...);
+- bounded ancestor tag path;
+- container tag, link position, link-count bucket and text-length bucket.
+
+The parser deliberately does not inspect `hidden`, `aria-hidden`, CSS, computed
+style, `title`, `aria-label`, `rel`, `data-*`, href text, host, path or query text.
+Class/id/role values are reduced to a finite layout-region bucket; raw attribute
+tokens are never hashed or mined as vocabulary.
+
+The hashed feature vector contains only:
+
+```text
+anchor_token, context_token,
+dom_region, dom_path, container_tag,
+link_position, container_link_count, container_text_length,
+anchor/context presence and length buckets,
+source_topic_bucket, matched_visible_signal
+```
+
+For fixed DOM and visible text, changing scheme, host, path, query, fragment,
+suffix, title, aria-label or rel leaves the rule score, feature vector and
+confidence-weighted priority unchanged.
+
+## Scoring And Confidence
+
+The deterministic rule score is the sum of visible anchor/context term matches,
+approved-term matches, DOM region bonuses/penalties and the source-page prior.
+Discovery value is also DOM-only. No `/article/`, `/thread/`, `/tag/`, suffix or
+same-domain bonus exists.
+
+The FTRL model returns:
+
+```text
+expected_reward       # 0.5 before training
+confidence             # exactly 0 before training
+estimated_accuracy     # 0 until there is supported evidence
+evidence_count
+feature_coverage
+```
+
+Priority fusion is:
+
+```text
+priority = clamp(rule_score
+                 + (expected_reward - 0.5) * confidence * ml_priority_scale)
+uncertainty_score = round((1 - confidence) * 100)
+```
+
+Confidence is based on prequential outcomes, feature observation counts and
+coverage. A high-frequency structural feature cannot make a mostly unseen text
+context look familiar. The model persists these calibration statistics in the
+same versioned WAFT artifact as its weights; a legacy artifact is rejected and
+never silently reused. Rule strength does not lower model uncertainty: a cold
+model reports confidence 0 and uncertainty 100 even when a deterministic topic
+rule matches strongly.
+
+## Labels And Training
+
+There is one online training path. A candidate is eligible only when all of the
+following hold:
+
+1. It was selected for fast-feedback and its pending feature vector is present.
+2. The fetch succeeded and the response is HTML.
+3. The captured readable body produced an integer `page_topic_score`.
+
+The reward is the bounded combination of page topic score, readability quality
+and relevant-child/hub credit. Failure, challenge, timeout, non-HTML responses,
+pending misses and expired entries are discarded rather than turned into topic
+negative labels. This prevents transport failures from teaching the relevance
+model the wrong lesson.
+
+## Term Mining
+
+The offline content miner loads readable capture text and buckets pages by the
+same `page_topic_score` thresholds. It never joins `ApexDomain`, reads host/path
+text, or stores host evidence.
+
+- Unicode word extraction handles Latin, Cyrillic, Greek and other spaced scripts.
+- CJK/Japanese/Korean/Thai/Lao/Khmer/Myanmar runs produce bounded 2-4 character
+  n-grams with NFKC normalization and learned boundary evidence.
+- Weighted log-odds uses one presence vote per document; raw occurrence counts
+  remain diagnostic evidence only.
+- Positive document frequency prevents repeated template occurrences on one page
+  from masquerading as independent support; explicit positive/background document
+  rates and document-rate lift reject terms that are common outside the topic.
+- Exact duplicate readable bodies vote once, human strong/irrelevant page labels
+  override weak score buckets, and overlapping capture windows do not count as
+  independent stability runs.
+- Boundary entropy rejects fixed-context substrings in no-space scripts.
+- A candidate needs positive support and positive contrast; grey-band pages are
+  ignored.
+- Two distinct deterministic capture windows with stable positive direction are
+  required before `review_ready`; rerunning the same window is idempotent.
+- Only human `APPROVED` candidates enter the runtime profile; `REJECTED` terms do
+  not automatically return.
+
+The review API calls this same content miner. The former URL-path term miner no
+longer exists, so there is one vocabulary source and no hidden path leakage.
+
+## Persistence Boundaries
+
+- `get_urls` stores URL identity and the latest operational scores only.
+- Pending cache stores a short-lived visible feature vector plus scheduler data;
+  it does not store source-target edges or host profiles.
+- FTRL uses one `frontier-visible-dom-v1.waft` file. Its format and feature schema
+  versions are checked before loading.
+- `TopicTermCandidate.evidence_json` stores document/occurrence frequencies,
+  log-odds, boundary entropy and run history, never host coverage.
+
+No site-type model, page-role model, long-term site adaptation or apex-specific
+learning state is part of this path. DOM region buckets are local evidence, not a
+site identity.

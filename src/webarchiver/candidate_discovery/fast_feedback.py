@@ -6,7 +6,6 @@ from threading import RLock
 from typing import Iterable
 
 from webarchiver.candidate_discovery.config import UrlFilterPolicy
-from webarchiver.candidate_discovery.hard_filters import is_asset_url
 from webarchiver.candidate_discovery.types import UrlCandidate
 
 
@@ -42,7 +41,11 @@ def choose_fast_feedback(
     for candidate in admitted:
         if candidate.url_id is None or not candidate.score.feature_vector:
             continue
-        if is_asset_url(candidate.url, policy):
+        # Only extracted resource nodes are assets.  An ordinary anchor is a
+        # topic candidate even when its target happens to end in ``.js`` or
+        # another suffix; inspecting that URL here would leak fetch identity
+        # back into the learning sample selection.
+        if candidate.source_selector != "a[href]":
             continue
         weight = fast_feedback_weight(candidate, policy=policy)
         total += weight

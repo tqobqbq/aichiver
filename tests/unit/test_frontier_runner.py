@@ -92,6 +92,33 @@ def test_run_next_captures_and_stamps_success(db) -> None:
     assert row.last_error_kind is None
 
 
+def test_run_next_can_disable_discovery_for_one_capture(db) -> None:
+    (row,) = _seed(db)
+    observed: list[bool] = []
+
+    def execute(session, *, url, url_id, discover):
+        observed.append(discover)
+        return _capture_result(db, row)
+
+    payload = _runner(execute).run_next(db, discover=False)
+
+    assert payload["status"] == "captured"
+    assert observed == [False]
+
+
+def test_run_next_skips_caller_excluded_urls(db) -> None:
+    rows = _seed(db, 3)
+    by_id = {int(row.id): row for row in rows}
+    runner = _runner(
+        lambda session, *, url, url_id: _capture_result(db, by_id[int(url_id)])
+    )
+
+    payload = runner.run_next(db, exclude_url_ids={int(rows[0].id)})
+
+    assert payload is not None
+    assert payload["url_id"] == rows[1].id
+
+
 def test_content_signature_is_reserved_but_not_populated(db) -> None:
     (row,) = _seed(db)
     readable_hash = "a" * 64

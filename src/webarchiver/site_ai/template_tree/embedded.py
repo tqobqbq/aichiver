@@ -209,6 +209,115 @@ def flatten(obj, decode_paths: frozenset[str] = frozenset()) -> list[tuple[str, 
 
 _MISSING = object()
 
+# Embedded application state often carries rollout/experiment switches that are
+# stable in the induction sample but legitimately differ between sessions. They
+# are not page structure or useful record data; retaining them as JSON constants
+# turns harmless A/B assignment changes into structural drift.
+_OPERATIONAL_PATH_NAMES = frozenset(
+    {
+        "ab",
+        "abtest",
+        "abtests",
+        "experiment",
+        "experiments",
+        "featureflag",
+        "featureflags",
+        "feature_flag",
+        "feature_flags",
+        "toggle",
+        "toggles",
+        "flags",
+    }
+)
+_SENSITIVE_PATH_NAMES = frozenset(
+    {
+        "access_token",
+        "apikey",
+        "api_key",
+        "authorization",
+        "bearer",
+        "cookie",
+        "cookies",
+        "credential",
+        "credentials",
+        "csrf",
+        "csrf_token",
+        "nonce",
+        "password",
+        "passwd",
+        "private",
+        "refresh_token",
+        "secret",
+        "session",
+        "session_id",
+        "set_cookie",
+        "signature",
+        "token",
+    }
+)
+_TRANSPORT_PATH_NAMES = frozenset({"clientrealip", "useragent"})
+_IDENTIFIER_PART_RE = re.compile(
+    r"[A-Z]+(?=[A-Z][a-z]|[0-9]|\Z)|[A-Z]?[a-z]+|[0-9]+"
+)
+
+
+def _path_name_tokens(path: str) -> frozenset[str]:
+    """Return whole and camel/snake-case identifier tokens for one JSON path."""
+    tokens: set[str] = set()
+    for identifier in re.findall(r"[A-Za-z][A-Za-z0-9_]*", str(path)):
+        tokens.add(identifier.casefold())
+        tokens.update(part.casefold() for part in _IDENTIFIER_PART_RE.findall(identifier))
+    return frozenset(tokens)
+
+
+def _is_operational_path(path: str) -> bool:
+    tokens = _path_name_tokens(path)
+    return any(
+        token in _OPERATIONAL_PATH_NAMES
+        or token.startswith(("abtest", "experiment", "featureflag"))
+        for token in tokens
+    )
+
+
+def _is_sensitive_path(path: str) -> bool:
+    tokens = _path_name_tokens(path)
+    if any(token in _SENSITIVE_PATH_NAMES or token in _TRANSPORT_PATH_NAMES for token in tokens):
+        return True
+    return any(
+        token.endswith("token")
+        and any(
+            context in tokens
+            for context in ("api", "apiclient", "auth", "authorization", "client", "session")
+        )
+        for token in tokens
+    )
+
+
+def _prune_operational_paths(align_result: dict) -> dict:
+    ignored = {
+        str(path)
+        for path in align_result.get("ignored_paths", ()) or ()
+        if str(path)
+    }
+    constants = align_result.get("constant") if isinstance(align_result.get("constant"), dict) else {}
+    data_paths = [str(path) for path in align_result.get("data_paths", ()) or ()]
+    decode_paths = [str(path) for path in align_result.get("decode", ()) or ()]
+    for path in (*constants.keys(), *data_paths, *decode_paths):
+        if _is_operational_path(str(path)) or _is_sensitive_path(str(path)):
+            ignored.add(str(path))
+    align_result["constant"] = {
+        str(path): value
+        for path, value in constants.items()
+        if str(path) not in ignored
+    }
+    align_result["data_paths"] = [path for path in data_paths if path not in ignored]
+    align_result["decode"] = [path for path in decode_paths if path not in ignored]
+    if ignored:
+        align_result["ignored_paths"] = sorted(ignored)
+    else:
+        align_result.pop("ignored_paths", None)
+    return align_result
+
 
 def _looks_json(v: object) -> bool:
     return _decoded_json_source(v) is not None
@@ -240,7 +349,7 @@ def align(objs: list[object]) -> dict:
 def _align(objs: list[object], *, depth: int) -> dict:
     leaves = [dict(_flatten(o)) for o in objs]
     paths = {p for d in leaves for p in d}
-    varying, constant, decode = [], {}, []
+    varying, constant, decode, ignored = [], {}, [], []
     for p in sorted(paths):
         vals = [d.get(p, _MISSING) for d in leaves]
         present = [v for v in vals if v is not _MISSING]
@@ -252,6 +361,7 @@ def _align(objs: list[object], *, depth: int) -> dict:
                 decode += [f"{p}~{ip}" for ip in sub["decode"]]
                 varying += [f"{p}~{ip}" for ip in sub["data_paths"]]
                 constant.update({f"{p}~{ip}": v for ip, v in sub["constant"].items()})
+                ignored += [f"{p}~{ip}" for ip in sub.get("ignored_paths", ())]
                 continue
         if any(v is _MISSING for v in vals):
             varying.append(p)                                # present in some-but-not-all → optional data path
@@ -259,7 +369,10 @@ def _align(objs: list[object], *, depth: int) -> dict:
             varying.append(p)
         else:
             constant[p] = vals[0]
-    return {"data_paths": varying, "constant": constant, "decode": decode}
+    result = {"data_paths": varying, "constant": constant, "decode": decode}
+    if ignored:
+        result["ignored_paths"] = ignored
+    return _prune_operational_paths(result)
 
 
 def _flatten_decoding(obj, decode_paths: frozenset[str], depth: int = 0, prefix: str = ""):

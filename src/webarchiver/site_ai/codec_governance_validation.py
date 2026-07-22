@@ -50,8 +50,17 @@ def prepare_codec_template(template: Template, *, apex_hostname: str | None) -> 
 
 def _validate_codec_governance(template: Template, meta: TemplateContractMeta) -> None:
     derived_fields = {h.field for h in _active_derive_holes(template)}
-    _validate_record_schema(template, meta.record_schema)
-    _validate_contract_references(meta, _common_record_fields(template))
+    runtime_fields = set(meta.runtime_enrichment.fields)
+    _validate_runtime_enrichment(template, meta)
+    _validate_record_schema(
+        template,
+        meta.record_schema,
+        runtime_fields=runtime_fields,
+    )
+    _validate_contract_references(
+        meta,
+        _common_record_fields(template) | runtime_fields,
+    )
     _validate_record_asserts(template, meta)
     _validate_derives(template, meta, derived_fields)
     _validate_volatiles(template, meta)
@@ -67,12 +76,18 @@ def _validate_codec_governance(template: Template, meta: TemplateContractMeta) -
 def _validate_record_schema(
     template: Template,
     schema: RecordSchemaContract | OneOfRecordSchemaContract,
+    *,
+    runtime_fields: set[str],
 ) -> None:
     if isinstance(schema, RecordSchemaContract):
-        _validate_schema_fields(schema, {"source_url", *_contract_record_fields(template)}, "record_schema")
+        _validate_schema_fields(
+            schema,
+            {"source_url", *_contract_record_fields(template), *runtime_fields},
+            "record_schema",
+        )
         oneof = _leading_oneof(template)
         if oneof is not None:
-            required = set(schema.required_fields)
+            required = set(schema.required_fields) - runtime_fields
             for name, arm in oneof.arms or ():
                 missing = sorted(required - {"source_url", *_form_record_fields(template, oneof, arm)})
                 if missing:
@@ -90,8 +105,44 @@ def _validate_record_schema(
     for name, arm in arms.items():
         _validate_schema_fields(
             schema.oneof_forms[name],
-            {"source_url", *_form_record_fields(template, oneof, arm)},
+            {
+                "source_url",
+                *_form_record_fields(template, oneof, arm),
+                *runtime_fields,
+            },
             f"record_schema.oneof_forms.{name}",
+        )
+
+
+def _validate_runtime_enrichment(
+    template: Template,
+    meta: TemplateContractMeta,
+) -> None:
+    runtime_fields = set(meta.runtime_enrichment.fields)
+    if not runtime_fields:
+        return
+    codec_fields = _contract_record_fields(template)
+    overlap = sorted(runtime_fields & codec_fields)
+    if overlap:
+        raise SitePackageError(
+            "runtime_enrichment fields overlap codec-owned fields: "
+            f"{overlap}; make each field owned by exactly one source"
+        )
+    schemas = (
+        list(meta.record_schema.oneof_forms.values())
+        if isinstance(meta.record_schema, OneOfRecordSchemaContract)
+        else [meta.record_schema]
+    )
+    declared = {
+        field
+        for schema in schemas
+        for field in (*schema.required_fields, *schema.optional_fields)
+    }
+    missing = sorted(runtime_fields - declared)
+    if missing:
+        raise SitePackageError(
+            "runtime_enrichment fields are absent from record_schema: "
+            f"{missing}"
         )
 
 
@@ -110,6 +161,26 @@ def _validate_contract_references(meta: TemplateContractMeta, known_fields: set[
     missing_identity = sorted(field for field in identity_fields if field not in known_fields)
     if missing_identity:
         raise SitePackageError(f"record_identity references unknown codec fields: {missing_identity}")
+    render_fields = set(meta.runtime_asserts.render_must_include)
+    schema_fields = _common_schema_fields(meta.record_schema)
+    missing_render = sorted(render_fields - schema_fields)
+    if missing_render:
+        raise SitePackageError(
+            "runtime_asserts.render_must_include references fields unavailable "
+            f"to every record form: {missing_render}"
+        )
+
+
+def _common_schema_fields(
+    schema: RecordSchemaContract | OneOfRecordSchemaContract,
+) -> set[str]:
+    if isinstance(schema, RecordSchemaContract):
+        return set(schema.required_fields) | set(schema.optional_fields)
+    forms = [
+        set(form.required_fields) | set(form.optional_fields)
+        for form in schema.oneof_forms.values()
+    ]
+    return set.intersection(*forms) if forms else set()
 
 
 def _common_record_fields(template: Template) -> set[str]:

@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from collections.abc import Iterable
 from dataclasses import dataclass
 import json
 from pathlib import Path
@@ -15,7 +16,6 @@ class TopicSeedUrl:
     source: str | None = None
     priority: int | None = None
     language: str | None = None
-    site_type: str | None = None
 
     def metadata(self) -> dict[str, object]:
         return {key: value for key, value in self.__dict__.items() if value is not None}
@@ -31,7 +31,29 @@ class TopicProfile:
     approved_terms: tuple[str, ...]
 
 
-_SEED_URL_FIELDS = frozenset({"url", "source", "priority", "language", "site_type"})
+def with_approved_terms(profile: TopicProfile, terms: Iterable[str]) -> TopicProfile:
+    """Compose a runtime profile with additional human-approved vocabulary."""
+    approved = list(profile.approved_terms)
+    seen = {value.casefold() for value in approved if value.strip()}
+    for raw_term in terms:
+        term = str(raw_term or "").strip()
+        key = term.casefold()
+        if term and key not in seen:
+            approved.append(term)
+            seen.add(key)
+    if tuple(approved) == profile.approved_terms:
+        return profile
+    return TopicProfile(
+        canonical_name=profile.canonical_name,
+        aliases=profile.aliases,
+        transliterations=profile.transliterations,
+        negative_terms=profile.negative_terms,
+        seed_urls=profile.seed_urls,
+        approved_terms=tuple(approved),
+    )
+
+
+_SEED_URL_FIELDS = frozenset({"url", "source", "priority", "language"})
 
 
 def _strip_strings(values: list[str]) -> tuple[str, ...]:
@@ -74,7 +96,6 @@ def _parse_seed_url(value: Any, index: int) -> TopicSeedUrl:
         source=_optional_string(value, "source", field),
         priority=_optional_priority(value, field),
         language=_optional_string(value, "language", field),
-        site_type=_optional_string(value, "site_type", field),
     )
 
 

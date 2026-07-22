@@ -34,6 +34,34 @@ def test_run_next_frontier_forwards_only_direct_runtime_fields() -> None:
     service.frontier_runner.run_next.assert_called_once_with(db)
 
 
+def test_run_next_frontier_can_disable_discovery_for_one_capture() -> None:
+    db = MagicMock()
+    service = ArchiveService()
+    service.frontier_runner = MagicMock()
+    service.frontier_runner.run_next.return_value = {"status": "captured"}
+
+    result = service.run_next_frontier(db, discover=False)
+
+    assert result == {"status": "captured"}
+    service.frontier_runner.run_next.assert_called_once_with(db, discover=False)
+
+
+def test_run_next_frontier_forwards_excluded_urls() -> None:
+    db = MagicMock()
+    service = ArchiveService()
+    service.frontier_runner = MagicMock()
+    service.frontier_runner.run_next.return_value = {"status": "captured"}
+
+    result = service.run_next_frontier(db, discover=False, exclude_url_ids={3, 7})
+
+    assert result == {"status": "captured"}
+    service.frontier_runner.run_next.assert_called_once_with(
+        db,
+        discover=False,
+        exclude_url_ids={3, 7},
+    )
+
+
 def test_capture_url_uses_script_execution() -> None:
     db = MagicMock()
     execution_result = type(
@@ -64,6 +92,34 @@ def test_capture_url_uses_script_execution() -> None:
         "capture_kind": "get",
         "result": {"ok": True},
     }
+
+
+def test_capture_url_can_disable_discovery_without_changing_default_call() -> None:
+    db = MagicMock()
+    execution_result = type(
+        "ExecutionResult",
+        (),
+        {
+            "script_path": "/tmp/script.py",
+            "script_id": 4,
+            "capture_id": 12,
+            "capture_kind": "get",
+            "result": {"ok": True},
+        },
+    )()
+    service = ArchiveService()
+    service.site_ai_generation = None
+    service.script_execution = MagicMock()
+    service.script_execution.execute_url.return_value = execution_result
+
+    with patch("webarchiver.application.archive_service.upsert_replay_urlkey_capture_index"):
+        service.capture_url(db, url="https://example.com", discover=False)
+
+    service.script_execution.execute_url.assert_called_once_with(
+        db,
+        url="https://example.com",
+        discover=False,
+    )
 
 
 def test_capture_url_does_not_hide_replay_index_database_failure() -> None:

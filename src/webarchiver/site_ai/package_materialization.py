@@ -9,7 +9,12 @@ from webarchiver.db.enums import ScriptStatus
 from webarchiver.db.models import CrawlerScript
 from webarchiver.site_ai.codec_governance import prepare_codec_template
 from webarchiver.site_ai.codec_loader import codec_relative_for_script
-from webarchiver.site_ai.contracts import CrawlerArtifactManifest, PlanRegistration, SiteAiPackageManifest
+from webarchiver.site_ai.contracts import (
+    CrawlerArtifactManifest,
+    LiveCheck,
+    PlanRegistration,
+    SiteAiPackageManifest,
+)
 from webarchiver.site_ai.errors import SitePackageError
 from webarchiver.site_ai.trial_governance import create_staging_package
 from webarchiver.site_ai.package_crawlers import (
@@ -58,6 +63,7 @@ def materialize_site_package(
     crawler_supersedes: dict[str, int] | None = None,
     plans_module_path: str | None = None,
     plans: dict[str, int | None | dict[str, object]] | None = None,
+    live_checks: list[LiveCheck | dict[str, object]] | None = None,
 ) -> dict[str, object]:
     """Copy authored crawlers, codecs, router — and optionally plans.py with
     its manifest.plans registrations — into a staging site package."""
@@ -139,6 +145,7 @@ def materialize_site_package(
         script_id=resolved_target_script_id,
         crawlers=crawler_manifest,
         plans=plan_registrations,
+        live_checks=list(live_checks or []),
         status="staging",
         entrypoints={"router": "router.py"},
     )
@@ -174,6 +181,9 @@ def materialize_site_package(
         "codec_path": str(package_dir / route_scripts[0]["codec_relative_path"]),
         "codec_paths": [str(package_dir / item["codec_relative_path"]) for item in route_scripts],
         "manifest_path": str(package_dir / "manifest.json"),
+        "live_checks": [
+            check.model_dump(mode="json") for check in manifest.live_checks
+        ],
     }
 
 

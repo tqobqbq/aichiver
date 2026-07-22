@@ -4,11 +4,11 @@ from datetime import UTC, datetime
 
 from sqlalchemy.orm import Session
 
+from webarchiver.application.topic_term_mining import mine_topic_terms_from_content
 from webarchiver.db.enums import TopicPageLabel, TopicTermStatus
 from webarchiver.db.models import TopicPageLabelRecord, TopicTermCandidate, GetUrl
 from webarchiver.application.topic_review_payloads import (
     LABEL_STUDIO_IMPORT_PROFILE,
-    candidate_terms_from_url,
     is_reviewable_url,
     label_studio_agreement_status,
     label_studio_choice,
@@ -18,13 +18,12 @@ from webarchiver.application.topic_review_payloads import (
     label_studio_selected_prediction,
     label_studio_task,
     label_studio_url_id,
-    normalize_term_key,
     serialize_review_candidate,
     serialize_term_candidate,
     serialize_training_example,
-    term_example,
     training_dataset_evaluation_report,
 )
+from webarchiver.scoring.term_mining import TermMiningParameters
 
 
 class TopicReviewService:
@@ -159,52 +158,22 @@ class TopicReviewService:
         db.commit()
         return candidate
 
-    def mine_term_candidates(self, db: Session, *, limit: int = 50) -> list[dict[str, object]]:
-        rows = (
-            db.query(GetUrl, TopicPageLabelRecord)
-            .join(TopicPageLabelRecord, TopicPageLabelRecord.url_id == GetUrl.id)
-            .filter(TopicPageLabelRecord.label.in_((TopicPageLabel.STRONG, TopicPageLabel.IRRELEVANT)))
-            .limit(max(limit * 20, limit))
-            .all()
-        )
-        existing_by_term = {normalize_term_key(row.term): row for row in db.query(TopicTermCandidate).all()}
-        mined: dict[str, dict[str, object]] = {}
-        terms_by_key: dict[str, str] = {}
-        for url, label in rows:
-            for term in candidate_terms_from_url(url):
-                key = normalize_term_key(term)
-                if not key:
-                    continue
-                terms_by_key.setdefault(key, term)
-                evidence = mined.setdefault(key, {"strong_count": 0, "irrelevant_count": 0, "examples": []})
-                if label.label == TopicPageLabel.STRONG:
-                    evidence["strong_count"] = int(evidence["strong_count"]) + 1
-                    examples = evidence["examples"]
-                    if isinstance(examples, list) and len(examples) < 5:
-                        examples.append(term_example(url))
-                elif label.label == TopicPageLabel.IRRELEVANT:
-                    evidence["irrelevant_count"] = int(evidence["irrelevant_count"]) + 1
+    def mine_content_term_candidates(self, db: Session, *, limit: int = 50) -> dict[str, object]:
+        """Mine candidates from captured readable text, never from URL identity.
 
-        candidates: list[TopicTermCandidate] = []
-        for key, evidence in mined.items():
-            if int(evidence["strong_count"]) <= int(evidence["irrelevant_count"]):
-                continue
-            term = terms_by_key[key]
-            candidate = existing_by_term.get(key)
-            if candidate is None:
-                candidate = TopicTermCandidate(
-                    term=term,
-                    evidence_json=evidence,
-                    status=TopicTermStatus.PENDING,
-                )
-                db.add(candidate)
-            else:
-                candidate.evidence_json = evidence
-            candidates.append(candidate)
-            if len(candidates) >= limit:
-                break
-        db.commit()
-        return [serialize_term_candidate(candidate) for candidate in candidates]
+        The content miner owns corpus construction, contrastive scoring, and
+        candidate upserts. This service only adapts its run result to the
+        review API, so there is one authoritative vocabulary source.
+        """
+        limit = max(1, int(limit))
+        run = mine_topic_terms_from_content(
+            db,
+            parameters=TermMiningParameters(top_k=limit),
+        )
+        return {
+            "run": run,
+            "items": self.list_term_candidates(db, limit=limit),
+        }
 
     def record_page_label(
         self,

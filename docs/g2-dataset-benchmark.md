@@ -24,7 +24,7 @@ Internet Archive 获取。第三方数据和完整 JSON 报告位于 `.artifacts
 | # | 可验收能力 | 通用数据集 | 本轮结论 |
 |---|---|---|---|
 | 1 | topic profile / seed | 无公认 gold | 仅 JSON/config 单测；语义正确性仍需任务方定义。 |
-| 2 | HTML/网络候选抽链与上下文 | WebKB 可作 in-corpus 代理 | 只读对照中，`normalize_url` 层 edge P/R=`0.877/0.840`，canonical 层 `0.869/0.913`；WebKB `link-to` 不是完整网页边标注，且几乎不能覆盖 title/aria/DOM-region。 |
+| 2 | HTML/网络候选抽链与上下文 | WebKB 可作 in-corpus 代理 | 只读对照中，`normalize_url` 层 edge P/R=`0.877/0.840`，canonical 层 `0.869/0.913`；WebKB `link-to` 不是完整网页边标注，且只能近似覆盖可见 neighborhood 与 DOM region。 |
 | 3 | URL normalize、安全硬门、canonical identity、domain gate | WPT 直接覆盖 parser/serializer，业务安全策略仅部分覆盖 | 正式 WPT benchmark 已跑；domain health/robots 状态仍靠 fixture。 |
 | 4 | 链接特征与 topic/discovery score（规则 + FTRL 输入） | WebKB 页面标签、anchor、neighborhood、link graph | 正式四校留一 link scorer benchmark 已跑。 |
 | 5 | probability admission、asset 分流、canonical dedup/upsert | WebKB threshold/replay 代理 | relevance admission 可测；asset、数据库冲突和 domain gate 仍靠单测。 |
@@ -34,7 +34,7 @@ Internet Archive 获取。第三方数据和完整 JSON 报告位于 `.artifacts
 | 9 | readable text 与页面质量 | Dragnet useful-text gold | 1,381 页全量 benchmark 已跑；Dragnet 没有负例质量标签。 |
 | 10 | page topic score、reward shaping、duplicate/hub credit | WebKB page label + Dragnet probes | page scorer 有直接 gold；reward 只有代数/顺序探针，没有完整 frontier utility gold。 |
 | 11 | 在线 FTRL 更新与 WAFT 持久化 | 无通用 gold | 仅 sequential/unit/persistence 测试；公共语料没有本项目行为日志和在线模型状态。 |
-| 12 | term mining、profile review、active learning/labels | WebKB held-out occurrence-lift 代理 | term mining 跨站代理已跑；人工术语接受、review API 与标签工作流仍靠 fixture。 |
+| 12 | term mining、profile review、active learning/labels | WebKB held-out occurrence-lift 代理 | 无 host 的正文对比 term-mining 代理已跑；人工术语接受、review API 与标签工作流仍靠 fixture。 |
 
 补充数据集如 BEIR/MIRACL、Inspec/SemEval/KP20k、Common Crawl/ClueWeb/TREC
 可以扩展主题检索、关键词和网页规模测试，但都缺少完整的 crawl link utility、

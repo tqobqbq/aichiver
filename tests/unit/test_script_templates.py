@@ -1,5 +1,7 @@
 import ast
 
+import pytest
+
 from webarchiver.script_runtime.templates import render_script_template
 
 
@@ -110,15 +112,11 @@ def test_render_script_template_escapes_render_label_as_source_and_html_literal(
     assert 'generated:"bad"<script>alert(1)</script>' not in content
 
 
-def test_render_script_template_uses_live_candidate_evaluation_hook_for_biases() -> None:
-    content = render_script_template(
-        class_name="MyGeneratedScript",
-        module_capture_transport="webarchiver.capture.requests_capture.fetch_url",
-        script_tables=["generated_records"],
-        extra_logic={"thread_bias": True},
-    )
-
-    ast.parse(content)
-    assert "def evaluate_url_candidate(self, candidate, context):" in content
-    assert "super().evaluate_url_candidate(candidate, context)" in content
-    assert "discovered_priority" not in content
+def test_render_script_template_rejects_url_path_bias_hints() -> None:
+    with pytest.raises(ValueError, match="URL path bias template hints"):
+        render_script_template(
+            class_name="MyGeneratedScript",
+            module_capture_transport="webarchiver.capture.requests_capture.fetch_url",
+            script_tables=["generated_records"],
+            extra_logic={"thread_bias": True},
+        )

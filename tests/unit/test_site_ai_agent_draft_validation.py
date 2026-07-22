@@ -12,8 +12,10 @@ from webarchiver.site_ai.agent_draft_validation import (
     validate_agent_draft,
 )
 from webarchiver.site_ai.agent_lease import FinishArtifacts
+from webarchiver.site_ai.codec_governance import prepare_codec_template
 from webarchiver.site_ai.template_tree.codec import to_codec_html
 from webarchiver.site_ai.template_tree.model import Hole, Template
+from webarchiver.site_ai.template_tree.plan import compile_codec_html
 
 
 def _codec_source() -> str:
@@ -95,6 +97,7 @@ def _write_valid_draft(root: Path, *, with_plans: bool = False) -> FinishArtifac
         codecs=["0.codec.html"],
         router="router.py",
         plans=plans,
+        live_checks=[{"url": "https://example.com/", "page_type": "page", "crawler": "0.py", "source_capture_ids": [1], "record_types": ["page"], "required_fields": ["source_url", "title"], "min_records": 1}],
     )
 
 
@@ -160,6 +163,125 @@ def test_validate_agent_draft_accepts_complete_package_and_reports_hashes(
     assert all(len(digest) == 64 for digest in hashes.values())
 
 
+def test_validate_agent_draft_accepts_live_check_matching_codec_contract(
+    tmp_path,
+) -> None:
+    root = tmp_path / "draft"
+    base = _write_valid_draft(root)
+    artifacts = FinishArtifacts(
+        scripts=base.scripts,
+        codecs=base.codecs,
+        router=base.router,
+        live_checks=[
+            {
+                "url": "https://example.com/items/1",
+                "page_type": "article detail",
+                "crawler": "0.py",
+                "source_capture_ids": [1, 2],
+                "record_types": ["article"],
+                "required_fields": ["source_url", "title"],
+                "min_records": 1,
+            }
+        ],
+    )
+
+    report = validate_agent_draft(
+        draft_root=root,
+        artifacts=artifacts,
+        apex_hostname="example.com",
+        strict_live_contract=True,
+    )
+
+    assert report["live_check_contract_issues"] == []
+    assert report["live_check_contracts"] == [
+        {
+            "crawler": "0.py",
+            "codec": "0.codec.html",
+            "record_types": ["article"],
+            "known_fields": ["source_url", "title"],
+            "known_field_count": 2,
+            "issues": [],
+        }
+    ]
+
+
+def test_validate_agent_draft_rejects_unexecutable_live_check_contract(
+    tmp_path,
+) -> None:
+    root = tmp_path / "draft"
+    base = _write_valid_draft(root)
+    (root / "0.codec.html").write_text(
+        to_codec_html(
+            Template(
+                page_type="type-0",
+                parts=[
+                    '<main><meta name="description" content="',
+                    Hole(field="meta_content"),
+                    '"></main>',
+                ],
+            )
+        ),
+        encoding="utf-8",
+    )
+    raw_media_field = "script.props.pageProps.items[0].image"
+    artifacts = FinishArtifacts(
+        scripts=base.scripts,
+        codecs=base.codecs,
+        router=base.router,
+        live_checks=[
+            {
+                "url": "https://example.com/items/1",
+                "page_type": "article detail",
+                "crawler": "0.py",
+                "source_capture_ids": [1, 2],
+                "record_types": ["article"],
+                "required_fields": [
+                    "source_url",
+                    "title",
+                    "page.title",
+                    "meta_content",
+                ],
+                "min_records": 1,
+                "expect_media": True,
+                "media_fields": [raw_media_field],
+            }
+        ],
+    )
+
+    with pytest.raises(DraftValidationError) as raised:
+        validate_agent_draft(
+            draft_root=root,
+            artifacts=artifacts,
+            apex_hostname="example.com",
+            strict_live_contract=True,
+        )
+
+    issues = raised.value.report["live_check_contract_issues"]
+    assert any("record_types ['article'] do not match codec types ['type-0']" in issue for issue in issues)
+    assert any(
+        "required_fields field 'title' is not a flat field declared by the codec schema"
+        in issue
+        for issue in issues
+    )
+    assert any(
+        "required_fields field 'page.title' is not a flat field declared by the codec schema"
+        in issue
+        for issue in issues
+    )
+    assert any("required_fields field 'meta_content' is a provisional generic name" in issue for issue in issues)
+    assert any(f"media_fields field '{raw_media_field}' is a raw embedded path" in issue for issue in issues)
+    assert all(
+        "live_check_contracts.known_fields" in issue
+        and "validate_codec.live_contract.fields" in issue
+        for issue in issues
+        if " field " in issue
+    )
+    assert raised.value.report["live_check_contracts"][0]["known_fields"] == [
+        "meta_content",
+        "source_url",
+    ]
+
+
 def test_validate_agent_draft_reports_all_python_contract_failures(tmp_path) -> None:
     root = tmp_path / "draft"
     artifacts = _write_valid_draft(root, with_plans=True)
@@ -190,12 +312,13 @@ def test_validate_agent_draft_rejects_unsafe_paths_and_non_bijective_artifacts(
     tmp_path,
 ) -> None:
     root = tmp_path / "draft"
-    _write_valid_draft(root)
+    artifacts = _write_valid_draft(root)
     (root / "1.codec.html").write_text(_codec_source(), encoding="utf-8")
     artifacts = FinishArtifacts(
         scripts=["0.py", "0.py"],
         codecs=["1.codec.html"],
         router="../router.py",
+        live_checks=[{"url": "https://example.com/", "page_type": "page", "crawler": "0.py", "source_capture_ids": [1], "record_types": ["page"], "required_fields": ["source_url", "title"], "min_records": 1}],
     )
 
     with pytest.raises(DraftValidationError) as raised:
@@ -1090,7 +1213,7 @@ def test_validate_agent_draft_requires_semantic_name_for_indivisible_generic_ric
     targets = tuple(raised.value.report["semantic_review_targets"]["0.codec.html"])
     assert targets == ("region_1",)
     assert "Rich [region_1[Details]]" in issue
-    assert "each must leave region_N by finish" in issue
+    assert "each must leave a semantic name or become non-stored/opaque by finish" in issue
     assert "shared/separable => literal/opt + named leaves" in issue
     assert "focused evidence proves indivisible => one rich var renamed by adjacent label" in issue
     assert "<p>" not in issue
@@ -1119,34 +1242,30 @@ def test_validate_agent_draft_frozen_targets_do_not_roll_into_noise_holes(
     root = tmp_path / "draft"
     artifacts = _write_valid_draft(root)
 
-    def source(first: str, second: str) -> str:
-        return _review_codec_source(
-            [
-                "<main><h1>",
-                Hole(field="title"),
-                "</h1><section id='a'>",
-                Hole(field=first, content_kind="rich_html"),
-                "</section><section id='b'>",
-                Hole(field=second, content_kind="rich_html"),
-                "</section><aside>",
-                Hole(field="region_3", content_kind="rich_html"),
-                "</aside></main>",
-            ]
-        )
+    def source(fields: list[str]) -> str:
+        parts: list[str | Hole] = ["<main><h1>", Hole(field="title"), "</h1>"]
+        for index, field in enumerate(fields, start=1):
+            parts.extend(
+                [
+                    f"<section id='s{index}'>",
+                    Hole(field=field, content_kind="rich_html"),
+                    "</section>",
+                ]
+            )
+        parts.append("</main>")
+        return _review_codec_source(parts)
 
-    samples = [
-        {
-            "html": "<main><h1>Alpha</h1><section id='a'><p>A</p></section>"
-            "<section id='b'><b>B</b></section><aside><i>C</i></aside></main>"
-        },
-        {
-            "html": "<main><h1>Beta</h1><section id='a'><div>D</div></section>"
-            "<section id='b'><strong>E</strong></section>"
-            "<aside><em>F</em></aside></main>"
-        },
-    ]
+    def sample(title: str, tag: str) -> dict[str, str]:
+        sections = "".join(
+            f"<section id='s{index}'><{tag}>{index}</{tag}></section>"
+            for index in range(1, 10)
+        )
+        return {"html": f"<main><h1>{title}</h1>{sections}</main>"}
+
+    samples = [sample("Alpha", "p"), sample("Beta", "div")]
     _install_historical_samples(monkeypatch, samples)
-    (root / "0.codec.html").write_text(source("region_1", "region_2"), encoding="utf-8")
+    generic_fields = [f"region_{index}" for index in range(1, 10)]
+    (root / "0.codec.html").write_text(source(generic_fields), encoding="utf-8")
 
     with Session() as db, pytest.raises(DraftValidationError) as raised:
         validate_agent_draft(
@@ -1159,8 +1278,9 @@ def test_validate_agent_draft_frozen_targets_do_not_roll_into_noise_holes(
         )
 
     targets = tuple(raised.value.report["semantic_review_targets"]["0.codec.html"])
-    assert targets == ("region_1", "region_2")
-    (root / "0.codec.html").write_text(source("details_a", "details_b"), encoding="utf-8")
+    assert targets == tuple(f"region_{index}" for index in range(1, 9))
+    repaired_fields = [f"details_{index}" for index in range(1, 9)] + ["region_9"]
+    (root / "0.codec.html").write_text(source(repaired_fields), encoding="utf-8")
 
     with Session() as db:
         report = validate_agent_draft(
@@ -1445,6 +1565,305 @@ def test_validate_agent_draft_accepts_rich_values_without_shared_markup_candidat
             "must_lift_count": 0,
         }
     }
+
+
+def _detail_artifacts(*, primary_field: str) -> FinishArtifacts:
+    return FinishArtifacts(
+        scripts=["0.py"],
+        codecs=["0.codec.html"],
+        router="router.py",
+        live_checks=[
+            {
+                "url": "https://example.com/items/1",
+                "page_type": "article-detail",
+                "page_role": "detail",
+                "crawler": "0.py",
+                "source_capture_ids": [1],
+                "record_types": ["article"],
+                "required_fields": ["source_url", "title", primary_field],
+                "primary_content_fields": [primary_field],
+            }
+        ],
+    )
+
+
+def test_validate_agent_draft_rejects_metadata_only_detail_primary_content(
+    monkeypatch,
+    tmp_path,
+) -> None:
+    root = tmp_path / "draft"
+    artifacts = _write_valid_draft(root)
+    (root / "0.codec.html").write_text(
+        _review_codec_source(
+            [
+                '<html><head><meta property="og:description" content="',
+                Hole(field="body"),
+                '"></head><body><main><h1>',
+                Hole(field="title"),
+                "</h1></main></body></html>",
+            ]
+        ),
+        encoding="utf-8",
+    )
+    _install_historical_samples(
+        monkeypatch,
+        [
+            {
+                "capture_id": 1,
+                "url": "https://example.com/items/1",
+                "html": '<html><head><meta property="og:description" content="Summary A">'
+                "</head><body><main><h1>Alpha</h1></main></body></html>",
+            },
+            {
+                "capture_id": 2,
+                "url": "https://example.com/items/2",
+                "html": '<html><head><meta property="og:description" content="Summary B">'
+                "</head><body><main><h1>Beta</h1></main></body></html>",
+            },
+        ],
+    )
+
+    with Session() as db, pytest.raises(DraftValidationError) as raised:
+        validate_agent_draft(
+            draft_root=root,
+            artifacts=_detail_artifacts(primary_field="body"),
+            apex_hostname="example.com",
+            db=db,
+            apex_domain_id=7,
+            storage_factory=lambda: object(),
+            strict_live_contract=True,
+        )
+
+    assert any(
+        "primary_content_fields field 'body' is present only in document metadata tags"
+        in issue
+        for issue in raised.value.report["live_check_contract_issues"]
+    )
+
+
+def test_validate_agent_draft_accepts_reader_facing_detail_primary_content(
+    monkeypatch,
+    tmp_path,
+) -> None:
+    root = tmp_path / "draft"
+    _write_valid_draft(root)
+    (root / "0.codec.html").write_text(
+        _review_codec_source(
+            [
+                "<html><body><main><h1>",
+                Hole(field="title"),
+                "</h1><article>",
+                Hole(field="body"),
+                "</article></main></body></html>",
+            ]
+        ),
+        encoding="utf-8",
+    )
+    _install_historical_samples(
+        monkeypatch,
+        [
+            {
+                "capture_id": 1,
+                "url": "https://example.com/items/1",
+                "html": "<html><body><main><h1>Alpha</h1><article>Full text A"
+                "</article></main></body></html>",
+            },
+            {
+                "capture_id": 2,
+                "url": "https://example.com/items/2",
+                "html": "<html><body><main><h1>Beta</h1><article>Full text B"
+                "</article></main></body></html>",
+            },
+        ],
+    )
+
+    with Session() as db:
+        report = validate_agent_draft(
+            draft_root=root,
+            artifacts=_detail_artifacts(primary_field="body"),
+            apex_hostname="example.com",
+            db=db,
+            apex_domain_id=7,
+            storage_factory=lambda: object(),
+            strict_live_contract=True,
+        )
+
+    assert report["status"] == "ok"
+    assert report["live_check_contract_issues"] == []
+    assert report["primary_content_issues"] == []
+    assert report["primary_content_evidence"][0]["missing_by_sample"] == []
+    assert len(report["runtime_contract_checks"]) == 2
+    assert all(
+        row["record_view"] is True
+        and row["render"] is True
+        and row["status"] == "ok"
+        for row in report["runtime_contract_checks"]
+    )
+    assert report["runtime_contract_issues"] == []
+
+
+def test_validate_agent_draft_defers_runtime_only_detail_content_to_live(
+    monkeypatch,
+    tmp_path,
+) -> None:
+    root = tmp_path / "draft"
+    _write_valid_draft(root)
+    runtime_codec = to_codec_html(
+        Template(
+            page_type="article-detail",
+            url_patterns=("/items/*",),
+            meta={
+                "apex_hostname": "example.com",
+                "record_schema": {
+                    "record_type": "article",
+                    "required_fields": ["source_url", "title", "body"],
+                    "optional_fields": [],
+                    "key_fields": ["source_url"],
+                },
+                "semantic_policy": {"useful_data": ["title", "body"]},
+                "runtime_enrichment": {"fields": ["body"]},
+                "runtime_asserts": {
+                    "body_not_empty": True,
+                    "render_must_include": ["title", "body"],
+                },
+            },
+            parts=[
+                "<html><body><main><h1>",
+                Hole(field="title"),
+                "</h1></main></body></html>",
+            ],
+        )
+    )
+    (root / "0.codec.html").write_text(runtime_codec, encoding="utf-8")
+    _install_historical_samples(
+        monkeypatch,
+        [
+            {
+                "capture_id": 1,
+                "url": "https://example.com/items/1",
+                "html": "<html><body><main><h1>Alpha</h1></main></body></html>",
+            },
+            {
+                "capture_id": 2,
+                "url": "https://example.com/items/2",
+                "html": "<html><body><main><h1>Beta</h1></main></body></html>",
+            },
+        ],
+    )
+
+    with Session() as db:
+        report = validate_agent_draft(
+            draft_root=root,
+            artifacts=_detail_artifacts(primary_field="body"),
+            apex_hostname="example.com",
+            db=db,
+            apex_domain_id=7,
+            storage_factory=lambda: object(),
+            strict_live_contract=True,
+        )
+
+    assert report["status"] == "ok"
+    assert report["primary_content_issues"] == []
+    assert report["primary_content_evidence"][0][
+        "runtime_enrichment_fields_deferred_to_live"
+    ] == ["body"]
+    assert report["runtime_contract_issues"] == []
+
+
+def test_runtime_contract_projects_unlisted_codec_fields_before_assertion() -> None:
+    template = prepare_codec_template(
+        Template(
+            page_type="article-detail",
+            meta={
+                "apex_hostname": "example.com",
+                "record_schema": {
+                    "record_type": "article",
+                    "required_fields": ["source_url", "title"],
+                    "optional_fields": [],
+                    "key_fields": ["source_url"],
+                },
+                "semantic_policy": {"useful_data": ["title"]},
+                "runtime_asserts": {"body_not_empty": False},
+            },
+            parts=[
+                "<main><h1>",
+                Hole(field="title"),
+                "</h1><aside>",
+                Hole(field="region_71"),
+                "</aside></main>",
+            ],
+        ),
+        apex_hostname="example.com",
+    )
+    plan = compile_codec_html(to_codec_html(template), cache=False)
+    checks, failures = agent_draft_validation._validate_runtime_contract_samples(
+        "0.codec.html",
+        template,
+        plan,
+        [
+            {
+                "capture_id": 1,
+                "url": "https://example.com/items/1",
+                "html": "<main><h1>Alpha</h1><aside>layout-a</aside></main>",
+            },
+            {
+                "capture_id": 2,
+                "url": "https://example.com/items/2",
+                "html": "<main><h1>Beta</h1><aside>layout-b</aside></main>",
+            },
+        ],
+    )
+
+    assert failures == []
+    assert all(row["record_view"] is True and row["render"] is True for row in checks)
+
+
+def test_validate_agent_draft_rejects_historical_runtime_record_contract(
+    monkeypatch,
+    tmp_path,
+) -> None:
+    root = tmp_path / "draft"
+    artifacts = _write_valid_draft(root)
+    codec = _review_codec_source(
+        ["<html><body><main><h1>", Hole(field="title"), "</h1></main></body></html>"]
+    )
+    template = agent_draft_validation.from_codec_html(codec)
+    template.meta["runtime_asserts"] = {
+        "body_not_empty": True,
+        "render_must_include": ["title"],
+    }
+    (root / "0.codec.html").write_text(
+        to_codec_html(template),
+        encoding="utf-8",
+    )
+    _install_historical_samples(
+        monkeypatch,
+        [
+            {
+                "capture_id": 1,
+                "url": "https://example.com/items/1",
+                "html": "<html><body><main><h1>Alpha</h1></main></body></html>",
+            }
+        ],
+    )
+
+    with Session() as db, pytest.raises(DraftValidationError) as raised:
+        validate_agent_draft(
+            draft_root=root,
+            artifacts=artifacts,
+            apex_hostname="example.com",
+            db=db,
+            apex_domain_id=7,
+            storage_factory=lambda: object(),
+            strict_live_contract=True,
+        )
+
+    assert raised.value.report["runtime_contract_issues"][0][
+        "failure_kind"
+    ] == "record_assert_fail"
+    assert "record_view body is empty" in raised.value.report[
+        "runtime_contract_issues"
+    ][0]["message"]
 
 
 def test_router_contract_failure_is_a_replace_entire_file_target() -> None:
