@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import webarchiver.scoring.lexical as lexical
+
 from webarchiver.application.frontier_feedback import training_reward
 from webarchiver.scoring.scale import clamp_score
 from webarchiver.scoring.topic_page_scorer import score_topic_page
@@ -59,6 +61,51 @@ def test_score_topic_page_ignores_title_and_non_visible_link_attributes() -> Non
     )
 
     assert score_topic_page(first, profile) == score_topic_page(second, profile) == 10
+
+
+def test_score_topic_page_uses_lexical_boundaries_for_short_words() -> None:
+    profile = _profile(
+        canonical_name="art",
+        aliases=(),
+        approved_terms=(),
+        negative_terms=(),
+    )
+
+    assert score_topic_page("<p>article cart</p>", profile) == 0
+    assert score_topic_page("<p>an art exhibit</p>", profile) == 25
+
+
+def test_score_topic_page_does_not_count_overlapping_phrase_hits() -> None:
+    profile = _profile(
+        canonical_name="a a",
+        aliases=(),
+        approved_terms=(),
+        negative_terms=(),
+    )
+
+    # Three non-overlapping phrase occurrences stay below the density threshold.
+    assert score_topic_page("<p>a a a a a a</p>", profile) == 25
+
+
+def test_score_topic_page_tokenizes_once_for_a_large_word_lexicon(monkeypatch) -> None:
+    calls = 0
+    original = lexical.lexical_words
+
+    def counted(value):
+        nonlocal calls
+        calls += 1
+        return original(value)
+
+    monkeypatch.setattr(lexical, "lexical_words", counted)
+    profile = _profile(
+        canonical_name="topic",
+        aliases=(),
+        approved_terms=tuple(f"term{index}" for index in range(200)),
+        negative_terms=(),
+    )
+
+    assert score_topic_page("<p>topic term199</p>", profile) == 35
+    assert calls == 1
 
 
 def test_training_reward_bands_match_page_score_thresholds() -> None:

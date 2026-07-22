@@ -102,7 +102,9 @@ def test_frontier_small_local_crawl_admits_trains_and_fetches(tmp_path, monkeypa
             assert candidate.last_attempted_at is None
             assert candidate.topic_score >= 70
             assert candidate.score >= 60
-            assert candidate.uncertainty <= 30
+            # Rule priority is independent from the cold FTRL reliability
+            # estimate: no online update has happened yet.
+            assert candidate.uncertainty == 100
 
             run = service.run_next_frontier(db)
             assert run is not None

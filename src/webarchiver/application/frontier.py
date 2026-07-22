@@ -10,7 +10,9 @@ different threads and sessions.
 from __future__ import annotations
 
 import time
+from dataclasses import replace
 from datetime import UTC, datetime
+from threading import RLock
 from typing import AbstractSet
 
 from sqlalchemy.orm import Session
@@ -26,8 +28,13 @@ from webarchiver.application.script_execution_types import (
     TrialCapturedResult,
     TrialExecutionError,
 )
-from webarchiver.application.sweep_frontier import SweepFrontier, SweepItem, SweepOutcome, SweepPoll
-from webarchiver.candidate_discovery.fast_feedback import FAST_LANE
+from webarchiver.application.sweep_frontier import (
+    SweepFrontier,
+    SweepItem,
+    SweepOutcome,
+    SweepPoll,
+)
+from webarchiver.candidate_discovery.fast_feedback import FAST_LANE, FastFeedbackTicket
 from webarchiver.candidate_discovery.pending import PENDING_TRAINING_FEATURES
 from webarchiver.capture.base import is_html_content_type
 from webarchiver.capture.politeness import RateLimitDeferred
@@ -37,7 +44,15 @@ from webarchiver.scheduler.domain_identity import extract_apex_domain
 
 
 _FAST_LANE_MISSING_TTL_SECONDS = 30.0
+_FRONTIER_RUNTIME_LOCK = RLock()
 
+
+def _discard_feedback_ticket(ticket: FastFeedbackTicket) -> None:
+    if ticket.attempt_id is not None:
+        PENDING_TRAINING_FEATURES.discard(
+            ticket.url_id,
+            attempt_id=ticket.attempt_id,
+        )
 
 class FrontierRunner:
     def __init__(
@@ -68,9 +83,10 @@ class FrontierRunner:
         return self.sweep.status()
 
     def clear_runtime_frontier_queue(self) -> None:
-        self.sweep.clear()
-        self._fast_lane_missing_since.clear()
-        FAST_LANE.clear()
+        with _FRONTIER_RUNTIME_LOCK:
+            self.sweep.clear()
+            self._fast_lane_missing_since.clear()
+            FAST_LANE.clear(clear_callback=PENDING_TRAINING_FEATURES.clear)
 
     def flush(self, db: Session) -> int:
         return self.sweep.flush(db)
@@ -99,9 +115,18 @@ class FrontierRunner:
             # run_selected records every URL outcome itself; reaching here
             # means recording was pre-empted (e.g. the rollback raised).
             # Settle the selection non-durably so the barrier cannot jam.
+            if selected.feedback_attempt_id is not None:
+                PENDING_TRAINING_FEATURES.discard(
+                    selected.url_id,
+                    attempt_id=selected.feedback_attempt_id,
+                )
             self.sweep.record_outcome(
                 db,
-                SweepOutcome(url_id=selected.url_id, attempted_at=datetime.now(UTC), durable=False),
+                SweepOutcome(
+                    url_id=selected.url_id,
+                    attempted_at=datetime.now(UTC),
+                    durable=False,
+                ),
             )
             raise
 
@@ -117,6 +142,15 @@ class FrontierRunner:
         *,
         exclude_url_ids: AbstractSet[int] | None = None,
     ) -> SweepPoll:
+        with _FRONTIER_RUNTIME_LOCK:
+            return self._poll_next(db, exclude_url_ids=exclude_url_ids)
+
+    def _poll_next(
+        self,
+        db: Session,
+        *,
+        exclude_url_ids: AbstractSet[int] | None = None,
+    ) -> SweepPoll:
         """Poll fast lane first, then return the sweep's explicit event.
 
         A fast-feedback notification for an id already attempted in the
@@ -126,17 +160,24 @@ class FrontierRunner:
         """
 
         while True:
-            fast_id = FAST_LANE.pop()
-            if fast_id is None:
+            ticket = FAST_LANE.pop_ticket()
+            if ticket is None:
                 return self.sweep.poll_next(db, exclude_url_ids=exclude_url_ids)
+            fast_id = ticket.url_id
             if exclude_url_ids is not None and fast_id in exclude_url_ids:
+                _discard_feedback_ticket(ticket)
                 continue
             item, retry_missing = self._fast_lane_item(db, fast_id)
             if item is not None:
                 self._fast_lane_missing_since.pop(fast_id, None)
+                item = replace(
+                    item,
+                    feedback_attempt_id=ticket.attempt_id,
+                )
                 registered = self.sweep.register_fast_lane(db, item)
                 if registered is not None:
                     return registered
+                _discard_feedback_ticket(ticket)
             elif retry_missing:
                 # Discovery publishes the fast id inside the surrounding
                 # capture transaction. Another selection session may observe
@@ -149,13 +190,16 @@ class FrontierRunner:
                     now_mono,
                 )
                 if now_mono - missing_since < _FAST_LANE_MISSING_TTL_SECONDS:
-                    if not FAST_LANE.push(fast_id):
+                    if not FAST_LANE.requeue(ticket):
                         self._fast_lane_missing_since.pop(fast_id, None)
+                        _discard_feedback_ticket(ticket)
                 else:
                     self._fast_lane_missing_since.pop(fast_id, None)
+                    _discard_feedback_ticket(ticket)
                 return self.sweep.poll_next(db, exclude_url_ids=exclude_url_ids)
             else:
                 self._fast_lane_missing_since.pop(fast_id, None)
+                _discard_feedback_ticket(ticket)
 
     def run_selected(
         self,
@@ -227,6 +271,11 @@ class FrontierRunner:
             # Quota/pending is not a URL outcome: release the selection but
             # stamp nothing durable, so a later round retries once the trial
             # TTL clears.
+            if selected.feedback_attempt_id is not None:
+                PENDING_TRAINING_FEATURES.discard(
+                    selected.url_id,
+                    attempt_id=selected.feedback_attempt_id,
+                )
             self.sweep.record_outcome(
                 db,
                 SweepOutcome(url_id=selected.url_id, attempted_at=run_now, durable=False),
@@ -260,7 +309,11 @@ class FrontierRunner:
             script_id=result.script_id,
             capture_id=result.capture_id,
             capture_kind=result.capture_kind,
-            result={key: value for key, value in result_dict.items() if not str(key).startswith("_site_ai_")},
+            result={
+                key: value
+                for key, value in result_dict.items()
+                if not str(key).startswith("_site_ai_")
+            },
         )
         payload.update(frontier_capture_result_evidence.capture_result_evidence(result_dict))
 
@@ -340,9 +393,16 @@ class FrontierRunner:
         capture_id: int | None,
     ) -> None:
         if result_dict is not None:
-            _train_if_pending(selected.url_id, result_dict)
-        else:
-            PENDING_TRAINING_FEATURES.discard(selected.url_id)
+            _train_if_pending(
+                selected.url_id,
+                result_dict,
+                attempt_id=selected.feedback_attempt_id,
+            )
+        elif selected.feedback_attempt_id is not None:
+            PENDING_TRAINING_FEATURES.discard(
+                selected.url_id,
+                attempt_id=selected.feedback_attempt_id,
+            )
         self.sweep.record_outcome(
             db,
             SweepOutcome(
@@ -352,8 +412,19 @@ class FrontierRunner:
             ),
         )
 
-    def _record_failure(self, db: Session, selected: SweepItem, run_now: datetime, *, error_kind: str) -> None:
-        PENDING_TRAINING_FEATURES.discard(selected.url_id)
+    def _record_failure(
+        self,
+        db: Session,
+        selected: SweepItem,
+        run_now: datetime,
+        *,
+        error_kind: str,
+    ) -> None:
+        if selected.feedback_attempt_id is not None:
+            PENDING_TRAINING_FEATURES.discard(
+                selected.url_id,
+                attempt_id=selected.feedback_attempt_id,
+            )
         self.sweep.record_outcome(
             db,
             SweepOutcome(url_id=selected.url_id, attempted_at=run_now, error_kind=error_kind),
@@ -381,7 +452,12 @@ def _escalation_outcome(result: dict[str, object]) -> str | None:
     return str(outcome) if outcome else None
 
 
-def _train_if_pending(url_id: int, payload: dict[str, object]) -> None:
+def _train_if_pending(
+    url_id: int,
+    payload: dict[str, object],
+    *,
+    attempt_id: int | None = None,
+) -> None:
     """The only training entry point: pending hit + HTML page score, else drop.
 
     The gate is hard: the payload must carry both `page_topic_score` and an
@@ -389,7 +465,9 @@ def _train_if_pending(url_id: int, payload: dict[str, object]) -> None:
     non-HTML output — or omits the content type — cannot train; the informed
     cost is that header-less HTML captures never train either.
     """
-    pending = PENDING_TRAINING_FEATURES.pop(url_id)
+    if attempt_id is None:
+        return
+    pending = PENDING_TRAINING_FEATURES.pop(url_id, attempt_id=attempt_id)
     if pending is None:
         return
     page_topic_score = payload.get("page_topic_score")
@@ -403,14 +481,26 @@ def _train_if_pending(url_id: int, payload: dict[str, object]) -> None:
         page_quality=payload.get("page_quality"),
         relevant_child_count=payload.get("relevant_child_count"),
     )
+    calibration_paired = (
+        pending.served_expected_reward is not None
+        and pending.served_confidence is not None
+    )
     payload["candidate_learning"] = {
         "profile": "fast-feedback-training-v2",
         "trained": True,
         "page_topic_score": page_topic_score,
         "reward": reward,
+        "served_expected_reward": pending.served_expected_reward,
+        "served_confidence": pending.served_confidence,
+        "calibration_paired": calibration_paired,
         **components,
     }
-    update_expected_reward(pending.x, reward)
+    update_expected_reward(
+        pending.x,
+        reward,
+        served_expected_reward=pending.served_expected_reward,
+        served_confidence=pending.served_confidence,
+    )
 
 
 __all__ = ["FrontierRunner"]

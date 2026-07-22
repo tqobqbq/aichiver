@@ -3,7 +3,8 @@ from __future__ import annotations
 import random
 from collections import deque
 from threading import RLock
-from typing import Iterable
+from collections.abc import Callable, Iterable
+from dataclasses import dataclass
 
 from webarchiver.candidate_discovery.config import UrlFilterPolicy
 from webarchiver.candidate_discovery.types import UrlCandidate
@@ -63,34 +64,89 @@ class FastFeedbackLane:
 
     def __init__(self, *, capacity: int = 256) -> None:
         self._capacity = capacity
-        self._ids: deque[int] = deque()
+        self._tickets: deque[FastFeedbackTicket] = deque()
         self._members: set[int] = set()
         self._lock = RLock()
 
-    def push(self, url_id: int) -> bool:
+    def push(
+        self,
+        url_id: int,
+        *,
+        prepare: Callable[[], int | None] | None = None,
+    ) -> bool:
+        """Publish one ticket after its optional payload is ready.
+
+        ``prepare`` runs while the lane reservation is held and returns the
+        pending-cache attempt token.  Keeping that token beside the queue id
+        lets every terminal drop remove exactly the snapshot that published
+        the notification.
+        """
         with self._lock:
-            if url_id in self._members or len(self._ids) >= self._capacity:
+            if url_id in self._members or len(self._tickets) >= self._capacity:
                 return False
-            self._ids.append(url_id)
+            attempt_id = prepare() if prepare is not None else None
+            if prepare is not None and (
+                not isinstance(attempt_id, int)
+                or isinstance(attempt_id, bool)
+                or attempt_id < 1
+            ):
+                return False
+            self._tickets.append(FastFeedbackTicket(url_id, attempt_id))
             self._members.add(url_id)
             return True
 
-    def pop(self) -> int | None:
+    def requeue(self, ticket: FastFeedbackTicket) -> bool:
+        """Put an unprocessed ticket back without changing its token."""
+
         with self._lock:
-            if not self._ids:
+            if ticket.url_id in self._members or len(self._tickets) >= self._capacity:
+                return False
+            self._tickets.append(ticket)
+            self._members.add(ticket.url_id)
+            return True
+
+    def pop_ticket(self) -> FastFeedbackTicket | None:
+        with self._lock:
+            if not self._tickets:
                 return None
-            url_id = self._ids.popleft()
-            self._members.discard(url_id)
-            return url_id
+            ticket = self._tickets.popleft()
+            self._members.discard(ticket.url_id)
+            return ticket
+
+    def pop(self) -> int | None:
+        """Pop a URL id for callers that do not need the attempt token."""
+
+        ticket = self.pop_ticket()
+        return ticket.url_id if ticket is not None else None
 
     def size(self) -> int:
         with self._lock:
-            return len(self._ids)
+            return len(self._tickets)
 
-    def clear(self) -> None:
+    def clear(
+        self,
+        *,
+        clear_callback: Callable[[], None] | None = None,
+    ) -> tuple[FastFeedbackTicket, ...]:
+        """Clear queued tickets and optionally clear coupled state atomically.
+
+        The callback runs while the lane lock is held.  Publication acquires
+        the lane lock before preparing its pending snapshot, so a reset using
+        this hook cannot leave a newly published ticket without its snapshot.
+        """
         with self._lock:
-            self._ids.clear()
+            tickets = tuple(self._tickets)
+            self._tickets.clear()
             self._members.clear()
+            if clear_callback is not None:
+                clear_callback()
+            return tickets
+
+
+@dataclass(frozen=True, slots=True)
+class FastFeedbackTicket:
+    url_id: int
+    attempt_id: int | None = None
 
 
 FAST_LANE = FastFeedbackLane()

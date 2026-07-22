@@ -57,6 +57,7 @@ class SweepItem:
     apex_id: int
     topic_score: int | None = None
     apex_key: str = ""
+    feedback_attempt_id: int | None = None
 
 
 @dataclass(frozen=True, slots=True)

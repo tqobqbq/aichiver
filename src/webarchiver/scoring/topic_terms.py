@@ -1,14 +1,12 @@
 from __future__ import annotations
 
-import unicodedata
-
-def normalize_term(value: str) -> str:
-    return " ".join(unicodedata.normalize("NFKC", value).casefold().split())
+from webarchiver.scoring.lexical import any_terms_match
 
 
-def any_term_matches(text: str | None, terms: tuple[str, ...]) -> bool:
-    if not text:
-        return False
+def any_term_matches(text: str | None, terms: tuple[str, ...] | list[str]) -> bool:
+    """Return whether any term matches using its word/phrase/script boundary."""
 
-    normalized_text = normalize_term(text)
-    return any(normalize_term(term) in normalized_text for term in terms if normalize_term(term))
+    return any_terms_match(text, terms)
+
+
+__all__ = ["any_term_matches"]

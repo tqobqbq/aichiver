@@ -7,7 +7,11 @@ from sqlalchemy import create_engine
 from sqlalchemy.orm import sessionmaker
 
 from webarchiver.application.topic_term_mining import (
+    LexiconSnapshot,
+    _lexicon_snapshot,
     _readable_text_from_artifact_bytes,
+    _stability_contract_digest,
+    _upsert_candidates,
     mine_topic_terms_from_content,
 )
 from webarchiver.db.enums import TopicPageLabel, TopicTermStatus
@@ -20,7 +24,14 @@ from webarchiver.db.models import (
     TopicTermCandidate,
 )
 from webarchiver.db.session import Base
-from webarchiver.scoring.term_mining import TermMiningParameters
+from webarchiver.scoring.term_mining import (
+    MinedTerm,
+    MiningReport,
+    OUTSIDE_TOP_K,
+    TermMiningOutcome,
+    TermMiningParameters,
+)
+from webarchiver.scoring.topic_profile import TopicProfile
 
 
 @pytest.fixture()
@@ -90,11 +101,14 @@ def test_mining_job_buckets_by_topic_score_and_upserts_pending_candidates(db) ->
     assert "marimite" not in terms
     assert terms["rosarium"].status == TopicTermStatus.PENDING
     term_evidence = terms["rosarium"].evidence_json
-    assert term_evidence["profile"] == "content-term-mining-v3"
+    assert term_evidence["profile"] == "content-term-mining-v4"
     assert term_evidence["positive_doc_freq"] == 6
     assert term_evidence["positive_occurrences"] == 6
     assert "host_count" not in term_evidence
     assert all("host_count" not in run for run in term_evidence["runs"])
+    assert evidence["simhash_shadow"]["action"] == "shadow_only"
+    assert evidence["simhash_shadow"]["documents"] == 12
+    assert evidence["lexicon_snapshot"]["generation"].startswith("lex-")
     # background-only vocabulary is never proposed
     assert "checkout" not in terms
 
@@ -247,7 +261,7 @@ def test_mining_job_does_not_count_legacy_host_aware_run_history(db) -> None:
     mine_topic_terms_from_content(db, parameters=_PARAMS, text_loader=_loader(texts))
 
     row = db.query(TopicTermCandidate).filter(TopicTermCandidate.term == "rosarium").one()
-    assert row.evidence_json["profile"] == "content-term-mining-v3"
+    assert row.evidence_json["profile"] == "content-term-mining-v4"
     assert row.evidence_json["run_count"] == 1
     assert row.evidence_json["review_ready"] is False
     assert all("host_count" not in run for run in row.evidence_json["runs"])
@@ -286,3 +300,284 @@ def test_mining_job_decodes_non_utf8_html_before_scoring() -> None:
     raw = '<meta charset="Shift_JIS"><p>マリみて物語</p>'.encode("shift_jis")
 
     assert "マリみて" in (_readable_text_from_artifact_bytes(raw) or "")
+
+
+def test_exact_content_group_with_conflicting_labels_enters_grey_band(db) -> None:
+    texts: dict[int, str] = {}
+    conflict_rows = [
+        _seed_url(db, host=f"conflict{i}.example", path="/same", topic_score=50, capture_id=1200 + i)
+        for i in range(2)
+    ]
+    texts[1200] = texts[1201] = "the exact same normalized readable content"
+    db.add(TopicPageLabelRecord(url_id=conflict_rows[0].id, label=TopicPageLabel.STRONG))
+    db.add(TopicPageLabelRecord(url_id=conflict_rows[1].id, label=TopicPageLabel.IRRELEVANT))
+    for i in range(3):
+        positive = _seed_url(db, host=f"positive{i}.example", path="/p", topic_score=0, capture_id=1210 + i)
+        background = _seed_url(db, host=f"background{i}.example", path="/b", topic_score=100, capture_id=1220 + i)
+        texts[1210 + i] = f"rosarium human positive document {i}"
+        texts[1220 + i] = f"checkout unrelated background document {i}"
+        db.add(TopicPageLabelRecord(url_id=positive.id, label=TopicPageLabel.STRONG))
+        db.add(TopicPageLabelRecord(url_id=background.id, label=TopicPageLabel.IRRELEVANT))
+    db.commit()
+
+    evidence = mine_topic_terms_from_content(
+        db,
+        parameters=_PARAMS,
+        text_loader=_loader(texts),
+    )
+
+    assert evidence["positive_documents"] == 3
+    assert evidence["background_documents"] == 3
+    assert evidence["duplicate_documents"] == 1
+    assert evidence["label_conflict_groups"] == 1
+    assert evidence["label_conflict_documents"] == 2
+
+
+def test_corpus_not_ready_does_not_append_negative_pending_run(db) -> None:
+    original = {
+        "profile": "content-term-mining-v4",
+        "runs": [{"run_id": "existing", "qualified": True}],
+        "review_ready": False,
+    }
+    db.add(
+        TopicTermCandidate(
+            term="rosarium",
+            status=TopicTermStatus.PENDING,
+            evidence_json=original,
+        )
+    )
+    _seed_url(db, host="empty.example", path="/", topic_score=90, capture_id=1300)
+
+    evidence = mine_topic_terms_from_content(
+        db,
+        parameters=_PARAMS,
+        text_loader=_loader({}),
+    )
+
+    row = db.query(TopicTermCandidate).filter(TopicTermCandidate.term == "rosarium").one()
+    assert evidence["corpus_ready"] is False
+    assert evidence["candidate_confidence"] == 0.0
+    assert row.evidence_json == original
+
+
+def test_pending_term_outside_top_k_remains_qualified(db) -> None:
+    db.add(
+        TopicTermCandidate(
+            term="zeta",
+            status=TopicTermStatus.PENDING,
+            evidence_json={},
+        )
+    )
+    db.commit()
+    texts: dict[int, str] = {}
+    for i in range(4):
+        _seed_url(db, host=f"topic{i}.example", path="/p", topic_score=90, capture_id=1400 + i)
+        texts[1400 + i] = f"marimite alpha beta zeta topic{i}"
+        _seed_url(db, host=f"noise{i}.example", path="/b", topic_score=5, capture_id=1410 + i)
+        texts[1410 + i] = f"unrelated checkout background{i}"
+
+    mine_topic_terms_from_content(
+        db,
+        parameters=TermMiningParameters(min_positive_doc_freq=3, top_k=1),
+        text_loader=_loader(texts),
+    )
+
+    row = db.query(TopicTermCandidate).filter(TopicTermCandidate.term == "zeta").one()
+    run = row.evidence_json["runs"][-1]
+    assert run["outcome_reason"] == OUTSIDE_TOP_K
+    assert run["qualified"] is True
+    assert run["selected"] is False
+
+
+def test_fixed_folds_only_fallback_after_same_contract_high_overlap(db) -> None:
+    term = MinedTerm(
+        term="rosarium",
+        kind="word",
+        score=2.0,
+        positive_doc_freq=30,
+        background_doc_freq=0,
+        positive_occurrences=30,
+        background_occurrences=0,
+        boundary_entropy=float("inf"),
+        internal_cohesion=float("inf"),
+        positive_doc_rate=1.0,
+        background_doc_rate=0.0,
+        document_rate_lift=20.0,
+        qualified_fold_count=3,
+        eligible_fold_count=3,
+        fixed_fold_stable=True,
+    )
+    outcome = TermMiningOutcome(
+        term=term.term,
+        kind=term.kind,
+        reason="selected",
+        qualified=True,
+        selected=True,
+        evidence=term,
+    )
+    report = MiningReport(
+        corpus_ready=True,
+        positive_documents=30,
+        background_documents=30,
+        first_pass_candidate_count=1,
+        second_pass_candidate_count=0,
+        selected_terms=(term,),
+        outcomes=(outcome,),
+        outcome_reason_counts=(("selected", 1),),
+    )
+    snapshot = LexiconSnapshot(
+        generation="lex-test",
+        digest="snapshot-digest",
+        normalization_version="test",
+        matcher_version="test",
+        candidate_generator_version="test",
+        approved_terms=(),
+    )
+
+    _upsert_candidates(
+        db,
+        report,
+        [term],
+        run_id="first",
+        contract_digest="old-contract",
+        snapshot=snapshot,
+        capture_window_digest="window-one",
+        window_sample=("a", "b", "c"),
+    )
+    row = db.query(TopicTermCandidate).filter(TopicTermCandidate.term == "rosarium").one()
+    assert row.evidence_json["review_ready"] is False
+    assert row.evidence_json["fixed_fold_fallback"] is False
+
+    _upsert_candidates(
+        db,
+        report,
+        [term],
+        run_id="second",
+        contract_digest="current-contract",
+        snapshot=snapshot,
+        capture_window_digest="window-two",
+        window_sample=("a", "b", "c"),
+    )
+
+    run = row.evidence_json["runs"][-1]
+    assert run["contract_digest"] == "current-contract"
+    assert run["independent"] is True
+    assert run["independence_basis"] == "low_overlap"
+    assert row.evidence_json["fixed_fold_fallback"] is False
+    assert row.evidence_json["review_ready"] is False
+
+    _upsert_candidates(
+        db,
+        report,
+        [term],
+        run_id="third",
+        contract_digest="current-contract",
+        snapshot=snapshot,
+        capture_window_digest="window-three",
+        window_sample=("a", "b", "c"),
+    )
+
+    run = row.evidence_json["runs"][-1]
+    assert run["independent"] is False
+    assert run["independence_basis"] == "high_overlap"
+    assert row.evidence_json["fixed_fold_fallback"] is True
+    assert row.evidence_json["stability_basis"] == "fixed_folds"
+    assert row.evidence_json["review_ready"] is True
+
+
+def test_lexicon_generation_changes_when_same_size_vocabulary_changes() -> None:
+    first = TopicProfile(
+        canonical_name="topic",
+        aliases=(),
+        transliterations=(),
+        negative_terms=(),
+        seed_urls=(),
+        approved_terms=("alpha",),
+    )
+    second = TopicProfile(
+        canonical_name="topic",
+        aliases=(),
+        transliterations=(),
+        negative_terms=(),
+        seed_urls=(),
+        approved_terms=("beta",),
+    )
+
+    first_snapshot = _lexicon_snapshot(first)
+    second_snapshot = _lexicon_snapshot(second)
+
+    assert first_snapshot.generation != second_snapshot.generation
+    assert first_snapshot.digest != second_snapshot.digest
+    params = TermMiningParameters()
+    assert _stability_contract_digest(first_snapshot, params) == (
+        _stability_contract_digest(first_snapshot, params)
+    )
+    assert _stability_contract_digest(first_snapshot, params) != (
+        _stability_contract_digest(second_snapshot, params)
+    )
+    assert _stability_contract_digest(first_snapshot, params) != (
+        _stability_contract_digest(
+            first_snapshot,
+            TermMiningParameters(min_positive_doc_freq=4),
+        )
+    )
+    assert _stability_contract_digest(first_snapshot, params) != (
+        _stability_contract_digest(
+            first_snapshot,
+            params,
+            per_corpus_limit=1000,
+        )
+    )
+
+
+def test_run_identity_changes_when_same_capture_is_relabelled(db) -> None:
+    texts: dict[int, str] = {}
+    positive_rows: list[GetUrl] = []
+    for index in range(4):
+        row = _seed_url(
+            db,
+            host=f"positive-relabel-{index}.example",
+            path="/topic",
+            topic_score=0,
+            capture_id=1500 + index,
+        )
+        positive_rows.append(row)
+        texts[1500 + index] = f"rosarium topic document {index}"
+        db.add(TopicPageLabelRecord(url_id=row.id, label=TopicPageLabel.STRONG))
+    for index in range(4):
+        row = _seed_url(
+            db,
+            host=f"background-relabel-{index}.example",
+            path="/noise",
+            topic_score=100,
+            capture_id=1510 + index,
+        )
+        texts[1510 + index] = f"checkout unrelated document {index}"
+        db.add(TopicPageLabelRecord(url_id=row.id, label=TopicPageLabel.IRRELEVANT))
+    db.commit()
+
+    first = mine_topic_terms_from_content(
+        db,
+        parameters=_PARAMS,
+        text_loader=_loader(texts),
+    )
+    db.add(
+        TopicPageLabelRecord(
+            url_id=positive_rows[0].id,
+            label=TopicPageLabel.IRRELEVANT,
+        )
+    )
+    db.commit()
+
+    second = mine_topic_terms_from_content(
+        db,
+        parameters=_PARAMS,
+        text_loader=_loader(texts),
+    )
+
+    row = db.query(TopicTermCandidate).filter(TopicTermCandidate.term == "rosarium").one()
+    assert first["run_id"] != second["run_id"]
+    assert first["capture_window_digest"] != second["capture_window_digest"]
+    assert len(row.evidence_json["runs"]) == 2
+    assert row.evidence_json["runs"][-1]["positive_doc_freq"] == 3
+    assert row.evidence_json["runs"][-1]["background_doc_freq"] == 1

@@ -341,7 +341,10 @@ def test_ingest_html_links_admits_scores_and_selects_fast_feedback() -> None:
     picked = next(item for item in result.discovered if item["url_id"] == result.fast_feedback_url_id)
     assert picked["url"] == "https://example.com/topic/maria"
     assert FAST_LANE.pop() == result.fast_feedback_url_id
-    assert PENDING_TRAINING_FEATURES.pop(result.fast_feedback_url_id) is not None
+    pending = PENDING_TRAINING_FEATURES.pop(result.fast_feedback_url_id)
+    assert pending is not None
+    assert 0.0 <= (pending.served_expected_reward or 0.0) <= 1.0
+    assert pending.served_confidence == picked["ml_confidence"]
     # asset scored from the source page score minus the penalty
     asset = next(item for item in result.discovered if item["url"].endswith("logo.png"))
     assert asset["priority_score"] == 80 - policy.asset_cost_penalty
@@ -478,12 +481,14 @@ def test_diagnostics_show_admission_stage() -> None:
         "ml_confidence",
         "ml_evidence_count",
         "ml_feature_coverage",
+        "ml_channel_coverage",
         "ml_estimated_accuracy",
     } <= admitted.keys()
     assert {
         "ml_confidence",
         "ml_evidence_count",
         "ml_feature_coverage",
+        "ml_channel_coverage",
         "ml_estimated_accuracy",
     } <= result.discovered[0].keys()
 
@@ -593,6 +598,7 @@ def test_default_evaluation_exposes_cold_model_confidence(monkeypatch) -> None:
     assert evaluated.score.uncertainty_score == 100
     assert evaluated.score.ml_confidence == 0.0
     assert evaluated.score.ml_feature_coverage == 0.0
+    assert evaluated.score.ml_channel_coverage == {}
     assert evaluated.score.ml_estimated_accuracy == 0.0
 
 
@@ -641,8 +647,22 @@ def test_fast_lane_push_pop_and_duplicate_rejection() -> None:
     assert lane.pop() is None
 
 
+def test_fast_lane_prepare_finishes_before_id_becomes_visible() -> None:
+    lane = FastFeedbackLane(capacity=1)
+    observed_during_prepare: list[int | None] = []
+
+    def prepare() -> int:
+        observed_during_prepare.append(lane.pop())
+        return 1
+
+    assert lane.push(7, prepare=prepare) is True
+
+    assert observed_during_prepare == [None]
+    assert lane.pop() == 7
+
+
 def test_full_fast_lane_means_no_pending_features_are_cached() -> None:
-    """Lane push must succeed before features are cached — order is the contract."""
+    """A full lane rejects publication without installing a pending snapshot."""
     FAST_LANE.clear()
     while FAST_LANE.push(-(FAST_LANE.size() + 1)):  # fill to capacity with sentinel ids
         pass
@@ -680,6 +700,27 @@ def test_pending_training_cache_evicts_oldest_by_capacity() -> None:
     assert row is not None
     assert row.x == (1, 3)
     assert cache.pop(4) is not None
+
+
+def test_pending_training_cache_preserves_served_prediction_snapshot() -> None:
+    cache = PendingTrainingFeatureCache(policy=_policy(max_pending_training_features=3))
+    cache.put(1, x=(1,), served_expected_reward=0.75, served_confidence=0.25)
+
+    row = cache.pop(1)
+    assert row is not None
+    assert row.served_expected_reward == pytest.approx(0.75)
+    assert row.served_confidence == pytest.approx(0.25)
+
+
+def test_pending_training_cache_preserves_first_attempt_and_matches_token() -> None:
+    cache = PendingTrainingFeatureCache(policy=_policy(max_pending_training_features=3))
+    first = cache.put(1, x=(1,), served_expected_reward=0.75, served_confidence=0.25)
+
+    assert first is not None
+    assert cache.put(1, x=(2,), served_expected_reward=0.1, served_confidence=0.9) is None
+    assert cache.pop(1, attempt_id=first.attempt_id + 1) is None
+    assert cache.attempt_id(1) == first.attempt_id
+    assert cache.pop(1, attempt_id=first.attempt_id) == first
 
 
 # --- model ----------------------------------------------------------------------
@@ -750,9 +791,9 @@ def test_hashed_feature_vector_includes_visible_text_and_dom_layout_channels() -
     )
     vector = set(hashed_feature_vector(candidate))
 
-    assert _hash_name("anchor_token=next") in vector
-    assert _hash_name("anchor_token=page") in vector
-    assert _hash_name("context_token=maria") in vector
+    assert _hash_name("anchor_word=next") in vector
+    assert _hash_name("anchor_word=page") in vector
+    assert _hash_name("context_word=maria") in vector
     assert _hash_name("dom_region=main") in vector
     assert _hash_name("dom_path=main/article/p/a") in vector
     assert _hash_name("container_tag=p") in vector
@@ -765,9 +806,9 @@ def test_hashed_feature_vector_cjk_anchor_keeps_run_and_adds_bigrams() -> None:
     candidate = _candidate("https://example.com/圣母在上", anchor_text="下一页")
     vector = set(hashed_feature_vector(candidate))
 
-    assert _hash_name("anchor_token=下一页") in vector
-    assert _hash_name("anchor_token=下一") in vector
-    assert _hash_name("anchor_token=一页") in vector
+    assert _hash_name("anchor_word=下一页") in vector
+    assert _hash_name("anchor_ngram=下一") in vector
+    assert _hash_name("anchor_ngram=一页") in vector
 
 
 def test_hashed_feature_vector_caps_text_tokens_per_channel() -> None:
@@ -777,7 +818,7 @@ def test_hashed_feature_vector_caps_text_tokens_per_channel() -> None:
     candidate = _candidate("https://example.com/p", anchor_text=words)
     vector = set(hashed_feature_vector(candidate))
 
-    present = sum(1 for i in range(20) if _hash_name(f"anchor_token=word{i}") in vector)
+    present = sum(1 for i in range(20) if _hash_name(f"anchor_word=word{i}") in vector)
     assert present == 8
 
 
@@ -790,3 +831,16 @@ def test_hashed_feature_vector_absent_text_adds_no_channel_features() -> None:
     assert set(hashed_feature_vector(bare)) != set(hashed_feature_vector(with_text))
     assert _hash_name("anchor_present=False") in set(hashed_feature_vector(bare))
     assert _hash_name("anchor_present=True") in set(hashed_feature_vector(with_text))
+
+
+def test_hashed_feature_vector_normalizes_whitespace_before_presence_buckets() -> None:
+    from webarchiver.candidate_discovery.features import hashed_feature_vector
+
+    bare = _candidate("https://example.com/p")
+    whitespace = _candidate(
+        "https://example.com/p",
+        anchor_text=" \n\t ",
+        surrounding_text="   ",
+    )
+
+    assert hashed_feature_vector(whitespace) == hashed_feature_vector(bare)

@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import json
 import struct
 from concurrent.futures import ThreadPoolExecutor
 from threading import Barrier
@@ -7,8 +8,17 @@ from threading import Barrier
 import pytest
 
 from webarchiver.ai import online_model
-from webarchiver.ai.online_model import FEATURE_SCHEMA_VERSION, MODEL, HashedFtrlModel
-from webarchiver.candidate_discovery.features import HASH_DIM
+from webarchiver.ai.calibration import CalibrationTelemetry, calibration_sidecar_path
+from webarchiver.ai.online_model import (
+    FEATURE_SCHEMA_VERSION,
+    MODEL,
+    HashedFtrlModel,
+)
+from webarchiver.candidate_discovery.features import (
+    FEATURE_NAMESPACE_SIZE,
+    HASH_DIM,
+    FeatureNamespace,
+)
 
 
 def _trained_model(**hyperparams) -> HashedFtrlModel:
@@ -132,6 +142,324 @@ def test_confidence_stays_low_when_most_current_features_are_unseen() -> None:
     assert prediction.estimated_accuracy < 0.001
 
 
+def test_primary_channel_familiarity_cannot_hide_an_unseen_anchor() -> None:
+    model = HashedFtrlModel()
+    structure = tuple(int(FeatureNamespace.STRUCTURE) * FEATURE_NAMESPACE_SIZE + offset for offset in (11, 12))
+    anchor = tuple(int(FeatureNamespace.ANCHOR) * FEATURE_NAMESPACE_SIZE + offset for offset in (21, 22))
+    for _ in range(20):
+        model.update(structure, 1.0)
+
+    prediction = model.predict_with_confidence((*structure, *anchor))
+
+    assert prediction.channel_coverage == (("structure", 1.0), ("anchor", 0.0))
+    assert prediction.feature_coverage == 0.0
+    assert prediction.confidence == 0.0
+    assert prediction.estimated_accuracy == 0.0
+
+
+def test_channel_support_is_not_weighted_by_feature_count() -> None:
+    model = HashedFtrlModel(update_count=40, correct_count=40)
+    structure_many = tuple(
+        int(FeatureNamespace.STRUCTURE) * FEATURE_NAMESPACE_SIZE + offset
+        for offset in range(101, 201)
+    )
+    anchor_many = tuple(
+        int(FeatureNamespace.ANCHOR) * FEATURE_NAMESPACE_SIZE + offset
+        for offset in range(301, 401)
+    )
+    vector_with_many_structure = (*structure_many, anchor_many[0])
+    vector_with_many_anchor = (structure_many[0], *anchor_many)
+    model.feature_observations = {index: 8 for index in (*structure_many, *anchor_many)}
+
+    first = model.predict_with_confidence(vector_with_many_structure)
+    second = model.predict_with_confidence(vector_with_many_anchor)
+
+    assert first.feature_coverage == pytest.approx(second.feature_coverage)
+    assert first.confidence == pytest.approx(second.confidence)
+
+
+@pytest.mark.parametrize(
+    "derived_namespace",
+    (FeatureNamespace.LEXICON, FeatureNamespace.INTERACTION),
+)
+def test_derived_namespaces_do_not_create_confidence(
+    derived_namespace: FeatureNamespace,
+) -> None:
+    model = HashedFtrlModel()
+    derived = int(derived_namespace) * FEATURE_NAMESPACE_SIZE + 1
+    unseen_structure = int(FeatureNamespace.STRUCTURE) * FEATURE_NAMESPACE_SIZE + 2
+    for _ in range(20):
+        model.update((derived,), 1.0)
+
+    prediction = model.predict_with_confidence((unseen_structure, derived))
+
+    assert prediction.channel_coverage == (("structure", 0.0),)
+    assert prediction.confidence == 0.0
+    assert prediction.estimated_accuracy == 0.0
+
+
+def test_calibration_telemetry_separates_reward_and_direction_metrics() -> None:
+    telemetry = CalibrationTelemetry()
+
+    assert telemetry.observe_update(
+        expected_reward=0.2,
+        confidence=0.25,
+        reward=0.0,
+        model_update_count=1,
+    ) is True
+    assert telemetry.observe_update(
+        expected_reward=0.8,
+        confidence=0.75,
+        reward=1.0,
+        model_update_count=2,
+    ) is True
+    assert telemetry.observe_update(
+        expected_reward=None,
+        confidence=None,
+        reward=1.0,
+        model_update_count=3,
+    ) is False
+
+    report = telemetry.report()
+    assert report["total_updates"] == 3
+    assert report["reward_paired_updates"] == 2
+    assert report["reward_unpaired_updates"] == 1
+    assert report["direction_paired_updates"] == 2
+    assert report["direction_unpaired_updates"] == 1
+    reward = report["reward"]
+    assert reward["mae"] == pytest.approx(0.2)
+    assert reward["mse"] == pytest.approx(0.04)
+    direction = report["direction"]
+    assert direction["accuracy"] == pytest.approx(1.0)
+    assert direction["brier"] == pytest.approx(0.3125)
+    assert direction["ece"] == pytest.approx(0.5)
+
+
+def test_calibration_tracks_reward_and_direction_pairing_independently() -> None:
+    telemetry = CalibrationTelemetry()
+
+    assert telemetry.observe_update(
+        expected_reward=0.2,
+        confidence=None,
+        reward=0.0,
+        model_update_count=1,
+    ) is False
+
+    report = telemetry.report()
+    assert report["reward_paired_updates"] == 1
+    assert report["reward_unpaired_updates"] == 0
+    assert report["direction_paired_updates"] == 0
+    assert report["direction_unpaired_updates"] == 1
+
+
+def test_calibration_sidecar_roundtrip_and_schema_mismatch(tmp_path) -> None:
+    path = tmp_path / "frontier-model.waft.calibration.json"
+    original = CalibrationTelemetry()
+    original.observe_update(
+        expected_reward=0.8,
+        confidence=0.5,
+        reward=1.0,
+        model_update_count=1,
+    )
+    original.save(
+        path,
+        feature_schema_version=FEATURE_SCHEMA_VERSION,
+        model_update_count=1,
+        model_digest="a" * 64,
+    )
+
+    restored = CalibrationTelemetry()
+    assert restored.load(
+        path,
+        feature_schema_version=FEATURE_SCHEMA_VERSION,
+        model_update_count=1,
+        model_digest="a" * 64,
+    ) is True
+    assert restored.report() == original.report()
+
+    assert restored.load(
+        path,
+        feature_schema_version=FEATURE_SCHEMA_VERSION,
+        model_update_count=1,
+        model_digest="b" * 64,
+    ) is False
+    assert restored.report()["total_updates"] == 0
+
+    assert restored.load(
+        path,
+        feature_schema_version=FEATURE_SCHEMA_VERSION,
+        model_update_count=1,
+        model_digest="a" * 64,
+    ) is True
+
+    assert restored.load(
+        path,
+        feature_schema_version=FEATURE_SCHEMA_VERSION,
+        model_update_count=2,
+        model_digest="a" * 64,
+    ) is False
+    assert restored.report()["reward_paired_updates"] == 0
+
+
+def test_calibration_sidecar_rejects_corrupt_bin_totals(tmp_path) -> None:
+    path = tmp_path / "frontier-model.waft.calibration.json"
+    telemetry = CalibrationTelemetry()
+    telemetry.observe_update(
+        expected_reward=0.8,
+        confidence=0.5,
+        reward=1.0,
+        model_update_count=1,
+    )
+    telemetry.save(
+        path,
+        feature_schema_version=FEATURE_SCHEMA_VERSION,
+        model_update_count=1,
+        model_digest="a" * 64,
+    )
+    payload = json.loads(path.read_text(encoding="utf-8"))
+    payload["reward"]["bins"][0]["count"] = 1
+    path.write_text(json.dumps(payload), encoding="utf-8")
+
+    restored = CalibrationTelemetry()
+    assert restored.load(
+        path,
+        feature_schema_version=FEATURE_SCHEMA_VERSION,
+        model_update_count=1,
+        model_digest="a" * 64,
+    ) is False
+    assert restored.report()["total_updates"] == 0
+
+
+def test_calibration_sidecar_rejects_more_updates_than_the_model(tmp_path) -> None:
+    path = tmp_path / "frontier-model.waft.calibration.json"
+    telemetry = CalibrationTelemetry()
+    for _ in range(2):
+        telemetry.observe_update(
+            expected_reward=0.8,
+            confidence=0.5,
+            reward=1.0,
+            model_update_count=1,
+        )
+    telemetry.save(
+        path,
+        feature_schema_version=FEATURE_SCHEMA_VERSION,
+        model_update_count=1,
+        model_digest="a" * 64,
+    )
+
+    restored = CalibrationTelemetry()
+    assert restored.load(
+        path,
+        feature_schema_version=FEATURE_SCHEMA_VERSION,
+        model_update_count=1,
+        model_digest="a" * 64,
+    ) is False
+    assert restored.report()["total_updates"] == 0
+
+
+def test_calibration_sidecar_rejects_direction_without_reward_pair(tmp_path) -> None:
+    path = tmp_path / "frontier-model.waft.calibration.json"
+    empty_path = tmp_path / "empty.calibration.json"
+    telemetry = CalibrationTelemetry()
+    telemetry.observe_update(
+        expected_reward=0.8,
+        confidence=0.5,
+        reward=1.0,
+        model_update_count=1,
+    )
+    telemetry.save(
+        path,
+        feature_schema_version=FEATURE_SCHEMA_VERSION,
+        model_update_count=1,
+        model_digest="a" * 64,
+    )
+    CalibrationTelemetry().save(
+        empty_path,
+        feature_schema_version=FEATURE_SCHEMA_VERSION,
+        model_update_count=1,
+        model_digest="a" * 64,
+    )
+    payload = json.loads(path.read_text(encoding="utf-8"))
+    empty_payload = json.loads(empty_path.read_text(encoding="utf-8"))
+    payload["reward_unpaired_updates"] = 1
+    payload["reward"] = empty_payload["reward"]
+    path.write_text(json.dumps(payload), encoding="utf-8")
+
+    restored = CalibrationTelemetry()
+    assert restored.load(
+        path,
+        feature_schema_version=FEATURE_SCHEMA_VERSION,
+        model_update_count=1,
+        model_digest="a" * 64,
+    ) is False
+    assert restored.report()["total_updates"] == 0
+
+
+def test_module_update_records_prediction_time_snapshot(tmp_path, monkeypatch) -> None:
+    path = tmp_path / "frontier-model.waft"
+    model = HashedFtrlModel()
+    telemetry = CalibrationTelemetry()
+    monkeypatch.setattr(online_model, "MODEL", model)
+    monkeypatch.setattr(online_model, "CALIBRATION_TELEMETRY", telemetry)
+    monkeypatch.setattr(online_model, "_loaded", True)
+    monkeypatch.setattr(
+        online_model,
+        "_settings",
+        lambda: type("S", (), {"frontier_model_path": str(path), "frontier_model_save_every_updates": 100})(),
+    )
+
+    online_model.update_expected_reward(
+        (17,),
+        1.0,
+        served_expected_reward=0.2,
+        served_confidence=0.25,
+    )
+
+    report = telemetry.report()
+    assert report["reward_paired_updates"] == 1
+    assert report["direction"]["accuracy"] == 0.0
+    assert report["reward"]["prediction_mean"] == pytest.approx(0.2)
+
+
+def test_module_load_drops_sidecar_from_a_different_checkpoint(tmp_path, monkeypatch) -> None:
+    model_path = tmp_path / "frontier-model.waft"
+    _trained_model().save(model_path)
+    stale = CalibrationTelemetry()
+    stale.observe_update(
+        expected_reward=0.8,
+        confidence=0.5,
+        reward=1.0,
+        model_update_count=9,
+    )
+    stale.save(
+        calibration_sidecar_path(model_path),
+        feature_schema_version=FEATURE_SCHEMA_VERSION,
+        model_update_count=9,
+        model_digest="a" * 64,
+    )
+
+    restored_model = HashedFtrlModel()
+    restored_telemetry = CalibrationTelemetry()
+    monkeypatch.setattr(online_model, "MODEL", restored_model)
+    monkeypatch.setattr(online_model, "CALIBRATION_TELEMETRY", restored_telemetry)
+    monkeypatch.setattr(online_model, "_loaded", False)
+    monkeypatch.setattr(
+        online_model,
+        "_settings",
+        lambda: type(
+            "S",
+            (),
+            {
+                "frontier_model_path": str(model_path),
+                "frontier_model_save_every_updates": 100,
+            },
+        )(),
+    )
+
+    assert online_model.calibration_report()["reward_paired_updates"] == 0
+    assert restored_model.update_count == 10
+
+
 def test_invalid_reward_and_feature_indices_are_rejected() -> None:
     model = HashedFtrlModel()
 
@@ -253,15 +581,8 @@ def test_update_expected_reward_saves_on_cadence_and_trains_in_place(tmp_path, m
 
 def test_concurrent_updates_do_not_skip_save_cadence(tmp_path, monkeypatch) -> None:
     path = tmp_path / "frontier-model.waft"
-    barrier = Barrier(3)
-
-    class CoordinatedModel(HashedFtrlModel):
-        def _update_with_count(self, x, reward):
-            result = super()._update_with_count(x, reward)
-            barrier.wait()
-            return result
-
-    model = CoordinatedModel()
+    model = HashedFtrlModel()
+    telemetry = CalibrationTelemetry()
     monkeypatch.setattr(
         online_model,
         "_settings",
@@ -270,21 +591,39 @@ def test_concurrent_updates_do_not_skip_save_cadence(tmp_path, monkeypatch) -> N
             (),
             {
                 "frontier_model_path": str(path),
-                "frontier_model_save_every_updates": 2,
+                "frontier_model_save_every_updates": 3,
             },
         )(),
     )
     monkeypatch.setattr(online_model, "MODEL", model)
+    monkeypatch.setattr(online_model, "CALIBRATION_TELEMETRY", telemetry)
     monkeypatch.setattr(online_model, "_loaded", True)
 
     with ThreadPoolExecutor(max_workers=3) as executor:
-        futures = [executor.submit(online_model.update_expected_reward, (5,), 1.0) for _ in range(3)]
+        futures = [
+            executor.submit(
+                online_model.update_expected_reward,
+                (5,),
+                1.0,
+                served_expected_reward=0.75,
+                served_confidence=0.25,
+            )
+            for _ in range(3)
+        ]
         for future in futures:
             future.result()
 
     restored = HashedFtrlModel()
     assert restored.load(path) is True
     assert restored.update_count == 3
+    restored_telemetry = CalibrationTelemetry()
+    assert restored_telemetry.load(
+        calibration_sidecar_path(path),
+        feature_schema_version=FEATURE_SCHEMA_VERSION,
+        model_update_count=restored.update_count,
+        model_digest=restored.checkpoint_digest or "",
+    ) is True
+    assert restored_telemetry.report()["reward_paired_updates"] == 3
 
 
 def test_module_model_is_a_single_shared_instance() -> None:

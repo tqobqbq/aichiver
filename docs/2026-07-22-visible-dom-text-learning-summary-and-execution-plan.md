@@ -5,7 +5,7 @@
 
 本文把此前关于主题相关性、链接调度、文本表示、多语言词表、冷启动置信度和
 多模型协同的讨论收敛为一个可执行的工程契约。它同时区分当前代码已经具备的
-能力、仍存在的实现缺口，以及后续重构的验收条件。
+能力、仍未完成的效果验证，以及后续发布的验收条件。
 
 ---
 
@@ -66,8 +66,8 @@
 ```
 
 在线模型不维护一个需要同步更新的“模型词表”，也不要求先训练一个通用分词器。
-哈希特征天然支持未登录词和新语言；词表则保留真实字符串、匹配方式和证据，供人
-审核、规则评分和 term mining 递归使用。FTRL 的哈希桶永远不能直接晋升为 APPROVED
+哈希特征天然支持未登录词和新语言；词表则保留可解释的规范化字符串、匹配方式和
+证据，供人审核、规则评分和 term mining 递归使用。FTRL 的哈希桶永远不能直接晋升为 APPROVED
 主题词。
 
 ---
@@ -138,31 +138,39 @@ confidence-weighted topic priority
 
 ### 3.2 当前代码的文本链路
 
-- `scoring/text_tokens.py` 已做 NFKC/casefold，并对有空格文本生成词 token；无空格
-  run 当前保留完整 run 并补二元组。
-- `candidate_discovery/features.py` 将 token 和 DOM 事实哈希到固定维度，再交给 FTRL；
-  当前每个文本通道只保留前若干 token，长上下文存在前缀偏差。
-- `scoring/term_mining.py` 使用正/背景文档 presence、document rate、lift、weighted
-  log-odds 和无空格边界熵；它学习的是主题候选字符串，不是通用分词器。
-- `scoring/topic_terms.py`、`topic_page_scorer.py` 仍有普通 substring 匹配语义，需与
-  统一词法层对齐，避免有空格语言的短词误命中更长词。
+- `scoring/lexical.py`（`shared-lexical-v1`）统一做 NFKC、casefold、空白规范化、
+  UAX #29 extended grapheme 切分、word/phrase 和 no-space n-gram；`regex` 已作为直接
+  依赖声明。`scoring/text_tokens.py` 只是兼容入口，不再维护另一套边界规则。
+- `candidate_discovery/features.py` 将 DOM 事实、word/phrase 特征和 2–6 grapheme
+  n-gram 哈希到固定 2^22 维，并用高位 3 bit 编码 namespace。当前 namespace 包括
+  `structure`、`anchor`、`context-left`、`context-right`、generic `context`、
+  `lexicon` 和 `interaction`；每个文本 channel/stratum 使用固定盐的 deterministic
+  bottom-k 预算，不再按文档开头做前缀截断。
+- `scoring/term_mining.py` 已是两遍对比统计器：word unigram、2–3 word phrase、
+  2–8 no-space grapheme n-gram，计算 document rate/lift、weighted log-odds、split
+  PMI/internal cohesion、边界熵和 deterministic fixed-fold 证据；它学习的是主题候选
+  字符串，不是通用分词器。
+- `scoring/topic_terms.py` 和 `topic_page_scorer.py` 已通过共享 lexical matcher
+  使用 word/phrase 边界与 no-space substring 两种明确语义；当前页面规则版本为
+  `topic-page-rule-v2`，不再使用普通 substring 统计有空格短词。
 
 ### 3.3 状态矩阵与固定术语
 
 | 名称 | 当前状态 | 本方案中的含义 |
 | --- | --- | --- |
-| `page_topic_score` | 已实现 | 已抓取当前页的规则分/弱标签，不是概率，也不是页面 ML 准确率 |
+| `page_topic_score` | 已实现（`topic-page-rule-v2`） | 已抓取当前页的规则分/弱标签，不是概率，也不是页面 ML 准确率 |
 | `expected_reward` | 已实现 | 对当前页中一个链接的目标页抓取后预期收益 |
-| `confidence` | 已实现但需继续校准 | FTRL 对当前链接特征已有经验的保守可靠性，不等于严格正确概率 |
+| `confidence` | 已实现，效果待校准验证 | FTRL 对当前链接特征已有经验的保守可靠性，不等于严格正确概率 |
 | `uncertainty` | 已实现 | 约定为 `1 - confidence` 的调度/诊断量 |
-| `topic lexicon` | 已实现生命周期，候选算法继续完善 | 可解释、人工治理的字符串词表 |
-| `hashed text features` | 已实现，表示层待重构 | 不可逆的模型输入表示，不是词表 |
+| `topic lexicon` | 已实现生命周期和候选报告，线上收益待验证 | 可解释、人工治理的字符串词表 |
+| `hashed text features` | 已实现（`FEATURE_SCHEMA_VERSION=4`） | 不可逆的模型输入表示，不是词表 |
 | DOM region | 已实现 | 有界结构桶，不是 `page-role` 模型 |
 | 抓取 `state` | 已实现 | 请求/调度事实，不是 `content-state` 预测 |
 | page-role / content-state / site-type / cluster | 未建立 | 本方案明确不进入核心评分链路 |
 
 “分词”在本文中只表示把文本编码为有限特征；对无空格语言，term mining 的边界
-发现只承诺主题相关的候选边界，不承诺训练通用语言学 tokenizer。
+发现只承诺主题相关的候选边界，不承诺训练通用语言学 tokenizer。代码完成度和效果
+验证必须分开记录：单元/集成测试通过不等于跨语言线上准确度已经证明。
 
 ---
 
@@ -171,29 +179,33 @@ confidence-weighted topic priority
 ### 4.1 不需要语言学意义上的完美分词
 
 FTRL 是稀疏线性模型，不能直接从原始字符串形成深层语义表示，因此必须有确定性
-编码；但编码的目标是稳定泛化，而不是输出人类认可的词边界。推荐使用：
+编码；但编码的目标是稳定泛化，而不是输出人类认可的词边界。当前实现使用：
 
 1. `NFKC + casefold + whitespace normalization`；
-2. 使用符合 UAX #29 的 Unicode extended grapheme cluster 切分，避免泰语、缅甸语、
-   高棉语组合附标被拆坏；Python 标准库不提供完整实现，优先采用通用 `regex` 库的
-   `\X`（它不是语言专用分词器）；若不引入依赖，必须明确降级为 combining-mark
-   近似，不能宣称完整 grapheme 支持；
-3. 有空格脚本的 word unigram，必要时补 word bigram；
-4. 所有语言都生成有界 grapheme/字符 n-gram；
-5. 无空格语言以 2–6（必要时扩到 8）长度的 subword 为主；
-6. 短 anchor 可保留完整规范化字符串；长 context 不保留无限长整段。
+2. 使用 `regex` 的 UAX #29 Unicode extended grapheme cluster（`\X`）切分，避免泰语、
+   缅甸语、高棉语组合附标被拆坏；`regex>=2024.11,<2027` 已在项目依赖中显式声明，
+   它只是稳定边界实现，不是语言专用分词器；
+3. 有空格脚本的 word unigram 和 2–3 word phrase；
+4. 所有语言都生成有界 grapheme n-gram，在线链接特征固定为 2–6；
+5. term miner 对 no-space 语言单独使用 2–8 grapheme n-gram；这不是在线特征范围；
+6. anchor/context 都采用有界预算，短文本自然保留，长文本不保留无限长整段。
+
+grapheme n-gram 使用 punctuation-safe compact run：`第2章` 这类 CJK/数字混合串保持
+连续，`foo-bar` 在连字符处断开。`no_space_only` 和 term miner 都按候选 gram 自身是否
+含 no-space grapheme 过滤，不能因为父 run 含 CJK 就把其中纯 ASCII 子串错误标成
+`no_space`。
 
 FTRL 也不会自行学习 embedding、分词边界或 DOM×文本交互；所谓“隐式吸收页面形态”
 是指它学习预先生成的结构、文本和少量交叉特征权重。复杂关系必须由有界 cross
 feature 显式提供，并通过消融确认有效，不能假设线性模型会自动发现隐藏类别。
 
-建议每个特征带明确 channel 前缀，再哈希：
+当前每个特征带明确 channel 前缀，再哈希：
 
 ```text
 anchor_word=climate
-anchor_char3=cli
+anchor_ngram=cli
 context_word=research
-context_char4=气候变化
+context_ngram=气候变化
 dom_region=main
 ```
 
@@ -203,14 +215,18 @@ dom_region=main
 ### 4.2 有界预算和位置偏差控制
 
 文本特征必须有上限，防止一个长页面产生无法控制的哈希集合，但不能简单取开头
-八个 token。执行方案：
+八个 token。当前实现的预算和采样规则是：
 
-- anchor 通常较短，保留全部 token/n-gram（设置总上限）；
-- context 以 anchor 为中心保留左右最近窗口，并加入 `left/right` 方向；
-- 超出预算的 token 用稳定 bottom-k hash 采样，而不是按出现顺序截断；
-- 显式已批准词命中始终保留，不能被普通 token 预算挤掉；
+- anchor、context-left/right 和 generic context 分别计算 word、phrase、ngram strata；
+  每个文本 channel 的预算为 word 8、phrase 8、ngram 48；lexicon 命中特征另有 32
+  项预算，interaction 另有 16 项预算；
+- `extract_links` 提供 anchor 中心的左右上下文时，特征进入 `context-left`/
+  `context-right`；无法可靠定位 anchor 时进入 generic `context`，不伪造方向；
+- 超出各 stratum 预算的候选通过固定 channel/stratum salt 的 deterministic bottom-k
+  采样选择，而不是按出现顺序截断；
+- approved-term 命中走独立 lexicon channel，不与普通文本 token 争用同一预算；
 - 使用 binary presence；如需频次，只使用小型饱和桶，不使用无限原始计数；
-- 结构与文本组合特征只增加少量高价值交叉项，例如 `main × context_char4`、
+- 结构与文本组合特征只增加少量高价值交叉项，例如 `main × context_ngram`、
   `nav × link_count_high`，不引入大型笛卡尔积。
 
 ### 4.3 冷启动和泛化
@@ -227,30 +243,50 @@ ml_adjustment = 0
 取得有效页面 reward 后更新。这样“模型没有经验”和“规则有先验”不会混为一谈。
 
 置信度必须同时考虑当前特征覆盖率、特征观测次数、prequential 准确率和 MAE；常见
-DOM 特征被见过，不能让完全陌生的文本获得高置信度。任何 normalization、n-gram
+DOM 特征被见过，不能让完全陌生的文本获得高置信度。当前 coverage 以 structure、
+anchor、context-left/right/generic 等主要输入 namespace 的几何组合为主，lexicon 和
+interaction 仍是预测特征但不单独制造“已见过文本”的证据。任何 normalization、n-gram
 范围、通道名、预算或 hash 算法变化，都必须提升 feature schema version 并废弃旧
 权重/pending vector。
 
-当前 `SparseFeatureVector=tuple[int, ...]` 在哈希后已经丢失 channel 身份，不能直接
-计算可靠的分通道覆盖率。目标数据结构应改为类似：
+当前 `SparseFeatureVector=tuple[int, ...]` 仍保持整数 tuple，但 channel 身份已经通过
+固定 hash namespace 可逆恢复；不新增另一种向量类型：
 
 ```text
-GroupedFeatureVector
-  structure -> indices
-  anchor    -> indices
-  context   -> indices
-  lexicon   -> indices
-  flattened -> FTRL 训练/预测使用的去重并集
+namespace_bits = 3              # 8 个固定 namespace，保留少量空位
+index = (namespace << 19) | low_hash_bits
+channel_of(index) = index >> 19
 ```
 
-pending cache 必须保存相同分组语义，或使用可逆的 hash namespace 分区；仅修改置信度
-公式而不迁移 feature/pending/schema，无法实现“结构特征不能掩盖陌生文本”。
+`SparseFeatureVector`、pending 中的整数 tuple 和 WAFT record 已保持相同形状；当前
+namespace 表、每 channel/stratum 桶预算和 schema 已一次性切换到
+`FEATURE_SCHEMA_VERSION=4`。WAFT 读入旧 schema 会 fail closed；pending 是进程内易失
+缓存，进程重启或切换期间必须 drain，不能让新旧 index 混用。
 
 当前 `estimated_accuracy` 只能解释为“当前特征支持度与历史 prequential 二分类
-表现的保守代理”。reward 本身可取 0、0.4、1，而 `correct_count` 使用 0.5 方向阈值，
-因此它不是单个样本严格正确概率；`page_topic_score`、term miner 的统计证据和
-FTRL `confidence` 也不能合并成一个总置信度。数据足够后应按 confidence 分桶报告
-reliability diagram、ECE/Brier/MAE，再决定是否引入 held-out isotonic 或 Platt 校准。
+表现的保守代理”。基础 `training_reward` 只有 `{0, 0.4, 1}`；最终
+`shaped_training_reward` 为：
+
+```text
+duplicate ? 0 : max(training_reward * quality_factor, hub_credit)
+```
+
+当前非重复样本可取 `{0, 0.16, 0.2, 0.24, 0.4, 0.6, 1}`。它是连续弱效用标签，
+不是主题概率；`correct_count` 仍用 `reward >= 0.5` 的方向阈值，因此
+`estimated_accuracy` 只能叫 threshold-direction accuracy proxy。`page_topic_score`、
+term miner 统计证据和 FTRL `confidence` 不能合并成一个总置信度。
+
+校准分为两条独立曲线：
+
+- `expected_reward` 对连续 shaped reward：报告按 prediction 分桶的均值、MAE/MSE；
+- `confidence` 对方向是否正确：报告按 confidence 分桶的 reliability/ECE/Brier。
+
+必须保存 prediction-time 的 `expected_reward`、`confidence` 和最终 outcome；不能在
+模型已经更新后重新预测来冒充服务时的值。当前 pending snapshot 用 attempt id 防止
+同一 URL 的旧结果串配，并与 fast-feedback 发布原子绑定；calibration sidecar 则同时
+绑定 `FEATURE_SCHEMA_VERSION`、`model_update_count` 和具体 WAFT 文件的 SHA-256 digest。
+sidecar 自己有 `FORMAT_VERSION=2`，因此按 confidence 分桶的计数、ECE/Brier 和 reward
+MAE/MSE 不依赖 WAFT 全局计数，也不要求为了校准立刻提升 WAFT `_FORMAT_VERSION`。
 
 ---
 
@@ -265,16 +301,18 @@ reliability diagram、ECE/Brier/MAE，再决定是否引入 held-out isotonic �
 - term mining 的 blocked/approved 生命周期；
 - 人工 review、证据展示和跨运行稳定性判断。
 
-词表项至少需要保存：规范化字符串、原始显示形式、语言/script（可选统计字段）、
-匹配模式（spaced word/phrase 或 no-space substring）、来源 seed、证据摘要、
-generation、状态（`PENDING/APPROVED/REJECTED`）。
+逻辑词表项至少需要可恢复：规范化字符串、匹配模式、generation、统计证据和状态
+（`PENDING/APPROVED/REJECTED`）。当前 `TopicTermCandidate` 用 `term/status` 列和
+`evidence_json` 保存 kind、snapshot generation/digest、运行版本与证据；matcher 会从
+规范化 term 确定 word/phrase/no-space/literal 模式。原始显示形式和 language/script
+尚未独立持久化，只是未来 review UI 需要时的可选展示字段，不能写成已经建成的 schema。
 
 ### 5.2 候选生成
 
 从确定性的 capture 窗口中生成候选：
 
 - 有空格语言：word unigram 与 2–3 word phrase；
-- 无空格语言：2–8 grapheme n-gram，按 script 分组统计；
+- 无空格语言：在共享 lexical run 内生成 2–8 grapheme n-gram；
 - 数字、标点、大小写和兼容字符先归一化；
 - 记录每页 presence 与 occurrence 两套证据；
 - 不从 URL、host、属性文本生成候选。
@@ -283,22 +321,40 @@ generation、状态（`PENDING/APPROVED/REJECTED`）。
 主题边界”。如果语料中两个字符串始终完全共现，纯相关性无法识别哪个才是真正
 主题词，必须依靠 hard negative、人工标签或额外结构证据。
 
-### 5.3 对比统计和硬门
+### 5.3 对比统计、证据和审核门
 
-候选只有同时满足以下条件才进入排序：
+单次 miner report 的统计资格由以下门控决定：
 
-- 正例最小文档数和正例文档率下限；
-- 背景文档率上限及平滑 document-rate lift；
-- 每文档最多一票的 weighted log-odds；重复出现只作为次级证据；
+- 正例最小文档数/文档率、背景文档率上限和平滑 document-rate lift；
+- 每文档 presence 一票的 document statistics，以及 occurrence 作为次级证据的
+  weighted log-odds；
 - 无空格候选左右边界熵达到阈值；
-- 候选内部凝聚度（例如 split PMI）足够高，避免偶然拼接；
-- 至少两个低重叠、成员可审计的 capture window 方向稳定；
-- 完全相同或近似重复正文按内容簇限票；
-- 人工 `STRONG/IRRELEVANT` 优先于弱 page score，灰区不强行标正负。
+- phrase/no-space 候选的内部凝聚度（split PMI）达到阈值；
+- deterministic fixed-fold 统计会记录 `qualified_fold_count`、`eligible_fold_count`
+  和 `fixed_fold_stable`，但不会把单次 `outside_top_k` 当成负证据。
 
-语料不足时输出空候选或置信度 0，而不是用少量正例制造确定结论。`PENDING` 词
-不能回流运行时 profile；只有人工 `APPROVED` 才能影响下一代 page score。被
-`REJECTED` 的词不能自动复活。
+语料治理和运行证据已经在 `application/topic_term_mining.py` 落地：
+
+- 人工 `STRONG/IRRELEVANT` 优先于规则分，`WEAK` 和中间分数进入灰区；
+- 先按规范化 readable-text digest 合并完全相同正文，再决定正/背景标签；冲突标签
+  整组进入灰区并记录冲突；`corpus_ready=false` 时显式返回且不追加 pending run；
+- run identity 同时摘要 lexicon snapshot、内容 digest、正/背景 bucket、标签来源、
+  scorer/generator 版本、完整参数和 `per_corpus_limit`；相同 URL/capture 在人工重标后
+  不会误复用旧 run；
+- 每个 pending 候选在可运行的窗口中记录 selected、qualified、not-observed/缺席、
+  overlap、成员采样和失败 reason；窗口独立性是最多 32 个样本的近似 Jaccard，阈值
+  为 overlap `<= 0.8`；
+- 最近两次 `qualified && independent` run 的正向 log-odds 达到稳定条件后才标记
+  `independent_windows` review-ready；当窗口重叠过高但 deterministic fixed folds
+  稳定时，才使用显式 `fixed_folds` fallback；overlap、稳定性和 fallback 只能读取相同
+  `contract_digest` 的历史，不能把不同词表代次或参数的 run 混成独立证据；
+- SimHash 近重复目前只生成 `shadow_only` 指标，不丢文档、不改变候选资格、不作为
+  reward hard gate；只有 benchmark 证明收益后才讨论启用。
+
+`MiningReport` 为既有和新候选返回 reason-coded outcome（包括 `not_observed`、
+`corpus_not_ready`、DF/rate/lift/boundary/cohesion/log-odds 拒绝及 `outside_top_k`），
+因此审核队列不会把“没进 top-k”误写成负证据。`PENDING` 词不能回流运行时 profile；
+只有人工 `APPROVED` 才能影响下一代 page score，`REJECTED` 不能自动复活。
 
 ### 5.4 多语言边界
 
@@ -355,114 +411,118 @@ term mining 分桶职责，额外页面模型在没有可靠标签时只会复�
 
 ---
 
-## 7. 分阶段执行方案
+## 7. 分阶段状态与剩余执行
 
-### Phase 0：冻结契约和基线
+核心代码链路已经完成 Phase 1–5 的实现切换；下面的“已完成”指代码和针对性测试
+已经存在，不表示跨语言效果、线上收益或发布安全已经证明。剩余工作集中在
+benchmark、消融、replay 和 rollout gate，不应再次施工已列出的模块。
 
-目标：把输入边界、预测对象和禁止泄漏写成可执行测试。
+### Phase 0：契约和基线（契约已落地，基线仍待完成）
 
-- 固定 visible DOM 近似规则及 URL 不变性测试；
-- 固定链接级 prediction、页面级 score、语料级 mining 三种对象的命名；
-- 记录当前 benchmark、冷启动输出和 FTRL schema；
-- 清点所有 URL/path/host 相关性残留，仅保留安全/身份用途。
+已落地 visible-DOM-only 输入边界、链接/页面/语料三个预测对象的命名、URL 不变性
+测试，以及 URL 安全/身份与主题特征的分离。仍需完成一次全依赖图审计，并记录可复现
+的冷启动、旧模型迁移和 URL-aware 对照基线；不能只靠字符串搜索证明没有泄漏。
 
-交付物：契约测试、基线报告、迁移清单。
+交付物状态：契约测试已存在；benchmark baseline、replay trace 和最终迁移清单未完成。
 
-### Phase 1：建立共享 Unicode lexical 基础层
+### Phase 1：共享 Unicode lexical 基础层（已实现）
 
-目标：让在线特征、term miner 和词表 matcher 使用一致的归一化语义。
+`scoring/lexical.py` 已提供 `shared-lexical-v1`：NFKC/casefold/空白规范化、`regex`
+UAX #29 `\X`、word/phrase/no-space n-gram 和明确的 matcher mode；`regex` 已在
+`pyproject.toml` 显式声明。针对性测试覆盖组合字符、ZWJ、泰文、老挝文、高棉文、
+缅甸文和 CJK Extension B 等边界。完整的跨脚本真实网页召回、成本和混合脚本行为仍
+需 benchmark 验证。
 
-- 实现 NFKC、casefold、空白规范化；
-- 选择并记录 UAX #29 grapheme 实现；推荐评估通用 `regex` 依赖的 `\X`，若采用近似
-  实现则必须在 API/版本名中明确标注；
-- 提供 spaced word、phrase、grapheme n-gram 三类有限 API；
-- 为每种候选保留 kind/match mode，避免 spaced substring 误命中；
-- 增加 Latin/Cyrillic/Greek、中文、日文、韩文、泰文、老挝文、高棉文、缅甸文和
-  CJK Extension B 测试，并覆盖 decomposed accent、combining mark 和 ZWJ emoji。
+### Phase 2：链接模型文本特征（已实现，效果待验证）
 
-交付物：共享 lexical module、版本号、跨模块一致性测试。
+当前 `candidate_discovery/features.py` 使用 2–6 grapheme 在线范围、word/phrase
+strata、generic context 和固定 namespace bottom-k；`SparseFeatureVector`、pending
+cache、WAFT record 保持整数 tuple。Phase 1–3 的特征切换已经合并为一次
+`FEATURE_SCHEMA_VERSION=4` bump，旧 WAFT 会 fail closed。仍需通过 benchmark 测量
+通道覆盖、hash collision、固定采样的语言/位置偏差和长期 replay 表现。
 
-### Phase 2：重构链接模型文本特征
+### Phase 3：运行时词表匹配（已实现）
 
-目标：提高多语言泛化，消除当前“只取前 8 个 token”的前缀偏差。
+page scorer、link rule scorer 和 term matcher 已共享 lexical boundary 语义：word/phrase
+按 token/span 匹配，no-space term 按 substring 匹配；`TOPIC_PAGE_SCORER_VERSION` 为
+`topic-page-rule-v2`。profile 目前从规范化 term 推导匹配模式，`LexiconSnapshot` 记录
+normalization/matcher/candidate-generator 版本；没有另建 `GroupedFeatureVector` 或
+要求数据库新增 match-mode 列。剩余工作是对短词、连字符、组合字符和重叠词做跨数据集
+误报评估。
 
-- 保留 DOM/长度/位置特征；
-- 增加 channel-aware word/char/grapheme subword 特征；
-- 引入 `GroupedFeatureVector` 或等价分区结构，在 flatten 给 FTRL 的同时保留 structure、
-  anchor、context、lexicon channel；
-- anchor 使用完整但有界预算，context 使用 anchor 中心窗口；
-- 对超预算文本采用稳定 bottom-k hash 采样；
-- 加入少量结构×文本交叉特征；
-- 保留 approved-term 显式命中特征但不让其成为模型词表；
-- 提升 `FEATURE_SCHEMA_VERSION`，旧 WAFT 和 pending vectors fail closed。
-- 同步迁移 `UrlCandidate` score、pending cache、prediction API 和诊断 payload，避免新旧
-  feature vector 混用。
+### Phase 4：多语言 term mining（实现已完成，晋升效果待验证）
 
-交付物：新的 `hashed_feature_vector`、特征审计工具、冷启动/已训练回归测试。
+以下能力都已经在 `scoring/term_mining.py` 与 `application/topic_term_mining.py`
+实现：
 
-### Phase 3：统一运行时词表匹配
+- word unigram、2–3 word phrase、2–8 no-space grapheme n-gram；
+- 两遍候选流程、DF/rate/lift/log-odds、split PMI/internal cohesion、边界熵和
+  reason-coded `MiningReport`；
+- STRONG/IRRELEVANT 优先、WEAK/灰区抑制、`corpus_ready=false`、exact content digest
+  去重和冲突组隔离；
+- 每个 pending term 的 selected/qualified/缺席 run、窗口样本/overlap、最近两条
+  独立 qualified run 的 log-odds 稳定性，以及高重叠时的 deterministic fixed-fold
+  fallback；
+- content-addressed `LexiconSnapshot`（generation、digest、版本字段）和 SimHash
+  `shadow_only` 报告。
 
-目标：让 page score、link rule score 和 miner 使用相同边界规则。
+未完成的是效果和策略决策：评估 2–8 的内存/CPU、SimHash shadow 的误杀/漏检指标、
+exact-dedup 的代表性偏差，以及真实 review/promotion 后的词表增益。SimHash 仍不得在
+没有 benchmark 证据时变成丢票或 reward hard gate。
 
-- spaced word/phrase 使用 token/span 边界匹配；
-- no-space term 使用允许的 substring 模式；
-- 词表项明确保存 match mode 和 normalization version；
-- 保留 canonical/alias/transliteration/approved/negative 的优先级；
-- 对短词、连字符、组合字符和重叠词加入反例测试。
+### Phase 5：置信度和主动学习（启发式与 sidecar 已实现，校准仍待验证）
 
-交付物：统一 matcher、profile migration、解释性 breakdown。
+已实现先预测后更新、namespace coverage、冷启动 `confidence=0`、prequential 方向
+统计、attempt-id 防串配、原子 fast-feedback/pending 发布、绑定 WAFT SHA-256 digest 的
+连续 reward/confidence 两条 prediction-time calibration sidecar 曲线，以及可选的
+uncertainty-weighted fast-feedback。当前 `confidence` 仍是保守 reliability proxy，
+不是 held-out 概率校准；below-floor admission exploration、样本量阈值和主动学习策略
+要在 replay/消融后单独决定。
 
-### Phase 4：完善多语言 term mining
+fast-feedback 队列项携带不可复用的 attempt token；普通 sweep 不从全局 pending 自动
+认领 token。exclude、抑制/删除、ghost 超时、重排失败、抓取终止和 runtime queue clear
+都会按 token 删除对应 snapshot；rate-limit defer 则在同一个 `SweepItem` 中保留 token，
+直到后续一次成功或终止。queue clear 与 poll/publication 有短临界区协调，但它只清待选
+状态和易失 snapshot，不承担取消正在执行 worker 的职责。
 
-目标：产生主题内高频、主题外极少出现且可审核的候选词。
+### Phase 6：验证、迁移和发布（未完成）
 
-- 修正人工 `STRONG/IRRELEVANT` 标签进入语料的优先级和 suppression；
-- 建立带 generation 的冻结 `LexiconSnapshot`，同代候选不得改变自己的标签；
-- 增加 word phrase、2–8 grapheme n-gram、边界熵和内部凝聚度；
-- 使用内容 hash/simhash 去重或相似内容限票，防止共享模板被页面数放大；
-- 为每个 pending 候选记录成功、缺席和负向 run，不只记录幸存词；
-- 使用不重叠窗口或固定 folds，保存成员、重叠率和最近 `k-of-n` 稳定性；
-- 语料不足时显式返回 `corpus_ready=false`、候选置信度 0。
-
-交付物：可重复的 miner report、review-ready 队列、失效/拒绝证据和多语言 fixture。
-
-### Phase 5：校准置信度与主动学习
-
-目标：让模型对自己的经验范围诚实，而不是把分数当概率。
-
-- 继续先预测后更新，统计 prequential accuracy 和 MAE；
-- 按结构、anchor、context、lexicon-hit 分通道计算 coverage；
-- 置信度同时受特征支持度、样本量和历史可靠性约束；
-- 冷启动严格 `confidence=0`、`estimated_accuracy=0`、`uncertainty=100`；
-- 低置信度样本进入 fast-feedback/人工 review 的探索预算，但不改变安全硬门；
-- 有足够人工数据后，再引入 held-out calibration，并与当前启发式版本并行评估。
-
-交付物：置信度诊断、可靠性曲线、探索/利用指标。
-
-### Phase 6：验证、迁移和发布
-
-- 运行 targeted tests、全量 `pytest`、`compileall`、`git diff --check`；
-- 运行 WebKB/本地 benchmark，报告 visible-DOM-only 口径；
-- 清除旧 WAFT、旧 pending cache 和 URL-aware 基准，不做语义兼容；
-- 检查生产配置和 review API 不泄露 URL 主题证据；
-- 以 shadow mode 对比规则、FTRL 和人工审查结果，再逐步启用新特征。
+- 运行 targeted tests、全量测试（区分已有无关失败）、`compileall` 和 `git diff --check`；
+- 在 WebKB/本地多语言 fixture 上报告 visible-DOM-only 的规则-only、FTRL-only、联合
+  消融，并按 script、anchor/context、页面位置分层；
+- 建立 deterministic replay，检查 schema v4、calibration sidecar、pending miss 和
+  reward 采样的可重放性；
+- 评估碰撞、bottom-k 固定采样偏差、采集成功偏差和 SimHash shadow 后，设置 production
+  rollout gate，先 shadow 再逐步启用；
+- 清理旧 WAFT/pending 运行状态并验证 review API 不泄露 URL 主题证据。
 
 ### 阶段与文件映射
 
-| 阶段 | 主要生产模块 | 主要测试落点 |
-| --- | --- | --- |
-| Phase 0 | `parsing/links.py`、`candidate_discovery/pipeline.py`、现有设计文档 | `test_candidate_discovery.py`、`test_link_extraction_context.py` |
-| Phase 1 | `scoring/text_tokens.py`、`scoring/unicode_scripts.py`，必要时新增共享 lexical 模块 | `test_text_tokens.py`、新增 Unicode/grapheme fixture |
-| Phase 2 | `candidate_discovery/features.py`、`ai/online_model.py`、`candidate_discovery/pending.py` | `test_candidate_discovery.py`、`test_online_model_persistence.py` |
-| Phase 3 | `scoring/topic_terms.py`、`topic_page_scorer.py`、`topic_link_scorer.py`、`topic_profile.py` | `test_topic_profile.py`、`test_topic_page_scorer.py`、`test_topic_link_scorer.py` |
-| Phase 4 | `scoring/term_mining.py`、`application/topic_term_mining.py`、review payload/routes | `test_term_mining.py`、`test_topic_term_mining_job.py`、review route tests |
-| Phase 5 | `ai/online_model.py`、`candidate_discovery/fast_feedback.py`、诊断/benchmark 输出 | confidence persistence、active-learning、benchmark tests |
-| Phase 6 | 配置、benchmark、发布脚本和运行契约文档 | 全量 test suite、compileall、diff-check、visible-DOM benchmark |
+| 阶段 | 实现状态 | 主要生产模块 | 主要测试落点 |
+| --- | --- | --- | --- |
+| Phase 0 | 契约已实现，基线待补 | `parsing/links.py`、`candidate_discovery/pipeline.py`、运行契约文档 | `test_candidate_discovery.py`、`test_link_extraction_context.py` |
+| Phase 1 | 已实现 | `scoring/lexical.py`、`scoring/text_tokens.py`、`scoring/unicode_scripts.py` | `test_lexical.py`、`test_text_tokens.py` |
+| Phase 2 | 已实现，效果待验证 | `candidate_discovery/features.py`、`ai/online_model.py`、`candidate_discovery/pending.py` | `test_candidate_discovery.py`、`test_online_model_persistence.py` |
+| Phase 3 | 已实现，误报待评估 | `scoring/topic_terms.py`、`topic_page_scorer.py`、`topic_link_scorer.py` | `test_topic_page_scorer.py`、`test_topic_link_scorer.py` |
+| Phase 4 | 已实现，晋升效果待验证 | `scoring/term_mining.py`、`application/topic_term_mining.py`、review payload/routes | `test_term_mining.py`、`test_topic_term_mining_job.py`、review route tests |
+| Phase 5 | 启发式/sidecar 已实现，校准待验证 | `ai/online_model.py`、`candidate_discovery/pending.py`、`ai/calibration.py` | online persistence、calibration、active-learning tests |
+| Phase 6 | 未完成 | 配置、benchmark、replay、发布脚本和运行契约文档 | 全量 suite、compileall、diff-check、visible-DOM benchmark |
 
-`LexiconSnapshot` 不要求立即新增生产表。第一版可以是由当前 profile、批准词、
-generation 和 normalization version 计算出的不可变运行时对象及 digest，并把 digest
-写入 mining run evidence。只有现有 JSON/evidence 无法可靠表达生命周期时，才评估
-独立持久化结构。
+`LexiconSnapshot` 已经是由当前 profile、批准词、generation、normalization/matcher/
+candidate-generator 版本计算出的不可变运行时对象及 digest，并写入 mining run evidence；
+当前不新增独立生产表。只有 JSON/evidence 无法可靠表达生命周期时，才评估独立持久化
+结构。
+
+### 与 2026-07-18 计划的归并关系
+
+- 旧计划 P3 的 CJK run+bigram、P4 的 post-fetch 标签和 PENDING evidence，以及本计划的
+  grapheme、namespace/预算、phrase/2–8/PMI、fixed-fold/SimHash shadow 和 snapshot 均已
+  在当前代码落地；旧计划中的对应施工段落不再作为待办；
+- 旧计划 P0/P1 的 benchmark parity、replay trace 仍是 rollout 前置，不被本计划替代；
+- 旧计划的 below-floor admission exploration 与现有 uncertainty weighting 分开，前者
+  在 replay/消融之前不启用；
+- 本文档是后续 visible-DOM topic-learning 的执行主文档，旧计划中的重复施工段落只保留
+  历史记录，不再作为独立待办队列。
 
 ---
 
@@ -476,11 +536,12 @@ generation 和 normalization version 计算出的不可变运行时对象及 dig
 - WAFT 保存权重、优化器状态、feature observation、prequential 统计；
 - `TopicTermCandidate.evidence_json` 保存文档率、occurrence、log-odds、边界/凝聚度、
   window history 和 review 状态；
-- `LexiconSnapshot` 保存 generation、规范化版本、匹配模式和批准词集合。
+- `LexiconSnapshot` 以 generation/digest、规范化/匹配/候选生成版本和批准词集合标识
+  当前不可变 profile；具体候选 kind/match mode 与统计写在 mining evidence 中。
 
 ### 8.2 必须版本化的内容
 
-以下任一变化都要提升相应版本并重新开始模型经验统计：
+以下任一变化都要提升相应版本，并使受影响的模型经验或 mining evidence 失效：
 
 ```text
 normalization / grapheme iterator
@@ -490,7 +551,14 @@ hash algorithm / HASH_DIM
 matcher semantics / page scorer weights
 ```
 
-旧模型不能静默加载；人工批准词表和 FTRL 权重生命周期分离，模型重置不能丢失
+当前实际版本为：`FEATURE_SCHEMA_VERSION=4`、WAFT `_FORMAT_VERSION=3`、
+`TOPIC_PAGE_SCORER_VERSION="topic-page-rule-v2"`、`_EVIDENCE_PROFILE="content-term-mining-v4"`、
+`_LEXICAL_VERSION="shared-lexical-v1"`、`_CANDIDATE_GENERATOR_VERSION="contrastive-miner-v4"`，
+以及 calibration sidecar `FORMAT_VERSION=2`。Phase 1–3 的特征变化已经合并成一次 v4
+cutover；未来若同时改多个特征维度，也只做一次 schema bump，不按历史 phase 重复清零。
+页面 reward 语义和 miner 语义使用各自的 scorer/evidence/candidate-generator 版本字段
+标识（当前代码没有另一个未使用的 `REWARD_SCHEMA_VERSION` 或 `MINER_SCHEMA_VERSION`
+常量）。旧模型不能静默加载；人工批准词表和 FTRL 权重生命周期分离，模型重置不能丢失
 已批准知识。
 
 ---
@@ -511,7 +579,8 @@ matcher semantics / page scorer weights
 
 - 组合字符不被错误拆成孤立附标；
 - CJK/日文/韩文/泰文/老挝文/高棉文/缅甸文和 CJK Extension B 有稳定特征；
-- 长 context 的后段证据不会因固定前缀截断而永远丢失；
+- 长 context 的后段证据不会因固定前缀截断而系统性丢失；固定 bottom-k 的抽样偏差仍需
+  单独测量；
 - spaced 短词不会误命中更长词；no-space term 仍可按子串匹配；
 - 特征数量有界，hash schema 变更可检测。
 
@@ -522,18 +591,22 @@ matcher semantics / page scorer weights
 - 失败/超时/非 HTML 不会生成主题负例；
 - 训练前缓存的链接特征与训练更新使用同一向量；
 - 置信度随有效证据和 prequential 可靠性增长，而不是随规则分增长；
-- 按 confidence 分桶可生成可靠性图，并报告 ECE/Brier/MAE；没有足够样本时明确标注
-  “启发式可靠性估计”而非概率校准；
+- 连续 reward 和 confidence 使用不同的 prediction-time 事件与指标；按 confidence
+  分桶的 ECE/Brier 不能由现有全局计数恢复；没有足够样本时明确标注“启发式可靠性
+  估计”而非概率校准；
 - FTRL 预测不能直接批准词表候选。
 
 ### 9.4 词表学习
 
 - 正例高频但背景高频的词被拒绝；
-- exact/near duplicate 模板不会按页面数重复投票；
+- exact content duplicate 不按页面数重复投票；near duplicate 目前只产生 SimHash
+  shadow 指标，不能宣称已经完成近重复限票；
 - 没有足够正负语料时不产生高置信候选；
-- 独立窗口、缺席和负向结果都可审计；
+- 独立窗口、缺席、reason-coded 失败和负向结果都可审计，`outside_top_k` 不被当成负
+  证据；高重叠窗口只有 fixed-fold 稳定时才可走显式 fallback；
 - 只有人工 APPROVED 词进入下一代 runtime profile；
-- 多语言候选保留原文、匹配模式和统计证据。
+- 多语言候选保留规范化 term、候选 kind/match mode 和统计证据；当前未单独保存原始
+  显示形式或 language/script。
 - 消融报告至少比较规则-only、FTRL-only 和联合方案，并按语言/script 和链接位置
   分层，确认协同是否真正改善而不是只增加模型复杂度。
 
@@ -572,6 +645,15 @@ matcher semantics / page scorer weights
   标签”和“得到低 reward”，不能把两者混合；链接模型只能学习成功抓取页面中的
   主题收益，无法学习超时、challenge 或不可达原因，这些继续由安全/调度事实处理；
 - feature hashing 存在碰撞，多语言 n-gram 增多后要监控活跃桶数和碰撞敏感性；
+- 固定 channel/stratum salt 的 bottom-k 采样是可复现的，但也意味着同一个 token 在全
+  语料中的存活是确定性的；某些高 rank n-gram 可能系统性永远进不了特征。这是为预算
+  隔离和 replay 稳定性接受的偏差，必须按 channel 监控 coverage，并在 benchmark 中
+  与替代 salt/全量小样本对照；
+- miner 的 2–8 n-gram 会放大 CJK 长 run 的候选和邻接内存；当前两遍法先做便宜的
+  DF/rate 门控后才为 survivors 分配边界邻接表，但第一遍仍保留候选和 cohesion 计数，
+  真实语料的 CPU/内存峰值仍未完成测量；
+- exact digest 会把 readable text 完全相同但布局/链接图不同的页面合并为一票；这是
+  当前只从文本学习的明确取舍，不能把 SimHash shadow 当作已解决的近重复治理；
 - 弱 page score 不是校准概率，不能直接作为“页面模型准确率”展示；
 - fast-feedback 若只探索当前高分链接会形成选择偏差，必须保留有界随机探索和低
   置信度样本预算；
@@ -582,18 +664,23 @@ matcher semantics / page scorer weights
 
 ## 11. 当前状态与下一步
 
-已经完成的方向性改造包括：DOM/context-only 链接证据、独立 URL 安全门、WAFT 冷启动
-置信度、基础多语言 n-gram term miner、人工批准词表门控，以及删除 site-type/旧
-URL-aware 主题分支。
+已经完成的代码改造包括：DOM/context-only 链接证据、独立 URL 安全门、共享 UAX #29
+lexical 层、schema v4 namespace/bottom-k 在线特征、topic-page-rule-v2 matcher、2–8
+多语言 term miner 与完整运行证据、content-addressed `LexiconSnapshot`、SimHash shadow、
+WAFT 冷启动置信度与 prediction-time calibration sidecar，以及人工批准词表门控和删除
+site-type/旧 URL-aware 主题分支。
 
 下一步优先级是：
 
-1. 共享 Unicode/grapheme lexical 层；
-2. 修正在线特征的前缀截断和无空格组合字符处理；
-3. 统一词表匹配边界；
-4. 修正 term mining 的人工标签、重复语料和独立窗口证据；
-5. 完成置信度分通道校准和 benchmark。
+1. 完成 WebKB/多语言 benchmark，报告规则-only、FTRL-only、联合方案和按 channel/script
+   分层的 precision/recall、ranking 和 coverage；
+2. 用 deterministic replay 验证 schema v4、prediction-time calibration、pending
+   miss、reward shaping 和 bottom-k 的可重放性；
+3. 进行规则-only/FTRL-only/joint、不同 n-gram 范围、SimHash shadow、固定 folds 和
+   channel budget 的消融，决定哪些 shadow/探索策略可以进入生产；
+4. 评估 exact dedup/采集成功偏差和真实人工 APPROVED 后的词表增益，再设置 production
+   rollout gate。
 
-在这些步骤完成前，不增加 `content-state`、显式 `page-role`、`site-type` 或生产
+在这些验证完成前，不增加 `content-state`、显式 `page-role`、`site-type` 或生产
 聚类模型。这样系统保持少量组件、清晰的预测对象、可解释的词表和可审计的训练闭环，
-同时覆盖多语言和无空格语言的实际需求。
+同时把“代码已实现”和“效果已证明”明确分开。

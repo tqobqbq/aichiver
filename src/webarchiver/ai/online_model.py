@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import hashlib
 import math
 import os
 import struct
@@ -9,12 +10,20 @@ from pathlib import Path
 from threading import Lock, RLock
 from typing import Iterable
 
-from webarchiver.candidate_discovery.features import HASH_DIM
+from webarchiver.ai.calibration import (
+    CalibrationTelemetry as _CalibrationTelemetry,
+    calibration_sidecar_path as _calibration_sidecar_path,
+)
+from webarchiver.candidate_discovery.features import (
+    HASH_DIM,
+    FeatureNamespace,
+    feature_namespace,
+)
 
 
 _MAGIC = b"WAFT"
 _FORMAT_VERSION = 3
-FEATURE_SCHEMA_VERSION = 3
+FEATURE_SCHEMA_VERSION = 4
 _HEADER = struct.Struct("<4sHHIffffQIQd")
 _RECORD = struct.Struct("<IffQ")
 _HYPERPARAMS = struct.Struct("<4f")
@@ -25,13 +34,14 @@ _CONFIDENCE_UPDATE_SCALE = 32.0
 
 @dataclass(frozen=True, slots=True)
 class ModelPrediction:
-    """A reward prediction plus an evidence-backed estimate of reliability.
+    """A reward prediction plus an evidence-backed reliability proxy.
 
-    ``expected_reward`` is the FTRL probability-like output.  ``confidence``
-    is deliberately zero before any labeled update and grows only when the
-    current features have been observed and the prequential predictions have
-    been reliable.  ``estimated_accuracy`` is the smoothed historical
-    classification accuracy used by that confidence estimate.
+    ``expected_reward`` estimates the continuous shaped reward on ``[0, 1]``;
+    it is not a probability that the target page is relevant. ``confidence``
+    is zero before any labeled update and grows only with familiar features and
+    historical prequential reliability. ``estimated_accuracy`` is global
+    threshold-direction accuracy attenuated by current feature support, not a
+    calibrated probability that this individual prediction is correct.
     """
 
     expected_reward: float
@@ -39,6 +49,7 @@ class ModelPrediction:
     evidence_count: int
     feature_coverage: float
     estimated_accuracy: float
+    channel_coverage: tuple[tuple[str, float], ...] = ()
 
 
 @dataclass(slots=True)
@@ -59,6 +70,7 @@ class HashedFtrlModel:
     update_count: int = 0
     correct_count: int = 0
     absolute_error_sum: float = 0.0
+    checkpoint_digest: str | None = None
     _lock: RLock = field(default_factory=RLock)
     _save_lock: Lock = field(default_factory=Lock)
 
@@ -70,7 +82,7 @@ class HashedFtrlModel:
         indices = _unique_indices(x)
         with self._lock:
             expected_reward = self._predict_unlocked(indices)
-            evidence_count, feature_coverage, feature_support = _feature_support(
+            evidence_count, feature_coverage, feature_support, channel_coverage = _feature_support(
                 self.feature_observations,
                 indices,
             )
@@ -82,6 +94,7 @@ class HashedFtrlModel:
             evidence_count=evidence_count,
             feature_coverage=feature_coverage,
             estimated_accuracy=estimated_accuracy,
+            channel_coverage=channel_coverage,
         )
 
     def update(self, x: Iterable[int], reward: float) -> float:
@@ -113,7 +126,7 @@ class HashedFtrlModel:
             self.update_count += 1
             return prediction, self.update_count
 
-    def save(self, path: str | Path) -> None:
+    def save(self, path: str | Path) -> str:
         """Atomically persist the model: tmp file + os.replace, single artifact on disk."""
         target = Path(path)
         with self._save_lock:
@@ -142,6 +155,7 @@ class HashedFtrlModel:
                         self.n.get(index, 0.0),
                         self.feature_observations.get(index, 0),
                     )
+                digest = hashlib.sha256(blob).hexdigest()
             target.parent.mkdir(parents=True, exist_ok=True)
             descriptor, tmp_name = tempfile.mkstemp(
                 dir=target.parent,
@@ -161,6 +175,9 @@ class HashedFtrlModel:
                     pass
                 Path(tmp_name).unlink(missing_ok=True)
                 raise
+            with self._lock:
+                self.checkpoint_digest = digest
+            return digest
 
     def load(self, path: str | Path) -> bool:
         """Load persisted weights; on any mismatch start from zero (lossable by design)."""
@@ -228,6 +245,7 @@ class HashedFtrlModel:
             self.update_count = int(update_count)
             self.correct_count = int(correct_count)
             self.absolute_error_sum = float(absolute_error_sum)
+            self.checkpoint_digest = hashlib.sha256(blob).hexdigest()
         return True
 
     def _predict_unlocked(self, indices: tuple[int, ...]) -> float:
@@ -237,7 +255,7 @@ class HashedFtrlModel:
     def _estimated_accuracy_unlocked(self, feature_support: float) -> float:
         if self.update_count <= 0 or feature_support <= 0.0:
             return 0.0
-        # Laplace smoothing keeps a tiny sample from claiming certainty.
+        # This remains a conservative proxy, not per-example calibration.
         empirical_accuracy = (self.correct_count + 1.0) / (self.update_count + 2.0)
         return max(0.0, min(1.0, empirical_accuracy * feature_support))
 
@@ -258,6 +276,7 @@ class HashedFtrlModel:
             self.update_count = 0
             self.correct_count = 0
             self.absolute_error_sum = 0.0
+            self.checkpoint_digest = None
         return False
 
     def _weight(self, index: int) -> float:
@@ -270,8 +289,10 @@ class HashedFtrlModel:
 
 
 MODEL = HashedFtrlModel()
+CALIBRATION_TELEMETRY = _CalibrationTelemetry()
 
 _load_lock = Lock()
+_checkpoint_lock = RLock()
 _loaded = False
 
 
@@ -285,19 +306,47 @@ def predict_reward(x: Iterable[int]) -> ModelPrediction:
     return MODEL.predict_with_confidence(x)
 
 
-def update_expected_reward(x: Iterable[int], reward: float) -> float:
-    """Train in place; every `frontier_model_save_every_updates` updates hit disk once."""
+def update_expected_reward(
+    x: Iterable[int],
+    reward: float,
+    *,
+    served_expected_reward: float | None = None,
+    served_confidence: float | None = None,
+) -> float:
+    """Train once and pair the outcome with the prediction served earlier."""
     _ensure_loaded()
-    prediction, update_count = MODEL._update_with_count(x, reward)
-    if update_count % _settings().frontier_model_save_every_updates == 0:
-        save_model()
-    return prediction
+    with _checkpoint_lock:
+        prediction, update_count = MODEL._update_with_count(x, reward)
+        CALIBRATION_TELEMETRY.observe_update(
+            expected_reward=served_expected_reward,
+            confidence=served_confidence,
+            reward=reward,
+            model_update_count=update_count,
+        )
+        if update_count % _settings().frontier_model_save_every_updates == 0:
+            save_model()
+        return prediction
 
 
 def save_model() -> None:
-    """Persist current weights; called on cadence and at frontier-loop exit."""
-    if MODEL.update_count:
-        MODEL.save(_settings().frontier_model_path)
+    """Persist weights and a checkpoint-matched calibration sidecar."""
+    with _checkpoint_lock:
+        if not MODEL.update_count:
+            return
+        model_path = _settings().frontier_model_path
+        model_update_count = MODEL.update_count
+        model_digest = MODEL.save(model_path)
+        CALIBRATION_TELEMETRY.save(
+            _calibration_sidecar_path(model_path),
+            feature_schema_version=FEATURE_SCHEMA_VERSION,
+            model_update_count=model_update_count,
+            model_digest=model_digest,
+        )
+
+
+def calibration_report() -> dict[str, object]:
+    _ensure_loaded()
+    return CALIBRATION_TELEMETRY.report()
 
 
 def _ensure_loaded() -> None:
@@ -306,7 +355,19 @@ def _ensure_loaded() -> None:
         return
     with _load_lock:
         if not _loaded:
-            MODEL.load(_settings().frontier_model_path)
+            model_path = _settings().frontier_model_path
+            model_loaded = MODEL.load(model_path)
+            if model_loaded:
+                if MODEL.checkpoint_digest is None:
+                    raise RuntimeError("loaded model has no checkpoint digest")
+                CALIBRATION_TELEMETRY.load(
+                    _calibration_sidecar_path(model_path),
+                    feature_schema_version=FEATURE_SCHEMA_VERSION,
+                    model_update_count=MODEL.update_count,
+                    model_digest=MODEL.checkpoint_digest,
+                )
+            else:
+                CALIBRATION_TELEMETRY.reset()
             _loaded = True
 
 
@@ -327,21 +388,59 @@ def _unique_indices(values: Iterable[int]) -> tuple[int, ...]:
 def _feature_support(
     observations: dict[int, int],
     indices: tuple[int, ...],
-) -> tuple[int, float, float]:
+) -> tuple[int, float, float, tuple[tuple[str, float], ...]]:
     if not indices:
-        return 0, 0.0, 0.0
-    counts = [observations.get(index, 0) for index in indices]
+        return 0, 0.0, 0.0, ()
+
+    primary = {
+        namespace: []
+        for namespace in (
+            FeatureNamespace.STRUCTURE,
+            FeatureNamespace.ANCHOR,
+            FeatureNamespace.CONTEXT_LEFT,
+            FeatureNamespace.CONTEXT_RIGHT,
+            FeatureNamespace.CONTEXT,
+        )
+    }
+    for index in indices:
+        namespace = feature_namespace(index)
+        if namespace in primary:
+            primary[namespace].append(observations.get(index, 0))
+
+    channel_rows = [
+        (namespace, *_channel_support(counts))
+        for namespace, counts in primary.items()
+        if counts
+    ]
+    if not channel_rows:
+        return 0, 0.0, 0.0, ()
+
+    evidence_count = min(row[1] for row in channel_rows)
+    feature_coverage = _geometric_mean(row[2] for row in channel_rows)
+    feature_support = _geometric_mean(row[3] for row in channel_rows)
+    channel_coverage = tuple(
+        (namespace.name.lower(), coverage)
+        for namespace, _evidence, coverage, _support in channel_rows
+    )
+    return evidence_count, feature_coverage, feature_support, channel_coverage
+
+
+def _channel_support(counts: list[int]) -> tuple[int, float, float]:
     ordered = sorted(counts)
     evidence_count = ordered[(len(ordered) - 1) // 2]
-    feature_coverage = sum(count > 0 for count in counts) / len(counts)
+    coverage = sum(count > 0 for count in counts) / len(counts)
     mean_support = sum(
         1.0 - math.exp(-count / _CONFIDENCE_EVIDENCE_SCALE)
         for count in counts
     ) / len(counts)
-    # Coverage is applied separately so a handful of very frequent structural
-    # features cannot make a mostly unseen text context look familiar.
-    feature_support = mean_support * feature_coverage
-    return evidence_count, feature_coverage, feature_support
+    return evidence_count, coverage, coverage * mean_support
+
+
+def _geometric_mean(values: Iterable[float]) -> float:
+    items = tuple(values)
+    if not items or any(value <= 0.0 for value in items):
+        return 0.0
+    return math.exp(sum(math.log(value) for value in items) / len(items))
 
 
 def _settings():

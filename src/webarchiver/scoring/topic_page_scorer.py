@@ -1,12 +1,14 @@
 from __future__ import annotations
 
+from collections.abc import Iterable
+
 from webarchiver.extract.readable_text import readable_text_preview
+from webarchiver.scoring.lexical import normalize_text, term_occurrence_counts
 from webarchiver.scoring.scale import clamp_score
 from webarchiver.scoring.topic_profile import TopicProfile
-from webarchiver.scoring.topic_terms import normalize_term
 
 
-TOPIC_PAGE_SCORER_VERSION = "topic-page-rule-v1"
+TOPIC_PAGE_SCORER_VERSION = "topic-page-rule-v2"
 
 _PRIMARY_HIT = 25       # per distinct canonical/alias/transliteration term, up to 2
 _APPROVED_HIT = 10      # per distinct approved term, up to 3
@@ -19,12 +21,21 @@ def score_topic_page(html: str, profile: TopicProfile | None) -> int:
     """Rule-based 0-100 topical score of a captured HTML page's readable text."""
     if profile is None:
         return _NEUTRAL_SCORE
-    text = normalize_term(readable_text_preview(html or ""))
+    text = normalize_text(readable_text_preview(html or ""))
     if not text:
         return 0
-    primary = _distinct_occurrences(text, (profile.canonical_name, *profile.aliases, *profile.transliterations))
-    approved = _distinct_occurrences(text, profile.approved_terms)
-    negative = _distinct_occurrences(text, profile.negative_terms)
+    primary_terms = _normalized_terms(
+        (profile.canonical_name, *profile.aliases, *profile.transliterations)
+    )
+    approved_terms = _normalized_terms(profile.approved_terms)
+    negative_terms = _normalized_terms(profile.negative_terms)
+    counts = term_occurrence_counts(
+        text,
+        (*primary_terms, *approved_terms, *negative_terms),
+    )
+    primary = _present_occurrences(counts, primary_terms)
+    approved = _present_occurrences(counts, approved_terms)
+    negative = _present_occurrences(counts, negative_terms)
     return clamp_score(
         _PRIMARY_HIT * min(len(primary), 2)
         + _APPROVED_HIT * min(len(approved), 3)
@@ -33,12 +44,17 @@ def score_topic_page(html: str, profile: TopicProfile | None) -> int:
     )
 
 
-def _distinct_occurrences(text: str, terms: tuple[str, ...]) -> dict[str, int]:
-    counts: dict[str, int] = {}
+def _normalized_terms(terms: Iterable[str]) -> tuple[str, ...]:
+    normalized_terms: dict[str, None] = {}
     for term in terms:
-        normalized = normalize_term(term)
-        if normalized and normalized not in counts:
-            hits = text.count(normalized)
-            if hits:
-                counts[normalized] = hits
-    return counts
+        normalized = normalize_text(term)
+        if normalized:
+            normalized_terms.setdefault(normalized, None)
+    return tuple(normalized_terms)
+
+
+def _present_occurrences(
+    counts: dict[str, int],
+    terms: tuple[str, ...],
+) -> dict[str, int]:
+    return {term: counts[term] for term in terms if counts.get(term, 0) > 0}

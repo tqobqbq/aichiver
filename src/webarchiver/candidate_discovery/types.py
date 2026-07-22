@@ -51,6 +51,7 @@ class CandidateScore:
     ml_confidence: float = 0.0
     ml_evidence_count: int = 0
     ml_feature_coverage: float = 0.0
+    ml_channel_coverage: dict[str, float] = field(default_factory=dict)
     ml_estimated_accuracy: float = 0.0
     priority_score: int = 0
     uncertainty_score: int = 100

@@ -10,6 +10,13 @@
 > `docs/2026-07-20-visible-dom-topic-learning-design.md`。正文中的旧指标、
 > file:line 和施工优先级按历史原样保留，不应作为现行实现说明。
 
+> **2026-07-23 归并注**：后续 visible-DOM 文本表示、term mining 和置信度工作以
+> `docs/2026-07-22-visible-dom-text-learning-summary-and-execution-plan.md` 为唯一执行
+> 主文档。本文 P3 的 CJK run+bigram、P4 的 post-fetch 标签/PENDING evidence 已落地，
+> 不应重复施工；本文 P0/P1 的 benchmark parity、replay trace 和 rollout gate 仍是
+> 新计划的前置条件。本文的 below-floor admission exploration 与新计划的 uncertainty
+> weighting 不是同一个开关，必须分别评估。
+
 > 版本说明:v1 经复审发现五处实质错误(漏掉 g2-dataset-benchmark 实证、
 > 误判签名数据流已接通、"delta 训练"表述错误、未声明推翻多跳拒绝决策、
 > 对报告过度反驳)。v2 修正后再次复审,又发现一处关键问题:

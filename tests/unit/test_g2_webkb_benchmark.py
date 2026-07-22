@@ -18,6 +18,7 @@ from webarchiver.g2_benchmarks.webkb_benchmark import (
     _admitted_source_links,
     _choose_seeds,
     _harvest_auc,
+    _term_rate,
     _visible_fragment_text,
     evaluate_frontier_fold,
     evaluate_link_fold,
@@ -68,6 +69,27 @@ def test_benchmark_context_uses_visible_text_not_html_attributes() -> None:
     assert _visible_fragment_text(
         '<main><a href="/course/syllabus" title="course syllabus">Profile</a></main>'
     ) == "Profile"
+
+
+def test_term_rate_uses_shared_lexical_boundaries() -> None:
+    pages = (
+        WebKBPage(
+            "https://example.test/exact",
+            "cornell",
+            "course",
+            "<main>an art exhibit</main>",
+            "exact",
+        ),
+        WebKBPage(
+            "https://example.test/embedded",
+            "cornell",
+            "other",
+            "<main>an article about design</main>",
+            "embedded",
+        ),
+    )
+
+    assert _term_rate(pages, "art") == 0.5
 
 
 def test_metrics_expose_auc_calibration_and_ranking_cutoffs() -> None:

@@ -55,7 +55,10 @@ class DiscoveredUrlIngestor:
         topic_profile: TopicProfile | None,
         source_page_score: int,
         extract_candidates: Callable[[HtmlDiscoveryContext], list[UrlCandidate]] | None = None,
-        evaluate_candidate: Callable[[UrlCandidate, HtmlDiscoveryContext], UrlCandidate] | None = None,
+        evaluate_candidate: Callable[
+            [UrlCandidate, HtmlDiscoveryContext], UrlCandidate
+        ]
+        | None = None,
     ) -> DiscoveryIngestResult:
         if not html:
             return DiscoveryIngestResult(
@@ -79,7 +82,10 @@ class DiscoveredUrlIngestor:
         return DiscoveryIngestResult(
             discovered=[self._serialize_candidate(candidate) for candidate in admitted],
             fast_feedback_url_id=fast_feedback_url_id,
-            diagnostics=self._diagnose_candidates(scored, fast_feedback_url_id=fast_feedback_url_id),
+            diagnostics=self._diagnose_candidates(
+                scored,
+                fast_feedback_url_id=fast_feedback_url_id,
+            ),
         )
 
     def ingest_network_urls(
@@ -112,7 +118,11 @@ class DiscoveredUrlIngestor:
         return DiscoveryIngestResult(
             discovered=[self._serialize_candidate(candidate) for candidate in admitted],
             fast_feedback_url_id=None,
-            diagnostics=self._diagnose_candidates(candidates, fast_feedback_url_id=None, extract_stage="network_extract"),
+            diagnostics=self._diagnose_candidates(
+                candidates,
+                fast_feedback_url_id=None,
+                extract_stage="network_extract",
+            ),
         )
 
     def _evaluate_html_candidates(
@@ -201,17 +211,20 @@ class DiscoveredUrlIngestor:
         return True
 
     def _select_fast_feedback(self, ctx: Any, admitted: list[UrlCandidate]) -> int | None:
-        """push_front must succeed before the features are cached — order is the contract."""
+        """Publish the lane id and its served snapshot as one handoff."""
         choice = choose_fast_feedback(admitted, policy=self.policy, rng=self.rng)
         if choice is None or choice.url_id is None:
             return None
-        if not FAST_LANE.push(choice.url_id):
-            return None
-        PENDING_TRAINING_FEATURES.put(
-            choice.url_id,
-            x=choice.score.feature_vector,
-        )
-        return choice.url_id
+        def prepare() -> int | None:
+            pending = PENDING_TRAINING_FEATURES.put(
+                choice.url_id,
+                x=choice.score.feature_vector,
+                served_expected_reward=choice.score.ml_score,
+                served_confidence=choice.score.ml_confidence,
+            )
+            return pending.attempt_id if pending is not None else None
+
+        return choice.url_id if FAST_LANE.push(choice.url_id, prepare=prepare) else None
 
     def _serialize_candidate(self, candidate: UrlCandidate) -> dict[str, object]:
         return {
@@ -227,6 +240,7 @@ class DiscoveredUrlIngestor:
             "ml_confidence": candidate.score.ml_confidence,
             "ml_evidence_count": candidate.score.ml_evidence_count,
             "ml_feature_coverage": candidate.score.ml_feature_coverage,
+            "ml_channel_coverage": candidate.score.ml_channel_coverage,
             "ml_estimated_accuracy": candidate.score.ml_estimated_accuracy,
         }
 
@@ -238,7 +252,11 @@ class DiscoveredUrlIngestor:
         extract_stage: str = "extract",
     ) -> list[dict[str, object]]:
         return [
-            _candidate_diagnostic(candidate, fast_feedback_url_id=fast_feedback_url_id, extract_stage=extract_stage)
+            _candidate_diagnostic(
+                candidate,
+                fast_feedback_url_id=fast_feedback_url_id,
+                extract_stage=extract_stage,
+            )
             for candidate in candidates
         ]
 
@@ -362,6 +380,7 @@ def evaluate_html_url_candidate(
     candidate.score.ml_confidence = prediction.confidence
     candidate.score.ml_evidence_count = prediction.evidence_count
     candidate.score.ml_feature_coverage = prediction.feature_coverage
+    candidate.score.ml_channel_coverage = dict(prediction.channel_coverage)
     candidate.score.ml_estimated_accuracy = prediction.estimated_accuracy
     candidate.score.uncertainty_score = round((1.0 - prediction.confidence) * 100)
     candidate.score.priority_score = fuse_priority(
@@ -393,12 +412,17 @@ def _candidate_diagnostic(
         score_step = {
             "stage": "score",
             "status": "scored" if candidate.accepted else "scored_then_rejected",
-            "reason": "rule_ml_scored" if candidate.accepted else "rule_ml_scored_before_safety_gate",
+            "reason": (
+                "rule_ml_scored"
+                if candidate.accepted
+                else "rule_ml_scored_before_safety_gate"
+            ),
             "rule_score": candidate.score.rule_score,
             "ml_score": candidate.score.ml_score,
             "ml_confidence": candidate.score.ml_confidence,
             "ml_evidence_count": candidate.score.ml_evidence_count,
             "ml_feature_coverage": candidate.score.ml_feature_coverage,
+            "ml_channel_coverage": candidate.score.ml_channel_coverage,
             "ml_estimated_accuracy": candidate.score.ml_estimated_accuracy,
         }
     return {
@@ -415,6 +439,7 @@ def _candidate_diagnostic(
         "ml_confidence": candidate.score.ml_confidence,
         "ml_evidence_count": candidate.score.ml_evidence_count,
         "ml_feature_coverage": candidate.score.ml_feature_coverage,
+        "ml_channel_coverage": candidate.score.ml_channel_coverage,
         "ml_estimated_accuracy": candidate.score.ml_estimated_accuracy,
         "admitted": admitted,
         "admission_reason": candidate.admission_reason,

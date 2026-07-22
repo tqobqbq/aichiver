@@ -22,6 +22,7 @@ dependencies = [
   "cryptography>=42.0,<47.0",
   "openai>=1.0,<3.0",
   "python-multipart>=0.0.9,<1.0",
+  "regex>=2024.11,<2027",
   "tldextract>=5.1,<6.0",
   "brotli>=1.1,<2.0",
   "charset-normalizer>=3.3,<4.0",

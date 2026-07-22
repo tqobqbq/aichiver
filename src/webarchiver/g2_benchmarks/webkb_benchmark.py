@@ -29,6 +29,7 @@ from webarchiver.g2_benchmarks.metrics import (
 )
 from webarchiver.g2_benchmarks.webkb import WebKBDataset, WebKBLink, WebKBPage
 from webarchiver.parsing.html import parse_html
+from webarchiver.scoring.lexical import term_matches
 from webarchiver.scoring.link_features import compute_features
 from webarchiver.scoring.link_context import LinkDomContext
 from webarchiver.scoring.term_mining import MinedDocument, TermMiningParameters, mine_terms
@@ -744,7 +745,10 @@ def _admission_metrics(labels: Sequence[int], scores: Sequence[float], threshold
 def _term_rate(pages: Sequence[WebKBPage], term: str) -> float:
     if not pages:
         return 0.0
-    return sum(term in readable_text_preview(page.html).casefold() for page in pages) / len(pages)
+    return sum(
+        term_matches(readable_text_preview(page.html), term)
+        for page in pages
+    ) / len(pages)
 
 
 def _choose_seeds(pages: dict[str, WebKBPage], adjacency: dict[str, list[WebKBLink]], count: int = 3) -> list[str]:

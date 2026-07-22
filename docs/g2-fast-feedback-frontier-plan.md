@@ -32,7 +32,7 @@ v1(2026-06-27)经代码逐条核查后修订为本 v2。v2 的每条"现状"描�
 
 1. **不要 URL-only 模型。**(现状本就没有;保留为防回归不变量。)
 2. **概率准入。** hard gate 拒绝的 URL 永不入表;score < L 不入表;L ≤ score < T 按线性概率入表(每页限额);score ≥ T 全部入表。不再有 topK 策略截断。
-3. **fast-feedback 是唯一训练通道。** 从本批入表的 HTML 中按分数加权抽最多 1 个,推入 fast lane(落地方法名为 `FastFeedbackLane.push`)成功后才缓存特征;抓取完成且 pending 命中才训练。
+3. **fast-feedback 是唯一训练通道。** 从本批入表的 HTML 中按分数加权抽最多 1 个；`FastFeedbackLane.push(..., prepare=...)` 在发布锁内先预登记 feature/prediction snapshot，再发布 lane id。抓取完成且相同 attempt token 仍命中 pending 才训练。
 4. **训练只认 HTML。** 响应 content-type 非 HTML 一律不训练;reward 来自页面主题分(打分器需新建)。
 5. **静态资产要抓,走 frontier。** admission 时按后缀预判打分(父页分 − 惩罚)走同一概率准入;抓到后按响应 content-type 只存 bytes,不解析、不抽链、不训练。
 6. **robots 逻辑全删。** (实施修正:`scheduler/rate_limits.py` 一并删除——它在运行路径上零调用方,是虚构的礼貌层;域级节流待真实需求出现再建。)
@@ -51,9 +51,9 @@ HTML page captured
   -> 概率准入:>=T 必入;[L,T) p=(score-L)/(T-L),受每页概率名额限制;<L 丢弃
   -> 入 urls 表(四元组身份不变)
   -> 从本批入表 HTML 中按分数加权抽 <=1 个 fast-feedback
-  -> push_front 成功 -> 缓存特征到 pending
+  -> lane 容量/重复检查 -> 锁内预登记 pending snapshot -> 发布 fast id
   -> fast lane 优先弹出,很快抓取
-  -> 响应是 HTML 且 pending 命中 -> 页面主题分 -> reward -> FTRL 原地更新
+  -> 响应是 HTML 且 pending attempt token 命中 -> 页面主题分 -> reward -> FTRL 原地更新
   -> 其余情况一律不训练,丢弃 pending
 ```
 
