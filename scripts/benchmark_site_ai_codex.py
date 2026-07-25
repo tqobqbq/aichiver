@@ -9,6 +9,7 @@ import re
 import shutil
 import subprocess
 import sys
+import tempfile
 import time
 import unicodedata
 from collections import Counter
@@ -30,25 +31,24 @@ disable_sqlalchemy_cext_runtime(os.environ)
 
 from webarchiver.site_ai.agent_codex import (
     SITE_AI_CODEX_ALLOWED_MODELS,
+    SITE_AI_CODEX_ALLOWED_REASONING_EFFORTS,
+    SITE_AI_CODEX_DEFAULT_REASONING_EFFORT,
     SITE_AI_CODEX_DEFAULT_MODEL,
     SITE_AI_CODEX_FALLBACK_MODE,
     SITE_AI_CODEX_INCOMPLETE_RESUME_LIMIT,
     SITE_AI_CODEX_MODEL_ENV,
-    SITE_AI_CODEX_REASONING_EFFORT,
-    SITE_AI_CODEX_SELECT_TIMEOUT_ENV,
-    SITE_AI_CODEX_SELECT_TIMEOUT_SECONDS,
+    SITE_AI_CODEX_REASONING_EFFORT_ENV,
     SITE_AI_CODEX_SHELL_SNAPSHOT,
     SITE_AI_CODEX_TIMEOUT_SECONDS,
     SITE_AI_CODEX_UNIFIED_EXEC,
     site_ai_codex_model_policy,
+    site_ai_codex_stream_budget_status,
 )
 from webarchiver.site_ai.agent_prompts import (
     AUTONOMOUS_BUILD_PROMPT,
-    DEFAULT_SELECT_PROMPT,
-    DEFAULT_WRITE_PROMPT,
-    LIVE_EXPLORE_SELECT_PROMPT,
     PROMPT_PROFILE,
 )
+from webarchiver.site_ai.agent_generation import AUTONOMOUS_SESSION_TIMEOUT_ENV
 from webarchiver.site_ai.generation_guide import (
     GENERATION_GUIDE_VERSION,
     read_generation_guide,
@@ -67,12 +67,18 @@ SUBJECT_TERMS_BY_APEX = {
     "pixiv.net": "マリア様がみてる",
 }
 # The probe is a validation watchdog, not the unbounded live exploration budget.
-# A tiny prompt should produce a tool call well before the normal select timeout;
-# a longer zero-progress wait only delays a fresh evaluation round.
+# A tiny prompt should produce a tool call well before the normal session timeout.
 MODEL_MCP_PROBE_TIMEOUT_SECONDS = 180.0
-MODEL_MCP_PROBE_RETRY_TIMEOUT_SECONDS = 120.0
+DEFAULT_LIVE_MAX_FETCHES = 24
+DEFAULT_LIVE_MIN_INTERVAL_SECONDS = 2.0
+DEFAULT_LIVE_PASSIVE_MAX_ROUNDS = 2
+DEFAULT_LIVE_PASSIVE_MAX_WAIT_SECONDS = 30.0
+DEFAULT_LIVE_PROXY_COOLDOWN_SECONDS = 5.0
+DEFAULT_LIVE_PLAN_MAX_FETCHES = 20
+DEFAULT_LIVE_PLAN_MAX_SECONDS = 120.0
+DEFAULT_LIVE_AUTONOMOUS_SESSION_TIMEOUT_SECONDS = 1800.0
 _SAFE_LABEL_RE = re.compile(r"[^A-Za-z0-9_.-]+")
-_VALIDATION_ATTEMPT_RE = re.compile(r"validation-attempt-(\d+)\.json\Z")
+_VALIDATION_FAILURE_RE = re.compile(r"validation-failure-(\d+)\.json\Z")
 _PRIMARY_METADATA_FIELD_LEAVES = frozenset(
     {"title", "headline", "summary", "excerpt", "label"}
 )
@@ -95,9 +101,11 @@ _ENV_KEYS = (
     "WEBARCHIVER_LLM_CLI_ROOT",
     "WEBARCHIVER_LLM_CLI_PROVIDER",
     "WEBARCHIVER_PROXY_POOL_ENABLED",
+    "WEBARCHIVER_PROXY_COOLDOWN_SECONDS",
     "WEBARCHIVER_LLM_CLI_TIMEOUT_SECONDS",
-    SITE_AI_CODEX_SELECT_TIMEOUT_ENV,
+    AUTONOMOUS_SESSION_TIMEOUT_ENV,
     SITE_AI_CODEX_MODEL_ENV,
+    SITE_AI_CODEX_REASONING_EFFORT_ENV,
     "WEBARCHIVER_TRIAL_DATABASE_URL",
     "HTTP_PROXY",
     "HTTPS_PROXY",
@@ -125,27 +133,7 @@ def prompt_disclosure_fingerprint() -> dict[str, object]:
         separators=(",", ":"),
     ).encode("utf-8")
     build_schema = json.dumps(
-        control_envelope_schema(
-            phase="build",
-            actions=("finish",),
-            include_phase=False,
-        ),
-        sort_keys=True,
-        separators=(",", ":"),
-    ).encode("utf-8")
-    select_schema = json.dumps(
-        control_envelope_schema(
-            phase="select",
-            actions=("request_folder", "no_write"),
-        ),
-        sort_keys=True,
-        separators=(",", ":"),
-    ).encode("utf-8")
-    write_schema = json.dumps(
-        control_envelope_schema(
-            phase="write",
-            actions=("finish", "request_switch", "request_restart"),
-        ),
+        control_envelope_schema(),
         sort_keys=True,
         separators=(",", ":"),
     ).encode("utf-8")
@@ -157,21 +145,9 @@ def prompt_disclosure_fingerprint() -> dict[str, object]:
             AUTONOMOUS_BUILD_PROMPT.encode("utf-8")
         ).hexdigest(),
         "build_control_schema_sha256": hashlib.sha256(build_schema).hexdigest(),
-        # Compatibility fingerprints keep old reports comparable. All three
-        # aliases now resolve to the same autonomous prompt and are not stages.
-        "select_bytes": len(DEFAULT_SELECT_PROMPT.encode("utf-8")),
-        "select_sha256": hashlib.sha256(DEFAULT_SELECT_PROMPT.encode("utf-8")).hexdigest(),
-        "live_select_bytes": len(LIVE_EXPLORE_SELECT_PROMPT.encode("utf-8")),
-        "live_select_sha256": hashlib.sha256(
-            LIVE_EXPLORE_SELECT_PROMPT.encode("utf-8")
-        ).hexdigest(),
-        "write_bytes": len(DEFAULT_WRITE_PROMPT.encode("utf-8")),
-        "write_sha256": hashlib.sha256(DEFAULT_WRITE_PROMPT.encode("utf-8")).hexdigest(),
         "generation_guide_content_bytes": len(encoded_guide),
         "generation_guide_version": GENERATION_GUIDE_VERSION,
         "generation_guide_content_sha256": hashlib.sha256(encoded_guide).hexdigest(),
-        "select_control_schema_sha256": hashlib.sha256(select_schema).hexdigest(),
-        "write_control_schema_sha256": hashlib.sha256(write_schema).hexdigest(),
     }
 
 
@@ -243,9 +219,17 @@ class GenerationRecorder:
                 captured = exc.output.decode("utf-8", "replace") if isinstance(exc.output, bytes) else str(exc.output or "")
                 metrics = parse_codex_jsonl_telemetry(captured)
             self.model_invoked = telemetry_shows_model_invocation(metrics)
+            budget_exhausted = bool(
+                getattr(exc, "budget_exhausted", False)
+                or metrics_show_budget_exhaustion(metrics)
+            )
             self.error = {
                 "error_kind": type(exc).__name__,
                 "message": str(exc)[:2000],
+                "budget_exhausted": budget_exhausted,
+                "evaluation_classification": (
+                    "inconclusive" if budget_exhausted else "failed"
+                ),
                 **({"transport_metrics": json_safe(metrics)} if isinstance(metrics, Mapping) else {}),
             }
             raise
@@ -280,18 +264,58 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--live-max-fetches",
         type=int,
-        help="live fixture: optional validation watchdog for live fetches (default unlimited)",
+        default=DEFAULT_LIVE_MAX_FETCHES,
+        help=(
+            "live fixture: autonomous exploration fetch cap "
+            f"(default {DEFAULT_LIVE_MAX_FETCHES})"
+        ),
     )
     parser.add_argument(
         "--live-min-interval-seconds",
         type=float,
-        help="live fixture: optional validation pacing interval (default 0)",
+        default=DEFAULT_LIVE_MIN_INTERVAL_SECONDS,
+        help=(
+            "live fixture: minimum exploration fetch interval "
+            f"(default {DEFAULT_LIVE_MIN_INTERVAL_SECONDS:g}s)"
+        ),
     )
     parser.add_argument(
         "--passive-max-rounds",
         type=int,
-        default=3,
-        help="live fixture: validation retry rounds for seeded passive entry captures (default 3)",
+        default=DEFAULT_LIVE_PASSIVE_MAX_ROUNDS,
+        help=(
+            "live fixture: retry rounds for seeded passive entry captures "
+            f"(default {DEFAULT_LIVE_PASSIVE_MAX_ROUNDS})"
+        ),
+    )
+    parser.add_argument(
+        "--passive-max-wait-seconds",
+        type=float,
+        default=DEFAULT_LIVE_PASSIVE_MAX_WAIT_SECONDS,
+        help=(
+            "live fixture: total bounded wait for explicit passive-crawl "
+            "deferrals "
+            f"(default {DEFAULT_LIVE_PASSIVE_MAX_WAIT_SECONDS:g}s)"
+        ),
+    )
+    parser.add_argument(
+        "--proxy-cooldown-seconds",
+        type=float,
+        default=DEFAULT_LIVE_PROXY_COOLDOWN_SECONDS,
+        help=(
+            "live fixture: host-side cooldown for a failed proxy-pool endpoint "
+            f"(default {DEFAULT_LIVE_PROXY_COOLDOWN_SECONDS:g}s)"
+        ),
+    )
+    parser.add_argument(
+        "--autonomous-session-timeout-seconds",
+        type=float,
+        default=DEFAULT_LIVE_AUTONOMOUS_SESSION_TIMEOUT_SECONDS,
+        help=(
+            "live fixture: shared wall deadline across the initial autonomous turn, "
+            "same-session continuations, and validation revisions "
+            f"(default {DEFAULT_LIVE_AUTONOMOUS_SESSION_TIMEOUT_SECONDS:g}s)"
+        ),
     )
     parser.add_argument(
         "--notes-file",
@@ -309,16 +333,8 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--hypothesis", default="", help="short hypothesis tested by this iteration")
     parser.add_argument("--prompt-change", action="append", default=[], help="prompt/workflow change note; repeatable")
     parser.add_argument("--baseline-report", help="prior report used for deterministic metric deltas")
-    parser.add_argument("--proxy", help="optional HTTP(S) proxy, e.g. http://127.0.0.1:20171")
+    parser.add_argument("--proxy", help="optional HTTP(S) proxy, e.g. http://127.0.0.1:10808")
     parser.add_argument("--timeout-seconds", type=float, help="optional Codex turn timeout override")
-    parser.add_argument(
-        "--select-timeout-seconds",
-        type=float,
-        help=(
-            "optional independent Codex SELECT turn timeout override "
-            f"(default {SITE_AI_CODEX_SELECT_TIMEOUT_SECONDS:g}s)"
-        ),
-    )
     parser.add_argument(
         "--model",
         choices=SITE_AI_CODEX_ALLOWED_MODELS,
@@ -326,6 +342,30 @@ def build_parser() -> argparse.ArgumentParser:
             f"explicit Site-AI Codex model; defaults to ${SITE_AI_CODEX_MODEL_ENV}, "
             f"then {SITE_AI_CODEX_DEFAULT_MODEL}"
         ),
+    )
+    parser.add_argument(
+        "--effort",
+        choices=SITE_AI_CODEX_ALLOWED_REASONING_EFFORTS,
+        help=(
+            "explicit Site-AI Codex reasoning effort; defaults to "
+            f"${SITE_AI_CODEX_REASONING_EFFORT_ENV}, then "
+            f"{SITE_AI_CODEX_DEFAULT_REASONING_EFFORT}"
+        ),
+    )
+    parser.add_argument(
+        "--provider",
+        choices=("codex", "claude"),
+        default="codex",
+        help="CLI agent transport (codex exec or claude -p); default codex",
+    )
+    parser.add_argument(
+        "--claude-model",
+        help="claude provider: explicit --model value passed to the claude CLI",
+    )
+    parser.add_argument(
+        "--claude-effort",
+        choices=("low", "medium", "high", "xhigh", "max", "ultra"),
+        help="claude provider: --effort level passed to the claude CLI",
     )
     return parser
 
@@ -345,7 +385,10 @@ def main(argv: Sequence[str] | None = None) -> int:
     try:
         report = run_benchmark(args, paths=paths, started_at=started_at)
     except Exception as exc:
-        model_policy = site_ai_codex_model_policy(args.model)
+        model_policy = site_ai_codex_model_policy(
+            args.model,
+            getattr(args, "effort", None),
+        )
         report = {
             "profile": PROFILE,
             "status": "failed",
@@ -359,7 +402,9 @@ def main(argv: Sequence[str] | None = None) -> int:
                 "evaluation_id": evaluation_id,
                 "paths": paths.to_json(),
                 "model_argument": args.model,
+                "effort_argument": getattr(args, "effort", None),
                 "model": {"provider": "codex-cli", **model_policy},
+                "stream_budget": site_ai_codex_stream_budget_status(),
                 "prompt": prompt_fingerprint,
             },
             "error": {"error_kind": type(exc).__name__, "message": str(exc)[:2000]},
@@ -393,9 +438,12 @@ def run_benchmark(args: argparse.Namespace, *, paths: EvaluationPaths, started_a
         paths,
         proxy=args.proxy,
         timeout_seconds=args.timeout_seconds,
-        select_timeout_seconds=getattr(args, "select_timeout_seconds", None),
         model=args.model,
+        reasoning_effort=getattr(args, "effort", None),
         live=live_environment_settings(args),
+        provider=getattr(args, "provider", "codex") or "codex",
+        claude_model=getattr(args, "claude_model", None),
+        claude_effort=getattr(args, "claude_effort", None),
     ):
         preflight = build_evaluation_preflight(
             paths,
@@ -461,10 +509,30 @@ def run_benchmark(args: argparse.Namespace, *, paths: EvaluationPaths, started_a
             "proxy_configured": bool(args.proxy),
             "proxy": proxy_audit(args.proxy),
             "model_argument": args.model,
-            "select_timeout_seconds": getattr(
+            "effort_argument": getattr(args, "effort", None),
+            "autonomous_session_timeout_seconds": getattr(
                 args,
-                "select_timeout_seconds",
+                "autonomous_session_timeout_seconds",
                 None,
+            ),
+            "passive_max_rounds": getattr(
+                args,
+                "passive_max_rounds",
+                None,
+            ),
+            "passive_max_wait_seconds": getattr(
+                args,
+                "passive_max_wait_seconds",
+                None,
+            ),
+            "proxy_cooldown_seconds": (
+                getattr(args, "proxy_cooldown_seconds", None)
+                if args.proxy
+                else None
+            ),
+            "stream_budget": nested_value(
+                preflight,
+                ("build", "stream_budget"),
             ),
             "model": preflight.get("model"),
             "prompt": preflight.get("prompt"),
@@ -547,9 +615,12 @@ def configured_environment(
     *,
     proxy: str | None,
     timeout_seconds: float | None,
-    select_timeout_seconds: float | None = None,
     model: str | None = None,
+    reasoning_effort: str | None = None,
     live: dict[str, str] | None = None,
+    provider: str = "codex",
+    claude_model: str | None = None,
+    claude_effort: str | None = None,
 ) -> Iterable[None]:
     if timeout_seconds is not None and (
         isinstance(timeout_seconds, bool)
@@ -557,14 +628,6 @@ def configured_environment(
         or timeout_seconds <= 0
     ):
         raise ValueError("timeout-seconds must be a finite number greater than zero")
-    if select_timeout_seconds is not None and (
-        isinstance(select_timeout_seconds, bool)
-        or not math.isfinite(select_timeout_seconds)
-        or select_timeout_seconds <= 0
-    ):
-        raise ValueError(
-            "select-timeout-seconds must be a finite number greater than zero"
-        )
     previous = {key: os.environ.get(key) for key in _ENV_KEYS}
     previous.update({key: os.environ.get(key) for key in (live or {})})
     previous_script_modules = {
@@ -587,7 +650,7 @@ def configured_environment(
                 paths.agent_reference_root
             ),
             "WEBARCHIVER_LLM_CLI_ROOT": str(paths.repo_root),
-            "WEBARCHIVER_LLM_CLI_PROVIDER": "codex",
+            "WEBARCHIVER_LLM_CLI_PROVIDER": provider,
             "PYTHONPATH": os.pathsep.join(
                 item
                 for item in (runtime_import_root, src_path, existing_pythonpath)
@@ -599,10 +662,36 @@ def configured_environment(
     os.environ.pop("WEBARCHIVER_LLM_CLI_TIMEOUT_SECONDS", None)
     if timeout_seconds is not None:
         os.environ["WEBARCHIVER_LLM_CLI_TIMEOUT_SECONDS"] = str(timeout_seconds)
-    if select_timeout_seconds is not None:
-        os.environ[SITE_AI_CODEX_SELECT_TIMEOUT_ENV] = str(select_timeout_seconds)
     if model is not None:
         os.environ[SITE_AI_CODEX_MODEL_ENV] = model
+    if reasoning_effort is not None:
+        os.environ[SITE_AI_CODEX_REASONING_EFFORT_ENV] = reasoning_effort
+    os.environ.pop("WEBARCHIVER_CLAUDE_MODEL", None)
+    os.environ.pop("WEBARCHIVER_CLAUDE_EFFORT", None)
+    os.environ.pop("WEBARCHIVER_CLAUDE_BIN", None)
+    if provider == "claude":
+        # Honor the local ``claudeok`` alias semantics without relying on a
+        # shell alias (subprocess argv cannot see bash aliases). Model defaults
+        # to grok-4.5; only effort is expected to vary per evaluation.
+        claudeok_env = {
+            "ANTHROPIC_SMALL_FAST_MODEL": "grok-4.5",
+            "ANTHROPIC_DEFAULT_HAIKU_MODEL": "grok-4.5",
+            "ANTHROPIC_DEFAULT_SONNET_MODEL": "grok-4.5",
+            "ANTHROPIC_DEFAULT_OPUS_MODEL": "grok-4.5",
+            "CLAUDE_CODE_SUBAGENT_MODEL": "haiku",
+            "CLAUDE_CODE_ALWAYS_ENABLE_EFFORT": "1",
+            "CLAUDE_CODE_MAX_TOOL_USE_CONCURRENCY": "3",
+            "ENABLE_TOOL_SEARCH": "false",
+            "IS_SANDBOX": "1",
+        }
+        for key, value in claudeok_env.items():
+            previous.setdefault(key, os.environ.get(key))
+            os.environ[key] = value
+        os.environ["WEBARCHIVER_CLAUDE_MODEL"] = (claude_model or "grok-4.5").strip()
+        if claude_effort:
+            os.environ["WEBARCHIVER_CLAUDE_EFFORT"] = claude_effort
+        claude1_path = shutil.which("claude1")
+        os.environ["WEBARCHIVER_CLAUDE_BIN"] = claude1_path or "claude"
     if live:
         os.environ.update(live)
     for key in ("HTTP_PROXY", "HTTPS_PROXY", "http_proxy", "https_proxy"):
@@ -655,25 +744,72 @@ def live_environment_settings(args: argparse.Namespace) -> dict[str, str] | None
         LIVE_MAX_FETCHES_ENV,
         LIVE_MIN_INTERVAL_ENV,
     )
+    from webarchiver.site_ai.draft_live_gate import (
+        CHECK_TIMEOUT_SECONDS_ENV,
+        DEFAULT_CHECK_TIMEOUT_SECONDS,
+        DEFAULT_MAX_CHECKS,
+        DEFAULT_MAX_FETCHES_PER_CHECK,
+        DEFAULT_TOTAL_TIMEOUT_SECONDS,
+        MAX_CHECKS_ENV,
+        MAX_FETCHES_PER_CHECK_ENV,
+        TOTAL_TIMEOUT_SECONDS_ENV,
+    )
 
     overlay = {LIVE_EXPLORE_ENV: "1"}
     # Heavy client-rendered pages can reach networkidle just around the default
     # 30s Playwright budget through a proxy; give live browser fetches slack.
     overlay.setdefault("WEBARCHIVER_DEFAULT_PLAYWRIGHT_TIMEOUT_SECONDS", "90")
-    # Autonomous exploration spends the select turn on many throttled real
-    # fetches plus reasoning; the stored-evidence default (180s) starves it.
-    # An explicit --select-timeout-seconds still wins (applied after overlay
-    # would be clobbered, so only default when the operator did not choose).
-    if getattr(args, "select_timeout_seconds", None) is None:
-        overlay.setdefault(SITE_AI_CODEX_SELECT_TIMEOUT_ENV, "3600")
-    if args.live_max_fetches is not None:
-        if args.live_max_fetches <= 0:
-            raise ValueError("live-max-fetches must be positive")
-        overlay[LIVE_MAX_FETCHES_ENV] = str(args.live_max_fetches)
-    if args.live_min_interval_seconds is not None:
-        if args.live_min_interval_seconds < 0:
-            raise ValueError("live-min-interval-seconds must be non-negative")
-        overlay[LIVE_MIN_INTERVAL_ENV] = str(args.live_min_interval_seconds)
+    max_fetches = getattr(args, "live_max_fetches", None)
+    if max_fetches is None:
+        max_fetches = DEFAULT_LIVE_MAX_FETCHES
+    if isinstance(max_fetches, bool) or int(max_fetches) <= 0:
+        raise ValueError("live-max-fetches must be positive")
+    overlay[LIVE_MAX_FETCHES_ENV] = str(int(max_fetches))
+    min_interval = getattr(args, "live_min_interval_seconds", None)
+    if min_interval is None:
+        min_interval = DEFAULT_LIVE_MIN_INTERVAL_SECONDS
+    if (
+        isinstance(min_interval, bool)
+        or not math.isfinite(float(min_interval))
+        or float(min_interval) < 0
+    ):
+        raise ValueError("live-min-interval-seconds must be finite and non-negative")
+    overlay[LIVE_MIN_INTERVAL_ENV] = str(float(min_interval))
+    proxy_cooldown = getattr(args, "proxy_cooldown_seconds", None)
+    if proxy_cooldown is None:
+        proxy_cooldown = DEFAULT_LIVE_PROXY_COOLDOWN_SECONDS
+    if (
+        isinstance(proxy_cooldown, bool)
+        or not math.isfinite(float(proxy_cooldown))
+        or float(proxy_cooldown) < 0
+    ):
+        raise ValueError("proxy-cooldown-seconds must be finite and non-negative")
+    if getattr(args, "proxy", None):
+        overlay["WEBARCHIVER_PROXY_COOLDOWN_SECONDS"] = str(
+            float(proxy_cooldown)
+        )
+    session_timeout = getattr(args, "autonomous_session_timeout_seconds", None)
+    if session_timeout is None:
+        session_timeout = DEFAULT_LIVE_AUTONOMOUS_SESSION_TIMEOUT_SECONDS
+    if (
+        isinstance(session_timeout, bool)
+        or not math.isfinite(float(session_timeout))
+        or float(session_timeout) <= 0
+    ):
+        raise ValueError(
+            "autonomous-session-timeout-seconds must be finite and positive"
+        )
+    overlay[AUTONOMOUS_SESSION_TIMEOUT_ENV] = str(float(session_timeout))
+    overlay["WEBARCHIVER_PLAN_MAX_FETCHES"] = str(
+        DEFAULT_LIVE_PLAN_MAX_FETCHES
+    )
+    overlay["WEBARCHIVER_PLAN_MAX_SECONDS"] = str(
+        DEFAULT_LIVE_PLAN_MAX_SECONDS
+    )
+    overlay[MAX_CHECKS_ENV] = str(DEFAULT_MAX_CHECKS)
+    overlay[MAX_FETCHES_PER_CHECK_ENV] = str(DEFAULT_MAX_FETCHES_PER_CHECK)
+    overlay[CHECK_TIMEOUT_SECONDS_ENV] = str(DEFAULT_CHECK_TIMEOUT_SECONDS)
+    overlay[TOTAL_TIMEOUT_SECONDS_ENV] = str(DEFAULT_TOTAL_TIMEOUT_SECONDS)
     return overlay
 
 
@@ -854,6 +990,20 @@ def build_evaluation_preflight(
         if selected_model_index is not None
         else []
     )
+    selected_effort = str(model_policy["reasoning_effort"])
+    model_efforts = tuple(
+        str(item) for item in model_policy["allowed_reasoning_efforts"]
+    )
+    selected_effort_index = (
+        model_efforts.index(selected_effort)
+        if model_policy["reasoning_effort_selection_valid"]
+        else None
+    )
+    expected_effort_fallbacks = (
+        list(model_efforts[selected_effort_index + 1 :])
+        if selected_effort_index is not None
+        else []
+    )
     raw_build_timeout = os.environ.get(
         "WEBARCHIVER_LLM_CLI_TIMEOUT_SECONDS",
         "",
@@ -893,37 +1043,69 @@ def build_evaluation_preflight(
     )
     codex_path = shutil.which("codex")
     codex_version = _command_version([codex_path, "--version"]) if codex_path else None
-    checks = {
-        "production_preflight_ready": core.get("status") == "ready",
-        "provider_is_codex": os.environ.get("WEBARCHIVER_LLM_CLI_PROVIDER") == "codex",
-        "default_model_is_luna": SITE_AI_CODEX_DEFAULT_MODEL == "gpt-5.6-luna",
-        "selected_model_allowed": bool(model_policy["selection_valid"]),
-        "exact_reasoning_effort": SITE_AI_CODEX_REASONING_EFFORT == "xhigh",
-        "unified_exec_enabled": SITE_AI_CODEX_UNIFIED_EXEC is True,
-        "shell_snapshot_disabled": SITE_AI_CODEX_SHELL_SNAPSHOT is False,
-        "explicit_model_fallback_only": (
-            model_policy["fallback_policy"]
-            == {
-                "mode": SITE_AI_CODEX_FALLBACK_MODE,
-                "automatic_retry": False,
-                "allowed_alternatives": expected_fallbacks,
-            }
-        ),
-        "reserved_generation_overrides_absent": not reserved and override_error is None,
-        # Compatibility alias retained for consumers of the preflight report.
-        "reserved_model_overrides_absent": not reserved and override_error is None,
-        "fixture_has_visible_pages": int(fixture_manifest.get("visible_page_count") or 0) > 0,
-        "fixture_page_ids_disjoint": bool(fixture_manifest.get("page_ids_disjoint")),
-        "workspace_outside_repo": not _is_relative_to(paths.workspace_root, paths.repo_root),
-        "file_sqlite_database": paths.database_url.startswith("sqlite+pysqlite:////"),
-        "mcp_stdio_transport_ready": mcp_stdio.get("status") == "ok",
-        "build_timeout_valid": build_timeout_valid,
-        # Compatibility alias: an unlimited default is a valid configuration.
-        "build_timeout_configured": build_timeout_valid,
-        "same_session_progress_continuation_unbounded": (
-            SITE_AI_CODEX_INCOMPLETE_RESUME_LIMIT is None
-        ),
-    }
+    stream_budget = site_ai_codex_stream_budget_status()
+    active_provider = os.environ.get("WEBARCHIVER_LLM_CLI_PROVIDER") or "codex"
+    provider_is_claude = active_provider == "claude"
+    claude_bin = os.environ.get("WEBARCHIVER_CLAUDE_BIN", "").strip() or (
+        shutil.which("claude1") or shutil.which("claude") or "claude"
+    )
+    claude_bin_path = shutil.which(claude_bin) if claude_bin else None
+    claude_model = os.environ.get("WEBARCHIVER_CLAUDE_MODEL", "").strip()
+    claude_effort = os.environ.get("WEBARCHIVER_CLAUDE_EFFORT", "").strip()
+    if provider_is_claude:
+        checks = {
+            "production_preflight_ready": core.get("status") == "ready",
+            "provider_is_claude": True,
+            "claude_binary_available": bool(claude_bin_path),
+            "claude_model_configured": bool(claude_model),
+            "claude_effort_configured": bool(claude_effort),
+            "fixture_has_visible_pages": int(fixture_manifest.get("visible_page_count") or 0) > 0,
+            "fixture_page_ids_disjoint": bool(fixture_manifest.get("page_ids_disjoint")),
+            "workspace_outside_repo": not _is_relative_to(paths.workspace_root, paths.repo_root),
+            "file_sqlite_database": paths.database_url.startswith("sqlite+pysqlite:////"),
+            "mcp_stdio_transport_ready": mcp_stdio.get("status") == "ok",
+            "build_timeout_valid": build_timeout_valid,
+        }
+    else:
+        checks = {
+            "production_preflight_ready": core.get("status") == "ready",
+            "provider_is_codex": active_provider == "codex",
+            "default_model_is_luna": SITE_AI_CODEX_DEFAULT_MODEL == "gpt-5.6-luna",
+            "selected_model_allowed": bool(model_policy["selection_valid"]),
+            "selected_reasoning_effort_allowed": bool(
+                model_policy["reasoning_effort_selection_valid"]
+            ),
+            "unified_exec_enabled": SITE_AI_CODEX_UNIFIED_EXEC is True,
+            "shell_snapshot_disabled": SITE_AI_CODEX_SHELL_SNAPSHOT is False,
+            "explicit_model_fallback_only": (
+                model_policy["fallback_policy"]
+                == {
+                    "mode": SITE_AI_CODEX_FALLBACK_MODE,
+                    "automatic_retry": False,
+                    "allowed_alternatives": expected_fallbacks,
+                }
+            ),
+            "explicit_reasoning_effort_fallback_only": (
+                model_policy["reasoning_effort_policy"]
+                == {
+                    "mode": SITE_AI_CODEX_FALLBACK_MODE,
+                    "fixed_for_run": True,
+                    "automatic_retry": False,
+                    "allowed_alternatives": expected_effort_fallbacks,
+                }
+            ),
+            "reserved_generation_overrides_absent": not reserved and override_error is None,
+            "fixture_has_visible_pages": int(fixture_manifest.get("visible_page_count") or 0) > 0,
+            "fixture_page_ids_disjoint": bool(fixture_manifest.get("page_ids_disjoint")),
+            "workspace_outside_repo": not _is_relative_to(paths.workspace_root, paths.repo_root),
+            "file_sqlite_database": paths.database_url.startswith("sqlite+pysqlite:////"),
+            "mcp_stdio_transport_ready": mcp_stdio.get("status") == "ok",
+            "build_timeout_valid": build_timeout_valid,
+            "stream_budget_ready": stream_budget.get("status") == "configured",
+            "same_session_progress_continuation_unbounded": (
+                SITE_AI_CODEX_INCOMPLETE_RESUME_LIMIT is None
+            ),
+        }
     live_preflight: dict[str, object] | None = None
     if live_args is not None:
         live_preflight = build_live_preflight(paths, live_args)
@@ -938,21 +1120,43 @@ def build_evaluation_preflight(
         "profile": "webarchiver-site-ai-codex-eval-preflight-v1",
         "status": "ready" if not reasons else "not_ready",
         "checks": checks,
-        "reasons": reasons or ["real Codex evaluation preflight is ready"],
+        "reasons": reasons
+        or [
+            "real Claude evaluation preflight is ready"
+            if provider_is_claude
+            else "real Codex evaluation preflight is ready"
+        ],
         "production": core,
         "mcp_stdio": mcp_stdio,
-        "model": {
-            "provider": "codex-cli",
-            **model_policy,
-            "model_allowlist_fixed_by_production_code": True,
-            "reasoning_fixed_by_production_code": True,
-            "unified_exec_enabled": SITE_AI_CODEX_UNIFIED_EXEC,
-            "shell_snapshot_enabled": SITE_AI_CODEX_SHELL_SNAPSHOT,
-            "mcp_tool_transport": "unified_exec",
-        },
+        "model": (
+            {
+                "provider": "claude-cli",
+                "binary": claude_bin,
+                "binary_path": claude_bin_path,
+                "model": claude_model or None,
+                "effort": claude_effort or None,
+                "claudeok_semantics": True,
+                "automatic_model_switch": False,
+            }
+            if provider_is_claude
+            else {
+                "provider": "codex-cli",
+                **model_policy,
+                "model_allowlist_fixed_by_production_code": True,
+                "reasoning_effort_allowlist_fixed_by_production_code": True,
+                "reasoning_fixed_by_production_code": False,
+                "reasoning_effort_fixed_for_run": True,
+                "automatic_model_switch": False,
+                "automatic_reasoning_effort_switch": False,
+                "unified_exec_enabled": SITE_AI_CODEX_UNIFIED_EXEC,
+                "shell_snapshot_enabled": SITE_AI_CODEX_SHELL_SNAPSHOT,
+                "mcp_tool_transport": "unified_exec",
+            }
+        ),
         "build": {
             "timeout_seconds": build_timeout_seconds,
             "timeout_env": "WEBARCHIVER_LLM_CLI_TIMEOUT_SECONDS",
+            "stream_budget": stream_budget,
             "continuation": "resume_same_session_after_host_validation_failure",
             "progress_continuation_limit": SITE_AI_CODEX_INCOMPLETE_RESUME_LIMIT,
             "automatic_model_switch": False,
@@ -967,6 +1171,19 @@ def build_evaluation_preflight(
             "reserved_overrides": reserved,
             "override_error": override_error,
         },
+        **(
+            {
+                "claude": {
+                    "binary": claude_bin,
+                    "binary_path": claude_bin_path,
+                    "model": claude_model or None,
+                    "effort": claude_effort or None,
+                    "claudeok_env_applied": True,
+                }
+            }
+            if provider_is_claude
+            else {}
+        ),
         "git": _git_fingerprint(paths.repo_root),
     }
 
@@ -983,6 +1200,19 @@ def build_live_preflight(
         live_explore_enabled,
         live_fetch_budget,
         live_min_interval_seconds,
+    )
+    from webarchiver.settings import get_settings
+    from webarchiver.site_ai.draft_live_gate import (
+        CHECK_TIMEOUT_SECONDS_ENV,
+        DEFAULT_CHECK_TIMEOUT_SECONDS,
+        DEFAULT_MAX_CHECKS,
+        DEFAULT_MAX_FETCHES_PER_CHECK,
+        DEFAULT_TOTAL_TIMEOUT_SECONDS,
+        MAX_CHECKS_ENV,
+        MAX_FETCHES_PER_CHECK_ENV,
+        TOTAL_TIMEOUT_SECONDS_ENV,
+        _positive_float_env,
+        _positive_int_env,
     )
 
     entries = [str(item).strip() for item in (args.entry_url or []) if str(item).strip()]
@@ -1007,6 +1237,27 @@ def build_live_preflight(
     except Exception:
         browser_available = False
     notes_path = notes_file_path(args, paths.repo_root)
+    settings = get_settings()
+    raw_session_timeout = os.environ.get(
+        AUTONOMOUS_SESSION_TIMEOUT_ENV,
+        "",
+    ).strip()
+    try:
+        session_timeout_seconds = float(raw_session_timeout)
+    except ValueError:
+        session_timeout_seconds = 0.0
+    session_timeout_valid = bool(
+        raw_session_timeout
+        and math.isfinite(session_timeout_seconds)
+        and session_timeout_seconds > 0
+    )
+    passive_max_rounds = int(
+        getattr(
+            args,
+            "passive_max_rounds",
+            DEFAULT_LIVE_PASSIVE_MAX_ROUNDS,
+        )
+    )
     checks = {
         "explore_env_armed": live_explore_enabled(),
         "entry_urls_present": bool(entries),
@@ -1015,6 +1266,30 @@ def build_live_preflight(
         "proxy_reachable": proxy_reachable,
         "browser_transport_available": browser_available,
         "notes_parent_writable": os.access(notes_path.parent if notes_path.parent.exists() else notes_path.parent.parent, os.W_OK),
+        "exploration_fetch_budget_configured": live_fetch_budget() is not None,
+        "exploration_pacing_configured": live_min_interval_seconds() > 0,
+        "passive_round_budget_configured": passive_max_rounds > 0,
+        "plan_fetch_budget_configured": settings.plan_max_fetches > 0,
+        "plan_time_budget_configured": settings.plan_max_seconds > 0,
+        "autonomous_session_deadline_configured": session_timeout_valid,
+        "draft_live_budget_configured": all(
+            value > 0
+            for value in (
+                _positive_int_env(MAX_CHECKS_ENV, DEFAULT_MAX_CHECKS),
+                _positive_int_env(
+                    MAX_FETCHES_PER_CHECK_ENV,
+                    DEFAULT_MAX_FETCHES_PER_CHECK,
+                ),
+                _positive_float_env(
+                    CHECK_TIMEOUT_SECONDS_ENV,
+                    DEFAULT_CHECK_TIMEOUT_SECONDS,
+                ),
+                _positive_float_env(
+                    TOTAL_TIMEOUT_SECONDS_ENV,
+                    DEFAULT_TOTAL_TIMEOUT_SECONDS,
+                ),
+            )
+        ),
     }
     return {
         "profile": "webarchiver-site-ai-live-preflight-v1",
@@ -1024,6 +1299,29 @@ def build_live_preflight(
         "budget": {
             "max_fetches": live_fetch_budget(),
             "min_interval_seconds": live_min_interval_seconds(),
+            "passive_max_rounds": passive_max_rounds,
+            "plan_max_fetches": settings.plan_max_fetches,
+            "plan_max_seconds": settings.plan_max_seconds,
+            "autonomous_session_timeout_seconds": (
+                session_timeout_seconds if session_timeout_valid else None
+            ),
+            "autonomous_session_timeout_env": AUTONOMOUS_SESSION_TIMEOUT_ENV,
+            "draft_live_max_checks": _positive_int_env(
+                MAX_CHECKS_ENV,
+                DEFAULT_MAX_CHECKS,
+            ),
+            "draft_live_max_fetches_per_check": _positive_int_env(
+                MAX_FETCHES_PER_CHECK_ENV,
+                DEFAULT_MAX_FETCHES_PER_CHECK,
+            ),
+            "draft_live_check_timeout_seconds": _positive_float_env(
+                CHECK_TIMEOUT_SECONDS_ENV,
+                DEFAULT_CHECK_TIMEOUT_SECONDS,
+            ),
+            "draft_live_total_timeout_seconds": _positive_float_env(
+                TOTAL_TIMEOUT_SECONDS_ENV,
+                DEFAULT_TOTAL_TIMEOUT_SECONDS,
+            ),
         },
         "notes": {
             "path": str(notes_path),
@@ -1131,6 +1429,7 @@ def run_initial_passive_crawl(
     *,
     entry_urls: Sequence[str],
     max_rounds: int = 3,
+    max_wait_seconds: float = DEFAULT_LIVE_PASSIVE_MAX_WAIT_SECONDS,
 ) -> dict[str, object]:
     """Run exactly the seeded URLs through the real passive frontier."""
 
@@ -1141,6 +1440,12 @@ def run_initial_passive_crawl(
     expected = {str(url).strip() for url in entry_urls if str(url).strip()}
     if isinstance(max_rounds, bool) or int(max_rounds) < 1:
         raise ValueError("passive max_rounds must be a positive integer")
+    if (
+        isinstance(max_wait_seconds, bool)
+        or not math.isfinite(float(max_wait_seconds))
+        or float(max_wait_seconds) < 0
+    ):
+        raise ValueError("passive max_wait_seconds must be finite and non-negative")
     rows = db.query(GetUrl).filter(GetUrl.is_deleted.is_(False)).all()
     initial_ids = {
         int(row.id): str(row.original_url)
@@ -1162,17 +1467,21 @@ def run_initial_passive_crawl(
         site_ai_generation_policy=lambda _payload, _url: False,
     )
     results: list[dict[str, object]] = []
-    successful_ids: set[int] = set()
+    successful_capture_ids: dict[int, int] = {}
+    selected_ids: set[int] = set()
     attempt_counts: Counter[int] = Counter()
+    deferral_counts: Counter[int] = Counter()
     max_attempts = len(initial_ids) * int(max_rounds)
     max_polls = max_attempts + int(max_rounds) * 3
     polls = 0
     rate_limit_wait_seconds = 0.0
+    capture_deferred_wait_seconds = 0.0
+    wait_budget_exhausted = False
     initial_id_set = set(initial_ids)
-    while successful_ids != initial_id_set and sum(attempt_counts.values()) < max_attempts:
+    while set(successful_capture_ids) != initial_id_set and sum(attempt_counts.values()) < max_attempts:
         eligible_ids = {
             url_id
-            for url_id in initial_id_set - successful_ids
+            for url_id in initial_id_set - set(successful_capture_ids)
             if attempt_counts[url_id] < int(max_rounds)
         }
         if not eligible_ids:
@@ -1213,45 +1522,87 @@ def run_initial_passive_crawl(
                 "selected_url": str(result.get("url") or ""),
                 "initial_url_ids": sorted(initial_ids),
             }
-        attempt_counts[url_id] += 1
-        if str(result.get("status") or "") in {"captured", "ok", "completed"}:
-            successful_ids.add(url_id)
+        selected_ids.add(url_id)
+        status = str(result.get("status") or "")
+        raw_sent_count = result.get("sent_count")
+        sent_count = (
+            int(raw_sent_count)
+            if isinstance(raw_sent_count, int)
+            and not isinstance(raw_sent_count, bool)
+            and raw_sent_count > 0
+            else 0
+        )
+        if status in {"rate_limited", "capture_deferred"}:
+            deferral_counts[url_id] += 1
+        if status not in {"rate_limited", "capture_deferred"} or sent_count > 0:
+            attempt_counts[url_id] += 1
+        capture_id = result.get("capture_id")
+        if (
+            status == "captured"
+            and isinstance(capture_id, int)
+            and not isinstance(capture_id, bool)
+            and capture_id > 0
+        ):
+            successful_capture_ids[url_id] = capture_id
         results.append(result)
         retry_after = result.get("retry_after_seconds")
         if (
-            str(result.get("status") or "") == "rate_limited"
+            status in {"rate_limited", "capture_deferred"}
             and isinstance(retry_after, (int, float))
             and not isinstance(retry_after, bool)
             and float(retry_after) > 0
             and any(
                 attempt_counts[pending_id] < int(max_rounds)
-                for pending_id in initial_id_set - successful_ids
+                for pending_id in initial_id_set - set(successful_capture_ids)
             )
         ):
             wait_seconds = float(retry_after)
-            rate_limit_wait_seconds += wait_seconds
-            time.sleep(wait_seconds)
+            wait_total = rate_limit_wait_seconds + capture_deferred_wait_seconds
+            if wait_total + wait_seconds <= float(max_wait_seconds):
+                if status == "rate_limited":
+                    rate_limit_wait_seconds += wait_seconds
+                else:
+                    capture_deferred_wait_seconds += wait_seconds
+                time.sleep(wait_seconds)
+            else:
+                wait_budget_exhausted = True
+                break
 
     runner.flush(db)
     url_count = db.query(GetUrl).filter(GetUrl.is_deleted.is_(False)).count()
     passed = (
-        successful_ids == initial_id_set
+        set(successful_capture_ids) == initial_id_set
         and url_count == len(initial_ids)
     )
     return {
         "profile": "webarchiver-passive-entry-crawl-v1",
         "passed": passed,
         "entry_count": len(initial_ids),
-        "selected_count": len(attempt_counts),
-        "success_count": len(successful_ids),
+        "selected_count": len(selected_ids),
+        "success_count": len(successful_capture_ids),
+        "passive_entry_capture_ids": sorted(successful_capture_ids.values()),
         "max_rounds": int(max_rounds),
+        "max_wait_seconds": float(max_wait_seconds),
         "attempt_counts": {
             str(url_id): int(attempt_counts[url_id])
-            for url_id in sorted(attempt_counts)
+            for url_id in sorted(initial_id_set)
+        },
+        "deferral_counts": {
+            str(url_id): int(deferral_counts[url_id])
+            for url_id in sorted(initial_id_set)
         },
         "url_count_after": url_count,
         "discover_disabled": True,
         "rate_limit_wait_seconds": round(rate_limit_wait_seconds, 6),
+        "capture_deferred_wait_seconds": round(
+            capture_deferred_wait_seconds,
+            6,
+        ),
+        "total_wait_seconds": round(
+            rate_limit_wait_seconds + capture_deferred_wait_seconds,
+            6,
+        ),
+        "wait_budget_exhausted": wait_budget_exhausted,
         "results": results,
     }
 
@@ -1321,6 +1672,10 @@ def create_live_seeded_session(
         notes["site_ai_subject_term"] = subject_term
     else:
         notes.pop("site_ai_subject_term", None)
+    # Freeze the code-owned entry set before any exploration can append URLs to
+    # the apex. Later prompt construction must reuse these exact strings rather
+    # than accidentally promoting discovered or mistyped variants to targets.
+    notes["site_ai_entry_urls"] = [str(page.url) for page in entries]
     apex.notes_json = notes
     db.commit()
     return engine, db, {
@@ -1358,7 +1713,7 @@ def live_pages_from_database(
     *,
     apex_hostname: str,
     storage: Any,
-    bootstrap_capture_ids: Sequence[int],
+    declared_source_capture_ids: Sequence[int],
 ) -> tuple[tuple[EvaluationPage, ...], tuple[EvaluationPage, ...]]:
     """Reconstruct visible/holdout pages from agent-stored captures.
 
@@ -1392,7 +1747,7 @@ def live_pages_from_database(
         .order_by(GetCapture.id.asc())
         .all()
     )
-    bootstrap = {int(item) for item in bootstrap_capture_ids}
+    declared_sources = {int(item) for item in declared_source_capture_ids}
     visible: list[EvaluationPage] = []
     holdout: list[EvaluationPage] = []
     for capture, url, artifact, content_type in rows:
@@ -1407,40 +1762,21 @@ def live_pages_from_database(
             url=str(url.original_url),
             html=html,
         )
-        if int(capture.id) in bootstrap:
+        if int(capture.id) in declared_sources:
             visible.append(page)
         else:
             holdout.append(page)
     return tuple(visible), tuple(holdout)
 
 
-def bootstrap_capture_ids_from_run(
+def declared_source_capture_ids_from_run(
     run_dir: Path | None,
     *,
     generation_result: Mapping[str, object] | None = None,
 ) -> list[int]:
-    """Return final declared source captures, with legacy bootstrap fallback."""
-    if run_dir is not None and run_dir.is_dir():
-        for state_path in sorted(run_dir.glob("audit/write-bootstrap-*.json")):
-            try:
-                state = json.loads(state_path.read_text(encoding="utf-8"))
-            except (OSError, json.JSONDecodeError):
-                continue
-            ids = state.get("capture_ids")
-            if isinstance(ids, list) and ids:
-                return sorted(
-                    {
-                        int(item)
-                        for item in ids
-                        if isinstance(item, int)
-                        and not isinstance(item, bool)
-                        and item > 0
-                    }
-                )
-
-    declared = _declared_source_capture_ids(generation_result)
-    if declared:
-        return declared
+    """Return source captures declared by the final autonomous result."""
+    if generation_result is not None:
+        return _declared_source_capture_ids(generation_result)
     if run_dir is not None and run_dir.is_dir():
         decision_path = run_dir / "output" / "decision.json"
         if decision_path.is_file():
@@ -1448,9 +1784,7 @@ def bootstrap_capture_ids_from_run(
                 decision = json.loads(decision_path.read_text(encoding="utf-8"))
             except (OSError, json.JSONDecodeError):
                 decision = None
-            declared = _declared_source_capture_ids(decision)
-            if declared:
-                return declared
+            return _declared_source_capture_ids(decision)
     return []
 
 
@@ -1552,7 +1886,20 @@ def run_live_evaluation(
         passive = run_initial_passive_crawl(
             db,
             entry_urls=[page.url for page in entries],
-            max_rounds=int(getattr(args, "passive_max_rounds", 3)),
+            max_rounds=int(
+                getattr(
+                    args,
+                    "passive_max_rounds",
+                    DEFAULT_LIVE_PASSIVE_MAX_ROUNDS,
+                )
+            ),
+            max_wait_seconds=float(
+                getattr(
+                    args,
+                    "passive_max_wait_seconds",
+                    DEFAULT_LIVE_PASSIVE_MAX_WAIT_SECONDS,
+                )
+            ),
         )
         if not passive.get("passed"):
             return {
@@ -1570,16 +1917,21 @@ def run_live_evaluation(
         service_result = service.request_generation_for_apex(db, apex_hostname=apex_hostname)
         wall_seconds = time.perf_counter() - started
         db_snapshot = database_snapshot(db, apex_hostname=apex_hostname)
-        bootstrap_ids = bootstrap_capture_ids_from_run(
+        declared_source_capture_ids = declared_source_capture_ids_from_run(
             recorder.run_dir,
             generation_result=recorder.result,
+        )
+        passive_entry_capture_ids = tuple(
+            int(item)
+            for item in passive.get("passive_entry_capture_ids", ())
+            if isinstance(item, int) and not isinstance(item, bool) and item > 0
         )
         storage = build_artifact_storage()
         visible, holdout = live_pages_from_database(
             db,
             apex_hostname=apex_hostname,
             storage=storage,
-            bootstrap_capture_ids=bootstrap_ids,
+            declared_source_capture_ids=declared_source_capture_ids,
         )
         evaluation = (
             evaluate_generated_package(
@@ -1620,7 +1972,7 @@ def run_live_evaluation(
                 apex_hostname=apex_hostname,
                 service_result=service_result,
                 args=args,
-                bootstrap_capture_ids=bootstrap_ids,
+                passive_entry_capture_ids=passive_entry_capture_ids,
             )
         db_snapshot = database_snapshot(db, apex_hostname=apex_hostname)
         exploration = live_exploration_summary(db, apex_hostname=apex_hostname)
@@ -1768,37 +2120,55 @@ def run_model_mcp_visibility_probe(
 ) -> dict[str, object]:
     """Prove the model, not only the stdio server, sees the live MCP surface."""
     from webarchiver.ai.cli_runtime import site_ai_agent_env
-    from webarchiver.site_ai.agent_codex import codex_agent_turn
+    from webarchiver.site_ai.agent_codex import (
+        codex_agent_turn,
+        prepare_site_ai_codex_home,
+    )
 
     inherited = site_ai_agent_env()
     mcp_env = {
         "WEBARCHIVER_SITE_AI_MCP_APEX_ID": str(apex_domain_id),
         "WEBARCHIVER_SITE_AI_MCP_APEX_HOSTNAME": apex_hostname,
-        "WEBARCHIVER_SITE_AI_MCP_PHASE": "build",
         "WEBARCHIVER_DATABASE_URL": inherited.get("WEBARCHIVER_DATABASE_URL", ""),
         "WEBARCHIVER_LOCAL_ARTIFACT_ROOT": str(paths.artifact_root),
         "WEBARCHIVER_SCRIPTS_ROOT": str(paths.scripts_root),
         "WEBARCHIVER_SITE_AI_LIVE_EXPLORE": "1",
         "WEBARCHIVER_PROXY_POOL_ENABLED": "true",
     }
-    output_schema = control_envelope_schema(
-        phase="build",
-        actions=("no_write",),
+    output_schema = control_envelope_schema()
+    probe_artifacts = json.dumps(
+        {
+            "scripts": ["0.py"],
+            "codecs": ["0.codec.html"],
+            "router": "router.py",
+            "supersedes": {},
+            "plans": {},
+            "live_checks": [
+                {
+                    "url": f"https://{apex_hostname}/",
+                    "page_type": "mcp_visibility_probe",
+                    "page_role": "other",
+                    "crawler": "0.py",
+                    "source_capture_ids": [1],
+                    "record_types": ["probe"],
+                    "required_fields": ["title"],
+                    "reason": "transport-only visibility probe",
+                }
+            ],
+            "knowledge": {
+                "no_candidate_reason": "transport-only visibility probe"
+            },
+        },
+        ensure_ascii=False,
+        separators=(",", ":"),
     )
     initial_prompt = (
         "After the required brief commentary update, the first tool action must be one real "
         "invocation of mcp__webarchiver__list_fetch_routes with {}. Invoke no other tool, and do "
         "not emit the final envelope, infer availability, or claim a result before its response. "
-        "After the response, return exactly "
-        "phase=build, action=no_write, payload_json='{}', reason='tool response observed'."
-    )
-    retry_prompt = (
-        "Fresh MCP capability retry. After the required brief commentary update, the first tool "
-        "action must be one real invocation of mcp__webarchiver__list_fetch_routes with {}. "
-        "Invoke no other tool and do not emit the final envelope or claim a result before its "
-        "response; text such as 'true' or 'success' is not proof. After observing the response, "
-        "return phase=build, action=no_write, "
-        "payload_json='{}', reason='tool response observed'."
+        "After the response, return action=finish, reason='tool response observed', and "
+        "payload_json exactly equal to this JSON string: "
+        + json.dumps(probe_artifacts, ensure_ascii=False)
     )
 
     def invoke_probe(
@@ -1808,16 +2178,22 @@ def run_model_mcp_visibility_probe(
         timeout_seconds: float,
     ) -> dict[str, object]:
         try:
-            result = codex_agent_turn(
-                phase="build",
-                sandbox="read-only",
-                cwd=paths.agent_reference_root,
-                resume_session=None,
-                prompt=prompt,
-                output_schema=output_schema,
-                mcp_env=mcp_env,
-                timeout=timeout_seconds,
-            )
+            with tempfile.TemporaryDirectory(
+                prefix="model-mcp-probe-codex-",
+                dir=paths.workspace_root,
+            ) as codex_home:
+                prepare_site_ai_codex_home(codex_home)
+                result = codex_agent_turn(
+                    phase="build",
+                    sandbox="read-only",
+                    cwd=paths.agent_reference_root,
+                    resume_session=None,
+                    prompt=prompt,
+                    output_schema=output_schema,
+                    mcp_env=mcp_env,
+                    timeout=timeout_seconds,
+                    codex_home=codex_home,
+                )
         except Exception as exc:
             raw_metrics = getattr(exc, "metrics", None)
             metrics = dict(raw_metrics) if isinstance(raw_metrics, Mapping) else {}
@@ -1877,22 +2253,6 @@ def run_model_mcp_visibility_probe(
             timeout_seconds=MODEL_MCP_PROBE_TIMEOUT_SECONDS,
         )
     ]
-    initial = probe_attempts[0]
-    retry_trigger: str | None = None
-    if (
-        int(initial.get("tool_call_count") or 0) == 0
-        and initial.get("response_observed") is True
-        and int(initial.get("filesystem_boundary_violation_count") or 0) == 0
-    ):
-        retry_trigger = "response_without_tool_call"
-        probe_attempts.append(
-            invoke_probe(
-                label="explicit_fresh_retry",
-                prompt=retry_prompt,
-                timeout_seconds=MODEL_MCP_PROBE_RETRY_TIMEOUT_SECONDS,
-            )
-        )
-
     successful_calls = sum(
         int(attempt.get("successful_tool_calls") or 0)
         for attempt in probe_attempts
@@ -1950,10 +2310,7 @@ def run_model_mcp_visibility_probe(
         "status": "ok" if passed else "failed",
         "passed": passed,
         "timeout_seconds": MODEL_MCP_PROBE_TIMEOUT_SECONDS,
-        "retry_timeout_seconds": MODEL_MCP_PROBE_RETRY_TIMEOUT_SECONDS,
-        "probe_attempt_count": len(probe_attempts),
-        "retry_attempted": len(probe_attempts) == 2,
-        **({"retry_trigger": retry_trigger} if retry_trigger else {}),
+        "probe_attempt_count": 1,
         "model_invoked": any(
             attempt.get("model_invoked") is True for attempt in probe_attempts
         ),
@@ -2450,7 +2807,9 @@ def _capture_row_urls(row: tuple[Any, Any, int | None, str | None]) -> tuple[str
 
 
 def _media_entry_declared_url(entry: Mapping[str, object]) -> str | None:
-    for key in ("url", "media_url", "href"):
+    # source_url is the store_artifact binding used by authored artwork packages
+    # (image_urls entries + artifact_refs); treat it as a first-class media URL.
+    for key in ("url", "media_url", "href", "source_url"):
         value = entry.get(key)
         if isinstance(value, str) and _absolute_http_url(value):
             return value.strip()
@@ -2910,10 +3269,23 @@ def _media_coverage_for_record(
 
     record = row.record_json or {}
     refs = row.artifact_refs_json or {}
-    ref_entries = _media_reference_entries(refs)
+    # Resolve from artifact_refs and from declared media field values. Authored
+    # packages often bind store_artifact results as list entries on image_urls
+    # (with artifact_id + url) while also recording parallel artifact_refs under
+    # page keys (image_0). Field values are the contract the live check names.
+    ref_entries = list(_media_reference_entries(refs))
+    field_entries: list[dict[str, object]] = []
+    for raw_field in media_fields:
+        field = str(raw_field)
+        value = _lookup_record_field(record, field)
+        group = _media_field_group(field)
+        for entry in _media_reference_entries(value):
+            if not entry.get("_ref_group"):
+                entry = {**entry, "_ref_group": group}
+            field_entries.append(entry)
     units: list[dict[str, object]] = []
     if storage is not None:
-        for entry in ref_entries:
+        for entry in [*ref_entries, *field_entries]:
             resolved = _resolve_media_reference_entry(
                 db,
                 entry,
@@ -3223,7 +3595,7 @@ def _media_reference_entries(value: object) -> list[dict[str, object]]:
                     entry["artifact_id"] = int(artifact_id)
                 if isinstance(capture_id, int) and not isinstance(capture_id, bool) and capture_id > 0:
                     entry["capture_id"] = int(capture_id)
-                for key in ("url", "media_url", "href"):
+                for key in ("url", "media_url", "href", "source_url"):
                     candidate = item.get(key)
                     if isinstance(candidate, str) and _absolute_http_url(candidate):
                         entry["url"] = candidate
@@ -3234,7 +3606,16 @@ def _media_reference_entries(value: object) -> list[dict[str, object]]:
                     entry["_ref_group"] = ref_group
                 entries.append(entry)
             for key, child in item.items():
-                if key in {"artifact_id", "response_artifact_id", "capture_id", "url", "media_url", "href", "content_type"}:
+                if key in {
+                    "artifact_id",
+                    "response_artifact_id",
+                    "capture_id",
+                    "url",
+                    "media_url",
+                    "href",
+                    "source_url",
+                    "content_type",
+                }:
                     continue
                 child_group = ref_group or _media_field_group(key)
                 visit(child, ref_group=child_group)
@@ -3264,6 +3645,28 @@ def _as_utc_datetime(value: object) -> datetime | None:
     if value.tzinfo is None:
         return value.replace(tzinfo=UTC)
     return value.astimezone(UTC)
+
+
+def _parse_canonical_utc_datetime(value: object) -> datetime | None:
+    """Parse a platform record timestamp without accepting a local clock."""
+
+    if not isinstance(value, str):
+        return None
+    candidate = value.strip()
+    if not candidate:
+        return None
+    if candidate.endswith("Z"):
+        candidate = f"{candidate[:-1]}+00:00"
+    try:
+        parsed = datetime.fromisoformat(candidate)
+    except (TypeError, ValueError):
+        return None
+    if parsed.tzinfo is None:
+        return None
+    try:
+        return parsed.astimezone(UTC)
+    except (OverflowError, ValueError):
+        return None
 
 
 def _record_activity_at(row: Any) -> datetime:
@@ -3510,6 +3913,56 @@ def _audit_live_checks(
                 int(item) for item in execution_capture_ids.get(check.url, ())
             })
         )
+        canonical_time_invalid_count = 0
+        canonical_time_mismatch_count = 0
+        source_capture_mismatch_count = 0
+        if execution_capture_ids is not None and matched:
+            expected_capture_id = int(capture.id) if capture is not None else None
+            expected_crawl_time = capture_finished_value
+            for row in matched:
+                record_json = (
+                    row.record_json
+                    if isinstance(getattr(row, "record_json", None), dict)
+                    else {}
+                )
+                record_crawl_time = _parse_canonical_utc_datetime(
+                    record_json.get("crawl_time")
+                )
+                if record_crawl_time is None:
+                    canonical_time_invalid_count += 1
+                elif (
+                    expected_crawl_time is None
+                    or record_crawl_time != expected_crawl_time
+                ):
+                    canonical_time_mismatch_count += 1
+                record_capture_id = record_json.get("source_capture_id")
+                if (
+                    isinstance(record_capture_id, bool)
+                    or not isinstance(record_capture_id, int)
+                    or expected_capture_id is None
+                    or record_capture_id != expected_capture_id
+                ):
+                    source_capture_mismatch_count += 1
+        canonical_crawl_time_ok = bool(matched) and not (
+            canonical_time_invalid_count or canonical_time_mismatch_count
+        )
+        source_capture_ids_ok = bool(matched) and not source_capture_mismatch_count
+        if execution_capture_ids is not None:
+            if canonical_time_invalid_count:
+                issues.append(
+                    f"{check.url}:missing_or_invalid_record_crawl_time="
+                    f"{canonical_time_invalid_count}"
+                )
+            if canonical_time_mismatch_count:
+                issues.append(
+                    f"{check.url}:record_crawl_time_mismatch="
+                    f"{canonical_time_mismatch_count}"
+                )
+            if source_capture_mismatch_count:
+                issues.append(
+                    f"{check.url}:record_source_capture_mismatch="
+                    f"{source_capture_mismatch_count}"
+                )
         record_timestamps_ok = all(
             row.created_at is not None
             and (
@@ -3566,6 +4019,21 @@ def _audit_live_checks(
                 "records_have_timestamps": all(
                     row.created_at is not None for row in matched
                 ),
+                "records_have_canonical_crawl_time": (
+                    canonical_crawl_time_ok
+                    if execution_capture_ids is not None
+                    else None
+                ),
+                "record_crawl_time_invalid_count": canonical_time_invalid_count,
+                "record_crawl_time_mismatch_count": canonical_time_mismatch_count,
+                "records_reference_execution_capture": (
+                    source_capture_ids_ok
+                    if execution_capture_ids is not None
+                    else None
+                ),
+                "record_source_capture_mismatch_count": (
+                    source_capture_mismatch_count
+                ),
                 "passed": not any(
                     issue.startswith(f"{check.url}:") for issue in issues
                 ),
@@ -3586,7 +4054,7 @@ def run_live_execution(
     apex_hostname: str,
     service_result: Mapping[str, object],
     args: argparse.Namespace,
-    bootstrap_capture_ids: Sequence[int],
+    passive_entry_capture_ids: Sequence[int],
 ) -> dict[str, object]:
     """Execute the staged package against the real site: routed captures land
     real records (with timestamps), and every declared plan runs one bounded
@@ -3633,6 +4101,21 @@ def run_live_execution(
             "reason": "live_check_router_unavailable",
             "passed": False,
         }
+    from webarchiver.site_ai.target_routing import audit_code_owned_target_routing
+
+    target_routing = audit_code_owned_target_routing(
+        db,
+        apex_hostname=apex_hostname,
+        route_url=route_url,
+        live_check_urls=(check.url for check in manifest.live_checks),
+    )
+    if target_routing.get("passed") is not True:
+        return {
+            "status": "failed",
+            "reason": "invalid_target_routing_contract",
+            "target_routing": target_routing,
+            "passed": False,
+        }
     declaration_issues: list[str] = []
     for check in manifest.live_checks:
         try:
@@ -3666,11 +4149,11 @@ def run_live_execution(
         for capture_id in check.source_capture_ids
     }
     missing_capture_ids = sorted(
-        set(int(item) for item in bootstrap_capture_ids) - covered_capture_ids
+        set(int(item) for item in passive_entry_capture_ids) - covered_capture_ids
     )
     if missing_capture_ids:
         declaration_issues.append(
-            "uncovered_bootstrap_captures:"
+            "uncovered_passive_entry_captures:"
             + ",".join(str(item) for item in missing_capture_ids)
         )
     if declaration_issues:
@@ -3823,7 +4306,15 @@ def run_live_execution(
                 if isinstance(value, int):
                     row[attr] = value
         except Exception as exc:
-            db.rollback()
+            if isinstance(exc, TrialExecutionError):
+                # execute_package already recorded the trial failure on the
+                # session (trial status/acceptance, package freeze). Rolling
+                # back here is the r104 bookkeeping bug: it left trial=running
+                # and acceptance=not_evaluated after real failures. Persist
+                # the finalize instead.
+                db.commit()
+            else:
+                db.rollback()
             row = {
                 "url": url[:220],
                 "status": "failed",
@@ -3919,12 +4410,20 @@ def run_live_execution(
                         & _DURABLE_PLAN_PROGRESS_KINDS
                     )
                 }
+                # §18.20 item 5: cursor advancement or URL discovery alone is
+                # not archival progress. A plan slice passes only with a real
+                # capture, a record delta, or durable entity-table writes.
                 evidence_ok = bool(
                     plan_capture_ids
                     or plan_record_delta
-                    or new_url_ids
                     or durable_progress_kind_counts
                 )
+                if not evidence_ok and new_url_ids:
+                    plan_rows_note = (
+                        "url_discovery_only_progress_is_not_archival_evidence"
+                    )
+                else:
+                    plan_rows_note = None
                 plan_evidence_ok = plan_evidence_ok and evidence_ok
                 plan_rows.append(
                     {
@@ -3943,6 +4442,7 @@ def run_live_execution(
                         },
                         "durable_progress_kind_counts": durable_progress_kind_counts,
                         "evidence_ok": evidence_ok,
+                        **({"note": plan_rows_note} if plan_rows_note else {}),
                     }
                 )
             except Exception as exc:
@@ -4011,6 +4511,37 @@ def run_live_execution(
         in {str(item.get("entry") or "") for item in plan_rows}
     ]
     captures_ok = bool(captures) and all(row.get("status") == "ok" for row in captures)
+    from webarchiver.db.models import SiteAiPackage, SiteAiTrialRun
+
+    any_execution_failed = any(row.get("status") != "ok" for row in captures)
+    try:
+        package_row = (
+            db.query(SiteAiPackage)
+            .filter(SiteAiPackage.id == package_id)
+            .one_or_none()
+        )
+        trial_row = (
+            db.query(SiteAiTrialRun)
+            .filter(SiteAiTrialRun.site_package_id == package_id)
+            .order_by(SiteAiTrialRun.id.desc())
+            .first()
+        )
+        finalize_state = {
+            "package_status": getattr(package_row, "status", None),
+            "trial_status": getattr(trial_row, "status", None),
+            "acceptance_status": getattr(trial_row, "acceptance_status", None),
+            "acceptance_reason": getattr(trial_row, "acceptance_reason", None),
+        }
+        # §18.20 item 5: after any real execution failure the durable state
+        # must not read as an untouched healthy trial. Either the failure was
+        # recorded (trial failed / package frozen) or every execution passed.
+        finalize_consistent = (not any_execution_failed) or (
+            finalize_state["trial_status"] not in (None, "running")
+            and finalize_state["acceptance_status"] != "not_evaluated"
+        )
+    except Exception:
+        finalize_state = {"status": "unavailable"}
+        finalize_consistent = not any_execution_failed
     plans_ok = len(plan_rows) == len(manifest_plans) and all(
         row.get("status") in {"completed", "continued", "rescheduled"}
         and bool(row.get("evidence_ok"))
@@ -4064,6 +4595,7 @@ def run_live_execution(
         and plans_scheduled
         and bool(records)
         and bool(coverage["passed"])
+        and finalize_consistent
     )
     return {
         "status": "ok" if passed else "failed",
@@ -4072,8 +4604,11 @@ def run_live_execution(
         "captures": captures,
         "declared_plans": manifest_plans,
         "plan_runs": plan_rows,
+        "target_routing": target_routing,
         "live_check_coverage": coverage,
         "crawl_plans": plan_states,
+        "finalize_state": finalize_state,
+        "finalize_consistent": finalize_consistent,
         "stored_record_count": len(records),
         "stored_records": record_rows,
         "sample_record": sample_record,
@@ -4084,6 +4619,42 @@ def run_live_execution(
         else False,
         "passed": passed,
     }
+
+
+def metrics_show_budget_exhaustion(metrics: object) -> bool:
+    """Recognize the explicit watchdog outcome without treating it as quality."""
+
+    if not isinstance(metrics, Mapping):
+        return False
+    if metrics.get("budget_exhausted") is True:
+        return True
+    stream_budget = metrics.get("stream_budget")
+    if isinstance(stream_budget, Mapping) and stream_budget.get("exhausted") is True:
+        return True
+    for child_field in ("turns", "attempts"):
+        children = metrics.get(child_field)
+        if isinstance(children, list) and any(
+            metrics_show_budget_exhaustion(item) for item in children
+        ):
+            return True
+    return False
+
+
+def _stream_budget_report(metrics: object) -> dict[str, object] | None:
+    if not isinstance(metrics, Mapping):
+        return None
+    stream_budget = metrics.get("stream_budget")
+    if isinstance(stream_budget, Mapping):
+        return json_safe(dict(stream_budget))
+    for child_field in ("turns", "attempts"):
+        children = metrics.get(child_field)
+        if not isinstance(children, list):
+            continue
+        for item in reversed(children):
+            report = _stream_budget_report(item)
+            if report is not None:
+                return report
+    return None
 
 
 def failed_real_evaluation_payload(
@@ -4104,8 +4675,23 @@ def failed_real_evaluation_payload(
         "error_kind": type(exc).__name__,
         "message": str(exc)[:2000],
     }
+    raw_metrics = (
+        error.get("transport_metrics")
+        if isinstance(error, Mapping)
+        else None
+    )
+    budget_exhausted = bool(
+        (isinstance(error, Mapping) and error.get("budget_exhausted") is True)
+        or metrics_show_budget_exhaustion(raw_metrics)
+    )
+    status = "inconclusive" if budget_exhausted else "failed"
+    if isinstance(agent_result, dict) and budget_exhausted:
+        agent_result["status"] = "inconclusive"
     return {
-        "status": "failed",
+        "status": status,
+        "evaluation_classification": status,
+        "budget_exhausted": budget_exhausted,
+        "stream_budget": _stream_budget_report(raw_metrics),
         "model_invoked": recorder.model_invoked,
         "agent_wall_seconds": recorder.elapsed_seconds,
         "service_result": None,
@@ -4119,10 +4705,28 @@ def failed_real_evaluation_payload(
         "workflow_metrics": workflow_metrics,
         "deterministic_evaluation": {
             "status": "not_evaluated",
-            "reason": "generation_raised_before_staging",
+            "reason": (
+                "budget_exhausted"
+                if budget_exhausted
+                else "generation_raised_before_staging"
+            ),
         },
-        "staging_gate": {"passed": False},
-        "benchmark_quality_gate": {"passed": False},
+        "staging_gate": {
+            "passed": False,
+            **(
+                {"evaluated": False, "reason": "budget_exhausted"}
+                if budget_exhausted
+                else {}
+            ),
+        },
+        "benchmark_quality_gate": {
+            "passed": False,
+            **(
+                {"evaluated": False, "reason": "budget_exhausted"}
+                if budget_exhausted
+                else {}
+            ),
+        },
     }
 
 
@@ -4143,6 +4747,11 @@ def create_seeded_session(
     from webarchiver.db.session import Base, build_session_factory
     from webarchiver.storage.shared import get_or_create_url, store_artifact
     from webarchiver.db.codebooks import content_type_codes
+    from webarchiver.replay.urlkey_index import (
+        ReplayUrlkeyIndexPersistenceError,
+        first_unpersisted_replay_capture_identity,
+        upsert_replay_urlkey_capture_index,
+    )
 
     paths.database_path.parent.mkdir(parents=True, exist_ok=True)
     paths.artifact_root.mkdir(parents=True, exist_ok=True)
@@ -4156,6 +4765,7 @@ def create_seeded_session(
     db.flush()
     now = datetime.now(UTC)
     capture_rows: list[dict[str, object]] = []
+    capture_identities: list[tuple[str, int]] = []
     for page in pages:
         url = get_or_create_url(db, page.url)
         artifact = store_artifact(db, page.html.encode("utf-8", errors="surrogateescape"), "text/html; charset=utf-8")
@@ -4174,6 +4784,12 @@ def create_seeded_session(
         )
         db.add(capture)
         db.flush()
+        upsert_replay_urlkey_capture_index(
+            db,
+            capture_kind="get",
+            capture_id=int(capture.id),
+        )
+        capture_identities.append(("get", int(capture.id)))
         url.last_capture_id = capture.id
         url.last_http_status = 200
         url.last_success_at = now
@@ -4193,6 +4809,15 @@ def create_seeded_session(
     apex.crawl_count = len(pages)
     apex.success_count = len(pages)
     apex.failure_count = 0
+    invalid_replay_identity = first_unpersisted_replay_capture_identity(
+        db,
+        capture_identities,
+    )
+    if invalid_replay_identity is not None:
+        raise ReplayUrlkeyIndexPersistenceError(
+            "benchmark seed capture is missing its Replay identity: "
+            f"{invalid_replay_identity[0]}:{invalid_replay_identity[1]}"
+        )
     db.commit()
     return engine, db, {
         "profile": "webarchiver-site-ai-codex-eval-seed-v1",
@@ -4871,69 +5496,7 @@ def summarize_agent_run(run_dir: Path | None) -> dict[str, object] | None:
         "authored_files": authored,
         "authored_file_count": len(authored),
         "audit": jsonl_summary(audit_path),
-        "author_prompt": author_prompt_summary(audit_path),
         "validation_attempts": validation_attempt_summary(run_dir / "output"),
-        "write_bootstrap": write_bootstrap_summary(audit_path),
-    }
-
-
-def author_prompt_summary(path: Path) -> dict[str, object]:
-    prompts: list[dict[str, object]] = []
-    status_counts: Counter[str] = Counter()
-    if path.is_file():
-        for line in path.read_text(encoding="utf-8").splitlines():
-            try:
-                event = json.loads(line)
-            except json.JSONDecodeError:
-                continue
-            if not isinstance(event, Mapping) or event.get("event") != "author_prompt":
-                continue
-            status = str(event.get("status") or "unknown")
-            status_counts[status] += 1
-            row = {
-                key: json_safe(event[key])
-                for key in (
-                    "profile",
-                    "status",
-                    "prompt_bytes",
-                    "base_prompt_bytes",
-                    "guide_bytes",
-                    "brief_bytes",
-                    "content_bytes",
-                    "source_bytes",
-                    "framing_bytes",
-                    "amplification_ratio",
-                    "repetition_ratio",
-                    "target_count",
-                    "zero_target",
-                    "prompt_sha256",
-                    "brief_sha256",
-                    "max_prompt_bytes",
-                    "max_repetition_ratio",
-                    "max_amplification_ratio",
-                    "violations",
-                )
-                if key in event
-            }
-            prompts.append(row)
-    return {
-        "profile": "webarchiver-author-prompt-summary-v1",
-        "event_count": len(prompts),
-        "status_counts": dict(sorted(status_counts.items())),
-        "failure_count": len(prompts) - int(status_counts["ok"]),
-        "max_observed_prompt_bytes": max(
-            (int(row.get("prompt_bytes") or 0) for row in prompts),
-            default=0,
-        ),
-        "max_observed_repetition_ratio": max(
-            (float(row.get("repetition_ratio") or 0.0) for row in prompts),
-            default=0.0,
-        ),
-        "max_observed_amplification_ratio": max(
-            (float(row.get("amplification_ratio") or 0.0) for row in prompts),
-            default=0.0,
-        ),
-        "prompts": prompts,
     }
 
 
@@ -4941,7 +5504,7 @@ def validation_attempt_summary(output_dir: Path) -> dict[str, object]:
     candidates: list[tuple[int, Path]] = []
     if output_dir.is_dir():
         for path in output_dir.iterdir():
-            match = _VALIDATION_ATTEMPT_RE.fullmatch(path.name)
+            match = _VALIDATION_FAILURE_RE.fullmatch(path.name)
             if match is not None and path.is_file() and not path.is_symlink():
                 candidates.append((int(match.group(1)), path))
 
@@ -4980,23 +5543,20 @@ def validation_attempt_summary(output_dir: Path) -> dict[str, object]:
 
         declared_attempt = payload.get("attempt")
         issues = payload.get("issues")
-        report = payload.get("report")
-        report = report if isinstance(report, Mapping) else {}
-        repair_targets = report.get("repair_targets")
+        repair_targets = payload.get("repair_targets")
         row.update(
             {
                 "artifact_status": "valid",
-                "profile": payload.get("profile"),
                 "attempt": declared_attempt,
                 "attempt_matches_filename": declared_attempt == filename_attempt,
-                "maximum_attempts": payload.get("maximum_attempts"),
+                "maximum_attempts": payload.get("maximum"),
                 "error_kind": payload.get("error_kind"),
                 "issue_count": len(issues) if isinstance(issues, list) else 0,
                 "repair_target_count": (
                     len(repair_targets) if isinstance(repair_targets, list) else 0
                 ),
-                "repair_target_total": report.get("repair_targets_total"),
-                "repair_targets_omitted": report.get("repair_targets_omitted"),
+                "repair_target_total": payload.get("repair_targets_total"),
+                "repair_targets_omitted": payload.get("repair_targets_omitted"),
             }
         )
         attempts.append(row)
@@ -5012,74 +5572,6 @@ def validation_attempt_summary(output_dir: Path) -> dict[str, object]:
             int(row.get("repair_target_count") or 0) for row in attempts
         ),
         "attempts": attempts,
-    }
-
-
-def write_bootstrap_summary(path: Path) -> dict[str, object]:
-    leases: dict[str, dict[str, object]] = {}
-    status_counts: Counter[str] = Counter()
-    event_count = 0
-    if path.is_file():
-        for line in path.read_text(encoding="utf-8").splitlines():
-            try:
-                event = json.loads(line)
-            except json.JSONDecodeError:
-                continue
-            if not isinstance(event, Mapping) or event.get("event") != "write_bootstrap":
-                continue
-            bootstrap_id = str(event.get("bootstrap_id") or "")
-            if not bootstrap_id:
-                continue
-            event_count += 1
-            status = str(event.get("status") or "unknown")
-            status_counts[status] += 1
-            lease = leases.setdefault(
-                bootstrap_id,
-                {
-                    "bootstrap_id": bootstrap_id,
-                    "statuses": [],
-                    "induction_attempt_count": 0,
-                    "reused": False,
-                    "elapsed_seconds": 0.0,
-                },
-            )
-            lease["statuses"].append(status)
-            lease["last_status"] = status
-            for key in ("stage", "codec_path", "codec_sha256"):
-                value = event.get(key)
-                if isinstance(value, str) and value:
-                    lease[key] = value
-            for key in ("capture_count", "induction_attempt_count", "evidence_bytes"):
-                value = event.get(key)
-                if isinstance(value, int) and not isinstance(value, bool) and value >= 0:
-                    lease[key] = max(int(lease.get(key) or 0), value)
-            elapsed = event.get("elapsed_seconds")
-            if isinstance(elapsed, (int, float)) and not isinstance(elapsed, bool) and elapsed >= 0:
-                lease["elapsed_seconds"] = max(float(lease.get("elapsed_seconds") or 0.0), float(elapsed))
-            lease["reused"] = bool(lease.get("reused")) or event.get("reused") is True
-
-    rows = [leases[key] for key in sorted(leases)]
-    induction_attempt_count = sum(int(row["induction_attempt_count"]) for row in rows)
-    completed_rows = [row for row in rows if row.get("last_status") == "complete"]
-    completed = len(completed_rows)
-    return {
-        "profile": "webarchiver-write-bootstrap-summary-v1",
-        "event_count": event_count,
-        "lease_count": len(rows),
-        "status_counts": dict(sorted(status_counts.items())),
-        "completed_lease_count": completed,
-        "failed_event_count": int(status_counts["failed"]),
-        "reused_lease_count": sum(bool(row["reused"]) for row in rows),
-        "supervisor_induction_attempt_count": induction_attempt_count,
-        "exactly_one_induction_per_completed_lease": (
-            completed > 0
-            and all(
-                int(row["induction_attempt_count"]) == 1
-                for row in completed_rows
-            )
-        ),
-        "elapsed_seconds": sum(float(row["elapsed_seconds"]) for row in rows),
-        "leases": rows,
     }
 
 
@@ -5099,42 +5591,27 @@ def summarize_generation_workflow(
         int(tool_counts.get(name) or 0)
         for name in ("induce_page_codec", "merge_page_codecs")
     )
-    bootstrap = run_artifacts.get("write_bootstrap") if isinstance(run_artifacts, Mapping) else None
-    bootstrap = bootstrap if isinstance(bootstrap, Mapping) else {}
     validation = run_artifacts.get("validation_attempts") if isinstance(run_artifacts, Mapping) else None
     validation = validation if isinstance(validation, Mapping) else {}
+    session_budget = raw_agent.get("autonomous_session_budget")
+    session_budget = session_budget if isinstance(session_budget, Mapping) else {}
     return {
         "profile": "webarchiver-site-ai-generation-workflow-v1",
         "autonomous_build": bool(raw_agent.get("autonomous_build")),
         "build_turn_count": int(raw_agent.get("build_turn_count") or 0),
-        "legacy_select_turn_count": int(raw_agent.get("select_turn_count") or 0),
-        "legacy_write_turn_count": int(raw_agent.get("write_turn_count") or 0),
         "validation_revisions": int(raw_agent.get("validation_revisions") or 0),
         "validation_failure_count": int(validation.get("failure_count") or 0),
-        "repair_stall_retry_count": int(
-            raw_agent.get("repair_stall_retry_count") or 0
+        "autonomous_session_budget": json_safe(session_budget),
+        "autonomous_session_deadline_configured": bool(
+            session_budget.get("configured")
         ),
-        "repair_stall_failure_count": int(
-            raw_agent.get("repair_stall_failure_count") or 0
+        "autonomous_session_deadline_exceeded": bool(
+            session_budget.get("deadline_exceeded")
         ),
-        "repair_scope_retry_count": int(
-            raw_agent.get("repair_scope_retry_count") or 0
-        ),
-        "repair_scope_failure_count": int(
-            raw_agent.get("repair_scope_failure_count") or 0
-        ),
-        "supervisor_induction_attempt_count": int(
-            bootstrap.get("supervisor_induction_attempt_count") or 0
+        "autonomous_session_elapsed_seconds": float(
+            session_budget.get("elapsed_seconds") or 0.0
         ),
         "llm_induction_attempt_count": llm_induction_attempts,
-        "llm_reinduction_attempt_free": llm_induction_attempts == 0,
-        "bootstrap_completed_lease_count": int(
-            bootstrap.get("completed_lease_count") or 0
-        ),
-        "bootstrap_exactly_one_induction_per_completed_lease": bool(
-            bootstrap.get("exactly_one_induction_per_completed_lease")
-        ),
-        "bootstrap_elapsed_seconds": float(bootstrap.get("elapsed_seconds") or 0.0),
     }
 
 
@@ -5171,62 +5648,10 @@ def compare_with_baseline(report: Mapping[str, object], baseline_path: Path) -> 
             "workflow_metrics",
             "validation_failure_count",
         ),
-        "repair_protocol_retry_count": (
-            "run",
-            "agent_generation",
-            "agent",
-            "repair_protocol_retry_count",
-        ),
-        "repair_stall_retry_count": (
-            "run",
-            "agent_generation",
-            "agent",
-            "repair_stall_retry_count",
-        ),
-        "repair_stall_failure_count": (
-            "run",
-            "agent_generation",
-            "agent",
-            "repair_stall_failure_count",
-        ),
-        "repair_scope_retry_count": (
-            "run",
-            "agent_generation",
-            "agent",
-            "repair_scope_retry_count",
-        ),
-        "repair_scope_failure_count": (
-            "run",
-            "agent_generation",
-            "agent",
-            "repair_scope_failure_count",
-        ),
-        "write_stall_retry_count": (
-            "run",
-            "agent_generation",
-            "agent",
-            "write_stall_retry_count",
-        ),
-        "write_restart_count": (
-            "run",
-            "agent_generation",
-            "agent",
-            "write_restart_count",
-        ),
-        "supervisor_induction_attempt_count": (
-            "run",
-            "workflow_metrics",
-            "supervisor_induction_attempt_count",
-        ),
         "llm_induction_attempt_count": (
             "run",
             "workflow_metrics",
             "llm_induction_attempt_count",
-        ),
-        "bootstrap_elapsed_seconds": (
-            "run",
-            "workflow_metrics",
-            "bootstrap_elapsed_seconds",
         ),
         "visible_assert_ok_rate": ("run", "deterministic_evaluation", "visible", "assert_ok_rate"),
         "visible_round_trip_ok_rate": ("run", "deterministic_evaluation", "visible", "round_trip_ok_rate"),

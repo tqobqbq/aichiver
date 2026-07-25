@@ -203,6 +203,49 @@ def test_post_redirects_are_never_followed_implicitly(monkeypatch, status_code) 
     assert seen == [("POST", "https://example.com/commit", b"charge=1")]
 
 
+def test_get_url_validator_blocks_redirect_before_second_transport(monkeypatch) -> None:
+    from webarchiver.capture import requests_capture
+    from webarchiver.capture.network_policy import (
+        NetworkTargetBlocked,
+        require_public_http_url,
+    )
+
+    real_client = httpx.Client
+    seen: list[str] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        seen.append(str(request.url))
+        if len(seen) > 1:
+            raise AssertionError("private redirect reached transport")
+        return httpx.Response(
+            302,
+            headers={"Location": "http://127.0.0.1/admin"},
+            request=request,
+        )
+
+    transport = httpx.MockTransport(handler)
+    monkeypatch.setattr(
+        requests_capture,
+        "get_settings",
+        lambda: SimpleNamespace(default_request_timeout_seconds=17),
+    )
+    monkeypatch.setattr(
+        requests_capture.httpx,
+        "Client",
+        lambda **kwargs: real_client(transport=transport, **kwargs),
+    )
+
+    with pytest.raises(NetworkTargetBlocked, match="non_public_target") as caught:
+        requests_capture.fetch_url(
+            "https://8.8.8.8/start",
+            trust_env=False,
+            url_validator=require_public_http_url,
+        )
+
+    assert seen == ["https://8.8.8.8/start"]
+    assert "127.0.0.1" not in str(caught.value)
+
+
 def test_fetch_url_is_a_thin_get_wrapper(monkeypatch) -> None:
     from webarchiver.capture import requests_capture
 

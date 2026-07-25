@@ -2,7 +2,7 @@ from __future__ import annotations
 
 from datetime import datetime
 
-from sqlalchemy import Boolean, DateTime, ForeignKey, Index, Integer, String, Text, UniqueConstraint
+from sqlalchemy import Boolean, DateTime, ForeignKey, Index, Integer, String, Text, UniqueConstraint, text
 from sqlalchemy.orm import Mapped, mapped_column
 
 from webarchiver.db.model_base import Base, BigIntPk, JSONB, SoftDeleteMixin, TimestampMixin
@@ -80,13 +80,16 @@ class SiteAiTrialRun(TimestampMixin, Base):
 class SiteAiRecordView(TimestampMixin, SoftDeleteMixin, Base):
     __tablename__ = "site_ai_record_views"
     __table_args__ = (
-        UniqueConstraint(
+        Index(
+            "uq_site_ai_record_stage_key",
             "site_package_id",
             "stage",
             "staging_run_id",
+            "record_type",
             "record_key",
-            "is_deleted",
-            name="uq_site_ai_record_stage_key",
+            unique=True,
+            postgresql_where=text("is_deleted IS false"),
+            sqlite_where=text("is_deleted IS 0"),
         ),
         Index("ix_site_ai_records_apex_stage_url", "apex_domain_id", "stage", "source_url"),
         Index("ix_site_ai_records_package_stage", "site_package_id", "stage"),

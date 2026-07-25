@@ -108,7 +108,6 @@ def test_benchmark_reports_slices_cost_fallback_and_reward_invariants(tmp_path: 
     assert summary["runtime"]["total_pages_per_second"] > 0
     assert "en" in summary["slices"]["language_bucket"]
     assert "short_lt_50" in summary["slices"]["gold_length_bucket"]
-    assert report["quality_reward_probes"]["invariants"]["duplicate_zero"]["rate"] == 1.0
     assert report["quality_reward_probes"]["invariants"]["noisy_discounted"]["rate"] == 1.0
     assert (
         report["quality_reward_probes"]["invariants"]["sidebar_layout_class_preserves_clean_reward"]["rate"]
@@ -116,7 +115,6 @@ def test_benchmark_reports_slices_cost_fallback_and_reward_invariants(tmp_path: 
     )
     branches = report["quality_reward_probes"]["reward_branch_probes"]["by_branch"]
     assert {name: payload["rate"] for name, payload in branches.items()} == {
-        "duplicate_overrides_hub": 1.0,
         "hub_strong": 1.0,
         "hub_weak": 1.0,
         "malformed_quality_fails_open": 1.0,

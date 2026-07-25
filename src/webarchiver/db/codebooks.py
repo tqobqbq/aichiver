@@ -42,6 +42,9 @@ class BidirectionalCodebook:
             cached = self._ids_by_name.get(bucket, {}).get(normalized_name)
         if cached is not None:
             return cached
+        pending = _pending_value(db, self, bucket, "name", normalized_name)
+        if isinstance(pending, int):
+            return pending
 
         def lookup():
             return db.query(self.model).filter(self.model.name == normalized_name).one_or_none()
@@ -58,6 +61,9 @@ class BidirectionalCodebook:
             cached = self._names_by_id.get(bucket, {}).get(code_id)
         if cached is not None:
             return cached
+        pending = _pending_value(db, self, bucket, "id", code_id)
+        if isinstance(pending, str):
+            return pending
         row = db.get(self.model, code_id)
         if row is None:
             return None
@@ -86,22 +92,45 @@ def _stage_publish(
     info = getattr(db, "info", None)
     if info is None:  # non-Session test double: no commit event, so never publish
         return
-    info.setdefault(_PENDING_INFO_KEY, []).append((codebook, bucket, name, code_id))
+    pending = info.setdefault(_PENDING_INFO_KEY, {})
+    pending[(codebook, bucket, "name", name)] = code_id
+    pending[(codebook, bucket, "id", code_id)] = name
+
+
+def _pending_value(
+    db: Session,
+    codebook: BidirectionalCodebook,
+    bucket: str,
+    direction: str,
+    value: str | int,
+) -> str | int | None:
+    info = getattr(db, "info", None)
+    pending = info.get(_PENDING_INFO_KEY) if isinstance(info, dict) else None
+    return pending.get((codebook, bucket, direction, value)) if isinstance(pending, dict) else None
 
 
 @event.listens_for(Session, "after_commit")
 def _publish_committed_codebook_entries(session: Session) -> None:
+    if session.in_nested_transaction():
+        return
     pending = session.info.pop(_PENDING_INFO_KEY, None)
     if not pending:
         return
     with _LOCK:
-        for codebook, bucket, name, code_id in pending:
-            codebook._publish(bucket, name, code_id)
+        for (codebook, bucket, direction, name), code_id in pending.items():
+            if direction == "name":
+                codebook._publish(bucket, name, code_id)
 
 
 @event.listens_for(Session, "after_rollback")
 def _discard_uncommitted_codebook_entries(session: Session) -> None:
     session.info.pop(_PENDING_INFO_KEY, None)
+
+
+@event.listens_for(Session, "after_transaction_end")
+def _discard_unsettled_codebook_entries(session: Session, transaction: object) -> None:
+    if getattr(transaction, "parent", None) is None:
+        session.info.pop(_PENDING_INFO_KEY, None)
 
 
 def codebook_cache_info() -> dict[str, object]:

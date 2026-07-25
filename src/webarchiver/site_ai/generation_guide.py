@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 
-GENERATION_GUIDE_VERSION = "site-ai-generation-guide-v43"
+GENERATION_GUIDE_VERSION = "site-ai-generation-guide-v48"
 
 _GUIDE_TOPIC_ALIASES = {
     "crawler": "package",
@@ -14,11 +14,13 @@ _GUIDES: dict[str, str] = {
         "Use tools in whatever order the evidence requires and load only a topic that resolves a current uncertainty; do "
         "not front-load every topic. The evidence tools expose "
         "stored and live data "
-        "discovery and coverage. knowledge: progressive cross-site notes. codec: induction, semantic fields, maximal "
+        "discovery and coverage. knowledge: progressive approved cross-site notes and review-gated candidate output. "
+        "codec: induction, semantic fields, maximal "
         "templates, and codec checks. package: crawler scaffold and routing. plans: periodic incremental work and media "
-        "storage. finish: full-draft validation, live checks, and the final artifacts contract. Read reference code only "
-        "when these guides and tool schemas leave a concrete interface question unresolved; list_reference_files and "
-        "read_reference_file expose that verified tree through relative paths."
+        "storage. finish: full-draft validation, live checks, and the final artifacts contract. When guides and tool schemas "
+        "leave one concrete public-interface question unresolved, use list_reference_files for the small catalog, then "
+        "read_reference_file for only the smallest relevant range; repository implementation and the guide source itself "
+        "are unavailable."
     ),
     "evidence": (
         "Stored captures are authoritative evidence. Compact query and summary tools can inspect them alongside live "
@@ -32,8 +34,10 @@ _GUIDES: dict[str, str] = {
         "similar requests; after connect, timeout, TLS, or blocking failure, retry through another available route. "
         "Prefer transport http, using browser only when raw content proves that rendered DOM is "
         "materially different. Each live fetch stores a real capture, artifact, URL, status, content type, and fetched_at "
-        "provenance. Public cross-origin APIs and media are valid when they supply scoped content. There is no business "
-        "count or content-type ceiling: explore enough to map server HTML, embedded state, APIs, entities, relationships, "
+        "provenance. Public cross-origin APIs and media are valid when they supply scoped content. The host may enforce an "
+        "exploration-fetch budget; use the safe used/limit/remaining values returned by list_fetch_routes and fetch_live_url, "
+        "avoid equivalent requests, and reserve attempts for route fallback. The budget limits request count, not the required "
+        "semantic coverage: map server HTML, embedded state, APIs, entities, relationships, "
         "stable IDs, details, lists, pagination, freshness ordering, primary content, metadata, timestamps, media URLs, "
         "and retrievable media bytes, but avoid repeated equivalent requests. Verify at least one detail instance for "
         "each independent entity/schema. For a detail route, locate the reader-facing primary body, structured content, "
@@ -47,13 +51,22 @@ _GUIDES: dict[str, str] = {
     ),
     "knowledge": (
         "The knowledge directory is the progressive global prompt library. read_notes exposes its small approved entry "
-        "index and current local assets; use list_knowledge and paged read_knowledge to load only relevant topics. "
-        "Approved topics are read-only. update_notes fully replaces one current-apex candidate Markdown topic; when refining "
-        "an existing candidate, preserve its useful content by reading the current version. Keep reusable cross-site lessons "
-        "separate from site-specific route/schema "
-        "facts; deduplicate aggressively, remove stale guesses, and record exact successful capture IDs or other verified "
-        "provenance. Summarize decisions, failures, and efficient tactics, never raw pages, credentials, or unsupported "
-        "claims. Update the useful candidate topics before finish so later runs can be reviewed and promoted efficiently."
+        "index and current local assets. Only approved topics are generation input. They are a frozen, read-only snapshot: "
+        "use list_knowledge with one "
+        "scope-relative prefix, then paged read_knowledge only for files that resolve a current uncertainty. Do not load the "
+        "whole library. Organize proposals under candidate/principles/<topic>.md for universal guidance or "
+        "candidate/site-types/<type>/<topic>.md for reusable category guidance such as forums or search engines.\n\n"
+        "Candidate topics are unreviewed outputs of this session, never input from a prior run. Do not list or read "
+        "candidate/all to recover prior-run proposals; the host exposes only a topic created or changed after this session's "
+        "baseline. A later generation may receive it only after human review, de-noising, generalization, and explicit "
+        "promotion into approved. update_notes requires an explicit categorized candidate path and fully replaces that "
+        "current-apex Markdown topic. When replacing a "
+        "topic again in this same session, merge only still-useful ideas, deduplicate, shorten, and replace it instead of "
+        "appending a run log. Keep reusable cross-site lessons separate from site-specific facts. A useful principle states when it applies, "
+        "the efficient tactic, how to verify it, and important limits. Generalize from verified evidence, but never record "
+        "current-site URLs/hosts/paths, entity or capture IDs, literal selectors or schema keys, brands, subject terms, exact "
+        "timestamps, transient failures, raw pages, or credentials. If no genuinely new reusable lesson remains after "
+        "deduplication, write nothing and give a concrete no_candidate_reason at finish; never manufacture a candidate."
     ),
     "codec": (
         "Use one N.codec.html per semantically coherent HTML page structure; do not mix unrelated list, detail, or entity "
@@ -83,7 +96,9 @@ _GUIDES: dict[str, str] = {
         "pair, keep the earlier occurrence stored and identity-derive the later one; use unique addresses for coexisting "
         "holes. Use edit_codec_contract for page_type, record_schema/runtime contract, semantic renames, explicitly irrelevant "
         "opaque/noextract/volatile holes, and verified equal derives; it parses and atomically validates the result, so do not "
-        "hand-edit the serialized config JSON. If a compact report counts thousands of generic fields, do not expand the whole report; inspect only named "
+        "hand-edit the serialized config JSON. Batch independent verified field_actions from one validation page into one "
+        "edit, then validate once; do not re-induce or revalidate once per hole. If a compact report counts thousands of "
+        "generic fields, do not expand the whole report; inspect only named "
         "content-bearing fields and bound irrelevant layout or state subtrees. validate_codec must pass against every relevant capture: iterate until status is ok, every check is true, every page "
         "passes, extraction is meaningful, and byte-exact round trip holds. A successful round trip does not override "
         "shared_markup=false: lift the reported common DOM out of rich fields; "
@@ -113,7 +128,10 @@ _GUIDES: dict[str, str] = {
         "codec-extracted fields; codec-owned same-name values remain authoritative. Generated runtime code is deterministic "
         "and never calls an LLM.\n\n"
         "router.py route_url must parse scheme, hostname, and path, returning package-relative 'N.py' only for each "
-        "evidence-backed host and stable path shape or prefix. Query and fragment do not change a proven page structure. "
+        "evidence-backed host and stable path shape or prefix. Treat supplied target strings as immutable: copy entry URLs "
+        "and subject terms exactly when needed, but never make the subject term a router literal. Generalize an "
+        "evidence-proven dynamic path segment so another neutral value with the same path shape selects the same crawler; "
+        "an empty or failed near-miss URL is not a new schema. Query and fragment do not change a proven page structure. "
         "Unseen prefixes, unrelated apex roots, foreign hosts, and static assets return ''. Never route the whole apex "
         "unless evidence covers it. Keep distinct semantic structures on distinct crawler/codec pairs. Existing packages "
         "are append-only: create the next unused numbered pairs, leave published files unchanged, and map each replacement "
@@ -141,7 +159,9 @@ _GUIDES: dict[str, str] = {
         "an empty successful result. Use submit_url or capture_routed_url only when deliberately entering the passive "
         "capture path. Traverse pagination without silent gaps, deduplicate by stable identity, and make writes idempotent. "
         "Any newest-page shortcut must verify its ordering/completeness premise every run and fall back conservatively when "
-        "the premise fails. Declare each entry as plans.py:function with null for one-shot or a positive interval."
+        "the premise fails. A slice that only advances a cursor or collects URLs without storing entity content, a record, "
+        "or a durable table write is a failed slice, not a success; persist failure/backoff state durably so the next slice "
+        "resumes instead of re-fetching. Declare each entry as plans.py:function with null for one-shot or a positive interval."
     ),
     "finish": (
         "validate_draft is available throughout the work; use it iteratively and treat failures as actionable evidence. "
@@ -154,7 +174,7 @@ _GUIDES: dict[str, str] = {
         "paths to optional_fields merely to silence an undeclared-field error. Use edit_codec_contract to set the semantic "
         "contract, rename proven fields, mark a bounded irrelevant region opaque/noextract, or apply a verified equal derive; "
         "then rerun validate_codec. A codec with unexplained residual bytes is not complete.\n\n"
-        "The final payload_json encodes exactly scripts, codecs, router, supersedes, plans, and live_checks. Every live check "
+        "The final payload_json encodes exactly scripts, codecs, router, supersedes, plans, live_checks, and knowledge. Every live check "
         "declares an evidence-backed URL, page_type, page_role (listing, detail, or other), crawler filename, real successful "
         "source_capture_ids, exact record_types, meaningful required_fields, primary_content_fields, min_records, expect_media, "
         "media_fields, and a short reason. A detail check must name at least one primary_content_field from required_fields or "
@@ -167,10 +187,16 @@ _GUIDES: dict[str, str] = {
         "validate_codec.live_contract declarations; codec extraction paths and undeclared nested paths are invalid. "
         "Include one useful content "
         "or metadata field beyond provenance unless media is explicitly checked. Use plans={} when no active entry is "
-        "justified. supersedes values are prior non-negative database script_id integers, never filenames. Validation reports "
+        "justified. supersedes values are prior non-negative database script_id integers, never filenames. Before the finish "
+        "envelope, run execute_live_check once per declared live check and fix every reported issue; the host finish gate "
+        "reruns the same live audit and rejects otherwise. The artifacts object must carry a knowledge declaration: "
+        'knowledge={"updated_topics":[...]} naming candidate topics you actually changed with update_notes in this session '
+        '(rewriting identical bytes does not count), or '
+        'knowledge={"no_candidate_reason":"..."} explaining concretely why no new cross-site or site-type principle '
+        "survived deduplication and de-noising. Validation reports "
         "are intentionally bounded; follow their counts/omitted markers and resolve the shown actionable targets instead of "
-        "requesting or echoing a whole codec/report. Return the full "
-        "artifacts object once, with no summary, risks, wrapper, or extra keys."
+        "requesting or echoing a whole codec/report. Return the identical full artifacts object passed to the latest "
+        "validate_draft call whose result status is ok, with no reconstruction, summary, risks, wrapper, or extra keys."
     ),
 }
 

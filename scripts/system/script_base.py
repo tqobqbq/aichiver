@@ -5,18 +5,25 @@ from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
 
 from scripts.system.baseline_script_base import CapturePipeline, _current_runtime_or_none
-from webarchiver.http_content_type import normalize_request_content_type_header
+from webarchiver.capture.base import CaptureResult
 from webarchiver.capture.request_cost import (
     classify_request_kind,
     normalize_request_kind,
     validate_request_cost,
 )
-from webarchiver.script_runtime.binding import RecordedCapture
+from webarchiver.http_content_type import normalize_request_content_type_header
+from webarchiver.script_runtime.binding import PLATFORM_STORE_RECEIPT, RecordedCapture
 from webarchiver.script_runtime.contracts import (
+    CaptureDeferred,
     CaptureDecision,
     ResourceResponse,
     UrlDecision,
     UrlState,
+)
+from webarchiver.script_runtime.request_transport import (
+    execute_browser_get,
+    execute_http_request,
+    reject_platform_transport_overrides,
 )
 
 
@@ -58,6 +65,7 @@ class ScriptRequestSpec:
         if self.request_cost is not None:
             object.__setattr__(self, "request_cost", validate_request_cost(self.request_cost))
 
+        reject_platform_transport_overrides(self.extra)
         headers = self.extra.get("headers")
         if method == "get":
             if self.request_body:
@@ -118,6 +126,13 @@ class ScriptBase(CapturePipeline):
     failure_backoff_base_seconds = 60
     failure_backoff_cap_seconds = 3600
 
+    def __init_subclass__(cls, **kwargs: object) -> None:
+        super().__init_subclass__(**kwargs)
+        if "capture_transport" in cls.__dict__:
+            raise TypeError(
+                "capture_transport is unsupported; override typed request_transport instead"
+            )
+
     def run(self, action: str, url: str, **kwargs: object):
         entrypoint = {
             "receive": self.receive_url,
@@ -137,15 +152,12 @@ class ScriptBase(CapturePipeline):
         content type; persistence normalizes both through one RequestBody row
         referenced by the URL and PostCapture.
         """
+        if "method" in kwargs:
+            raise ValueError(
+                "method is not a supported capture option; use request_method"
+            )
         request_method = _optional_request_method(kwargs.get("request_method"))
-        method_alias = _optional_request_method(kwargs.get("method"))
-        if (
-            request_method is not None
-            and method_alias is not None
-            and request_method != method_alias
-        ):
-            raise ValueError("request_method conflicts with method")
-        method = request_method or method_alias or (
+        method = request_method or (
             "post" if "request_body" in kwargs else "get"
         )
 
@@ -176,7 +188,6 @@ class ScriptBase(CapturePipeline):
                 if key
                 not in {
                     "request_method",
-                    "method",
                     "request_body",
                     "request_content_type",
                     "request_kind",
@@ -205,6 +216,7 @@ class ScriptBase(CapturePipeline):
 
         return CaptureOrchestrator(
             settings=self.capture_settings(),
+            browser_transport=execute_browser_get,
             rate_limit_reserve=self.reserve_rate_limit,
         )
 
@@ -253,27 +265,10 @@ class ScriptBase(CapturePipeline):
             return provider(request_spec, requests_transport=self.request_transport, db=db)
         return None
 
-    def request_transport(self, request_spec: ScriptRequestSpec):
-        """Execute a normalized spec while retaining legacy GET transport hooks."""
+    def request_transport(self, request_spec: ScriptRequestSpec) -> CaptureResult:
+        """Execute one normalized request through the platform HTTP transport."""
 
-        if (
-            request_spec.method == "get"
-            and type(self).capture_transport is not CapturePipeline.capture_transport
-        ):
-            return self.capture_transport(
-                request_spec.url,
-                **request_spec.extra,
-            )
-
-        from webarchiver.capture.requests_capture import request_url
-
-        return request_url(
-            request_spec.url,
-            method=request_spec.method,
-            request_body=request_spec.request_body if request_spec.method == "post" else None,
-            request_content_type=request_spec.request_content_type,
-            **request_spec.extra,
-        )
+        return execute_http_request(request_spec)
 
     def postprocess_capture(self, *, request_spec: ScriptRequestSpec, capture_result, db=None):
         result = capture_result
@@ -299,11 +294,25 @@ class ScriptBase(CapturePipeline):
     ) -> object:
         request_spec = self.request_spec(url, **kwargs)
         if request_spec.method == "get":
+            runtime = _current_runtime_or_none(script_id)
             decision = self.decide_capture(
                 url,
                 self.url_state(url),
                 force=bool(kwargs.get("force")),
             )
+            if (
+                decision.action == "reuse"
+                and runtime is not None
+                and runtime.capture_record_writer is not None
+            ):
+                decision = CaptureDecision.fetch(
+                    "record_writer_requires_fresh_capture"
+                )
+            if decision.action == "defer":
+                raise CaptureDeferred(
+                    reason=decision.reason,
+                    not_before=decision.not_before,
+                )
             if decision.action not in {"fetch", "revalidate"}:
                 if decision.capture_id is None:
                     raise RuntimeError(
@@ -321,17 +330,19 @@ class ScriptBase(CapturePipeline):
         recorded = RecordedCapture(
             kind="get",
             id=decision.capture_id,
+            persistence_receipt=PLATFORM_STORE_RECEIPT,
             result={
                 "capture_kind": "get",
                 "capture_id": decision.capture_id,
                 "capture_action": decision.action,
-                "capture_reason": decision.reason,
+                "reason": decision.reason,
                 "reused": decision.action == "reuse",
             },
         )
         runtime = _current_runtime_or_none(script_id)
         if runtime is not None:
-            runtime.record_capture(recorded)
+            runtime.record_reused_capture(recorded)
+            recorded = runtime.write_capture_record(recorded, None)
         return recorded
 
     def url_state(self, url: str) -> UrlState | None:
@@ -350,20 +361,23 @@ class ScriptBase(CapturePipeline):
         force: bool = False,
         now: datetime | None = None,
     ) -> CaptureDecision:
-        if force or state is None or state.last_capture_id is None:
+        if force or state is None:
             return CaptureDecision.fetch("forced" if force else "no_previous_capture")
         current = now or datetime.now(UTC)
+        if state.last_attempted_at is not None and state.consecutive_failures > 0:
+            delay = self.failure_backoff_seconds(url, state)
+            not_before = _as_utc(state.last_attempted_at) + timedelta(seconds=delay)
+            if current < not_before:
+                return CaptureDecision.defer(
+                    reason="recent_failure_backoff",
+                    not_before=not_before,
+                )
+        if state.last_capture_id is None:
+            return CaptureDecision.fetch("no_previous_success")
         if state.last_success_at is not None:
             ttl = self.capture_ttl_seconds(url, state)
             if current - _as_utc(state.last_success_at) < timedelta(seconds=ttl):
                 return CaptureDecision.reuse(state.last_capture_id)
-        if state.last_attempted_at is not None and state.consecutive_failures > 0:
-            delay = self.failure_backoff_seconds(url, state)
-            if current - _as_utc(state.last_attempted_at) < timedelta(seconds=delay):
-                return CaptureDecision.reuse(
-                    state.last_capture_id,
-                    reason="recent_failure_backoff",
-                )
         return CaptureDecision.fetch()
 
     def capture_ttl_seconds(self, url: str, state: UrlState) -> int:
@@ -437,16 +451,6 @@ class ScriptBase(CapturePipeline):
             "residual_breakdown": payload.get("residual_breakdown") or {},
             "quality": payload.get("quality") or {},
         }
-
-    def artifact_payload(self, *, script_id: int, url: str, capture_result):
-        payload, content_type, processor_id = super().artifact_payload(
-            script_id=script_id,
-            url=url,
-            capture_result=capture_result,
-        )
-        if self.codec_records:
-            processor_id = script_id
-        return payload, content_type, processor_id
 
     def render(self, url: str, *, db=None, stage: str = "production") -> "object":
         from webarchiver.site_ai.contracts import RenderResult

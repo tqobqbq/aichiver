@@ -92,7 +92,6 @@ def test_get_urls_table_carries_the_whole_sweep_frontier_state() -> None:
         "score",
         "topic_score",
         "uncertainty",
-        "content_signature",
         "suppression_reason",
         "first_seen_at",
         "last_seen_at",
@@ -103,6 +102,7 @@ def test_get_urls_table_carries_the_whole_sweep_frontier_state() -> None:
         "last_error_kind",
         "consecutive_failures",
     }.issubset(table.c.keys())
+    assert "content_signature" not in table.c
     assert "state" not in table.c
     assert "method_code" not in table.c
     assert "request_body_id" not in table.c
@@ -115,6 +115,20 @@ def test_crawl_plans_has_no_due_time_index() -> None:
     assert "ix_crawl_plans_due" not in {index.name for index in table.indexes}
     assert ("status", "next_run_at") not in {
         tuple(column.name for column in index.columns) for index in table.indexes
+    }
+
+
+def test_get_url_scores_have_database_range_constraints() -> None:
+    constraints = {
+        constraint.name: str(constraint.sqltext)
+        for constraint in Base.metadata.tables["get_urls"].constraints
+        if constraint.name and hasattr(constraint, "sqltext")
+    }
+
+    assert constraints == {
+        "ck_get_urls_score_range": "score BETWEEN 0 AND 100",
+        "ck_get_urls_topic_score_range": "topic_score BETWEEN 0 AND 100",
+        "ck_get_urls_uncertainty_range": "uncertainty BETWEEN 0 AND 100",
     }
 
 
@@ -183,7 +197,7 @@ def test_site_ai_final_g3_tables_exist() -> None:
     }
 
 
-def test_alembic_revision_graph_has_squashed_base_and_due_index_drop_head() -> None:
+def test_alembic_revision_graph_has_squashed_base_and_current_head() -> None:
     root = Path(__file__).resolve().parents[2]
     versions_dir = root / "migrations" / "versions"
     migration_files = sorted(path.name for path in versions_dir.glob("*.py") if path.name != "__init__.py")
@@ -194,12 +208,22 @@ def test_alembic_revision_graph_has_squashed_base_and_due_index_drop_head() -> N
     assert migration_files == [
         "0099_final_schema.py",
         "0100_drop_crawl_plans_due_index.py",
+        "0101_site_ai_record_type_identity.py",
+        "0102_drop_get_url_content_signature.py",
     ]
-    assert script.get_heads() == ["0100_drop_crawl_plans_due_index"]
+    assert script.get_heads() == ["0102_drop_url_content_signature"]
     assert script.get_revision("0099_final_schema").down_revision is None
     assert (
         script.get_revision("0100_drop_crawl_plans_due_index").down_revision
         == "0099_final_schema"
+    )
+    assert (
+        script.get_revision("0101_site_ai_record_identity").down_revision
+        == "0100_drop_crawl_plans_due_index"
+    )
+    assert (
+        script.get_revision("0102_drop_url_content_signature").down_revision
+        == "0101_site_ai_record_identity"
     )
 
 

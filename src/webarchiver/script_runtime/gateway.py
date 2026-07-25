@@ -9,12 +9,19 @@ from typing import Any, Iterable, Sequence
 
 from webarchiver.capture.base import CaptureResult
 from webarchiver.capture.budget import BudgetExhausted, charge_active_fetch
+from webarchiver.capture.network_policy import require_public_http_url
 from webarchiver.capture.playwright_capture import capture_with_playwright
 from webarchiver.capture.request_cost import (
     request_cost_for_url,
     validate_request_cost,
 )
 from webarchiver.capture.requests_capture import request_url
+from webarchiver.db.session import (
+    SavepointSettlementError,
+    ensure_savepoint_parent_transaction,
+    release_savepoint,
+    rollback_savepoint,
+)
 from webarchiver.script_runtime.plan_progress import report_plan_progress
 from webarchiver.scheduler.domain_identity import extract_apex_domain
 from webarchiver.script_runtime.binding import ScriptRuntime, bind_runtime
@@ -24,6 +31,10 @@ from webarchiver.script_runtime.contracts import (
     SubmitUrlResult,
     UrlDecision,
     UrlState,
+)
+from webarchiver.script_runtime.url_pool import (
+    UrlWriteBudgetExceeded,
+    UrlWriteSetFull,
 )
 
 
@@ -93,32 +104,28 @@ class NetworkGateway:
         )
         return _capture_response(capture)
 
-    # Compatibility for already-approved scripts. New code and generation
-    # prompts use ``fetch_http`` so the API does not imply a specific library.
-    fetch_requests = fetch_http
-
     def fetch_playwright(
         self,
         url: str,
         *,
         storage_state: dict | None = None,
-        proxy: str | None = None,
         user_agent: str | None = None,
     ) -> FetchResponse:
         """Render one GET in Playwright and return one fetch response.
 
         This is an explicit browser request. If Playwright is unavailable the
-        call fails instead of silently changing to the HTTP transport.
+        call fails instead of silently changing to the HTTP transport. Network
+        routes are platform-managed and cannot be overridden by scripts.
         """
-
         capture = _run_gateway_transport(
             url,
             lambda: capture_with_playwright(
                 url,
                 storage_state=storage_state,
-                proxy=proxy,
+                proxy=None,
                 user_agent=user_agent,
                 fallback_to_requests=False,
+                url_validator=require_public_http_url,
             ),
         )
         return _capture_response(capture)
@@ -174,7 +181,72 @@ class RoutedUrlGateway:
         uncertainty: int | None = None,
         require_id: bool = False,
     ) -> SubmitUrlResult:
+        return self._submit(
+            url,
+            source_url=source_url,
+            relation=relation,
+            score=score,
+            topic_score=topic_score,
+            uncertainty=uncertainty,
+            require_id=require_id,
+            staged=False,
+        )
+
+    def stage_discovery(
+        self,
+        url: str,
+        *,
+        source_url: str | None = None,
+        relation: str | None = None,
+        score: int | None = None,
+        topic_score: int | None = None,
+        uncertainty: int | None = None,
+    ) -> SubmitUrlResult:
+        """Route one pipeline candidate into the current bounded write-set."""
+
+        return self._submit(
+            url,
+            source_url=source_url,
+            relation=relation,
+            score=score,
+            topic_score=topic_score,
+            uncertainty=uncertainty,
+            require_id=False,
+            staged=True,
+        )
+
+    def _submit(
+        self,
+        url: str,
+        *,
+        source_url: str | None = None,
+        relation: str | None = None,
+        score: int | None = None,
+        topic_score: int | None = None,
+        uncertainty: int | None = None,
+        require_id: bool = False,
+        staged: bool = False,
+    ) -> SubmitUrlResult:
         route_script_id = 0
+        pool_checkpoint = self.runtime.url_pool.checkpoint()
+        persistence_checkpoint = self.runtime.persistence_uow.checkpoint()
+        artifact_checkpoint = self.runtime.stored_artifact_checkpoint()
+        custom_table_checkpoint = self.runtime.custom_table_uow.checkpoint()
+        record_checkpoint = self.runtime.record_uow.checkpoint()
+        ensure_savepoint_parent_transaction(self.runtime.db)
+        savepoint = self.runtime.db.begin_nested()
+
+        def restore_submission_state() -> None:
+            self.runtime.url_pool.restore(pool_checkpoint)
+            self.runtime.persistence_uow.restore(persistence_checkpoint)
+            self.runtime.restore_stored_artifacts(artifact_checkpoint)
+            self.runtime.custom_table_uow.restore(custom_table_checkpoint)
+            self.runtime.record_uow.restore(record_checkpoint)
+
+        def rollback_submission() -> None:
+            rollback_savepoint(self.runtime.db, savepoint)
+            restore_submission_state()
+
         try:
             routed = self.runtime.route_resolver.resolve(self.runtime.db, url)
             route_script_id = routed.route_script_id
@@ -197,6 +269,7 @@ class RoutedUrlGateway:
                 )
             decision = UrlDecision.coerce(raw_decision, url=url)
             if not decision.accepted:
+                rollback_submission()
                 return SubmitUrlResult(
                     decision=decision,
                     route_script_id=routed.route_script_id,
@@ -204,37 +277,89 @@ class RoutedUrlGateway:
                 )
             if extract_apex_domain(decision.canonical_url) != extract_apex_domain(url):
                 raise ValueError("receive_url cannot canonicalize across apex domains")
-            url_id = self.runtime.url_pool.submit(
-                self.runtime.db,
-                decision.canonical_url,
-                score=score,
-                topic_score=topic_score,
-                uncertainty=uncertainty,
-            )
+            if staged:
+                self.runtime.url_pool.stage(
+                    decision.canonical_url,
+                    score=score,
+                    topic_score=topic_score,
+                    uncertainty=uncertainty,
+                )
+                url_id = None
+            else:
+                url_id = self.runtime.url_pool.submit(
+                    self.runtime.db,
+                    decision.canonical_url,
+                    score=score,
+                    topic_score=topic_score,
+                    uncertainty=uncertainty,
+                )
             if require_id and url_id is None:
                 key = _identity(decision.canonical_url)
                 url_id = self.runtime.url_pool.flush(self.runtime.db).get(key)
+            release_savepoint(self.runtime.db, savepoint)
             return SubmitUrlResult(
                 decision=decision,
                 route_script_id=routed.route_script_id,
                 routed_script_path=str(routed.script_path),
                 url_id=url_id,
             )
-        except BudgetExhausted:
-            # A plan slice must see this sentinel so PlanRunner can commit its
-            # cursor and schedule a continuation. Route errors are otherwise
-            # represented as a rejected submission result.
+        except SavepointSettlementError:
+            self.runtime.settle_root_transaction()
+            self.runtime.url_pool.clear()
+            self.runtime.recorded_capture = None
+            raise
+        except (BudgetExhausted, UrlWriteBudgetExceeded, UrlWriteSetFull):
+            rollback_submission()
             raise
         except Exception as exc:
+            rollback_submission()
             return SubmitUrlResult(
                 decision=UrlDecision.reject(url, reason="route_error"),
                 route_script_id=route_script_id,
                 error=f"{type(exc).__name__}: {exc}",
             )
+        except BaseException:
+            rollback_submission()
+            raise
 
-    def submit_many(self, urls: Iterable[str], **kwargs: object) -> list[SubmitUrlResult]:
-        results = [self.submit(url, **kwargs) for url in urls]
-        ids = self.runtime.url_pool.flush(self.runtime.db)
+    def submit_many(
+        self,
+        urls: Iterable[str],
+        *,
+        source_url: str | None = None,
+        relation: str | None = None,
+        score: int | None = None,
+        topic_score: int | None = None,
+        uncertainty: int | None = None,
+    ) -> list[SubmitUrlResult]:
+        ids: dict[tuple[str, str, str], int] = {}
+        results: list[SubmitUrlResult] = []
+        for url in urls:
+            try:
+                result = self._submit(
+                    url,
+                    source_url=source_url,
+                    relation=relation,
+                    score=score,
+                    topic_score=topic_score,
+                    uncertainty=uncertainty,
+                    staged=True,
+                )
+            except UrlWriteSetFull:
+                ids.update(self.runtime.url_pool.flush(self.runtime.db))
+                result = self._submit(
+                    url,
+                    source_url=source_url,
+                    relation=relation,
+                    score=score,
+                    topic_score=topic_score,
+                    uncertainty=uncertainty,
+                    staged=True,
+                )
+            results.append(result)
+            if self.runtime.url_pool.should_flush():
+                ids.update(self.runtime.url_pool.flush(self.runtime.db))
+        ids.update(self.runtime.url_pool.flush(self.runtime.db))
         return [
             replace(result, url_id=ids.get(_identity(result.decision.canonical_url)))
             if result.accepted and result.url_id is None
@@ -380,11 +505,13 @@ def _gateway_request_transport(request: _GatewayRequest) -> CaptureResult:
         method=request.method,
         request_body=request.request_body if request.method == "post" else None,
         request_content_type=request.request_content_type,
+        url_validator=require_public_http_url,
         **request.extra,
     )
 
 
 def _run_gateway_transport(url: str, transport) -> CaptureResult:
+    require_public_http_url(url)
     charge_active_fetch()
     # A transport start is a real progress edge for an isolated plan.  If the
     # request itself hangs, the parent watchdog measures from this edge rather
@@ -393,6 +520,7 @@ def _run_gateway_transport(url: str, transport) -> CaptureResult:
     capture = transport()
     if not isinstance(capture, CaptureResult):
         raise TypeError("network gateway transport must return CaptureResult")
+    require_public_http_url(capture.final_url or url)
     report_plan_progress("gateway_complete")
     return capture
 
@@ -409,7 +537,7 @@ def _capture_body(capture: CaptureResult) -> bytes:
 
 def _capture_response(capture: CaptureResult) -> FetchResponse:
     return FetchResponse(
-        content=_capture_body(capture),
+        body=_capture_body(capture),
         status_code=capture.status_code,
         content_type=capture.content_type,
         cookies=_capture_cookies(capture),

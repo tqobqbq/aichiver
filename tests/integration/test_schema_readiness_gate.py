@@ -6,7 +6,7 @@ from sqlalchemy import create_engine
 from sqlalchemy.orm import sessionmaker
 
 from webarchiver.application.readiness import build_readiness_snapshot
-from webarchiver.db.schema_status import build_schema_status
+from webarchiver.db.schema_status import FINAL_SCHEMA_REVISION, build_schema_status
 from webarchiver.settings import Settings
 
 
@@ -28,9 +28,14 @@ def test_postgres_schema_status_matches_final_schema_revision() -> None:
         engine.dispose()
 
     assert status["status"] == "ready"
-    assert status["current_revision"] == "0100_drop_crawl_plans_due_index"
+    assert status["current_revision"] == FINAL_SCHEMA_REVISION
     assert status["missing_tables"] == []
     assert status["missing_columns"] == {}
+    assert status["missing_indexes"] == {}
+    assert status["missing_unique_constraints"] == {}
+    assert status["missing_foreign_keys"] == {}
+    assert status["missing_check_constraints"] == {}
+    assert status["extra_check_constraints"] == {}
 
 
 def test_postgres_readiness_snapshot_reports_schema_fingerprint() -> None:

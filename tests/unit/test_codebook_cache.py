@@ -57,6 +57,44 @@ def test_uncommitted_id_is_not_published(db: Session) -> None:
     assert codebook_cache_info()["cached_entries"]["scheme_codes"] == 1
 
 
+def test_uncommitted_entry_is_reused_without_requery_or_duplicate_staging(
+    db: Session,
+) -> None:
+    code_id = scheme_codes.get_or_create(db, "https")
+    pending = db.info[codebooks._PENDING_INFO_KEY]
+    assert len(pending) == 2
+
+    def explode(*_args):
+        raise AssertionError("pending codebook entry must not query")
+
+    original_query = db.query
+    db.query = explode  # type: ignore[method-assign]
+    try:
+        assert scheme_codes.get_or_create(db, "HTTPS ") == code_id
+        assert scheme_codes.name_for(db, code_id) == "https"
+    finally:
+        db.query = original_query  # type: ignore[method-assign]
+
+    assert len(db.info[codebooks._PENDING_INFO_KEY]) == 2
+
+
+def test_savepoint_commit_does_not_publish_before_root_commit(db: Session) -> None:
+    clear_codebook_caches()
+    savepoint = db.begin_nested()
+    ghost = scheme_codes.get_or_create(db, "gopher-nested")
+    savepoint.commit()
+
+    assert codebook_cache_info()["cached_entries"]["scheme_codes"] == 0
+    db.rollback()
+    assert codebook_cache_info()["cached_entries"]["scheme_codes"] == 0
+
+    real = scheme_codes.get_or_create(db, "gopher-nested")
+    db.commit()
+    assert db.get(SchemeCode, real) is not None
+    assert codebook_cache_info()["cached_entries"]["scheme_codes"] == 1
+    assert ghost > 0
+
+
 def test_rollback_leaves_no_ghost_id(db: Session) -> None:
     ghost = scheme_codes.get_or_create(db, "gopher")
     db.rollback()

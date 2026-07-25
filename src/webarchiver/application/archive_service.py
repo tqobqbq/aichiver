@@ -9,6 +9,7 @@ from webarchiver.application.failure_payloads import exception_error_kind, failu
 from webarchiver.application.frontier import FrontierRunner
 from webarchiver.application.script_execution import ScriptExecutionService
 from webarchiver.application.script_execution_types import (
+    ScriptExecutionResult,
     TrialBlockedResult,
     TrialCapturedResult,
     TrialExecutionError,
@@ -22,7 +23,12 @@ from webarchiver.db.bootstrap import (
 )
 from webarchiver.db.models import Artifact, GetCapture, PostCapture
 from webarchiver.extract.readable_text import READABLE_TEXT_EXTRACTION_DESCRIPTOR, readability_signal
-from webarchiver.replay.urlkey_index import upsert_replay_urlkey_capture_index
+from webarchiver.script_runtime.result_envelope import (
+    project_auto_generation_result,
+    project_capture_result,
+    project_worker_logs,
+)
+from webarchiver.script_runtime.contracts import CaptureDeferred
 from webarchiver.settings import get_settings
 from webarchiver.site_ai.service import SiteAiCrawlerGenerationService
 from webarchiver.storage.factory import build_artifact_storage
@@ -36,35 +42,46 @@ def default_site_ai_generation_policy(payload: dict[str, object], url: str | Non
     return True
 
 
-def _index_capture_for_replay(db: Session, result: Any) -> None:
-    """Index a stored capture for URL-key replay.
-
-    A script may store nothing (``capture_id`` is None); there is no capture
-    row to index in that case, so indexing is skipped.
-    """
-    if isinstance(result.capture_id, int) and result.capture_kind:
-        upsert_replay_urlkey_capture_index(
-            db, capture_kind=str(result.capture_kind), capture_id=result.capture_id
-        )
-
-
-def _capture_result_payload(url: str, result: Any) -> dict[str, object]:
+def _capture_result_payload(
+    url: str,
+    result: ScriptExecutionResult,
+) -> dict[str, object]:
     payload = {
         "url": url,
         "script_path": result.script_path,
         "script_id": result.script_id,
         "capture_id": result.capture_id,
         "capture_kind": result.capture_kind,
-        "result": _public_script_result(result.result or {}),
+        "result": _public_script_result(
+            result.result or {},
+            capture_kind=result.capture_kind,
+            capture_id=result.capture_id,
+            saved_record_count=result.saved_record_count,
+        ),
     }
-    worker_logs = getattr(result, "worker_logs", None)
+    worker_logs = project_worker_logs(getattr(result, "worker_logs", None))
     if worker_logs:
-        payload["worker_logs"] = list(worker_logs)
+        payload["worker_logs"] = worker_logs
     return payload
 
 
-def _public_script_result(result: dict[str, object]) -> dict[str, object]:
-    return {key: value for key, value in result.items() if not str(key).startswith("_site_ai_")}
+def _public_script_result(
+    result: dict[str, object],
+    *,
+    capture_kind: str | None,
+    capture_id: int | None,
+    saved_record_count: int | None,
+) -> dict[str, object]:
+    projected = project_capture_result(
+        result,
+        trusted_capture_kind=capture_kind,
+        trusted_capture_id=capture_id,
+        trusted_saved_record_count=saved_record_count,
+    )
+    # Capture identity is already a typed top-level field in the Archive API.
+    projected.pop("capture_kind", None)
+    projected.pop("capture_id", None)
+    return projected
 
 
 class ArchiveService:
@@ -140,6 +157,21 @@ class ArchiveService:
                     "trial_run_id": exc.trial_run_id,
                 },
             )
+        except CaptureDeferred as exc:
+            return failure_payload(
+                status="capture_deferred",
+                error_kind="capture_deferred",
+                reason=exc.reason,
+                next_action="retry_later",
+                extras={
+                    "url": url,
+                    "not_before": (
+                        exc.not_before.isoformat()
+                        if exc.not_before is not None
+                        else None
+                    ),
+                },
+            )
         if isinstance(result, TrialBlockedResult):
             return failure_payload(
                 status="blocked_trial_quota",
@@ -159,7 +191,6 @@ class ArchiveService:
                 "package_id": result.package_id,
                 "trial_run_id": result.trial_run_id,
             }
-        _index_capture_for_replay(db, result)
         payload = _capture_result_payload(url, result)
         self._attach_site_ai_generation(db, payload, url=url)
         return payload
@@ -184,7 +215,6 @@ class ArchiveService:
             use_worker=use_worker,
             **capture_kwargs,
         )
-        _index_capture_for_replay(db, result)
         payload = _capture_result_payload(url, result)
         if include_readability_signal and isinstance(result.capture_id, int) and result.capture_kind:
             readable_text_extraction = _capture_readable_text_extraction(
@@ -245,8 +275,9 @@ class ArchiveService:
                 reason="site_ai_generation_failed",
                 next_action="inspect_logs",
             )
-        if isinstance(generation, dict) and generation.get("status") != "not_eligible":
-            payload["site_ai_generation"] = generation
+        projected = project_auto_generation_result(generation)
+        if projected and projected.get("status") != "not_eligible":
+            payload["site_ai_generation"] = projected
 
 
 def _capture_readable_text_extraction(
@@ -265,11 +296,25 @@ def _capture_readable_text_extraction(
     )
     if artifact is None:
         return None
+    storage = build_artifact_storage()
     try:
-        raw = build_artifact_storage().get_bytes(artifact.storage_path)
+        read_prefix = getattr(storage, "get_bytes_prefix", None)
+        if callable(read_prefix):
+            raw = read_prefix(artifact.storage_path, _READABILITY_PREVIEW_BYTES)
+        elif (
+            isinstance(artifact.size_bytes, int)
+            and not isinstance(artifact.size_bytes, bool)
+            and 0 <= artifact.size_bytes <= _READABILITY_PREVIEW_BYTES
+        ):
+            raw = storage.get_bytes(artifact.storage_path)
+        else:
+            # Readability evidence is optional.  An unknown backend without a
+            # bounded range primitive must not make the Archive mainline load
+            # an arbitrarily large object merely to derive a small signal.
+            return None
     except FileNotFoundError:
         return None
-    preview = raw[:_READABILITY_PREVIEW_BYTES].decode("utf-8", errors="ignore")
+    preview = raw.decode("utf-8", errors="ignore")
     metadata: dict[str, object] = dict(READABLE_TEXT_EXTRACTION_DESCRIPTOR)
     metadata["readability_signal"] = readability_signal(preview)
     return metadata

@@ -10,23 +10,32 @@ CaptureAction = Literal["fetch", "revalidate", "reuse", "defer", "skip"]
 ResourceKind = Literal["html", "css", "asset", "unknown"]
 
 
+class CaptureDeferred(RuntimeError):
+    """A capture policy intentionally postponed network work."""
+
+    def __init__(
+        self,
+        *,
+        reason: str,
+        not_before: datetime | None = None,
+    ) -> None:
+        super().__init__(reason)
+        self.reason = reason
+        self.not_before = not_before
+
+
 @dataclass(frozen=True, slots=True)
 class FetchResponse:
     """Transport-neutral response returned by the script fetch helpers.
 
-    ``content`` is always bytes. ``body`` is an alias for scripts that prefer
-    body terminology. Response headers stay internal; the stable subset needed
-    by active plans is exposed directly.
+    ``body`` is always bytes. Response headers stay internal; the stable subset
+    needed by active plans is exposed directly.
     """
 
-    content: bytes
+    body: bytes
     status_code: int | None = None
     content_type: str | None = None
     cookies: tuple[Mapping[str, object], ...] = ()
-
-    @property
-    def body(self) -> bytes:
-        return self.content
 
 
 @dataclass(frozen=True, slots=True)
@@ -39,12 +48,6 @@ class RateLimitWindowStatus:
     count: int
     remaining: int
     reset_after_seconds: float
-
-    @property
-    def limit(self) -> int:
-        """Backward-compatible alias for the window capacity."""
-
-        return self.capacity
 
 
 @dataclass(frozen=True, slots=True)
@@ -145,7 +148,15 @@ class UrlState:
     last_http_status: int | None = None
     last_error_kind: str | None = None
     consecutive_failures: int = 0
-    content_signature: str | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class UrlAdmission:
+    """Persisted identity plus its state immediately before one batch insert."""
+
+    url_id: int
+    existed_before: bool
+    last_success_at_before: datetime | None
 
 
 @dataclass(frozen=True, slots=True)
@@ -171,8 +182,8 @@ class CaptureDecision:
     def defer(
         cls,
         *,
-        capture_id: int,
         reason: str,
+        capture_id: int | None = None,
         not_before: datetime | None = None,
     ) -> "CaptureDecision":
         return cls("defer", reason, capture_id=capture_id, not_before=not_before)

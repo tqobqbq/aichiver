@@ -466,7 +466,7 @@ def _run_quality_reward_probes(documents: list[DragnetDocument]) -> dict[str, ob
         body = _probe_body(document.gold_text)
         noise = _probe_noise(body)
         variants = {
-            "clean": (f"<html><body><main><article><p>{html_lib.escape(body)}</p></article></main></body></html>", 90, False),
+            "clean": (f"<html><body><main><article><p>{html_lib.escape(body)}</p></article></main></body></html>", 90),
             "noisy_shell": (
                 "<html><body>"
                 f"<nav>{html_lib.escape(noise)}</nav>"
@@ -474,32 +474,27 @@ def _run_quality_reward_probes(documents: list[DragnetDocument]) -> dict[str, ob
                 f"<aside class='related-links'>{html_lib.escape(noise)}</aside>"
                 "</body></html>",
                 90,
-                False,
             ),
             "noise_only_keyword_stuffed": (
                 f"<html><body><nav>{html_lib.escape(noise)}</nav>"
                 f"<aside class='promo related'>{html_lib.escape(noise)}</aside></body></html>",
                 90,
-                False,
             ),
             "clean_body_with_sidebar_layout_class": (
                 "<html><body class='article-page page-sidebar'>"
                 f"<main><article><p>{html_lib.escape(body)}</p></article></main></body></html>",
                 90,
-                False,
             ),
-            "duplicate": (f"<html><body><main><article><p>{html_lib.escape(body)}</p></article></main></body></html>", 90, True),
-            "empty": ("<html><body></body></html>", 0, False),
+            "empty": ("<html><body></body></html>", 0),
         }
         document_rows: dict[str, dict[str, object]] = {}
-        for variant, (page_html, topic_score, duplicate) in variants.items():
+        for variant, (page_html, topic_score) in variants.items():
             signal = readability_signal(page_html)
             factor = quality_factor(signal)
             reward, components = shaped_training_reward(
                 page_topic_score=topic_score,
                 page_quality=signal,
                 relevant_child_count=0,
-                duplicate=duplicate,
             )
             row = {
                 "page_id": document.page_id,
@@ -508,7 +503,6 @@ def _run_quality_reward_probes(documents: list[DragnetDocument]) -> dict[str, ob
                 "template_noise_ratio": signal.get("template_noise_ratio"),
                 "quality_factor": factor,
                 "topic_score": topic_score,
-                "duplicate": duplicate,
                 "reward": reward,
                 "reward_components": components,
                 "raw_html_fallback": readable_text_preview(page_html) == page_html,
@@ -517,17 +511,15 @@ def _run_quality_reward_probes(documents: list[DragnetDocument]) -> dict[str, ob
             document_rows[variant] = row
         clean_signal = readability_signal(variants["clean"][0])
         branch_specs = (
-            ("hub_strong", 0, clean_signal, 3, False, 0.4),
-            ("hub_weak", 0, clean_signal, 1, False, 0.2),
-            ("duplicate_overrides_hub", 90, clean_signal, 3, True, 0.0),
-            ("malformed_quality_fails_open", 90, {}, 0, False, 1.0),
+            ("hub_strong", 0, clean_signal, 3, 0.4),
+            ("hub_weak", 0, clean_signal, 1, 0.2),
+            ("malformed_quality_fails_open", 90, {}, 0, 1.0),
         )
-        for name, topic_score, page_quality, child_count, duplicate, expected in branch_specs:
+        for name, topic_score, page_quality, child_count, expected in branch_specs:
             reward, components = shaped_training_reward(
                 page_topic_score=topic_score,
                 page_quality=page_quality,
                 relevant_child_count=child_count,
-                duplicate=duplicate,
             )
             reward_branch_rows.append({
                 "page_id": document.page_id,
@@ -554,7 +546,6 @@ def _run_quality_reward_probes(documents: list[DragnetDocument]) -> dict[str, ob
                 == float(document_rows["clean"]["reward"])
                 and document_rows["clean_body_with_sidebar_layout_class"]["raw_html_fallback"] is False
             ),
-            "duplicate_zero": float(document_rows["duplicate"]["reward"]) == 0.0,
             "empty_zero": float(document_rows["empty"]["reward"]) == 0.0,
         })
     by_variant = _group_rows(rows, "variant")
@@ -585,7 +576,6 @@ def _run_quality_reward_probes(documents: list[DragnetDocument]) -> dict[str, ob
                 "noisy_discounted",
                 "noise_only_discounted",
                 "sidebar_layout_class_preserves_clean_reward",
-                "duplicate_zero",
                 "empty_zero",
             )
         },
@@ -709,12 +699,12 @@ def _find_improvements(report: dict[str, object]) -> list[dict[str, str]]:
                         "P0",
                         "reward algebra",
                         f"Reward branch {branch} passed {int(payload.get('passed', 0))}/{int(payload.get('checked', 0))} probes.",
-                        "Fix hub/duplicate/fail-open reward branch semantics before online model updates depend on them.",
+                        "Fix hub and fail-open reward branch semantics before online model updates depend on them.",
                     ))
     improvements.append(_improvement(
         "P2",
         "reward ground truth",
-        "Dragnet has no topic, downstream discovery-gain, duplicate-pair, or fetch-cost labels.",
+        "Dragnet has no topic, downstream discovery-gain, or fetch-cost labels.",
         "Build a time-split crawl replay set before treating shaped reward as validated frontier utility.",
     ))
     return improvements

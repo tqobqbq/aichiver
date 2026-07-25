@@ -1,14 +1,17 @@
 from __future__ import annotations
 
+from ipaddress import ip_address
 from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
+import xxhash
 from sqlalchemy import create_engine
 from sqlalchemy.orm import Session
 
 from webarchiver.capture.base import CaptureResult
 from webarchiver.capture.budget import BudgetExhausted, slice_budget
+from webarchiver.capture.network_policy import NetworkTargetBlocked
 from webarchiver.db.models import GetCapture, GetUrl, PostCapture
 from webarchiver.db.session import Base
 from webarchiver.script_api import (
@@ -30,6 +33,14 @@ class _FakeDb:
 
     def flush(self) -> None:
         self.flushes += 1
+
+
+@pytest.fixture(autouse=True)
+def _public_test_dns(monkeypatch) -> None:
+    monkeypatch.setattr(
+        "webarchiver.capture.network_policy._resolve_host_addresses",
+        lambda _host, _port: (ip_address("93.184.216.34"),),
+    )
 
 
 def _runtime(db: object | None = None, *, rate_limiter: object | None = None) -> ScriptRuntime:
@@ -89,6 +100,7 @@ def test_network_gateway_posts_json_through_http_transport(monkeypatch) -> None:
 
     assert isinstance(gateway, NetworkGateway)
     assert gateway.runtime is runtime
+    assert observed["kwargs"].pop("url_validator") is gateway_module.require_public_http_url
     assert observed == {
         "url": "https://api.example/v2/items",
         "kwargs": {
@@ -101,8 +113,7 @@ def test_network_gateway_posts_json_through_http_transport(monkeypatch) -> None:
         },
     }
     assert isinstance(result, FetchResponse)
-    assert result.content == b'{"id":17}'
-    assert result.body == result.content
+    assert result.body == b'{"id":17}'
     assert result.status_code == 201
     assert result.content_type == "application/json; charset=utf-8"
     assert result.cookies == (
@@ -135,7 +146,7 @@ def test_http_transport_never_escalates_to_playwright(monkeypatch) -> None:
     )
 
     with bind_runtime(_runtime()):
-        assert fetch_http("https://example.com/protected").content == b"challenge"
+        assert fetch_http("https://example.com/protected").body == b"challenge"
 
 
 def test_active_gateway_rate_limit_is_explicit_and_uses_runtime_lru(monkeypatch) -> None:
@@ -158,7 +169,7 @@ def test_active_gateway_rate_limit_is_explicit_and_uses_runtime_lru(monkeypatch)
     )
 
     with bind_runtime(_runtime(rate_limiter=limiter)):
-        assert fetch_http("https://www.example.com/article").content == b"ok"
+        assert fetch_http("https://www.example.com/article").body == b"ok"
         document = reserve_rate_limit("https://www.example.com/article")
         asset = reserve_rate_limit("https://www.example.com/site.css")
         explicit = reserve_rate_limit("https://www.example.com/data.json", cost=7)
@@ -212,11 +223,77 @@ def test_gateway_charges_active_plan_budget_before_transport(monkeypatch) -> Non
 
     monkeypatch.setattr(gateway_module, "request_url", fake_request_url)
     with bind_runtime(_runtime()), slice_budget(max_fetches=1):
-        assert fetch_http("https://example.com/first").content == b"first"
+        assert fetch_http("https://example.com/first").body == b"first"
         with pytest.raises(BudgetExhausted, match="fetch budget spent"):
             fetch_playwright("https://example.com/second")
 
     assert calls == ["https://example.com/first"]
+
+
+def test_generated_http_gateway_blocks_private_target_before_transport_or_budget(
+    monkeypatch,
+) -> None:
+    from webarchiver.script_runtime import gateway as gateway_module
+
+    calls: list[str] = []
+
+    def fake_request_url(url: str, **_kwargs: object) -> CaptureResult:
+        calls.append(url)
+        return CaptureResult(
+            request_url=url,
+            final_url=url,
+            status_code=200,
+            raw_bytes=b"ok",
+        )
+
+    monkeypatch.setattr(gateway_module, "request_url", fake_request_url)
+    with bind_runtime(_runtime()), slice_budget(max_fetches=1):
+        with pytest.raises(NetworkTargetBlocked, match="non_public_target"):
+            fetch_http("http://169.254.169.254/latest/meta-data/")
+        assert fetch_http("https://example.test/public").body == b"ok"
+
+    assert calls == ["https://example.test/public"]
+
+
+def test_generated_gateway_blocks_private_dns_and_browser_target(monkeypatch) -> None:
+    from webarchiver.script_runtime import gateway as gateway_module
+
+    monkeypatch.setattr(
+        "webarchiver.capture.network_policy._resolve_host_addresses",
+        lambda _host, _port: (ip_address("10.20.30.40"),),
+    )
+    monkeypatch.setattr(
+        gateway_module,
+        "capture_with_playwright",
+        lambda *_args, **_kwargs: pytest.fail("private target reached browser"),
+    )
+
+    with bind_runtime(_runtime()), pytest.raises(
+        NetworkTargetBlocked,
+        match="non_public_target",
+    ):
+        fetch_playwright("https://internal-looking.example/page")
+
+
+def test_generated_gateway_rejects_private_final_url(monkeypatch) -> None:
+    from webarchiver.script_runtime import gateway as gateway_module
+
+    monkeypatch.setattr(
+        gateway_module,
+        "request_url",
+        lambda url, **_kwargs: CaptureResult(
+            request_url=url,
+            final_url="http://127.0.0.1/admin",
+            status_code=200,
+            raw_bytes=b"must-not-be-returned",
+        ),
+    )
+
+    with bind_runtime(_runtime()), pytest.raises(
+        NetworkTargetBlocked,
+        match="non_public_target",
+    ):
+        fetch_http("https://example.test/redirect")
 
 
 def test_network_gateway_posts_text_body_with_explicit_content_type(monkeypatch) -> None:
@@ -237,7 +314,8 @@ def test_network_gateway_posts_text_body_with_explicit_content_type(monkeypatch)
             content_type="application/x-www-form-urlencoded",
         )
 
-    assert result.content == b"accepted"
+    assert result.body == b"accepted"
+    assert observed.pop("url_validator") is gateway_module.require_public_http_url
     assert observed == {
         "method": "post",
         "request_body": b"name=Lin",
@@ -259,6 +337,10 @@ def test_network_gateway_distinguishes_json_null_from_missing_json(monkeypatch) 
         fetch_http("https://example.com/empty", method="POST")
         fetch_http("https://example.com/null", method="POST", json=None)
 
+    assert all(
+        call.pop("url_validator") is gateway_module.require_public_http_url
+        for call in calls
+    )
     assert calls == [
         {
             "method": "post",
@@ -286,7 +368,7 @@ def test_gateway_fetch_does_not_create_url_or_capture_rows(monkeypatch) -> None:
     )
     try:
         with bind_runtime(_runtime(db)):
-            assert fetch_http("https://example.com/plain").content == b"ok"
+            assert fetch_http("https://example.com/plain").body == b"ok"
         assert db.query(GetUrl).count() == 0
         assert db.query(GetCapture).count() == 0
         assert db.query(PostCapture).count() == 0
@@ -330,13 +412,11 @@ def test_playwright_gateway_uses_browser_transport_and_returns_response(monkeypa
         result = fetch_playwright(
             "https://example.com/app",
             storage_state=state,
-            proxy="http://proxy.example:8080",
             user_agent="gateway-agent",
         )
 
     assert isinstance(result, FetchResponse)
-    assert result.content == b"<html>rendered</html>"
-    assert result.body == result.content
+    assert result.body == b"<html>rendered</html>"
     assert result.status_code == 200
     assert result.content_type == "text/html"
     assert result.cookies == (
@@ -347,13 +427,33 @@ def test_playwright_gateway_uses_browser_transport_and_returns_response(monkeypa
             "path": "/",
         },
     )
+    assert observed.pop("url_validator") is gateway_module.require_public_http_url
     assert observed == {
         "url": "https://example.com/app",
         "storage_state": state,
-        "proxy": "http://proxy.example:8080",
+        "proxy": None,
         "user_agent": "gateway-agent",
         "fallback_to_requests": False,
     }
+
+
+def test_generated_browser_gateway_has_no_raw_proxy_override(monkeypatch) -> None:
+    from webarchiver.script_runtime import gateway as gateway_module
+
+    monkeypatch.setattr(
+        gateway_module,
+        "capture_with_playwright",
+        lambda *_args, **_kwargs: pytest.fail("raw proxy reached browser transport"),
+    )
+
+    with bind_runtime(_runtime()), pytest.raises(TypeError, match="proxy") as caught:
+        fetch_playwright(
+            "https://example.test/app",
+            proxy="http://user:secret@127.0.0.1:10808",
+        )
+
+    assert "secret" not in str(caught.value)
+    assert "10808" not in str(caught.value)
 
 
 def test_gateway_transport_requires_capture_result(monkeypatch) -> None:
@@ -372,31 +472,140 @@ def test_gateway_rejects_invalid_timeout_before_transport(timeout) -> None:
         fetch_http("https://example.com", timeout=timeout)
 
 
-def test_fetch_requests_remains_a_hidden_compatibility_alias() -> None:
+def test_removed_transport_alias_is_not_exposed() -> None:
     from webarchiver import script_api
 
-    assert script_api.fetch_requests is script_api.fetch_http
-    assert "fetch_requests" not in script_api.__all__
+    assert not hasattr(script_api, "fetch_requests")
+
+
+def test_generated_script_base_http_transport_enforces_public_url_policy(
+    monkeypatch,
+) -> None:
+    from scripts.system.script_base import ScriptBase, ScriptRequestSpec
+    from webarchiver.capture import requests_capture
+    from webarchiver.capture.network_policy import require_public_http_url
+
+    calls: list[tuple[str, dict[str, object]]] = []
+
+    def fake_request_url(url: str, **kwargs: object) -> CaptureResult:
+        calls.append((url, dict(kwargs)))
+        return CaptureResult(request_url=url, final_url=url, status_code=200)
+
+    monkeypatch.setattr(requests_capture, "request_url", fake_request_url)
+    script = ScriptBase()
+
+    with pytest.raises(NetworkTargetBlocked, match="non_public_target"):
+        script.request_transport(
+            ScriptRequestSpec(method="get", url="http://127.0.0.1/admin")
+        )
+    result = script.request_transport(
+        ScriptRequestSpec(method="get", url="https://example.test/public")
+    )
+
+    assert result.status_code == 200
+    assert len(calls) == 1
+    assert calls[0][0] == "https://example.test/public"
+    assert calls[0][1].pop("url_validator") is require_public_http_url
+    assert calls[0][1] == {
+        "method": "get",
+        "request_body": None,
+        "request_content_type": None,
+    }
+
+    mutated = ScriptRequestSpec(
+        method="get",
+        url="https://example.test/mutated",
+    )
+    mutated.extra["proxy"] = "http://127.0.0.1:10808"
+    with pytest.raises(
+        ValueError,
+        match="network routing options are platform-managed",
+    ):
+        script.request_transport(mutated)
+    assert len(calls) == 1
+
+
+@pytest.mark.parametrize(
+    "option",
+    [
+        "event_hooks",
+        "ignore_capture_proxy",
+        "mounts",
+        "proxies",
+        "proxy",
+        "transport",
+        "trust_env",
+        "url_validator",
+    ],
+)
+def test_generated_script_request_spec_rejects_transport_routing_overrides(
+    option,
+) -> None:
+    from scripts.system.script_base import ScriptRequestSpec
+
+    with pytest.raises(
+        ValueError,
+        match="network routing options are platform-managed",
+    ):
+        ScriptRequestSpec(
+            method="get",
+            url="https://example.test/public",
+            extra={option: "http://user:secret@127.0.0.1:10808"},
+        )
+
+
+def test_generated_script_base_browser_transport_enforces_public_url_policy(
+    monkeypatch,
+) -> None:
+    from scripts.system.script_base import ScriptBase
+    from webarchiver.capture import playwright_capture
+    from webarchiver.capture.network_policy import require_public_http_url
+
+    observed: dict[str, object] = {}
+
+    def fake_browser(url: str, **kwargs: object) -> CaptureResult:
+        observed.update(url=url, **kwargs)
+        return CaptureResult(request_url=url, final_url=url, status_code=200)
+
+    monkeypatch.setattr(playwright_capture, "capture_with_playwright", fake_browser)
+    browser_transport = ScriptBase().capture_orchestrator().browser_transport
+
+    with pytest.raises(NetworkTargetBlocked, match="non_public_target"):
+        browser_transport("http://169.254.169.254/latest/meta-data/")
+    result = browser_transport("https://example.test/app")
+
+    assert result.status_code == 200
+    assert observed == {
+        "url": "https://example.test/app",
+        "url_validator": require_public_http_url,
+    }
 
 
 def test_store_artifact_returns_id_and_flushes(monkeypatch) -> None:
-    from webarchiver.script_runtime.context import ScriptContext
-
     db = _FakeDb()
     observed: dict[str, object] = {}
 
-    def fake_store(self, data: bytes, content_type: str | None):
-        observed.update(data=data, content_type=content_type, script_id=self.script_id)
-        return SimpleNamespace(id=41)
+    def fake_store(db_arg, data: bytes, content_type: str | None):
+        observed.update(db=db_arg, data=data, content_type=content_type)
+        return SimpleNamespace(
+            id=41,
+            file_id=3,
+            offset=0,
+            size_bytes=len(data),
+            content_hash=xxhash.xxh3_128_hexdigest(data),
+        )
 
-    monkeypatch.setattr(ScriptContext, "store_artifact", fake_store)
-    with bind_runtime(_runtime(db)):
+    monkeypatch.setattr("webarchiver.script_runtime.context.store_artifact", fake_store)
+    runtime = _runtime(db)
+    checkpoint = runtime.stored_artifact_checkpoint()
+    with bind_runtime(runtime):
         artifact_id = store_artifact(bytearray(b"payload"), "application/octet-stream")
 
     assert artifact_id == 41
     assert observed == {
+        "db": db,
         "data": b"payload",
         "content_type": "application/octet-stream",
-        "script_id": 13,
     }
     assert db.flushes == 1
+    assert runtime.stored_artifact_ids_since(checkpoint) == (41,)

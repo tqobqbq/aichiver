@@ -4,6 +4,7 @@ from types import TracebackType
 from typing import Any
 
 from sqlalchemy import event, text
+from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.orm import Session
 
 from webarchiver.db.identifiers import safe_sql_identifier
@@ -34,10 +35,23 @@ CORE_TRIAL_TABLES = (
     "post_urls",
     "get_captures",
     "post_captures",
+    "replay_urlkey_capture_index",
+    "site_ai_record_views",
 )
 
 
 SessionFactory = Callable[[Any], Any]
+
+
+class TrialSessionSettlementError(SQLAlchemyError):
+    """An isolated trial session operation could not be proven settled."""
+
+    def __init__(self, operation: str, cause: BaseException) -> None:
+        self.operation = operation
+        self.settlement_cause = cause
+        super().__init__(f"isolated trial session {operation} failed")
+        self.__cause__ = cause
+        self.__suppress_context__ = True
 
 
 def _caller_engine(db: Any) -> Any:
@@ -66,6 +80,7 @@ def _schedule_trial_artifact_cleanup(db: Session, schema_name: str) -> None:
         return
     event.listen(db, "after_commit", _remove_committed_trial_artifacts)
     event.listen(db, "after_rollback", _cancel_rolled_back_trial_artifact_cleanup)
+    event.listen(db, "after_transaction_end", _discard_unsettled_trial_artifact_cleanup)
     db.info[_ARTIFACT_CLEANUP_LISTENERS_KEY] = True
 
 
@@ -81,9 +96,18 @@ def _remove_committed_trial_artifacts(db: Session) -> None:
 
 
 def _cancel_rolled_back_trial_artifact_cleanup(db: Session) -> None:
-    if db.in_nested_transaction():
-        return
+    # A SAVEPOINT rollback may invalidate only part of the queued cleanup.
+    # Discarding the whole batch can leave an orphan, while retaining it can
+    # delete storage whose schema drop was rolled back.
     db.info.pop(_PENDING_ARTIFACT_CLEANUP_KEY, None)
+
+
+def _discard_unsettled_trial_artifact_cleanup(
+    db: Session,
+    transaction: object,
+) -> None:
+    if getattr(transaction, "parent", None) is None:
+        db.info.pop(_PENDING_ARTIFACT_CLEANUP_KEY, None)
 
 
 class TrialExecutionContext:
@@ -106,11 +130,19 @@ class TrialExecutionContext:
             self._trial_db = self._trial_session_factory(self._db)
             configure_trial_session(self._trial_db, self._schema_name)
             return self._trial_db
-        except Exception:
-            if self._trial_db is not None:
-                self._trial_db.close()
-            reset_trial_schema(self._trial_schema_token)
-            self._trial_schema_token = None
+        except BaseException as exc:
+            settlement_errors: list[TrialSessionSettlementError] = []
+            try:
+                if self._trial_db is not None:
+                    self._settle("close", settlement_errors)
+            finally:
+                reset_trial_schema(self._trial_schema_token)
+                self._trial_schema_token = None
+            if settlement_errors:
+                raise BaseExceptionGroup(
+                    "isolated trial setup and session settlement both failed",
+                    [exc, *settlement_errors],
+                ) from None
             raise
 
     def __exit__(
@@ -119,30 +151,50 @@ class TrialExecutionContext:
         exc_value: BaseException | None,
         traceback: TracebackType | None,
     ) -> None:
+        settlement_errors: list[TrialSessionSettlementError] = []
         try:
             if self._trial_db is not None:
-                try:
-                    transaction_action = (
-                        getattr(self._trial_db, "commit", None)
-                        if exc_type is None
-                        else getattr(self._trial_db, "rollback", None)
-                    )
-                    if callable(transaction_action):
-                        transaction_action()
-                except Exception:
-                    if exc_type is None:
-                        raise
-                    logger.exception("Failed to roll back isolated trial session")
-                finally:
-                    try:
-                        self._trial_db.close()
-                    except Exception:
-                        if exc_type is None:
-                            raise
+                operation = "commit" if exc_type is None else "rollback"
+                self._settle(operation, settlement_errors)
+                self._settle("close", settlement_errors)
         finally:
             if self._trial_schema_token is not None:
                 reset_trial_schema(self._trial_schema_token)
                 self._trial_schema_token = None
+
+        if not settlement_errors:
+            return
+        if exc_value is not None:
+            raise BaseExceptionGroup(
+                "isolated trial body and session settlement both failed",
+                [exc_value, *settlement_errors],
+            ) from None
+        if len(settlement_errors) == 1:
+            error = settlement_errors[0]
+            raise error from error.settlement_cause
+        raise BaseExceptionGroup(
+            "isolated trial session settlement failed",
+            settlement_errors,
+        ) from None
+
+    def _settle(
+        self,
+        operation: str,
+        errors: list[TrialSessionSettlementError],
+    ) -> None:
+        callback = getattr(self._trial_db, operation, None)
+        if not callable(callback):
+            errors.append(
+                TrialSessionSettlementError(
+                    operation,
+                    TypeError(f"isolated trial session has no callable {operation}"),
+                )
+            )
+            return
+        try:
+            callback()
+        except BaseException as exc:
+            errors.append(TrialSessionSettlementError(operation, exc))
 
 
 class RoutePackageTrialStaging:
@@ -237,118 +289,181 @@ class RoutePackageTrialStaging:
                 "fk_trial_artifacts_file",
                 "artifacts",
                 ("file_id",),
-                "artifact_files",
+                (schema, "artifact_files"),
                 ("id",),
             ),
             (
                 "fk_trial_full_domains_apex_domain",
                 "full_domains",
                 ("apex_domain_id",),
-                "apex_domains",
+                (schema, "apex_domains"),
+                ("id",),
+            ),
+            (
+                "fk_trial_script_trials_script",
+                "script_trials",
+                ("script_id",),
+                ("public", "crawler_scripts"),
                 ("id",),
             ),
             (
                 "fk_trial_request_bodies_artifact",
                 "request_bodies",
                 ("artifact_id",),
-                "artifacts",
+                (schema, "artifacts"),
                 ("id",),
             ),
             (
                 "fk_trial_request_bodies_content_type",
                 "request_bodies",
                 ("request_content_type_code",),
-                "content_type_codes",
+                (schema, "content_type_codes"),
                 ("id",),
             ),
             (
                 "fk_trial_get_urls_full_domain",
                 "get_urls",
                 ("full_domain_id",),
-                "full_domains",
+                (schema, "full_domains"),
                 ("id",),
             ),
             (
                 "fk_trial_get_urls_scheme_code",
                 "get_urls",
                 ("scheme_code",),
-                "scheme_codes",
+                (schema, "scheme_codes"),
                 ("id",),
             ),
             (
                 "fk_trial_post_urls_full_domain",
                 "post_urls",
                 ("full_domain_id",),
-                "full_domains",
+                (schema, "full_domains"),
                 ("id",),
             ),
             (
                 "fk_trial_post_urls_scheme_code",
                 "post_urls",
                 ("scheme_code",),
-                "scheme_codes",
+                (schema, "scheme_codes"),
                 ("id",),
             ),
             (
                 "fk_trial_post_urls_content_type",
                 "post_urls",
                 ("request_content_type_code",),
-                "content_type_codes",
+                (schema, "content_type_codes"),
                 ("id",),
             ),
             (
                 "fk_trial_get_captures_url",
                 "get_captures",
                 ("url_id",),
-                "get_urls",
+                (schema, "get_urls"),
+                ("id",),
+            ),
+            (
+                "fk_trial_get_captures_script",
+                "get_captures",
+                ("script_id",),
+                ("public", "crawler_scripts"),
                 ("id",),
             ),
             (
                 "fk_trial_get_captures_artifact",
                 "get_captures",
                 ("artifact_id",),
-                "artifacts",
+                (schema, "artifacts"),
+                ("id",),
+            ),
+            (
+                "fk_trial_get_captures_proxy_endpoint",
+                "get_captures",
+                ("proxy_endpoint_id",),
+                ("public", "proxy_endpoints"),
                 ("id",),
             ),
             (
                 "fk_trial_get_captures_content_type",
                 "get_captures",
                 ("content_type_code",),
-                "content_type_codes",
+                (schema, "content_type_codes"),
                 ("id",),
             ),
             (
                 "fk_trial_post_captures_url",
                 "post_captures",
                 ("url_id",),
-                "post_urls",
+                (schema, "post_urls"),
+                ("id",),
+            ),
+            (
+                "fk_trial_post_captures_script",
+                "post_captures",
+                ("script_id",),
+                ("public", "crawler_scripts"),
                 ("id",),
             ),
             (
                 "fk_trial_post_captures_request_body",
                 "post_captures",
                 ("request_body_id",),
-                "request_bodies",
+                (schema, "request_bodies"),
                 ("id",),
             ),
             (
                 "fk_trial_post_captures_response_artifact",
                 "post_captures",
                 ("response_artifact_id",),
-                "artifacts",
+                (schema, "artifacts"),
+                ("id",),
+            ),
+            (
+                "fk_trial_post_captures_proxy_endpoint",
+                "post_captures",
+                ("proxy_endpoint_id",),
+                ("public", "proxy_endpoints"),
                 ("id",),
             ),
             (
                 "fk_trial_post_captures_content_type",
                 "post_captures",
                 ("content_type_code",),
-                "content_type_codes",
+                (schema, "content_type_codes"),
+                ("id",),
+            ),
+            (
+                "fk_trial_site_ai_records_apex",
+                "site_ai_record_views",
+                ("apex_domain_id",),
+                ("public", "apex_domains"),
+                ("id",),
+            ),
+            (
+                "fk_trial_site_ai_records_package",
+                "site_ai_record_views",
+                ("site_package_id",),
+                ("public", "site_ai_packages"),
+                ("id",),
+            ),
+            (
+                "fk_trial_site_ai_records_script",
+                "site_ai_record_views",
+                ("script_id",),
+                ("public", "crawler_scripts"),
                 ("id",),
             ),
         )
-        for constraint_name, table_name, columns, target_table_name, target_columns in foreign_keys:
+        for (
+            constraint_name,
+            table_name,
+            columns,
+            (target_schema_name, target_table_name),
+            target_columns,
+        ) in foreign_keys:
             constraint = safe_sql_identifier(constraint_name)
             table = safe_sql_identifier(table_name)
+            target_schema = safe_sql_identifier(target_schema_name)
             target_table = safe_sql_identifier(target_table_name)
             local_columns = ", ".join(safe_sql_identifier(column) for column in columns)
             referenced_columns = ", ".join(
@@ -364,7 +479,7 @@ class RoutePackageTrialStaging:
                     f"          AND conrelid = '{schema}.{table}'::regclass\n"
                     "    ) THEN\n"
                     f"        ALTER TABLE {schema}.{table} ADD CONSTRAINT {constraint} "
-                    f"FOREIGN KEY ({local_columns}) REFERENCES {schema}.{target_table} "
+                    f"FOREIGN KEY ({local_columns}) REFERENCES {target_schema}.{target_table} "
                     f"({referenced_columns});\n"
                     "    END IF;\n"
                     "END;\n"

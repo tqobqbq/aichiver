@@ -45,8 +45,11 @@ def test_shaped_reward_keyword_stuffed_search_page_is_discounted() -> None:
         relevant_child_count=0,
     )
     assert reward == 0.4
-    assert components["topic_reward"] == 1.0
-    assert components["quality_factor"] == 0.4
+    assert components == {
+        "topic_reward": 1.0,
+        "quality_factor": 0.4,
+        "hub_credit": 0.0,
+    }
 
 
 def test_shaped_reward_pure_hub_page_earns_expander_credit() -> None:
@@ -93,8 +96,7 @@ def test_page_quality_evidence_is_compact_subset() -> None:
         "is_probably_readable": True,
         "template_noise_ratio": 0.25,
         "content_block_count": 7,
-        "useful_text_signature": {"digest": "x" * 64},
-        "near_duplicate_signature": {"fingerprint_hex": "f" * 16},
+        "unrelated_diagnostic": {"must_not_escape": True},
     }
     evidence = page_quality_evidence(signal)
     assert evidence == {

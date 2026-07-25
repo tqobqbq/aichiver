@@ -1,12 +1,14 @@
 from __future__ import annotations
 
+from collections.abc import Iterator
+from contextlib import contextmanager
 from contextvars import ContextVar, Token
 import re
 from typing import Any
 
 from sqlalchemy import create_engine, event, text
 from sqlalchemy.engine import Engine
-from sqlalchemy.orm import sessionmaker
+from sqlalchemy.orm import Session, sessionmaker
 
 from webarchiver.db.model_base import Base, TrialAwareSession
 from webarchiver.db.identifiers import safe_sql_identifier
@@ -14,7 +16,16 @@ from webarchiver.settings import get_settings
 
 
 _TRIAL_SCHEMA_INFO_KEY = "webarchiver_trial_schema"
+_ABORTED_ROOT_TRANSACTION_INFO_KEY = "webarchiver_aborted_root_transaction"
 _trial_schema_context: ContextVar[str | None] = ContextVar("webarchiver_trial_schema", default=None)
+_script_controlled_sessions: ContextVar[tuple[Session, ...]] = ContextVar(
+    "webarchiver_script_controlled_sessions",
+    default=(),
+)
+_authorized_script_session_commits: ContextVar[tuple[Session, ...]] = ContextVar(
+    "webarchiver_authorized_script_session_commits",
+    default=(),
+)
 _PUBLIC_SCHEMA_REF = r'(?:"public"|public)\s*\.'
 _PUBLIC_SCHEMA_NAME = r'(?:"public"|public)\b'
 _PUBLIC_SCHEMA_WRITE_RE = re.compile(
@@ -28,6 +39,42 @@ _PUBLIC_SCHEMA_WRITE_RE = re.compile(
     + _PUBLIC_SCHEMA_NAME,
     re.IGNORECASE | re.DOTALL,
 )
+
+
+class SavepointSettlementError(RuntimeError):
+    """A SAVEPOINT outcome was uncertain, so the root transaction was aborted."""
+
+
+class ScriptSessionCommitError(RuntimeError):
+    """Script-controlled code attempted to settle its platform-owned Session."""
+
+
+def _contains_session(sessions: tuple[Session, ...], candidate: Session) -> bool:
+    return any(session is candidate for session in sessions)
+
+
+@contextmanager
+def bind_script_controlled_session(db: Session) -> Iterator[Session]:
+    """Prevent a bound script frame from committing its platform-owned Session."""
+
+    token = _script_controlled_sessions.set((*_script_controlled_sessions.get(), db))
+    try:
+        yield db
+    finally:
+        _script_controlled_sessions.reset(token)
+
+
+@contextmanager
+def authorize_script_session_commit(db: Session) -> Iterator[None]:
+    """Narrowly authorize platform settlement of one script-controlled Session."""
+
+    token = _authorized_script_session_commits.set(
+        (*_authorized_script_session_commits.get(), db)
+    )
+    try:
+        yield
+    finally:
+        _authorized_script_session_commits.reset(token)
 
 
 def bind_trial_schema(schema_name: str) -> Token[str | None]:
@@ -46,6 +93,150 @@ def current_trial_schema() -> str | None:
     authorization boundary for trial-time script-owned DDL.
     """
     return _trial_schema_context.get()
+
+
+def ensure_sqlite_physical_transaction(connection: Any) -> None:
+    """Start the physical SQLite transaction hidden by legacy driver mode."""
+
+    if connection.dialect.name != "sqlite":
+        return
+    driver_connection = getattr(connection.connection, "driver_connection", None)
+    if not bool(getattr(driver_connection, "in_transaction", False)):
+        connection.exec_driver_sql("BEGIN IMMEDIATE")
+
+
+def ensure_savepoint_parent_transaction(db: Session) -> None:
+    """Give SQLite SAVEPOINTs a physical parent transaction.
+
+    Python's legacy sqlite transaction mode does not BEGIN for reads.  A first
+    SAVEPOINT would therefore become the physical top-level transaction and
+    RELEASE would commit it behind SQLAlchemy's logical outer transaction.
+    PostgreSQL and other dialects need no intervention.
+    """
+
+    bind = db.get_bind()
+    if bind is None or bind.dialect.name != "sqlite":
+        return
+    ensure_sqlite_physical_transaction(db.connection())
+
+
+def release_savepoint(db: Session, savepoint: Any) -> None:
+    """Release a savepoint or fail closed by rolling back its root."""
+
+    try:
+        with authorize_script_session_commit(db):
+            savepoint.commit()
+    except BaseException as exc:
+        try:
+            db.rollback()
+        except BaseException as rollback_exc:
+            db.info[_ABORTED_ROOT_TRANSACTION_INFO_KEY] = (
+                "SAVEPOINT release and root rollback both failed"
+            )
+            raise SavepointSettlementError(
+                "SAVEPOINT release and root rollback both failed"
+            ) from rollback_exc
+        db.info[_ABORTED_ROOT_TRANSACTION_INFO_KEY] = (
+            "SAVEPOINT release was uncertain"
+        )
+        raise SavepointSettlementError(
+            "SAVEPOINT release was uncertain; root transaction rolled back"
+        ) from exc
+
+
+def rollback_savepoint(db: Session, savepoint: Any) -> None:
+    """Roll back an active savepoint; abort the root if settlement fails."""
+
+    try:
+        # A flush error marks SQLAlchemy's nested transaction inactive while
+        # still requiring ``rollback()`` to reactivate the parent Session.
+        # Treating ``is_active == False`` as already settled leaves the root in
+        # PendingRollbackError and cannot prove whether the SAVEPOINT escaped.
+        savepoint.rollback()
+    except BaseException as exc:
+        try:
+            db.rollback()
+        except BaseException as rollback_exc:
+            db.info[_ABORTED_ROOT_TRANSACTION_INFO_KEY] = (
+                "SAVEPOINT rollback and root rollback both failed"
+            )
+            raise SavepointSettlementError(
+                "SAVEPOINT rollback and root rollback both failed"
+            ) from rollback_exc
+        db.info[_ABORTED_ROOT_TRANSACTION_INFO_KEY] = (
+            "SAVEPOINT rollback was uncertain"
+        )
+        raise SavepointSettlementError(
+            "SAVEPOINT rollback was uncertain; root transaction rolled back"
+        ) from exc
+
+
+@contextmanager
+def fail_closed_savepoint(db: Session):
+    """Keep body failures local while making settlement failures root-fatal."""
+
+    ensure_savepoint_parent_transaction(db)
+    savepoint = db.begin_nested()
+    try:
+        yield
+    except BaseException:
+        rollback_savepoint(db, savepoint)
+        raise
+    else:
+        release_savepoint(db, savepoint)
+
+
+@contextmanager
+def rollback_only_savepoint(db: Session):
+    """Run untrusted reads locally and discard every write they attempt."""
+
+    ensure_savepoint_parent_transaction(db)
+    savepoint = db.begin_nested()
+    try:
+        yield
+    except BaseException as body_error:
+        try:
+            rollback_savepoint(db, savepoint)
+        except BaseException as settlement_error:
+            raise BaseExceptionGroup(
+                "rollback-only SAVEPOINT body and settlement both failed",
+                [body_error, settlement_error],
+            ) from None
+        raise
+    else:
+        rollback_savepoint(db, savepoint)
+
+
+@event.listens_for(Session, "before_commit")
+def _reject_commit_after_uncertain_savepoint(session: Session) -> None:
+    reason = session.info.get(_ABORTED_ROOT_TRANSACTION_INFO_KEY)
+    if reason is not None:
+        raise SavepointSettlementError(
+            f"root transaction was aborted after uncertain settlement: {reason}"
+        )
+
+
+@event.listens_for(Session, "before_commit")
+def _reject_script_controlled_session_commit(session: Session) -> None:
+    if not _contains_session(_script_controlled_sessions.get(), session):
+        return
+    if _contains_session(_authorized_script_session_commits.get(), session):
+        return
+    raise ScriptSessionCommitError(
+        "script-controlled Session commit requires platform settlement authorization"
+    )
+
+
+@event.listens_for(Session, "after_rollback")
+def _clear_aborted_root_transaction(session: Session) -> None:
+    # A SAVEPOINT rollback is not proof that the previously-aborted root was
+    # explicitly reset.  Keep the fail-closed marker until a real root
+    # rollback occurs; otherwise a caller could catch the settlement error,
+    # roll back an unrelated later SAVEPOINT, and then commit despite the
+    # unknown earlier outcome.
+    if session.in_nested_transaction():
+        return
+    session.info.pop(_ABORTED_ROOT_TRANSACTION_INFO_KEY, None)
 
 
 def configure_trial_session(session: Any, schema_name: str) -> None:

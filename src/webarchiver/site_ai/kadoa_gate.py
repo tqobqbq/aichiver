@@ -3,6 +3,8 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 from typing import Any
 
+from webarchiver.site_ai.record_identity import canonical_record_key
+
 
 @dataclass(slots=True)
 class HistoricalRecord:
@@ -179,8 +181,10 @@ def _key_fields(value: list[str] | tuple[str, ...] | None) -> list[str]:
 
 
 def _record_key(record: dict[str, Any], fields: list[str]) -> str:
-    values = [str(record.get(field) or "").strip() for field in fields]
-    return "\x1f".join(values) if all(values) else ""
+    try:
+        return canonical_record_key(record, fields)
+    except (TypeError, ValueError):
+        return ""
 
 
 def _dict(value: object) -> dict[str, Any]:

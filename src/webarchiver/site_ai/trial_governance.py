@@ -7,7 +7,7 @@ from sqlalchemy.orm import Session
 
 from webarchiver.application.crawl_plans import pause_plans_with_publication_barrier
 from webarchiver.application.failure_payloads import exception_error_kind
-from webarchiver.db.models import ApexDomain, SiteAiPackage, SiteAiTrialRun
+from webarchiver.db.models import SiteAiPackage, SiteAiTrialRun
 from webarchiver.route_packages.lifecycle import (
     freeze_package,
     trial_failure_decision,
@@ -15,6 +15,13 @@ from webarchiver.route_packages.lifecycle import (
 )
 from webarchiver.site_ai.contracts import SiteAiPackageManifest
 from webarchiver.site_ai.gitops import package_git_baseline
+from webarchiver.site_ai.governance_locks import (
+    PackageGovernanceIdentity,
+    SiteAiGovernanceConflict,
+    TrialGovernanceIdentity,
+    lock_expected_production_package_governance,
+    lock_expected_running_trial_governance,
+)
 from webarchiver.site_ai.records import clear_staging_records
 
 REQUIRED_CONSECUTIVE_SUCCESSES = 10
@@ -66,17 +73,23 @@ def frozen_package_for_apex(db: Session, apex_domain_id: int) -> SiteAiPackage |
 
 
 def latest_trial_run(db: Session, package: SiteAiPackage) -> SiteAiTrialRun:
-    trial = (
+    trials = (
         db.query(SiteAiTrialRun)
-        .filter(SiteAiTrialRun.site_package_id == package.id)
+        .filter(
+            SiteAiTrialRun.site_package_id == package.id,
+            SiteAiTrialRun.apex_domain_id == package.apex_domain_id,
+            SiteAiTrialRun.script_id == package.script_id,
+            SiteAiTrialRun.staging_run_id == package.staging_run_id,
+        )
         .order_by(SiteAiTrialRun.id.desc())
-        .first()
+        .limit(2)
+        .all()
     )
-    if trial is not None:
-        return trial
-    trial = _create_trial_run(db, package=package)
-    db.flush()
-    return trial
+    if len(trials) != 1:
+        raise SiteAiGovernanceConflict(
+            f"site AI package {package.id} has {len(trials)} current trial rows; expected 1"
+        )
+    return trials[0]
 
 
 def package_for_script(
@@ -97,23 +110,35 @@ def package_for_script(
 
 
 def current_trial_run(db: Session, package: SiteAiPackage) -> SiteAiTrialRun:
-    trial = (
+    trials = (
         db.query(SiteAiTrialRun)
         .filter(
             SiteAiTrialRun.site_package_id == package.id,
+            SiteAiTrialRun.apex_domain_id == package.apex_domain_id,
+            SiteAiTrialRun.script_id == package.script_id,
+            SiteAiTrialRun.staging_run_id == package.staging_run_id,
             SiteAiTrialRun.status == "running",
         )
         .order_by(SiteAiTrialRun.id.desc())
-        .first()
+        .limit(2)
+        .all()
     )
-    if trial is not None:
-        return trial
-    trial = _create_trial_run(db, package=package)
-    db.flush()
-    return trial
+    if len(trials) != 1:
+        raise SiteAiGovernanceConflict(
+            f"site AI package {package.id} has {len(trials)} running trial rows; expected 1"
+        )
+    return trials[0]
 
 
-def record_trial_success(db: Session, *, package: SiteAiPackage, trial: SiteAiTrialRun) -> SiteAiTrialRun:
+def record_trial_success(
+    db: Session,
+    *,
+    identity: TrialGovernanceIdentity,
+) -> SiteAiTrialRun:
+    _apex, package, trial = lock_expected_running_trial_governance(
+        db,
+        identity=identity,
+    )
     decision = trial_success_decision(
         current_consecutive_successes=trial.consecutive_successes,
         required_successes=_required_successes(package),
@@ -135,10 +160,13 @@ def record_trial_success(db: Session, *, package: SiteAiPackage, trial: SiteAiTr
 def record_trial_failure(
     db: Session,
     *,
-    package: SiteAiPackage,
-    trial: SiteAiTrialRun,
+    identity: TrialGovernanceIdentity,
     failure: Exception,
 ) -> SiteAiTrialRun:
+    apex, package, trial = lock_expected_running_trial_governance(
+        db,
+        identity=identity,
+    )
     decision = trial_failure_decision()
     trial.executed_url_count += 1
     trial.failed_url_count += 1
@@ -151,7 +179,7 @@ def record_trial_failure(
     package.status = decision.package_status
     package.failure_summary_json = compact_failure_evidence(failure, rewrite_failures=package.rewrite_failures)
     clear_staging_records(db, package=package)
-    _pause_apex(db, apex_domain_id=package.apex_domain_id)
+    apex.status = "paused"
     db.flush()
     return trial
 
@@ -159,11 +187,15 @@ def record_trial_failure(
 def freeze_package_for_failure(
     db: Session,
     *,
-    package: SiteAiPackage,
+    identity: PackageGovernanceIdentity,
     failure: Exception,
 ) -> SiteAiPackage:
+    apex, package = lock_expected_production_package_governance(
+        db,
+        identity=identity,
+    )
     freeze_package(package, failure_summary=compact_failure_evidence(failure, rewrite_failures=package.rewrite_failures))
-    _pause_apex(db, apex_domain_id=package.apex_domain_id)
+    apex.status = "paused"
     if package.script_id is not None:
         pause_plans_with_publication_barrier(
             db,
@@ -227,12 +259,6 @@ def _required_successes(package: SiteAiPackage) -> int:
     if isinstance(value, bool) or not isinstance(value, int) or value < 1:
         return REQUIRED_CONSECUTIVE_SUCCESSES
     return value
-
-
-def _pause_apex(db: Session, *, apex_domain_id: int) -> None:
-    apex = db.query(ApexDomain).filter(ApexDomain.id == apex_domain_id).one_or_none()
-    if apex is not None:
-        apex.status = "paused"
 
 
 def _new_staging_run_id() -> str:

@@ -2,16 +2,12 @@ from __future__ import annotations
 
 from selectolax.parser import HTMLParser
 
-from webarchiver.capture.requests_capture import fetch_url
 from scripts.system.script_base import ScriptBase
 
 
 class ExampleComScript(ScriptBase):
     script_tables = ["example_com_records"]
     codec_records = False
-
-    def capture_transport(self, url: str):
-        return fetch_url(url)
 
     def analyze_html(self, script_id: int, capture_kind: str, capture_id: int) -> dict:
         from webarchiver.db.models import GetCapture, Artifact

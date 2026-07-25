@@ -621,7 +621,7 @@ continue | freeze_and_rewrite | request_human_review | update_notes
 > package 在 `manifest.plans` 声明 0..N 个入口（`plans.py:full` 一次性、`plans.py:incremental` 周期），
 > 晋升时注册进 `crawl_plans` 表，由单 scheduler 在固定 round-tail 内按 active id 分批轮转；SQL 用调用方绑定的
 > Python UTC cutoff 过滤 `next_run_at`，完整空轮后再查询最早唤醒时间，并在切片预算下执行
-> （`BudgetExhausted` 自动续跑）。计划默认可使用平台 `fetch_http` 或 `fetch_playwright`（都返回同一种 `FetchResponse`；`content`/`body` 为 bytes，并提供 `status_code`、`content_type`、`cookies`）；它们自动计切片预算但不自动限速，需要时由脚本显式调用 `reserve_rate_limit(..., cost=...)`（document 意图 cost=10，明确非 document cost=1）。脚本也可以按需选择其他网络方式，但这类流量不由平台自动计费或限速。
+> （`BudgetExhausted` 自动续跑）。计划默认可使用平台 `fetch_http` 或 `fetch_playwright`（都返回同一种 `FetchResponse`；`body` 为 bytes，并提供 `status_code`、`content_type`、`cookies`）；它们自动计切片预算但不自动限速，需要时由脚本显式调用 `reserve_rate_limit(..., cost=...)`（document 意图 cost=10，明确非 document cost=1）。脚本也可以按需选择其他网络方式，但这类流量不由平台自动计费或限速。
 > 计划失败从不冻结 apex：连续失败 → `degraded`，作为修复信号进入重写上下文。
 > 独立常驻 daemon、容器/网络隔离不再是本设计的一部分。
 

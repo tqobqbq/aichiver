@@ -1,6 +1,8 @@
 from __future__ import annotations
 
 import ast
+import inspect
+import json
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -8,10 +10,7 @@ import pytest
 
 from webarchiver.site_ai import agent_generation
 from webarchiver.site_ai.agent_draft_validation import DraftValidationError
-from webarchiver.site_ai.agent_generation import (
-    _autonomous_folder_request,
-    run_agent_generation,
-)
+from webarchiver.site_ai.agent_generation import _autonomous_folder_request
 from webarchiver.site_ai.agent_lease import (
     ControlEnvelope,
     FinishArtifacts,
@@ -21,9 +20,11 @@ from webarchiver.site_ai.agent_lease import (
 from webarchiver.site_ai.agent_run import AgentRun
 from webarchiver.site_ai.agent_supervisor import (
     AgentTurnResult,
+    AutonomousSessionDeadlineExceeded,
     ResolvedTarget,
     SiteAiAgentSupervisor,
     SupervisorStateError,
+    _bounded_validation_payload,
     drive_autonomous_session,
 )
 
@@ -42,12 +43,13 @@ _ARTIFACTS = FinishArtifacts(
             "required_fields": ["source_url", "title"],
         }
     ],
+    knowledge={"no_candidate_reason": "no reusable lesson"},
 )
 
 
 class _BuildAgent:
-    def __init__(self, *, turns: int) -> None:
-        self.turns = turns
+    def __init__(self, *, maximum_calls: int) -> None:
+        self.maximum_calls = maximum_calls
         self.calls: list[dict[str, object]] = []
 
     def __call__(
@@ -61,7 +63,8 @@ class _BuildAgent:
         output_schema,
         add_dirs=None,
         mcp_env=None,
-        allow_fresh_fallback=True,
+        timeout=None,
+        deadline_monotonic=None,
         allow_incomplete_resume=False,
     ) -> AgentTurnResult:
         self.calls.append(
@@ -74,11 +77,12 @@ class _BuildAgent:
                 "output_schema": output_schema,
                 "add_dirs": add_dirs,
                 "mcp_env": dict(mcp_env or {}),
-                "allow_fresh_fallback": allow_fresh_fallback,
+                "timeout": timeout,
+                "deadline_monotonic": deadline_monotonic,
                 "allow_incomplete_resume": allow_incomplete_resume,
             }
         )
-        assert len(self.calls) <= self.turns
+        assert len(self.calls) <= self.maximum_calls
         Path(cwd, "0.py").write_text("# crawler\n", encoding="utf-8")
         Path(cwd, "0.codec.html").write_text("codec\n", encoding="utf-8")
         Path(cwd, "router.py").write_text(
@@ -87,22 +91,32 @@ class _BuildAgent:
         )
         return AgentTurnResult(
             envelope=ControlEnvelope(
-                phase="build",
                 action="finish",
                 reason="validated package",
                 artifacts=_ARTIFACTS,
             ),
             session_id="build-session",
-            metrics={"tool_name_counts": {"validate_draft": 1}},
+            metrics={
+                "model_invoked": True,
+                "tool_call_count": 1,
+                "tool_name_counts": {"validate_draft": 1},
+                "usage": {"input_tokens": 10, "output_tokens": 2},
+            },
         )
 
 
-def _supervisor(tmp_path, agent, *, requests: list[FolderRequest]):
+def _supervisor(
+    tmp_path: Path,
+    agent,
+    *,
+    requests: list[FolderRequest] | None = None,
+) -> SiteAiAgentSupervisor:
     repo = tmp_path / "repo"
     repo.mkdir()
+    requested = requests if requests is not None else []
 
     def validate_target(request: FolderRequest) -> ResolvedTarget:
-        requests.append(request)
+        requested.append(request)
         return ResolvedTarget(
             folder_key="new",
             source_dir=None,
@@ -119,60 +133,58 @@ def _supervisor(tmp_path, agent, *, requests: list[FolderRequest]):
     )
 
 
-def test_autonomous_session_uses_only_one_build_turn_and_full_build_tools(
-    tmp_path,
+def _target() -> FolderRequest:
+    return FolderRequest(choice="new", new_folder_name="example-com")
+
+
+def test_autonomous_session_uses_one_build_turn_and_persists_finish_outputs(
+    tmp_path: Path,
 ) -> None:
-    agent = _BuildAgent(turns=1)
+    agent = _BuildAgent(maximum_calls=1)
     requests: list[FolderRequest] = []
     supervisor = _supervisor(tmp_path, agent, requests=requests)
 
     outcome = drive_autonomous_session(
         supervisor,
         prompt="AUTONOMOUS BUILD",
-        target=FolderRequest(choice="new", new_folder_name="example-com"),
+        target=_target(),
+        context={"entry_urls": ["https://example.com/items"]},
         validate_finish=lambda _lease, _envelope: {"status": "ok"},
     )
 
     assert outcome.decision == "finished"
-    assert outcome.lease is not None
     assert outcome.lease.state is LeaseState.FINISHED
-    assert requests == [
-        FolderRequest(choice="new", new_folder_name="example-com")
-    ]
+    assert outcome.validation_report == {"status": "ok"}
+    assert requests == [_target()]
     assert len(agent.calls) == 1
     call = agent.calls[0]
     assert call["phase"] == "build"
     assert call["sandbox"] == "workspace-write"
     assert call["resume"] is None
-    assert call["mcp_env"]["WEBARCHIVER_SITE_AI_MCP_PHASE"] == "build"
-    assert call["mcp_env"]["WEBARCHIVER_SITE_AI_MCP_PACKAGE_PATH"] == call["cwd"]
-    assert call["allow_fresh_fallback"] is False
     assert call["allow_incomplete_resume"] is True
-    assert "AUTONOMOUS WORKSPACE" in call["prompt"]
-    assert "CONTINUOUS BUILD WORKSPACE" not in call["prompt"]
-    assert "draft may initially be empty" in call["prompt"]
-    assert "intentionally not a Git repository" in call["prompt"]
-    assert "skip git status" in call["prompt"]
-    assert "tools.mcp__webarchiver__<name>" in call["prompt"]
-    assert ", validate_draft." in call["prompt"]
-    assert "edit with `tools.apply_patch`" in call["prompt"]
-    assert "`tools.exec_command`" in call["prompt"]
-    assert "without scanning ALL_TOOLS or the runtime registry" in call["prompt"]
-    assert "use tools in any evidence-driven order" in call["prompt"]
-    assert "phase" not in call["output_schema"]["properties"]
-    assert "phase" not in call["output_schema"]["required"]
-    assert call["output_schema"]["properties"]["action"]["enum"] == [
-        "finish"
-    ]
+    assert call["mcp_env"]["WEBARCHIVER_SITE_AI_MCP_PACKAGE_PATH"] == call["cwd"]
+    assert "AUTONOMOUS WORKSPACE" in str(call["prompt"])
+    assert "intentionally not a Git repository" in str(call["prompt"])
+    assert "tools.mcp__webarchiver__<name>" in str(call["prompt"])
+    assert "validate_draft, execute_live_check" in str(call["prompt"])
+    assert "without scanning ALL_TOOLS or the runtime registry" in str(call["prompt"])
+    assert set(call["output_schema"]["properties"]) == {
+        "action",
+        "reason",
+        "payload_json",
+    }
+    assert call["output_schema"]["properties"]["action"]["enum"] == ["finish"]
     assert [turn["phase"] for turn in supervisor.turn_metrics] == ["build"]
+    assert json.loads(supervisor.run.read_output("validation.json") or "{}")["status"] == "ok"
+    assert json.loads(supervisor.run.read_output("decision.json") or "{}")["action"] == "finish"
+    assert json.loads(supervisor.run.read_output("final.json") or "{}")["decision"] == "finished"
 
 
-def test_autonomous_host_validation_failure_resumes_the_same_build_session(
-    tmp_path,
+def test_validation_failure_resumes_the_same_build_session_with_bounded_evidence(
+    tmp_path: Path,
 ) -> None:
-    agent = _BuildAgent(turns=2)
-    requests: list[FolderRequest] = []
-    supervisor = _supervisor(tmp_path, agent, requests=requests)
+    agent = _BuildAgent(maximum_calls=2)
+    supervisor = _supervisor(tmp_path, agent)
     validations = 0
 
     def validate_finish(_lease, _envelope):
@@ -183,8 +195,11 @@ def test_autonomous_host_validation_failure_resumes_the_same_build_session(
                 ["0.codec.html: unresolved semantic field"],
                 {
                     "status": "failed",
-                    "issues": ["0.codec.html: unresolved semantic field"],
-                    "repair_targets": [],
+                    "repair_targets": [
+                        {"codec_path": "0.codec.html", "field": "title"}
+                    ],
+                    "repair_targets_total": 1,
+                    "repair_targets_omitted": 0,
                 },
             )
         return {"status": "ok"}
@@ -192,176 +207,244 @@ def test_autonomous_host_validation_failure_resumes_the_same_build_session(
     outcome = drive_autonomous_session(
         supervisor,
         prompt="AUTONOMOUS BUILD",
-        target=FolderRequest(choice="new", new_folder_name="example-com"),
+        target=_target(),
         validate_finish=validate_finish,
         max_validation_revisions=2,
     )
 
-    assert outcome.decision == "finished"
     assert outcome.validation_revisions == 1
     assert validations == 2
     assert [call["phase"] for call in agent.calls] == ["build", "build"]
     assert agent.calls[0]["resume"] is None
     assert agent.calls[1]["resume"] == "build-session"
-    assert all(
-        call["mcp_env"]["WEBARCHIVER_SITE_AI_MCP_PHASE"] == "build"
-        for call in agent.calls
-    )
-    assert all(call["allow_fresh_fallback"] is False for call in agent.calls)
-    assert all(call["allow_incomplete_resume"] is True for call in agent.calls)
     retry_prompt = str(agent.calls[1]["prompt"])
     assert "AUTONOMOUS CONTINUATION" in retry_prompt
     assert "AUTONOMOUS WORKSPACE" not in retry_prompt
-    assert retry_prompt.count("AUTONOMOUS BUILD") == 0
-    assert "Continue the same autonomous build" in retry_prompt
+    assert "Continue this same autonomous build" in retry_prompt
     assert "validate_draft" in retry_prompt
-    assert "VALIDATION REPAIR HANDOFF" not in retry_prompt
-    assert [turn["phase"] for turn in supervisor.turn_metrics] == [
-        "build",
-        "build",
+    assert '"repair_targets"' in retry_prompt
+    assert supervisor.validation_revision_count == 1
+    assert supervisor.run.supervisor_event_count("validation_revision") == 1
+    failure = json.loads(
+        supervisor.run.read_output("validation-failure-01.json") or "{}"
+    )
+    assert failure["repair_targets"] == [
+        {"codec_path": "0.codec.html", "field": "title"}
     ]
 
 
-def test_autonomous_build_resume_requires_persisted_session(tmp_path) -> None:
-    agent = _BuildAgent(turns=0)
-    requests: list[FolderRequest] = []
-    supervisor = _supervisor(tmp_path, agent, requests=requests)
-    supervisor.grant(
-        ControlEnvelope(
-            phase="build",
-            action="request_folder",
-            reason="host target",
-            folder=FolderRequest(choice="new", new_folder_name="example-com"),
-        )
+def test_repair_targets_are_only_bounded_validation_evidence() -> None:
+    targets = [{"index": index} for index in range(140)]
+    exc = DraftValidationError(
+        [f"issue-{index}" for index in range(40)],
+        {
+            "repair_targets": targets,
+            "repair_target_page": {"offset": 0, "limit": 128},
+            "repair_targets_total": 140,
+            "repair_targets_omitted": 12,
+        },
     )
+
+    payload = _bounded_validation_payload(exc)
+
+    assert len(payload["issues"]) == 32
+    assert payload["repair_targets"] == targets[:128]
+    assert payload["repair_targets_total"] == 140
+    assert payload["repair_targets_omitted"] == 12
+    assert payload["repair_target_page"] == {"offset": 0, "limit": 128}
+
+
+def test_validation_limit_revokes_lease_without_partial_finish(tmp_path: Path) -> None:
+    agent = _BuildAgent(maximum_calls=1)
+    supervisor = _supervisor(tmp_path, agent)
+
+    def reject(_lease, _envelope):
+        raise DraftValidationError(["invalid package"], {"status": "failed"})
+
+    with pytest.raises(SupervisorStateError, match="after 1 attempt"):
+        drive_autonomous_session(
+            supervisor,
+            prompt="build",
+            target=_target(),
+            validate_finish=reject,
+            max_validation_revisions=0,
+        )
+
+    assert supervisor.lease is not None
+    assert supervisor.lease.state is LeaseState.REVOKED
+    assert Path(supervisor.lease.draft_root).is_dir()
+    assert supervisor.run.active_folder_locks() == frozenset()
+    assert supervisor.run.read_output("final.json") is None
+
+
+class _FakeClock:
+    def __init__(self) -> None:
+        self.now = 0.0
+
+    def __call__(self) -> float:
+        return self.now
+
+    def advance(self, seconds: float) -> None:
+        self.now += seconds
+
+
+class _DeadlineBuildAgent(_BuildAgent):
+    def __init__(self, *, maximum_calls: int, clock: _FakeClock) -> None:
+        super().__init__(maximum_calls=maximum_calls)
+        self.clock = clock
+
+    def __call__(self, **kwargs) -> AgentTurnResult:
+        self.clock.advance(2.0 if not self.calls else 1.0)
+        return super().__call__(**kwargs)
+
+
+def test_autonomous_session_shares_remaining_wall_budget_across_revision(
+    tmp_path: Path,
+) -> None:
+    clock = _FakeClock()
+    agent = _DeadlineBuildAgent(maximum_calls=2, clock=clock)
+    supervisor = _supervisor(tmp_path, agent)
+    validations = 0
+
+    def validate_finish(_lease, _envelope):
+        nonlocal validations
+        validations += 1
+        if validations == 1:
+            clock.advance(3.0)
+            raise DraftValidationError(["repair me"], {"issues": ["repair me"]})
+        return {"status": "ok"}
+
+    outcome = drive_autonomous_session(
+        supervisor,
+        prompt="AUTONOMOUS BUILD",
+        target=_target(),
+        validate_finish=validate_finish,
+        session_timeout_seconds=10.0,
+        _clock=clock,
+    )
+
+    assert outcome.decision == "finished"
+    assert [call["timeout"] for call in agent.calls] == [10.0, 5.0]
+    assert [call["deadline_monotonic"] for call in agent.calls] == [10.0, 10.0]
+    assert agent.calls[1]["resume"] == "build-session"
+    assert supervisor.autonomous_session_budget == {
+        "profile": "webarchiver-autonomous-session-budget-v2",
+        "configured": True,
+        "timeout_seconds": 10.0,
+        "elapsed_seconds": 6.0,
+        "remaining_seconds": 4.0,
+        "deadline_exceeded": False,
+        "stop_reason": "finished",
+        "stage": "finish",
+        "validation_revisions": 1,
+        "turn_timeout_uses_remaining_budget": True,
+        "finish_validation_has_independent_budget": True,
+    }
+
+
+def test_finish_within_deadline_gets_complete_host_validation_budget(
+    tmp_path: Path,
+) -> None:
+    clock = _FakeClock()
+    agent = _DeadlineBuildAgent(maximum_calls=1, clock=clock)
+    supervisor = _supervisor(tmp_path, agent)
+
+    def validate_finish(_lease, _envelope):
+        clock.advance(4.0)
+        return {"status": "ok"}
+
+    drive_autonomous_session(
+        supervisor,
+        prompt="AUTONOMOUS BUILD",
+        target=_target(),
+        validate_finish=validate_finish,
+        session_timeout_seconds=5.0,
+        _clock=clock,
+    )
+
+    budget = supervisor.autonomous_session_budget
+    assert budget["deadline_exceeded"] is False
+    assert budget["elapsed_seconds"] == 6.0
+    assert budget["remaining_seconds"] == 0.0
+    assert budget["finish_validation_has_independent_budget"] is True
+    assert supervisor.run.supervisor_event_count("autonomous_session_deadline_exceeded") == 0
+    aggregated = agent_generation._agent_metrics(
+        "codex", supervisor, supervisor.validation_revision_count
+    )
+    assert aggregated["autonomous_session_budget"] == budget
+
+
+def test_deadline_exceeded_is_typed_audited_and_does_not_finish(tmp_path: Path) -> None:
+    clock = _FakeClock()
+
+    class SlowAgent(_BuildAgent):
+        def __call__(self, **kwargs) -> AgentTurnResult:
+            result = super().__call__(**kwargs)
+            clock.advance(6.0)
+            return result
+
+    agent = SlowAgent(maximum_calls=1)
+    supervisor = _supervisor(tmp_path, agent)
+
+    with pytest.raises(AutonomousSessionDeadlineExceeded) as raised:
+        drive_autonomous_session(
+            supervisor,
+            prompt="build",
+            target=_target(),
+            session_timeout_seconds=5.0,
+            _clock=clock,
+        )
+
+    assert raised.value.metrics["deadline_exceeded"] is True
+    assert raised.value.metrics["stage"] == "finish_validation"
+    assert supervisor.run.supervisor_event_count("autonomous_session_deadline_exceeded") == 1
+    assert supervisor.lease is not None
+    assert supervisor.lease.state is LeaseState.ACTIVE
+
+
+@pytest.mark.parametrize("timeout", [0, -1, float("nan"), float("inf"), True])
+def test_autonomous_session_rejects_invalid_timeout_before_grant(
+    tmp_path: Path,
+    timeout,
+) -> None:
+    supervisor = _supervisor(tmp_path, _BuildAgent(maximum_calls=0))
+    with pytest.raises(ValueError, match="finite number greater than zero"):
+        drive_autonomous_session(
+            supervisor,
+            prompt="build",
+            target=_target(),
+            session_timeout_seconds=timeout,
+        )
+    assert supervisor.lease is None
+
+
+def test_autonomous_build_resume_requires_persisted_session(tmp_path: Path) -> None:
+    agent = _BuildAgent(maximum_calls=0)
+    supervisor = _supervisor(tmp_path, agent)
+    supervisor.grant(_target())
 
     with pytest.raises(SupervisorStateError, match="persisted agent session"):
         supervisor.build(prompt="continue", resume=True)
-
     assert agent.calls == []
 
 
 def test_autonomous_folder_request_uses_new_for_first_generation() -> None:
-    target = _autonomous_folder_request(
+    assert _autonomous_folder_request(
         apex=SimpleNamespace(id=7, apex_hostname="Example.COM", route_script_id=0),
-    )
-
-    assert target == FolderRequest(
-        choice="new",
-        new_folder_name="example-com",
-    )
+    ) == FolderRequest(choice="new", new_folder_name="example-com")
 
 
 def test_autonomous_folder_request_uses_frozen_package_for_rewrite() -> None:
-    target = _autonomous_folder_request(
+    assert _autonomous_folder_request(
         apex=SimpleNamespace(id=7, apex_hostname="example.com", route_script_id=0),
         context={"rewrite_context": {"previous_package_id": 42}},
-    )
-
-    assert target == FolderRequest(choice="package", package_id=42)
+    ) == FolderRequest(choice="package", package_id=42)
 
 
-def test_run_agent_generation_explicit_transport_still_uses_autonomous_build(
-    monkeypatch,
-    tmp_path,
-) -> None:
-    agent = _BuildAgent(turns=1)
-    repo = tmp_path / "repo"
-    repo.mkdir()
-
-    def legacy_called(*_args, **_kwargs):
-        raise AssertionError("legacy staged workflow must not run by default")
-
-    monkeypatch.setattr(
-        agent_generation,
-        "_autonomous_prompt_and_context",
-        lambda *_args, **_kwargs: (
-            "AUTONOMOUS BUILD",
-            {"entry_urls": ["https://example.com/items"]},
-        ),
-    )
-    monkeypatch.setattr(
-        agent_generation,
-        "build_db_target_validator",
-        lambda *_args, **_kwargs: lambda _request: ResolvedTarget(
-            folder_key="new",
-            source_dir=None,
-            target_script_id=None,
-        ),
-    )
-    monkeypatch.setattr(
-        agent_generation,
-        "_canonicalize_finish_codecs",
-        legacy_called,
-    )
-    monkeypatch.setattr(
-        agent_generation,
-        "validate_agent_draft",
-        lambda **_kwargs: {"status": "ok"},
-    )
-    monkeypatch.setattr(
-        agent_generation,
-        "_supervisor_select_evidence",
-        legacy_called,
-    )
-    monkeypatch.setattr(
-        agent_generation,
-        "_supervisor_write_bootstrap",
-        legacy_called,
-    )
-    monkeypatch.setattr(
-        agent_generation,
-        "drive_agent_session",
-        legacy_called,
-    )
-
-    result = run_agent_generation(
-        SimpleNamespace(),
-        apex=SimpleNamespace(
-            id=7,
-            apex_hostname="example.com",
-            route_script_id=0,
-        ),
-        run_root=tmp_path / "runs",
-        run_id="explicit-transport",
-        repo_root=repo,
-        script_root=repo / "scripts",
-        agent_turn=agent,
-        register_script=lambda _db, _path: SimpleNamespace(id=123),
-    )
-
-    assert result["status"] == "agent_authored"
-    assert result["agent"]["autonomous_build"] is True
-    assert result["agent"]["build_turn_count"] == 1
-    assert result["agent"]["select_turn_count"] == 0
-    assert result["agent"]["write_turn_count"] == 0
-    assert [call["phase"] for call in agent.calls] == ["build"]
-
-
-def test_production_transport_cannot_enable_legacy_staged_workflow(
-    tmp_path,
-) -> None:
-    repo = tmp_path / "repo"
-    repo.mkdir()
-
-    try:
-        run_agent_generation(
-            SimpleNamespace(),
-            apex=SimpleNamespace(
-                id=7,
-                apex_hostname="example.com",
-                route_script_id=0,
-            ),
-            run_root=tmp_path / "runs",
-            run_id="legacy-production-refused",
-            repo_root=repo,
-            script_root=repo / "scripts",
-            _legacy_staged_workflow=True,
-        )
-    except agent_generation.AgentGenerationError as exc:
-        assert "compatibility-test-only" in str(exc)
-    else:  # pragma: no cover - protects against accidentally launching Codex here.
-        raise AssertionError("production must not enter the legacy staged workflow")
+def test_production_generation_signature_has_no_legacy_staged_workflow() -> None:
+    signature = inspect.signature(agent_generation.run_agent_generation)
+    assert "_legacy_staged_workflow" not in signature.parameters
+    assert all(parameter.kind is not inspect.Parameter.VAR_KEYWORD for parameter in signature.parameters.values())
 
 
 def test_dev_live_smoke_uses_one_build_surface() -> None:
@@ -373,28 +456,24 @@ def test_dev_live_smoke_uses_one_build_surface() -> None:
         if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef))
         and node.name == "scripted_agent_turn"
     )
-    scripted_generation = next(
+    envelope_phases = [
+        str(keyword.value.value)
+        for node in ast.walk(scripted_turn)
+        if isinstance(node, ast.Call)
+        and isinstance(node.func, ast.Name)
+        and node.func.id == "ControlEnvelope"
+        for keyword in node.keywords
+        if keyword.arg == "phase" and isinstance(keyword.value, ast.Constant)
+    ]
+    generation = next(
         node
         for node in ast.walk(tree)
         if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef))
         and node.name == "scripted_generation"
     )
-
-    phase_values: dict[str, list[str]] = {
-        "ControlEnvelope": [],
-        "SiteAiToolContext": [],
-    }
-    for node in ast.walk(scripted_turn):
-        if not isinstance(node, ast.Call) or not isinstance(node.func, ast.Name):
-            continue
-        if node.func.id in phase_values:
-            for keyword in node.keywords:
-                if keyword.arg == "phase" and isinstance(keyword.value, ast.Constant):
-                    phase_values[node.func.id].append(str(keyword.value.value))
-
     generation_call = next(
         node
-        for node in ast.walk(scripted_generation)
+        for node in ast.walk(generation)
         if isinstance(node, ast.Call)
         and isinstance(node.func, ast.Name)
         and node.func.id == "run_agent_generation"
@@ -403,9 +482,7 @@ def test_dev_live_smoke_uses_one_build_surface() -> None:
         keyword.arg for keyword in generation_call.keywords if keyword.arg is not None
     }
 
-    assert phase_values == {
-        "ControlEnvelope": ["build"],
-        "SiteAiToolContext": ["build", "build"],
-    }
+    assert envelope_phases == ["build"]
+    assert "build_prompt" not in generation_keywords
     assert "select_prompt" not in generation_keywords
     assert "write_prompt" not in generation_keywords

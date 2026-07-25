@@ -1,17 +1,41 @@
 from __future__ import annotations
 
 import importlib.util
+import json
 import random
 import sys
 from pathlib import Path
 from types import SimpleNamespace
 
+import pytest
+from sqlalchemy import create_engine
+from sqlalchemy.orm import Session
+
 from webarchiver.capture.base import CaptureResult
 from webarchiver.candidate_discovery.config import policy_from_json
 from webarchiver.candidate_discovery.pipeline import DiscoveredUrlIngestor
+from webarchiver.candidate_discovery.types import DiscoveredUrlStage
+from webarchiver.db.codebooks import clear_codebook_caches
 from webarchiver.db.enums import TopicTermStatus
-from webarchiver.db.models import GetUrl, TopicTermCandidate
+from webarchiver.db.models import (
+    Artifact,
+    CrawlerScript,
+    GetCapture,
+    GetUrl,
+    ReplayUrlkeyCaptureIndex,
+    ScriptTrial,
+    TopicTermCandidate,
+)
+from webarchiver.db.session import Base, SavepointSettlementError
 from webarchiver.scoring.topic_profile import TopicProfile, TopicSeedUrl
+from webarchiver.script_runtime.context import ScriptContext
+from webarchiver.script_runtime.binding import (
+    CaptureRecordWriteReceipt,
+    CaptureRecordWriteRequest,
+    ScriptRuntime,
+    bind_runtime,
+)
+from webarchiver.storage.local_backend import LocalArtifactStorage
 
 _WORKTREE_ROOT = Path(__file__).resolve().parents[2]
 _SCRIPT_PATH = _WORKTREE_ROOT / "scripts" / "system" / "baseline_script_base.py"
@@ -60,7 +84,11 @@ def _test_ingestor(**policy_overrides) -> DiscoveredUrlIngestor:
             "version": "test",
             "admit_threshold": 10,
             "admit_floor": 1,
-            "fast_feedback_probability": 0.0,
+            "fast_feedback_probabilities": {
+                "existing_unfetched": 0.0,
+                "new": 0.0,
+                "existing_fetched": 0.0,
+            },
             **policy_overrides,
         }
     )
@@ -116,11 +144,16 @@ class _RecordingContext:
         self.ingested: list[tuple[str, str]] = []
         self.url_rows: list[SimpleNamespace] = []
 
-    def ingest_discovered_url(self, url: str, method_name: str = "get"):
-        self.ingested.append((url, method_name))
-        row = SimpleNamespace(id=len(self.ingested), score=0, topic_score=0, uncertainty=100)
+    def ingest_discovered_url(self, url: str, *, score: int, topic_score: int, uncertainty: int):
+        self.ingested.append((url, "get"))
+        row = SimpleNamespace(
+            id=len(self.ingested),
+            score=score,
+            topic_score=topic_score,
+            uncertainty=uncertainty,
+        )
         self.url_rows.append(row)
-        return row
+        return DiscoveredUrlStage(True, url, row.id)
 
     def get_or_create_apex_domain(self, url: str):
         return SimpleNamespace(id=1, status="active")
@@ -138,7 +171,35 @@ def test_is_html_capture_routes_on_response_content_type() -> None:
     assert not module.is_html_capture(CaptureResult(request_url="u", raw_bytes=b"\x89PNG"))
 
 
-def test_artifact_payload_stores_non_html_as_raw_bytes_even_in_useful_mode() -> None:
+def test_release_redundant_html_raw_bytes_keeps_the_only_available_body() -> None:
+    module = _load_baseline_module()
+    html = CaptureResult(
+        request_url="u",
+        content_type="text/html",
+        html="<p>page</p>",
+        raw_bytes=b"<p>page</p>",
+    )
+    raw_only_html = CaptureResult(
+        request_url="u",
+        content_type="text/html",
+        raw_bytes=b"<p>raw only</p>",
+    )
+    binary = CaptureResult(
+        request_url="u",
+        content_type="application/octet-stream",
+        raw_bytes=b"\x00\x01",
+    )
+
+    module._release_redundant_html_raw_bytes(html)
+    module._release_redundant_html_raw_bytes(raw_only_html)
+    module._release_redundant_html_raw_bytes(binary)
+
+    assert html.raw_bytes is None
+    assert raw_only_html.raw_bytes == b"<p>raw only</p>"
+    assert binary.raw_bytes == b"\x00\x01"
+
+
+def test_capture_and_record_artifact_payloads_have_separate_semantics() -> None:
     module = _load_baseline_module()
     script = _script(module)
     script.codec_records = True
@@ -151,9 +212,183 @@ def test_artifact_payload_stores_non_html_as_raw_bytes_even_in_useful_mode() -> 
 
     html = CaptureResult(request_url="u", content_type="text/html", html="<main><p>Useful body text.</p></main>")
     payload, content_type, processor_script_id = script.artifact_payload(script_id=5, url="u", capture_result=html)
-    assert content_type.startswith("application/json")
-    assert processor_script_id == 5
-    assert b"Useful body text." in payload
+    assert payload == b"<main><p>Useful body text.</p></main>"
+    assert content_type == "text/html"
+    assert processor_script_id == 0
+
+    derived = script.record_artifact_payload(url="u", capture_result=html)
+    assert derived is not None
+    derived_payload, derived_content_type = derived
+    assert derived_content_type.startswith("application/json")
+    assert b"Useful body text." in derived_payload
+
+    empty_raw = CaptureResult(
+        request_url="u",
+        content_type="text/html",
+        raw_bytes=b"",
+        html="<p>rendered fallback must not replace an exact empty response</p>",
+    )
+    payload, _, _ = script.artifact_payload(script_id=5, url="u", capture_result=empty_raw)
+    assert payload == b""
+
+
+def test_store_capture_keeps_raw_response_separate_from_derived_record_artifact(
+    tmp_path: Path,
+    monkeypatch,
+) -> None:
+    import webarchiver.storage.shared as shared_storage
+
+    clear_codebook_caches()
+    engine = create_engine("sqlite+pysqlite:///:memory:", future=True)
+    Base.metadata.create_all(engine)
+    db = Session(engine)
+    storage = LocalArtifactStorage(str(tmp_path / "artifacts"), packfile_max_bytes=1024)
+    monkeypatch.setattr(shared_storage, "build_artifact_storage", lambda: storage)
+    module = _load_baseline_module()
+    script = _script(module)
+    script.codec_records = True
+    raw_response = b"<html>\r\n<main><p>Exact response bytes.</p></main>\r\n</html>"
+    capture_result = CaptureResult(
+        request_url="https://example.com/article",
+        final_url="https://example.com/article",
+        status_code=200,
+        content_type="text/html; charset=utf-8",
+        raw_bytes=raw_response,
+        html="<html><main><p>Exact response bytes.</p></main></html>",
+    )
+    written_request: CaptureRecordWriteRequest | None = None
+
+    def write_record(
+        request: CaptureRecordWriteRequest,
+    ) -> CaptureRecordWriteReceipt:
+        nonlocal written_request
+        written_request = request
+        return CaptureRecordWriteReceipt(
+            evidence=request.evidence,
+            record_count=1,
+            saved_record_count=0,
+            record_identities=(),
+        )
+
+    try:
+        db.add(CrawlerScript(id=3, script_path="/tmp/site-script.py"))
+        db.flush()
+        runtime = ScriptRuntime(
+            db=db,
+            script_id=3,
+            script_path="/tmp/site-script.py",
+            scripts_root=tmp_path,
+            route_resolver=object(),
+            capture_record_writer=write_record,
+        )
+        with bind_runtime(runtime):
+            recorded = script.store_capture(
+                ScriptContext(db=db, script_id=3),
+                capture_result.request_url,
+                capture_result,
+            )
+
+        capture = db.get(GetCapture, recorded.id)
+        assert capture is not None
+        raw_artifact = db.get(Artifact, capture.artifact_id)
+        assert written_request is not None
+        assert written_request.record_view is not None
+        record_ref = written_request.record_view["artifact_refs"]["useful_payload"]
+        derived_artifact = db.get(Artifact, record_ref["artifact_id"])
+        assert raw_artifact is not None and derived_artifact is not None
+        assert raw_artifact.id != derived_artifact.id
+        assert capture.artifact_processor_script_id == 0
+        assert storage.get_bytes(raw_artifact.storage_path) == raw_response
+
+        derived = json.loads(storage.get_bytes(derived_artifact.storage_path))
+        assert derived["profile"] == "site-ai-useful-artifact-v1"
+        assert derived["source_url"] == capture_result.final_url
+        assert "Exact response bytes." in derived["useful_text"]
+
+        db.rollback()
+        assert db.query(CrawlerScript).count() == 0
+        assert db.query(GetUrl).count() == 0
+        assert db.query(Artifact).count() == 0
+        assert db.query(GetCapture).count() == 0
+        assert db.query(ReplayUrlkeyCaptureIndex).count() == 0
+        assert db.query(ScriptTrial).count() == 0
+    finally:
+        db.rollback()
+        db.close()
+        engine.dispose()
+
+
+def test_store_capture_uncertain_release_aborts_root_without_relational_leak(
+    tmp_path: Path,
+    monkeypatch,
+) -> None:
+    import webarchiver.storage.shared as shared_storage
+
+    clear_codebook_caches()
+    engine = create_engine(
+        f"sqlite+pysqlite:///{tmp_path / 'capture.sqlite'}",
+        future=True,
+    )
+    Base.metadata.create_all(engine)
+    db = Session(engine)
+    storage = LocalArtifactStorage(str(tmp_path / "artifacts"), packfile_max_bytes=1024)
+    monkeypatch.setattr(shared_storage, "build_artifact_storage", lambda: storage)
+    script = _script(_load_baseline_module())
+    db.add(CrawlerScript(id=3, script_path="/tmp/site-script.py"))
+    db.commit()
+
+    real_begin_nested = db.begin_nested
+    wrapped = False
+
+    class ReleasedThenFailed:
+        def __init__(self, savepoint) -> None:
+            self._savepoint = savepoint
+
+        @property
+        def is_active(self) -> bool:
+            return self._savepoint.is_active
+
+        def commit(self) -> None:
+            self._savepoint.commit()
+            raise RuntimeError("client lost RELEASE acknowledgement")
+
+        def rollback(self) -> None:
+            self._savepoint.rollback()
+
+    def begin_nested():
+        nonlocal wrapped
+        savepoint = real_begin_nested()
+        if wrapped:
+            return savepoint
+        wrapped = True
+        return ReleasedThenFailed(savepoint)
+
+    monkeypatch.setattr(db, "begin_nested", begin_nested)
+    capture_result = CaptureResult(
+        request_url="https://example.com/uncertain",
+        final_url="https://example.com/uncertain",
+        status_code=200,
+        content_type="text/html",
+        raw_bytes=b"<html>uncertain</html>",
+    )
+    try:
+        with pytest.raises(SavepointSettlementError, match="release was uncertain"):
+            script.store_capture(
+                ScriptContext(db=db, script_id=3),
+                capture_result.request_url,
+                capture_result,
+            )
+
+        with Session(engine) as check:
+            assert check.query(GetUrl).count() == 0
+            assert check.query(Artifact).count() == 0
+            assert check.query(GetCapture).count() == 0
+            assert check.query(ReplayUrlkeyCaptureIndex).count() == 0
+            assert check.query(ScriptTrial).count() == 0
+    finally:
+        db.rollback()
+        db.close()
+        engine.dispose()
 
 
 def test_artifact_payload_defaults_to_raw_passthrough() -> None:

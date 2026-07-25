@@ -2,12 +2,45 @@ from __future__ import annotations
 
 import random
 from collections import deque
-from threading import RLock
 from collections.abc import Callable, Iterable
 from dataclasses import dataclass
+from threading import RLock
 
 from webarchiver.candidate_discovery.config import UrlFilterPolicy
-from webarchiver.candidate_discovery.types import UrlCandidate
+from webarchiver.candidate_discovery.fast_feedback_policy import (
+    FastFeedbackProbabilitySnapshot,
+    static_probability_snapshot,
+)
+from webarchiver.candidate_discovery.types import FastFeedbackClass, UrlCandidate
+
+
+_HARD_PRIORITY = (
+    FastFeedbackClass.EXISTING_UNFETCHED,
+    FastFeedbackClass.NEW,
+    FastFeedbackClass.EXISTING_FETCHED,
+)
+
+
+@dataclass(frozen=True, slots=True)
+class FastFeedbackDecision:
+    candidate: UrlCandidate | None
+    reason: str
+    priority_class: FastFeedbackClass | None
+    eligible_counts: tuple[tuple[FastFeedbackClass, int], ...]
+    probability: float | None
+    policy_generation: int
+
+    def as_dict(self) -> dict[str, object]:
+        return {
+            "profile": "hard-priority-fast-feedback-decision-v1",
+            "reason": self.reason,
+            "priority_class": self.priority_class.value if self.priority_class else None,
+            "eligible_counts": {key.value: count for key, count in self.eligible_counts},
+            "probability": self.probability,
+            "policy_generation": self.policy_generation,
+            "candidate_url_id": self.candidate.url_id if self.candidate is not None else None,
+            "published": self.reason == "published",
+        }
 
 
 def fast_feedback_weight(candidate: UrlCandidate, *, policy: UrlFilterPolicy) -> float:
@@ -28,31 +61,65 @@ def choose_fast_feedback(
     *,
     policy: UrlFilterPolicy,
     rng: random.Random,
-) -> UrlCandidate | None:
-    """Pick at most one admitted HTML candidate per page for fast-feedback training.
+    probabilities: FastFeedbackProbabilitySnapshot | None = None,
+) -> FastFeedbackDecision:
+    """Choose from the highest non-empty eligible history class, without fallback.
 
-    k=1 weighted reservoir (Chao). The weight floor of 1.0 keeps probabilistically
-    admitted low-score URLs reachable; a min-score filter here would reintroduce
-    censored training, so there is none by design.
+    The selected class gets one probability draw. A failed draw ends the page's
+    feedback decision; lower classes are never consulted. Within the winning
+    class, k=1 weighted reservoir sampling preserves bounded exploration.
     """
-    if rng.random() >= policy.fast_feedback_probability:
-        return None
+    snapshot = probabilities or static_probability_snapshot(
+        policy.fast_feedback_probabilities
+    )
+    groups = {target_class: [] for target_class in _HARD_PRIORITY}
+    for candidate in admitted:
+        url_id = candidate.url_id
+        if (
+            not candidate.accepted
+            or not isinstance(url_id, int)
+            or isinstance(url_id, bool)
+            or url_id <= 0
+            or not candidate.score.feature_vector
+            or candidate.source_selector != "a[href]"
+            or candidate.fast_feedback_class not in groups
+        ):
+            continue
+        groups[candidate.fast_feedback_class].append(candidate)
+    counts = tuple((target_class, len(groups[target_class])) for target_class in _HARD_PRIORITY)
+    priority_class = next(
+        (target_class for target_class in _HARD_PRIORITY if groups[target_class]),
+        None,
+    )
+    if priority_class is None:
+        return FastFeedbackDecision(None, "no_eligible", None, counts, None, snapshot.generation)
+
+    probability = snapshot.probability_for(priority_class)
+    if rng.random() >= probability:
+        return FastFeedbackDecision(
+            None,
+            "probability_rejected",
+            priority_class,
+            counts,
+            probability,
+            snapshot.generation,
+        )
+
     selected: UrlCandidate | None = None
     total = 0.0
-    for candidate in admitted:
-        if candidate.url_id is None or not candidate.score.feature_vector:
-            continue
-        # Only extracted resource nodes are assets.  An ordinary anchor is a
-        # topic candidate even when its target happens to end in ``.js`` or
-        # another suffix; inspecting that URL here would leak fetch identity
-        # back into the learning sample selection.
-        if candidate.source_selector != "a[href]":
-            continue
+    for candidate in groups[priority_class]:
         weight = fast_feedback_weight(candidate, policy=policy)
         total += weight
         if rng.random() < weight / total:
             selected = candidate
-    return selected
+    return FastFeedbackDecision(
+        selected,
+        "selected",
+        priority_class,
+        counts,
+        probability,
+        snapshot.generation,
+    )
 
 
 class FastFeedbackLane:

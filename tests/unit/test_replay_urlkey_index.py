@@ -9,14 +9,38 @@ from sqlalchemy import create_engine
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.orm import sessionmaker
 
-from webarchiver.db.models import ReplayUrlkeyCaptureIndex
+from webarchiver.db.models import GetCapture, PostCapture, ReplayUrlkeyCaptureIndex
+from webarchiver.db.session import Base
 from webarchiver.replay.urlkey_index import (
+    ReplayUrlkeyIndexPersistenceError,
     build_replay_urlkey_index_values,
     replay_urlkey_index_coverage_profile,
     replay_urlkey_index_nearest_entry,
     replay_urlkey_index_timemap_entries,
     upsert_replay_urlkey_capture_index,
 )
+
+
+def _add_capture_rows(
+    db,
+    *identities: tuple[str, int],
+    deleted: frozenset[tuple[str, int]] = frozenset(),
+) -> None:
+    captured_at = datetime(2026, 5, 11, 8, 0, tzinfo=UTC)
+    for capture_kind, capture_id in identities:
+        values = {
+            "id": capture_id,
+            "url_id": capture_id,
+            "script_id": 1,
+            "final_url": f"https://example.com/{capture_kind}/{capture_id}",
+            "started_at": captured_at,
+            "finished_at": captured_at,
+            "is_deleted": (capture_kind, capture_id) in deleted,
+        }
+        if capture_kind == "get":
+            db.add(GetCapture(**values))
+        else:
+            db.add(PostCapture(request_body_id=capture_id, **values))
 
 
 def test_build_replay_urlkey_index_values_uses_compact_cdxj_identity_without_raw_url() -> None:
@@ -53,11 +77,19 @@ def test_build_replay_urlkey_index_values_uses_compact_cdxj_identity_without_raw
 
 def test_replay_urlkey_index_timemap_entries_query_by_canonical_urlkey() -> None:
     engine = create_engine("sqlite+pysqlite:///:memory:", future=True)
-    ReplayUrlkeyCaptureIndex.__table__.create(engine)
+    Base.metadata.create_all(engine)
     factory = sessionmaker(bind=engine, future=True)
     urlkey = "com,example,www)/path/page?a=1&b=2"
     urlkey_hash_prefix = hashlib.sha256(urlkey.encode("utf-8")).hexdigest()[:16]
     with factory() as db:
+        _add_capture_rows(
+            db,
+            ("get", 7),
+            ("post", 8),
+            ("get", 9),
+            ("post", 10),
+            deleted=frozenset({("get", 9), ("post", 10)}),
+        )
         db.add_all(
             [
                 ReplayUrlkeyCaptureIndex(
@@ -81,6 +113,22 @@ def test_replay_urlkey_index_timemap_entries_query_by_canonical_urlkey() -> None
                     http_status=200,
                     mime="text/html",
                     digest="a" * 64,
+                ),
+                ReplayUrlkeyCaptureIndex(
+                    urlkey_hash_prefix=urlkey_hash_prefix,
+                    urlkey=urlkey,
+                    timestamp="20260511093000",
+                    capture_datetime=datetime(2026, 5, 11, 9, 30, tzinfo=UTC),
+                    capture_kind="get",
+                    capture_id=9,
+                ),
+                ReplayUrlkeyCaptureIndex(
+                    urlkey_hash_prefix=urlkey_hash_prefix,
+                    urlkey=urlkey,
+                    timestamp="20260511094500",
+                    capture_datetime=datetime(2026, 5, 11, 9, 45, tzinfo=UTC),
+                    capture_kind="post",
+                    capture_id=10,
                 ),
             ]
         )
@@ -111,11 +159,12 @@ def test_replay_urlkey_index_timemap_entries_query_by_canonical_urlkey() -> None
 
 def test_replay_urlkey_index_timemap_entries_apply_keyset_cursor() -> None:
     engine = create_engine("sqlite+pysqlite:///:memory:", future=True)
-    ReplayUrlkeyCaptureIndex.__table__.create(engine)
+    Base.metadata.create_all(engine)
     factory = sessionmaker(bind=engine, future=True)
     urlkey = "com,example)/page"
     urlkey_hash_prefix = hashlib.sha256(urlkey.encode("utf-8")).hexdigest()[:16]
     with factory() as db:
+        _add_capture_rows(db, ("get", 7), ("get", 9), ("post", 8), ("get", 10))
         db.add_all(
             [
                 ReplayUrlkeyCaptureIndex(
@@ -170,11 +219,19 @@ def test_replay_urlkey_index_timemap_entries_apply_keyset_cursor() -> None:
 
 def test_replay_urlkey_index_nearest_entry_selects_closest_timestamp_without_raw_url() -> None:
     engine = create_engine("sqlite+pysqlite:///:memory:", future=True)
-    ReplayUrlkeyCaptureIndex.__table__.create(engine)
+    Base.metadata.create_all(engine)
     factory = sessionmaker(bind=engine, future=True)
     urlkey = "com,example,www)/path/page?a=1&b=2"
     urlkey_hash_prefix = hashlib.sha256(urlkey.encode("utf-8")).hexdigest()[:16]
     with factory() as db:
+        _add_capture_rows(
+            db,
+            ("get", 7),
+            ("post", 8),
+            ("get", 9),
+            ("post", 10),
+            deleted=frozenset({("get", 9), ("post", 10)}),
+        )
         db.add_all(
             [
                 ReplayUrlkeyCaptureIndex(
@@ -198,6 +255,22 @@ def test_replay_urlkey_index_nearest_entry_selects_closest_timestamp_without_raw
                     http_status=201,
                     mime="application/json",
                     digest="b" * 64,
+                ),
+                ReplayUrlkeyCaptureIndex(
+                    urlkey_hash_prefix=urlkey_hash_prefix,
+                    urlkey=urlkey,
+                    timestamp="20260511102000",
+                    capture_datetime=datetime(2026, 5, 11, 10, 20, tzinfo=UTC),
+                    capture_kind="get",
+                    capture_id=9,
+                ),
+                ReplayUrlkeyCaptureIndex(
+                    urlkey_hash_prefix=urlkey_hash_prefix,
+                    urlkey=urlkey,
+                    timestamp="20260511101900",
+                    capture_datetime=datetime(2026, 5, 11, 10, 19, tzinfo=UTC),
+                    capture_kind="post",
+                    capture_id=10,
                 ),
             ]
         )
@@ -238,11 +311,12 @@ def test_replay_urlkey_index_nearest_entry_selects_closest_timestamp_without_raw
 
 def test_replay_urlkey_index_nearest_entry_prefers_older_capture_on_tie() -> None:
     engine = create_engine("sqlite+pysqlite:///:memory:", future=True)
-    ReplayUrlkeyCaptureIndex.__table__.create(engine)
+    Base.metadata.create_all(engine)
     factory = sessionmaker(bind=engine, future=True)
     urlkey = "com,example)/page"
     urlkey_hash_prefix = hashlib.sha256(urlkey.encode("utf-8")).hexdigest()[:16]
     with factory() as db:
+        _add_capture_rows(db, ("get", 7), ("get", 8))
         db.add_all(
             [
                 ReplayUrlkeyCaptureIndex(
@@ -279,11 +353,12 @@ def test_replay_urlkey_index_nearest_entry_prefers_older_capture_on_tie() -> Non
 
 def test_replay_urlkey_index_nearest_entry_without_datetime_returns_latest() -> None:
     engine = create_engine("sqlite+pysqlite:///:memory:", future=True)
-    ReplayUrlkeyCaptureIndex.__table__.create(engine)
+    Base.metadata.create_all(engine)
     factory = sessionmaker(bind=engine, future=True)
     urlkey = "com,example)/page"
     urlkey_hash_prefix = hashlib.sha256(urlkey.encode("utf-8")).hexdigest()[:16]
     with factory() as db:
+        _add_capture_rows(db, ("get", 7), ("get", 8))
         db.add_all(
             [
                 ReplayUrlkeyCaptureIndex(
@@ -317,13 +392,21 @@ def test_replay_urlkey_index_nearest_entry_without_datetime_returns_latest() -> 
 
 def test_replay_urlkey_index_coverage_profile_samples_recent_captures_without_raw_urls() -> None:
     engine = create_engine("sqlite+pysqlite:///:memory:", future=True)
-    ReplayUrlkeyCaptureIndex.__table__.create(engine)
+    Base.metadata.create_all(engine)
     factory = sessionmaker(bind=engine, future=True)
     indexed_urlkey = "com,example)/indexed"
     stale_urlkey = "com,example)/stale"
     indexed_hash = hashlib.sha256(indexed_urlkey.encode("utf-8")).hexdigest()[:16]
     stale_hash = hashlib.sha256(stale_urlkey.encode("utf-8")).hexdigest()[:16]
     with factory() as db:
+        _add_capture_rows(
+            db,
+            ("get", 1),
+            ("post", 2),
+            ("get", 4),
+            ("post", 5),
+            deleted=frozenset({("get", 4), ("post", 5)}),
+        )
         db.add_all(
             [
                 ReplayUrlkeyCaptureIndex(
@@ -349,6 +432,22 @@ def test_replay_urlkey_index_coverage_profile_samples_recent_captures_without_ra
                     http_status=200,
                     mime="text/html",
                     digest="b" * 64,
+                ),
+                ReplayUrlkeyCaptureIndex(
+                    urlkey_hash_prefix=indexed_hash,
+                    urlkey=indexed_urlkey,
+                    timestamp="20260511120000",
+                    capture_datetime=datetime(2026, 5, 11, 12, 0, tzinfo=UTC),
+                    capture_kind="get",
+                    capture_id=4,
+                ),
+                ReplayUrlkeyCaptureIndex(
+                    urlkey_hash_prefix=stale_hash,
+                    urlkey=stale_urlkey,
+                    timestamp="20260511130000",
+                    capture_datetime=datetime(2026, 5, 11, 13, 0, tzinfo=UTC),
+                    capture_kind="post",
+                    capture_id=5,
                 ),
             ]
         )
@@ -465,64 +564,69 @@ def test_replay_urlkey_index_coverage_profile_samples_recent_captures_without_ra
     assert "PHPSESSID=secret" not in dumped
 
 
-def test_upsert_replay_urlkey_capture_index_reraises_after_nested_rollback() -> None:
+@pytest.mark.parametrize(
+    "failure",
+    [
+        SQLAlchemyError("missing replay index table"),
+        ValueError("invalid capture URL"),
+    ],
+)
+def test_upsert_replay_urlkey_capture_index_propagates_every_failure(
+    failure: Exception,
+) -> None:
     db = MagicMock()
-    nested = MagicMock()
-    db.begin_nested.return_value = nested
 
     with patch(
         "webarchiver.replay.urlkey_index._upsert_replay_urlkey_capture_index",
-        side_effect=SQLAlchemyError("missing replay index table"),
+        side_effect=failure,
     ):
-        with pytest.raises(SQLAlchemyError, match="missing replay index table"):
+        with pytest.raises(type(failure), match=str(failure)):
             upsert_replay_urlkey_capture_index(
                 db,
                 capture_kind="get",
                 capture_id=7,
-                commit=False,
             )
 
-    db.begin_nested.assert_called_once_with()
-    nested.rollback.assert_called_once_with()
-    nested.commit.assert_not_called()
+    db.begin_nested.assert_not_called()
     db.commit.assert_not_called()
     db.rollback.assert_not_called()
 
 
-def test_upsert_replay_urlkey_capture_index_can_reraise_after_outer_commit_failure() -> None:
+def test_strict_upsert_rejects_missing_index_row_before_commit() -> None:
     db = MagicMock()
-    nested = MagicMock()
-    db.begin_nested.return_value = nested
-    db.commit.side_effect = SQLAlchemyError("commit failed")
 
     with patch(
         "webarchiver.replay.urlkey_index._upsert_replay_urlkey_capture_index",
-        return_value=SimpleNamespace(id=7),
+        return_value=None,
     ):
-        with pytest.raises(SQLAlchemyError, match="commit failed"):
+        with pytest.raises(
+            ReplayUrlkeyIndexPersistenceError,
+            match="replay index row was not created",
+        ):
             upsert_replay_urlkey_capture_index(
                 db,
                 capture_kind="get",
                 capture_id=7,
-                raise_on_error=True,
             )
 
-    nested.commit.assert_called_once_with()
-    db.commit.assert_called_once_with()
-    db.rollback.assert_called_once_with()
+    db.begin_nested.assert_not_called()
+    db.commit.assert_not_called()
 
 
-def test_legacy_post_commit_index_keeps_best_effort_error_behavior() -> None:
+def test_upsert_replay_urlkey_capture_index_only_flushes_caller_transaction() -> None:
     db = MagicMock()
-    nested = MagicMock()
-    db.begin_nested.return_value = nested
-    db.commit.side_effect = SQLAlchemyError("commit failed")
+    row = SimpleNamespace(id=7)
 
     with patch(
         "webarchiver.replay.urlkey_index._upsert_replay_urlkey_capture_index",
-        return_value=SimpleNamespace(id=7),
+        return_value=row,
     ):
-        assert upsert_replay_urlkey_capture_index(db, capture_kind="get", capture_id=7) is None
+        assert upsert_replay_urlkey_capture_index(
+            db,
+            capture_kind="get",
+            capture_id=7,
+        ) is row
 
-    nested.commit.assert_called_once_with()
-    db.rollback.assert_called_once_with()
+    db.begin_nested.assert_not_called()
+    db.commit.assert_not_called()
+    db.rollback.assert_not_called()

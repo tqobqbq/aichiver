@@ -2,14 +2,15 @@
 
 > **2026-07-11 取代注**:本方案中的 urls 单表 + `state` 状态机 DDL、CAS claim 租约与 `RuntimeFrontierQueue` 投影队列已被 2026-07-10 GET/POST 分离 + 轮转扫描方案取代(`docs/2026-07-10-get-post-split-and-sweep-frontier-design.md`):`get_urls`/`post_urls` 两表、无 state/claim、sweep 完成水位 + 轮次屏障、单进程线程池。概率准入、fast lane、WAFT 模型文件等其余定稿内容仍有效。
 
-> **2026-07-20 相关性取代注**：概率准入、fast-feedback 和单文件 FTRL
+> **2026-07-24 fast-feedback 取代注**：概率准入、fast lane 和单文件 FTRL
 > 训练闭环仍有效，但本文中的 URL/path/query/suffix、host/apex、same-domain、
 > `title`/`aria-label` 相关评分或采样设想均已废止。普通 `a[href]` 只按
 > 可见文本、可见上下文与有限 DOM 布局评分；嵌入资源按来源 selector/响应
-> content type 分流，不以目标 URL 后缀改变主题相关性。现行细节见
+> content type 分流，不以目标 URL 后缀改变主题相关性。旧的单一 fast-feedback
+> 概率也已由三类 generation 快照取代；现行细节见
 > `docs/candidate-discovery-learning1.md`。
 
-最后更新:2026-07-06(施工落地后的 as-built 修正)
+最后更新:2026-07-24
 
 v1(2026-06-27)经代码逐条核查后修订为本 v2。v2 的每条"现状"描述均以 `文件:行号` 为准;所有开放决策已于 2026-07-02/03 拍板,本文即施工依据。
 
@@ -32,8 +33,8 @@ v1(2026-06-27)经代码逐条核查后修订为本 v2。v2 的每条"现状"描�
 
 1. **不要 URL-only 模型。**(现状本就没有;保留为防回归不变量。)
 2. **概率准入。** hard gate 拒绝的 URL 永不入表;score < L 不入表;L ≤ score < T 按线性概率入表(每页限额);score ≥ T 全部入表。不再有 topK 策略截断。
-3. **fast-feedback 是唯一训练通道。** 从本批入表的 HTML 中按分数加权抽最多 1 个；`FastFeedbackLane.push(..., prepare=...)` 在发布锁内先预登记 feature/prediction snapshot，再发布 lane id。抓取完成且相同 attempt token 仍命中 pending 才训练。
-4. **训练只认 HTML。** 响应 content-type 非 HTML 一律不训练;reward 来自页面主题分(打分器需新建)。
+3. **fast-feedback 是唯一训练通道。** 本批插入前按持久 URL 历史把可训练链接分为 `EXISTING_UNFETCHED > NEW > EXISTING_FETCHED` 三个硬优先级；只对最高非空类做一次概率门，失败不降级，同类内加权抽样，每页最多发布 1 个。`FastFeedbackLane.push(..., prepare=...)` 在发布锁内先预登记 feature/prediction snapshot，再发布 lane id。
+4. **训练只认即时抓取的 HTML 结果。** 抓取完成且相同 attempt token 仍命中 pending，才用该目标本次 `page_topic_score`、质量与 hub credit 形成 reward。历史 capture reward 不回放，旧/新预测不平均成伪标签；失败、非 HTML 与 pending miss 一律不训练。
 5. **静态资产要抓,走 frontier。** admission 时按后缀预判打分(父页分 − 惩罚)走同一概率准入;抓到后按响应 content-type 只存 bytes,不解析、不抽链、不训练。
 6. **robots 逻辑全删。** (实施修正:`scheduler/rate_limits.py` 一并删除——它在运行路径上零调用方,是虚构的礼貌层;域级节流待真实需求出现再建。)
 7. **运行时队列 volatile。** fast lane 与优先级堆只在进程内,可从 `urls` 重建。
@@ -50,10 +51,13 @@ HTML page captured
   -> 规则分 + FTRL 分,夹 0-100
   -> 概率准入:>=T 必入;[L,T) p=(score-L)/(T-L),受每页概率名额限制;<L 丢弃
   -> 入 urls 表(四元组身份不变)
-  -> 从本批入表 HTML 中按分数加权抽 <=1 个 fast-feedback
+  -> 使用本批 INSERT 前持久快照标记 EXISTING_UNFETCHED / NEW / EXISTING_FETCHED
+  -> 过滤可训练 a[href],选择最高非空类
+  -> 读取一份三类概率的 generation 快照,只做一次概率门;失败不降级
+  -> 在该类内按分数加权抽 <=1 个 fast-feedback
   -> lane 容量/重复检查 -> 锁内预登记 pending snapshot -> 发布 fast id
   -> fast lane 优先弹出,很快抓取
-  -> 响应是 HTML 且 pending attempt token 命中 -> 页面主题分 -> reward -> FTRL 原地更新
+  -> 本次目标响应是 HTML 且 pending attempt token 命中 -> 页面主题分 -> reward -> FTRL 原地更新
   -> 其余情况一律不训练,丢弃 pending
 ```
 
@@ -108,8 +112,6 @@ urls(现有四元组表原地加列,身份/去重/ingest_discovered_url 全不�
   score INTEGER NOT NULL DEFAULT 0     -- 0-100 优先级分
   topic_score INTEGER NOT NULL DEFAULT 0
   uncertainty INTEGER NOT NULL DEFAULT 100
-  content_signature VARCHAR(64)        -- 逻辑上迁自 topic_frontier_states.last_content_signature
-
 captures / artifacts:现状不变(资产 bytes 走 content-addressed artifact)。
 
 单个模型权重文件(§3.4),不在数据库里。
@@ -119,8 +121,8 @@ captures / artifacts:现状不变(资产 bytes 走 content-addressed artifact)�
 
 ### 3.2 urls 迁移(基于现表加列,不重建)
 
-1. `ALTER TABLE urls ADD` 上述 5 列。
-2. 回填:JOIN `topic_frontier_states`(crawl_status→state 映射:queued/retry→0,revisit→1,其余按语义;priority_score/topic_score/uncertainty 夹 0-100;last_content_signature 平移)。
+1. `ALTER TABLE urls ADD` 上述 4 列。
+2. 回填:JOIN `topic_frontier_states`(crawl_status→state 映射:queued/retry→0,revisit→1,其余按语义;priority_score/topic_score/uncertainty 夹 0-100)。
 3. 改写全部读写点(§7 清单)。
 4. `DROP TABLE topic_frontier_states, frontier_attempts`。
 5. 索引:`CREATE INDEX ix_urls_frontier ON urls (state, score DESC) WHERE state = 0;`
@@ -185,7 +187,7 @@ def admit_probability(score: int, *, threshold: int, floor: int) -> float:
 - 默认 `admit_threshold=60`,`admit_floor=20`。
 - **≥T:全部入表**(不占概率名额;仅受 `page_admit_safety_limit`(默认 300)这一纯粹的病态页保护)。
 - **[L,T):按 p 抽,且每页最多 `probabilistic_admit_per_page`(默认 2)个**——低分行是永久落盘的,必须限量。(实施注记:该段按随机顺序抽签消耗名额——若按分数顺序,名额会集中在 T 下沿,低分尾部被重新截断,§5.3 反对 min_score 的同一理由在这里同样成立。)
-- **低分探索由此天然存在**:概率入表的低分 URL 与高分 URL 同池参加 fast-feedback 加权抽样(§5.3 权重下限 1.0),模型能收到"圈外"反馈——这替代了 v1 删掉的 probe/Thompson/rejected-pool 全部探索机制,且不需要任何额外部件。
+- **低分探索由此天然存在**:概率入表的低分 URL 仍可进入自己的 fast-feedback 历史类；最高非空类通过该类概率门后，同类内以权重下限 1.0 加权抽样(§5.3)，因此低分样本不会再被 min-score 截断。硬优先级会改变不同历史类之间的采样占比，三类概率必须单独观测和热调，而不能再描述为一个无差别混合池。
 - **冷启动可行**:无 profile 时分数集中在 15-45,概率通道保证每页仍有少量入表,闭环能启动(v1 的硬阈值 60 会导致第一天零 admission、训练死锁)。
 - hard gate 拒绝的 URL **不参与概率**,绝对不入表。
 
@@ -227,13 +229,13 @@ tracking/session 参数:照旧 normalize + canonical 去重
 pop 命中才训练 / miss 不训练且无回退 / 失败与 parked discard / TTL 与容量淘汰。
 (`frontier_run_state.py:102-109`、`:82`、`:138`;`pending.py:54-75`)
 
-### 5.2 五个真实改造点
+### 5.2 现行实现要点
 
-1. **抽样池**:本批**已入表**的 HTML(后缀现算排除资产),替代 probe 的 accepted+soft+hard 三段池;删除 `choose_probe`、`StructuralThompsonSampler`、`risk_aware_epsilon` 及其配置。
-2. **顺序**:入表拿到 url_id → `push_front` 成功 → 才 `PENDING_TRAINING_FEATURES.put`(现在是 ingest 时无条件 put)。
-3. **fast lane 消费**(§3.3)。
-4. **训练门**:响应 content-type 非 HTML → 不训练(替代 v1 的 kind 门)。(实施修正:run payload 现随 `page_topic_score` 一并携带 `content_type`,`train_if_pending` 复查且为**硬门**——content_type 缺失或非 HTML 一律不训,自定义脚本伪造 page_topic_score 也训不了;代价=无 content-type 头的 HTML 捕获不训练,知情取舍。)
-5. **reward 切换**(§5.4)。
+1. **持久历史快照**：`UrlOperationPool.flush_with_history` 对 canonical URL 身份执行批量 `INSERT ... ON CONFLICT DO NOTHING RETURNING`；只有被本次语句实际插入的 identity 是 `NEW`，冲突 identity 按返回行的既有 `last_success_at` 分为另外两类。因此两个 worker 并发提交同一 URL 时，冲突方不会也被误标为 `NEW`。
+2. **三类硬优先抽样池**：只保留本批已入表、accepted、具有正数持久 id 和非空 feature vector 的普通 `a[href]`；严格按 `EXISTING_UNFETCHED > NEW > EXISTING_FETCHED` 选择最高非空类。
+3. **单次概率门**：一个页面只读取一次不可变 generation 快照，并且只对最高非空类抽一次；失败即结束，不访问低优先级类。同类内才使用带 1.0 下限的加权蓄水池。
+4. **原子发布**：`FastFeedbackLane.push(..., prepare=...)` 持锁运行 `PENDING_TRAINING_FEATURES.put`，拿到 attempt token 后才发布 ticket；lane 满、重复或 pending 冲突不会留下新 snapshot。每页最多一个 ticket。
+5. **唯一训练门**：本次目标抓取必须返回 HTML、携带整数 `page_topic_score`，并且相同 attempt token 仍命中 pending；否则丢弃，不产生负例。reward 只来自这次立即抓取，不回放历史 reward，也不使用预测伪标签(§5.4)。
 
 改名与紧凑化顺带做:`PendingProbeFeature→PendingTrainingFeature`、`PendingProbeFeatureCache→PendingTrainingFeatureCache`、`PENDING_PROBES→PENDING_TRAINING_FEATURES`;`x` 从 `dict` 改 `tuple(sorted(int(fid) for fid in x))`(特征值恒 1.0)。
 
@@ -243,43 +245,56 @@ pop 命中才训练 / miss 不训练且无回退 / 失败与 parked discard / TT
 def choose_fast_feedback(
     admitted: Iterable[UrlCandidate],
     *,
-    probability: float,
+    probabilities: FastFeedbackProbabilitySnapshot,
     rng: random.Random,
-) -> UrlCandidate | None:
-    if rng.random() >= probability:        # 默认 0.9
-        return None
+) -> FastFeedbackDecision:
+    eligible = [c for c in admitted if trainable(c)]
+    groups = partition_by_fast_feedback_class(eligible)
+    target_class = first_non_empty(
+        groups,
+        order=(EXISTING_UNFETCHED, NEW, EXISTING_FETCHED),
+    )
+    if target_class is None:
+        return decision("no_eligible")
+    probability = probabilities.probability_for(target_class)
+    if rng.random() >= probability:        # 只抽这一次；不降级
+        return decision("probability_rejected", target_class)
     selected, total = None, 0.0
-    for c in admitted:
-        if c.decision != "accepted":
-            continue
-        if is_asset_suffix(c.url):         # 现算,不落盘
-            continue
-        if c.url_id is None:
-            continue
+    for c in groups[target_class]:
         weight = max(1.0, float(c.score.priority_score))   # 下限 1:低分样本可被抽中
         total += weight
         if rng.random() < weight / total:  # k=1 加权蓄水池(Chao)
             selected = c
-    return selected
+    return decision("selected", target_class, selected)
 ```
 
-**注意:没有 min_score 过滤。** 加了它,概率准入带来的低分样本就永远不被训练,截断偏差(censored training)会原样回来。
+**注意：历史类只控制采样，不进入规则分、FTRL feature 或 reward。** selector 没有
+`min_score`；加上它会让概率准入带来的低分样本永远得不到训练，原样恢复截断偏差。
+不可训练候选在分组前过滤，所以高类中的资源节点、临时 id 或空向量不会遮蔽低类；
+但最高可训练类的概率失败绝不降级。
 
-### 5.4 reward(前置任务:新建页面级主题打分器)
+### 5.4 reward：只使用立即抓取的目标结果
 
-新建 `scoring/topic_page_scorer.py`:复用现有 `extract/readable_text.py` 抽正文,对 topic profile 词表计命中,输出 0-100。MVP 规则式即可,不引模型。
+`scoring/topic_page_scorer.py` 对本次抓回的目标 HTML/readable text 输出 0–100；
+`shaped_training_reward` 再组合页面质量和可见子链接 hub credit：
 
 ```python
 page_score = score_topic_page(html, profile)     # 0-100
-reward = 1.0 if page_score >= 70 else 0.4 if page_score >= 40 else 0.0
+topic_reward = 1.0 if page_score >= 70 else 0.4 if page_score >= 40 else 0.0
+reward = max(topic_reward * quality_factor, hub_credit)
 # fetch 失败:不训练(pending 已在 record_failure 中 discard)
 ```
 
-替换现有 `candidate_learning_reward`(capture 状态 + 存量代理,`frontier_feedback.py:11-26`)。
+该 reward 只配对发布 ticket 后立即执行的目标抓取及其 prediction-time snapshot。
+持久库中的旧 capture reward 不会被重放到新链接上下文，旧预测与当前预测也不会被
+加权平均成训练标签。三类历史状态和三类概率只决定采样，不调用 FTRL update，也不增加
+calibration evidence。
 
 ### 5.5 pending 参数收紧
 
-`max_pending_training_features=1024`、`pending_training_ttl_seconds=300`、`pending_training_per_domain=16`(现为 10000/3600/100)。fast lane 使消费延迟从"无界"变"秒级",300s 足够。
+`max_pending_training_features=1024`、`pending_training_ttl_seconds=300`。pending 只按全局
+容量和 TTL 管理，不按域保存配额；fast lane 使正常消费延迟保持短暂，进程重启时允许
+连同 ticket 一起丢失。
 
 ---
 
@@ -295,12 +310,22 @@ admit_floor: 20
 probabilistic_admit_per_page: 2
 asset_cost_penalty: 10
 page_admit_safety_limit: 300        # 纯病态页保护,非策略
-fast_feedback_probability: 0.9
+fast_feedback_probabilities:
+  existing_unfetched: 0.9
+  new: 0.9
+  existing_fetched: 0.9
 max_pending_training_features: 1024
 pending_training_ttl_seconds: 300
-pending_training_per_domain: 16
 # model_save_every_updates:实施修正——落地为 settings 项 frontier_model_save_every_updates(默认 200),不在本 JSON 中
 ```
+
+静态 JSON 提供启动值；运行时通过 `GET/PATCH /api/frontier/fast-feedback-policy`
+读取或部分更新三类概率。controller 在锁内先校验、合并并构造完整不可变 snapshot，
+再一次替换引用并递增 `generation`。每个页面只读取一次 snapshot，因此并发 reader
+只能看到完整旧代或完整新代；非法 partial update 保持原代不变。该 controller 明确是
+单进程易失控制面，响应携带 `scope=single_process_memory` 与 `persistent=false`；它不宣称
+跨 API/crawler 进程广播或重启持久化。多进程部署必须逐个更新实际执行 selector 的进程，
+或修改静态 JSON 后统一重启。
 
 删除:
 
@@ -322,11 +347,13 @@ max_pending_probe_features / max_pending_per_domain / pending_ttl_seconds  # 改
 ### 6.3 `candidate_discovery/`
 
 - `hard_filters.py`:资产后缀不再 reject(改由打分处理);nofollow 降级为惩罚;search 改强惩罚;新增本地安全 gate(§4.3)。
-- `exploration.py`:`choose_probe`/`THOMPSON`/`risk_aware_epsilon` → `choose_fast_feedback`(§5.3)。
+- `fast_feedback.py`：三类 hard-priority selector、单次概率门和同类 weighted reservoir(§5.3)。
+- `fast_feedback_policy.py`：三类概率的 immutable generation snapshot、原子热更新 controller。
 - `pending.py`:改名 + tuple 紧凑化。
-- `pipeline.py`:`_accepted_candidates` topK → 概率准入(§4.2);ingest 后 `push_front` 成功才 put;资产候选按父页分打分;`_ensure_topic_frontier_state` 改为直接更新 urls 新列。
+- `pipeline.py`:`_accepted_candidates` topK → 概率准入(§4.2)；每页读取一个概率 generation，并用 `push(..., prepare=...)` 原子发布 pending/ticket。
+- `script_runtime/url_pool.py`、`context.py`：用 conflict-safe `INSERT ... RETURNING` 判定本批实际新行，flush 后把真实 id 与 `FastFeedbackClass` 回填候选。
 - `frontier_gate.py`:只留 apex banned/paused gate(robots 部分删除)。
-- `types.py`:不加 kind/trainable/expand_links(v1 的 §7.2 作废);只需 `url_id: int | None`。
+- `types.py`:不加 kind/trainable/expand_links(v1 的 §7.2 作废)；`FastFeedbackClass` 只表示 INSERT 前持久历史，不进入模型特征。
 
 ### 6.4 `application/` 与 `ai/`
 
@@ -384,18 +411,19 @@ max_pending_probe_features / max_pending_per_domain / pending_ttl_seconds  # 改
 1. **概率准入**:≥T 全入;<L 不入;[L,T) 注入 rng 验证概率与每页名额上限;hard gate 不参与概率;safety limit 只在病态页触发。
 2. **分数夹紧**:scorer 与 priority 均 0-100。
 3. **资产**:后缀候选按父页分−惩罚入表;抓到非 HTML 只存 artifact、不抽链、不训练;伪装资产返回 HTML 时走完整流水线(content-type 自愈)。
-4. **fast-feedback**:每页 ≤1;无 min_score 过滤(低分 admitted 可被抽中);`push_front` 失败不缓存;未抽中的不进 pending。
-5. **训练门**:pending miss/过期不训练;content-type 非 HTML 不训练;monkeypatch 断言无 URL-only 路径被调用。
-6. **fast lane**:pop 优先于堆;插队仍过 `is_executable`;崩溃后从 urls 重建、不训练。
-7. **模型文件**:save/load 往返一致;header 不匹配从零开始;每 N 次落盘;tmp+replace 原子性(写一半的 tmp 不污染主文件)。
-8. **urls 迁移**:5 列读写;全仓库无 TFS/attempts 引用;seed-topic --reset 新语义。
-9. **robots 删除**:frontier_gate 只看 banned/paused;全仓库 grep 无 robots 引用。
-10. **现状钉住**(防回归,今天已通过):相对 URL 先 urljoin;`https://#x`、`http:///a` 真 missing-host 拒绝;pending 命中才训练。
+4. **fast-feedback**:三类齐全时严格选择 `EXISTING_UNFETCHED`，缺少它时 `NEW` 胜 `EXISTING_FETCHED`；跨类权重不能越级。只对最高非空可训练类抽一次概率门，失败不降级；每页 ≤1，无 min_score。
+5. **generation 热更新**:partial update 原子校验；并发 reader 只能看到完整旧代或新代；一次页面决策的三类概率与诊断 generation 不混代。
+6. **训练门**:pending miss/过期不训练;content-type 非 HTML 不训练；历史 reward 和预测平均都不能调用 update，只有立即抓取目标的 HTML reward 可训练。
+7. **fast lane**:pop 优先于堆;插队仍过 `is_executable`;崩溃后从 urls 重建、不训练。
+8. **模型文件**:save/load 往返一致;header 不匹配从零开始;每 N 次落盘;tmp+replace 原子性(写一半的 tmp 不污染主文件)。
+9. **urls 迁移**:5 列读写;全仓库无 TFS/attempts 引用;seed-topic --reset 新语义。
+10. **robots 删除**:frontier_gate 只看 banned/paused;全仓库 grep 无 robots 引用。
+11. **现状钉住**(防回归,今天已通过):相对 URL 先 urljoin;`https://#x`、`http:///a` 真 missing-host 拒绝;pending 命中才训练。
 
 ## 10. 分阶段落地
 
 - **P1 文档收敛**(本文;删除坏的 `webarchiver-fast-feedback-doc-full.patch`)。✅ 已完成。
-- **P2 训练通道最小改造**:pending 改名与收紧、admitted-HTML 抽样、push_front→put 顺序、fast lane、content-type 训练门。
+- **P2 训练通道最小改造**:pending 改名与收紧、admitted-anchor 抽样、INSERT 前历史分类、原子 pending/ticket 发布、fast lane、content-type 训练门。
 - **P3 准入与过滤**:分数夹 0-100、概率准入、hard/soft gate 重划(含本地安全 gate)、资产打分入表 + 执行侧 content-type 旁路存储。
 - **P4 学习闭环**:`topic_page_scorer` 新建、reward 切换、FTRL 单文件持久化。
 - **P5 持久化大迁移**(单独 PR):urls 加列回填、TFS + frontier_attempts 删除、12 处消费方改写、robots + sitemaps 全删。
@@ -406,9 +434,12 @@ max_pending_probe_features / max_pending_per_domain / pending_ttl_seconds  # 改
 
 ```text
 hard gate URL 永不入 urls;score<L 不入;[L,T) 概率入且每页限额;>=T 全入。
-每页最多 1 个 fast-feedback HTML 训练样本;push_front 成功才缓存特征。
+可训练类硬优先级恒为 EXISTING_UNFETCHED > NEW > EXISTING_FETCHED。
+每页只对最高非空类读取同一 generation 并抽一次概率门;失败不降级。
+每页最多 1 个 fast-feedback HTML 训练样本;pending snapshot 与 lane ticket 原子发布。
 pending 不落盘、可丢失;miss/过期 => 不训练;无 URL-only 模型。
-训练只对响应 content-type 为 HTML 的抓取结果。
+训练只对该 ticket 立即抓取且 content-type 为 HTML 的目标结果。
+历史 reward 不重放;历史/当前预测不生成伪标签;三类状态和概率本身不训练。
 非 HTML 响应只存 artifact:不解析、不抽链、不打分、不训练。
 处理路径由响应 content-type 决定;库中没有 kind 列。
 urls 是唯一 frontier 持久化表;无 topic_frontier_states、无 frontier_attempts、
@@ -423,4 +454,4 @@ urls 是唯一 frontier 持久化表;无 topic_frontier_states、无 frontier_at
 
 一句话:
 
-> 主线二只训练"刚入表、被推到队首、抓回来确实是 HTML、且特征还在内存里"的链接;低分链接靠概率准入天然获得少量探索名额;除此之外的一切只做抓取、按 content-type 存储和状态更新。
+> 主线二只训练“按 `EXISTING_UNFETCHED > NEW > EXISTING_FETCHED` 选出的一个链接、立即抓回来确实是 HTML、且相同 attempt snapshot 仍在内存里”的目标；三类概率只决定该页是否采样，不制造标签；除此之外的一切只做抓取、按 content-type 存储和状态更新。

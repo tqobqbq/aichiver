@@ -57,6 +57,12 @@ def test_capture_storage_replay_search_local_smoke(tmp_path, monkeypatch) -> Non
     monkeypatch.setattr("webarchiver.capture.escalation.orchestrator.get_settings", lambda: settings)
     monkeypatch.setattr("webarchiver.api.app.get_settings", lambda: settings)
     monkeypatch.setattr("scripts.system.baseline_script_base.get_settings", lambda: settings)
+    # The fixture owns this loopback server. Bypass the transport SSRF gate
+    # only for the local smoke; production remains fail-closed.
+    monkeypatch.setattr(
+        "webarchiver.capture.network_policy.require_public_http_url",
+        lambda _url: None,
+    )
     get_settings.cache_clear()
     cached_url_filter_policy.cache_clear()
 

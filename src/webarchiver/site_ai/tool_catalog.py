@@ -1,18 +1,9 @@
 from __future__ import annotations
 
+import os
 
-SELECT_EVIDENCE_BOOTSTRAP_TOOL_NAME = "inspect_select_evidence"
-WRITE_EVIDENCE_BOOTSTRAP_TOOL_NAME = "inspect_write_evidence"
+
 BUILD_EVIDENCE_BOOTSTRAP_TOOL_NAME = "inspect_apex_evidence"
-WRITE_DIRECT_TOOL_NAMES = (
-    "induce_page_codec",
-    "read_generation_guide",
-    "profile_codec_holes",
-    "scan_codec_relations",
-    "canonicalize_codec",
-    "edit_codec_contract",
-    "validate_codec",
-)
 BUILD_DIRECT_TOOL_NAMES = (
     "list_fetch_routes",
     "fetch_live_url",
@@ -32,23 +23,28 @@ BUILD_DIRECT_TOOL_NAMES = (
     "edit_codec_contract",
     "validate_codec",
     "validate_draft",
+    "execute_live_check",
 )
-AUTHOR_DIRECT_TOOL_NAMES: tuple[str, ...] = ()
-WRITE_DIRECT_PATH_TOOL_NAMES = (
-    WRITE_EVIDENCE_BOOTSTRAP_TOOL_NAME,
-    *WRITE_DIRECT_TOOL_NAMES,
-)
-AUTHOR_DIRECT_PATH_TOOL_NAMES = AUTHOR_DIRECT_TOOL_NAMES
 BUILD_DIRECT_PATH_TOOL_NAMES = (
     BUILD_EVIDENCE_BOOTSTRAP_TOOL_NAME,
     *BUILD_DIRECT_TOOL_NAMES,
 )
 
 
-def autonomous_tool_prompt_hint() -> str:
-    """Return the compact, code-owned unified-exec tool map for autonomous builds."""
+def autonomous_tool_prompt_hint(provider: str | None = None) -> str:
+    """Return the compact, code-owned tool map for autonomous builds."""
 
     direct_names = ", ".join(BUILD_DIRECT_PATH_TOOL_NAMES)
+    resolved = (provider or os.environ.get("WEBARCHIVER_LLM_CLI_PROVIDER", "")).strip().lower()
+    if resolved == "claude":
+        return (
+            "Call the MCP tools directly as `mcp__webarchiver__<name>`. Direct names: "
+            + direct_names
+            + ". Edit draft files with your built-in file tools on relative paths. Read production code only with "
+            "the MCP reference tools. For a missing named capability, call `mcp__webarchiver__list_tools`, then "
+            "`mcp__webarchiver__describe_tool`/`mcp__webarchiver__call_tool`. The map covers normal work; use tools "
+            "in any evidence-driven order."
+        )
     return (
         "Invoke the registered Codex custom tool `exec` with JavaScript; only inside that real call use "
         "`tools.mcp__webarchiver__<name>({...})`. "
@@ -215,14 +211,22 @@ def site_ai_tool_definitions() -> list[dict[str, object]]:
         ),
         _tool(
             "list_knowledge",
-            "List compact metadata for knowledge topics without loading their contents. Approved topics are the "
-            "default cross-site guidance; candidate paths are private to the current apex. Explicitly choose "
-            "candidate or all only when reviewing this apex's proposals.",
+            "List compact metadata without loading topic contents. Approved topics are the frozen default; "
+            "use prefix to disclose only one relevant cross-site or site-type directory. Candidate/all can show only "
+            "topics created or changed in this session; prior-run candidates are never generation input.",
             {
                 "scope": {
                     "type": "string",
                     "enum": ["approved", "candidate", "all"],
                     "default": "approved",
+                },
+                "prefix": {
+                    "type": "string",
+                    "default": "",
+                    "description": (
+                        "Optional scope-relative topic path, such as principles/content or "
+                        "site-types/forums; candidate/ is accepted but unnecessary."
+                    ),
                 },
                 "limit": {
                     "type": "integer",
@@ -236,8 +240,9 @@ def site_ai_tool_definitions() -> list[dict[str, object]]:
         _tool(
             "read_knowledge",
             "Read one markdown topic from the global knowledge directory with pagination. "
-            "Start from the approved index and load only relevant topics; candidate paths resolve only within "
-            "the current apex.",
+            "Start from the small approved index, list one relevant topic directory, and read only a file that "
+            "resolves a concrete uncertainty. Candidate paths resolve only after this session creates or changes them; "
+            "prior-run proposals remain unavailable until reviewed and promoted into approved.",
             {
                 "path": {"type": "string", "default": "index.md"},
                 "offset": {"type": "integer", "minimum": 0, "default": 0},
@@ -251,27 +256,34 @@ def site_ai_tool_definitions() -> list[dict[str, object]]:
         ),
         _tool(
             "update_notes",
-            "Replace one current-apex candidate knowledge topic. Read the approved index first, keep reusable "
-            "lessons compact, separate site-specific facts, and include evidence provenance; human review may "
-            "later promote generic lessons to approved cross-site guidance.",
+            "Fully replace one explicitly categorized current-apex candidate topic. If this session already changed that topic, merge its "
+            "still-useful ideas before replacing it again; never recover a prior-run candidate. "
+            "Propose only deduplicated cross-site principles or reusable site-type principles (for example, forums "
+            "or search engines). Omit current-site URLs, IDs, selectors, brands, subject terms, timestamps, and "
+            "one-run failures; approved topics are frozen until human review promotes a candidate.",
             {
                 "path": {
                     "type": "string",
-                    "default": "candidate/general.md",
-                    "description": "Virtual markdown path inside this apex's private candidate namespace; approved topics are read-only.",
+                    "minLength": 1,
+                    "description": (
+                        "Required virtual markdown path inside this apex's private candidate namespace: use "
+                        "candidate/principles/<topic>.md or candidate/site-types/<type>/<topic>.md; approved topics are read-only."
+                    ),
                 },
                 "content": {
                     "type": "string",
-                    "description": "Full replacement markdown for this topic; no total storage cap.",
+                    "maxLength": 8000,
+                    "description": "Concise full replacement markdown for this topic; host byte, topic-count, and apex-total budgets apply.",
                 }
             },
-            required=["content"],
+            required=["path", "content"],
         ),
         _tool(
             "list_reference_files",
-            "Return the compact role/symbol entrypoint map at the root without enumerating the tree. Choose one "
-            "relevant entrypoint, then use a narrow non-empty prefix and pagination for file metadata; absolute paths "
-            "and parent traversal are never accepted or returned.",
+            "Return the complete compact role/symbol catalog for the small public-interface reference profile at the "
+            "root without enumerating files. Choose one relevant entrypoint, then use a narrow non-empty prefix and "
+            "pagination for metadata. Repository/implementation files, absolute paths, and parent traversal are "
+            "unavailable.",
             {
                 "prefix": {"type": "string", "default": ""},
                 "limit": {
@@ -285,8 +297,9 @@ def site_ai_tool_definitions() -> list[dict[str, object]]:
         ),
         _tool(
             "read_reference_file",
-            "Read one UTF-8 allowlisted reference file by relative path with character pagination. "
-            "Load code only when guides and tool schemas leave a concrete interface question unresolved.",
+            "Read one catalogued UTF-8 public-interface file by relative path with character pagination. Files "
+            "outside the reference profile are unavailable. Load a file only when guides and tool schemas leave "
+            "one concrete interface question unresolved.",
             {
                 "path": {"type": "string", "minLength": 1},
                 "offset": {"type": "integer", "minimum": 0, "default": 0},
@@ -304,7 +317,8 @@ def site_ai_tool_definitions() -> list[dict[str, object]]:
             "EXPLORE. List direct access, automatic proxy-pool selection, and anonymous endpoint route IDs. "
             "The result never includes proxy URLs, hosts, ports, labels, or credentials. Returned IDs are the valid "
             "route_id values for fetch_live_url; recommended_route_id is useful for a representative probe, and another "
-            "route can be selected after connect/timeout/TLS/blocking failure. direct bypasses environment proxy settings.",
+            "route can be selected after connect/timeout/TLS/blocking failure. The result includes safe exploration budget "
+            "used/limit/remaining values. direct bypasses environment proxy settings.",
             {},
         ),
         _tool(
@@ -313,9 +327,9 @@ def site_ai_tool_definitions() -> list[dict[str, object]]:
             "Cross-origin API and media URLs are allowed. route_id must be direct, pool:auto, or an opaque endpoint ID "
             "returned by list_fetch_routes. direct explicitly bypasses environment proxy "
             "settings; pool:auto selects a healthy configured endpoint. transport 'http' is the raw response (fast); "
-            "use 'browser' only when rendered DOM differs and matters; 'playwright' is an accepted alias whose result "
-            "is normalized to 'browser'. Representative success can support route reuse. "
-            "Fetches are not count-limited by default; avoid redundant requests and summarize useful evidence as you explore.",
+            "use 'browser' only when rendered DOM differs and matters. Representative success can support route reuse. "
+            "The result reports safe exploration budget used/limit/remaining values; honor a finite limit, avoid redundant "
+            "requests, and summarize useful evidence as you explore.",
             {
                 "url": {"type": "string", "minLength": 1},
                 "route_id": {
@@ -327,12 +341,9 @@ def site_ai_tool_definitions() -> list[dict[str, object]]:
                 },
                 "transport": {
                     "type": "string",
-                    "enum": ["http", "browser", "playwright"],
+                    "enum": ["http", "browser"],
                     "default": "http",
-                    "description": (
-                        "http returns the raw response; browser renders the DOM. "
-                        "playwright is an input alias for browser; output transport is canonicalized to browser."
-                    ),
+                    "description": "http returns the raw response; browser renders the DOM.",
                 },
             },
             required=["url"],
@@ -345,8 +356,8 @@ def site_ai_tool_definitions() -> list[dict[str, object]]:
             "for field values. Full output includes structural_decisions and the recursive region_digest. Pass "
             "output_path as the same-number N.codec.html "
             "relative to the active write draft to atomically write the complete codec in this call; existing files are "
-            "refused unless overwrite=true. Compact requires output_path. With output_path, compact and full omit "
-            "codec_html and return codec_path/hash/chars; an inline call defaults to full for compatibility. "
+            "refused unless overwrite=true. Autonomous MCP calls require capture_ids and output_path, and compact/full "
+            "both omit codec_html and return only codec_path/hash/chars plus bounded evidence. "
             "Value differences never create forms here; scope-safe full-sample exact equality becomes identity derives.",
             {
                 "capture_ids": {
@@ -374,6 +385,7 @@ def site_ai_tool_definitions() -> list[dict[str, object]]:
                     "default": "compact",
                 },
             },
+            required=["capture_ids", "output_path"],
         ),
         _tool(
             "assert_codec",
@@ -442,14 +454,25 @@ def site_ai_tool_definitions() -> list[dict[str, object]]:
                                 "enum": [
                                     "rename",
                                     "opaque",
+                                    "unopaque",
                                     "noextract",
                                     "volatile",
                                     "derive_identity",
+                                    "assert_scope",
                                 ],
                             },
                             "field": {"type": "string", "minLength": 1},
                             "new_field": {"type": "string", "minLength": 1},
                             "source_field": {"type": "string", "minLength": 1},
+                            "assert_depth": {
+                                "type": "string",
+                                "enum": ["deep", "structure", "self", "none"],
+                                "description": (
+                                    "assert_scope only: subtree assertion depth. Prefer deep/structure; "
+                                    "none masks the subtree entirely and broad none scopes fail the "
+                                    "overmask gate."
+                                ),
+                            },
                         },
                         "required": ["action", "field"],
                     },
@@ -626,6 +649,15 @@ def site_ai_tool_definitions() -> list[dict[str, object]]:
             {"artifacts": _finish_artifacts_schema()},
             required=["artifacts"],
         ),
+        _tool(
+            "execute_live_check",
+            "Execute one declared live check from the current draft against the real site and audit the "
+            "produced records: non-empty required/primary fields, trusted capture timestamp, record types, "
+            "and stored media bytes when expect_media=true. This is the same gate finish must pass; run it "
+            "per live check and fix issues before emitting finish. One real fetch per call — do not loop it.",
+            {"check": _live_check_schema()},
+            required=["check"],
+        ),
     ]
 
 
@@ -639,14 +671,14 @@ def _codec_source_properties() -> dict[str, object]:
     }
 
 
-def _finish_artifacts_schema() -> dict[str, object]:
+def _live_check_schema() -> dict[str, object]:
     string_list = {
         "type": "array",
         "items": {"type": "string", "minLength": 1},
         "minItems": 1,
         "uniqueItems": True,
     }
-    live_check = {
+    return {
         "type": "object",
         "additionalProperties": False,
         "properties": {
@@ -681,7 +713,11 @@ def _finish_artifacts_schema() -> dict[str, object]:
                 "uniqueItems": True,
                 "default": [],
             },
-            "reason": {"type": "string", "default": ""},
+            "reason": {
+                "type": "string",
+                "minLength": 1,
+                "description": "Concise evidence or coverage rationale for this check.",
+            },
         },
         "required": [
             "url",
@@ -691,7 +727,18 @@ def _finish_artifacts_schema() -> dict[str, object]:
             "source_capture_ids",
             "record_types",
             "required_fields",
+            "reason",
         ],
+    }
+
+
+def _finish_artifacts_schema() -> dict[str, object]:
+    live_check = _live_check_schema()
+    string_list = {
+        "type": "array",
+        "items": {"type": "string", "minLength": 1},
+        "minItems": 1,
+        "uniqueItems": True,
     }
     plan_declaration = {
         "anyOf": [
@@ -738,8 +785,30 @@ def _finish_artifacts_schema() -> dict[str, object]:
                 "items": live_check,
                 "minItems": 1,
             },
+            "knowledge": {
+                "type": "object",
+                "additionalProperties": False,
+                "description": (
+                    "Finish-time knowledge declaration: exactly one of updated_topics "
+                    "(candidate topics written via update_notes this session) or a "
+                    "concrete non-empty no_candidate_reason."
+                ),
+                "properties": {
+                    "updated_topics": {
+                        "type": "array",
+                        "items": {"type": "string", "minLength": 1},
+                        "minItems": 1,
+                        "uniqueItems": True,
+                    },
+                    "no_candidate_reason": {"type": "string", "minLength": 1},
+                },
+                "oneOf": [
+                    {"required": ["updated_topics"]},
+                    {"required": ["no_candidate_reason"]},
+                ],
+            },
         },
-        "required": ["scripts", "codecs", "router", "live_checks"],
+        "required": ["scripts", "codecs", "router", "live_checks", "knowledge"],
     }
 
 

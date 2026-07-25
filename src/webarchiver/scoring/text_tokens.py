@@ -17,11 +17,10 @@ def text_tokens(
     min_grapheme_n: int = 2,
     max_grapheme_n: int = 2,
 ) -> list[str]:
-    """Return the stable token stream used by readable-text signatures.
+    """Return the stable token stream used by readable-text density evidence.
 
-    Wider online feature ranges use :func:`grapheme_ngrams` directly.  Keeping
-    this default at bigrams preserves existing SimHash semantics while moving
-    the underlying unit from code points to UAX #29 grapheme clusters.
+    Wider online feature ranges use :func:`grapheme_ngrams` directly. This
+    compact default keeps block-density accounting stable across languages.
     """
 
     return lexical_tokens(

@@ -16,7 +16,14 @@ from webarchiver.capture.base import is_html_content_type
 
 
 _PLATFORM_RECORD_FIELDS = frozenset(
-    {"source_url", "crawl_time", "form", "artifact_refs", "_codec_quality"}
+    {
+        "source_url",
+        "source_capture_id",
+        "crawl_time",
+        "form",
+        "artifact_refs",
+        "_codec_quality",
+    }
 )
 _STRUCTURED_API_CONTENT_TYPES = frozenset(
     {

@@ -4,20 +4,39 @@ import inspect
 from pathlib import Path
 from typing import Any, Callable
 
+from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.orm import Session
 
 from webarchiver.db.bootstrap import ensure_default_route_script_registration
 from webarchiver.db.models import (
     ApexDomain,
+    ContentTypeCode,
     CrawlerScript,
     GetCapture,
     GetUrl,
     PostCapture,
+    RequestBody,
 )
 from webarchiver.scheduler.domain_identity import extract_apex_domain
-from webarchiver.script_runtime.binding import RecordedCapture, ScriptRuntime, bind_runtime
+from webarchiver.replay.urlkey_index import (
+    ReplayCaptureIdentityMismatchError,
+    ReplayUrlkeyIndexPersistenceError,
+    replay_urlkey_capture_index_is_persisted,
+)
+from webarchiver.script_runtime.binding import (
+    PLATFORM_STORE_RECEIPT,
+    CaptureRecordWriter,
+    NestedCaptureRecordError,
+    ScriptRecordPersistenceError,
+    ScriptRuntime,
+    bind_runtime,
+    capture_settlement_receipt,
+    commit_runtime_unit_of_work,
+    normalize_capture_id,
+)
 from webarchiver.script_runtime.contracts import ResourceResponse
 from webarchiver.script_runtime.loader import ScriptNotFoundError, get_script_root, load_script_module
+from webarchiver.script_runtime.result_envelope import project_capture_result
 from webarchiver.script_runtime.routing import RouteResolver
 from webarchiver.settings import get_settings
 from webarchiver.application.script_execution_types import (
@@ -33,11 +52,235 @@ from webarchiver.site_ai.execution import (
     render_stage_for_no_script,
     render_site_ai_url as render_site_ai_url_via_package,
 )
+from webarchiver.site_ai.production_review import ProductionReviewRunner
 from webarchiver.site_ai.routing import DEFAULT_ROUTE_SCRIPT_ID, route_script_id_for_apex
 from webarchiver.storage.factory import build_artifact_storage
 from webarchiver.storage.shared import persisted_url_identity
 from webarchiver.worker.contracts import CaptureRequest
 from webarchiver.worker.service import WorkerExecutionService
+
+
+_WORKER_CAPTURE_SCHEMA_VERSION = 1
+_WORKER_CAPTURE_IDENTITY_ERROR_PREFIX = "capture_identity_mismatch:"
+_WORKER_CAPTURE_PERSISTENCE_ERROR_PREFIX = "replay_persistence_failed:"
+
+
+def _capture_outcome_from_runtime(
+    db: Session,
+    runtime: ScriptRuntime,
+    *,
+    expected_url: str,
+) -> tuple[
+    str | None,
+    int | None,
+    dict[str, object],
+]:
+    """Read and verify only the platform runtime capture channel."""
+
+    recorded = runtime.primary_capture()
+    if recorded is None:
+        return None, None, {}
+    if recorded.persistence_receipt != PLATFORM_STORE_RECEIPT:
+        raise ReplayUrlkeyIndexPersistenceError(
+            "runtime capture is missing its platform store receipt"
+        )
+    capture_kind = recorded.kind
+    capture_id = normalize_capture_id(recorded.id)
+    if (
+        not isinstance(capture_kind, str)
+        or capture_kind not in {"get", "post"}
+        or capture_id is None
+    ):
+        raise ReplayCaptureIdentityMismatchError(
+            "runtime capture returned an invalid capture identity"
+        )
+
+    is_platform_store = runtime.persistence_uow.contains_platform_store(
+        capture_kind,
+        capture_id,
+    )
+    try:
+        is_persisted = replay_urlkey_capture_index_is_persisted(
+            db,
+            capture_kind=capture_kind,
+            capture_id=capture_id,
+            expected_url=expected_url,
+            lock_for_settlement=not is_platform_store,
+        )
+    except ReplayCaptureIdentityMismatchError:
+        raise
+    except ReplayUrlkeyIndexPersistenceError:
+        raise
+    except SQLAlchemyError as exc:
+        raise ReplayUrlkeyIndexPersistenceError(
+            "runtime capture persistence verification failed"
+        ) from exc
+    if not is_persisted:
+        persistence_mode = "store" if is_platform_store else "reuse"
+        raise ReplayUrlkeyIndexPersistenceError(
+            f"runtime {persistence_mode} capture is missing its Capture+Replay proof: "
+            f"{capture_kind}:{capture_id}"
+        )
+    evidence = dict(recorded.result) if isinstance(recorded.result, dict) else {}
+    evidence["reused"] = not is_platform_store
+    return capture_kind, capture_id, evidence
+
+
+def _decode_worker_capture_envelope(
+    payload: object,
+) -> tuple[str | None, int | None, dict[str, object]]:
+    """Decode the only supported worker capture protocol version."""
+
+    if not isinstance(payload, dict) or set(payload) != {"schema_version", "capture"}:
+        raise RuntimeError("capture worker returned an invalid protocol envelope")
+    schema_version = payload.get("schema_version")
+    if (
+        not isinstance(schema_version, int)
+        or isinstance(schema_version, bool)
+        or schema_version != _WORKER_CAPTURE_SCHEMA_VERSION
+    ):
+        raise RuntimeError("capture worker returned an unsupported schema_version")
+    capture = payload.get("capture")
+    if capture is None:
+        return None, None, {}
+    if not isinstance(capture, dict) or set(capture) != {"kind", "id", "evidence"}:
+        raise RuntimeError("capture worker returned an invalid capture envelope")
+    capture_kind = capture.get("kind")
+    capture_id = normalize_capture_id(capture.get("id"))
+    evidence = capture.get("evidence")
+    if (
+        not isinstance(capture_kind, str)
+        or capture_kind not in {"get", "post"}
+        or capture_id is None
+    ):
+        raise ReplayCaptureIdentityMismatchError(
+            "capture worker returned an invalid capture identity"
+        )
+    if not isinstance(evidence, dict) or any(
+        not isinstance(key, str) for key in evidence
+    ):
+        raise RuntimeError("capture worker returned invalid capture evidence")
+    if {"capture_kind", "capture_id"}.intersection(evidence):
+        raise RuntimeError("capture worker duplicated control identity in evidence")
+    return capture_kind, capture_id, dict(evidence)
+
+
+def _trusted_platform_capture_evidence(
+    db: Session,
+    evidence: dict[str, object],
+    *,
+    capture_kind: str | None,
+    capture_id: int | None,
+) -> dict[str, object]:
+    """Overlay durable capture references and transport outcome from the DB."""
+
+    if (
+        not isinstance(db, Session)
+        or capture_kind not in {"get", "post"}
+        or not isinstance(capture_id, int)
+        or isinstance(capture_id, bool)
+        or capture_id <= 0
+    ):
+        return evidence
+    capture_model = GetCapture if capture_kind == "get" else PostCapture
+    capture = (
+        db.query(capture_model)
+        .filter(
+            capture_model.id == capture_id,
+            capture_model.is_deleted.is_(False),
+        )
+        .one_or_none()
+    )
+    if capture is None:
+        raise ReplayCaptureIdentityMismatchError(
+            f"platform capture is missing: {capture_kind}:{capture_id}"
+        )
+
+    projected_source = dict(evidence)
+    for field in (
+        "artifact_id",
+        "response_artifact_id",
+        "request_body_id",
+        "request_artifact_id",
+        "request_content_type_code",
+        "url_id",
+        "status_code",
+        "http_status",
+        "content_type",
+    ):
+        projected_source.pop(field, None)
+
+    url_id = getattr(capture, "url_id", None)
+    if isinstance(url_id, int) and not isinstance(url_id, bool) and url_id > 0:
+        projected_source["url_id"] = url_id
+    artifact_id = getattr(
+        capture,
+        "artifact_id" if capture_kind == "get" else "response_artifact_id",
+        None,
+    )
+    if isinstance(artifact_id, int) and not isinstance(artifact_id, bool) and artifact_id > 0:
+        projected_source["artifact_id"] = artifact_id
+        if capture_kind == "post":
+            projected_source["response_artifact_id"] = artifact_id
+
+    if capture_kind == "post":
+        request_body_id = getattr(capture, "request_body_id", None)
+        if (
+            isinstance(request_body_id, int)
+            and not isinstance(request_body_id, bool)
+            and request_body_id > 0
+        ):
+            projected_source["request_body_id"] = request_body_id
+            request_body = db.get(RequestBody, request_body_id)
+            if request_body is not None:
+                request_artifact_id = getattr(request_body, "artifact_id", None)
+                request_content_type_code = getattr(
+                    request_body,
+                    "request_content_type_code",
+                    None,
+                )
+                if isinstance(request_artifact_id, int) and request_artifact_id > 0:
+                    projected_source["request_artifact_id"] = request_artifact_id
+                if (
+                    isinstance(request_content_type_code, int)
+                    and request_content_type_code > 0
+                ):
+                    projected_source["request_content_type_code"] = (
+                        request_content_type_code
+                    )
+
+    http_status = getattr(capture, "http_status", None)
+    if isinstance(http_status, int) and not isinstance(http_status, bool):
+        projected_source["status_code"] = http_status
+        projected_source["http_status"] = http_status
+    content_type_code = getattr(capture, "content_type_code", None)
+    if isinstance(content_type_code, int) and content_type_code > 0:
+        content_type = db.get(ContentTypeCode, content_type_code)
+        content_type_name = getattr(content_type, "name", None)
+        if isinstance(content_type_name, str):
+            projected_source["content_type"] = content_type_name
+
+    raw_status = getattr(capture, "status", None)
+    capture_status = str(getattr(raw_status, "value", raw_status) or "").strip().lower()
+    authoritative_outcome = {
+        "challenged": "challenge",
+        "blocked": "blocked",
+    }.get(capture_status)
+    existing_escalation = projected_source.get("escalation")
+    if authoritative_outcome is not None:
+        escalation = (
+            dict(existing_escalation)
+            if isinstance(existing_escalation, dict)
+            and existing_escalation.get("outcome") == authoritative_outcome
+            else {}
+        )
+        escalation["outcome"] = authoritative_outcome
+        projected_source["escalation"] = escalation
+    elif isinstance(existing_escalation, dict) and existing_escalation.get(
+        "outcome"
+    ) in {"challenge", "blocked"}:
+        projected_source.pop("escalation", None)
+    return projected_source
 
 
 class ScriptExecutionService:
@@ -50,7 +293,7 @@ class ScriptExecutionService:
         get_script_root_fn: Callable[[], Path] = get_script_root,
         settings_provider: Callable[[], Any] = get_settings,
         worker_execution_factory: Callable[[], WorkerExecutionService] = WorkerExecutionService,
-        production_review_runner: Callable[[Session, Any], Any] | None = None,
+        production_review_runner: ProductionReviewRunner | None = None,
         artifact_storage_factory: Callable[[], Any] = build_artifact_storage,
     ) -> None:
         self.worker_execution = worker_execution
@@ -182,15 +425,23 @@ class ScriptExecutionService:
         trial_run_id: int | None = None,
         use_worker: bool = False,
         discover: bool | None = None,
+        capture_record_writer: CaptureRecordWriter | None = None,
         **capture_kwargs: object,
     ) -> ScriptExecutionResult:
+        if capture_record_writer is not None and not callable(capture_record_writer):
+            raise TypeError("capture_record_writer must be callable")
         if script_path is None:
             script = db.query(CrawlerScript).filter(CrawlerScript.id == script_id).one_or_none()
             if script is None:
                 raise ScriptNotFoundError(f"Unknown script id: {script_id}")
             script_path = script.script_path
         if use_worker:
+            if capture_record_writer is not None:
+                raise ValueError(
+                    "worker capture cannot invoke an in-process record writer"
+                )
             return self._execute_capture_with_worker(
+                db,
                 url=url,
                 script_id=script_id,
                 script_path=script_path,
@@ -205,36 +456,107 @@ class ScriptExecutionService:
             script_id=script_id,
             script_path=script_path,
             discovery_enabled=True if discover is None else bool(discover),
+            capture_record_writer=capture_record_writer,
         )
-        with bind_runtime(runtime):
-            returned = module.capture_url(script_id=script_id, url=url, **capture_kwargs)
-            if runtime.url_pool.flush(db):
-                db.commit()
-        # The capture outcome comes from the platform's own channel — the
-        # RecordedCapture the store primitive left on the runtime. The
-        # script's return value stays free-form (script-to-script data);
-        # legacy dict returns are read as a fallback so externally authored
-        # modules that never call the store primitive keep working.
-        recorded = runtime.primary_capture()
-        if recorded is not None:
-            capture_kind: str | None = recorded.kind
-            capture_id: int | None = recorded.id
-            evidence = recorded.result
-        elif isinstance(returned, RecordedCapture):
-            # A routed child may be the script's intentional return value.
-            # Keep child frames isolated in the runtime sink, but still honor
-            # this explicit result at the application boundary.
-            capture_kind = returned.kind
-            capture_id = returned.id
-            evidence = dict(returned.result)
-        elif isinstance(returned, dict) and returned.get("capture_id") is not None:
-            capture_kind = str(returned.get("capture_kind") or "get")
-            capture_id = int(returned["capture_id"])  # legacy module contract
-            evidence = returned
-        else:
-            capture_kind = None
-            capture_id = None
-            evidence = {}
+        root_settlement_started = False
+        saved_record_count: int | None = None
+        settlement_receipt = None
+        try:
+            with bind_runtime(runtime):
+                # The return value is private script-to-script communication.
+                # Only the platform runtime channel may describe a capture to
+                # the application boundary.
+                module.capture_url(script_id=script_id, url=url, **capture_kwargs)
+                runtime.url_pool.flush(db)
+                (
+                    capture_kind,
+                    capture_id,
+                    evidence,
+                ) = _capture_outcome_from_runtime(
+                    db,
+                    runtime,
+                    expected_url=url,
+                )
+                evidence = _trusted_platform_capture_evidence(
+                    db,
+                    evidence,
+                    capture_kind=capture_kind,
+                    capture_id=capture_id,
+                )
+                record_receipt = runtime.capture_record_receipt
+                if capture_record_writer is not None and record_receipt is None:
+                    raise RuntimeError(
+                        "record-producing execution did not call the runtime writer"
+                    )
+                saved_record_count = (
+                    record_receipt.saved_record_count
+                    if record_receipt is not None
+                    else None
+                )
+                # Build the bounded envelope while rollback is still possible.
+                # A projector failure must not turn a committed capture into
+                # an externally reported worker/script error.
+                evidence = project_capture_result(
+                    evidence,
+                    trusted_capture_kind=capture_kind,
+                    trusted_capture_id=capture_id,
+                    trusted_saved_record_count=saved_record_count,
+                )
+                matching_receipts = tuple(
+                    receipt
+                    for receipt in runtime.capture_settlement_receipts()
+                    if receipt.capture.key == (capture_kind, capture_id)
+                )
+                if capture_kind is not None and capture_id is not None:
+                    if len(matching_receipts) != 1:
+                        raise ReplayUrlkeyIndexPersistenceError(
+                            "primary capture is missing its store-time settlement receipt"
+                        )
+                    settlement_receipt = matching_receipts[0]
+                # A successful root frame may have written through any script
+                # primitive (Artifact/custom table/ORM), even when its primary
+                # Capture is a durable reuse and neither the URL pool nor the
+                # Capture ledger is pending.  Settle every successful root
+                # execution so no auxiliary write can be reported as saved and
+                # then be rolled back by a later session close/frontier flush.
+                root_settlement_started = True
+                try:
+                    commit_runtime_unit_of_work(db, runtime)
+                except (
+                    NestedCaptureRecordError,
+                    ReplayUrlkeyIndexPersistenceError,
+                    ScriptRecordPersistenceError,
+                ):
+                    raise
+                except Exception as exc:
+                    raise ReplayUrlkeyIndexPersistenceError(
+                        "script capture transaction failed"
+                    ) from exc
+        except BaseException as failure:
+            # A later Frontier failure flush must never commit writes left by a
+            # script that did not reach its own root settlement boundary.
+            cleanup_failures: list[BaseException] = []
+            if not root_settlement_started:
+                try:
+                    db.rollback()
+                except BaseException as rollback_failure:
+                    cleanup_failures.append(rollback_failure)
+            clear_url_pool = getattr(runtime.url_pool, "clear", None)
+            if callable(clear_url_pool):
+                try:
+                    clear_url_pool()
+                except BaseException as clear_failure:
+                    cleanup_failures.append(clear_failure)
+            try:
+                runtime.settle_root_transaction()
+            except BaseException as settlement_failure:
+                cleanup_failures.append(settlement_failure)
+            if cleanup_failures:
+                raise BaseExceptionGroup(
+                    "script execution and transaction cleanup both failed",
+                    [failure, *cleanup_failures],
+                ) from None
+            raise
         return ScriptExecutionResult(
             script_path=module.__file__ or "",
             capture_id=capture_id,
@@ -243,10 +565,13 @@ class ScriptExecutionService:
             result=evidence,
             is_trial=is_trial,
             trial_run_id=trial_run_id,
+            saved_record_count=saved_record_count,
+            settlement_receipt=settlement_receipt,
         )
 
     def _execute_capture_with_worker(
         self,
+        db: Session,
         *,
         url: str,
         script_id: int,
@@ -268,19 +593,72 @@ class ScriptExecutionService:
             with self._worker_execution_factory() as worker:
                 worker_result = worker.execute_capture(request)
         if not worker_result.ok:
+            worker_error = str(worker_result.error or "")
+            if worker_error.startswith(_WORKER_CAPTURE_IDENTITY_ERROR_PREFIX):
+                raise ReplayCaptureIdentityMismatchError(
+                    worker_error[len(_WORKER_CAPTURE_IDENTITY_ERROR_PREFIX) :]
+                    or "capture worker returned an invalid capture identity"
+                )
+            if worker_error.startswith(_WORKER_CAPTURE_PERSISTENCE_ERROR_PREFIX):
+                raise ReplayUrlkeyIndexPersistenceError(
+                    worker_error[len(_WORKER_CAPTURE_PERSISTENCE_ERROR_PREFIX) :]
+                    or "capture worker persistence failed"
+                )
             raise RuntimeError("capture_worker_failed")
-        result = worker_result.payload or {}
-        capture_kind = result.get("capture_kind")
-        capture_id = result.get("capture_id")
+        capture_kind, capture_id, result = _decode_worker_capture_envelope(
+            worker_result.payload
+        )
+        settlement_receipt = None
+        if capture_kind is not None and capture_id is not None:
+            try:
+                is_persisted = replay_urlkey_capture_index_is_persisted(
+                    db,
+                    capture_kind=capture_kind,
+                    capture_id=capture_id,
+                    expected_url=url,
+                )
+            except ReplayCaptureIdentityMismatchError:
+                raise
+            except ReplayUrlkeyIndexPersistenceError:
+                raise
+            except SQLAlchemyError as exc:
+                raise ReplayUrlkeyIndexPersistenceError(
+                    "capture worker persistence verification failed"
+                ) from exc
+            if not is_persisted:
+                raise ReplayUrlkeyIndexPersistenceError(
+                    "capture worker returned a capture without durable Capture+Replay proof: "
+                    f"{capture_kind}:{capture_id}"
+                )
+            if isinstance(db, Session):
+                settlement_receipt = capture_settlement_receipt(
+                    db,
+                    capture_kind=capture_kind,
+                    capture_id=capture_id,
+                )
+        result = _trusted_platform_capture_evidence(
+            db,
+            result,
+            capture_kind=capture_kind,
+            capture_id=capture_id,
+        )
+        result = project_capture_result(
+            result,
+            trusted_capture_kind=capture_kind,
+            trusted_capture_id=capture_id,
+            trusted_saved_record_count=None,
+        )
         return ScriptExecutionResult(
             script_path=script_path,
-            capture_id=int(capture_id) if capture_id is not None else None,
-            capture_kind=str(capture_kind) if capture_kind else None,
+            capture_id=capture_id,
+            capture_kind=capture_kind,
             script_id=script_id,
             result=result,
             is_trial=is_trial,
             trial_run_id=trial_run_id,
             worker_logs=list(worker_result.logs),
+            saved_record_count=None,
+            settlement_receipt=settlement_receipt,
         )
 
     def render_capture(self, db: Session, *, capture_kind: str, capture_id: int) -> str:
@@ -364,6 +742,7 @@ class ScriptExecutionService:
         script_id: int,
         script_path: str,
         discovery_enabled: bool = True,
+        capture_record_writer: CaptureRecordWriter | None = None,
     ) -> ScriptRuntime:
         return ScriptRuntime(
             db=db,
@@ -372,6 +751,7 @@ class ScriptExecutionService:
             scripts_root=self._get_script_root(),
             route_resolver=self._route_resolver(),
             discovery_enabled=bool(discovery_enabled),
+            capture_record_writer=capture_record_writer,
         )
 
 

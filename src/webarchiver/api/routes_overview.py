@@ -262,6 +262,18 @@ def _worker_runtime_item(worker: dict[str, object]) -> dict[str, str]:
 
 
 def _storage_runtime_item(storage: dict[str, object]) -> dict[str, str]:
+    if "valid_physical_pack_count" in storage:
+        return _runtime_item(
+            "Artifact storage",
+            storage.get("status"),
+            _join_detail(
+                storage.get("storage_backend"),
+                f"{storage.get('active_artifact_count', 0)} active artifacts",
+                f"{storage.get('valid_physical_pack_count', 0)} valid packs",
+                f"{storage.get('physical_orphan_pack_paths_count', 0)} physical orphan packs",
+                f"{storage.get('missing_reference_file_ids_count', 0)} missing referenced packs",
+            ),
+        )
     return _runtime_item(
         "Artifact storage",
         storage.get("status"),
@@ -331,4 +343,3 @@ def _site_ai_operator_summary(rows: list[SiteAiPackage]) -> dict[str, object]:
             for row in rows[:8]
         ],
     }
-

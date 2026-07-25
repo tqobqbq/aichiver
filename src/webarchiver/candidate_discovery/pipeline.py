@@ -2,22 +2,40 @@ from __future__ import annotations
 
 import random
 from collections.abc import Callable
-from dataclasses import dataclass, field
-from typing import Any
+from dataclasses import dataclass, field, replace
+from typing import TYPE_CHECKING, Any
 from urllib.parse import urljoin
 
 from webarchiver.ai.online_model import predict_reward
 from webarchiver.candidate_discovery.config import UrlFilterPolicy, cached_url_filter_policy
-from webarchiver.candidate_discovery.fast_feedback import FAST_LANE, choose_fast_feedback
+from webarchiver.candidate_discovery.fast_feedback import (
+    FAST_LANE,
+    FastFeedbackDecision,
+    choose_fast_feedback,
+)
+from webarchiver.candidate_discovery.fast_feedback_policy import (
+    RUNTIME_FAST_FEEDBACK_PROBABILITIES,
+    FastFeedbackProbabilitySnapshot,
+    static_probability_snapshot,
+)
 from webarchiver.candidate_discovery.frontier_gate import eligible_for_frontier
 from webarchiver.candidate_discovery.hard_filters import apply_hard_filters
 from webarchiver.candidate_discovery.pending import PENDING_TRAINING_FEATURES
 from webarchiver.candidate_discovery.priority import fuse_priority
 from webarchiver.candidate_discovery.rule_scorer import score_candidate
-from webarchiver.candidate_discovery.types import HtmlDiscoveryContext, UrlCandidate
+from webarchiver.candidate_discovery.types import (
+    DiscoveredUrlStage,
+    FastFeedbackClass,
+    HtmlDiscoveryContext,
+    UrlCandidate,
+)
 from webarchiver.parsing.links import extract_links
 from webarchiver.scoring.scale import clamp_score
 from webarchiver.scoring.topic_profile import TopicProfile
+from webarchiver.script_runtime.url_pool import UrlWriteSetFull
+
+if TYPE_CHECKING:
+    from selectolax.parser import HTMLParser
 
 
 @dataclass(slots=True)
@@ -25,6 +43,7 @@ class DiscoveryIngestResult:
     discovered: list[dict[str, object]]
     fast_feedback_url_id: int | None
     diagnostics: list[dict[str, object]] = field(default_factory=list)
+    fast_feedback: dict[str, object] = field(default_factory=dict)
 
 
 def admit_probability(score: int, *, threshold: int, floor: int) -> float:
@@ -42,9 +61,18 @@ class DiscoveredUrlIngestor:
         *,
         policy: UrlFilterPolicy | None = None,
         rng: random.Random | None = None,
+        probability_provider: Callable[[], FastFeedbackProbabilitySnapshot] | None = None,
     ) -> None:
+        injected_policy = policy is not None
         self.policy = policy or cached_url_filter_policy()
         self.rng = rng or random.Random()
+        if probability_provider is not None:
+            self._probability_provider = probability_provider
+        elif injected_policy:
+            snapshot = static_probability_snapshot(self.policy.fast_feedback_probabilities)
+            self._probability_provider = lambda: snapshot
+        else:
+            self._probability_provider = RUNTIME_FAST_FEEDBACK_PROBABILITIES.snapshot
 
     def ingest_html_links(
         self,
@@ -54,6 +82,7 @@ class DiscoveredUrlIngestor:
         html: str,
         topic_profile: TopicProfile | None,
         source_page_score: int,
+        document: HTMLParser | None = None,
         extract_candidates: Callable[[HtmlDiscoveryContext], list[UrlCandidate]] | None = None,
         evaluate_candidate: Callable[
             [UrlCandidate, HtmlDiscoveryContext], UrlCandidate
@@ -72,13 +101,14 @@ class DiscoveredUrlIngestor:
             source_page_score=source_page_score,
             topic_profile=topic_profile,
             policy=self.policy,
+            preparsed_document=document,
         )
         extractor = extract_candidates or extract_html_url_candidates
         evaluator = evaluate_candidate or evaluate_html_url_candidate
         candidates = extractor(context)
         scored = self._evaluate_html_candidates(candidates, context=context, evaluator=evaluator)
         admitted = self._admit(ctx, scored)
-        fast_feedback_url_id = self._select_fast_feedback(ctx, admitted)
+        fast_feedback_url_id, fast_feedback = self._select_fast_feedback(ctx, admitted)
         return DiscoveryIngestResult(
             discovered=[self._serialize_candidate(candidate) for candidate in admitted],
             fast_feedback_url_id=fast_feedback_url_id,
@@ -86,6 +116,7 @@ class DiscoveredUrlIngestor:
                 scored,
                 fast_feedback_url_id=fast_feedback_url_id,
             ),
+            fast_feedback=fast_feedback.as_dict(),
         )
 
     def ingest_network_urls(
@@ -178,9 +209,15 @@ class DiscoveredUrlIngestor:
                 candidate.admission_reason = "probability-not-selected"
             elif self._ingest_admitted(ctx, candidate, admitted, probabilistic=True):
                 quota -= 1
-        flush = getattr(ctx, "flush_discovered_urls", None)
-        if callable(flush) and admitted:
-            flush(admitted)
+        if admitted:
+            self._flush_discovered_urls(ctx, admitted, force=True)
+            unresolved = [
+                candidate
+                for candidate in admitted
+                if not _is_persisted_url_id(candidate.url_id)
+            ]
+            if unresolved:
+                raise RuntimeError("discovery batch completed without persisted URL ids")
         return admitted
 
     def _ingest_admitted(
@@ -197,24 +234,76 @@ class DiscoveredUrlIngestor:
         if not eligible_for_frontier(ctx, candidate.url):
             candidate.admission_reason = "domain-gate"
             return False
-        url_row = ctx.ingest_discovered_url(candidate.url)
-        url_id = getattr(url_row, "id", None)
-        if url_id is None:
+        try:
+            staged = ctx.ingest_discovered_url(
+                candidate.url,
+                score=candidate.score.priority_score,
+                topic_score=candidate.score.relevance_score,
+                uncertainty=candidate.score.uncertainty_score,
+            )
+        except UrlWriteSetFull:
+            self._flush_discovered_urls(ctx, admitted, force=True)
+            staged = ctx.ingest_discovered_url(
+                candidate.url,
+                score=candidate.score.priority_score,
+                topic_score=candidate.score.relevance_score,
+                uncertainty=candidate.score.uncertainty_score,
+            )
+        if not isinstance(staged, DiscoveredUrlStage):
+            raise TypeError("ingest_discovered_url must return DiscoveredUrlStage")
+        if not staged.accepted:
             candidate.admission_reason = "ingest-skipped"
             return False
-        candidate.url_id = int(url_id)
+        candidate.url = staged.canonical_url
+        candidate.url_id = staged.url_id
+        candidate.fast_feedback_class = staged.fast_feedback_class
         candidate.admission_reason = "probabilistic" if probabilistic else "score-threshold"
-        url_row.score = candidate.score.priority_score
-        url_row.topic_score = candidate.score.relevance_score
-        url_row.uncertainty = candidate.score.uncertainty_score
         admitted.append(candidate)
+        self._flush_discovered_urls(ctx, admitted, force=False)
         return True
 
-    def _select_fast_feedback(self, ctx: Any, admitted: list[UrlCandidate]) -> int | None:
+    def _flush_discovered_urls(
+        self,
+        ctx: Any,
+        admitted: list[UrlCandidate],
+        *,
+        force: bool,
+    ) -> None:
+        unresolved = [
+            candidate
+            for candidate in admitted
+            if not _is_persisted_url_id(candidate.url_id)
+        ]
+        if not unresolved:
+            return
+        flush = getattr(ctx, "flush_discovered_urls", None)
+        if not callable(flush):
+            return
+        if not force:
+            should_flush = getattr(ctx, "should_flush_discovered_urls", None)
+            if not callable(should_flush) or not should_flush():
+                return
+        flush(unresolved)
+        _preserve_first_page_history_class(admitted)
+        if any(not _is_persisted_url_id(candidate.url_id) for candidate in unresolved):
+            raise RuntimeError("discovery batch completed without persisted URL ids")
+
+    def _select_fast_feedback(
+        self,
+        ctx: Any,
+        admitted: list[UrlCandidate],
+    ) -> tuple[int | None, FastFeedbackDecision]:
         """Publish the lane id and its served snapshot as one handoff."""
-        choice = choose_fast_feedback(admitted, policy=self.policy, rng=self.rng)
+        _ = ctx
+        decision = choose_fast_feedback(
+            admitted,
+            policy=self.policy,
+            rng=self.rng,
+            probabilities=self._probability_provider(),
+        )
+        choice = decision.candidate
         if choice is None or choice.url_id is None:
-            return None
+            return None, decision
         def prepare() -> int | None:
             pending = PENDING_TRAINING_FEATURES.put(
                 choice.url_id,
@@ -224,7 +313,9 @@ class DiscoveredUrlIngestor:
             )
             return pending.attempt_id if pending is not None else None
 
-        return choice.url_id if FAST_LANE.push(choice.url_id, prepare=prepare) else None
+        if FAST_LANE.push(choice.url_id, prepare=prepare):
+            return choice.url_id, replace(decision, reason="published")
+        return None, replace(decision, reason="publish_rejected")
 
     def _serialize_candidate(self, candidate: UrlCandidate) -> dict[str, object]:
         return {
@@ -234,6 +325,9 @@ class DiscoveredUrlIngestor:
             "source_selector": candidate.source_selector,
             "reason": f"discovered_{candidate.source_attr}",
             "admission": candidate.admission_reason,
+            "fast_feedback_class": (
+                candidate.fast_feedback_class.value if candidate.fast_feedback_class else None
+            ),
             "priority_score": candidate.score.priority_score,
             "topic_score": candidate.score.relevance_score,
             "uncertainty_score": candidate.score.uncertainty_score,
@@ -400,7 +494,7 @@ def _candidate_diagnostic(
     fast_feedback_url_id: int | None,
     extract_stage: str,
 ) -> dict[str, object]:
-    admitted = candidate.url_id is not None
+    admitted = _is_persisted_url_id(candidate.url_id)
     has_topic_score = bool(candidate.score.feature_vector)
     if candidate.rejected and not has_topic_score:
         score_step: dict[str, object] = {
@@ -443,6 +537,9 @@ def _candidate_diagnostic(
         "ml_estimated_accuracy": candidate.score.ml_estimated_accuracy,
         "admitted": admitted,
         "admission_reason": candidate.admission_reason,
+        "fast_feedback_class": (
+            candidate.fast_feedback_class.value if candidate.fast_feedback_class else None
+        ),
         "fast_feedback": admitted and candidate.url_id == fast_feedback_url_id,
         "steps": [
             {
@@ -463,3 +560,30 @@ def _candidate_diagnostic(
             },
         ],
     }
+
+
+def _is_persisted_url_id(value: object) -> bool:
+    return isinstance(value, int) and not isinstance(value, bool) and value > 0
+
+
+def _preserve_first_page_history_class(candidates: list[UrlCandidate]) -> None:
+    """Keep one target's pre-page history stable across bounded flushes.
+
+    Route scripts can canonicalize two distinct source URLs to one persisted
+    URL id.  Without this reconciliation, the first batch would classify a new
+    target as ``NEW`` while a later batch would see the row inserted by this
+    same page and misclassify the alias as ``EXISTING_UNFETCHED``.
+    """
+
+    first_class_by_url_id: dict[int, FastFeedbackClass | None] = {}
+    for candidate in candidates:
+        url_id = candidate.url_id
+        if not _is_persisted_url_id(url_id):
+            continue
+        assert isinstance(url_id, int)
+        if url_id not in first_class_by_url_id:
+            first_class_by_url_id[url_id] = candidate.fast_feedback_class
+            continue
+        first_class = first_class_by_url_id[url_id]
+        if first_class is not None:
+            candidate.fast_feedback_class = first_class

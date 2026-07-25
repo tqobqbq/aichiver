@@ -46,7 +46,11 @@ from webarchiver.capture.budget import BudgetExhausted, slice_budget
 from webarchiver.capture.politeness import RateLimitDeferred
 from webarchiver.db.enums import ScriptStatus
 from webarchiver.db.models import CrawlerScript, CrawlPlan
-from webarchiver.script_runtime.binding import ScriptRuntime, bind_runtime
+from webarchiver.script_runtime.binding import (
+    ScriptRuntime,
+    bind_runtime,
+    commit_runtime_unit_of_work,
+)
 from webarchiver.script_runtime.context import ScriptContext
 from webarchiver.script_runtime.loader import get_script_root, load_script_module
 from webarchiver.settings import get_settings
@@ -330,13 +334,20 @@ class PlanRunner:
         self._rng = rng or random.Random()
         self._commit_guard = commit_guard
 
-    def _commit(self, db: Session) -> None:
+    def _commit(self, db: Session, *, runtime: ScriptRuntime | None = None) -> None:
         guard = self._commit_guard
-        if guard is None:
-            db.commit()
-            return
-        with guard():
-            db.commit()
+
+        def guarded_commit() -> None:
+            if guard is None:
+                db.commit()
+                return
+            with guard():
+                db.commit()
+
+        if runtime is None:
+            guarded_commit()
+        else:
+            commit_runtime_unit_of_work(db, runtime, commit=guarded_commit)
 
     def run_next_due(
         self,
@@ -429,12 +440,12 @@ class PlanRunner:
                         )
                 runtime.url_pool.flush(db)
             if diagnostic:
-                self._commit(db)
+                self._commit(db, runtime=runtime)
                 return self._diagnostic_outcome(snapshot, status="diagnostic_succeeded", budget=budget)
             outcome = self._settle(db, snapshot, continued=False, budget=budget, commit=False)
             # Script writes, cursor updates, and the schedule transition share
             # one commit. A crash cannot leave a completed slice looking due.
-            self._commit(db)
+            self._commit(db, runtime=runtime)
             return outcome
         except PlanExecutionCancelled as cancellation:
             db.rollback()
@@ -447,7 +458,7 @@ class PlanRunner:
                 if runtime is not None:
                     runtime.url_pool.flush(db)
                 if diagnostic:
-                    self._commit(db)
+                    self._commit(db, runtime=runtime)
                     return self._diagnostic_outcome(
                         snapshot,
                         status="diagnostic_rate_limited",
@@ -462,7 +473,7 @@ class PlanRunner:
                     commit=False,
                 )
                 if outcome.status != "cancelled":
-                    self._commit(db)
+                    self._commit(db, runtime=runtime)
                 return outcome
             except PlanExecutionCancelled as cancellation:
                 db.rollback()
@@ -495,14 +506,14 @@ class PlanRunner:
             try:
                 runtime.url_pool.flush(db)
                 if diagnostic:
-                    self._commit(db)
+                    self._commit(db, runtime=runtime)
                     return self._diagnostic_outcome(
                         snapshot,
                         status="diagnostic_budget_exhausted",
                         budget=budget,
                     )
                 outcome = self._settle(db, snapshot, continued=True, budget=budget, commit=False)
-                self._commit(db)
+                self._commit(db, runtime=runtime)
             except PlanExecutionCancelled as cancellation:
                 db.rollback()
                 return self._cancelled_outcome(snapshot, budget=budget, reason=str(cancellation))
@@ -527,6 +538,15 @@ class PlanRunner:
                     budget=budget,
                 )
             return self._settle_failure(db, snapshot, exc, settings, budget=budget)
+        except BaseException as failure:
+            try:
+                db.rollback()
+            except BaseException as rollback_failure:
+                raise BaseExceptionGroup(
+                    "crawl plan execution and rollback both failed",
+                    [failure, rollback_failure],
+                ) from None
+            raise
 
     # -- internals ----------------------------------------------------------
 

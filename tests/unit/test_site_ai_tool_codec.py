@@ -157,7 +157,7 @@ def test_induce_page_codec_defaults_to_compact_digest(
 
     result = tool_codec._induce_page_codec(
         SimpleNamespace(
-            phase="write", package_path=str(tmp_path), storage=object()
+            phase="build", package_path=str(tmp_path), storage=object()
         ),
         {
             "capture_ids": [12, 11],
@@ -211,6 +211,33 @@ def test_compact_induction_requires_written_codec_reference(
             SimpleNamespace(storage=object()),
             {"capture_ids": [11, 12], "detail": "compact"},
         )
+
+
+def test_autonomous_induction_never_inlines_complete_codec(
+    tmp_path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _install_samples(monkeypatch)
+    invoked = False
+
+    def forbidden(_samples):
+        nonlocal invoked
+        invoked = True
+        raise AssertionError("induction must not run before output_path is validated")
+
+    monkeypatch.setattr(tool_codec, "induce_page_codec", forbidden)
+
+    with pytest.raises(ValueError, match="output_path is required"):
+        tool_codec._induce_page_codec(
+            SimpleNamespace(
+                phase="build",
+                package_path=str(tmp_path),
+                storage=object(),
+            ),
+            {"capture_ids": [11, 12]},
+        )
+
+    assert invoked is False
 
 
 def test_induce_page_codec_rejects_capture_ids_from_mixed_structure_groups(
@@ -275,7 +302,7 @@ def test_induce_page_codec_atomically_writes_draft_relative_output_without_inlin
         tool_codec, "induce_page_codec", lambda _samples: dict(artifact)
     )
     context = SimpleNamespace(
-        phase="write", package_path=str(tmp_path), storage=object()
+        phase="build", package_path=str(tmp_path), storage=object()
     )
 
     compact = tool_codec._induce_page_codec(
@@ -368,7 +395,7 @@ def test_compact_induction_has_exact_candidate_rows_and_byte_bound(
     }
     monkeypatch.setattr(tool_codec, "induce_page_codec", lambda _samples: artifact)
     context = SimpleNamespace(
-        phase="write", package_path=str(tmp_path), storage=object()
+        phase="build", package_path=str(tmp_path), storage=object()
     )
 
     compact = tool_codec._induce_page_codec(
@@ -445,7 +472,7 @@ def test_induce_page_codec_refuses_overwrite_by_default_and_replaces_atomically(
     target = tmp_path / "0.codec.html"
     target.write_text("old", encoding="utf-8")
     context = SimpleNamespace(
-        phase="write", package_path=str(tmp_path), storage=object()
+        phase="build", package_path=str(tmp_path), storage=object()
     )
 
     with pytest.raises(FileExistsError, match="refusing to overwrite"):
@@ -474,7 +501,7 @@ def test_atomic_codec_write_failure_preserves_existing_target(
 
     monkeypatch.setattr(tool_codec.os, "replace", fail_replace)
     root_fd, relative, _relative_text, overwrite = tool_codec._induction_output(
-        SimpleNamespace(phase="write", package_path=str(tmp_path)),
+        SimpleNamespace(phase="build", package_path=str(tmp_path)),
         {"output_path": "0.codec.html", "overwrite": True},
     )
     try:
@@ -488,43 +515,43 @@ def test_atomic_codec_write_failure_preserves_existing_target(
     assert not list(tmp_path.glob(".0.codec.html.*"))
 
 
-def test_induce_page_codec_output_requires_safe_active_write_draft(tmp_path) -> None:
+def test_induce_page_codec_output_requires_safe_active_build_draft(tmp_path) -> None:
     (tmp_path / "nested").mkdir()
     (tmp_path / "real").mkdir()
     (tmp_path / "linked").symlink_to(tmp_path / "real", target_is_directory=True)
-    write = SimpleNamespace(phase="write", package_path=str(tmp_path))
+    build = SimpleNamespace(phase="build", package_path=str(tmp_path))
 
-    with pytest.raises(ValueError, match="active write draft"):
+    with pytest.raises(ValueError, match="active build draft"):
         tool_codec._induction_output(
             SimpleNamespace(phase="select", package_path=str(tmp_path)),
             {"output_path": "0.codec.html"},
         )
-    with pytest.raises(ValueError, match="active write draft"):
+    with pytest.raises(ValueError, match="active build draft"):
         tool_codec._induction_output(
-            SimpleNamespace(phase="write", package_path=None),
+            SimpleNamespace(phase="build", package_path=None),
             {"output_path": "0.codec.html"},
         )
     with pytest.raises(ValueError, match="overwrite requires output_path"):
-        tool_codec._induction_output(write, {"overwrite": True})
+        tool_codec._induction_output(build, {"overwrite": True})
     with pytest.raises(ValueError, match="must be relative"):
         tool_codec._induction_output(
-            write, {"output_path": str(tmp_path / "0.codec.html")}
+            build, {"output_path": str(tmp_path / "0.codec.html")}
         )
     with pytest.raises(ValueError, match="must not contain"):
-        tool_codec._induction_output(write, {"output_path": "../0.codec.html"})
+        tool_codec._induction_output(build, {"output_path": "../0.codec.html"})
     with pytest.raises(ValueError, match=r"\.codec\.html"):
-        tool_codec._induction_output(write, {"output_path": "0.html"})
+        tool_codec._induction_output(build, {"output_path": "0.html"})
     with pytest.raises(FileNotFoundError, match="parent does not exist"):
         tool_codec._induction_output(
-            write, {"output_path": "missing/0.codec.html"}
+            build, {"output_path": "missing/0.codec.html"}
         )
     with pytest.raises(PathSafetyError, match="symlink"):
         tool_codec._induction_output(
-            write, {"output_path": "linked/0.codec.html"}
+            build, {"output_path": "linked/0.codec.html"}
         )
 
     root_fd, path, relative, overwrite = tool_codec._induction_output(
-        write, {"output_path": "nested/0.codec.html"}
+        build, {"output_path": "nested/0.codec.html"}
     )
     try:
         assert path == Path("nested/0.codec.html")
@@ -552,7 +579,7 @@ def test_atomic_codec_write_rejects_parent_replaced_by_symlink(tmp_path) -> None
     nested.mkdir(parents=True)
     outside.mkdir()
     root_fd, relative, _relative_text, overwrite = tool_codec._induction_output(
-        SimpleNamespace(phase="write", package_path=str(draft)),
+        SimpleNamespace(phase="build", package_path=str(draft)),
         {"output_path": "nested/0.codec.html"},
     )
     nested.rename(draft / "held")
@@ -1832,5 +1859,92 @@ def test_profile_fields_rejects_invalid_or_duplicate_paths(
                 "codec_path": "0.codec.html",
                 "fields": ["title"],
                 "markup_offset": 1,
+            },
+        )
+
+
+def test_edit_codec_contract_assert_scope_and_unopaque(tmp_path) -> None:
+    body = Template(parts=["<nav>menu</nav>"])
+    path = tmp_path / "0.codec.html"
+    path.write_text(
+        to_codec_html(
+            Template(
+                parts=[
+                    "<main><h1>",
+                    Hole(field="title"),
+                    "</h1>",
+                    Hole(field="scope", kind="scope", body=body, assert_depth="none"),
+                    "<span>",
+                    Hole(field="slug", opaque=True),
+                    "</span></main>",
+                ]
+            )
+        ),
+        encoding="utf-8",
+    )
+    context = SimpleNamespace(
+        phase="build",
+        package_path=str(tmp_path),
+        apex_hostname="example.com",
+    )
+
+    result = tool_codec._edit_codec_contract(
+        context,
+        {
+            "codec_path": "0.codec.html",
+            "field_actions": [
+                {
+                    "action": "assert_scope",
+                    "field": "scope",
+                    "assert_depth": "structure",
+                },
+                {"action": "unopaque", "field": "slug"},
+            ],
+        },
+    )
+    edited = tool_codec.from_codec_html(path.read_text(encoding="utf-8"))
+    holes = {hole.field: hole for hole in edited.walk_holes()}
+
+    assert result["status"] == "ok"
+    assert result["changed"] is True
+    assert holes["scope"].assert_depth == "structure"
+    assert holes["scope"].extract is True
+    assert holes["slug"].opaque is False
+    assert result["applied"][0]["old_assert_depth"] == "none"
+
+
+def test_edit_codec_contract_assert_scope_rejects_non_scope_and_bad_depth(
+    tmp_path,
+) -> None:
+    path = tmp_path / "0.codec.html"
+    path.write_text(_codec(), encoding="utf-8")
+    context = SimpleNamespace(
+        phase="build",
+        package_path=str(tmp_path),
+        apex_hostname="example.com",
+    )
+
+    with pytest.raises(ValueError, match="not a scope"):
+        tool_codec._edit_codec_contract(
+            context,
+            {
+                "codec_path": "0.codec.html",
+                "field_actions": [
+                    {
+                        "action": "assert_scope",
+                        "field": "title",
+                        "assert_depth": "structure",
+                    }
+                ],
+            },
+        )
+    with pytest.raises(ValueError, match="assert_depth"):
+        tool_codec._edit_codec_contract(
+            context,
+            {
+                "codec_path": "0.codec.html",
+                "field_actions": [
+                    {"action": "assert_scope", "field": "title"}
+                ],
             },
         )

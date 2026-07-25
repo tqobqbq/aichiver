@@ -522,6 +522,31 @@ def test_plan_runner_rejects_async_entrypoint(tmp_path, db) -> None:
     assert "synchronous" in (outcome.error or "")
 
 
+def test_plan_runner_rolls_back_interrupted_authored_entrypoint(tmp_path, db) -> None:
+    _script_id, package_dir = _plan_package(
+        tmp_path,
+        db,
+        "from sqlalchemy import text\n"
+        "def full(ctx):\n"
+        "    ctx.db.execute(text(\"UPDATE crawl_plans SET status = 'paused'\"))\n"
+        "    raise KeyboardInterrupt('plan interrupted')\n",
+    )
+    plan = register_plan(
+        db,
+        route_script_id=7,
+        entrypoint="plans.py:full",
+        now=datetime.now(UTC) - timedelta(seconds=1),
+    )
+    db.commit()
+
+    with pytest.raises(KeyboardInterrupt, match="plan interrupted"):
+        _runner(tmp_path, package_dir).run_plan_id(db, plan.id)
+
+    assert db.in_transaction() is False
+    db.expire_all()
+    assert db.get(CrawlPlan, plan.id).status == "active"
+
+
 def test_plan_runner_reschedules_periodic_plan(tmp_path, db) -> None:
     _script_id, package_dir = _plan_package(tmp_path, db, "def incremental(ctx):\n    pass\n")
     now = datetime.now(UTC) - timedelta(seconds=1)
@@ -824,9 +849,15 @@ def test_plan_runner_binds_runtime_for_script_api(tmp_path, db) -> None:
 
 
 def test_plan_runner_gateway_fetch_does_not_enter_url_frontier(tmp_path, db, monkeypatch) -> None:
+    from ipaddress import ip_address
+
     from webarchiver.capture.base import CaptureResult
     from webarchiver.script_runtime import gateway as gateway_module
 
+    monkeypatch.setattr(
+        "webarchiver.capture.network_policy._resolve_host_addresses",
+        lambda _host, _port: (ip_address("93.184.216.34"),),
+    )
     monkeypatch.setattr(
         gateway_module,
         "request_url",
@@ -844,7 +875,7 @@ def test_plan_runner_gateway_fetch_does_not_enter_url_frontier(tmp_path, db, mon
         "from webarchiver.script_api import fetch_http\n"
         "SEEN = []\n"
         "def full(ctx):\n"
-        "    SEEN.append(fetch_http('https://example.com/active').content)\n",
+        "    SEEN.append(fetch_http('https://example.com/active').body)\n",
     )
     plan = register_plan(
         db,

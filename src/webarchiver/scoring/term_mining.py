@@ -49,7 +49,11 @@ LOW_BOUNDARY_ENTROPY = "low_boundary_entropy"
 class MinedDocument:
     text: str
     topic_score: int
-    document_key: str | None = None
+    document_key: str
+
+    def __post_init__(self) -> None:
+        if not isinstance(self.document_key, str) or not self.document_key:
+            raise ValueError("document_key must be a non-empty durable identity")
 
 
 @dataclass(frozen=True, slots=True)
@@ -784,10 +788,7 @@ def _entropy(counts: dict[str, int]) -> float:
 
 
 def _document_fold(document: MinedDocument, fold_count: int) -> int:
-    key = document.document_key or hashlib.sha256(
-        normalize_text(document.text).encode("utf-8")
-    ).hexdigest()
-    digest = hashlib.sha256(str(key).encode("utf-8")).digest()
+    digest = hashlib.sha256(document.document_key.encode("utf-8")).digest()
     return int.from_bytes(digest[:8], "big") % fold_count
 
 

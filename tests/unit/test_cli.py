@@ -200,7 +200,6 @@ def test_parser_includes_storage_audit_command() -> None:
     assert args.prefix == "get-artifacts/"
     assert args.limit == 5
     assert args.delete is False
-    assert args.min_age_seconds == 0
 
 
 def test_parser_includes_storage_health_command() -> None:
@@ -285,32 +284,6 @@ def test_parser_includes_site_ai_agent_preflight_command() -> None:
 
 
 
-
-
-
-
-
-
-
-
-def test_parser_includes_artifact_storage_missing_reference_repair_command() -> None:
-    parser = build_parser()
-
-    args = parser.parse_args(
-        [
-            "artifact-storage-missing-reference-repair",
-            "--prefix",
-            "get-artifacts/",
-            "--limit",
-            "25",
-            "--apply",
-        ]
-    )
-
-    assert args.command == "artifact-storage-missing-reference-repair"
-    assert args.prefix == "get-artifacts/"
-    assert args.limit == 25
-    assert args.apply is True
 
 
 
@@ -1465,65 +1438,6 @@ def test_main_site_ai_agent_preflight_exits_nonzero_when_not_ready(capsys) -> No
 
 
 
-def test_main_artifact_storage_missing_reference_repair_prints_summary(capsys) -> None:
-    session = MagicMock()
-    session_factory = MagicMock(return_value=session)
-    payload = {
-        "profile": "content-addressed-artifact-missing-reference-repair-executor-v1",
-        "repaired_count": 1,
-    }
-
-    with patch.object(
-        sys,
-        "argv",
-        [
-            "webarchiver",
-            "artifact-storage-missing-reference-repair",
-            "--prefix",
-            "get-artifacts/",
-            "--limit",
-            "25",
-            "--apply",
-        ],
-    ), patch("webarchiver.cli.operator_commands.SessionLocal", session_factory), patch(
-        "webarchiver.cli.operator_commands.repair_missing_artifact_storage_references",
-        return_value=payload,
-    ) as repair:
-        main()
-
-    session_factory.assert_called_once_with()
-    repair.assert_called_once_with(
-        session,
-        prefix="get-artifacts/",
-        limit=25,
-        apply_repairs=True,
-    )
-    session.commit.assert_called_once_with()
-    session.rollback.assert_not_called()
-    session.close.assert_called_once_with()
-    assert json.loads(capsys.readouterr().out) == payload
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
 def test_main_frontier_loop_runs_single_threaded_iteration_and_closes_session(capsys) -> None:
     db = MagicMock()
     session_factory = MagicMock(return_value=db)
@@ -1631,9 +1545,6 @@ def test_main_background_maintenance_daemon_prints_summary(capsys) -> None:
 
     daemon.assert_called_once_with(max_run_seconds=0.0, force_enabled=True)
     assert json.loads(capsys.readouterr().out) == payload
-
-
-
 
 
 

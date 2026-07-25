@@ -14,10 +14,10 @@ handles without returning proxy URLs, hosts, ports, labels, or credentials.
 chosen ``proxy_endpoint_id`` on the capture.
 
 Exploration is disabled unless ``WEBARCHIVER_SITE_AI_LIVE_EXPLORE=1``. There is
-no default fetch-count or pacing limit; deployments may set the compatibility
-environment controls when they explicitly need one. Cross-origin HTTP(S) URLs
-are accepted so an agent can inspect public API and media origins discovered
-while understanding a site.
+no default fetch-count or pacing limit; deployments may set the environment
+controls when they explicitly need one. Cross-origin HTTP(S) URLs are accepted
+so an agent can inspect public API and media origins discovered while
+understanding a site.
 """
 
 from __future__ import annotations
@@ -31,9 +31,20 @@ import time
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from typing import Any
-from urllib.parse import urlsplit
 
-from sqlalchemy import func
+from sqlalchemy import func, text
+
+from webarchiver.capture.network_policy import (
+    NetworkTargetBlocked,
+    require_public_http_url,
+)
+from webarchiver.db.session import ensure_savepoint_parent_transaction
+from webarchiver.replay.urlkey_index import (
+    ReplayUrlkeyIndexPersistenceError,
+    lock_capture_replay_settlement,
+    replay_urlkey_capture_index_is_persisted,
+    upsert_replay_urlkey_capture_index,
+)
 
 LIVE_EXPLORE_ENV = "WEBARCHIVER_SITE_AI_LIVE_EXPLORE"
 LIVE_MAX_FETCHES_ENV = "WEBARCHIVER_SITE_AI_LIVE_MAX_FETCHES"
@@ -45,14 +56,14 @@ AUTO_POOL_FETCH_ROUTE_ID = "pool:auto"
 DEFAULT_FETCH_ROUTE_ID = AUTO_POOL_FETCH_ROUTE_ID
 _BODY_HEAD_CHARS = 1200
 _URL_CHARS = 500
-_ROUTE_ID_CHARS = 100
+_OPAQUE_ROUTE_TOKEN_CHARS = 20
 _ROUTE_TOKEN_KEY = secrets.token_bytes(32)
-_TRANSPORT_ALIASES = {"playwright": "browser"}
 _VALID_TRANSPORTS = frozenset({"http", "browser"})
 # These statuses indicate that the selected route itself is the likely
 # failure surface. Other HTTP responses still prove that the request reached
 # the target and must not poison a shared proxy's health.
 _ROUTE_BLOCK_STATUSES = frozenset({403, 407, 429})
+_MAX_LIVE_SUPERSEDE_ROWS = 256
 
 _throttle_lock = threading.Lock()
 _last_fetch_monotonic: float | None = None
@@ -96,37 +107,34 @@ def live_min_interval_seconds(env: dict[str, str] | None = None) -> float:
 
 
 def _apex_capture_count(context: Any) -> int:
-    from webarchiver.db.enums import TriggerType
-    from webarchiver.db.models import ApexDomain, FullDomain, GetCapture, GetUrl
+    from webarchiver.db.models import ApexDomain
 
     apex = (
         context.db.query(ApexDomain)
         .filter(ApexDomain.id == int(context.apex_domain_id))
         .one_or_none()
     )
-    tracked_ids = {
+    return len({
         int(item)
         for item in ((apex.notes_json or {}).get("site_ai_live_capture_ids", []) if apex else [])
         if isinstance(item, int) and not isinstance(item, bool)
+    })
+
+
+def _live_fetch_budget_payload(
+    context: Any,
+    *,
+    used: int | None = None,
+) -> dict[str, int | None]:
+    """Return model-safe exploration budget telemetry without route material."""
+
+    limit = live_fetch_budget()
+    consumed = _apex_capture_count(context) if used is None else max(0, int(used))
+    return {
+        "used": consumed,
+        "limit": limit,
+        "remaining": None if limit is None else max(0, limit - consumed),
     }
-    # Backfill compatibility for MANUAL live rows written before the durable
-    # per-generation ID list existed. Passive seed captures and another apex's
-    # exploration must not spend this generation's optional budget.
-    current_apex_ids = {
-        int(capture_id)
-        for (capture_id,) in (
-            context.db.query(GetCapture.id)
-            .join(GetUrl, GetUrl.id == GetCapture.url_id)
-            .join(FullDomain, FullDomain.id == GetUrl.full_domain_id)
-            .filter(
-                FullDomain.apex_domain_id == int(context.apex_domain_id),
-                GetCapture.script_id == 0,
-                GetCapture.trigger_type == TriggerType.MANUAL,
-            )
-            .all()
-        )
-    }
-    return len(tracked_ids | current_apex_ids)
 
 
 def _supersede_previous_live_captures(context: Any, url_id: int) -> int:
@@ -134,23 +142,87 @@ def _supersede_previous_live_captures(context: Any, url_id: int) -> int:
     versions: soft-delete this URL's earlier live captures (script_id=0) so
     induction and historical validation see exactly one DOM per URL."""
     from webarchiver.db.enums import TriggerType
-    from webarchiver.db.models import GetCapture
+    from webarchiver.db.models import GetCapture, GetUrl, ReplayUrlkeyCaptureIndex
 
-    superseded = 0
-    rows = (
+    bind = context.db.get_bind()
+    dialect = bind.dialect.name if bind is not None else ""
+    url_query = context.db.query(GetUrl).filter(GetUrl.id == url_id)
+    if dialect == "sqlite":
+        context.db.execute(
+            text("UPDATE get_urls SET id = id WHERE id = :url_id"),
+            {"url_id": url_id},
+        )
+    else:
+        url_query = url_query.with_for_update()
+    url_row = url_query.one_or_none()
+    if url_row is None:
+        raise ReplayUrlkeyIndexPersistenceError(
+            "live capture supersession lost its URL identity"
+        )
+
+    capture_ids = tuple(
+        int(capture_id)
+        for (capture_id,) in (
+            context.db.query(GetCapture.id)
+            .filter(
+                GetCapture.url_id == url_id,
+                GetCapture.script_id == 0,
+                GetCapture.trigger_type == TriggerType.MANUAL,
+                GetCapture.is_deleted.is_(False),
+            )
+            .order_by(GetCapture.id.asc())
+            .limit(_MAX_LIVE_SUPERSEDE_ROWS + 1)
+            .all()
+        )
+    )
+    if not capture_ids:
+        return 0
+    if len(capture_ids) > _MAX_LIVE_SUPERSEDE_ROWS:
+        raise ReplayUrlkeyIndexPersistenceError(
+            "live capture supersession exceeds its row limit"
+        )
+    captures, replays = lock_capture_replay_settlement(
+        context.db,
+        capture_kind="get",
+        capture_ids=capture_ids,
+        max_rows=_MAX_LIVE_SUPERSEDE_ROWS,
+        exclusive=True,
+    )
+    if {int(row.id) for row in captures} != set(capture_ids) or {
+        int(row.capture_id) for row in replays
+    } != set(capture_ids):
+        raise ReplayUrlkeyIndexPersistenceError(
+            "live capture supersession found an incomplete Replay identity set"
+        )
+    deleted_replays = context.db.query(ReplayUrlkeyCaptureIndex).filter(
+        ReplayUrlkeyCaptureIndex.capture_kind == "get",
+        ReplayUrlkeyCaptureIndex.capture_id.in_(capture_ids),
+    ).delete(synchronize_session="fetch")
+    if deleted_replays != len(capture_ids):
+        raise ReplayUrlkeyIndexPersistenceError(
+            "live capture supersession found an incomplete Replay identity set"
+        )
+    superseded_at = datetime.now(UTC)
+    updated = (
         context.db.query(GetCapture)
         .filter(
-            GetCapture.url_id == url_id,
-            GetCapture.script_id == 0,
-            GetCapture.trigger_type == TriggerType.MANUAL,
+            GetCapture.id.in_(capture_ids),
             GetCapture.is_deleted.is_(False),
         )
-        .all()
+        .update(
+            {
+                GetCapture.is_deleted: True,
+                GetCapture.deleted_at: superseded_at,
+                GetCapture.updated_at: superseded_at,
+            },
+            synchronize_session="fetch",
+        )
     )
-    for row in rows:
-        row.is_deleted = True
-        superseded += 1
-    return superseded
+    if updated != len(capture_ids):
+        raise ReplayUrlkeyIndexPersistenceError(
+            "live capture supersession changed an unexpected number of rows"
+        )
+    return int(updated)
 
 
 def _throttle(min_interval: float) -> None:
@@ -190,7 +262,19 @@ def _opaque_route_id(proxy_endpoint_id: int, proxy_url: str) -> str:
         "utf-8", errors="surrogateescape"
     )
     digest = hmac.new(_ROUTE_TOKEN_KEY, material, hashlib.sha256).hexdigest()
-    return f"pool:{digest[:20]}"
+    return f"pool:{digest[:_OPAQUE_ROUTE_TOKEN_CHARS]}"
+
+
+def _safe_route_id_for_output(route_id: str) -> str:
+    if route_id in {DIRECT_FETCH_ROUTE_ID, AUTO_POOL_FETCH_ROUTE_ID}:
+        return route_id
+    prefix = "pool:"
+    token = route_id[len(prefix) :] if route_id.startswith(prefix) else ""
+    if len(token) == _OPAQUE_ROUTE_TOKEN_CHARS and all(
+        character in "0123456789abcdef" for character in token
+    ):
+        return route_id
+    return "unrecognized"
 
 
 def _as_utc(value: datetime | None) -> datetime | None:
@@ -326,6 +410,7 @@ def list_fetch_routes(context: Any, _arguments: dict[str, object] | None = None)
         "status": "ok",
         "default_route_id": default_route_id,
         "recommended_route_id": recommended_route_id,
+        "budget": _live_fetch_budget_payload(context),
         "probe_guidance": (
             "Representative success can justify reusing a route for similar requests. "
             "On connect, timeout, TLS, or blocking failure, retry through another available route."
@@ -348,7 +433,7 @@ def _resolve_fetch_route(context: Any, route_id: str) -> tuple[_ResolvedFetchRou
         return None, {
             "status": "error",
             "error": "fetch_route_unavailable",
-            "route_id": normalized[:_ROUTE_ID_CHARS],
+            "route_id": _safe_route_id_for_output(normalized),
             "reason": "pool_disabled",
         }
 
@@ -368,7 +453,7 @@ def _resolve_fetch_route(context: Any, route_id: str) -> tuple[_ResolvedFetchRou
             return None, {
                 "status": "error",
                 "error": "unknown_fetch_route",
-                "route_id": normalized[:_ROUTE_ID_CHARS],
+                "route_id": _safe_route_id_for_output(normalized),
             }
         available, reason = _endpoint_availability(
             matching,
@@ -379,7 +464,7 @@ def _resolve_fetch_route(context: Any, route_id: str) -> tuple[_ResolvedFetchRou
             return None, {
                 "status": "error",
                 "error": "fetch_route_unavailable",
-                "route_id": normalized[:_ROUTE_ID_CHARS],
+                "route_id": _safe_route_id_for_output(normalized),
                 "reason": reason,
             }
         state.sticky_proxy_id = int(matching.id)
@@ -392,7 +477,7 @@ def _resolve_fetch_route(context: Any, route_id: str) -> tuple[_ResolvedFetchRou
         return None, {
             "status": "error",
             "error": "fetch_route_unavailable",
-            "route_id": normalized[:_ROUTE_ID_CHARS],
+            "route_id": _safe_route_id_for_output(normalized),
             "reason": "no_available_endpoints",
         }
     resolved_id = (
@@ -418,24 +503,26 @@ def fetch_live_url(context: Any, arguments: dict[str, object]) -> dict[str, obje
     if not live_explore_enabled():
         return {"status": "error", "error": "live_exploration_disabled"}
     url = str(arguments.get("url") or "").strip()
-    requested_transport = str(arguments.get("transport") or "http").strip().lower()
-    transport = _TRANSPORT_ALIASES.get(requested_transport, requested_transport)
+    transport = str(arguments.get("transport") or "http").strip().lower()
     route_id = str(arguments.get("route_id") or DEFAULT_FETCH_ROUTE_ID).strip()
-    if urlsplit(url).scheme.casefold() not in {"http", "https"}:
-        return {"status": "error", "error": "invalid_url", "url": url[:_URL_CHARS]}
+    try:
+        require_public_http_url(url)
+    except NetworkTargetBlocked as exc:
+        return _network_target_error(exc)
     if transport not in _VALID_TRANSPORTS:
         return {
             "status": "error",
             "error": "invalid_transport",
-            "transport": requested_transport[:40],
+            "transport": transport[:40],
         }
-    budget = live_fetch_budget()
-    used = _apex_capture_count(context)
-    if budget is not None and used >= budget:
+    budget = _live_fetch_budget_payload(context)
+    used = int(budget["used"] or 0)
+    limit = budget["limit"]
+    if limit is not None and used >= limit:
         return {
             "status": "error",
             "error": "live_fetch_budget_exhausted",
-            "budget": {"used": used, "limit": budget},
+            "budget": budget,
         }
 
     route, route_error = _resolve_fetch_route(context, route_id)
@@ -452,6 +539,7 @@ def fetch_live_url(context: Any, arguments: dict[str, object]) -> dict[str, obje
             browser_kwargs: dict[str, object] = {
                 "proxy": route.proxy_url,
                 "fallback_to_requests": False,
+                "url_validator": require_public_http_url,
             }
             if route.proxy_endpoint_id is None:
                 browser_kwargs["ignore_capture_proxy"] = True
@@ -459,10 +547,20 @@ def fetch_live_url(context: Any, arguments: dict[str, object]) -> dict[str, obje
         else:
             from webarchiver.capture.requests_capture import fetch_url
 
-            fetch_kwargs: dict[str, object] = {"proxy": route.proxy_url}
+            fetch_kwargs: dict[str, object] = {
+                "proxy": route.proxy_url,
+                "url_validator": require_public_http_url,
+            }
             if route.proxy_endpoint_id is None:
                 fetch_kwargs.update(trust_env=False, ignore_capture_proxy=True)
             capture_result = fetch_url(url, **fetch_kwargs)
+        require_public_http_url(capture_result.final_url or url)
+    except NetworkTargetBlocked as exc:
+        # Redirect targets are screened by an HTTP request hook or browser
+        # routing and checked again before persistence. This does not pin the
+        # transport's DNS answer; the network layer must enforce egress policy.
+        # Never echo a target or resolved route: either may contain credentials.
+        return _network_target_error(exc)
     except Exception as exc:
         capture_result = None
         # Exception messages may contain the resolved proxy URL. Keep route
@@ -478,11 +576,18 @@ def fetch_live_url(context: Any, arguments: dict[str, object]) -> dict[str, obje
     from webarchiver.storage.shared import get_or_create_url, store_artifact
 
     try:
+        # SQLite's driver needs a physical root transaction before any shared
+        # get-or-create helper can open and release its conflict savepoint.
+        ensure_savepoint_parent_transaction(context.db)
         url_row = get_or_create_url(context.db, url)
         artifact = None
         content_type = None
         http_status = None
-        final_url = None
+        # A transport exception has no response URL, but the attempted public
+        # request URL is still the authoritative capture URL. Keeping it here
+        # lets failed captures receive the same strict Replay identity as
+        # successful responses instead of creating orphan Capture rows.
+        final_url = url
         if capture_result is not None:
             content_type = capture_result.content_type
             http_status = capture_result.status_code
@@ -492,7 +597,7 @@ def fetch_live_url(context: Any, arguments: dict[str, object]) -> dict[str, obje
                 body = capture_result.html.encode("utf-8", errors="surrogateescape")
             if body is None and capture_result.text_content is not None:
                 body = capture_result.text_content.encode("utf-8", errors="surrogateescape")
-            if body:
+            if body is not None:
                 artifact = store_artifact(context.db, body, content_type or "application/octet-stream")
         succeeded = (
             capture_result is not None
@@ -527,11 +632,18 @@ def fetch_live_url(context: Any, arguments: dict[str, object]) -> dict[str, obje
         )
         context.db.add(capture)
         context.db.flush()
+        upsert_replay_urlkey_capture_index(
+            context.db,
+            capture_kind="get",
+            capture_id=int(capture.id),
+        )
         from webarchiver.db.models import ApexDomain
 
         apex_row = (
             context.db.query(ApexDomain)
+            .populate_existing()
             .filter(ApexDomain.id == int(context.apex_domain_id))
+            .with_for_update()
             .one_or_none()
         )
         if apex_row is not None:
@@ -554,15 +666,26 @@ def fetch_live_url(context: Any, arguments: dict[str, object]) -> dict[str, obje
             )
             reporter(route.proxy_endpoint_id, now=finished_at)
             route.session_store.save(route.session_state)
-        url_row.last_capture_id = capture.id
         url_row.last_http_status = http_status
         url_row.last_attempted_at = finished_at
         if succeeded:
+            url_row.last_capture_id = capture.id
             url_row.last_success_at = finished_at
+            url_row.last_error_kind = None
             url_row.consecutive_failures = 0
         else:
             url_row.consecutive_failures = int(url_row.consecutive_failures or 0) + 1
             url_row.last_error_kind = (fetch_error or f"http_{http_status}")[:64]
+        if not replay_urlkey_capture_index_is_persisted(
+            context.db,
+            capture_kind="get",
+            capture_id=int(capture.id),
+            expected_url_id=int(url_row.id),
+            expected_url=url,
+        ):
+            raise ReplayUrlkeyIndexPersistenceError(
+                f"live fetch capture is missing its Replay identity: get:{int(capture.id)}"
+            )
         context.db.commit()
     except Exception:
         context.db.rollback()
@@ -581,7 +704,7 @@ def fetch_live_url(context: Any, arguments: dict[str, object]) -> dict[str, obje
         **({"artifact_id": int(artifact.id)} if artifact is not None else {}),
         "fetched_at": finished_at.isoformat(),
         **({"superseded_previous_captures": superseded} if superseded else {}),
-        "budget": {"used": used + 1, "limit": budget},
+        "budget": _live_fetch_budget_payload(context, used=used + 1),
     }
     if capture_result is not None:
         title = _title_of(capture_result.html)
@@ -598,6 +721,19 @@ def fetch_live_url(context: Any, arguments: dict[str, object]) -> dict[str, obje
     if fetch_error:
         payload["error"] = fetch_error
     return payload
+
+
+def _network_target_error(exc: NetworkTargetBlocked) -> dict[str, object]:
+    reason = str(exc)
+    if reason == "invalid_url":
+        return {"status": "error", "error": "invalid_url"}
+    if reason not in {"dns_resolution_failed", "non_public_target"}:
+        reason = "non_public_target"
+    return {
+        "status": "error",
+        "error": "network_target_blocked",
+        "reason": reason,
+    }
 
 
 def _route_response_ok(capture_result: object, http_status: object) -> bool:

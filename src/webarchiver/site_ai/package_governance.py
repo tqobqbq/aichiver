@@ -1,6 +1,8 @@
 from __future__ import annotations
 
 import ast
+from collections.abc import Iterator
+from contextlib import contextmanager
 from datetime import UTC, datetime
 from pathlib import Path
 
@@ -12,7 +14,8 @@ from webarchiver.application.crawl_plans import (
     register_plan,
 )
 from webarchiver.db.enums import ScriptStatus
-from webarchiver.db.models import ApexDomain, CrawlerScript, SiteAiPackage, SiteAiRecordView, SiteAiTrialRun
+from webarchiver.db.models import CrawlerScript, SiteAiPackage, SiteAiRecordView, SiteAiTrialRun
+from webarchiver.db.session import fail_closed_savepoint
 from webarchiver.route_packages.lifecycle import (
     PRODUCTION_PACKAGE_STATUSES,
     REJECTABLE_PACKAGE_STATUSES,
@@ -22,12 +25,46 @@ from webarchiver.route_packages.lifecycle import (
     reject_package,
     require_status,
 )
-from webarchiver.site_ai.gitops import snapshot_candidate_package
+from webarchiver.site_ai.audit_settlement import schedule_review_event
+from webarchiver.site_ai.git_settlement import schedule_approval_git_publication
+from webarchiver.site_ai.gitops import (
+    PackageGitError,
+    prepare_approval_package_commit,
+)
+from webarchiver.site_ai.governance_locks import (
+    PackageGovernanceIdentity,
+    SiteAiGovernanceConflict,
+    lock_current_package_trial_governance,
+    lock_expected_production_package_governance,
+    lock_package_governance,
+)
 from webarchiver.site_ai.historical_acceptance import assert_historical_acceptance
 from webarchiver.site_ai.records import STAGING_STAGE, clear_staging_records, promote_staging_records
-from webarchiver.site_ai.review_assets import append_review_event
 
 PRODUCTION_FINALIZE_THRESHOLD = 10
+
+
+@contextmanager
+def _candidate_approval_transaction(
+    db: Session,
+    *,
+    package: SiteAiPackage,
+) -> Iterator[None]:
+    """Fail closed when publication or SAVEPOINT settlement is uncertain."""
+
+    from webarchiver.site_ai.package_promotion import atomic_site_package_promotion
+
+    try:
+        # The savepoint exits first. A failed RELEASE therefore restores the
+        # file snapshot before the root rollback makes every DB outcome inert.
+        with atomic_site_package_promotion(db, package=package), fail_closed_savepoint(db):
+            yield
+    except BaseException:
+        # RELEASE may have succeeded server-side before the client observed an
+        # error. Only a root rollback can then prevent a later caller commit
+        # from publishing the already-merged approval mutations.
+        db.rollback()
+        raise
 
 
 def approve_candidate_package(
@@ -37,31 +74,64 @@ def approve_candidate_package(
     review_note: str | None = None,
     require_git_commit: bool = True,
 ) -> SiteAiPackage:
-    package = db.query(SiteAiPackage).filter(SiteAiPackage.id == package_id).one_or_none()
-    if package is None:
-        raise LookupError("site AI package not found")
+    apex, package = lock_package_governance(db, package_id=package_id)
     require_status(package_id=package_id, status=package.status, expected={"candidate"}, action="approve")
     if package.script_id is None:
         raise ValueError("site_ai package has no script_id")
-    staging_count = (
+    staging_run_id = str(package.staging_run_id or "").strip()
+    if not staging_run_id:
+        raise ValueError("site_ai package has no staging_run_id")
+    superseded = (
+        db.query(SiteAiPackage)
+        .filter(
+            SiteAiPackage.apex_domain_id == package.apex_domain_id,
+            SiteAiPackage.status.in_(PRODUCTION_PACKAGE_STATUSES),
+            SiteAiPackage.id != package.id,
+        )
+        .order_by(SiteAiPackage.id.asc())
+        .with_for_update()
+        .all()
+    )
+    accepted_trials = (
+        db.query(SiteAiTrialRun)
+        .filter(
+            SiteAiTrialRun.site_package_id == package.id,
+            SiteAiTrialRun.apex_domain_id == package.apex_domain_id,
+            SiteAiTrialRun.script_id == package.script_id,
+            SiteAiTrialRun.staging_run_id == staging_run_id,
+            SiteAiTrialRun.status == "candidate",
+            SiteAiTrialRun.acceptance_status == "accepted",
+            SiteAiTrialRun.promoted_at.is_(None),
+        )
+        .order_by(SiteAiTrialRun.id.asc())
+        .with_for_update()
+        .limit(2)
+        .all()
+    )
+    if len(accepted_trials) != 1:
+        raise ValueError(
+            "site_ai package does not have exactly one accepted current trial run"
+        )
+    accepted_trial = accepted_trials[0]
+    staging_exists = (
         db.query(SiteAiRecordView)
+        .with_entities(SiteAiRecordView.id)
         .filter(
             SiteAiRecordView.site_package_id == package.id,
             SiteAiRecordView.stage == STAGING_STAGE,
+            SiteAiRecordView.staging_run_id == staging_run_id,
             SiteAiRecordView.is_deleted.is_(False),
         )
-        .count()
+        .first()
     )
-    if staging_count <= 0:
+    if staging_exists is None:
         raise ValueError("site_ai package has no staging record_view rows to promote")
-    from webarchiver.site_ai.package_promotion import atomic_site_package_promotion
 
     assert_historical_acceptance(db, package=package)
-    with atomic_site_package_promotion(db, package=package):
+    with _candidate_approval_transaction(db, package=package):
         from webarchiver.site_ai.package_crawlers import registered_crawler_for_manifest
         from webarchiver.site_ai.package_lineage import load_package_manifest
 
-        apex = db.query(ApexDomain).filter(ApexDomain.id == package.apex_domain_id).one()
         production_manifest = load_package_manifest(Path(package.package_path))
         active_crawlers = [crawler for crawler in production_manifest.crawlers if crawler.active]
         if not active_crawlers:
@@ -77,23 +147,25 @@ def approve_candidate_package(
         promoted_count = promote_staging_records(db, package=package)
         if promoted_count <= 0:
             raise ValueError("site_ai package has no staging record_view rows to promote")
-        git_approval = snapshot_candidate_package(
-            package_path=package.package_path,
-            apex_hostname=package.apex_hostname,
-            package_id=package.id,
-        )
-        if require_git_commit and (not git_approval.get("managed") or not git_approval.get("commit")):
-            raise ValueError(f"site_ai package cannot be approved without a Git commit: {git_approval.get('reason') or git_approval.get('error') or 'commit_failed'}")
-        now = datetime.now(UTC)
-        superseded = (
-            db.query(SiteAiPackage)
-            .filter(
-                SiteAiPackage.apex_domain_id == package.apex_domain_id,
-                SiteAiPackage.status.in_(PRODUCTION_PACKAGE_STATUSES),
-                SiteAiPackage.id != package.id,
+        try:
+            prepared_git = prepare_approval_package_commit(
+                package_path=package.package_path,
+                apex_hostname=package.apex_hostname,
+                package_id=package.id,
             )
-            .all()
-        )
+        except PackageGitError as exc:
+            if require_git_commit:
+                raise ValueError(
+                    f"site_ai package cannot be approved without a Git commit: {exc}"
+                ) from exc
+            prepared_git = None
+        if require_git_commit and prepared_git is None:
+            raise ValueError(
+                "site_ai package cannot be approved without a Git commit: "
+                "not_in_git_worktree"
+            )
+        now = datetime.now(UTC)
+        accepted_trial.promoted_at = now
         for old in superseded:
             old.status = "frozen"
             if old.script_id is not None and int(old.script_id) != int(package.script_id):
@@ -102,7 +174,16 @@ def approve_candidate_package(
                     route_script_id=int(old.script_id),
                     package_dir=Path(old.package_path),
                 )
-        approve_package(package, review_note=review_note, approved_git_commit=_git_commit(git_approval), reviewed_at=now)
+        approve_package(
+            package,
+            review_note=review_note,
+            approved_git_commit=(
+                prepared_git.commit if prepared_git is not None else None
+            ),
+            reviewed_at=now,
+        )
+        if prepared_git is not None:
+            schedule_approval_git_publication(db, prepared_git)
         for script in scripts:
             script.reviewed_at = now
             script.review_note = review_note
@@ -190,19 +271,41 @@ def _validate_plan_module(plans_path: str, registrations) -> None:
 
 
 def reject_candidate_package(db: Session, *, package_id: int, review_note: str | None = None) -> SiteAiPackage:
-    package = db.query(SiteAiPackage).filter(SiteAiPackage.id == package_id).one_or_none()
-    if package is None:
-        raise LookupError("site AI package not found")
+    apex, package, trial = lock_current_package_trial_governance(
+        db,
+        package_id=package_id,
+    )
     require_status(package_id=package_id, status=package.status, expected=REJECTABLE_PACKAGE_STATUSES, action="be rejected")
     clear_staging_records(db, package=package)
     _drop_trial_schemas(db, package=package)
-    from webarchiver.site_ai.package_promotion import discard_review_package_files
+    from webarchiver.site_ai.package_promotion import (
+        schedule_review_package_files_discard,
+    )
 
-    discard_review_package_files(package=package)
+    schedule_review_package_files_discard(db, package=package)
     reject_package(package, review_note=review_note)
-    apex = db.query(ApexDomain).filter(ApexDomain.id == package.apex_domain_id).one_or_none()
-    if apex is not None:
-        apex.status = "active"
+    trial.status = "failed"
+    trial.consecutive_successes = 0
+    trial.acceptance_status = "needs_review"
+    trial.acceptance_reason = "package_rejected"
+    trial.review_note = review_note
+    trial.rejected_at = datetime.now(UTC)
+    if (
+        trial.promoted_at is not None
+        and package.script_id is not None
+        and int(apex.route_script_id) == int(package.script_id)
+    ):
+        apex.route_script_id = 0
+        script = (
+            db.query(CrawlerScript)
+            .filter(CrawlerScript.id == package.script_id)
+            .with_for_update()
+            .one_or_none()
+        )
+        if script is not None:
+            script.status = ScriptStatus.VALIDATED
+            script.is_active = False
+    apex.status = "active"
     db.flush()
     return package
 
@@ -231,15 +334,24 @@ def record_refused_generation(
     )
     db.add(package)
     db.flush()
-    append_review_event(
+    schedule_review_event(
+        db,
         package.package_path,
-        event="refuse_generation",
+        event_name="refuse_generation",
         payload={"profile": "site-ai-refusal-v1", **package.change_plan_json},
     )
     return package
 
 
-def record_production_success(db: Session, *, package: SiteAiPackage) -> SiteAiPackage:
+def record_production_success(
+    db: Session,
+    *,
+    identity: PackageGovernanceIdentity,
+) -> SiteAiPackage:
+    _apex, package = lock_expected_production_package_governance(
+        db,
+        identity=identity,
+    )
     package.production_success_count = (package.production_success_count or 0) + 1
     decision = production_checkpoint_decision(
         package_status=package.status,
@@ -261,6 +373,11 @@ def record_production_success(db: Session, *, package: SiteAiPackage) -> SiteAiP
 
 
 def mark_package_rewrite_started(db: Session, *, package: SiteAiPackage, rewrite_package_id: int) -> SiteAiPackage:
+    _apex, package = lock_package_governance(db, package_id=int(package.id))
+    if package.status != "frozen":
+        raise SiteAiGovernanceConflict(
+            f"site AI package {package.id} is no longer frozen for rewrite"
+        )
     if package.script_id is not None:
         pause_plans_with_publication_barrier(
             db,
@@ -268,9 +385,10 @@ def mark_package_rewrite_started(db: Session, *, package: SiteAiPackage, rewrite
             package_dir=Path(package.package_path),
         )
     evidence_cleared = mark_package_rewrite_in_progress(package, rewrite_package_id=rewrite_package_id)
-    append_review_event(
+    schedule_review_event(
+        db,
         package.package_path,
-        event="rewrite_started",
+        event_name="rewrite_started",
         payload={
             "profile": "site-ai-rewrite-started-v1",
             "rewrite_package_id": rewrite_package_id,
@@ -310,11 +428,6 @@ def _refusal_change_plan(generated_spec: dict[str, object] | None, refusal: dict
         "render_impact": "No site AI renderer will be promoted.",
         "rollback_plan": "Continue default capture.",
     }
-
-
-def _git_commit(payload: dict[str, object]) -> str | None:
-    value = payload.get("approved_commit") or payload.get("commit")
-    return str(value) if isinstance(value, str) and value else None
 
 
 __all__ = [

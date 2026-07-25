@@ -21,6 +21,7 @@ import json
 import multiprocessing
 import os
 import signal
+import stat
 import tempfile
 import threading
 import time
@@ -58,7 +59,8 @@ class PackagePublicationTimeout(RuntimeError):
 
 
 def _package_runtime_root(package_dir: Path) -> Path:
-    return Path(package_dir).resolve(strict=False).parent / ".runtime" / "plan-execution"
+    package = Path(os.path.abspath(os.fspath(Path(package_dir).expanduser())))
+    return package.parent / ".runtime" / "plan-execution"
 
 
 def _publication_path(package_dir: Path, route_script_id: int) -> Path:
@@ -70,7 +72,9 @@ def _publication_lock_path(package_dir: Path, route_script_id: int) -> Path:
 
 
 def _write_json_atomic(path: Path, payload: Mapping[str, object]) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
+    from webarchiver.site_ai.package_durability import sync_directory_durably
+
+    _mkdir_directory_chain_durably(path.parent)
     descriptor, temporary = tempfile.mkstemp(prefix=f".{path.name}.", dir=str(path.parent))
     try:
         with os.fdopen(descriptor, "w", encoding="utf-8") as handle:
@@ -78,10 +82,48 @@ def _write_json_atomic(path: Path, payload: Mapping[str, object]) -> None:
             handle.flush()
             os.fsync(handle.fileno())
         os.replace(temporary, path)
+        sync_directory_durably(path.parent)
     except BaseException:
         with contextlib.suppress(FileNotFoundError):
             os.unlink(temporary)
         raise
+
+
+def _mkdir_directory_chain_durably(directory: Path) -> None:
+    """Create and persist the fixed package-runtime directory chain."""
+
+    from webarchiver.site_ai.package_durability import sync_directory_durably
+
+    missing: list[Path] = []
+    cursor = Path(directory)
+    for _ in range(8):
+        try:
+            metadata = cursor.lstat()
+        except FileNotFoundError:
+            metadata = None
+        if metadata is not None:
+            if not stat.S_ISDIR(metadata.st_mode):
+                raise RuntimeError(
+                    f"package publication path is not a plain directory: {cursor}"
+                )
+            break
+        missing.append(cursor)
+        parent = cursor.parent
+        if parent == cursor:
+            raise RuntimeError("package publication directory has no durable parent")
+        cursor = parent
+    else:
+        raise RuntimeError("package publication directory chain is unexpectedly deep")
+    if not missing:
+        return
+    directory.mkdir(parents=True, exist_ok=True)
+    for created in missing:
+        if not stat.S_ISDIR(created.lstat().st_mode):
+            raise RuntimeError(
+                f"package publication path is not a plain directory: {created}"
+            )
+        sync_directory_durably(created)
+    sync_directory_durably(cursor)
 
 
 @contextlib.contextmanager
@@ -98,7 +140,7 @@ def _package_publication_lock(
     """
 
     lock_path = _publication_lock_path(package_dir, route_script_id)
-    lock_path.parent.mkdir(parents=True, exist_ok=True)
+    _mkdir_directory_chain_durably(lock_path.parent)
     with lock_path.open("a+b") as handle:
         try:
             import fcntl
@@ -315,6 +357,7 @@ class PlanProcessLimits:
     timeout_seconds: float
     no_progress_timeout_seconds: float | None
     terminate_grace_seconds: float
+    startup_timeout_seconds: float = 30.0
 
     def __post_init__(self) -> None:
         if self.timeout_seconds <= 0:
@@ -323,6 +366,8 @@ class PlanProcessLimits:
             raise ValueError("no_progress_timeout_seconds must be positive or None")
         if self.terminate_grace_seconds < 0:
             raise ValueError("terminate_grace_seconds must be non-negative")
+        if self.startup_timeout_seconds <= 0:
+            raise ValueError("startup_timeout_seconds must be positive")
 
 
 @dataclass(frozen=True, slots=True)
@@ -406,7 +451,21 @@ def limits_from_settings(
     grace = float(_setting(settings, "plan_process_terminate_grace_seconds", 2.0))
     if grace < 0:
         raise ValueError("plan_process_terminate_grace_seconds must be non-negative")
-    return PlanProcessLimits(timeout, no_progress, grace)
+    startup = float(
+        _setting(settings, "plan_process_startup_timeout_seconds", 30.0)
+    )
+    startup = _bounded(
+        startup,
+        minimum=0.01,
+        maximum=300.0,
+        name="plan_process_startup_timeout_seconds",
+    )
+    return PlanProcessLimits(
+        timeout_seconds=timeout,
+        no_progress_timeout_seconds=no_progress,
+        terminate_grace_seconds=grace,
+        startup_timeout_seconds=startup,
+    )
 
 
 def _manifest_limit_overrides(
@@ -626,18 +685,18 @@ def _plan_child_main(
     if scripts_root:
         os.environ["WEBARCHIVER_SCRIPTS_ROOT"] = str(scripts_root)
     reporter = _ChildProgress(connection)
-    _send_event(connection, {"kind": "started", "pid": os.getpid()})
     try:
         from webarchiver.application.crawl_plans import PlanRunner
         from webarchiver.db.session import build_session_factory
 
-        with bind_plan_progress(reporter):
-            # Process-local rate-limit state intentionally starts empty in each
-            # spawned plan slice. Script class overrides/settings are imported
-            # normally inside the child; no parent counters are transferred.
-            engine, session_factory = build_session_factory(str(database_url))
-            db = session_factory()
-            try:
+        # Process-local rate-limit state intentionally starts empty in each
+        # spawned plan slice. Script class overrides/settings are imported
+        # normally inside the child; no parent counters are transferred.
+        engine, session_factory = build_session_factory(str(database_url))
+        db = session_factory()
+        try:
+            _send_event(connection, {"kind": "started", "pid": os.getpid()})
+            with bind_plan_progress(reporter):
                 runner_kwargs: dict[str, object] = {}
                 if scripts_root:
                     root = Path(scripts_root).expanduser().resolve(strict=False)
@@ -652,9 +711,9 @@ def _plan_child_main(
                     force=force,
                     require_due=require_due,
                 )
-            finally:
-                db.close()
-                engine.dispose()
+        finally:
+            db.close()
+            engine.dispose()
         _send_event(connection, {"kind": "result", "outcome": asdict(outcome)})
     except BaseException as exc:
         _send_event(
@@ -924,68 +983,89 @@ class PlanProcessExecutor:
             process=process,
             grace_seconds=limits.terminate_grace_seconds,
         )
-        started_at = time.monotonic()
-        last_progress_at = started_at
+        spawned_at = time.monotonic()
+        execution_started_at: float | None = None
+        last_progress_at: float | None = None
         progress_events = 0
         result_payload: Mapping[str, object] | None = None
         error_payload: Mapping[str, object] | None = None
         timeout_kind: str | None = None
+
+        def consume_event(payload: object) -> None:
+            nonlocal execution_started_at, last_progress_at
+            nonlocal progress_events, result_payload, error_payload
+            if not isinstance(payload, Mapping):
+                return
+            kind = payload.get("kind")
+            if kind in {"started", "progress", "result", "error"}:
+                now = time.monotonic()
+                if execution_started_at is None:
+                    execution_started_at = now
+                    last_progress_at = now
+            if kind == "progress":
+                progress_events += 1
+                last_progress_at = time.monotonic()
+            elif kind == "result" and isinstance(payload.get("outcome"), Mapping):
+                result_payload = payload["outcome"]
+            elif kind == "error":
+                error_payload = payload
+
         try:
             process.start()
             child_conn.close()
             while True:
                 now = time.monotonic()
-                elapsed = now - started_at
-                if elapsed >= limits.timeout_seconds:
-                    timeout_kind = "wall_clock_timeout"
-                    break
-                if (
-                    limits.no_progress_timeout_seconds is not None
-                    and now - last_progress_at >= limits.no_progress_timeout_seconds
-                ):
-                    timeout_kind = "no_progress_timeout"
-                    break
-                poll_for = min(
-                    0.1,
-                    max(0.0, limits.timeout_seconds - elapsed),
-                    max(
-                        0.0,
-                        (limits.no_progress_timeout_seconds - (now - last_progress_at))
+                if execution_started_at is None:
+                    remaining = limits.startup_timeout_seconds - (now - spawned_at)
+                    if remaining <= 0:
+                        timeout_kind = "startup_timeout"
+                        break
+                    poll_for = min(PACKAGE_EXECUTION_POLL_SECONDS, remaining)
+                else:
+                    elapsed = now - execution_started_at
+                    if elapsed >= limits.timeout_seconds:
+                        timeout_kind = "wall_clock_timeout"
+                        break
+                    assert last_progress_at is not None
+                    no_progress_remaining = (
+                        limits.no_progress_timeout_seconds - (now - last_progress_at)
                         if limits.no_progress_timeout_seconds is not None
-                        else PACKAGE_EXECUTION_POLL_SECONDS,
-                    ),
-                )
+                        else PACKAGE_EXECUTION_POLL_SECONDS
+                    )
+                    if no_progress_remaining <= 0:
+                        timeout_kind = "no_progress_timeout"
+                        break
+                    poll_for = min(
+                        PACKAGE_EXECUTION_POLL_SECONDS,
+                        max(0.0, limits.timeout_seconds - elapsed),
+                        max(0.0, no_progress_remaining),
+                    )
                 if parent_conn.poll(poll_for):
                     try:
-                        event = parent_conn.recv()
+                        payload = parent_conn.recv()
                     except (EOFError, OSError):
-                        event = None
-                    if isinstance(event, Mapping):
-                        kind = event.get("kind")
-                        if kind == "progress":
-                            progress_events += 1
-                            last_progress_at = time.monotonic()
-                        elif kind == "result":
-                            result_payload = event.get("outcome") if isinstance(event.get("outcome"), Mapping) else None
-                        elif kind == "error":
-                            error_payload = event
+                        payload = None
+                    consume_event(payload)
                 if not process.is_alive():
                     # Drain events sent just before process exit.
                     while parent_conn.poll(0):
                         try:
-                            event = parent_conn.recv()
+                            payload = parent_conn.recv()
                         except (EOFError, OSError):
                             break
-                        if isinstance(event, Mapping):
-                            if event.get("kind") == "result" and isinstance(event.get("outcome"), Mapping):
-                                result_payload = event["outcome"]
-                            elif event.get("kind") == "error":
-                                error_payload = event
+                        consume_event(payload)
                     process.join(timeout=1.0)
                     break
             if timeout_kind is not None:
                 handle.terminate()
-                reason = f"plan {timeout_kind} after {limits.timeout_seconds if timeout_kind == 'wall_clock_timeout' else limits.no_progress_timeout_seconds:g}s"
+                timeout_seconds = (
+                    limits.startup_timeout_seconds
+                    if timeout_kind == "startup_timeout"
+                    else limits.timeout_seconds
+                    if timeout_kind == "wall_clock_timeout"
+                    else limits.no_progress_timeout_seconds
+                )
+                reason = f"plan {timeout_kind} after {float(timeout_seconds):g}s"
                 outcome = _settle_external_failure(
                     self._session_factory,
                     snapshot,

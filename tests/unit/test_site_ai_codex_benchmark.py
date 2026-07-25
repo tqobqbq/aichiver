@@ -4,9 +4,10 @@ import inspect
 import json
 from argparse import Namespace
 from contextlib import nullcontext
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from types import SimpleNamespace
+from urllib.parse import quote, unquote, urlsplit
 
 import pytest
 
@@ -34,6 +35,7 @@ def _args(**overrides):
         "proxy": None,
         "timeout_seconds": None,
         "model": None,
+        "effort": None,
     }
     values.update(overrides)
     return Namespace(**values)
@@ -111,6 +113,74 @@ def test_parser_allows_only_the_site_ai_codex_model_allowlist() -> None:
         benchmark.build_parser().parse_args(["--model", "gpt-5.6-unknown"])
 
 
+@pytest.mark.parametrize(
+    "effort",
+    benchmark.SITE_AI_CODEX_ALLOWED_REASONING_EFFORTS,
+)
+def test_parser_allows_the_full_codex_effort_matrix(effort: str) -> None:
+    assert benchmark.build_parser().parse_args(["--effort", effort]).effort == effort
+
+
+def test_parser_rejects_unknown_codex_effort() -> None:
+    with pytest.raises(SystemExit):
+        benchmark.build_parser().parse_args(["--effort", "extreme"])
+
+
+def test_live_parser_defaults_are_bounded_for_real_site_evaluation() -> None:
+    args = benchmark.build_parser().parse_args(["--fixture", "live"])
+
+    assert args.live_max_fetches == 24
+    assert args.live_min_interval_seconds == 2.0
+    assert args.passive_max_rounds == 2
+    assert args.passive_max_wait_seconds == 30.0
+    assert args.proxy_cooldown_seconds == 5.0
+    assert args.autonomous_session_timeout_seconds == 1800.0
+    overlay = benchmark.live_environment_settings(args)
+    assert overlay is not None
+    assert overlay["WEBARCHIVER_SITE_AI_LIVE_MAX_FETCHES"] == "24"
+    assert overlay["WEBARCHIVER_SITE_AI_LIVE_MIN_INTERVAL_SECONDS"] == "2.0"
+    assert overlay["WEBARCHIVER_PLAN_MAX_FETCHES"] == "20"
+    assert overlay["WEBARCHIVER_PLAN_MAX_SECONDS"] == "120.0"
+    assert overlay[benchmark.AUTONOMOUS_SESSION_TIMEOUT_ENV] == "1800.0"
+    assert overlay["WEBARCHIVER_SITE_AI_DRAFT_LIVE_MAX_CHECKS"] == "12"
+    assert (
+        overlay["WEBARCHIVER_SITE_AI_DRAFT_LIVE_MAX_FETCHES_PER_CHECK"]
+        == "12"
+    )
+    assert (
+        overlay["WEBARCHIVER_SITE_AI_DRAFT_LIVE_CHECK_TIMEOUT_SECONDS"]
+        == "120.0"
+    )
+    assert (
+        overlay["WEBARCHIVER_SITE_AI_DRAFT_LIVE_TOTAL_TIMEOUT_SECONDS"]
+        == "360.0"
+    )
+    assert "WEBARCHIVER_PROXY_COOLDOWN_SECONDS" not in overlay
+
+    args.proxy = "http://proxy.invalid"
+    proxied_overlay = benchmark.live_environment_settings(args)
+    assert proxied_overlay is not None
+    assert proxied_overlay["WEBARCHIVER_PROXY_COOLDOWN_SECONDS"] == "5.0"
+
+
+def test_non_live_fixture_does_not_inject_evaluation_only_live_budgets() -> None:
+    args = benchmark.build_parser().parse_args(["--fixture", "synthetic"])
+    assert benchmark.live_environment_settings(args) is None
+
+
+@pytest.mark.parametrize("timeout", [0.0, -1.0, float("nan"), float("inf")])
+def test_live_overlay_rejects_invalid_autonomous_session_deadline(
+    timeout: float,
+) -> None:
+    args = benchmark.build_parser().parse_args(["--fixture", "live"])
+    args.autonomous_session_timeout_seconds = timeout
+    with pytest.raises(
+        ValueError,
+        match="autonomous-session-timeout-seconds",
+    ):
+        benchmark.live_environment_settings(args)
+
+
 def test_lookup_record_field_prefers_flat_codec_key_before_nested_path() -> None:
     record = {
         "author.name": "flat value",
@@ -166,8 +236,8 @@ def test_autonomous_visible_capture_ids_come_from_final_live_checks(
         encoding="utf-8",
     )
 
-    assert benchmark.bootstrap_capture_ids_from_run(run_dir) == [7, 9, 11]
-    assert benchmark.bootstrap_capture_ids_from_run(
+    assert benchmark.declared_source_capture_ids_from_run(run_dir) == [7, 9, 11]
+    assert benchmark.declared_source_capture_ids_from_run(
         run_dir,
         generation_result={
             "authored": {
@@ -175,9 +245,13 @@ def test_autonomous_visible_capture_ids_come_from_final_live_checks(
             }
         },
     ) == [3, 5]
+    assert benchmark.declared_source_capture_ids_from_run(
+        run_dir,
+        generation_result={"authored": {"live_checks": []}},
+    ) == []
 
 
-def test_legacy_bootstrap_capture_ids_keep_priority_over_final_declaration(
+def test_legacy_write_bootstrap_is_never_a_source_capture_declaration(
     tmp_path: Path,
 ) -> None:
     run_dir = tmp_path / "run"
@@ -187,14 +261,7 @@ def test_legacy_bootstrap_capture_ids_keep_priority_over_final_declaration(
         encoding="utf-8",
     )
 
-    assert benchmark.bootstrap_capture_ids_from_run(
-        run_dir,
-        generation_result={
-            "authored": {
-                "live_checks": [{"source_capture_ids": [3, 5]}]
-            }
-        },
-    ) == [6, 8]
+    assert benchmark.declared_source_capture_ids_from_run(run_dir) == []
 
 
 def test_live_fixture_report_uses_mapped_subject_context_field() -> None:
@@ -228,7 +295,10 @@ def test_apex_subject_mapping_does_not_change_base_prompt_fingerprint(
     assert benchmark.prompt_disclosure_fingerprint() == before
 
 
-def test_configured_environment_sets_and_restores_explicit_model(tmp_path: Path, monkeypatch) -> None:
+def test_configured_environment_sets_and_restores_explicit_model_and_effort(
+    tmp_path: Path,
+    monkeypatch,
+) -> None:
     repo = Path(__file__).resolve().parents[2]
     paths = benchmark.build_evaluation_paths(
         repo_root=repo,
@@ -237,16 +307,26 @@ def test_configured_environment_sets_and_restores_explicit_model(tmp_path: Path,
         output=str(tmp_path / "report.json"),
     )
     monkeypatch.setenv(benchmark.SITE_AI_CODEX_MODEL_ENV, "gpt-5.6-sol")
+    monkeypatch.setenv(benchmark.SITE_AI_CODEX_REASONING_EFFORT_ENV, "medium")
 
     with benchmark.configured_environment(
         paths,
         proxy=None,
         timeout_seconds=None,
         model="gpt-5.6-terra",
+        reasoning_effort="ultra",
     ):
         assert benchmark.os.environ[benchmark.SITE_AI_CODEX_MODEL_ENV] == "gpt-5.6-terra"
+        assert (
+            benchmark.os.environ[benchmark.SITE_AI_CODEX_REASONING_EFFORT_ENV]
+            == "ultra"
+        )
 
     assert benchmark.os.environ[benchmark.SITE_AI_CODEX_MODEL_ENV] == "gpt-5.6-sol"
+    assert (
+        benchmark.os.environ[benchmark.SITE_AI_CODEX_REASONING_EFFORT_ENV]
+        == "medium"
+    )
 
 
 def test_configured_environment_clears_and_restores_inherited_build_timeout(
@@ -301,11 +381,11 @@ def test_configured_environment_rejects_invalid_timeout_before_mutation(
 
 def test_proxy_audit_records_endpoint_without_credentials() -> None:
     assert benchmark.proxy_audit(None) == {"configured": False}
-    assert benchmark.proxy_audit("http://user:secret@127.0.0.1:20171") == {
+    assert benchmark.proxy_audit("http://user:secret@127.0.0.1:10808") == {
         "configured": True,
         "scheme": "http",
         "hostname": "127.0.0.1",
-        "port": 20171,
+        "port": 10808,
         "credentials_present": True,
     }
 
@@ -608,7 +688,7 @@ def test_model_mcp_visibility_probe_requires_one_successful_live_route_call(
     assert result["model_invoked"] is True
 
 
-def test_model_mcp_visibility_probe_retries_once_after_response_without_tool(
+def test_model_mcp_visibility_probe_does_not_fresh_retry_after_response_without_tool(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -626,27 +706,13 @@ def test_model_mcp_visibility_probe_retries_once_after_response_without_tool(
 
     def fake_turn(**kwargs):
         calls.append(kwargs)
-        if len(calls) == 1:
-            return SimpleNamespace(
-                envelope=SimpleNamespace(reason="true"),
-                metrics={
-                    "event_type_counts": {"turn.started": 1, "turn.completed": 1},
-                    "completed_item_count": 1,
-                    "tool_call_count": 0,
-                    "tool_name_counts": {},
-                    "tool_error_name_counts": {},
-                    "usage": {"output_tokens": 4},
-                },
-            )
         return SimpleNamespace(
-            envelope=SimpleNamespace(reason="route tool response observed"),
+            envelope=SimpleNamespace(reason="true"),
             metrics={
                 "event_type_counts": {"turn.started": 1, "turn.completed": 1},
                 "completed_item_count": 1,
-                "tool_call_count": 1,
-                "tool_name_counts": {
-                    "mcp__webarchiver__list_fetch_routes": 1,
-                },
+                "tool_call_count": 0,
+                "tool_name_counts": {},
                 "tool_error_name_counts": {},
                 "usage": {"output_tokens": 4},
             },
@@ -660,24 +726,23 @@ def test_model_mcp_visibility_probe_retries_once_after_response_without_tool(
         apex_hostname="example.test",
     )
 
-    assert result["status"] == "ok"
-    assert result["passed"] is True
-    assert result["probe_attempt_count"] == 2
-    assert result["retry_attempted"] is True
-    assert result["retry_trigger"] == "response_without_tool_call"
-    assert result["successful_tool_calls"] == 1
-    assert result["tool_call_count"] == 1
-    assert result["gate_evidence"] == "telemetry_exact_tool_call"
-    assert all(call["resume_session"] is None for call in calls)
+    assert result["status"] == "failed"
+    assert result["passed"] is False
+    assert result["probe_attempt_count"] == 1
+    assert result["failure_kind"] == "response_without_tool_call"
+    assert result["successful_tool_calls"] == 0
+    assert result["tool_call_count"] == 0
+    assert result["gate_evidence"] == "none"
+    assert len(calls) == 1
+    assert calls[0]["resume_session"] is None
     assert "After the required brief commentary update" in calls[0]["prompt"]
     assert "first tool action must be one real invocation" in calls[0]["prompt"]
     assert "do not emit the final envelope" in calls[0]["prompt"]
-    assert "text such as 'true' or 'success' is not proof" in calls[1]["prompt"]
     assert result["probe_attempts"][0]["tool_call_count"] == 0
-    assert result["probe_attempts"][1]["tool_call_count"] == 1
+    assert "retry_attempted" not in result
 
 
-def test_model_mcp_visibility_probe_does_not_accept_text_after_retry(
+def test_model_mcp_visibility_probe_does_not_accept_text_claims(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -716,15 +781,15 @@ def test_model_mcp_visibility_probe_does_not_accept_text_after_retry(
         apex_hostname="example.test",
     )
 
-    assert calls == 2
+    assert calls == 1
     assert result["status"] == "failed"
     assert result["passed"] is False
-    assert result["retry_attempted"] is True
     assert result["failure_kind"] == "response_without_tool_call"
     assert result["successful_tool_calls"] == 0
     assert result["tool_call_count"] == 0
     assert result["gate_evidence"] == "none"
     assert result["text_claims_satisfy_gate"] is False
+    assert "retry_attempted" not in result
 
 
 def test_model_mcp_visibility_probe_rejects_missing_or_failed_tool_call(
@@ -766,7 +831,7 @@ def test_model_mcp_visibility_probe_rejects_missing_or_failed_tool_call(
     assert result["successful_tool_calls"] == 0
     assert result["failure_kind"] == "expected_tool_call_failed"
     assert result["probe_attempt_count"] == 1
-    assert result["retry_attempted"] is False
+    assert "retry_attempted" not in result
 
 
 def test_model_mcp_visibility_probe_distinguishes_dispatched_zero_progress_timeout(
@@ -792,7 +857,7 @@ def test_model_mcp_visibility_probe_distinguishes_dispatched_zero_progress_timeo
         "usage": {"total_tokens": 0},
         "attempts": [
             {
-                "kind": "local_config_compat",
+                "kind": "resume",
                 "timed_out": True,
                 "event_type_counts": {"thread.started": 1, "turn.started": 1},
                 "tool_call_count": 0,
@@ -823,7 +888,7 @@ def test_model_mcp_visibility_probe_distinguishes_dispatched_zero_progress_timeo
     assert result["zero_progress_timeout"] is True
     assert result["failure_kind"] == "provider_zero_progress_timeout"
     assert result["probe_attempt_count"] == 1
-    assert result["retry_attempted"] is False
+    assert "retry_attempted" not in result
 
 
 def test_initial_passive_crawl_retries_in_a_new_sweep_round(
@@ -849,16 +914,38 @@ def test_initial_passive_crawl_retries_in_a_new_sweep_round(
     db.commit()
     outcomes = [
         {"url_id": rows[0].id, "url": urls[0], "status": "failed"},
-        {"url_id": rows[1].id, "url": urls[1], "status": "captured"},
-        {"url_id": rows[2].id, "url": urls[2], "status": "captured"},
+        {
+            "url_id": rows[1].id,
+            "url": urls[1],
+            "status": "captured",
+            "capture_id": 102,
+        },
+        {
+            "url_id": rows[2].id,
+            "url": urls[2],
+            "status": "captured",
+            "capture_id": 103,
+        },
         None,
         {
             "url_id": rows[0].id,
             "url": urls[0],
             "status": "rate_limited",
             "retry_after_seconds": 2.5,
+            "sent_count": 0,
         },
-        {"url_id": rows[0].id, "url": urls[0], "status": "captured"},
+        {
+            "url_id": rows[0].id,
+            "url": urls[0],
+            "status": "capture_deferred",
+            "retry_after_seconds": 1.5,
+        },
+        {
+            "url_id": rows[0].id,
+            "url": urls[0],
+            "status": "captured",
+            "capture_id": 101,
+        },
     ]
     waits: list[float] = []
     exclusions: list[set[int]] = []
@@ -891,18 +978,27 @@ def test_initial_passive_crawl_retries_in_a_new_sweep_round(
         result = benchmark.run_initial_passive_crawl(
             db,
             entry_urls=urls,
-            max_rounds=3,
+            max_rounds=2,
         )
 
         assert result["passed"] is True
         assert result["success_count"] == 3
+        assert result["passive_entry_capture_ids"] == [101, 102, 103]
         assert result["attempt_counts"] == {
-            str(rows[0].id): 3,
+            str(rows[0].id): 2,
             str(rows[1].id): 1,
             str(rows[2].id): 1,
         }
-        assert waits == [2.5]
+        assert result["deferral_counts"] == {
+            str(rows[0].id): 2,
+            str(rows[1].id): 0,
+            str(rows[2].id): 0,
+        }
+        assert waits == [2.5, 1.5]
         assert result["rate_limit_wait_seconds"] == 2.5
+        assert result["capture_deferred_wait_seconds"] == 1.5
+        assert result["total_wait_seconds"] == 4.0
+        assert result["wait_budget_exhausted"] is False
         assert exclusions == [
             set(),
             set(),
@@ -910,7 +1006,84 @@ def test_initial_passive_crawl_retries_in_a_new_sweep_round(
             {rows[1].id, rows[2].id},
             {rows[1].id, rows[2].id},
             {rows[1].id, rows[2].id},
+            {rows[1].id, rows[2].id},
         ]
+    finally:
+        db.close()
+        engine.dispose()
+        benchmark._clear_codebook_caches()
+
+
+def test_initial_passive_crawl_stops_when_deferral_exceeds_wait_budget(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from webarchiver.application import archive_service, frontier
+    from webarchiver.db.session import Base, build_session_factory
+    from webarchiver.storage.shared import get_or_create_url
+
+    engine, factory = build_session_factory(
+        f"sqlite+pysqlite:///{tmp_path / 'passive-wait-budget.sqlite3'}"
+    )
+    Base.metadata.create_all(engine)
+    db = factory()
+    url = "https://example.test/one"
+    row = get_or_create_url(db, url)
+    db.commit()
+    outcomes = [
+        {
+            "url_id": row.id,
+            "url": url,
+            "status": "capture_deferred",
+            "retry_after_seconds": 31.0,
+        },
+        {
+            "url_id": row.id,
+            "url": url,
+            "status": "captured",
+            "capture_id": 101,
+        },
+    ]
+    waits: list[float] = []
+
+    class FakeRunner:
+        def __init__(self, **_kwargs):
+            pass
+
+        def clear_runtime_frontier_queue(self):
+            pass
+
+        def flush(self, _db):
+            return 0
+
+    class FakeService:
+        def __init__(self, *, frontier_runner, site_ai_generation_policy):
+            self.frontier_runner = frontier_runner
+            self.site_ai_generation_policy = site_ai_generation_policy
+
+        def run_next_frontier(self, _db, *, discover, exclude_url_ids=None):
+            assert discover is False
+            return outcomes.pop(0)
+
+    monkeypatch.setattr(frontier, "FrontierRunner", FakeRunner)
+    monkeypatch.setattr(archive_service, "ArchiveService", FakeService)
+    monkeypatch.setattr(benchmark.time, "sleep", waits.append)
+
+    try:
+        result = benchmark.run_initial_passive_crawl(
+            db,
+            entry_urls=[url],
+            max_rounds=2,
+            max_wait_seconds=30.0,
+        )
+
+        assert result["passed"] is False
+        assert result["attempt_counts"] == {str(row.id): 0}
+        assert result["deferral_counts"] == {str(row.id): 1}
+        assert result["wait_budget_exhausted"] is True
+        assert result["total_wait_seconds"] == 0.0
+        assert waits == []
+        assert len(outcomes) == 1
     finally:
         db.close()
         engine.dispose()
@@ -930,6 +1103,7 @@ def test_preflight_records_model_fallback_and_prompt_disclosure_versions(tmp_pat
     )
     monkeypatch.setenv("WEBARCHIVER_LLM_CLI_PROVIDER", "codex")
     monkeypatch.setenv(benchmark.SITE_AI_CODEX_MODEL_ENV, "gpt-5.6-terra")
+    monkeypatch.setenv(benchmark.SITE_AI_CODEX_REASONING_EFFORT_ENV, "high")
     monkeypatch.delenv("WEBARCHIVER_LLM_CLI_TIMEOUT_SECONDS", raising=False)
     monkeypatch.setattr(site_ai_preflight, "build_site_ai_agent_preflight", lambda: {"status": "ready"})
     monkeypatch.setattr(cli_runtime, "codex_config_overrides", lambda: [])
@@ -950,10 +1124,38 @@ def test_preflight_records_model_fallback_and_prompt_disclosure_versions(tmp_pat
 
     assert result["status"] == "ready"
     assert result["checks"]["build_timeout_valid"] is True
-    assert result["checks"]["build_timeout_configured"] is True
     assert result["build"]["timeout_seconds"] is None
+    assert result["checks"]["stream_budget_ready"] is True
+    assert result["build"]["stream_budget"] == {
+        "profile": "webarchiver-codex-stream-budget-v1",
+        "status": "configured",
+        "configured": True,
+        "limits": {
+            "completed_tool_calls": 160,
+            "cumulative_total_tokens": 12_000_000,
+            "uncached_input_plus_output_tokens": 1_000_000,
+        },
+        "selection_sources": {
+            "completed_tool_calls": "default",
+            "cumulative_total_tokens": "default",
+            "uncached_input_plus_output_tokens": "default",
+        },
+        "invalid_fields": [],
+    }
     assert result["model"]["model"] == "gpt-5.6-terra"
-    assert result["model"]["reasoning_effort"] == "xhigh"
+    assert result["model"]["reasoning_effort"] == "high"
+    assert result["model"]["reasoning_effort_selection_source"] == "environment"
+    assert result["model"]["reasoning_fixed_by_production_code"] is False
+    assert result["model"]["reasoning_effort_fixed_for_run"] is True
+    assert result["model"]["automatic_reasoning_effort_switch"] is False
+    assert result["checks"]["selected_reasoning_effort_allowed"] is True
+    assert result["checks"]["explicit_reasoning_effort_fallback_only"] is True
+    assert result["model"]["reasoning_effort_policy"] == {
+        "mode": "explicit_new_run_only",
+        "fixed_for_run": True,
+        "automatic_retry": False,
+        "allowed_alternatives": ["xhigh", "max", "ultra"],
+    }
     assert result["checks"]["unified_exec_enabled"] is True
     assert result["model"]["unified_exec_enabled"] is True
     assert result["model"]["mcp_tool_transport"] == "unified_exec"
@@ -971,18 +1173,6 @@ def test_preflight_records_model_fallback_and_prompt_disclosure_versions(tmp_pat
     )
     assert len(result["prompt"]["build_control_schema_sha256"]) == 64
     assert result["prompt"]["generation_guide_version"] == benchmark.GENERATION_GUIDE_VERSION
-    assert len(result["prompt"]["select_sha256"]) == 64
-    assert result["prompt"]["select_bytes"] == len(
-        benchmark.DEFAULT_SELECT_PROMPT.encode("utf-8")
-    )
-    assert len(result["prompt"]["live_select_sha256"]) == 64
-    assert result["prompt"]["live_select_bytes"] == len(
-        benchmark.LIVE_EXPLORE_SELECT_PROMPT.encode("utf-8")
-    )
-    assert len(result["prompt"]["write_sha256"]) == 64
-    assert result["prompt"]["write_bytes"] == len(
-        benchmark.DEFAULT_WRITE_PROMPT.encode("utf-8")
-    )
     assert result["prompt"]["generation_guide_content_bytes"] > 0
     assert len(result["prompt"]["generation_guide_content_sha256"]) == 64
 
@@ -993,8 +1183,22 @@ def test_preflight_records_model_fallback_and_prompt_disclosure_versions(tmp_pat
     )
     assert invalid_timeout["status"] == "not_ready"
     assert invalid_timeout["checks"]["build_timeout_valid"] is False
-    assert invalid_timeout["checks"]["build_timeout_configured"] is False
     monkeypatch.delenv("WEBARCHIVER_LLM_CLI_TIMEOUT_SECONDS")
+
+    monkeypatch.setenv(
+        "WEBARCHIVER_SITE_AI_CODEX_STREAM_MAX_TOOL_CALLS",
+        "0",
+    )
+    invalid_budget = benchmark.build_evaluation_preflight(
+        paths,
+        fixture_manifest={"visible_page_count": 1, "page_ids_disjoint": True},
+    )
+    assert invalid_budget["status"] == "not_ready"
+    assert invalid_budget["checks"]["stream_budget_ready"] is False
+    assert invalid_budget["build"]["stream_budget"]["invalid_fields"] == [
+        "completed_tool_calls"
+    ]
+    monkeypatch.delenv("WEBARCHIVER_SITE_AI_CODEX_STREAM_MAX_TOOL_CALLS")
 
     monkeypatch.setenv(benchmark.SITE_AI_CODEX_MODEL_ENV, "gpt-5.6-unknown")
     invalid = benchmark.build_evaluation_preflight(
@@ -1004,6 +1208,34 @@ def test_preflight_records_model_fallback_and_prompt_disclosure_versions(tmp_pat
     assert invalid["status"] == "not_ready"
     assert invalid["checks"]["selected_model_allowed"] is False
     assert invalid["model"]["selection_valid"] is False
+
+    monkeypatch.setenv(benchmark.SITE_AI_CODEX_MODEL_ENV, "gpt-5.6-luna")
+    monkeypatch.setenv(benchmark.SITE_AI_CODEX_REASONING_EFFORT_ENV, "extreme")
+    invalid_effort = benchmark.build_evaluation_preflight(
+        paths,
+        fixture_manifest={"visible_page_count": 1, "page_ids_disjoint": True},
+    )
+    assert invalid_effort["status"] == "not_ready"
+    assert invalid_effort["checks"]["selected_reasoning_effort_allowed"] is False
+    assert invalid_effort["model"]["reasoning_effort_selection_valid"] is False
+
+    monkeypatch.setenv(benchmark.SITE_AI_CODEX_REASONING_EFFORT_ENV, "ultra")
+    luna_ultra = benchmark.build_evaluation_preflight(
+        paths,
+        fixture_manifest={"visible_page_count": 1, "page_ids_disjoint": True},
+    )
+    assert luna_ultra["status"] == "not_ready"
+    assert luna_ultra["checks"]["selected_reasoning_effort_allowed"] is False
+    assert "ultra" not in luna_ultra["model"]["allowed_reasoning_efforts"]
+
+    monkeypatch.setenv(benchmark.SITE_AI_CODEX_MODEL_ENV, "gpt-5.6-terra")
+    terra_ultra = benchmark.build_evaluation_preflight(
+        paths,
+        fixture_manifest={"visible_page_count": 1, "page_ids_disjoint": True},
+    )
+    assert terra_ultra["status"] == "ready"
+    assert terra_ultra["checks"]["selected_reasoning_effort_allowed"] is True
+    assert terra_ultra["model"]["reasoning_effort"] == "ultra"
 
 
 def test_preflight_mode_never_calls_real_evaluation(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -1081,11 +1313,17 @@ def test_seed_uses_file_sqlite_and_real_local_artifact_storage(tmp_path: Path) -
             pages=visible,
         )
         try:
-            from webarchiver.db.models import Artifact, GetCapture, GetUrl
+            from webarchiver.db.models import (
+                Artifact,
+                GetCapture,
+                GetUrl,
+                ReplayUrlkeyCaptureIndex,
+            )
             from webarchiver.storage.factory import build_artifact_storage
 
             assert db.query(GetUrl).count() == 2
             assert db.query(GetCapture).count() == 2
+            assert db.query(ReplayUrlkeyCaptureIndex).count() == 2
             assert db.query(Artifact).count() == 2
             first = seed["captures"][0]
             assert build_artifact_storage().get_bytes(first["artifact_key"]) == visible[0].html.encode("utf-8")
@@ -1128,7 +1366,7 @@ def test_live_seed_copies_isolated_script_runtime_proxy_and_apex_subject(
 
     with benchmark.configured_environment(
         paths,
-        proxy="http://127.0.0.1:20171",
+        proxy="http://127.0.0.1:10808",
         timeout_seconds=None,
         live={},
     ):
@@ -1136,7 +1374,7 @@ def test_live_seed_copies_isolated_script_runtime_proxy_and_apex_subject(
             paths,
             apex_hostname="example.test",
             entries=entries,
-            proxy="http://127.0.0.1:20171",
+            proxy="http://127.0.0.1:10808",
         )
         try:
             from webarchiver.db.models import ApexDomain, CrawlerScript, ProxyEndpoint
@@ -1150,7 +1388,10 @@ def test_live_seed_copies_isolated_script_runtime_proxy_and_apex_subject(
             assert db.query(ProxyEndpoint).count() == 1
             assert seed["proxy_pool_seeded"] is True
             apex = db.query(ApexDomain).filter(ApexDomain.apex_hostname == "example.test").one()
-            assert apex.notes_json == {"site_ai_subject_term": "mapped topic"}
+            assert apex.notes_json == {
+                "site_ai_subject_term": "mapped topic",
+                "site_ai_entry_urls": [entry.url for entry in entries],
+            }
             assert seed["subject_term"] == "mapped topic"
         finally:
             db.close()
@@ -1379,7 +1620,19 @@ def test_strict_gold_field_gate_separates_structural_success_from_field_quality(
 def test_baseline_comparison_reports_numeric_deltas(tmp_path: Path) -> None:
     baseline = {
         "run": {
-            "agent_generation": {"agent": {"elapsed_seconds": 10.0, "tool_call_count": 4, "usage": {"total_tokens": 100}, "validation_revisions": 1, "repair_protocol_retry_count": 0, "repair_scope_retry_count": 1, "repair_scope_failure_count": 1, "write_restart_count": 0}},
+            "agent_generation": {
+                "agent": {
+                    "autonomous_build": True,
+                    "elapsed_seconds": 10.0,
+                    "tool_call_count": 4,
+                    "usage": {"total_tokens": 100},
+                    "validation_revisions": 1,
+                }
+            },
+            "workflow_metrics": {
+                "validation_failure_count": 2,
+                "llm_induction_attempt_count": 1,
+            },
             "deterministic_evaluation": {
                 "visible": {"assert_ok_rate": 1.0, "round_trip_ok_rate": 1.0},
                 "holdout": {"assert_ok_rate": 0.5, "round_trip_ok_rate": 0.5},
@@ -1396,7 +1649,19 @@ def test_baseline_comparison_reports_numeric_deltas(tmp_path: Path) -> None:
     }
     current = {
         "run": {
-            "agent_generation": {"agent": {"elapsed_seconds": 8.0, "tool_call_count": 3, "usage": {"total_tokens": 80}, "validation_revisions": 0, "repair_protocol_retry_count": 1, "repair_scope_retry_count": 3, "repair_scope_failure_count": 1, "write_restart_count": 1}},
+            "agent_generation": {
+                "agent": {
+                    "autonomous_build": True,
+                    "elapsed_seconds": 8.0,
+                    "tool_call_count": 3,
+                    "usage": {"total_tokens": 80},
+                    "validation_revisions": 0,
+                }
+            },
+            "workflow_metrics": {
+                "validation_failure_count": 1,
+                "llm_induction_attempt_count": 0,
+            },
             "deterministic_evaluation": {
                 "visible": {"assert_ok_rate": 1.0, "round_trip_ok_rate": 1.0},
                 "holdout": {"assert_ok_rate": 1.0, "round_trip_ok_rate": 1.0},
@@ -1421,14 +1686,9 @@ def test_baseline_comparison_reports_numeric_deltas(tmp_path: Path) -> None:
     assert comparison["metrics"]["holdout_field_gold_unmapped_value_rate"]["delta"] == -0.2
     assert comparison["metrics"]["holdout_field_cross_field_duplicate_value_rate"]["delta"] == 0.15
     assert comparison["metrics"]["holdout_field_overcapture_candidate_count"]["delta"] == -2
-    assert comparison["metrics"]["repair_protocol_retry_count"]["delta"] == 1
-    assert comparison["metrics"]["repair_scope_retry_count"] == {
-        "baseline": 1,
-        "current": 3,
-        "delta": 2,
-    }
-    assert comparison["metrics"]["repair_scope_failure_count"]["delta"] == 0
-    assert comparison["metrics"]["write_restart_count"]["delta"] == 1
+    assert comparison["metrics"]["validation_revisions"]["delta"] == -1
+    assert comparison["metrics"]["validation_failure_count"]["delta"] == -1
+    assert comparison["metrics"]["llm_induction_attempt_count"]["delta"] == -1
     assert "visible_field_micro_f1" in comparison["metrics"]
     assert "uncached_input_tokens" in comparison["metrics"]
     assert "codec_fixed_point_rate" in comparison["metrics"]
@@ -1529,113 +1789,67 @@ def test_benchmark_never_reads_or_fingerprints_private_codex_config() -> None:
     }
 
 
-def test_write_bootstrap_and_workflow_metrics_separate_supervisor_from_llm(
-    tmp_path: Path,
-) -> None:
-    audit = tmp_path / "supervisor_events.jsonl"
-    events = [
-        {
-            "event": "write_bootstrap",
-            "status": "started",
-            "bootstrap_id": "lease-1",
-            "codec_path": "0.codec.html",
-            "capture_count": 0,
-            "induction_attempt_count": 0,
-            "elapsed_seconds": 0.01,
-            "reused": False,
-        },
-        {
-            "event": "write_bootstrap",
-            "status": "induced",
-            "bootstrap_id": "lease-1",
-            "codec_path": "0.codec.html",
-            "codec_sha256": "a" * 64,
-            "capture_count": 5,
-            "induction_attempt_count": 1,
-            "elapsed_seconds": 0.5,
-            "reused": False,
-        },
-        {
-            "event": "write_bootstrap",
-            "status": "complete",
-            "bootstrap_id": "lease-1",
-            "codec_path": "0.codec.html",
-            "codec_sha256": "a" * 64,
-            "capture_count": 5,
-            "induction_attempt_count": 1,
-            "elapsed_seconds": 0.8,
-            "evidence_bytes": 4096,
-            "reused": False,
-        },
-    ]
-    audit.write_text(
-        "".join(json.dumps(event) + "\n" for event in events),
-        encoding="utf-8",
-    )
-
-    bootstrap = benchmark.write_bootstrap_summary(audit)
+def test_workflow_metrics_separate_validation_from_llm_induction() -> None:
     workflow = benchmark.summarize_generation_workflow(
-        {"agent": {"tool_name_counts": {"validate_codec": 1}}},
-        {"write_bootstrap": bootstrap},
+        {
+            "agent": {
+                "autonomous_build": True,
+                "build_turn_count": 3,
+                "validation_revisions": 2,
+                "tool_name_counts": {
+                    "induce_page_codec": 1,
+                    "merge_page_codecs": 1,
+                    "validate_codec": 4,
+                },
+                "autonomous_session_budget": {
+                    "configured": True,
+                    "deadline_exceeded": False,
+                    "elapsed_seconds": 8.5,
+                },
+            }
+        },
+        {"validation_attempts": {"failure_count": 2}},
     )
 
-    assert bootstrap["status_counts"] == {
-        "complete": 1,
-        "induced": 1,
-        "started": 1,
-    }
-    assert bootstrap["supervisor_induction_attempt_count"] == 1
-    assert bootstrap["exactly_one_induction_per_completed_lease"] is True
-    assert bootstrap["leases"][0]["evidence_bytes"] == 4096
     assert workflow == {
         "profile": "webarchiver-site-ai-generation-workflow-v1",
-        "autonomous_build": False,
-        "build_turn_count": 0,
-        "legacy_select_turn_count": 0,
-        "legacy_write_turn_count": 0,
-        "validation_revisions": 0,
-        "validation_failure_count": 0,
-        "repair_stall_retry_count": 0,
-        "repair_stall_failure_count": 0,
-        "repair_scope_retry_count": 0,
-        "repair_scope_failure_count": 0,
-        "supervisor_induction_attempt_count": 1,
-        "llm_induction_attempt_count": 0,
-        "llm_reinduction_attempt_free": True,
-        "bootstrap_completed_lease_count": 1,
-        "bootstrap_exactly_one_induction_per_completed_lease": True,
-        "bootstrap_elapsed_seconds": 0.8,
+        "autonomous_build": True,
+        "build_turn_count": 3,
+        "validation_revisions": 2,
+        "validation_failure_count": 2,
+        "autonomous_session_budget": {
+            "configured": True,
+            "deadline_exceeded": False,
+            "elapsed_seconds": 8.5,
+        },
+        "autonomous_session_deadline_configured": True,
+        "autonomous_session_deadline_exceeded": False,
+        "autonomous_session_elapsed_seconds": 8.5,
+        "llm_induction_attempt_count": 2,
     }
 
-    failed_workflow = benchmark.summarize_generation_workflow(
-        None,
-        {"write_bootstrap": bootstrap},
-        agent_error={
-            "transport_metrics": {"tool_name_counts": {"induce_page_codec": 1}}
-        },
-    )
-    assert failed_workflow["llm_induction_attempt_count"] == 1
-    assert failed_workflow["llm_reinduction_attempt_free"] is False
     empty_workflow = benchmark.summarize_generation_workflow(None, None)
     assert empty_workflow["validation_revisions"] == 0
     assert empty_workflow["validation_failure_count"] == 0
+    assert empty_workflow["llm_induction_attempt_count"] == 0
 
 
-def test_failed_real_evaluation_keeps_agent_and_bootstrap_metrics(tmp_path: Path) -> None:
+def test_failed_real_evaluation_keeps_agent_and_validation_metrics(tmp_path: Path) -> None:
     run_dir = tmp_path / "run"
-    audit_dir = run_dir / "audit"
-    audit_dir.mkdir(parents=True)
-    (audit_dir / "supervisor_events.jsonl").write_text(
+    output_dir = run_dir / "output"
+    output_dir.mkdir(parents=True)
+    (output_dir / "validation-failure-01.json").write_text(
         json.dumps(
             {
-                "event": "write_bootstrap",
-                "status": "induced",
-                "bootstrap_id": "lease-1",
-                "induction_attempt_count": 1,
-                "elapsed_seconds": 0.4,
+                "attempt": 1,
+                "maximum": 3,
+                "error_kind": "DraftValidationError",
+                "issues": ["invalid envelope"],
+                "repair_targets": [{"path": "0.py"}],
+                "repair_targets_total": 1,
+                "repair_targets_omitted": 0,
             }
-        )
-        + "\n",
+        ),
         encoding="utf-8",
     )
     recorder = benchmark.GenerationRecorder()
@@ -1646,13 +1860,14 @@ def test_failed_real_evaluation_keeps_agent_and_bootstrap_metrics(tmp_path: Path
         "error_kind": "AgentGenerationError",
         "message": "invalid envelope",
         "transport_metrics": {
+            "autonomous_build": True,
+            "build_turn_count": 2,
             "validation_revisions": 2,
-            "repair_stall_retry_count": 1,
-            "repair_stall_failure_count": 1,
-            "repair_scope_retry_count": 2,
-            "repair_scope_failure_count": 1,
             "usage": {"total_tokens": 120},
-            "tool_name_counts": {"validate_codec": 1},
+            "tool_name_counts": {
+                "validate_codec": 1,
+                "induce_page_codec": 1,
+            },
         },
     }
 
@@ -1665,49 +1880,68 @@ def test_failed_real_evaluation_keeps_agent_and_bootstrap_metrics(tmp_path: Path
     assert payload["model_invoked"] is True
     assert payload["agent_generation"]["status"] == "failed"
     assert payload["agent_generation"]["agent"]["usage"]["total_tokens"] == 120
+    assert payload["workflow_metrics"]["autonomous_build"] is True
+    assert payload["workflow_metrics"]["build_turn_count"] == 2
     assert payload["workflow_metrics"]["validation_revisions"] == 2
-    assert payload["workflow_metrics"]["repair_stall_retry_count"] == 1
-    assert payload["workflow_metrics"]["repair_stall_failure_count"] == 1
-    assert payload["agent_generation"]["agent"]["repair_scope_retry_count"] == 2
-    assert payload["agent_generation"]["agent"]["repair_scope_failure_count"] == 1
-    assert payload["workflow_metrics"]["repair_scope_retry_count"] == 2
-    assert payload["workflow_metrics"]["repair_scope_failure_count"] == 1
-    assert payload["workflow_metrics"]["supervisor_induction_attempt_count"] == 1
-    assert payload["workflow_metrics"]["llm_induction_attempt_count"] == 0
-    assert payload["agent_run"]["write_bootstrap"]["status_counts"] == {"induced": 1}
+    assert payload["workflow_metrics"]["validation_failure_count"] == 1
+    assert payload["workflow_metrics"]["llm_induction_attempt_count"] == 1
+    assert payload["agent_run"]["validation_attempts"]["failure_count"] == 1
 
 
-def test_write_bootstrap_completion_uses_last_lifecycle_status(tmp_path: Path) -> None:
-    audit = tmp_path / "audit.jsonl"
-    audit.write_text(
-        "".join(
-            json.dumps(event) + "\n"
-            for event in (
-                {
-                    "event": "write_bootstrap",
-                    "status": "complete",
-                    "bootstrap_id": "lease-1",
-                    "induction_attempt_count": 1,
-                },
-                {
-                    "event": "write_bootstrap",
-                    "status": "failed",
-                    "bootstrap_id": "lease-1",
-                    "induction_attempt_count": 1,
-                },
-            )
-        ),
-        encoding="utf-8",
+def test_budget_exhaustion_is_reported_as_inconclusive_not_quality_failure() -> None:
+    recorder = benchmark.GenerationRecorder()
+    recorder.model_invoked = True
+    recorder.elapsed_seconds = 3.0
+    recorder.error = {
+        "error_kind": "AgentGenerationError",
+        "message": "codex agent turn stream budget exhausted",
+        "budget_exhausted": True,
+        "evaluation_classification": "inconclusive",
+        "transport_metrics": {
+            "budget_exhausted": True,
+            "inconclusive": True,
+            "tool_call_count": 160,
+            "stream_budget": {
+                "profile": "webarchiver-codex-stream-budget-v1",
+                "configured": True,
+                "observer_attached": True,
+                "limits": {"completed_tool_calls": 160},
+                "observed": {"completed_tool_calls": 160},
+                "exhausted": True,
+                "exhausted_limit": "completed_tool_calls",
+                "stop_reason": "budget_exhausted",
+                "evaluation_classification": "inconclusive",
+            },
+        },
+    }
+
+    payload = benchmark.failed_real_evaluation_payload(
+        recorder,
+        RuntimeError("service propagated budget stop"),
     )
 
-    summary = benchmark.write_bootstrap_summary(audit)
+    assert payload["status"] == "inconclusive"
+    assert payload["evaluation_classification"] == "inconclusive"
+    assert payload["budget_exhausted"] is True
+    assert payload["agent_generation"]["status"] == "inconclusive"
+    assert payload["stream_budget"]["exhausted_limit"] == "completed_tool_calls"
+    assert payload["deterministic_evaluation"] == {
+        "status": "not_evaluated",
+        "reason": "budget_exhausted",
+    }
+    assert payload["staging_gate"] == {
+        "passed": False,
+        "evaluated": False,
+        "reason": "budget_exhausted",
+    }
+    assert payload["benchmark_quality_gate"] == {
+        "passed": False,
+        "evaluated": False,
+        "reason": "budget_exhausted",
+    }
 
-    assert summary["completed_lease_count"] == 0
-    assert summary["exactly_one_induction_per_completed_lease"] is False
-    assert summary["leases"][0]["last_status"] == "failed"
 
-
-def test_agent_run_summarizes_author_prompt_and_validation_attempts(
+def test_agent_run_summarizes_build_validation_attempts(
     tmp_path: Path,
 ) -> None:
     run_dir = tmp_path / "run"
@@ -1718,37 +1952,28 @@ def test_agent_run_summarizes_author_prompt_and_validation_attempts(
     (audit_dir / "supervisor_events.jsonl").write_text(
         json.dumps(
             {
-                "event": "author_prompt",
-                "status": "ok",
-                "profile": "author-v1",
-                "prompt_bytes": 900,
-                "amplification_ratio": 0.9,
-                "repetition_ratio": 0.01,
-                "target_count": 5,
-                "prompt_sha256": "a" * 64,
-                "brief_sha256": "b" * 64,
-                "max_prompt_bytes": 1200,
-                "max_amplification_ratio": 1.08,
-                "max_repetition_ratio": 0.12,
+                "event": "validation_failed",
+                "attempt": 1,
+                "maximum": 3,
+                "issue_count": 2,
+                "repair_target_count": 3,
             }
         )
         + "\n",
         encoding="utf-8",
     )
     for attempt, target_count in ((2, 1), (1, 3)):
-        (output_dir / f"validation-attempt-{attempt}.json").write_text(
+        (output_dir / f"validation-failure-{attempt:02d}.json").write_text(
             json.dumps(
                 {
                     "profile": "validation-v1",
                     "attempt": attempt,
-                    "maximum_attempts": 3,
+                    "maximum": 3,
                     "error_kind": "DraftValidationError",
                     "issues": ["one", "two"],
-                    "report": {
-                        "repair_targets": [{}] * target_count,
-                        "repair_targets_total": target_count,
-                        "repair_targets_omitted": 0,
-                    },
+                    "repair_targets": [{}] * target_count,
+                    "repair_targets_total": target_count,
+                    "repair_targets_omitted": 0,
                 }
             ),
             encoding="utf-8",
@@ -1756,9 +1981,10 @@ def test_agent_run_summarizes_author_prompt_and_validation_attempts(
 
     summary = benchmark.summarize_agent_run(run_dir)
 
-    assert summary["author_prompt"]["event_count"] == 1
-    assert summary["author_prompt"]["status_counts"] == {"ok": 1}
-    assert summary["author_prompt"]["max_observed_prompt_bytes"] == 900
+    assert summary["audit"] == {
+        "event_count": 1,
+        "event_name_counts": {"validation_failed": 1},
+    }
     validation = summary["validation_attempts"]
     assert validation["artifact_count"] == 2
     assert validation["valid_artifact_count"] == 2
@@ -1770,98 +1996,19 @@ def test_agent_run_summarizes_author_prompt_and_validation_attempts(
     workflow = benchmark.summarize_generation_workflow(
         {
             "agent": {
+                "autonomous_build": True,
+                "build_turn_count": 3,
                 "validation_revisions": 2,
-                "repair_stall_retry_count": 1,
-                "repair_stall_failure_count": 0,
-                "repair_scope_retry_count": 3,
-                "repair_scope_failure_count": 1,
+                "tool_name_counts": {"validate_codec": 2},
             }
         },
         summary,
     )
+    assert workflow["autonomous_build"] is True
+    assert workflow["build_turn_count"] == 3
     assert workflow["validation_revisions"] == 2
     assert workflow["validation_failure_count"] == 2
-    assert workflow["repair_stall_retry_count"] == 1
-    assert workflow["repair_stall_failure_count"] == 0
-    assert workflow["repair_scope_retry_count"] == 3
-    assert workflow["repair_scope_failure_count"] == 1
-
-
-def test_comparison_reads_transport_metrics_from_legacy_failed_reports(
-    tmp_path: Path,
-) -> None:
-    baseline = {
-        "run": {
-            "agent_generation": None,
-            "agent_error": {
-                "transport_metrics": {
-                    "validation_revisions": 4,
-                    "repair_stall_retry_count": 0,
-                    "repair_scope_retry_count": 4,
-                    "repair_scope_failure_count": 2,
-                    "usage": {"total_tokens": 100},
-                }
-            },
-            "agent_run": {
-                "audit": {"event_name_counts": {"validation_attempt": 5}}
-            },
-        }
-    }
-    current = {
-        "run": {
-            "agent_generation": {
-                "agent": {
-                    "validation_revisions": 2,
-                    "repair_stall_retry_count": 1,
-                    "repair_scope_retry_count": 1,
-                    "repair_scope_failure_count": 1,
-                    "usage": {"total_tokens": 80},
-                }
-            },
-            "workflow_metrics": {"validation_failure_count": 2},
-        }
-    }
-    path = tmp_path / "baseline.json"
-    path.write_text(json.dumps(baseline), encoding="utf-8")
-
-    comparison = benchmark.compare_with_baseline(current, path)
-
-    assert comparison["metrics"]["validation_revisions"] == {
-        "baseline": 4,
-        "current": 2,
-        "delta": -2,
-    }
-    assert comparison["metrics"]["repair_stall_retry_count"]["delta"] == 1
-    assert comparison["metrics"]["repair_scope_retry_count"] == {
-        "baseline": 4,
-        "current": 1,
-        "delta": -3,
-    }
-    assert comparison["metrics"]["repair_scope_failure_count"]["delta"] == -1
-    assert comparison["metrics"]["total_tokens"]["delta"] == -20
-    assert comparison["metrics"]["validation_failure_count"]["delta"] == -3
-
-
-def test_comparison_keeps_new_scope_metrics_null_when_legacy_reports_omit_them(
-    tmp_path: Path,
-) -> None:
-    baseline = {"run": {"agent_generation": {"agent": {}}}}
-    current = {"run": {"agent_generation": {"agent": {}}}}
-    path = tmp_path / "baseline.json"
-    path.write_text(json.dumps(baseline), encoding="utf-8")
-
-    comparison = benchmark.compare_with_baseline(current, path)
-
-    assert comparison["metrics"]["repair_scope_retry_count"] == {
-        "baseline": None,
-        "current": None,
-        "delta": None,
-    }
-    assert comparison["metrics"]["repair_scope_failure_count"] == {
-        "baseline": None,
-        "current": None,
-        "delta": None,
-    }
+    assert workflow["llm_induction_attempt_count"] == 0
 
 
 class _StaticQuery:
@@ -2453,6 +2600,101 @@ def test_live_check_accepts_r102_artifact_mime_and_sibling_url_structure() -> No
     assert result["passed"] is True
 
 
+def test_live_check_accepts_image_urls_list_with_source_url_store_artifact() -> None:
+    """r2 artwork shape: image_urls list + artifact_refs.image_N.source_url."""
+
+    url = "https://example.test/artworks/1"
+    media_url = "https://cdn.example.test/img/0.png"
+    artifact = SimpleNamespace(id=24, storage_path="png-bytes", is_deleted=False)
+    result = benchmark._audit_live_checks(
+        _MediaAuditDb(
+            artifacts={24: artifact},
+            source_captures=[_capture(41)],
+            latest_capture=_capture(99),
+            url=url,
+            capture_evidence_rows=[
+                (
+                    _capture(41),
+                    SimpleNamespace(original_url=url),
+                    1,
+                    "text/html",
+                ),
+                (
+                    _capture(99),
+                    SimpleNamespace(original_url=url),
+                    1,
+                    "text/html",
+                ),
+            ],
+        ),
+        apex=SimpleNamespace(id=1, apex_hostname="example.test"),
+        manifest=_live_check_manifest(
+            url,
+            page_type="artwork",
+            # _record fixture defaults record_type to "work"
+            record_types=["work"],
+            expect_media=True,
+            media_fields=["image_urls"],
+            required_fields=["title", "image_urls"],
+        ),
+        records=[
+            _record(
+                url,
+                record_json={
+                    "title": "One",
+                    "image_urls": [
+                        {
+                            "artifact_id": 24,
+                            "source_url": media_url,
+                            "content_type": "image/png",
+                            "page_index": 0,
+                        }
+                    ],
+                },
+                artifact_refs_json={
+                    "image_0": {
+                        "artifact_id": 24,
+                        "source_url": media_url,
+                        "content_type": "image/png",
+                    }
+                },
+            )
+        ],
+        artifact_storage=_MediaAuditStorage(
+            {"png-bytes": b"\x89PNG\r\n\x1a\nmedia"}
+        ),
+    )
+
+    check = result["checks"][0]
+    coverage = check["media_coverage"][0]
+    assert check["media_present"] is True
+    assert check["media_binary_present"] is True
+    assert coverage["missing_binaries"] == []
+    assert coverage["passed"] is True
+    assert any(
+        int(unit.get("artifact_id") or 0) == 24
+        and unit.get("url") == media_url
+        and unit.get("binary_valid") is True
+        for unit in coverage["resolved_units"]
+    )
+    assert result["passed"] is True
+
+
+def test_media_entry_declared_url_accepts_source_url() -> None:
+    assert (
+        benchmark._media_entry_declared_url(
+            {"artifact_id": 1, "source_url": "https://cdn.example.test/a.png"}
+        )
+        == "https://cdn.example.test/a.png"
+    )
+    assert (
+        benchmark._media_entry_declared_url(
+            {"url": "https://cdn.example.test/b.png", "source_url": "https://ignored"}
+        )
+        == "https://cdn.example.test/b.png"
+    )
+
+
 def test_live_check_rejects_two_media_urls_sharing_one_artifact() -> None:
     url = "https://example.test/work/1"
     first = "https://cdn.example.test/one.png"
@@ -2733,7 +2975,11 @@ def test_live_check_normalizes_sqlite_naive_capture_timestamps() -> None:
         records=[
             _record(
                 url,
-                record_json={"title": "One"},
+                record_json={
+                    "title": "One",
+                    "crawl_time": f"{execution_started.isoformat()[:-6]}Z",
+                    "source_capture_id": 99,
+                },
                 created_at=sqlite_time,
             )
         ],
@@ -2743,6 +2989,131 @@ def test_live_check_normalizes_sqlite_naive_capture_timestamps() -> None:
 
     assert result["passed"] is True
     assert result["checks"][0]["passed"] is True
+    assert result["checks"][0]["records_have_canonical_crawl_time"] is True
+    assert result["checks"][0]["records_reference_execution_capture"] is True
+
+
+@pytest.mark.parametrize(
+    "crawl_time",
+    [None, "", "not-a-timestamp", "2026-07-25T12:00:00"],
+    ids=("missing", "empty", "invalid", "naive"),
+)
+def test_live_check_requires_platform_canonical_crawl_time(crawl_time) -> None:
+    url = "https://example.test/works/1"
+    captured_at = datetime(2026, 7, 25, 12, 0, tzinfo=UTC)
+    record_json = {
+        "title": "One",
+        "source_capture_id": 99,
+    }
+    if crawl_time is not None:
+        record_json["crawl_time"] = crawl_time
+
+    result = benchmark._audit_live_checks(
+        _LiveAuditDb(
+            source_captures=[_capture(41)],
+            latest_capture=_capture(
+                99,
+                started_at=captured_at,
+                finished_at=captured_at,
+            ),
+            url=url,
+        ),
+        apex=SimpleNamespace(id=1, apex_hostname="example.test"),
+        manifest=_live_check_manifest(url),
+        records=[_record(url, record_json=record_json, created_at=captured_at)],
+        execution_capture_ids={url: [99]},
+        execution_started_at={url: captured_at},
+    )
+
+    check = result["checks"][0]
+    assert result["passed"] is False
+    assert check["records_have_canonical_crawl_time"] is False
+    assert check["record_crawl_time_invalid_count"] == 1
+    assert any(
+        "missing_or_invalid_record_crawl_time=1" in issue
+        for issue in result["issues"]
+    )
+
+
+def test_live_check_rejects_fresh_db_write_with_wrong_canonical_crawl_time() -> None:
+    url = "https://example.test/works/1"
+    captured_at = datetime(2026, 7, 25, 12, 0, tzinfo=UTC)
+
+    result = benchmark._audit_live_checks(
+        _LiveAuditDb(
+            source_captures=[_capture(41)],
+            latest_capture=_capture(
+                99,
+                started_at=captured_at,
+                finished_at=captured_at,
+            ),
+            url=url,
+        ),
+        apex=SimpleNamespace(id=1, apex_hostname="example.test"),
+        manifest=_live_check_manifest(url),
+        records=[
+            _record(
+                url,
+                record_json={
+                    "title": "One",
+                    "crawl_time": "2026-07-25T11:59:59+00:00",
+                    "source_capture_id": 99,
+                },
+                created_at=captured_at + timedelta(seconds=1),
+            )
+        ],
+        execution_capture_ids={url: [99]},
+        execution_started_at={url: captured_at},
+    )
+
+    check = result["checks"][0]
+    assert result["passed"] is False
+    assert check["records_have_timestamps"] is True
+    assert check["record_crawl_time_invalid_count"] == 0
+    assert check["record_crawl_time_mismatch_count"] == 1
+    assert any("record_crawl_time_mismatch=1" in issue for issue in result["issues"])
+
+
+def test_live_check_rejects_record_bound_to_another_capture() -> None:
+    url = "https://example.test/works/1"
+    captured_at = datetime(2026, 7, 25, 12, 0, tzinfo=UTC)
+
+    result = benchmark._audit_live_checks(
+        _LiveAuditDb(
+            source_captures=[_capture(41)],
+            latest_capture=_capture(
+                99,
+                started_at=captured_at,
+                finished_at=captured_at,
+            ),
+            url=url,
+        ),
+        apex=SimpleNamespace(id=1, apex_hostname="example.test"),
+        manifest=_live_check_manifest(url),
+        records=[
+            _record(
+                url,
+                record_json={
+                    "title": "One",
+                    "crawl_time": captured_at.isoformat(),
+                    "source_capture_id": 41,
+                },
+                created_at=captured_at,
+            )
+        ],
+        execution_capture_ids={url: [99]},
+        execution_started_at={url: captured_at},
+    )
+
+    check = result["checks"][0]
+    assert result["passed"] is False
+    assert check["records_have_canonical_crawl_time"] is True
+    assert check["records_reference_execution_capture"] is False
+    assert check["record_source_capture_mismatch_count"] == 1
+    assert any(
+        "record_source_capture_mismatch=1" in issue
+        for issue in result["issues"]
+    )
 
 
 def _runtime_manifest(url: str, *, with_plan: bool):
@@ -2781,6 +3152,113 @@ def _runtime_manifest(url: str, *, with_plan: bool):
     )
 
 
+_POST_STAGE_TARGET_SUBJECT = "非公開の主題"
+_POST_STAGE_TARGET_ENTRY = (
+    f"https://example.test/tags/{_POST_STAGE_TARGET_SUBJECT}/novels"
+)
+
+
+def _post_stage_structural_router(url: str) -> str:
+    parsed = urlsplit(url)
+    segments = [unquote(item) for item in parsed.path.split("/") if item]
+    if (
+        parsed.hostname == "example.test"
+        and len(segments) == 3
+        and segments[0] == "tags"
+        and segments[2] == "novels"
+    ):
+        return "0.py"
+    return ""
+
+
+@pytest.mark.parametrize(
+    ("case", "check_url", "expected_category"),
+    [
+        ("literal", _POST_STAGE_TARGET_ENTRY, "subject_path_not_generalized"),
+        (
+            "near_miss",
+            "https://example.test/tags/誤った主題/novels",
+            "live_check_subject_near_miss",
+        ),
+    ],
+)
+def test_post_staging_live_execution_rejects_target_specific_routing_without_echo(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    case: str,
+    check_url: str,
+    expected_category: str,
+) -> None:
+    from webarchiver.script_runtime import loader
+    from webarchiver.site_ai import package_lineage
+
+    manifest = _runtime_manifest(check_url, with_plan=False)
+    monkeypatch.setattr(package_lineage, "load_package_manifest", lambda _path: manifest)
+
+    def literal_router(url: str) -> str:
+        parsed = urlsplit(url)
+        segments = [unquote(item) for item in parsed.path.split("/") if item]
+        if (
+            parsed.hostname == "example.test"
+            and segments
+            == ["tags", _POST_STAGE_TARGET_SUBJECT, "novels"]
+        ):
+            return "0.py"
+        return ""
+
+    route_url = literal_router if case == "literal" else _post_stage_structural_router
+    monkeypatch.setattr(
+        loader,
+        "load_script_module",
+        lambda _path: SimpleNamespace(route_url=route_url),
+    )
+    apex = SimpleNamespace(
+        id=1,
+        apex_hostname="example.test",
+        route_script_id=9,
+        notes_json={
+            "site_ai_entry_urls": [_POST_STAGE_TARGET_ENTRY],
+            "site_ai_subject_term": _POST_STAGE_TARGET_SUBJECT,
+        },
+    )
+
+    class _TargetRoutingDb:
+        def query(self, *entities):
+            if getattr(entities[0], "__name__", "") == "ApexDomain":
+                return _StaticQuery(one=apex)
+            raise AssertionError("target-routing rejection must precede execution")
+
+    result = benchmark.run_live_execution(
+        _TargetRoutingDb(),
+        paths=SimpleNamespace(),
+        apex_hostname="example.test",
+        service_result={
+            "script_folder": {
+                "folder_path": str(tmp_path),
+                "script_id": 9,
+                "site_package_id": 1,
+            }
+        },
+        args=Namespace(proxy=None),
+        passive_entry_capture_ids=[41],
+    )
+
+    assert result["reason"] == "invalid_target_routing_contract"
+    assert result["passed"] is False
+    assert result["target_routing"]["category_counts"] == {
+        expected_category: 1
+    }
+    serialized = repr(result)
+    for secret in (
+        _POST_STAGE_TARGET_SUBJECT,
+        quote(_POST_STAGE_TARGET_SUBJECT, safe=""),
+        "誤った主題",
+        quote("誤った主題", safe=""),
+        "example.test",
+    ):
+        assert secret not in serialized
+
+
 def test_run_live_execution_rejects_wrong_declared_crawler_route(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
@@ -2813,7 +3291,7 @@ def test_run_live_execution_rejects_wrong_declared_crawler_route(
             }
         },
         args=Namespace(proxy=None),
-        bootstrap_capture_ids=[41],
+        passive_entry_capture_ids=[41],
     )
 
     assert result["reason"] == "invalid_live_check_coverage"
@@ -2824,18 +3302,18 @@ def test_run_live_execution_rejects_wrong_declared_crawler_route(
 
 
 @pytest.mark.parametrize(
-    ("extra_crawler", "bootstrap_capture_ids", "expected_issue"),
+    ("extra_crawler", "passive_entry_capture_ids", "expected_issue"),
     [
         (True, [41], "uncovered_crawlers:1.py"),
-        (False, [41, 42], "uncovered_bootstrap_captures:42"),
+        (False, [41, 42], "uncovered_passive_entry_captures:42"),
     ],
-    ids=("uncovered-crawler", "uncovered-bootstrap-capture"),
+    ids=("uncovered-crawler", "uncovered-passive-entry-capture"),
 )
 def test_run_live_execution_requires_complete_declaration_coverage(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     extra_crawler: bool,
-    bootstrap_capture_ids: list[int],
+    passive_entry_capture_ids: list[int],
     expected_issue: str,
 ) -> None:
     from webarchiver.script_runtime import loader
@@ -2874,7 +3352,7 @@ def test_run_live_execution_requires_complete_declaration_coverage(
             }
         },
         args=Namespace(proxy=None),
-        bootstrap_capture_ids=bootstrap_capture_ids,
+        passive_entry_capture_ids=passive_entry_capture_ids,
     )
 
     assert result["reason"] == "invalid_live_check_coverage"
@@ -3014,7 +3492,7 @@ def test_run_live_execution_requires_plan_last_run_timestamp(
             }
         },
         args=Namespace(proxy=None),
-        bootstrap_capture_ids=[41],
+        passive_entry_capture_ids=[41],
     )
 
     assert result["crawl_plans"][0]["last_run_at"] is None
@@ -3027,7 +3505,10 @@ def test_run_live_execution_requires_plan_last_run_timestamp(
     [
         ("fetch_only", False),
         ("custom_table_insert", True),
-        ("new_apex_url", True),
+        # §18.20 item 5: URL discovery alone is not archival evidence — a
+        # plan slice must land a capture, a record delta, or a durable
+        # entity-table write.
+        ("new_apex_url", False),
     ],
 )
 def test_run_live_execution_requires_durable_plan_evidence(
@@ -3100,7 +3581,11 @@ def test_run_live_execution_requires_durable_plan_evidence(
             db.records.append(
                 _record(
                     url,
-                    record_json={"title": "fresh"},
+                    record_json={
+                        "title": "fresh",
+                        "crawl_time": captured_at.isoformat(),
+                        "source_capture_id": 100,
+                    },
                     created_at=captured_at,
                     record_id=2,
                 )
@@ -3143,7 +3628,7 @@ def test_run_live_execution_requires_durable_plan_evidence(
             }
         },
         args=Namespace(proxy=None),
-        bootstrap_capture_ids=[41],
+        passive_entry_capture_ids=[41],
     )
 
     plan_run = result["plan_runs"][0]
@@ -3219,7 +3704,7 @@ def test_run_live_execution_rejects_empty_outcome_and_stale_records(
             }
         },
         args=Namespace(proxy=None),
-        bootstrap_capture_ids=[41],
+        passive_entry_capture_ids=[41],
     )
 
     assert result["captures"][0]["status"] == "failed"
@@ -3293,7 +3778,7 @@ def test_run_live_execution_preserves_trial_failure_evidence(
             }
         },
         args=Namespace(proxy=None),
-        bootstrap_capture_ids=[41],
+        passive_entry_capture_ids=[41],
     )
 
     capture = result["captures"][0]
@@ -3361,7 +3846,11 @@ def test_run_live_execution_waits_and_retries_rate_limit_defer(
             db.records.append(
                 _record(
                     url,
-                    record_json={"title": "fresh"},
+                    record_json={
+                        "title": "fresh",
+                        "crawl_time": now.isoformat(),
+                        "source_capture_id": 100,
+                    },
                     created_at=now,
                     record_id=2,
                 )
@@ -3381,7 +3870,7 @@ def test_run_live_execution_waits_and_retries_rate_limit_defer(
             }
         },
         args=Namespace(proxy=None),
-        bootstrap_capture_ids=[41],
+        passive_entry_capture_ids=[41],
     )
 
     capture = result["captures"][0]
@@ -3400,6 +3889,100 @@ def test_run_live_execution_accepts_only_same_run_capture_and_record_deltas(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     from webarchiver.application import script_execution
+    from webarchiver.capture import proxy_context
+    from webarchiver.script_runtime import loader
+    from webarchiver.site_ai import package_lineage
+
+    url = _POST_STAGE_TARGET_ENTRY
+    monkeypatch.setattr(
+        package_lineage,
+        "load_package_manifest",
+        lambda _path: _runtime_manifest(url, with_plan=False),
+    )
+    monkeypatch.setattr(
+        benchmark,
+        "_runtime_enrichment_fields_by_crawler",
+        lambda *_args, **_kwargs: {"0.py": ()},
+    )
+    monkeypatch.setattr(
+        loader,
+        "load_script_module",
+        lambda _path: SimpleNamespace(route_url=_post_stage_structural_router),
+    )
+    monkeypatch.setattr(proxy_context, "use_capture_proxy", lambda _proxy: nullcontext())
+    old = datetime.now(UTC).replace(microsecond=0)
+    db = _LiveExecutionDb(
+        apex=SimpleNamespace(
+            id=1,
+            apex_hostname="example.test",
+            route_script_id=9,
+            notes_json={
+                "site_ai_entry_urls": [_POST_STAGE_TARGET_ENTRY],
+                "site_ai_subject_term": _POST_STAGE_TARGET_SUBJECT,
+            },
+        ),
+        script=None,
+        records=[_record(url, record_json={"title": "stale"}, created_at=old)],
+        plan_states=[],
+        source_captures=[_capture(41)],
+        latest_capture=_capture(99, started_at=old, finished_at=old),
+        url=url,
+    )
+
+    class _ExecutionService:
+        def _site_ai_execution(self):
+            return self
+
+        def execute_controlled_apex(self, *_args, **_kwargs):
+            now = datetime.now(UTC)
+            db.latest_capture = _capture(100, started_at=now, finished_at=now)
+            db.records.append(
+                _record(
+                    url,
+                    record_json={
+                        "title": "fresh",
+                        "crawl_time": now.isoformat(),
+                        "source_capture_id": 100,
+                    },
+                    created_at=now,
+                    record_id=2,
+                )
+            )
+            return SimpleNamespace(package_id=1, trial_run_id=1)
+
+    monkeypatch.setattr(script_execution, "ScriptExecutionService", _ExecutionService)
+    result = benchmark.run_live_execution(
+        db,
+        paths=SimpleNamespace(),
+        apex_hostname="example.test",
+        service_result={
+            "script_folder": {
+                "folder_path": str(tmp_path),
+                "script_id": 9,
+                "site_package_id": 1,
+            }
+        },
+        args=Namespace(proxy=None),
+        passive_entry_capture_ids=[41],
+    )
+
+    assert result["captures"][0]["capture_ids"] == [100]
+    assert result["stored_record_count"] == 1
+    assert result["sample_record"]["title"] == "fresh"
+    assert result["target_routing"]["passed"] is True
+    assert result["target_routing"]["generalized_probe_count"] == 1
+    assert _POST_STAGE_TARGET_SUBJECT not in repr(result["target_routing"])
+    assert result["passed"] is True
+
+
+def test_run_live_execution_commits_trial_failure_finalize(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """§18.20 item 5: a TrialExecutionError must persist the recorded trial
+    failure (commit), not roll it back into staging/running/not_evaluated."""
+    from webarchiver.application import script_execution
+    from webarchiver.application.script_execution_types import TrialExecutionError
     from webarchiver.capture import proxy_context
     from webarchiver.script_runtime import loader
     from webarchiver.site_ai import package_lineage
@@ -3425,29 +4008,30 @@ def test_run_live_execution_accepts_only_same_run_capture_and_record_deltas(
     db = _LiveExecutionDb(
         apex=SimpleNamespace(id=1, apex_hostname="example.test", route_script_id=9),
         script=None,
-        records=[_record(url, record_json={"title": "stale"}, created_at=old)],
+        records=[],
         plan_states=[],
         source_captures=[_capture(41)],
         latest_capture=_capture(99, started_at=old, finished_at=old),
         url=url,
     )
+    commits: list[bool] = []
+    rollbacks: list[bool] = []
+    db.commit = lambda: commits.append(True)
+    db.rollback = lambda: rollbacks.append(True)
 
     class _ExecutionService:
         def _site_ai_execution(self):
             return self
 
         def execute_controlled_apex(self, *_args, **_kwargs):
-            now = datetime.now(UTC)
-            db.latest_capture = _capture(100, started_at=now, finished_at=now)
-            db.records.append(
-                _record(
-                    url,
-                    record_json={"title": "fresh"},
-                    created_at=now,
-                    record_id=2,
-                )
+            raise TrialExecutionError(
+                package_id=1,
+                trial_run_id=1,
+                url=url,
+                error_kind="record_assert_fail",
+                failure_message="record_view body is empty",
+                evidence={"status": "record_assert_fail"},
             )
-            return SimpleNamespace(package_id=1, trial_run_id=1)
 
     monkeypatch.setattr(script_execution, "ScriptExecutionService", _ExecutionService)
     result = benchmark.run_live_execution(
@@ -3462,10 +4046,12 @@ def test_run_live_execution_accepts_only_same_run_capture_and_record_deltas(
             }
         },
         args=Namespace(proxy=None),
-        bootstrap_capture_ids=[41],
+        passive_entry_capture_ids=[41],
     )
 
-    assert result["captures"][0]["capture_ids"] == [100]
-    assert result["stored_record_count"] == 1
-    assert result["sample_record"]["title"] == "fresh"
-    assert result["passed"] is True
+    assert commits, "trial failure finalize must be committed"
+    assert not rollbacks
+    assert result["passed"] is False
+    assert result["finalize_consistent"] is False or result["finalize_state"] == {
+        "status": "unavailable"
+    }

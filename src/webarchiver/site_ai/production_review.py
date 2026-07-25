@@ -9,16 +9,26 @@ from sqlalchemy.orm import Session
 
 from webarchiver.site_ai.contracts import SiteAiPackageManifest
 from webarchiver.db.models import SiteAiPackage, SiteAiRecordView
+from webarchiver.site_ai.governance_locks import (
+    lock_production_package_governance,
+)
 from webarchiver.site_ai.records import PRODUCTION_STAGE
 from webarchiver.site_ai.review_assets import read_global_assets, read_package_assets
+
+
+ProductionReviewRunner = Callable[..., dict[str, object]]
 
 
 def run_due_production_review(
     db: Session,
     *,
     package: SiteAiPackage,
-    review_runner: Callable[[dict[str, object]], dict[str, object]] | None = None,
+    review_runner: ProductionReviewRunner | None = None,
 ) -> dict[str, object] | None:
+    _apex, package = lock_production_package_governance(
+        db,
+        package_id=int(package.id),
+    )
     checkpoint = package.review_checkpoint_json if isinstance(package.review_checkpoint_json, dict) else {}
     if checkpoint.get("action") != "llm_review_due":
         return None

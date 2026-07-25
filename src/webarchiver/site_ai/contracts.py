@@ -12,6 +12,7 @@ _MATCH_MODES = {"exact", "normalized", "numeric", "regex"}
 _LIVE_CHECK_PROVENANCE_FIELDS = frozenset(
     {
         "source_url",
+        "source_capture_id",
         "url",
         "record_key",
         "crawl_time",
@@ -408,7 +409,7 @@ class RuntimeRecordAsserts(BaseModel):
     body_not_empty: bool = True
     body_min_chars: int = Field(default=0, ge=0)
     title_min_chars: int = Field(default=0, ge=0)
-    artifact_refs_must_exist: bool = True
+    artifact_refs_must_exist: Literal[True] = True
     render_must_include: list[str] = Field(default_factory=list)
 
     @field_validator("render_must_include")

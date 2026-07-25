@@ -5,6 +5,7 @@ from __future__ import annotations
 import threading
 import time
 from datetime import UTC, datetime, timedelta
+from types import SimpleNamespace
 
 import pytest
 from sqlalchemy import create_engine, event
@@ -16,9 +17,22 @@ from webarchiver.application.plan_scheduler import ActivePlanScheduler
 from webarchiver.application.sweep_frontier import SweepItem, SweepOutcome
 from webarchiver.candidate_discovery.fast_feedback import FAST_LANE
 from webarchiver.capture.politeness import ApexThrottle, RateLimitDeferred
-from webarchiver.db.models import ApexDomain, CrawlPlan, FullDomain, GetCapture, GetUrl
+from webarchiver.db.enums import CaptureStatus
+from webarchiver.db.models import (
+    ApexDomain,
+    Artifact,
+    ArtifactFile,
+    CrawlPlan,
+    FullDomain,
+    GetCapture,
+    GetUrl,
+    SchemeCode,
+    SweepState,
+)
 from webarchiver.db.session import Base
-from webarchiver.script_runtime.contracts import RateLimitDecision
+from webarchiver.replay.urlkey_index import upsert_replay_urlkey_capture_index
+from webarchiver.script_runtime.binding import capture_settlement_receipt
+from webarchiver.script_runtime.contracts import CaptureDeferred, RateLimitDecision
 
 
 @pytest.fixture()
@@ -38,10 +52,23 @@ def pool_db(tmp_path):
     engine.dispose()
 
 
+@pytest.fixture(autouse=True)
+def _accept_fixture_artifact_bytes(monkeypatch):
+    """Crawl-pool fixtures model pack metadata without writing packfiles."""
+
+    storage = SimpleNamespace(matches_content_identity=lambda *_args, **_kwargs: True)
+    monkeypatch.setattr(
+        "webarchiver.storage.factory.build_artifact_storage",
+        lambda: storage,
+    )
+
+
 def _seed(factory, *, apexes: int, per_apex: int) -> list[SweepItem]:
     db = factory()
     items: list[SweepItem] = []
     try:
+        if db.get(SchemeCode, 1) is None:
+            db.add(SchemeCode(id=1, name="https"))
         for apex_index in range(apexes):
             apex = ApexDomain(apex_hostname=f"apex{apex_index}.com", route_script_id=0)
             db.add(apex)
@@ -73,9 +100,48 @@ def _seed(factory, *, apexes: int, per_apex: int) -> list[SweepItem]:
 
 
 def _capture_result(db, url_id: int):
-    capture = GetCapture(url_id=url_id, script_id=0, artifact_id=0, http_status=200)
+    url_row = db.get(GetUrl, url_id)
+    artifact_file = ArtifactFile(written_bytes=1)
+    db.add(artifact_file)
+    db.flush()
+    artifact = Artifact(
+        file_id=artifact_file.id,
+        offset=0,
+        size_bytes=1,
+        content_hash=f"{url_id:032x}",
+    )
+    db.add(artifact)
+    db.flush()
+    captured_at = datetime.now(UTC)
+    capture = GetCapture(
+        url_id=url_id,
+        script_id=0,
+        artifact_id=artifact.id,
+        status=CaptureStatus.COMPLETED,
+        http_status=200,
+        final_url=url_row.original_url,
+        started_at=captured_at,
+        finished_at=captured_at,
+    )
     db.add(capture)
     db.flush()
+    upsert_replay_urlkey_capture_index(
+        db,
+        capture_kind="get",
+        capture_id=capture.id,
+    )
+    receipt = capture_settlement_receipt(
+        db,
+        capture_kind="get",
+        capture_id=capture.id,
+    )
+    url_row.last_attempted_at = captured_at
+    url_row.last_success_at = captured_at
+    url_row.last_http_status = 200
+    url_row.last_capture_id = capture.id
+    url_row.last_error_kind = None
+    url_row.consecutive_failures = 0
+    db.commit()
     from webarchiver.application.script_execution_types import ScriptExecutionResult
 
     return ScriptExecutionResult(
@@ -84,6 +150,7 @@ def _capture_result(db, url_id: int):
         capture_id=capture.id,
         capture_kind="get",
         result={"status": "ok"},
+        settlement_receipt=receipt,
     )
 
 
@@ -294,6 +361,57 @@ def test_all_denied_queue_cycle_waits_for_earliest_apex_retry(pool_db, monkeypat
     assert evidence["status_counts"] == {"rate_limited": 3}
 
 
+def test_all_capture_deferred_cycle_waits_for_retry(pool_db, monkeypatch) -> None:
+    """A temporary capture-route outage parks the FIFO like admission denial."""
+
+    (item,) = _seed(pool_db, apexes=1, per_apex=1)
+    clock = {"now": 1000.0}
+    ready_at = 1003.0
+    sleeps: list[float] = []
+
+    monkeypatch.setattr(
+        "webarchiver.application.crawl_pool.time.monotonic",
+        lambda: clock["now"],
+    )
+
+    def sleep(seconds: float) -> None:
+        sleeps.append(seconds)
+        clock["now"] += seconds
+
+    monkeypatch.setattr("webarchiver.application.crawl_pool.time.sleep", sleep)
+
+    class Exec:
+        @staticmethod
+        def execute_url(db, *, url, url_id):
+            assert url_id == item.url_id
+            retry_after = max(0.0, ready_at - clock["now"])
+            if retry_after > 0:
+                raise CaptureDeferred(
+                    reason="proxy_pool_cooldown",
+                    not_before=datetime.now(UTC) + timedelta(seconds=retry_after),
+                )
+            raise RuntimeError("synthetic post-retry stop")
+
+    evidence = CrawlPool(
+        FrontierRunner(
+            script_execution=Exec(),
+            flush_every=1000,
+            min_round_interval_seconds=0.0,
+        ),
+        workers=1,
+        throttle=ApexThrottle(windows=()),
+        session_factory=pool_db,
+        idle_sleep_seconds=10.0,
+        sweep_scan_quantum=1,
+    ).crawl(max_iterations=2)
+
+    assert sleeps[0] == pytest.approx(3.0, abs=0.1)
+    assert evidence["status_counts"] == {
+        "capture_deferred": 1,
+        "failed": 1,
+    }
+
+
 def test_all_denied_cycle_waits_for_every_in_flight_result(
     pool_db,
     monkeypatch,
@@ -493,30 +611,29 @@ def test_sweep_outcome_batched_updates_only_touch_their_columns(pool_db) -> None
         row.topic_score = 88
         db.commit()
 
+        capture_result = _capture_result(db, item.url_id)
         runner = FrontierRunner(script_execution=None, flush_every=100)
         runner.sweep.record_outcome(
             db,
             SweepOutcome(
                 url_id=item.url_id,
                 attempted_at=datetime.now(UTC),
-                capture_id=5,
-                content_signature="sig-1",
+                capture_id=capture_result.capture_id,
+                capture_receipt=capture_result.settlement_receipt,
             ),
         )
         runner.flush(db)
         db.refresh(row)
         assert row.topic_score == 88
-        assert row.last_capture_id == 5
-        assert row.content_signature == "sig-1"
+        assert row.last_capture_id == capture_result.capture_id
         assert row.last_success_at is not None
     finally:
         db.close()
 
 
 def test_crawl_pool_survives_a_crashed_worker_and_settles_its_selection(pool_db) -> None:
-    """An error that escapes run_selected must not abort the loop or leave the
-    selection stuck against the round barrier."""
-    _seed(pool_db, apexes=1, per_apex=2)
+    """An escaped worker error remains retryable through final flush/restart."""
+    items = _seed(pool_db, apexes=1, per_apex=2)
     calls = {"count": 0}
 
     class Exec:
@@ -540,7 +657,25 @@ def test_crawl_pool_survives_a_crashed_worker_and_settles_its_selection(pool_db)
 
     assert evidence["status_counts"].get("worker_error") == 1
     assert evidence["status_counts"].get("captured") == 1
-    assert runner.sweep.status()["selected_count"] == 0  # crashed selection settled
+    assert runner.sweep.status()["selected_count"] == 0
+    assert runner.sweep.status()["queue_size"] == 1
+
+    db = pool_db()
+    try:
+        # CrawlPool's exit safety flush cannot cross the unverified first URL.
+        state = db.get(SweepState, 1)
+        assert state is not None and state.cursor == items[0].url_id - 1
+        assert db.get(GetUrl, items[0].url_id).last_attempted_at is None
+
+        restarted = FrontierRunner(
+            script_execution=Exec(),
+            flush_every=1000,
+            min_round_interval_seconds=0.0,
+        )
+        recovered = restarted.select_next(db)
+        assert recovered is not None and recovered.url_id == items[0].url_id
+    finally:
+        db.close()
 
 
 # --- active crawl plans in the pool loop -----------------------------------------

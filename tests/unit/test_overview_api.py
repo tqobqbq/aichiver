@@ -284,10 +284,10 @@ def test_operator_dashboard_summarizes_operator_surfaces() -> None:
         "storage": {
             "status": "healthy",
             "storage_backend": "LocalArtifactStorage",
-            "referenced_key_count": 1,
-            "stored_key_count": 1,
-            "orphan_count": 0,
-            "missing_reference_count": 0,
+            "active_artifact_count": 1,
+            "valid_physical_pack_count": 1,
+            "physical_orphan_pack_paths_count": 0,
+            "missing_reference_file_ids_count": 0,
         },
     }
 
@@ -317,6 +317,10 @@ def test_operator_dashboard_summarizes_operator_surfaces() -> None:
     assert runtime_items["Solver adapters"]["secondary"] == "cloudflare off / captcha off / 0 configured"
     assert runtime_items["Proxy pool"]["secondary"] == "0 available / 0 enabled / 0 total / proxy_pool_disabled"
     assert runtime_items["Credential encryption"]["secondary"] == "0 stored / no_credentials_stored"
+    assert runtime_items["Artifact storage"]["secondary"] == (
+        "LocalArtifactStorage / 1 active artifacts / 1 valid packs / "
+        "0 physical orphan packs / 0 missing referenced packs"
+    )
     assert result["frontier"]["queue"] == {"total": 3, "eligible": 0, "suppressed": 3, "failed": 3}
     assert result["frontier"]["runtime_queue"] == {"queue_size": 1, "round_number": 2}
     assert result["site_ai"]["status_counts"] == {"candidate": 1}

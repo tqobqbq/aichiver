@@ -177,7 +177,8 @@ separate frontier queue table. The `get_urls` table stores:
 - `consecutive_failures`
 
 (plus admission scores `score`/`topic_score`/`uncertainty`,
-`content_signature`, `suppression_reason`, and `first_seen_at`/`last_seen_at`.)
+`suppression_reason`, and `first_seen_at`/`last_seen_at`; page-content
+signatures are not computed or stored.)
 
 Scheduling is a two-stage rotating cursor sweep (`SweepFrontier`,
 `src/webarchiver/application/sweep_frontier.py`). Stage one refills a

@@ -233,7 +233,7 @@ def test_execute_capture_real_service_chain_forwards_request_identity() -> None:
     ]
 
 
-def test_execute_capture_rejects_conflicting_method_aliases_before_capture() -> None:
+def test_execute_capture_rejects_removed_method_field_before_capture() -> None:
     client = TestClient(create_app())
 
     with patch("webarchiver.api.routes_captures.service.capture_url") as mock_capture:
@@ -241,13 +241,19 @@ def test_execute_capture_rejects_conflicting_method_aliases_before_capture() -> 
             "/api/captures/execute",
             json={
                 "url": "https://example.com/form",
-                "request_method": "get",
                 "method": "post",
             },
         )
 
     assert response.status_code == 400
-    assert response.json()["detail"]["reason"] == "conflicting_request_method"
+    assert response.json() == {
+        "detail": {
+            "status": "error",
+            "error_kind": "validation_error",
+            "reason": "unsupported_method_field",
+            "next_action": "fix_request",
+        }
+    }
     mock_capture.assert_not_called()
 
 

@@ -6,8 +6,10 @@ import signal
 import shlex
 import subprocess
 import tempfile
+import threading
+import time
 from collections import Counter
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from contextlib import suppress
 from pathlib import Path
 from typing import Any
@@ -203,6 +205,7 @@ def run_process_tree(
     timeout: float | None,
     env: Mapping[str, str],
     cwd: str | None = None,
+    stdout_line_observer: Callable[[str], None] | None = None,
 ) -> subprocess.CompletedProcess[str]:
     argv = wrap_with_sandbox(argv)  # honor + fail-closed validate the outer-sandbox config
     proc = subprocess.Popen(
@@ -215,6 +218,14 @@ def run_process_tree(
         cwd=cwd,
         start_new_session=True,
     )
+    if stdout_line_observer is not None:
+        return _communicate_with_stdout_observer(
+            proc,
+            argv=argv,
+            input=input,
+            timeout=timeout,
+            observer=stdout_line_observer,
+        )
     try:
         stdout, stderr = proc.communicate(input=input, timeout=timeout)
     except subprocess.TimeoutExpired as exc:
@@ -230,42 +241,180 @@ def run_process_tree(
     return subprocess.CompletedProcess(argv, proc.returncode, stdout, stderr)
 
 
+def _communicate_with_stdout_observer(
+    proc: subprocess.Popen[str],
+    *,
+    argv: list[str],
+    input: str,
+    timeout: float | None,
+    observer: Callable[[str], None],
+) -> subprocess.CompletedProcess[str]:
+    """Drain a JSONL process while allowing a bounded host watchdog.
+
+    The ordinary ``communicate`` path remains unchanged. This path is used only
+    when the caller needs to stop a still-running process from incremental
+    stdout evidence (for example, a tool/token budget). Observer exceptions are
+    re-raised after the complete process group is terminated; captured output is
+    attached for category-only telemetry and is never printed here.
+    """
+
+    stdout_chunks: list[str] = []
+    stderr_chunks: list[str] = []
+    observer_errors: list[BaseException] = []
+
+    def drain_stdout() -> None:
+        stream = proc.stdout
+        if stream is None:
+            return
+        try:
+            for line in stream:
+                stdout_chunks.append(line)
+                if observer_errors:
+                    continue
+                try:
+                    observer(line)
+                except BaseException as exc:  # propagated on the owner thread
+                    observer_errors.append(exc)
+                    _kill_process_group(proc.pid, signal.SIGTERM)
+        finally:
+            stream.close()
+
+    def drain_stderr() -> None:
+        stream = proc.stderr
+        if stream is None:
+            return
+        try:
+            for chunk in stream:
+                stderr_chunks.append(chunk)
+        finally:
+            stream.close()
+
+    stdout_thread = threading.Thread(target=drain_stdout, daemon=True)
+    stderr_thread = threading.Thread(target=drain_stderr, daemon=True)
+    stdout_thread.start()
+    stderr_thread.start()
+    try:
+        if proc.stdin is not None:
+            with suppress(BrokenPipeError):
+                proc.stdin.write(input)
+                proc.stdin.close()
+        deadline = time.monotonic() + timeout if timeout is not None else None
+        while proc.poll() is None and not observer_errors:
+            remaining = deadline - time.monotonic() if deadline is not None else None
+            if remaining is not None and remaining <= 0:
+                _kill_process_group(proc.pid, signal.SIGTERM)
+                try:
+                    proc.wait(timeout=2.0)
+                except subprocess.TimeoutExpired:
+                    _kill_process_group(proc.pid, signal.SIGKILL)
+                    proc.wait()
+                stdout_thread.join(timeout=2.0)
+                stderr_thread.join(timeout=2.0)
+                raise subprocess.TimeoutExpired(
+                    argv,
+                    timeout,
+                    output="".join(stdout_chunks),
+                    stderr="".join(stderr_chunks),
+                )
+            try:
+                proc.wait(timeout=min(0.1, remaining) if remaining is not None else 0.1)
+            except subprocess.TimeoutExpired:
+                continue
+        if observer_errors and proc.poll() is None:
+            _kill_process_group(proc.pid, signal.SIGTERM)
+            try:
+                proc.wait(timeout=2.0)
+            except subprocess.TimeoutExpired:
+                _kill_process_group(proc.pid, signal.SIGKILL)
+                proc.wait()
+        stdout_thread.join(timeout=2.0)
+        stderr_thread.join(timeout=2.0)
+        if observer_errors:
+            error = observer_errors[0]
+            setattr(error, "output", "".join(stdout_chunks))
+            setattr(error, "stderr", "".join(stderr_chunks))
+            raise error
+        return subprocess.CompletedProcess(
+            argv,
+            int(proc.returncode or 0),
+            "".join(stdout_chunks),
+            "".join(stderr_chunks),
+        )
+    finally:
+        _kill_process_group(proc.pid, signal.SIGTERM)
+
+
 # -- Claude Code CLI transport (peer of codex; see site_ai/agent_claude.py) ---------
-_CLAUDE_PERMISSION_FOR_SANDBOX = {"read-only": "plan", "workspace-write": "acceptEdits"}
 
 
 def claude_permission_mode(sandbox: str) -> str:
-    """Map the codex sandbox vocabulary onto a Claude Code ``--permission-mode``.
+    """Resolve the only currently safe production Claude permission mode.
 
-    Claude Code has no OS write-sandbox flag; ``plan`` keeps a read-only/explore
-    posture and ``acceptEdits`` lets it edit within its cwd + ``--add-dir`` roots.
-    Draft confinement is enforced backend-agnostically by the post-turn symlink/size
-    asserts and realpath guards (see design §13.7).
+    ``plan`` is a provider/tool policy, not an OS filesystem sandbox. Claude's
+    ``acceptEdits`` does not confine writes to ``cwd``; post-run inspection cannot
+    repair an outside write. Consequently write mode remains unavailable until an
+    outer boundary is implemented and canary-verified.
     """
-    return _CLAUDE_PERMISSION_FOR_SANDBOX.get(sandbox, "plan")
+    if sandbox == "read-only":
+        return "plan"
+    if sandbox == "workspace-write":
+        raise CliRuntimeConfigError(
+            "Claude workspace-write requires a verified OS-level cwd write boundary"
+        )
+    raise CliRuntimeConfigError(
+        "Claude sandbox must be exactly 'read-only' or 'workspace-write'"
+    )
+
+
+def resolve_claude_binary(raw: str | None = None) -> str:
+    """Resolve the Claude Code CLI binary for site-AI agent turns.
+
+    Defaults to ``claude``. Operators can point at a wrapper such as ``claude1``
+    (the ``claudeok`` alias target) via ``WEBARCHIVER_CLAUDE_BIN`` so subprocess
+    launches honor the same binary path without relying on shell aliases.
+    """
+    value = (raw if raw is not None else os.environ.get("WEBARCHIVER_CLAUDE_BIN", "")).strip()
+    return value or "claude"
 
 
 def build_claude_argv(
     *,
-    schema_path: str,
     permission_mode: str,
+    json_schema: str,
     add_dirs: list[str] | None = None,
     model: str | None = None,
+    effort: str | None = None,
     resume_session: str | None = None,
     mcp_config_path: str | None = None,
     allowed_tools: list[str] | None = None,
+    binary: str | None = None,
 ) -> list[str]:
-    """``claude -p`` argv with structured output; prompt is fed on stdin."""
+    """``claude -p`` argv with structured output; prompt is fed on stdin.
+
+    ``--json-schema`` must be the schema JSON text. Passing a filesystem path
+    fails with ``Unrecognized token '/'``.
+    """
+    schema = str(json_schema).strip()
+    if not schema:
+        raise CliRuntimeConfigError("claude --json-schema requires a non-empty schema document")
+    if schema.startswith("/") or schema.startswith("@"):
+        # Paths look like absolute files or @file shorthands; Claude parses the
+        # value as JSON and rejects them. Force callers to pass content.
+        raise CliRuntimeConfigError(
+            "claude --json-schema must be inline JSON, not a filesystem path"
+        )
     argv = [
-        "claude", "-p",
+        resolve_claude_binary(binary), "-p",
         "--output-format", "json",
-        "--json-schema", schema_path,
+        "--json-schema", schema,
         "--permission-mode", permission_mode,
     ]
     for directory in add_dirs or []:
         argv += ["--add-dir", directory]
     if model:
         argv += ["--model", model]
+    if effort:
+        argv += ["--effort", effort]
     if mcp_config_path:
         argv += ["--mcp-config", mcp_config_path, "--strict-mcp-config"]
     for tool in allowed_tools or []:
@@ -892,11 +1041,11 @@ def parse_claude_result(stdout: str) -> tuple[str | None, str | None]:
 
     The result message wraps the schema-constrained output in ``result`` (a JSON
     object or a JSON string) plus a ``session_id``. Returns ``(None, ...)`` on an
-    error envelope or unusable result so the caller can fail closed / retry fresh.
+    error envelope or unusable result so the caller can fail closed.
     """
-    envelope: dict[str, Any] | None = None
     text = (stdout or "").strip()
-    for candidate in (text, *text.splitlines()):
+    envelope: dict[str, Any] | None = None
+    for candidate in (text, *reversed(text.splitlines())):
         candidate = candidate.strip()
         if not candidate.startswith("{"):
             continue
@@ -904,7 +1053,9 @@ def parse_claude_result(stdout: str) -> tuple[str | None, str | None]:
             parsed = json.loads(candidate)
         except json.JSONDecodeError:
             continue
-        if isinstance(parsed, dict) and ("result" in parsed or "session_id" in parsed):
+        if isinstance(parsed, dict) and (
+            parsed.get("type") == "result" or "result" in parsed
+        ):
             envelope = parsed
             break
     if envelope is None:
@@ -991,14 +1142,13 @@ def run_structured_cli(
     run_env = dict(env if env is not None else site_ai_agent_env())
     root = Path(repo_root)
     if (provider or "").strip().lower() == "claude":
-        with tempfile.TemporaryDirectory(prefix="wa-siteai-cli-") as tmp:
-            schema_path = Path(tmp) / "schema.json"
-            schema_path.write_text(json.dumps(output_schema, ensure_ascii=False), encoding="utf-8")
-            argv = build_claude_argv(
-                schema_path=str(schema_path), permission_mode=claude_permission_mode(sandbox), model=model
-            )
-            proc = run_process_tree(argv, input=prompt, timeout=timeout, env=run_env, cwd=str(root))
-            final, session_id = parse_claude_result(proc.stdout)
+        argv = build_claude_argv(
+            json_schema=json.dumps(output_schema, ensure_ascii=False, separators=(",", ":")),
+            permission_mode=claude_permission_mode(sandbox),
+            model=model,
+        )
+        proc = run_process_tree(argv, input=prompt, timeout=timeout, env=run_env, cwd=str(root))
+        final, session_id = parse_claude_result(proc.stdout)
         if final is None:
             raise StructuredCliError(
                 f"claude exec produced no final message (rc={proc.returncode}): {proc.stderr.strip()[:500]}"

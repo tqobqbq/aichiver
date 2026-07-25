@@ -70,11 +70,18 @@ def list_captures(db: Session = Depends(db_session)) -> dict[str, list]:
 
 @router.post("/execute")
 def execute_capture(payload: dict[str, object], db: Session = Depends(db_session)) -> dict[str, object]:
+    if "method" in payload:
+        raise_http_failure(
+            400,
+            error_kind="validation_error",
+            reason="unsupported_method_field",
+            next_action="fix_request",
+        )
     url = (payload.get("url") or "").strip()
     if not url:
         raise_http_failure(400, error_kind="validation_error", reason="url_required", next_action="fix_request")
     options: dict[str, object] = {"proxy_url": _optional_proxy_url(payload.get("proxy_url"))}
-    request_method = _resolved_request_method(payload)
+    request_method = _optional_request_method(payload.get("request_method"))
     if request_method is not None:
         options["request_method"] = request_method
 
@@ -102,23 +109,6 @@ def execute_capture(payload: dict[str, object], db: Session = Depends(db_session
     if request_content_type is not None:
         options["request_content_type"] = request_content_type
     return service.capture_url(db, url=url, **options)
-
-
-def _resolved_request_method(payload: dict[str, object]) -> str | None:
-    request_method = _optional_request_method(payload.get("request_method"))
-    method_alias = _optional_request_method(payload.get("method"))
-    if (
-        request_method is not None
-        and method_alias is not None
-        and request_method != method_alias
-    ):
-        raise_http_failure(
-            400,
-            error_kind="validation_error",
-            reason="conflicting_request_method",
-            next_action="fix_request",
-        )
-    return request_method or method_alias
 
 
 def _optional_request_body(value: object) -> str | bytes:

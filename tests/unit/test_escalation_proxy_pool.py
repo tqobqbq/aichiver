@@ -85,8 +85,63 @@ def test_failure_sets_cooldown_and_excludes_until_expiry() -> None:
         assert db.query(ProxyEndpoint).one().health == "degraded"
         # within cooldown -> unavailable
         assert pool.select_for_apex(ApexSessionState(apex_domain_id=2), now=now + timedelta(seconds=10)) is None
+        assert pool.cooldown_retry_at(now=now + timedelta(seconds=10)) == now + timedelta(seconds=300)
         # after cooldown -> available again
         assert pool.select_for_apex(ApexSessionState(apex_domain_id=3), now=now + timedelta(seconds=400)) is not None
+        assert pool.cooldown_retry_at(now=now + timedelta(seconds=400)) is None
+    finally:
+        db.close(); engine.dispose()
+
+
+def test_rotate_without_alternative_preserves_sticky_route_for_retry() -> None:
+    db, engine = _db()
+    try:
+        _seed(db, ("http://p1", 100))
+        now = datetime(2026, 1, 1, tzinfo=UTC)
+        pool = ProxyPool(db, _enabled_settings())
+        state = ApexSessionState(apex_domain_id=1)
+        proxy = pool.select_for_apex(state, now=now)
+        assert proxy is not None
+        pool.report_failure(proxy.id, now=now)
+
+        assert pool.rotate(state, exclude_id=proxy.id, now=now) is None
+        assert state.sticky_proxy_id == proxy.id
+        assert pool.cooldown_retry_at(now=now) == now + timedelta(seconds=300)
+    finally:
+        db.close(); engine.dispose()
+
+
+def test_enabled_empty_pool_is_not_a_temporary_cooldown() -> None:
+    db, engine = _db()
+    try:
+        pool = ProxyPool(db, _enabled_settings())
+        assert pool.select_for_apex(ApexSessionState(apex_domain_id=1)) is None
+        assert pool.cooldown_retry_at() is None
+        assert pool.select_for_capture(
+            ApexSessionState(apex_domain_id=2)
+        ).disposition == "direct"
+    finally:
+        db.close(); engine.dispose()
+
+
+def test_capture_selection_returns_one_deferred_snapshot() -> None:
+    db, engine = _db()
+    try:
+        _seed(db, ("http://p1", 100))
+        now = datetime(2026, 1, 1, tzinfo=UTC)
+        pool = ProxyPool(db, _enabled_settings())
+        state = ApexSessionState(apex_domain_id=1)
+        proxy = pool.select_for_apex(state, now=now)
+        assert proxy is not None
+        pool.report_failure(proxy.id, now=now)
+
+        selection = pool.select_for_capture(
+            ApexSessionState(apex_domain_id=2),
+            now=now + timedelta(seconds=10),
+        )
+        assert selection.disposition == "deferred"
+        assert selection.candidate is None
+        assert selection.retry_at == now + timedelta(seconds=300)
     finally:
         db.close(); engine.dispose()
 

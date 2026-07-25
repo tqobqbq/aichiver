@@ -15,7 +15,7 @@ stops the ladder with the first response preserved.
 
 from __future__ import annotations
 
-import inspect
+from datetime import UTC, datetime
 
 from sqlalchemy.orm import Session
 
@@ -46,11 +46,21 @@ from webarchiver.capture.request_cost import (
     validate_request_cost,
 )
 from webarchiver.db.session import current_trial_schema
-from webarchiver.script_runtime.contracts import RateLimitDecision
+from webarchiver.script_runtime.contracts import CaptureDeferred, RateLimitDecision
 from webarchiver.settings import Settings, get_settings
 from webarchiver.storage.shared import get_or_create_apex_domain
 
 _TIERS = ("requests", "browser")
+
+
+def _default_rate_limit_reserve(
+    apex_id: int,
+    *,
+    url: str,
+    cost: int,
+) -> RateLimitDecision:
+    _ = url
+    return apex_throttle().reserve(apex_id, cost=cost)
 
 
 class UnsafePostReplayError(RuntimeError):
@@ -73,7 +83,7 @@ class CaptureOrchestrator:
         self.captcha_token_transport = captcha_token_transport
         self.cloudflare_solver = cloudflare_solver
         self.captcha_solver = captcha_solver
-        self.rate_limit_reserve = rate_limit_reserve or apex_throttle().reserve
+        self.rate_limit_reserve = rate_limit_reserve or _default_rate_limit_reserve
 
     def capture(
         self,
@@ -149,12 +159,7 @@ class CaptureOrchestrator:
         cost: int,
         sent_count: int = 0,
     ) -> None:
-        decision = _call_rate_limit_reserve(
-            self.rate_limit_reserve,
-            apex_id,
-            url=url,
-            cost=cost,
-        )
+        decision = self.rate_limit_reserve(apex_id, url=url, cost=cost)
         # A routed subclass may deliberately bypass fixed-window limiting for
         # its URL by returning True. Denials need a full decision so the
         # scheduler receives a meaningful retry delay and cost.
@@ -190,7 +195,18 @@ class CaptureOrchestrator:
         captcha_solver = self.captcha_solver if self.captcha_solver is not None else select_captcha_solver(self.settings)
         user_agent = state.user_agent or self.settings.default_user_agent
 
-        proxy = pool.select_for_apex(state)
+        selection_now = datetime.now(UTC)
+        selection = pool.select_for_capture(state, now=selection_now)
+        if selection.disposition == "deferred":
+            assert selection.retry_at is not None
+            # The pool is configured but temporarily exhausted.  Deferring
+            # preserves the selected URL without silently dispatching it from
+            # the host's direct address.
+            raise CaptureDeferred(
+                reason="proxy_pool_cooldown",
+                not_before=selection.retry_at,
+            )
+        proxy = selection.candidate
         proxy_url = proxy.proxy_url if proxy else None
         proxy_id = proxy.id if proxy else None
 
@@ -460,23 +476,6 @@ class CaptureOrchestrator:
                     else {}
                 ),
             }
-
-
-def _call_rate_limit_reserve(reserve, apex_id: int, *, url: str, cost: int):
-    """Pass URL context when supported without breaking legacy callbacks."""
-
-    try:
-        parameters = inspect.signature(reserve).parameters
-    except (TypeError, ValueError):
-        return reserve(apex_id, cost=cost)
-    accepts_kwargs = any(
-        parameter.kind is inspect.Parameter.VAR_KEYWORD
-        for parameter in parameters.values()
-    )
-    kwargs = {"cost": cost}
-    if accepts_kwargs or "url" in parameters:
-        kwargs["url"] = url
-    return reserve(apex_id, **kwargs)
 
 
 def _capture_request_replayable(request: object) -> bool:

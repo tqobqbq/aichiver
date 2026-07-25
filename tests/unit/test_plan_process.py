@@ -172,13 +172,19 @@ def test_terminate_process_group_kills_descendant_after_leader_exits(tmp_path) -
 
 def test_limits_reject_values_outside_platform_bounds() -> None:
     settings = _settings("sqlite://", "/tmp/scripts")
-    assert limits_from_settings(settings).timeout_seconds == 5.0
+    limits = limits_from_settings(settings)
+    assert limits.timeout_seconds == 5.0
+    assert limits.startup_timeout_seconds == 30.0
     try:
         limits_from_settings(settings, timeout_seconds=31)
     except ValueError as exc:
         assert "timeout_seconds" in str(exc)
     else:  # pragma: no cover - assertion clarity
         raise AssertionError("out-of-range timeout was accepted")
+
+    settings.plan_process_startup_timeout_seconds = 301.0
+    with pytest.raises(ValueError, match="startup_timeout_seconds"):
+        limits_from_settings(settings)
 
 
 def test_manifest_contract_accepts_legacy_and_watchdog_plan_declarations() -> None:
@@ -195,6 +201,7 @@ def test_manifest_contract_accepts_legacy_and_watchdog_plan_declarations() -> No
             },
         },
         live_checks=[{"url": "https://example.test/", "page_type": "page", "crawler": "1.py", "source_capture_ids": [1], "record_types": ["page"], "required_fields": ["source_url", "title"], "min_records": 1}],
+        knowledge={"no_candidate_reason": "test fixture produced no reusable cross-site lesson"},
     )
     assert artifacts.plans["plans.py:full"] is None
     assert artifacts.plans["plans.py:incremental"] == {

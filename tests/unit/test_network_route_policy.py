@@ -1,4 +1,13 @@
-from webarchiver.capture.network_policy import NetworkRouteAction, decide_network_route
+import socket
+
+import pytest
+
+from webarchiver.capture.network_policy import (
+    NetworkRouteAction,
+    NetworkTargetBlocked,
+    decide_network_route,
+    require_public_http_url,
+)
 
 
 def test_network_policy_blocks_private_network_hosts() -> None:
@@ -23,3 +32,79 @@ def test_network_policy_routes_http_resources_as_crawl_urls() -> None:
 
     assert decision.action == NetworkRouteAction.ROUTE_AS_CRAWL
     assert decision.reason == "default_route_as_crawl"
+
+
+@pytest.mark.parametrize(
+    "url",
+    [
+        "http://localhost/admin",
+        "http://api.localhost/admin",
+        "http://127.0.0.1/admin",
+        "http://10.0.0.1/admin",
+        "http://172.16.0.1/admin",
+        "http://192.168.0.1/admin",
+        "http://169.254.169.254/latest/meta-data/",
+        "http://100.64.0.1/admin",
+        "http://0.0.0.0/admin",
+        "http://192.0.2.1/admin",
+        "http://224.0.0.1/admin",
+        "http://[::1]/admin",
+        "http://[fe80::1]/admin",
+        "http://[fc00::1]/admin",
+        "http://metadata.google.internal/computeMetadata/v1/",
+    ],
+)
+def test_public_url_boundary_rejects_non_public_literal_and_metadata_targets(url) -> None:
+    with pytest.raises(NetworkTargetBlocked, match="non_public_target"):
+        require_public_http_url(url)
+
+
+def test_public_url_boundary_allows_public_cross_origin_dns_and_ip(monkeypatch) -> None:
+    seen: list[tuple[str, int]] = []
+
+    def public_dns(host, port, **kwargs):
+        seen.append((host, port))
+        assert kwargs == {"family": socket.AF_UNSPEC, "type": socket.SOCK_STREAM}
+        return [
+            (socket.AF_INET, socket.SOCK_STREAM, 6, "", ("93.184.216.34", port)),
+            (socket.AF_INET6, socket.SOCK_STREAM, 6, "", ("2606:4700::6810:85e5", port, 0, 0)),
+        ]
+
+    monkeypatch.setattr("webarchiver.capture.network_policy.socket.getaddrinfo", public_dns)
+
+    require_public_http_url("https://cdn.other.example/assets/app.js")
+    require_public_http_url("https://8.8.8.8/dns-query")
+
+    assert seen == [("cdn.other.example", 443)]
+
+
+def test_public_url_boundary_rejects_userinfo_even_for_public_target() -> None:
+    with pytest.raises(NetworkTargetBlocked, match="invalid_url") as caught:
+        require_public_http_url("https://user:secret@8.8.8.8/dns-query")
+
+    assert "user" not in str(caught.value)
+    assert "secret" not in str(caught.value)
+
+
+def test_public_url_boundary_rejects_mixed_private_dns_answers(monkeypatch) -> None:
+    monkeypatch.setattr(
+        "webarchiver.capture.network_policy.socket.getaddrinfo",
+        lambda _host, port, **_kwargs: [
+            (socket.AF_INET, socket.SOCK_STREAM, 6, "", ("93.184.216.34", port)),
+            (socket.AF_INET, socket.SOCK_STREAM, 6, "", ("192.168.1.7", port)),
+        ],
+    )
+
+    with pytest.raises(NetworkTargetBlocked, match="non_public_target"):
+        require_public_http_url("https://rebind.example/path")
+
+
+def test_public_url_boundary_fails_closed_when_dns_cannot_resolve(monkeypatch) -> None:
+    def fail_dns(*_args, **_kwargs):
+        raise socket.gaierror("resolver details must not escape")
+
+    monkeypatch.setattr("webarchiver.capture.network_policy.socket.getaddrinfo", fail_dns)
+
+    with pytest.raises(NetworkTargetBlocked, match="dns_resolution_failed") as caught:
+        require_public_http_url("https://missing.example/path")
+    assert "resolver details" not in str(caught.value)

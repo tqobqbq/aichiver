@@ -1,7 +1,9 @@
 from __future__ import annotations
 
 import json
+import os
 import shlex
+import sys
 
 import pytest
 
@@ -15,6 +17,7 @@ from webarchiver.ai.cli_runtime import (
     parse_codex_jsonl_telemetry,
     parse_claude_result,
     resolve_sandbox_provider,
+    run_process_tree,
     wrap_with_sandbox,
 )
 
@@ -41,6 +44,36 @@ def test_resolve_sandbox_provider_rejects_unknown() -> None:
 def test_wrap_with_sandbox_is_identity_for_none() -> None:
     argv = ["codex", "exec", "-"]
     assert wrap_with_sandbox(argv, provider="none") == argv
+
+
+def test_run_process_tree_stdout_observer_can_stop_live_process() -> None:
+    class BudgetReached(RuntimeError):
+        pass
+
+    seen: list[str] = []
+
+    def observe(line: str) -> None:
+        seen.append(line.strip())
+        if len(seen) == 2:
+            raise BudgetReached("tool budget")
+
+    with pytest.raises(BudgetReached) as raised:
+        run_process_tree(
+            [
+                sys.executable,
+                "-u",
+                "-c",
+                "import time; print('one'); print('two'); time.sleep(30)",
+            ],
+            input="",
+            timeout=5.0,
+            env=os.environ,
+            stdout_line_observer=observe,
+        )
+
+    assert seen == ["one", "two"]
+    assert "one\ntwo\n" == raised.value.output
+    assert raised.value.stderr == ""
 
 
 def test_codex_shell_environment_exclusions_keep_only_runtime_basics() -> None:
@@ -101,12 +134,16 @@ def test_build_sandbox_provider_status_reports_known_unsupported_provider() -> N
 # -- Claude CLI argv + result parsing ----------------------------------------------
 def test_claude_permission_mode_maps_sandbox_vocabulary() -> None:
     assert claude_permission_mode("read-only") == "plan"
-    assert claude_permission_mode("workspace-write") == "acceptEdits"
+    with pytest.raises(CliRuntimeConfigError, match="verified OS-level"):
+        claude_permission_mode("workspace-write")
+    with pytest.raises(CliRuntimeConfigError, match="exactly"):
+        claude_permission_mode("danger-full-access")
 
 
 def test_build_claude_argv_shape() -> None:
+    schema = '{"type":"object","properties":{"a":{"type":"string"}},"required":["a"]}'
     argv = build_claude_argv(
-        schema_path="/tmp/s.json",
+        json_schema=schema,
         permission_mode="acceptEdits",
         add_dirs=["/run/input"],
         model="claude-x",
@@ -114,11 +151,36 @@ def test_build_claude_argv_shape() -> None:
     )
     assert argv[:2] == ["claude", "-p"]
     assert argv[argv.index("--output-format") + 1] == "json"
-    assert argv[argv.index("--json-schema") + 1] == "/tmp/s.json"
+    assert argv[argv.index("--json-schema") + 1] == schema
     assert argv[argv.index("--permission-mode") + 1] == "acceptEdits"
     assert argv[argv.index("--add-dir") + 1] == "/run/input"
     assert argv[argv.index("--model") + 1] == "claude-x"
     assert argv[argv.index("--resume") + 1] == "sess-1"
+
+
+def test_build_claude_argv_honors_binary_override(monkeypatch) -> None:
+    from webarchiver.ai.cli_runtime import resolve_claude_binary
+
+    monkeypatch.delenv("WEBARCHIVER_CLAUDE_BIN", raising=False)
+    assert resolve_claude_binary() == "claude"
+    monkeypatch.setenv("WEBARCHIVER_CLAUDE_BIN", "claude1")
+    assert resolve_claude_binary() == "claude1"
+    argv = build_claude_argv(
+        json_schema='{"type":"object"}',
+        permission_mode="plan",
+        binary="claude1",
+        effort="xhigh",
+    )
+    assert argv[:2] == ["claude1", "-p"]
+    assert argv[argv.index("--effort") + 1] == "xhigh"
+
+
+def test_build_claude_argv_rejects_filesystem_path_schema() -> None:
+    from webarchiver.ai.cli_runtime import CliRuntimeConfigError, build_claude_argv
+    import pytest
+
+    with pytest.raises(CliRuntimeConfigError, match="inline JSON"):
+        build_claude_argv(json_schema="/tmp/s.json", permission_mode="plan")
 
 
 def test_parse_claude_result_extracts_object_and_session() -> None:
@@ -132,6 +194,26 @@ def test_parse_claude_result_handles_string_result() -> None:
     stdout = json.dumps({"type": "result", "is_error": False, "result": "{\"b\": 2}", "session_id": "s"})
     payload, _ = parse_claude_result(stdout)
     assert json.loads(payload) == {"b": 2}
+
+
+def test_parse_claude_result_uses_final_result_not_earlier_session_event() -> None:
+    stdout = "\n".join(
+        (
+            json.dumps({"type": "system", "session_id": "early"}),
+            json.dumps(
+                {
+                    "type": "result",
+                    "result": {"a": 1},
+                    "session_id": "final",
+                }
+            ),
+        )
+    )
+
+    payload, session_id = parse_claude_result(stdout)
+
+    assert json.loads(payload) == {"a": 1}
+    assert session_id == "final"
 
 
 def test_parse_claude_result_returns_none_on_error_envelope() -> None:

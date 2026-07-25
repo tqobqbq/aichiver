@@ -1,17 +1,14 @@
 """Offline content-level topic-term mining.
 
 This module owns corpus construction and the review lifecycle.  The pure miner
-never sees URL identity; this layer only uses URL/capture ids to identify a
-readable artifact and to make a deterministic sampling window.  Exact content
-duplicates are grouped before labels are merged, while SimHash is deliberately
-reported as shadow evidence and never drops a document.
+never sees URL identity; this layer uses the immutable URL/capture relationship
+to identify each readable document and to make a deterministic sampling window.
 """
 
 from __future__ import annotations
 
 import hashlib
 import json
-from collections import defaultdict
 from collections.abc import Callable
 from dataclasses import asdict, dataclass
 
@@ -28,7 +25,7 @@ from webarchiver.db.models import (
     TopicTermCandidate,
 )
 from webarchiver.extract.readable_text import readable_text_preview
-from webarchiver.scoring.lexical import lexical_tokens, normalize_text
+from webarchiver.scoring.lexical import normalize_text
 from webarchiver.scoring.term_mining import (
     MinedDocument,
     MinedTerm,
@@ -43,15 +40,10 @@ from webarchiver.settings import get_settings
 
 
 _USEFUL_ARTIFACT_PROFILE = "webarchiver.site-ai-useful-artifact-v1"
-_EVIDENCE_PROFILE = "content-term-mining-v4"
+_EVIDENCE_PROFILE = "content-term-mining-v5"
 _LEXICAL_VERSION = "shared-lexical-v1"
 _MATCHER_VERSION = "topic-matcher-v2"
-_CANDIDATE_GENERATOR_VERSION = "contrastive-miner-v4"
-_SIMHASH_PROFILE = "content-term-mining-simhash-shadow-v1"
-_SIMHASH_DISTANCE = 3
-_SIMHASH_BAND_BITS = 16
-_SIMHASH_BANDS = 4
-_SIMHASH_COMPARISON_CAP = 64
+_CANDIDATE_GENERATOR_VERSION = "contrastive-miner-v5"
 
 _RUN_FIELDS = (
     "run_id",
@@ -106,14 +98,6 @@ class LexiconSnapshot:
         }
 
 
-@dataclass(slots=True)
-class _LoadedCapture:
-    url_id: int
-    capture_id: int
-    text: str
-    label: TopicPageLabel | None
-
-
 def mine_topic_terms_from_content(
     db: Session,
     *,
@@ -139,55 +123,32 @@ def mine_topic_terms_from_content(
         "positive": 0,
         "background": 0,
         "unreadable": 0,
-        "duplicate": 0,
         "human_strong": 0,
         "human_irrelevant": 0,
         "bootstrap_primary": 0,
-        "label_conflict_groups": 0,
-        "label_conflict_documents": 0,
         "grey_band": 0,
     }
     capture_rows = _capture_rows(db, limit=per_corpus_limit * 4)
     labels = _latest_page_labels(db, [int(row.id) for row in capture_rows])
-    groups: dict[str, list[_LoadedCapture]] = defaultdict(list)
-    for url_row in capture_rows:
-        if not url_row.last_capture_id:
-            scanned["unreadable"] += 1
-            continue
-        text = loader(db, int(url_row.last_capture_id))
-        if not text:
-            scanned["unreadable"] += 1
-            continue
-        digest = _content_digest(text)
-        groups[digest].append(
-            _LoadedCapture(
-                url_id=int(url_row.id),
-                capture_id=int(url_row.last_capture_id),
-                text=text,
-                label=labels.get(int(url_row.id)),
-            )
-        )
-
     documents: list[MinedDocument] = []
     input_ids: list[tuple[int, int]] = []
     corpus_manifest: list[tuple[str, str, str, int, int]] = []
-    # ``_capture_rows`` is deterministic and recency-oriented.  Dict insertion
-    # order preserves that rolling window while grouping all exact duplicates
-    # before any label decides the group's corpus assignment.
-    for digest, grouped_entries in groups.items():
-        entries = sorted(grouped_entries, key=lambda item: (item.url_id, item.capture_id))
-        scanned["duplicate"] += max(0, len(entries) - 1)
-        labels_in_group = {entry.label for entry in entries if entry.label is not None}
-        if len(labels_in_group) > 1:
-            scanned["label_conflict_groups"] += 1
-            scanned["label_conflict_documents"] += len(entries)
+    for url_row in capture_rows:
+        capture_id = url_row.last_capture_id
+        if not capture_id:
+            scanned["unreadable"] += 1
             continue
-        representative = entries[0]
-        page_score = score_topic_page(representative.text, profile)
+        url_id = int(url_row.id)
+        capture_id = int(capture_id)
+        text = loader(db, capture_id)
+        if not text:
+            scanned["unreadable"] += 1
+            continue
+        page_score = score_topic_page(text, profile)
         bucket, reason = _corpus_bucket(
-            representative.text,
+            text,
             page_score,
-            next(iter(labels_in_group), None),
+            labels.get(url_id),
             profile,
             params,
         )
@@ -203,25 +164,26 @@ def mine_topic_terms_from_content(
         elif reason == "bootstrap_primary":
             scanned["bootstrap_primary"] += 1
         scanned[bucket] += 1
-        input_ids.append((representative.url_id, representative.capture_id))
+        document_key = f"url:{url_id}:capture:{capture_id}"
+        input_ids.append((url_id, capture_id))
         corpus_manifest.append(
             (
-                digest,
+                document_key,
                 bucket,
                 reason,
-                representative.url_id,
-                representative.capture_id,
+                url_id,
+                capture_id,
             )
         )
         documents.append(
             MinedDocument(
-                text=representative.text,
+                text=text,
                 topic_score=(
                     params.positive_threshold
                     if bucket == "positive"
                     else params.background_threshold - 1
                 ),
-                document_key=digest,
+                document_key=document_key,
             )
         )
 
@@ -239,9 +201,9 @@ def mine_topic_terms_from_content(
         for term in report.selected_terms
         if normalize_term_key(term.term) not in blocked | profile_terms
     ]
-    # Include content identity and corpus provenance in the run key.  A label
-    # change can leave the URL/capture pair unchanged while moving a document
-    # between positive/background, so IDs alone are not a semantic fingerprint.
+    # Include durable capture identity and corpus provenance in the run key. A
+    # label change can leave the URL/capture pair unchanged while moving a
+    # document between positive/background, so IDs alone are insufficient.
     input_digest = _digest(corpus_manifest)
     contract_digest = _stability_contract_digest(
         snapshot,
@@ -272,7 +234,7 @@ def mine_topic_terms_from_content(
     outcome_counts = dict(report.outcome_reason_counts)
     result: dict[str, object] = {
         "profile": _EVIDENCE_PROFILE,
-        "source": "post-fetch score_topic_page buckets over exact-content grouped captures",
+        "source": "post-fetch score_topic_page buckets over capture identities",
         "topic_profile_digest": snapshot.digest,
         "lexicon_snapshot": snapshot.as_dict(),
         "topic_page_scorer_version": TOPIC_PAGE_SCORER_VERSION,
@@ -283,12 +245,9 @@ def mine_topic_terms_from_content(
         "positive_documents": report.positive_documents,
         "background_documents": report.background_documents,
         "unreadable_documents": scanned["unreadable"],
-        "duplicate_documents": scanned["duplicate"],
         "human_strong_documents": scanned["human_strong"],
         "human_irrelevant_documents": scanned["human_irrelevant"],
         "bootstrap_primary_documents": scanned["bootstrap_primary"],
-        "label_conflict_groups": scanned["label_conflict_groups"],
-        "label_conflict_documents": scanned["label_conflict_documents"],
         "grey_band_documents": scanned["grey_band"],
         "corpus_ready": report.corpus_ready,
         "candidate_confidence": 0.0 if not report.corpus_ready else None,
@@ -301,13 +260,10 @@ def mine_topic_terms_from_content(
         "new_candidates": created,
         "updated_pending_candidates": updated,
         "skipped_known_terms": len(report.selected_terms) - len(fresh),
-        "simhash_shadow": _simhash_shadow([document.text for document in documents]),
         "limitations": [
             "latest_capture_only",
             f"per_corpus_limit_{per_corpus_limit}",
-            "exact_content_duplicates_vote_once",
-            "conflicting_human_labels_enter_grey_band",
-            "simhash_is_shadow_only",
+            "no_cross_capture_content_deduplication",
             "weak_pages_stay_in_the_grey_band",
             "candidates_require_human_approval",
         ],
@@ -507,10 +463,6 @@ def _decode_artifact_bytes(raw: bytes) -> str:
     except UnicodeDecodeError:
         match = from_bytes(raw).best()
         return str(match) if match is not None else raw.decode("utf-8", errors="replace")
-
-
-def _content_digest(text: str) -> str:
-    return hashlib.sha256(normalize_text(text).encode("utf-8")).hexdigest()
 
 
 def _existing_terms(db: Session) -> dict[str, TopicTermCandidate]:
@@ -762,63 +714,6 @@ def _digest(value: object) -> str:
         default=str,
     )
     return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
-
-
-def _simhash_shadow(texts: list[str]) -> dict[str, object]:
-    signatures = [_simhash64(text) for text in texts]
-    buckets: dict[tuple[int, int], list[int]] = defaultdict(list)
-    pairs: set[tuple[int, int]] = set()
-    near_documents: set[int] = set()
-    truncated = 0
-    mask = (1 << _SIMHASH_BAND_BITS) - 1
-    for index, signature in enumerate(signatures):
-        candidates: set[int] = set()
-        for band in range(_SIMHASH_BANDS):
-            value = (signature >> (band * _SIMHASH_BAND_BITS)) & mask
-            candidates.update(buckets[(band, value)])
-        candidate_list = sorted(candidates)
-        if len(candidate_list) > _SIMHASH_COMPARISON_CAP:
-            truncated += len(candidate_list) - _SIMHASH_COMPARISON_CAP
-            candidate_list = candidate_list[:_SIMHASH_COMPARISON_CAP]
-        for previous in candidate_list:
-            if (signatures[previous] ^ signature).bit_count() <= _SIMHASH_DISTANCE:
-                pairs.add((previous, index))
-                near_documents.update((previous, index))
-        for band in range(_SIMHASH_BANDS):
-            value = (signature >> (band * _SIMHASH_BAND_BITS)) & mask
-            buckets[(band, value)].append(index)
-    return {
-        "profile": _SIMHASH_PROFILE,
-        "action": "shadow_only",
-        "algorithm": "simhash64-token-frequency",
-        "documents": len(texts),
-        "near_duplicate_pairs": len(pairs),
-        "near_duplicate_documents": len(near_documents),
-        "hamming_distance": _SIMHASH_DISTANCE,
-        "bands": _SIMHASH_BANDS,
-        "comparison_cap": _SIMHASH_COMPARISON_CAP,
-        "truncated_comparisons": truncated,
-    }
-
-
-def _simhash64(text: str) -> int:
-    tokens = lexical_tokens(text)
-    if not tokens:
-        return 0
-    weights = defaultdict(int)
-    for token in tokens:
-        weights[token] += 1
-    vector = [0] * 64
-    for token, weight in weights.items():
-        digest = hashlib.sha256(token.encode("utf-8")).digest()
-        value = int.from_bytes(digest[:8], "big")
-        for bit in range(64):
-            vector[bit] += weight if value & (1 << bit) else -weight
-    fingerprint = 0
-    for bit, value in enumerate(vector):
-        if value >= 0:
-            fingerprint |= 1 << bit
-    return fingerprint
 
 
 __all__ = [

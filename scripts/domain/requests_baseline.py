@@ -1,15 +1,11 @@
 from __future__ import annotations
 
-from webarchiver.capture.requests_capture import fetch_url
 from scripts.system.script_base import ScriptBase
 
 
 class RequestsBaselineScript(ScriptBase):
     script_tables = ["requests_baseline_records"]
     codec_records = False
-
-    def capture_transport(self, url: str):
-        return fetch_url(url)
 
 
 _SCRIPT = RequestsBaselineScript()

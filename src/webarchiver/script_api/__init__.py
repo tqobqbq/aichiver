@@ -57,16 +57,10 @@ def fetch_http(
     )
 
 
-# Compatibility for already-approved scripts. Deliberately omitted from
-# ``__all__`` so new wildcard imports and generated code use ``fetch_http``.
-fetch_requests = fetch_http
-
-
 def fetch_playwright(
     url: str,
     *,
     storage_state: dict | None = None,
-    proxy: str | None = None,
     user_agent: str | None = None,
 ) -> FetchResponse:
     """Fetch with the gateway's explicit Playwright transport."""
@@ -74,7 +68,6 @@ def fetch_playwright(
     return network_gateway().fetch_playwright(
         url,
         storage_state=storage_state,
-        proxy=proxy,
         user_agent=user_agent,
     )
 

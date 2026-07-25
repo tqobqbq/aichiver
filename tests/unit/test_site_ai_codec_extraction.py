@@ -197,128 +197,6 @@ def test_codec_engine_record_view_rejects_drift_before_storing_record(tmp_path):
     assert script._last_codec_assert["status"] == "route_mismatch"
 
 
-def test_platform_fake_db_fallback_reuses_script_codec_assert_without_rerunning(monkeypatch):
-    from webarchiver.application.script_execution_types import ScriptExecutionResult
-    from webarchiver.site_ai import execution_assertions
-    from webarchiver.site_ai import execution as execution_mod
-
-    stored: dict[str, object] = {}
-
-    def fake_store(_db, **kwargs):
-        stored["records"] = kwargs["records"]
-
-    monkeypatch.setattr(execution_mod, "store_record_views", fake_store)
-    monkeypatch.setattr(execution_mod, "render_site_package_url", lambda *_args, **_kwargs: object())
-    monkeypatch.setattr(execution_mod, "assert_render_contains_record", lambda *_args, **_kwargs: None)
-    monkeypatch.setattr(execution_mod, "assert_artifact_refs", lambda *_args, **_kwargs: None)
-    monkeypatch.setattr(execution_assertions, "artifact_exists", lambda *_args, **_kwargs: True)
-    monkeypatch.setattr(
-        execution_assertions,
-        "assert_codec_structure",
-        lambda *_args, **_kwargs: (_ for _ in ()).throw(AssertionError("codec reran")),
-    )
-
-    package = SimpleNamespace(id=11, package_path="/tmp/pkg")
-    contract = SimpleNamespace(
-        meta=SimpleNamespace(extraction_engine="codec"),
-        record_identity=SimpleNamespace(url_to_record_cardinality="one"),
-    )
-    result = ScriptExecutionResult(
-        script_path="/tmp/pkg/0.py",
-        capture_id=1,
-        capture_kind="get",
-        script_id=5,
-        result={
-            "record_view": {"source_url": "https://shop.example/p/1", "h1": "Item 1"},
-            "_site_ai_assert_html": "<html>should not be rechecked</html>",
-            "_site_ai_codec_assert": {
-                "status": "ok",
-                "drift": [],
-                "residual_breakdown": {"unexplained_bytes": 0, "declared_bytes": 3},
-                "quality": {"residual_bytes": 3},
-            },
-        },
-    )
-
-    records = execution_mod.store_site_ai_result(
-        SimpleNamespace(),
-        url="https://shop.example/p/1",
-        package=package,
-        contract=contract,
-        result=result,
-        stage="staging",
-        staging_run_id="run",
-        route_name="0",
-        script_id=5,
-        script_path="/tmp/pkg/0.py",
-        artifact_storage_factory=lambda: None,
-    )
-
-    assert records == [{
-        "source_url": "https://shop.example/p/1",
-        "h1": "Item 1",
-        "_codec_quality": {"residual_bytes": 3, "unexplained_bytes": 0, "declared_bytes": 3},
-    }]
-    assert stored["records"] == records
-    assert "_site_ai_codec_assert" not in result.result
-
-
-def test_platform_uses_raw_html_fallback_when_capture_artifact_is_derived_json(
-    tmp_path,
-    monkeypatch,
-):
-    from sqlalchemy import create_engine
-    from sqlalchemy.orm import sessionmaker
-
-    from webarchiver.db.session import Base
-    from webarchiver.site_ai import execution_assertions
-
-    engine = create_engine("sqlite+pysqlite:///:memory:", future=True)
-    Base.metadata.create_all(engine)
-    db = sessionmaker(bind=engine, future=True)()
-    seen: dict[str, object] = {}
-
-    class _AssertResult:
-        def to_json(self):
-            return {"status": "ok", "drift": [], "extracted": {"title": "Item"}}
-
-    monkeypatch.setattr(
-        execution_assertions,
-        "capture_artifact_ref",
-        lambda *_args, **_kwargs: (
-            object(),
-            7,
-            "application/json; profile=webarchiver.site-ai-useful-artifact-v1",
-        ),
-    )
-    monkeypatch.setattr(execution_assertions, "load_codec", lambda *_args, **_kwargs: object())
-
-    def assert_extract(_codec, html):
-        seen["html"] = html
-        return _AssertResult()
-
-    monkeypatch.setattr(execution_assertions, "assert_extract", assert_extract)
-    try:
-        result = execution_assertions.assert_codec_capture(
-            db,
-            url="https://shop.example/p/1",
-            package=SimpleNamespace(id=1, package_path=str(tmp_path)),
-            capture_kind="get",
-            capture_id=9,
-            script_path="0.py",
-            artifact_storage_factory=lambda: (_ for _ in ()).throw(
-                AssertionError("derived artifact must not be decoded as HTML")
-            ),
-            fallback_html="<html><h1>Item</h1></html>",
-        )
-    finally:
-        db.close()
-        engine.dispose()
-
-    assert seen["html"] == "<html><h1>Item</h1></html>"
-    assert result["status"] == "ok"
-
-
 def test_record_json_preserves_only_codec_quality_private_field():
     from webarchiver.site_ai.records import _record_json
 
@@ -466,6 +344,7 @@ def test_codec_merge_keeps_runtime_fields_and_discards_unverified_codec_values()
     merged = records_with_codec_extraction(
         records,
         {"extracted": {"title": "HTML title"}},
+        db=None,
         payload={},
         url="https://example.com/a",
         script_id=3,
@@ -510,6 +389,7 @@ def test_codec_merge_projects_mechanical_extraction_fields_out_of_public_record(
             "region_71": "script value",
         }],
         {"extracted": {"title": "HTML title", "region_71": "mechanical"}},
+        db=None,
         payload={},
         url="https://example.com/a",
         script_id=3,
@@ -528,6 +408,7 @@ def test_codec_merge_rejects_codec_output_for_runtime_owned_field() -> None:
         records_with_codec_extraction(
             [{"source_url": "https://example.com/a", "body": "api"}],
             {"extracted": {"body": "html"}},
+            db=None,
             payload={},
             url="https://example.com/a",
             script_id=3,

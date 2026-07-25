@@ -46,7 +46,7 @@ lookup_url(url) -> UrlState | None                           # 已有
 ScriptBase.standard_capture(url, *, script_id=...) -> RecordedCapture # 编号脚本的完整捕获便捷层
 ```
 
-- 两种 fetch 返回同一个 `FetchResponse`。`content`（别名 `body`）始终是 bytes，同时提供
+- 两种 fetch 返回同一个 `FetchResponse`。`body` 始终是 bytes，同时提供
   `status_code`、`content_type` 和规范化 `cookies`；不把完整 response headers 暴露给脚本。
 - 自定义表 CRUD 的 where/values 走**参数化白名单**(列名校验 + 绑定参数),不接受脚本拼 SQL 串。
 - 当前自定义表名仍处于数据库全局命名空间,`script_id` 只参与 DDL 授权,不提供表 ownership/隔离;

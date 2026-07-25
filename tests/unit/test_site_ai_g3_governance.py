@@ -2,13 +2,16 @@ from __future__ import annotations
 
 import hashlib
 import json
-from datetime import UTC, datetime
+import shutil
+from contextlib import contextmanager
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 import subprocess
 from types import SimpleNamespace
 
 import pytest
-from sqlalchemy import create_engine
+import xxhash
+from sqlalchemy import create_engine, event
 from sqlalchemy.orm import sessionmaker
 
 from webarchiver.application.script_execution import ScriptExecutionService
@@ -28,12 +31,21 @@ from webarchiver.db.models import (
     FullDomain,
     GetCapture,
     PostCapture,
+    ReplayUrlkeyCaptureIndex,
+    SchemeCode,
     SiteAiPackage,
     SiteAiRecordView,
     SiteAiTrialRun,
     GetUrl,
 )
-from webarchiver.db.session import Base
+from webarchiver.db.session import Base, SavepointSettlementError
+from webarchiver.replay.urlkey_index import upsert_replay_urlkey_capture_index
+from webarchiver.script_runtime.binding import (
+    PLATFORM_STORE_RECEIPT,
+    RecordedCapture,
+    current_runtime,
+)
+from webarchiver.site_ai.artifact_refs import source_capture_artifact_ref
 from webarchiver.site_ai.policy import ApexGenerationSignal
 from webarchiver.site_ai.service import SiteAiCrawlerGenerationService
 from webarchiver.site_ai.contracts import (
@@ -48,16 +60,29 @@ from webarchiver.site_ai.package_governance import (
 )
 from webarchiver.site_ai.review_governance import record_human_instruction, record_production_review_decision
 from webarchiver.site_ai.trial_governance import compact_failure_evidence
-from webarchiver.site_ai.records import PRODUCTION_STAGE, STAGING_STAGE
+from webarchiver.site_ai.records import (
+    PRODUCTION_STAGE,
+    STAGING_STAGE,
+    RecordViewPersistenceError,
+)
 from webarchiver.site_ai.production_review import run_due_production_review
 from webarchiver.site_ai.runtime_assertions import SiteAiAssertionError
 from webarchiver.site_ai.codec_loader import load_template_contract
 from webarchiver.site_ai.errors import SitePackageError
 from webarchiver.site_ai.execution import (
-    _trusted_capture_crawl_time,
+    SiteAiPlatformPersistenceError,
+    _trusted_capture_provenance,
     store_site_ai_result,
 )
+from webarchiver.site_ai.generation_lease import (
+    GenerationLeaseConflict,
+    current_generation_lease,
+    reserve_generation_lease,
+)
+from webarchiver.site_ai.governance_locks import SiteAiGovernanceConflict
+from webarchiver.site_ai.gitops import PackageGitError
 from webarchiver.site_ai.package_materialization import materialize_site_package
+from webarchiver.site_ai.package_paths import site_package_dir
 from webarchiver.site_ai.template_tree.codec import to_codec_html
 from webarchiver.site_ai.template_tree.model import Hole, Template
 
@@ -89,20 +114,32 @@ def _agent_fn(result: dict[str, object], draft_root):
     draft.mkdir(parents=True, exist_ok=True)
 
     def fn(*args, **kwargs):
+        assert args and args[0].in_transaction() is False
         if result.get("status") == "refused":
             return {"status": "refused", "generated_spec": result.get("generated_spec"), "refusal": result.get("refusal")}
         src = Path(str(result["script_path"]))
-        zero = draft / "0.py"
-        zero.write_text(src.read_text(encoding="utf-8") if src.exists() else "def capture_url(**kwargs):\n    return {'capture_kind':'get','capture_id':1}\n", encoding="utf-8")
+        crawler_name = str(result.get("script_name") or "0.py")
+        crawler = draft / crawler_name
+        crawler.write_text(src.read_text(encoding="utf-8") if src.exists() else "def capture_url(**kwargs):\n    return {'capture_kind':'get','capture_id':1}\n", encoding="utf-8")
         (draft / "router.py").write_text(
-            "from pathlib import Path\n\ndef route_url(url):\n    return str(Path(__file__).resolve().parent / '0.py')\n", encoding="utf-8")
-        codec = draft / "0.codec.html"
+            f"from pathlib import Path\n\ndef route_url(url):\n    return str(Path(__file__).resolve().parent / {crawler_name!r})\n", encoding="utf-8")
+        codec = draft / f"{Path(crawler_name).stem}.codec.html"
         codec.write_text(to_codec_html(_template()), encoding="utf-8")
+        registered = args[0].get(CrawlerScript, int(result["script_id"]))
+        assert registered is not None
+        registered.script_path = str(crawler)
+        registered.status = ScriptStatus.TRIAL
+        registered.is_active = False
+        args[0].commit()
         return {
             "status": "agent_authored",
             "script_id": result["script_id"],
-            "script_path": str(zero),
-            "authored": {"scripts": [str(zero)], "codecs": [str(codec)], "router": str(draft / "router.py")},
+            "target_script_id": int(
+                getattr(kwargs.get("apex"), "route_script_id", 0)
+                or int(result["script_id"])
+            ),
+            "script_path": str(crawler),
+            "authored": {"scripts": [str(crawler)], "codecs": [str(codec)], "router": str(draft / "router.py")},
             "lease": {"folder_key": "new", "draft_root": str(draft)},
         }
 
@@ -110,11 +147,24 @@ def _agent_fn(result: dict[str, object], draft_root):
 
 
 @pytest.fixture
-def db():
+def db(monkeypatch):
     engine = create_engine("sqlite+pysqlite:///:memory:", future=True)
     Base.metadata.create_all(engine)
+    proof_payloads: dict[str, bytes] = {}
+    engine.update_execution_options(g3_artifact_payloads=proof_payloads)
+
+    class ProofStorage:
+        def get_bytes(self, key: str) -> bytes:
+            return proof_payloads[key]
+
+    monkeypatch.setattr(
+        "webarchiver.storage.factory.build_artifact_storage",
+        lambda: ProofStorage(),
+    )
     Session = sessionmaker(bind=engine, future=True)
     session = Session()
+    session.add(SchemeCode(id=2, name="https"))
+    session.commit()
     try:
         yield session
     finally:
@@ -133,8 +183,10 @@ def test_staging_package_runs_naturally_and_stores_record_view(db, tmp_path) -> 
     package, _script, _router_path, crawler_path = _create_site_ai_package(db, tmp_path)
     service = _service_for_package(crawler_path, db=db)
 
-    result = service.execute_url(db, "https://example.com/a")
+    with _physical_root_commits(db) as commits:
+        result = service.execute_url(db, "https://example.com/a")
 
+    assert commits == ["commit"]
     row = db.query(SiteAiRecordView).one()
     assert isinstance(result, TrialCapturedResult)
     assert result.package_id == package.id
@@ -159,6 +211,8 @@ def test_staging_package_routes_relative_script_against_package_root(db, tmp_pat
 
 
 def test_generation_materializes_staging_package_without_production_route(db, tmp_path, monkeypatch) -> None:
+    from webarchiver.site_ai import generation_workflow
+
     source = tmp_path / "generated.py"
     source.write_text("def capture_url(**kwargs):\n    return {'capture_kind': 'get', 'capture_id': 1}\n", encoding="utf-8")
     apex = ApexDomain(apex_hostname="example.com", status="active", route_script_id=0)
@@ -179,6 +233,14 @@ def test_generation_materializes_staging_package_without_production_route(db, tm
         }
     )
     monkeypatch.setattr("webarchiver.site_ai.package_paths.get_script_root", lambda: tmp_path / "scripts_root")
+    real_prepare = generation_workflow.prepare_site_package
+    prepare_transaction_states: list[bool] = []
+
+    def prepare_without_transaction(**kwargs):
+        prepare_transaction_states.append(db.in_transaction())
+        return real_prepare(**kwargs)
+
+    monkeypatch.setattr(generation_workflow, "prepare_site_package", prepare_without_transaction)
     service = SiteAiCrawlerGenerationService(
         agent_generation_fn=_agent_fn(workflow.create_and_optionally_trial(), tmp_path / "draft"),
         storage_factory=_artifact_storage_factory({artifact.storage_path: sample_html.encode("utf-8")}),
@@ -197,6 +259,216 @@ def test_generation_materializes_staging_package_without_production_route(db, tm
     assert script.is_active is False
     assert package.status == "staging"
     assert trial.site_package_id == package.id
+    assert prepare_transaction_states == [False]
+
+
+def test_generation_durable_lease_blocks_overlapping_agent_run(db) -> None:
+    apex = ApexDomain(
+        apex_hostname="example.com",
+        status="active",
+        route_script_id=0,
+        notes_json={"unrelated": {"preserved": True}},
+    )
+    db.add(apex)
+    db.commit()
+    apex_id = int(apex.id)
+    other_session = sessionmaker(bind=db.get_bind(), future=True)
+    overlapping_results: list[dict[str, object]] = []
+    unexpected_agent_calls = 0
+
+    def unexpected_agent(*_args, **_kwargs):
+        nonlocal unexpected_agent_calls
+        unexpected_agent_calls += 1
+        raise AssertionError("overlapping generation must not start an agent")
+
+    overlapping_service = SiteAiCrawlerGenerationService(
+        agent_generation_fn=unexpected_agent,
+    )
+
+    def active_agent(active_db, **kwargs):
+        assert active_db.in_transaction() is False
+        agent_apex = kwargs["apex"]
+        assert agent_apex.notes_json["unrelated"] == {"preserved": True}
+        assert "site_ai_generation_lease" not in agent_apex.notes_json
+        with other_session() as contender_db:
+            contender_apex = contender_db.get(ApexDomain, apex_id)
+            overlapping_results.append(
+                overlapping_service.generate_for_apex(
+                    contender_db,
+                    contender_apex,
+                    _generation_signal(),
+                )
+            )
+        return {
+            "status": "refused",
+            "generated_spec": {"decision": "refuse_generation"},
+            "refusal": {"reason": "no stable template"},
+        }
+
+    result = SiteAiCrawlerGenerationService(
+        agent_generation_fn=active_agent,
+    ).generate_for_apex(db, apex, _generation_signal())
+
+    db.refresh(apex)
+    assert result["status"] == "refused"
+    assert overlapping_results == [
+        {
+            "status": "skipped",
+            "reason": "site_ai_generation_in_progress",
+            "apex_domain_id": apex.id,
+            "signal": _generation_signal().as_dict(),
+        }
+    ]
+    assert unexpected_agent_calls == 0
+    assert apex.site_ai_generation_attempt_count == 1
+    assert current_generation_lease(apex) is None
+    assert apex.notes_json["unrelated"] == {"preserved": True}
+
+
+def test_generation_reservation_failure_releases_apex_transaction(db) -> None:
+    apex = ApexDomain(
+        apex_hostname="example.com",
+        status="active",
+        route_script_id=0,
+        notes_json={
+            "site_ai_generation_lease": {"profile": "malformed-lease"},
+        },
+    )
+    db.add(apex)
+    db.commit()
+
+    with pytest.raises(GenerationLeaseConflict, match="malformed"):
+        SiteAiCrawlerGenerationService().generate_for_apex(
+            db,
+            apex,
+            _generation_signal(),
+        )
+
+    assert db.in_transaction() is False
+
+
+def test_generation_status_change_invalidates_reserved_agent_result(db) -> None:
+    apex = ApexDomain(
+        apex_hostname="example.com",
+        status="active",
+        route_script_id=0,
+    )
+    db.add(apex)
+    db.commit()
+    apex_id = int(apex.id)
+
+    def stale_agent(active_db, **_kwargs):
+        assert active_db.in_transaction() is False
+        current = active_db.get(ApexDomain, apex_id)
+        current.status = "paused"
+        active_db.commit()
+        return {
+            "status": "refused",
+            "generated_spec": {"decision": "refuse_generation"},
+            "refusal": {"reason": "stale status"},
+        }
+
+    result = SiteAiCrawlerGenerationService(
+        agent_generation_fn=stale_agent,
+    ).generate_for_apex(db, apex, _generation_signal())
+
+    db.refresh(apex)
+    assert result["status"] == "failed"
+    assert result["error_kind"] == "conflict"
+    assert result["reason"] == "site_ai_generation_lease_lost"
+    assert apex.status == "paused"
+    assert current_generation_lease(apex) is None
+    assert db.query(SiteAiPackage).count() == 0
+
+
+def test_expired_generation_takeover_rejects_old_success_and_preserves_new_lease(
+    db,
+    tmp_path,
+    monkeypatch,
+) -> None:
+    source = tmp_path / "generated.py"
+    source.write_text(
+        "def capture_url(**kwargs):\n    return {'capture_kind': 'get', 'capture_id': 1}\n",
+        encoding="utf-8",
+    )
+    apex = ApexDomain(
+        apex_hostname="example.com",
+        status="active",
+        route_script_id=0,
+        notes_json={"unrelated": "preserved"},
+    )
+    script = CrawlerScript(
+        script_path=str(source),
+        status=ScriptStatus.TRIAL,
+        is_active=False,
+    )
+    db.add_all([apex, script])
+    db.flush()
+    sample_url = "https://example.com/stale"
+    sample_html = _matching_codec_html(sample_url)
+    artifact = _add_html_capture_for_apex(
+        db,
+        apex,
+        sample_html,
+        url=sample_url,
+        content_hash="generation-stale-takeover",
+    )
+    db.commit()
+    apex_id = int(apex.id)
+    monkeypatch.setattr(
+        "webarchiver.site_ai.package_paths.get_script_root",
+        lambda: tmp_path / "scripts_root",
+    )
+    other_session = sessionmaker(bind=db.get_bind(), future=True)
+    takeover = None
+    superseded_token = ""
+    authored_agent = _agent_fn(
+        {"script_id": script.id, "script_path": str(source)},
+        tmp_path / "draft",
+    )
+
+    def stale_agent(active_db, **_kwargs):
+        nonlocal takeover, superseded_token
+        assert active_db.in_transaction() is False
+        with other_session() as contender_db:
+            contender_apex = contender_db.get(ApexDomain, apex_id)
+            current = current_generation_lease(contender_apex)
+            assert current is not None
+            superseded_token = current.token
+            takeover = reserve_generation_lease(
+                contender_apex,
+                operation="generate",
+                subject_version=current.subject_version,
+                now=current.expires_at + timedelta(seconds=1),
+            )
+            contender_db.commit()
+        assert takeover is not None
+        return authored_agent(active_db, **_kwargs)
+
+    result = SiteAiCrawlerGenerationService(
+        agent_generation_fn=stale_agent,
+        storage_factory=_artifact_storage_factory(
+            {artifact.storage_path: sample_html.encode("utf-8")}
+        ),
+    ).generate_for_apex(db, apex, _generation_signal())
+
+    db.refresh(apex)
+    current = current_generation_lease(apex)
+    assert result["status"] == "failed"
+    assert result["error_kind"] == "conflict"
+    assert result["reason"] == "site_ai_generation_lease_lost"
+    assert result["next_action"] == "retry_later"
+    assert db.query(SiteAiPackage).count() == 0
+    assert takeover is not None and current is not None
+    assert current.token == takeover.token
+    assert apex.notes_json["unrelated"] == "preserved"
+    assert not (tmp_path / "draft" / "site_package" / str(script.id)).exists()
+    assert (
+        tmp_path
+        / "draft"
+        / f".site_package-{superseded_token}.prepared"
+        / str(script.id)
+    ).is_dir()
 
 
 def test_materialize_uses_authored_codec_change_plan_for_package_governance(db, tmp_path) -> None:
@@ -250,7 +522,11 @@ def test_materialize_uses_authored_codec_change_plan_for_package_governance(db, 
     assert contract.record_schema.record_type == "article"
 
 
-def test_materialize_uses_superseding_crawler_codec_meta_for_package_governance(db, tmp_path) -> None:
+def test_materialize_uses_superseding_crawler_codec_meta_for_package_governance(
+    db,
+    tmp_path,
+    monkeypatch,
+) -> None:
     draft = tmp_path / "draft-non-primary-change-plan"
     draft.mkdir()
     script0 = draft / "0.py"
@@ -293,13 +569,63 @@ def test_materialize_uses_superseding_crawler_codec_meta_for_package_governance(
     )), encoding="utf-8")
     apex = ApexDomain(apex_hostname="example.com", status="active", route_script_id=0)
     primary_script = CrawlerScript(script_path=str(script0), status=ScriptStatus.TRIAL, is_active=False)
-    old_secondary = CrawlerScript(script_path=str(tmp_path / "old" / "1.py"), status=ScriptStatus.ACTIVE, is_active=True)
+    old_secondary = CrawlerScript(
+        script_path=str(tmp_path / "pending-old.py"),
+        status=ScriptStatus.ACTIVE,
+        is_active=True,
+    )
     db.add_all([apex, primary_script, old_secondary])
+    db.flush()
+    monkeypatch.setattr(
+        "webarchiver.site_ai.package_paths.get_script_root",
+        lambda: tmp_path / "scripts_root",
+    )
+    apex.route_script_id = old_secondary.id
+    predecessor_dir = site_package_dir(old_secondary.id)
+    predecessor_dir.mkdir(parents=True)
+    old_secondary.script_path = str(predecessor_dir / "9.py")
+    (predecessor_dir / "9.py").write_text("# deployed predecessor\n", encoding="utf-8")
+    (predecessor_dir / "9.codec.html").write_text("<main></main>\n", encoding="utf-8")
+    (predecessor_dir / "router.py").write_text(
+        "def route_url(url):\n    return '9.py'\n",
+        encoding="utf-8",
+    )
+    predecessor_manifest = SiteAiPackageManifest(
+        apex_hostname=apex.apex_hostname,
+        apex_domain_id=apex.id,
+        script_id=old_secondary.id,
+        crawlers=[
+            {
+                "script_id": old_secondary.id,
+                "script": "9.py",
+                "codec": "9.codec.html",
+            }
+        ],
+    )
+    predecessor_payload = predecessor_manifest.model_dump(
+        mode="json",
+        exclude_none=True,
+    )
+    (predecessor_dir / "manifest.json").write_text(
+        json.dumps(predecessor_payload),
+        encoding="utf-8",
+    )
+    db.add(
+        SiteAiPackage(
+            apex_domain_id=apex.id,
+            apex_hostname=apex.apex_hostname,
+            script_id=old_secondary.id,
+            package_path=str(predecessor_dir),
+            status="frozen",
+            manifest_json=predecessor_payload,
+        )
+    )
     db.flush()
 
     result = materialize_site_package(
         db,
         script_id=primary_script.id,
+        target_script_id=old_secondary.id,
         scripts=[str(script0), str(script1)],
         codecs=[str(codec0), str(codec1)],
         router_path=str(router),
@@ -367,7 +693,12 @@ def test_materialize_rejects_multiple_superseded_crawlers_for_single_governance_
         )
 
 
-def test_generation_fails_when_materialize_round_trip_sample_does_not_match_codec(db, tmp_path, monkeypatch) -> None:
+def test_generation_fails_when_materialize_round_trip_sample_does_not_match_codec(
+    db,
+    tmp_path,
+    monkeypatch,
+    caplog,
+) -> None:
     source = tmp_path / "generated.py"
     source.write_text("def capture_url(**kwargs):\n    return {'capture_kind': 'get', 'capture_id': 1}\n", encoding="utf-8")
     apex = ApexDomain(apex_hostname="example.com", status="active", route_script_id=0)
@@ -390,6 +721,10 @@ def test_generation_fails_when_materialize_round_trip_sample_does_not_match_code
         agent_generation_fn=_agent_fn(workflow.create_and_optionally_trial(), tmp_path / "draft"),
         storage_factory=_artifact_storage_factory({artifact.storage_path: sample_html.encode("utf-8")}),
     )
+    caplog.set_level(
+        "ERROR",
+        logger="webarchiver.site_ai.generation_workflow",
+    )
 
     result = service.generate_for_apex(db, apex, _generation_signal())
 
@@ -398,6 +733,7 @@ def test_generation_fails_when_materialize_round_trip_sample_does_not_match_code
     assert result["reason"] == "site_ai_generation_failed"
     assert result["next_action"] == "inspect_logs"
     assert "error" not in result
+    assert "site AI generation failed for apex_domain_id=" in caplog.text
 
 
 def test_generation_refusal_records_refused_site_ai_package(db, tmp_path, monkeypatch) -> None:
@@ -441,14 +777,24 @@ def test_kadoa_uses_routed_candidate_codec_schema_not_package_scalar(db, tmp_pat
     from webarchiver.site_ai.historical_acceptance import assert_historical_acceptance
 
     apex = ApexDomain(apex_hostname="example.com", status="active", route_script_id=0)
-    old_script = CrawlerScript(script_path=str(tmp_path / "old" / "0.py"), status=ScriptStatus.ACTIVE, is_active=True)
+    old_script = CrawlerScript(
+        script_path=str(tmp_path / "pending-old.py"),
+        status=ScriptStatus.ACTIVE,
+        is_active=True,
+    )
     new_script = CrawlerScript(script_path=str(tmp_path / "candidate" / "1.py"), status=ScriptStatus.TRIAL, is_active=False)
     db.add_all([apex, old_script, new_script])
     db.flush()
     artifact = _add_artifact(db, "<main><h1>Title</h1><article>Body</article></main>", content_hash="routed-meta")
 
-    old_dir = tmp_path / "old"
+    monkeypatch.setattr(
+        "webarchiver.site_ai.package_paths.get_script_root",
+        lambda: tmp_path / "scripts_root",
+    )
+    apex.route_script_id = old_script.id
+    old_dir = site_package_dir(old_script.id)
     old_dir.mkdir(parents=True)
+    old_script.script_path = str(old_dir / "0.py")
     (old_dir / "0.py").write_text("# old\n", encoding="utf-8")
     (old_dir / "0.codec.html").write_text(
         to_codec_html(Template(
@@ -468,6 +814,44 @@ def test_kadoa_uses_routed_candidate_codec_schema_not_package_scalar(db, tmp_pat
         )),
         encoding="utf-8",
     )
+    old_manifest = SiteAiPackageManifest(
+        apex_hostname=apex.apex_hostname,
+        apex_domain_id=apex.id,
+        script_id=old_script.id,
+        crawlers=[
+            {
+                "script_id": old_script.id,
+                "script": "0.py",
+                "codec": "0.codec.html",
+            }
+        ],
+    )
+    old_manifest_payload = old_manifest.model_dump(mode="json", exclude_none=True)
+    (old_dir / "manifest.json").write_text(
+        json.dumps(old_manifest_payload),
+        encoding="utf-8",
+    )
+    candidate_manifest = SiteAiPackageManifest(
+        apex_hostname=apex.apex_hostname,
+        apex_domain_id=apex.id,
+        script_id=old_script.id,
+        crawlers=[
+            {
+                "script_id": new_script.id,
+                "script": "1.py",
+                "codec": "1.codec.html",
+                "supersedes": old_script.id,
+            }
+        ],
+    )
+    candidate_manifest_payload = candidate_manifest.model_dump(
+        mode="json",
+        exclude_none=True,
+    )
+    (candidate_dir / "manifest.json").write_text(
+        json.dumps(candidate_manifest_payload),
+        encoding="utf-8",
+    )
     package_scalar_meta = _template_meta()
     package_scalar_meta["record_schema"] = {
         "record_type": "product",
@@ -481,15 +865,17 @@ def test_kadoa_uses_routed_candidate_codec_schema_not_package_scalar(db, tmp_pat
         package_path=str(old_dir),
         package_version="old",
         status="approved",
+        manifest_json=old_manifest_payload,
         contract_json=_template_meta(),
     )
     candidate = SiteAiPackage(
         apex_domain_id=apex.id,
-        script_id=new_script.id,
+        script_id=old_script.id,
         apex_hostname="example.com",
         package_path=str(candidate_dir),
         package_version="new",
         status="candidate",
+        manifest_json=candidate_manifest_payload,
         contract_json=package_scalar_meta,
     )
     db.add_all([old_package, candidate])
@@ -507,7 +893,7 @@ def test_kadoa_uses_routed_candidate_codec_schema_not_package_scalar(db, tmp_pat
             "source_url": "https://example.com/a",
             "title": "Title",
             "body": "Body",
-            "artifact_refs": {"useful_payload": {"artifact_id": artifact.id}},
+            "artifact_refs": _historical_source_refs(artifact),
         },
     ))
     db.commit()
@@ -679,6 +1065,162 @@ def test_approve_candidate_promotes_records_and_enables_production_render(db, tm
     assert "Body text for https://example.com/a" in rendered.html
 
 
+@pytest.mark.parametrize(
+    ("trial_status", "acceptance_status", "staging_run_id"),
+    [
+        ("failed", "needs_review", None),
+        ("candidate", "accepted", "forged-other-run"),
+    ],
+)
+def test_approve_candidate_requires_exact_accepted_current_trial(
+    db,
+    tmp_path,
+    trial_status: str,
+    acceptance_status: str,
+    staging_run_id: str | None,
+) -> None:
+    package, _script, _router_path, crawler_path = _create_site_ai_package(
+        db,
+        tmp_path,
+    )
+    service = _service_for_package(crawler_path, db=db)
+    service.execute_url(db, "https://example.com/only-one")
+    trial = db.query(SiteAiTrialRun).filter(
+        SiteAiTrialRun.site_package_id == package.id
+    ).one()
+    package.status = "candidate"
+    trial.status = trial_status
+    trial.acceptance_status = acceptance_status
+    if staging_run_id is not None:
+        trial.staging_run_id = staging_run_id
+    db.commit()
+
+    with pytest.raises(ValueError, match="exactly one accepted current trial"):
+        approve_candidate_package(db, package_id=package.id)
+
+    db.refresh(package)
+    assert package.status == "candidate"
+    assert db.query(SiteAiRecordView).filter(
+        SiteAiRecordView.site_package_id == package.id,
+        SiteAiRecordView.stage == STAGING_STAGE,
+        SiteAiRecordView.is_deleted.is_(False),
+    ).count() == 1
+
+
+def test_approval_savepoint_release_failure_restores_publication_before_outer_commit(
+    db,
+    tmp_path,
+    monkeypatch,
+) -> None:
+    package, script, _router_path, crawler_path = _create_site_ai_package(
+        db,
+        tmp_path,
+    )
+    service = _service_for_package(crawler_path, db=db)
+    for index in range(10):
+        service.execute_url(db, f"https://example.com/accepted-{index}")
+    db.commit()
+
+    published = tmp_path / "published.py"
+    published.write_bytes(b"original production bytes\n")
+    original_bytes = published.read_bytes()
+    events: list[str] = []
+
+    @contextmanager
+    def fake_atomic(_db, *, package):
+        _ = package
+        events.append("atomic_enter")
+        published.write_bytes(b"candidate bytes\n")
+        try:
+            yield published.parent
+        except BaseException:
+            events.append("atomic_restore")
+            published.write_bytes(original_bytes)
+            raise
+        else:
+            events.append("atomic_success")
+
+    real_begin_nested = db.begin_nested
+    real_rollback = db.rollback
+
+    def tracked_root_rollback():
+        events.append("root_rollback")
+        real_rollback()
+
+    class FailedSavepointRelease:
+        def __init__(self) -> None:
+            events.append("savepoint_enter")
+            self.transaction = real_begin_nested()
+
+        @property
+        def is_active(self) -> bool:
+            return self.transaction.is_active
+
+        def commit(self) -> None:
+            self.transaction.commit()
+            events.append("savepoint_exit")
+            # Model an ambiguous network/driver outcome: PostgreSQL has
+            # accepted RELEASE, but the client reports failure afterwards.
+            raise RuntimeError("savepoint release failed")
+
+        def rollback(self) -> None:
+            self.transaction.rollback()
+
+    monkeypatch.setattr(
+        "webarchiver.site_ai.package_promotion.atomic_site_package_promotion",
+        fake_atomic,
+    )
+    monkeypatch.setattr(
+        "webarchiver.site_ai.package_governance.promote_staging_records",
+        lambda *_args, **_kwargs: 10,
+    )
+    monkeypatch.setattr(
+        "webarchiver.site_ai.package_governance.prepare_approval_package_commit",
+        lambda **_kwargs: None,
+    )
+    monkeypatch.setattr(db, "begin_nested", lambda: FailedSavepointRelease())
+    monkeypatch.setattr(db, "rollback", tracked_root_rollback)
+
+    with pytest.raises(
+        SavepointSettlementError,
+        match="SAVEPOINT release was uncertain; root transaction rolled back",
+    ) as exc_info:
+        approve_candidate_package(
+            db,
+            package_id=package.id,
+            require_git_commit=False,
+        )
+    assert isinstance(exc_info.value.__cause__, RuntimeError)
+    assert str(exc_info.value.__cause__) == "savepoint release failed"
+
+    # Catching the settlement failure cannot make the Session committable
+    # again.  The caller must explicitly roll back before starting new work.
+    with pytest.raises(
+        SavepointSettlementError,
+        match="root transaction was aborted after uncertain settlement",
+    ):
+        db.commit()
+    real_rollback()
+    db.refresh(package)
+    db.refresh(script)
+    trial = db.query(SiteAiTrialRun).filter(
+        SiteAiTrialRun.site_package_id == package.id
+    ).one()
+    assert events == [
+        "atomic_enter",
+        "savepoint_enter",
+        "savepoint_exit",
+        "root_rollback",
+        "atomic_restore",
+        "root_rollback",
+    ]
+    assert published.read_bytes() == original_bytes
+    assert package.status == "candidate"
+    assert script.status == ScriptStatus.TRIAL
+    assert script.is_active is False
+    assert trial.promoted_at is None
+
+
 def test_approve_candidate_registers_manifest_plans_and_activates_plans_script(db, tmp_path) -> None:
     package, script, _router_path, crawler_path = _create_site_ai_package(
         db, tmp_path, plans=[{"entry": "plans.py:incremental", "interval_seconds": 86400}]
@@ -824,6 +1366,7 @@ def test_approve_candidate_restores_existing_package_tree_when_git_approval_fail
     )
     db.add(package)
     db.flush()
+    _add_accepted_trial(db, package)
     db.add(
         SiteAiRecordView(
             apex_domain_id=apex.id,
@@ -869,8 +1412,8 @@ def test_approve_candidate_restores_existing_package_tree_when_git_approval_fail
     monkeypatch.setattr("webarchiver.site_ai.package_governance.assert_historical_acceptance", lambda *_args, **_kwargs: None)
     monkeypatch.setattr("webarchiver.site_ai.package_governance.promote_staging_records", lambda *_args, **_kwargs: 1)
     monkeypatch.setattr(
-        "webarchiver.site_ai.package_governance.snapshot_candidate_package",
-        lambda **_kwargs: {"managed": True, "commit": None, "reason": "commit_failed"},
+        "webarchiver.site_ai.package_governance.prepare_approval_package_commit",
+        lambda **_kwargs: (_ for _ in ()).throw(PackageGitError("commit_failed")),
     )
 
     with pytest.raises(ValueError, match="cannot be approved without a Git commit"):
@@ -941,6 +1484,7 @@ def test_approve_route_zero_preserves_unchanged_plan_schedule(db, tmp_path, monk
     )
     db.add_all([old_package, package])
     db.flush()
+    _add_accepted_trial(db, package)
     existing_plan = register_plan(
         db,
         route_script_id=0,
@@ -966,8 +1510,8 @@ def test_approve_route_zero_preserves_unchanged_plan_schedule(db, tmp_path, monk
     monkeypatch.setattr("webarchiver.site_ai.package_governance.assert_historical_acceptance", lambda *_args, **_kwargs: None)
     monkeypatch.setattr("webarchiver.site_ai.package_governance.promote_staging_records", lambda *_args, **_kwargs: 1)
     monkeypatch.setattr(
-        "webarchiver.site_ai.package_governance.snapshot_candidate_package",
-        lambda **_kwargs: {"managed": False, "commit": None, "reason": "test"},
+        "webarchiver.site_ai.package_governance.prepare_approval_package_commit",
+        lambda **_kwargs: None,
     )
 
     approved = approve_candidate_package(db, package_id=package.id, require_git_commit=False)
@@ -1028,6 +1572,15 @@ def test_approve_candidate_rejects_historical_record_coverage_loss(db, tmp_path,
     )
     db.add_all([old_package, candidate])
     db.flush()
+    _bind_historical_lineage(
+        db,
+        apex=apex,
+        old_package=old_package,
+        old_scripts=[old_script],
+        candidate=candidate,
+        new_script=new_script,
+    )
+    _add_accepted_trial(db, candidate)
     db.add_all([
         SiteAiRecordView(
             apex_domain_id=apex.id,
@@ -1042,7 +1595,7 @@ def test_approve_candidate_rejects_historical_record_coverage_loss(db, tmp_path,
                 "source_url": "https://example.com/a",
                 "title": "Title",
                 "body": "Body",
-                "artifact_refs": {"useful_payload": {"artifact_id": artifact.id}},
+                "artifact_refs": _historical_source_refs(artifact),
             },
         ),
         SiteAiRecordView(
@@ -1104,6 +1657,15 @@ def test_approve_candidate_does_not_guess_single_crawler_when_router_is_unrouted
     )
     db.add_all([old_package, candidate])
     db.flush()
+    _bind_historical_lineage(
+        db,
+        apex=apex,
+        old_package=old_package,
+        old_scripts=[old_script],
+        candidate=candidate,
+        new_script=new_script,
+    )
+    _add_accepted_trial(db, candidate)
     db.add_all([
         SiteAiRecordView(
             apex_domain_id=apex.id,
@@ -1118,7 +1680,7 @@ def test_approve_candidate_does_not_guess_single_crawler_when_router_is_unrouted
                 "source_url": "https://example.com/a",
                 "title": "Title",
                 "body": "Body",
-                "artifact_refs": {"useful_payload": {"artifact_id": artifact.id}},
+                "artifact_refs": _historical_source_refs(artifact),
             },
         ),
         SiteAiRecordView(
@@ -1170,6 +1732,15 @@ def test_approve_candidate_requires_historical_artifact_refs(db, tmp_path) -> No
     )
     db.add_all([old_package, candidate])
     db.flush()
+    _bind_historical_lineage(
+        db,
+        apex=apex,
+        old_package=old_package,
+        old_scripts=[old_script],
+        candidate=candidate,
+        new_script=new_script,
+    )
+    _add_accepted_trial(db, candidate)
     db.add_all([
         SiteAiRecordView(
             apex_domain_id=apex.id,
@@ -1200,7 +1771,7 @@ def test_approve_candidate_requires_historical_artifact_refs(db, tmp_path) -> No
         approve_candidate_package(db, package_id=candidate.id)
 
     assert exc.value.failure_kind == "historical_acceptance_fail"
-    assert exc.value.evidence["missing_artifact_ref_count"] == 1
+    assert exc.value.evidence["missing_source_capture_ref_count"] == 1
 
 
 def test_approve_candidate_allows_declared_schema_migration(db, tmp_path, monkeypatch) -> None:
@@ -1279,6 +1850,15 @@ def test_approve_candidate_allows_declared_schema_migration(db, tmp_path, monkey
     )
     db.add_all([old_package, candidate])
     db.flush()
+    _bind_historical_lineage(
+        db,
+        apex=apex,
+        old_package=old_package,
+        old_scripts=[old_script],
+        candidate=candidate,
+        new_script=new_script,
+    )
+    _add_accepted_trial(db, candidate)
     db.add_all([
         SiteAiRecordView(
             apex_domain_id=apex.id,
@@ -1293,7 +1873,7 @@ def test_approve_candidate_allows_declared_schema_migration(db, tmp_path, monkey
                 "source_url": "https://example.com/a",
                 "title": "Title",
                 "body": "Body",
-                "artifact_refs": {"useful_payload": {"artifact_id": artifact.id}},
+                "artifact_refs": _historical_source_refs(artifact),
             },
         ),
         SiteAiRecordView(
@@ -1312,8 +1892,6 @@ def test_approve_candidate_allows_declared_schema_migration(db, tmp_path, monkey
     _patch_artifact_storage(monkeypatch, {
         artifact.storage_path: b"<main><h1>Title</h1><article>Body</article><aside>Short</aside></main>",
     })
-    monkeypatch.setattr("webarchiver.site_ai.package_paths.get_script_root", lambda: tmp_path / "site_packages_root")
-
     approved = approve_candidate_package(db, package_id=candidate.id, require_git_commit=False)
 
     assert approved.status == "approved"
@@ -1324,12 +1902,13 @@ def test_approve_candidate_reextracts_historical_artifact_with_candidate_codec(d
     apex = ApexDomain(apex_hostname="example.com", status="active", route_script_id=0)
     old_script = CrawlerScript(script_path=str(tmp_path / "old.py"), status=ScriptStatus.ACTIVE, is_active=True)
     new_script = CrawlerScript(script_path=str(tmp_path / "new.py"), status=ScriptStatus.TRIAL, is_active=False)
-    artifact_file = ArtifactFile(written_bytes=0)
-    db.add_all([apex, old_script, new_script, artifact_file])
+    db.add_all([apex, old_script, new_script])
     db.flush()
-    artifact = Artifact(file_id=artifact_file.id, offset=0, size_bytes=0, content_hash="abc")
-    db.add(artifact)
-    db.flush()
+    artifact = _add_artifact(
+        db,
+        "<main><h1>Title</h1><article>Historical Body</article></main>",
+        content_hash="historical-reextract",
+    )
     old_package = SiteAiPackage(
         apex_domain_id=apex.id,
         script_id=old_script.id,
@@ -1382,11 +1961,20 @@ def test_approve_candidate_reextracts_historical_artifact_with_candidate_codec(d
     )
     db.add_all([old_package, refused_package, candidate])
     db.flush()
+    _bind_historical_lineage(
+        db,
+        apex=apex,
+        old_package=old_package,
+        old_scripts=[old_script],
+        candidate=candidate,
+        new_script=new_script,
+    )
+    _add_accepted_trial(db, candidate)
     old_record = {
         "source_url": "https://example.com/a",
         "title": "Title",
         "body": "Historical Body",
-        "artifact_refs": {"useful_payload": {"artifact_id": artifact.id}},
+        "artifact_refs": _historical_source_refs(artifact),
     }
     db.add_all([
         SiteAiRecordView(
@@ -1431,8 +2019,6 @@ def test_approve_candidate_reextracts_historical_artifact_with_candidate_codec(d
             return b"<main><h1>Title</h1><article>Historical Body</article></main>"
 
     monkeypatch.setattr("webarchiver.site_ai.historical_acceptance.build_artifact_storage", lambda: Storage())
-    monkeypatch.setattr("webarchiver.site_ai.package_paths.get_script_root", lambda: tmp_path / "site_packages_root")
-
     approved = approve_candidate_package(db, package_id=candidate.id, require_git_commit=False)
 
     assert approved.status == "approved"
@@ -1487,6 +2073,16 @@ def test_approve_candidate_scopes_historical_acceptance_to_superseded_crawler(db
     )
     db.add_all([old_package, candidate])
     db.flush()
+    _bind_historical_lineage(
+        db,
+        apex=apex,
+        old_package=old_package,
+        old_scripts=[old_script, unrelated_old_script],
+        candidate=candidate,
+        new_script=new_script,
+        supersedes=old_script.id,
+    )
+    _add_accepted_trial(db, candidate)
     db.add_all([
         SiteAiRecordView(
             apex_domain_id=apex.id,
@@ -1501,7 +2097,7 @@ def test_approve_candidate_scopes_historical_acceptance_to_superseded_crawler(db
                 "source_url": "https://example.com/a",
                 "title": "Title",
                 "body": "Body",
-                "artifact_refs": {"useful_payload": {"artifact_id": artifact.id}},
+                "artifact_refs": _historical_source_refs(artifact),
             },
         ),
         SiteAiRecordView(
@@ -1529,8 +2125,6 @@ def test_approve_candidate_scopes_historical_acceptance_to_superseded_crawler(db
     ])
     db.commit()
     _patch_artifact_storage(monkeypatch, {artifact.storage_path: b"<main><h1>Title</h1><article>Body</article></main>"})
-    monkeypatch.setattr("webarchiver.site_ai.package_paths.get_script_root", lambda: tmp_path / "site_packages_root")
-
     approved = approve_candidate_package(db, package_id=candidate.id, require_git_commit=False)
 
     assert approved.status == "approved"
@@ -1541,12 +2135,13 @@ def test_approve_candidate_rejects_candidate_codec_drift_on_historical_artifact(
     apex = ApexDomain(apex_hostname="example.com", status="active", route_script_id=0)
     old_script = CrawlerScript(script_path=str(tmp_path / "old.py"), status=ScriptStatus.ACTIVE, is_active=True)
     new_script = CrawlerScript(script_path=str(tmp_path / "new.py"), status=ScriptStatus.TRIAL, is_active=False)
-    artifact_file = ArtifactFile(written_bytes=0)
-    db.add_all([apex, old_script, new_script, artifact_file])
+    db.add_all([apex, old_script, new_script])
     db.flush()
-    artifact = Artifact(file_id=artifact_file.id, offset=0, size_bytes=0, content_hash="def")
-    db.add(artifact)
-    db.flush()
+    artifact = _add_artifact(
+        db,
+        "<main><h1>Title</h1><article>Historical Body</article></main>",
+        content_hash="historical-drift",
+    )
     old_package = SiteAiPackage(
         apex_domain_id=apex.id,
         script_id=old_script.id,
@@ -1579,11 +2174,20 @@ def test_approve_candidate_rejects_candidate_codec_drift_on_historical_artifact(
     )
     db.add_all([old_package, candidate])
     db.flush()
+    _bind_historical_lineage(
+        db,
+        apex=apex,
+        old_package=old_package,
+        old_scripts=[old_script],
+        candidate=candidate,
+        new_script=new_script,
+    )
+    _add_accepted_trial(db, candidate)
     old_record = {
         "source_url": "https://example.com/a",
         "title": "Title",
         "body": "Historical Body",
-        "artifact_refs": {"useful_payload": {"artifact_id": artifact.id}},
+        "artifact_refs": _historical_source_refs(artifact),
     }
     db.add_all([
         SiteAiRecordView(
@@ -1645,14 +2249,134 @@ def test_production_execution_marks_finalize_review_at_threshold(db, tmp_path) -
     for index in range(10):
         service.execute_url(db, f"https://example.com/staging-{index}")
     approve_candidate_package(db, package_id=package.id)
+    db.commit()
 
     for index in range(PRODUCTION_FINALIZE_THRESHOLD):
         service.execute_url(db, f"https://example.com/production-{index}")
 
     db.refresh(package)
     assert package.production_success_count == PRODUCTION_FINALIZE_THRESHOLD
-    assert package.review_checkpoint_json["action"] == "llm_review_due"
+    assert package.review_checkpoint_json["action"] == "human_finalize_due"
+    assert package.review_checkpoint_json["llm_review_status"] == "completed"
     assert package.review_checkpoint_json["threshold"] == PRODUCTION_FINALIZE_THRESHOLD
+
+
+def test_production_success_uses_exactly_one_physical_root_commit(
+    db,
+    tmp_path,
+) -> None:
+    package, _script, _router_path, crawler_path = _create_site_ai_package(db, tmp_path)
+    service = _service_for_package(crawler_path, db=db)
+    for index in range(10):
+        service.execute_url(db, f"https://example.com/staging-{index}")
+    approve_candidate_package(db, package_id=package.id)
+    db.commit()
+
+    with _physical_root_commits(db) as commits:
+        result = service.execute_url(db, "https://example.com/one-root-commit")
+
+    assert isinstance(result, ScriptExecutionResult)
+    assert commits == ["commit"]
+
+
+@pytest.mark.parametrize(
+    "failure_seam",
+    ["governance", "records", "projection"],
+)
+def test_production_precommit_platform_failure_has_zero_root_commits(
+    db,
+    tmp_path,
+    monkeypatch,
+    failure_seam: str,
+) -> None:
+    package, _script, _router_path, crawler_path = _create_site_ai_package(db, tmp_path)
+    service = _service_for_package(crawler_path, db=db)
+    for index in range(10):
+        service.execute_url(db, f"https://example.com/staging-{index}")
+    approve_candidate_package(db, package_id=package.id)
+    db.commit()
+    before = _durable_site_ai_counts(db)
+
+    failure = {
+        "governance": SiteAiGovernanceConflict("injected governance failure"),
+        "records": RecordViewPersistenceError("injected record failure"),
+        "projection": SiteAiPlatformPersistenceError("injected projection failure"),
+    }[failure_seam]
+    target = {
+        "governance": "record_production_success",
+        "records": "_persist_site_ai_records",
+        "projection": "site_ai_public_result",
+    }[failure_seam]
+
+    def fail(*_args, **_kwargs):
+        raise failure
+
+    monkeypatch.setattr(
+        f"webarchiver.site_ai.execution.{target}",
+        fail,
+    )
+
+    with _physical_root_commits(db) as commits:
+        with pytest.raises(type(failure), match=str(failure)):
+            service.execute_url(db, f"https://example.com/failed-{failure_seam}")
+
+    assert commits == []
+    Session = sessionmaker(bind=db.get_bind(), future=True)
+    with Session() as verify:
+        persisted = verify.get(SiteAiPackage, package.id)
+        assert _durable_site_ai_counts(verify) == before
+        assert persisted.status == "approved"
+        assert persisted.production_success_count == 0
+
+
+@pytest.mark.parametrize(
+    "failure_seam",
+    ["governance", "records", "projection"],
+)
+def test_nonisolated_trial_precommit_platform_failure_has_zero_root_commits(
+    db,
+    tmp_path,
+    monkeypatch,
+    failure_seam: str,
+) -> None:
+    package, _script, _router_path, crawler_path = _create_site_ai_package(db, tmp_path)
+    service = _service_for_package(crawler_path, db=db)
+    before = _durable_site_ai_counts(db)
+
+    failure = {
+        "governance": SiteAiGovernanceConflict("injected governance failure"),
+        "records": RecordViewPersistenceError("injected record failure"),
+        "projection": SiteAiPlatformPersistenceError("injected projection failure"),
+    }[failure_seam]
+    target = {
+        "governance": "record_trial_success",
+        "records": "_persist_site_ai_records",
+        "projection": "site_ai_public_result",
+    }[failure_seam]
+
+    def fail(*_args, **_kwargs):
+        raise failure
+
+    monkeypatch.setattr(
+        f"webarchiver.site_ai.execution.{target}",
+        fail,
+    )
+
+    with _physical_root_commits(db) as commits:
+        with pytest.raises(type(failure), match=str(failure)):
+            service.execute_url(db, f"https://example.com/failed-{failure_seam}")
+
+    assert commits == []
+    Session = sessionmaker(bind=db.get_bind(), future=True)
+    with Session() as verify:
+        persisted_package = verify.get(SiteAiPackage, package.id)
+        persisted_trial = verify.query(SiteAiTrialRun).filter(
+            SiteAiTrialRun.site_package_id == package.id
+        ).one()
+        assert _durable_site_ai_counts(verify) == before
+        assert persisted_package.status == "staging"
+        assert persisted_trial.status == "running"
+        assert persisted_trial.executed_url_count == 0
 
 
 def test_human_finalize_decision_is_terminal(db, tmp_path) -> None:
@@ -1661,6 +2385,7 @@ def test_human_finalize_decision_is_terminal(db, tmp_path) -> None:
     for index in range(10):
         service.execute_url(db, f"https://example.com/staging-{index}")
     approve_candidate_package(db, package_id=package.id)
+    db.commit()
     for index in range(PRODUCTION_FINALIZE_THRESHOLD):
         service.execute_url(db, f"https://example.com/production-{index}")
 
@@ -1686,6 +2411,7 @@ def test_update_notes_after_review_does_not_rearm_auto_review(db, tmp_path) -> N
     for index in range(10):
         service.execute_url(db, f"https://example.com/staging-{index}")
     approve_candidate_package(db, package_id=package.id)
+    db.commit()
     for index in range(PRODUCTION_FINALIZE_THRESHOLD):
         service.execute_url(db, f"https://example.com/production-{index}")
 
@@ -1706,10 +2432,19 @@ def test_update_notes_after_review_does_not_rearm_auto_review(db, tmp_path) -> N
 
 def test_human_finalize_requires_llm_review(db, tmp_path) -> None:
     package, _script, _router_path, crawler_path = _create_site_ai_package(db, tmp_path)
-    service = _service_for_package(crawler_path, db=db)
+
+    def failed_review(**_kwargs):
+        raise RuntimeError("review unavailable")
+
+    service = _service_for_package(
+        crawler_path,
+        db=db,
+        production_review_runner=failed_review,
+    )
     for index in range(10):
         service.execute_url(db, f"https://example.com/staging-{index}")
     approve_candidate_package(db, package_id=package.id)
+    db.commit()
     for index in range(PRODUCTION_FINALIZE_THRESHOLD):
         service.execute_url(db, f"https://example.com/production-{index}")
 
@@ -1745,20 +2480,96 @@ def test_human_instruction_freezes_package_and_records_review_history(db, tmp_pa
 
     record_human_instruction(db, package_id=package.id, instruction="Do not save recommendations", reviewer="human")
 
+    history_path = Path(package.package_path, "reviews", "review_history.jsonl")
+    assert not history_path.exists()
+    db.commit()
+
     db.refresh(package)
     apex = db.query(ApexDomain).filter(ApexDomain.id == package.apex_domain_id).one()
-    history = Path(package.package_path, "reviews", "review_history.jsonl").read_text(encoding="utf-8")
+    history = history_path.read_text(encoding="utf-8")
     assert package.status == "frozen"
     assert apex.status == "paused"
     assert package.failure_summary_json["instruction"] == "Do not save recommendations"
     assert "human_instruction" in history
     assert db.query(SiteAiRecordView).filter(SiteAiRecordView.is_deleted.is_(False)).count() == 0
     assert plan.status == "paused"
+    trial = db.query(SiteAiTrialRun).filter(
+        SiteAiTrialRun.site_package_id == package.id
+    ).one()
+    assert trial.status == "failed"
+    assert trial.acceptance_reason == "human_rewrite_requested"
+
+
+def test_rewrite_discards_agent_result_when_reserved_context_changes(db, tmp_path) -> None:
+    script = CrawlerScript(
+        script_path=str(tmp_path / "old.py"),
+        status=ScriptStatus.ACTIVE,
+        is_active=True,
+    )
+    apex = ApexDomain(
+        apex_hostname="example.com",
+        status="paused",
+        route_script_id=0,
+        notes_json={"unrelated": "preserved"},
+    )
+    db.add_all([script, apex])
+    db.flush()
+    package = SiteAiPackage(
+        apex_domain_id=apex.id,
+        script_id=script.id,
+        apex_hostname=apex.apex_hostname,
+        package_path=str(tmp_path / "old-package"),
+        status="frozen",
+        staging_run_id="old-run",
+        failure_summary_json={"reason": "original"},
+    )
+    db.add(package)
+    db.commit()
+
+    def stale_agent(active_db, **kwargs):
+        assert active_db.in_transaction() is False
+        agent_apex = kwargs["apex"]
+        assert agent_apex.notes_json["unrelated"] == "preserved"
+        assert "site_ai_generation_lease" not in agent_apex.notes_json
+        current = active_db.get(SiteAiPackage, package.id)
+        current.failure_summary_json = {"reason": "newer governance evidence"}
+        active_db.commit()
+        return {
+            "status": "refused",
+            "generated_spec": {"decision": "refuse_generation"},
+            "refusal": {"reason": "stale rewrite result"},
+        }
+
+    service = SiteAiCrawlerGenerationService(agent_generation_fn=stale_agent)
+    with pytest.raises(GenerationLeaseConflict, match="changed"):
+        service.rewrite_frozen_package(
+            db,
+            package_id=package.id,
+            instruction="repair the original failure",
+        )
+
+    db.refresh(apex)
+    db.refresh(package)
+    assert db.query(SiteAiPackage).count() == 1
+    assert package.status == "frozen"
+    assert package.failure_summary_json == {"reason": "newer governance evidence"}
+    assert current_generation_lease(apex) is None
+    assert apex.notes_json["unrelated"] == "preserved"
 
 
 def test_rewrite_frozen_package_materializes_new_staging_candidate(db, tmp_path, monkeypatch) -> None:
-    package, _script, _router_path, _crawler_path = _create_site_ai_package(db, tmp_path)
+    package, deployed_script, _router_path, _crawler_path = _create_site_ai_package(db, tmp_path)
     apex = db.query(ApexDomain).filter(ApexDomain.id == package.apex_domain_id).one()
+    production_dir = site_package_dir(int(package.script_id))
+    production_dir.parent.mkdir(parents=True, exist_ok=True)
+    shutil.copytree(package.package_path, production_dir)
+    package.package_path = str(production_dir)
+    package.status = "approved"
+    deployed_script.script_path = str(production_dir / "0.py")
+    deployed_script.status = ScriptStatus.ACTIVE
+    deployed_script.is_active = True
+    apex.route_script_id = int(package.script_id)
+    db.commit()
     sample_url = "https://example.com/rewrite"
     sample_html = _matching_codec_html(sample_url)
     artifact = _add_html_capture_for_apex(db, apex, sample_html, url=sample_url, content_hash="rewrite-good")
@@ -1780,6 +2591,7 @@ def test_rewrite_frozen_package_materializes_new_staging_candidate(db, tmp_path,
         "status": "trial",
         "script_id": script.id,
         "script_path": str(source),
+        "script_name": "1.py",
         "generated_spec": _generated_spec_payload(decision="rewrite"),
     }
     monkeypatch.setattr("webarchiver.site_ai.package_paths.get_script_root", lambda: tmp_path / "scripts_root")
@@ -1886,7 +2698,10 @@ def test_unknown_route_fails_platform_route_assert(db, tmp_path) -> None:
             return SimpleNamespace(route_url=lambda _url: "")  # the router rejects the URL -> unknown route
         return SimpleNamespace(capture_url=lambda **_kw: {}, __file__=str(crawler_path))
 
-    service = ScriptExecutionService(load_script_module_fn=load_module, production_review_runner=lambda _db, _package: None)
+    service = ScriptExecutionService(
+        load_script_module_fn=load_module,
+        production_review_runner=lambda **_kwargs: {"decision": "continue"},
+    )
 
     with pytest.raises(TrialExecutionError) as exc:
         service.execute_url(db, "https://example.com/other")
@@ -1926,6 +2741,7 @@ def test_production_uses_routed_numbered_script_for_render_assert(db, tmp_path) 
     for index in range(10):
         service.execute_url(db, f"https://example.com/staging-{index}")
     approve_candidate_package(db, package_id=package.id)
+    db.commit()
 
     with pytest.raises(SiteAiAssertionError) as exc:
         service.execute_url(db, "https://example.com/production")
@@ -2019,8 +2835,7 @@ def test_platform_record_view_uses_capture_codec_extraction_over_script_payload(
     assert row.record_json["title"] == "Title"
     assert row.record_json["body"] == f"Body text for {url}"
     assert row.record_json["artifact_refs"]["useful_payload"]["artifact_id"] == artifact.id
-    assert result.result["record_view"]["title"] == "Title"
-    assert result.result["record_view"]["body"] == f"Body text for {url}"
+    assert "record_view" not in result.result
 
 
 def test_platform_overwrites_script_crawl_time_from_capture_finished_at(
@@ -2051,10 +2866,19 @@ def test_platform_overwrites_script_crawl_time_from_capture_finished_at(
         result={
             "artifact_id": artifact.id,
             "record_view": {
-                "source_url": url,
+                "source_url": "https://attacker.invalid/forged",
                 "title": "Script Title",
                 "body": "script body",
                 "crawl_time": "1900-01-01T00:00:00Z",
+                "source_capture_id": 999999,
+                "artifact_refs": {
+                    "source_capture": {
+                        "artifact_id": 999999,
+                        "capture_kind": "post",
+                        "content_type": "application/json",
+                        "kind": "forged",
+                    }
+                },
             },
             "_site_ai_assert_html": html,
         },
@@ -2082,8 +2906,21 @@ def test_platform_overwrites_script_crawl_time_from_capture_finished_at(
     expected = "2026-07-21T12:34:56.789000+00:00"
     row = db.query(SiteAiRecordView).filter(SiteAiRecordView.source_url == url).one()
     assert records[0]["crawl_time"] == expected
+    assert records[0]["source_url"] == url
+    assert records[0]["source_capture_id"] == capture.id
+    assert records[0]["artifact_refs"]["source_capture"] == {
+        "artifact_id": artifact.id,
+        "capture_kind": "get",
+        "content_type": "text/html",
+        "kind": "site_ai_source_capture",
+    }
     assert row.record_json["crawl_time"] == expected
-    assert result.result["record_view"]["crawl_time"] == expected
+    assert row.record_json["source_url"] == url
+    assert row.record_json["source_capture_id"] == capture.id
+    assert row.record_json["artifact_refs"]["source_capture"] == records[0][
+        "artifact_refs"
+    ]["source_capture"]
+    assert "record_view" not in result.result
 
 
 def test_platform_rejects_record_when_capture_finished_at_is_missing(
@@ -2161,7 +2998,7 @@ def test_platform_rejects_record_when_capture_finished_at_is_missing(
         ("is_deleted", True, "record_capture_missing"),
     ],
 )
-def test_trusted_crawl_time_rejects_unsuccessful_get_capture(
+def test_trusted_capture_provenance_rejects_unsuccessful_get_capture(
     db,
     tmp_path,
     field: str,
@@ -2187,7 +3024,7 @@ def test_trusted_crawl_time_rejects_unsuccessful_get_capture(
     db.flush()
 
     with pytest.raises(SiteAiAssertionError) as exc:
-        _trusted_capture_crawl_time(
+        _trusted_capture_provenance(
             db,
             result=ScriptExecutionResult(
                 script_path=str(crawler_path),
@@ -2204,7 +3041,7 @@ def test_trusted_crawl_time_rejects_unsuccessful_get_capture(
     assert exc.value.evidence["status"] == expected_status
 
 
-def test_trusted_crawl_time_uses_successful_post_response_artifact(
+def test_trusted_capture_provenance_uses_successful_post_response_artifact(
     db,
     tmp_path,
 ) -> None:
@@ -2234,17 +3071,22 @@ def test_trusted_crawl_time_uses_successful_post_response_artifact(
         result={},
     )
 
-    assert _trusted_capture_crawl_time(
+    provenance = _trusted_capture_provenance(
         db,
         result=result,
         url="https://example.com/trusted-post-capture",
         package_id=package.id,
-    ) == "2026-07-21T13:14:15+00:00"
+    )
+    assert provenance.source_url == "https://example.com/trusted-post-capture"
+    assert provenance.crawl_time == "2026-07-21T13:14:15+00:00"
+    assert provenance.artifact_id == artifact.id
+    assert provenance.capture_kind == "post"
+    assert provenance.content_type == "text/html"
 
     capture.response_artifact_id = None
     db.flush()
     with pytest.raises(SiteAiAssertionError) as exc:
-        _trusted_capture_crawl_time(
+        _trusted_capture_provenance(
             db,
             result=result,
             url="https://example.com/trusted-post-capture",
@@ -2296,11 +3138,23 @@ def test_platform_rejects_script_multiple_record_rows_for_single_codec_record(db
 
 
 def test_failure_evidence_is_temporary_and_cleared_after_rewrite(db, tmp_path, monkeypatch) -> None:
-    package, _script, _router_path, crawler_path = _create_site_ai_package(db, tmp_path)
+    monkeypatch.setattr(
+        "webarchiver.site_ai.package_paths.get_script_root",
+        lambda: tmp_path,
+    )
+    package, script, _router_path, crawler_path = _create_site_ai_package(db, tmp_path)
     apex = db.query(ApexDomain).filter(ApexDomain.id == package.apex_domain_id).one()
+    assert Path(package.package_path) == site_package_dir(script.id)
+    apex.route_script_id = script.id
+    script.status = ScriptStatus.ACTIVE
+    script.is_active = True
     sample_url = "https://example.com/rewrite-after-failure"
     sample_html = _matching_codec_html(sample_url)
     artifact = _add_html_capture_for_apex(db, apex, sample_html, url=sample_url, content_hash="rewrite-failure-good")
+    # Historical rewrite input is a prior durable fact. The later failing
+    # execution must be free to roll back its whole transaction before it
+    # commits failure governance.
+    db.commit()
     failing_service = _service_for_package(crawler_path, fail=True)
 
     with pytest.raises(TrialExecutionError):
@@ -2323,10 +3177,10 @@ def test_failure_evidence_is_temporary_and_cleared_after_rewrite(db, tmp_path, m
             "status": "trial",
             "script_id": rewrite_script.id,
             "script_path": str(source),
+            "script_name": "1.py",
             "generated_spec": _generated_spec_payload(decision="rewrite"),
         }
     )
-    monkeypatch.setattr("webarchiver.site_ai.package_paths.get_script_root", lambda: tmp_path / "scripts_root")
     rewrite_service = SiteAiCrawlerGenerationService(
         agent_generation_fn=_agent_fn(workflow.create_and_optionally_trial(), tmp_path / "draft"),
         storage_factory=_artifact_storage_factory({artifact.storage_path: sample_html.encode("utf-8")}),
@@ -2357,6 +3211,92 @@ def test_failure_evidence_cleared_when_frozen_package_rejected(db, tmp_path) -> 
     assert package.failure_summary_json is None
 
 
+def test_reject_keeps_draft_files_when_root_transaction_rolls_back(
+    db,
+    tmp_path,
+) -> None:
+    package, _script, _router_path, _crawler_path = _create_site_ai_package(db, tmp_path)
+    draft = Path(package.package_path)
+
+    reject_candidate_package(db, package_id=package.id, review_note="rollback")
+    assert draft.is_dir()
+    db.rollback()
+
+    db.refresh(package)
+    assert draft.is_dir()
+    assert package.status == "staging"
+
+
+def test_reject_discards_draft_files_only_after_root_commit(db, tmp_path) -> None:
+    package, _script, _router_path, _crawler_path = _create_site_ai_package(db, tmp_path)
+    draft = Path(package.package_path)
+
+    reject_candidate_package(db, package_id=package.id, review_note="commit")
+    assert draft.is_dir()
+    db.commit()
+
+    assert not draft.exists()
+    db.refresh(package)
+    assert package.status == "refused"
+
+
+def test_reject_commit_failure_preserves_draft_and_database_state(
+    db,
+    tmp_path,
+) -> None:
+    package, _script, _router_path, _crawler_path = _create_site_ai_package(db, tmp_path)
+    package_id = package.id
+    draft = Path(package.package_path)
+
+    reject_candidate_package(db, package_id=package_id, review_note="failed commit")
+
+    def fail_commit(_session) -> None:
+        raise RuntimeError("injected commit failure")
+
+    event.listen(db, "before_commit", fail_commit)
+    try:
+        with pytest.raises(RuntimeError, match="injected commit failure"):
+            db.commit()
+    finally:
+        event.remove(db, "before_commit", fail_commit)
+    assert draft.is_dir()
+    db.rollback()
+
+    Session = sessionmaker(bind=db.get_bind(), future=True)
+    with Session() as verify:
+        assert verify.get(SiteAiPackage, package_id).status == "staging"
+    assert draft.is_dir()
+
+
+def test_rejecting_frozen_production_package_clears_its_active_route(
+    db,
+    tmp_path,
+) -> None:
+    package, script, _router_path, crawler_path = _create_site_ai_package(db, tmp_path)
+    service = _service_for_package(crawler_path, db=db)
+    for index in range(10):
+        service.execute_url(db, f"https://example.com/staging-{index}")
+    approve_candidate_package(db, package_id=package.id)
+    db.commit()
+
+    package.status = "frozen"
+    apex = db.get(ApexDomain, package.apex_domain_id)
+    apex.status = "paused"
+    db.commit()
+
+    reject_candidate_package(db, package_id=package.id, review_note="retire")
+    db.commit()
+
+    db.refresh(package)
+    db.refresh(script)
+    db.refresh(apex)
+    assert package.status == "refused"
+    assert apex.status == "active"
+    assert apex.route_script_id == 0
+    assert script.status == ScriptStatus.VALIDATED
+    assert script.is_active is False
+
+
 def _custom_table_service_for_package(crawler_path: Path, *, db=None) -> ScriptExecutionService:
     payloads: dict[str, bytes] = {}
 
@@ -2366,29 +3306,37 @@ def _custom_table_service_for_package(crawler_path: Path, *, db=None) -> ScriptE
 
         def capture_url(*, script_id: int, url: str):
             html = _matching_codec_html(url)
-            capture_id = 100
-            if db is not None:
-                apex = db.query(ApexDomain).filter(ApexDomain.apex_hostname == "example.com").one()
-                artifact = _add_html_capture_for_apex(
-                    db,
-                    apex,
-                    html,
-                    url=url,
-                    content_hash=_content_hash("custom-table", url, len(payloads)),
-                )
-                payloads[artifact.storage_path] = html.encode("utf-8")
-                capture_id = db.query(GetCapture).filter(GetCapture.artifact_id == artifact.id).one().id
-            return {
-                "capture_kind": "get",
-                "capture_id": capture_id,
-                "_site_ai_assert_html": html,
-            }
+            execution_db = current_runtime().db
+            apex = execution_db.query(ApexDomain).filter(
+                ApexDomain.apex_hostname == "example.com"
+            ).one()
+            artifact = _add_html_capture_for_apex(
+                execution_db,
+                apex,
+                html,
+                url=url,
+                content_hash=_content_hash("custom-table", url, len(payloads)),
+            )
+            payloads[artifact.storage_path] = html.encode("utf-8")
+            capture_id = execution_db.query(GetCapture).filter(
+                GetCapture.artifact_id == artifact.id
+            ).one().id
+            runtime = current_runtime()
+            recorded = RecordedCapture(
+                kind="get",
+                id=capture_id,
+                persistence_receipt=PLATFORM_STORE_RECEIPT,
+                result={"_site_ai_assert_html": html},
+            )
+            runtime.record_platform_store(recorded)
+            runtime.write_capture_record(recorded, None)
+            return {"authored_return_is_ignored": True}
 
         return SimpleNamespace(capture_url=capture_url, __file__=str(crawler_path))
 
     return ScriptExecutionService(
         load_script_module_fn=load_module,
-        production_review_runner=lambda _db, _package: None,
+        production_review_runner=lambda **_kwargs: {"decision": "continue"},
         artifact_storage_factory=_artifact_storage_factory(payloads),
     )
 
@@ -2411,6 +3359,10 @@ def test_self_storing_contract_skips_record_view_and_still_trials(db, tmp_path) 
 
 def _add_artifact(db, html: str, *, content_hash: str) -> Artifact:
     data = html.encode("utf-8")
+    # Replay fixtures must model the real Artifact identity, not merely use a
+    # label padded to a digest-shaped string.
+    _ = content_hash
+    content_hash = xxhash.xxh3_128_hexdigest(data)
     artifact_file = ArtifactFile(written_bytes=len(data))
     db.add(artifact_file)
     db.flush()
@@ -2418,6 +3370,118 @@ def _add_artifact(db, html: str, *, content_hash: str) -> Artifact:
     db.add(artifact)
     db.flush()
     return artifact
+
+
+def _historical_source_refs(artifact: Artifact) -> dict[str, object]:
+    return {
+        "source_capture": source_capture_artifact_ref(
+            artifact_id=int(artifact.id),
+            capture_kind="get",
+            content_type="text/html",
+        ).to_json()
+    }
+
+
+def _add_accepted_trial(db, package: SiteAiPackage) -> SiteAiTrialRun:
+    trial = SiteAiTrialRun(
+        site_package_id=package.id,
+        apex_domain_id=package.apex_domain_id,
+        script_id=package.script_id,
+        staging_run_id=package.staging_run_id or "",
+        status="candidate",
+        acceptance_status="accepted",
+        acceptance_reason="required_consecutive_successes_satisfied",
+        consecutive_successes=10,
+        executed_url_count=10,
+        successful_url_count=10,
+    )
+    db.add(trial)
+    db.flush()
+    return trial
+
+
+def _bind_historical_lineage(
+    db,
+    *,
+    apex: ApexDomain,
+    old_package: SiteAiPackage,
+    old_scripts: list[CrawlerScript],
+    candidate: SiteAiPackage,
+    new_script: CrawlerScript,
+    supersedes: int | None = None,
+) -> None:
+    target_id = int(old_package.script_id)
+    production_dir = site_package_dir(target_id)
+    production_dir.mkdir(parents=True, exist_ok=True)
+    old_crawlers = []
+    for index, script in enumerate(old_scripts):
+        stem = str(9 - index)
+        script_name = f"{stem}.py"
+        codec_name = f"{stem}.codec.html"
+        (production_dir / script_name).write_text("# deployed\n", encoding="utf-8")
+        (production_dir / codec_name).write_text(
+            to_codec_html(_template()),
+            encoding="utf-8",
+        )
+        script.script_path = str(production_dir / script_name)
+        script.status = ScriptStatus.ACTIVE
+        script.is_active = True
+        old_crawlers.append(
+            {"script_id": script.id, "script": script_name, "codec": codec_name}
+        )
+    (production_dir / "router.py").write_text(
+        "def route_url(url):\n    return '9.py'\n",
+        encoding="utf-8",
+    )
+    old_manifest = SiteAiPackageManifest(
+        apex_hostname=apex.apex_hostname,
+        apex_domain_id=apex.id,
+        script_id=target_id,
+        crawlers=old_crawlers,
+    ).model_dump(mode="json", exclude_none=True)
+    (production_dir / "manifest.json").write_text(
+        json.dumps(old_manifest),
+        encoding="utf-8",
+    )
+    old_package.package_path = str(production_dir)
+    old_package.status = "approved"
+    old_package.manifest_json = old_manifest
+    apex.route_script_id = target_id
+
+    candidate_dir = Path(candidate.package_path)
+    candidate_dir.mkdir(parents=True, exist_ok=True)
+    (candidate_dir / "0.py").write_text("# candidate\n", encoding="utf-8")
+    if not (candidate_dir / "0.codec.html").is_file():
+        (candidate_dir / "0.codec.html").write_text(
+            to_codec_html(_template()),
+            encoding="utf-8",
+        )
+    if not (candidate_dir / "router.py").is_file():
+        (candidate_dir / "router.py").write_text(
+            "def route_url(url):\n    return '0.py'\n",
+            encoding="utf-8",
+        )
+    new_script.script_path = str(candidate_dir / "0.py")
+    candidate.script_id = target_id
+    candidate_manifest = SiteAiPackageManifest(
+        apex_hostname=apex.apex_hostname,
+        apex_domain_id=apex.id,
+        script_id=target_id,
+        crawlers=[
+            {
+                "script_id": new_script.id,
+                "script": "0.py",
+                "codec": "0.codec.html",
+                **({"supersedes": supersedes} if supersedes is not None else {}),
+            }
+        ],
+    ).model_dump(mode="json", exclude_none=True)
+    (candidate_dir / "manifest.json").write_text(
+        json.dumps(candidate_manifest),
+        encoding="utf-8",
+    )
+    candidate.manifest_json = candidate_manifest
+    db.flush()
 
 
 def _add_html_capture_for_apex(
@@ -2429,6 +3493,11 @@ def _add_html_capture_for_apex(
     content_hash: str,
 ) -> Artifact:
     artifact = _add_artifact(db, html, content_hash=content_hash)
+    proof_payloads = db.get_bind().get_execution_options().get(
+        "g3_artifact_payloads"
+    )
+    if isinstance(proof_payloads, dict):
+        proof_payloads[artifact.storage_path] = html.encode("utf-8")
     full_domain = (
         db.query(FullDomain)
         .filter(FullDomain.apex_domain_id == apex.id, FullDomain.subdomain.is_(None))
@@ -2449,19 +3518,23 @@ def _add_html_capture_for_apex(
     db.add(url_row)
     db.flush()
     captured_at = datetime.now(UTC)
-    db.add(
-        GetCapture(
-            url_id=url_row.id,
-            script_id=0,
-            artifact_id=artifact.id,
-            status=CaptureStatus.COMPLETED,
-            http_status=200,
-            final_url=url,
-            started_at=captured_at,
-            finished_at=captured_at,
-        )
+    capture = GetCapture(
+        url_id=url_row.id,
+        script_id=0,
+        artifact_id=artifact.id,
+        status=CaptureStatus.COMPLETED,
+        http_status=200,
+        final_url=url,
+        started_at=captured_at,
+        finished_at=captured_at,
     )
+    db.add(capture)
     db.flush()
+    upsert_replay_urlkey_capture_index(
+        db,
+        capture_kind="get",
+        capture_id=int(capture.id),
+    )
     return artifact
 
 
@@ -2557,6 +3630,31 @@ def _create_site_ai_package(
     )
     db.commit()
     return package, script, router_path, crawler_path
+
+
+def _durable_site_ai_counts(db) -> tuple[int, int, int, int, int]:
+    return (
+        db.query(Artifact).count(),
+        db.query(GetCapture).count(),
+        db.query(PostCapture).count(),
+        db.query(ReplayUrlkeyCaptureIndex).count(),
+        db.query(SiteAiRecordView).count(),
+    )
+
+
+@contextmanager
+def _physical_root_commits(db):
+    engine = db.get_bind()
+    commits: list[str] = []
+
+    def count_commit(_connection) -> None:
+        commits.append("commit")
+
+    event.listen(engine, "commit", count_commit)
+    try:
+        yield commits
+    finally:
+        event.remove(engine, "commit", count_commit)
 
 
 def _generated_spec_payload(*, decision: str = "generate") -> dict[str, object]:
@@ -2660,7 +3758,14 @@ def _matching_codec_html(url: str) -> str:
     )
 
 
-def _service_for_package(crawler_path: Path, *, db=None, fail: bool = False, relative_route: bool = False) -> ScriptExecutionService:
+def _service_for_package(
+    crawler_path: Path,
+    *,
+    db=None,
+    fail: bool = False,
+    relative_route: bool = False,
+    production_review_runner=None,
+) -> ScriptExecutionService:
     payloads: dict[str, bytes] = {}
 
     def load_module(path: str):
@@ -2675,25 +3780,40 @@ def _service_for_package(crawler_path: Path, *, db=None, fail: bool = False, rel
             if fail:
                 record["body"] = "bad"
                 html = "<main><nav><p>bad</p></nav></main>"
-            capture_id = 100
-            if db is not None:
-                apex = db.query(ApexDomain).filter(ApexDomain.apex_hostname == "example.com").one()
-                artifact = _add_html_capture_for_apex(
-                    db,
-                    apex,
-                    html,
-                    url=url,
-                    content_hash=_content_hash("service", url, len(payloads)),
-                )
-                payloads[artifact.storage_path] = html.encode("utf-8")
-                capture_id = db.query(GetCapture).filter(GetCapture.artifact_id == artifact.id).one().id
-            return {"capture_kind": "get", "capture_id": capture_id, "record_view": record, "_site_ai_assert_html": html}
+            execution_db = current_runtime().db
+            apex = execution_db.query(ApexDomain).filter(
+                ApexDomain.apex_hostname == "example.com"
+            ).one()
+            artifact = _add_html_capture_for_apex(
+                execution_db,
+                apex,
+                html,
+                url=url,
+                content_hash=_content_hash("service", url, len(payloads)),
+            )
+            payloads[artifact.storage_path] = html.encode("utf-8")
+            capture_id = execution_db.query(GetCapture).filter(
+                GetCapture.artifact_id == artifact.id
+            ).one().id
+            runtime = current_runtime()
+            recorded = RecordedCapture(
+                kind="get",
+                id=capture_id,
+                persistence_receipt=PLATFORM_STORE_RECEIPT,
+            )
+            runtime.record_platform_store(recorded)
+            runtime.write_capture_record(recorded, record)
+            return {"authored_return_is_ignored": True}
 
         return SimpleNamespace(capture_url=capture_url, __file__=str(crawler_path))
 
     return ScriptExecutionService(
         load_script_module_fn=load_module,
-        production_review_runner=lambda _db, _package: None,
+        production_review_runner=(
+            production_review_runner
+            if production_review_runner is not None
+            else (lambda **_kwargs: {"decision": "continue"})
+        ),
         artifact_storage_factory=_artifact_storage_factory(payloads),
     )
 
@@ -2709,9 +3829,7 @@ def _site_script_source() -> str:
         "from scripts.system.site_script_base import SiteScript\n\n\n"
         "class TestSiteScript(SiteScript):\n"
         "    package_dir = str(_Path(__file__).resolve().parent)\n"
-        "    script_provenance_path = str(_Path(__file__).resolve())\n\n"
-        "    def capture_transport(self, url):\n"
-        "        raise NotImplementedError\n\n\n"
+        "    script_provenance_path = str(_Path(__file__).resolve())\n\n\n"
         "_SCRIPT = TestSiteScript()\n"
         "render_url = _SCRIPT.render_url\n"
         "get_record_by_url = _SCRIPT.get_record_by_url\n"

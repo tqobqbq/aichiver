@@ -1,7 +1,7 @@
 import json
+import os
+from pathlib import Path
 from types import SimpleNamespace
-
-import pytest
 
 from webarchiver.site_ai import mcp_stdio_probe
 
@@ -10,9 +10,15 @@ def test_stdio_probe_matches_autonomous_build_without_exposing_environment() -> 
     calls: list[dict[str, object]] = []
 
     def runner(argv, **kwargs):
-        phase = kwargs["env"]["WEBARCHIVER_SITE_AI_MCP_PHASE"]
-        names = mcp_stdio_probe._expected_tool_names(phase)
-        calls.append({"argv": argv, "phase": phase, "input": kwargs["input"]})
+        names = mcp_stdio_probe._expected_tool_names()
+        calls.append(
+            {
+                "argv": argv,
+                "input": kwargs["input"],
+                "cwd": kwargs["cwd"],
+                "pythonpath": kwargs["env"]["PYTHONPATH"],
+            }
+        )
         return SimpleNamespace(
             returncode=0,
             stdout=json.dumps(
@@ -32,15 +38,20 @@ def test_stdio_probe_matches_autonomous_build_without_exposing_environment() -> 
     )
 
     assert result["status"] == "ok"
-    assert [row["phase"] for row in result["phases"]] == ["build"]
-    assert all(row["exact_surface"] is True for row in result["phases"])
-    assert all("PRIVATE_VALUE" not in json.dumps(row) for row in result["phases"])
+    assert result["surface"]["exact_surface"] is True
+    assert "PRIVATE_VALUE" not in json.dumps(result)
     assert len(calls) == 1
-    assert all(call["argv"][-1] == "webarchiver.site_ai.mcp_server" for call in calls)
-    assert all('"method":"tools/list"' in call["input"] for call in calls)
+    call = calls[0]
+    assert call["argv"][-1] == "webarchiver.site_ai.mcp_server"
+    assert '"method":"tools/list"' in call["input"]
+    assert Path(str(call["cwd"])).is_absolute()
+    assert all(
+        Path(item).is_absolute()
+        for item in str(call["pythonpath"]).split(os.pathsep)
+    )
 
 
-def test_stdio_probe_fails_closed_on_surface_mismatch() -> None:
+def test_stdio_probe_fails_closed_on_build_surface_mismatch() -> None:
     def runner(_argv, **_kwargs):
         return SimpleNamespace(
             returncode=0,
@@ -55,26 +66,28 @@ def test_stdio_probe_fails_closed_on_surface_mismatch() -> None:
             stderr="",
         )
 
+    result = mcp_stdio_probe.probe_mcp_stdio(runner=runner, env={})
+
+    assert result["status"] == "failed"
+    assert result["surface"] == {
+        "status": "failed",
+        "returncode": 0,
+        "tool_count": 1,
+        "tool_names": ["unexpected"],
+        "expected_tool_names": list(mcp_stdio_probe._expected_tool_names()),
+        "exact_surface": False,
+    }
+
+
+def test_stdio_probe_fails_closed_when_tools_list_is_missing() -> None:
     result = mcp_stdio_probe.probe_mcp_stdio(
-        phases=("repair",),
-        runner=runner,
+        runner=lambda *_args, **_kwargs: SimpleNamespace(
+            returncode=0,
+            stdout='{"jsonrpc":"2.0","id":1,"result":{}}\n',
+            stderr="",
+        ),
         env={},
     )
 
     assert result["status"] == "failed"
-    assert result["phases"] == [
-        {
-            "phase": "repair",
-            "status": "failed",
-            "returncode": 0,
-            "tool_count": 1,
-            "tool_names": ["unexpected"],
-            "expected_tool_names": [],
-            "exact_surface": False,
-        }
-    ]
-
-
-def test_stdio_probe_rejects_unknown_phase() -> None:
-    with pytest.raises(ValueError, match="unsupported MCP probe phase"):
-        mcp_stdio_probe.probe_mcp_stdio(phases=("unknown",), runner=lambda *_a, **_k: None)
+    assert result["surface"] == {"status": "failed", "error": "ValueError"}

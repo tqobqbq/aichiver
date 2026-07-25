@@ -360,6 +360,7 @@ def evaluate_term_fold(
         MinedDocument(
             text=readable_text_preview(page.html),
             topic_score=90 if page.label == topic else 5,
+            document_key=page.source_path,
         )
         for page in train
     ]

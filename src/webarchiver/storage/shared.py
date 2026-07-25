@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from collections.abc import Collection
 from contextlib import nullcontext
 from datetime import UTC, datetime
 from urllib.parse import SplitResult, urlsplit
@@ -27,6 +28,10 @@ from webarchiver.storage.factory import build_artifact_storage
 
 _DEFAULT_PORT_BY_SCHEME = {"http": 80, "https": 443}
 _NON_DEFAULT_PORT_PATH_PREFIX = "@port="
+
+
+class ArtifactReuseIntegrityError(RuntimeError):
+    """An existing content-identity row cannot be safely reused."""
 
 
 def path_with_query(url: str) -> str:
@@ -98,6 +103,14 @@ def _revive_soft_deleted(row):
     return row
 
 
+def _mark_apex_seen_schemes(row: ApexDomain, schemes: Collection[str]) -> None:
+    normalized = {scheme.lower() for scheme in schemes if isinstance(scheme, str)}
+    if "http" in normalized:
+        row.seen_http = True
+    if "https" in normalized:
+        row.seen_https = True
+
+
 def get_or_create_apex_domain(db, url: str) -> ApexDomain | None:
     apex, _subdomain = extract_domain_parts(url)
     if not apex:
@@ -109,19 +122,22 @@ def get_or_create_apex_domain(db, url: str) -> ApexDomain | None:
     if row is None:
         row = add_or_get_on_conflict(db, ApexDomain(apex_hostname=apex), lookup)
     row = _revive_soft_deleted(row)
-    scheme = (urlsplit(url).scheme or "").lower()
-    if scheme == "http":
-        row.seen_http = True
-    if scheme == "https":
-        row.seen_https = True
+    _mark_apex_seen_schemes(row, {(urlsplit(url).scheme or "").lower()})
     return row
 
 
-def get_or_create_full_domain(db, url: str) -> FullDomain | None:
+def get_or_create_full_domain(
+    db,
+    url: str,
+    *,
+    seen_schemes: Collection[str] | None = None,
+) -> FullDomain | None:
     apex, subdomain = extract_domain_parts(url)
     if not apex:
         return None
     apex_row = get_or_create_apex_domain(db, url=url)
+    if seen_schemes is not None:
+        _mark_apex_seen_schemes(apex_row, seen_schemes)
     def lookup():
         return (
             db.query(FullDomain)
@@ -171,7 +187,12 @@ def get_or_create_request_body(db, data: bytes, content_type: str) -> RequestBod
     return row
 
 
-def find_get_url_by_identity(db, url: str) -> GetUrl | None:
+def find_get_url_by_identity(
+    db,
+    url: str,
+    *,
+    include_deleted: bool = False,
+) -> GetUrl | None:
     """Find an existing canonical GET identity without creating or updating rows."""
 
     parts = _validated_http_url(url)
@@ -181,26 +202,20 @@ def find_get_url_by_identity(db, url: str) -> GetUrl | None:
 
     no_autoflush = getattr(db, "no_autoflush", nullcontext())
     with no_autoflush:
-        apex_row = (
-            db.query(ApexDomain)
-            .filter(
-                ApexDomain.apex_hostname == apex,
-                ApexDomain.is_deleted.is_(False),
-            )
-            .one_or_none()
-        )
+        apex_query = db.query(ApexDomain).filter(ApexDomain.apex_hostname == apex)
+        if not include_deleted:
+            apex_query = apex_query.filter(ApexDomain.is_deleted.is_(False))
+        apex_row = apex_query.one_or_none()
         if apex_row is None:
             return None
 
-        full_domain = (
-            db.query(FullDomain)
-            .filter(
-                FullDomain.apex_domain_id == apex_row.id,
-                FullDomain.subdomain == subdomain,
-                FullDomain.is_deleted.is_(False),
-            )
-            .one_or_none()
+        full_domain_query = db.query(FullDomain).filter(
+            FullDomain.apex_domain_id == apex_row.id,
+            FullDomain.subdomain == subdomain,
         )
+        if not include_deleted:
+            full_domain_query = full_domain_query.filter(FullDomain.is_deleted.is_(False))
+        full_domain = full_domain_query.one_or_none()
         if full_domain is None:
             return None
 
@@ -212,16 +227,14 @@ def find_get_url_by_identity(db, url: str) -> GetUrl | None:
         if scheme_code is None:
             return None
 
-        return (
-            db.query(GetUrl)
-            .filter(
-                GetUrl.full_domain_id == full_domain.id,
-                GetUrl.scheme_code == scheme_code.id,
-                GetUrl.path == _identity_path(parts),
-                GetUrl.is_deleted.is_(False),
-            )
-            .one_or_none()
+        url_query = db.query(GetUrl).filter(
+            GetUrl.full_domain_id == full_domain.id,
+            GetUrl.scheme_code == scheme_code.id,
+            GetUrl.path == _identity_path(parts),
         )
+        if not include_deleted:
+            url_query = url_query.filter(GetUrl.is_deleted.is_(False))
+        return url_query.one_or_none()
 
 
 def get_or_create_url(db, url: str) -> GetUrl:
@@ -356,43 +369,53 @@ def _store_content_addressed_artifact(db, *, data: bytes, content_type: str | No
 
     existing = lookup()
     if existing:
-        was_deleted = bool(existing.is_deleted) or existing.deleted_at is not None
-        if not was_deleted:
-            return existing
-
         storage = build_artifact_storage()
-        try:
-            stored_bytes = storage.get_bytes(existing.storage_path)
-        except (FileNotFoundError, OSError, ValueError):
-            stored_bytes = None
-        if stored_bytes != data:
-            # A soft-deleted row may outlive its physical packfile slice. Keep
-            # the stable artifact identity, but replace the broken location.
-            stored = storage.put_bytes(
-                data,
-                db=db,
-                content_hash=content_hash,
-                content_type=content_type,
-            )
-            existing.file_id = int(getattr(stored, "file_id"))
-            existing.offset = int(getattr(stored, "offset"))
-            existing.size_bytes = size_bytes
-            existing.content_hash = content_hash
+        _assert_artifact_reuse_bytes(storage, existing, expected=data)
+        # Soft-deleted identities are revived only when their original physical
+        # range is still byte-for-byte identical.  Missing or mismatched bytes
+        # are ambiguous (corruption versus a hash collision), so this store
+        # primitive must fail closed rather than silently move an identity that
+        # may still be referenced by historical captures.
         return _revive_soft_deleted(existing)
 
     storage = build_artifact_storage()
     stored = storage.put_bytes(data, db=db, content_hash=content_hash, content_type=content_type)
+    candidate = Artifact(
+        file_id=int(getattr(stored, "file_id")),
+        offset=int(getattr(stored, "offset")),
+        content_hash=content_hash,
+        size_bytes=size_bytes,
+    )
     row = add_or_get_on_conflict(
         db,
-        Artifact(
-            file_id=int(getattr(stored, "file_id")),
-            offset=int(getattr(stored, "offset")),
-            content_hash=content_hash,
-            size_bytes=size_bytes,
-        ),
+        candidate,
         lookup,
     )
+    if row is not candidate:
+        # A backend without the PostgreSQL advisory lock may lose a concurrent
+        # insert race after it has appended its own unreferenced bytes.  The
+        # unique winner is reusable only after the same exact-byte proof as an
+        # ordinary lookup hit.
+        _assert_artifact_reuse_bytes(storage, row, expected=data)
     return _revive_soft_deleted(row)
+
+
+def _assert_artifact_reuse_bytes(storage, artifact: Artifact, *, expected: bytes) -> None:
+    try:
+        matches_bytes = getattr(storage, "matches_bytes", None)
+        if callable(matches_bytes):
+            matches = matches_bytes(artifact.storage_path, expected)
+        else:
+            stored_bytes = storage.get_bytes(artifact.storage_path)
+            matches = isinstance(stored_bytes, bytes) and stored_bytes == expected
+    except Exception as exc:
+        raise ArtifactReuseIntegrityError(
+            "existing artifact bytes are unavailable; refusing content-identity reuse"
+        ) from exc
+    if matches is not True:
+        raise ArtifactReuseIntegrityError(
+            "existing artifact bytes do not match the requested content identity"
+        )
 
 
 def _is_html_content_type(content_type: str | None) -> bool:

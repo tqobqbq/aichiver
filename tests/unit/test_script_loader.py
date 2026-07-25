@@ -35,7 +35,7 @@ def test_load_script_module_attaches_invalid_contract_report_for_non_script(tmp_
     module = load_script_module(str(script))
 
     assert module.__webarchiver_contract_report__ == {
-        "profile": "webarchiver-script-contract-report-v1",
+        "profile": "webarchiver-script-contract-report-v2",
         "status": "invalid",
         "contract_kind": "unknown",
         "path": str(script.resolve(strict=False)),
@@ -80,10 +80,6 @@ def test_load_script_module_attaches_invalid_contract_report_for_non_script(tmp_
         },
         "capability_policy_present": False,
         "requested_capabilities": [],
-        "transport": {
-            "capture_transport_present": False,
-            "script_class": None,
-        },
         "ddl": {
             "declared_tables": [],
             "simulate_schema_hook": False,
@@ -129,6 +125,29 @@ def test_script_contract_report_rejects_partial_crawler_contract(tmp_path) -> No
         "render_capture",
     ]
     assert "missing required crawler_script hooks: simulate_schema, apply_schema, analyze_html, render_capture" in report["issues"]
+
+
+def test_script_contract_report_rejects_legacy_capture_transport(tmp_path) -> None:
+    script = tmp_path / "legacy_transport.py"
+    script.write_text(
+        "class Script:\n"
+        "    def capture_transport(self, url):\n"
+        "        return url\n"
+        "_SCRIPT = Script()\n"
+        "def simulate_schema(script_id): return {}\n"
+        "def apply_schema(script_id): return {}\n"
+        "def capture_url(script_id, url): return {}\n"
+        "def analyze_html(script_id, capture_kind, capture_id): return {}\n"
+        "def render_capture(capture_kind, capture_id): return ''\n",
+        encoding="utf-8",
+    )
+
+    report = load_script_module(str(script)).__webarchiver_contract_report__
+
+    assert report["status"] == "invalid"
+    assert report["issues"] == [
+        "capture_transport is unsupported; override typed request_transport instead"
+    ]
 
 
 def test_script_contract_requires_kind_aware_render_capture(tmp_path) -> None:
@@ -205,7 +224,7 @@ def test_router_atomic_replacement_is_visible_while_old_module_can_finish(tmp_pa
     router.write_text(first_source, encoding="utf-8")
     os.utime(router, ns=(fixed_ns, fixed_ns))
     old_module = load_script_module(str(router))
-    resolver = RouteResolver(tmp_path, cache_ttl_seconds=3600)
+    resolver = RouteResolver(tmp_path)
 
     assert resolver.resolve_path("https://example.com/one", 7).name == "1.py"
 

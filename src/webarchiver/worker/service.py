@@ -9,19 +9,28 @@ import stat
 import subprocess
 import sys
 import tempfile
-from concurrent.futures import ProcessPoolExecutor, TimeoutError
+import threading
+import time
+from collections.abc import Callable
 from urllib.parse import unquote, urlsplit
 
+from webarchiver.application.plan_process import terminate_process_group
 from webarchiver.db.session import SessionLocal
 from webarchiver.settings import get_settings
-from webarchiver.worker.contracts import ApplySchemaRequest, CaptureRequest, TrialCaptureRequest, WorkerResult
+from webarchiver.worker.contracts import (
+    ApplySchemaRequest,
+    CaptureRequest,
+    TrialCaptureRequest,
+    WorkerExecutionOutcomeUnknown,
+    WorkerResult,
+)
 from webarchiver.worker.resource_limits import MEMORY_LIMIT_ENV, worker_memory_limit_log
 from webarchiver.worker.runtime import run_apply_schema, run_capture
 from webarchiver.worker.trial_subprocess import RESULT_OUTPUT_LIMIT_CHARS, RESULT_PATH_ENV
 
 
 def _execute_capture(request: CaptureRequest) -> WorkerResult:
-    memory_log = worker_memory_limit_log("capture", "process_pool", get_settings().worker_memory_limit_mb)
+    memory_log = worker_memory_limit_log("capture", "spawn_process", get_settings().worker_memory_limit_mb)
     db = SessionLocal()
     try:
         return _with_logs(run_capture(db, request), prefix=[memory_log])
@@ -30,7 +39,7 @@ def _execute_capture(request: CaptureRequest) -> WorkerResult:
 
 
 def _execute_apply_schema(request: ApplySchemaRequest) -> WorkerResult:
-    memory_log = worker_memory_limit_log("apply_schema", "process_pool", get_settings().worker_memory_limit_mb)
+    memory_log = worker_memory_limit_log("apply_schema", "spawn_process", get_settings().worker_memory_limit_mb)
     db = SessionLocal()
     try:
         return _with_logs(run_apply_schema(db, request), prefix=[memory_log])
@@ -38,11 +47,27 @@ def _execute_apply_schema(request: ApplySchemaRequest) -> WorkerResult:
         db.close()
 
 
+def _execute_worker_process(connection, operation: str, request: object) -> None:
+    """Execute one operation in its own session and send exactly one result."""
+
+    try:
+        if os.name == "posix":
+            os.setsid()
+        execute = {
+            "capture": _execute_capture,
+            "apply_schema": _execute_apply_schema,
+        }[operation]
+        _send_worker_result(connection, execute(request))
+    finally:
+        connection.close()
+
+
 TRIAL_RESULT_PREFIX = "WEBARCHIVER_WORKER_RESULT\t"
 TRIAL_DATABASE_URL_REDACTION = "[REDACTED_TRIAL_DATABASE_URL]"
 TRIAL_CAPTURE_WORKER_FAILED = "trial capture worker failed"
 TRIAL_WORKER_OUTPUT_LIMIT_CHARS = 65536
 TRIAL_WORKER_REAP_TIMEOUT_SECONDS = 1.0
+WORKER_RESULT_LIMIT_BYTES = 65536
 TRIAL_SUBPROCESS_ENV_ALLOWLIST = {
     "PYTHONPATH",
     "PATH",
@@ -90,6 +115,48 @@ def _coerce_worker_logs(value: object) -> list[dict[str, object]] | None:
             return None
         logs.append(dict(entry))
     return logs
+
+
+def _valid_worker_result(value: object) -> bool:
+    return (
+        isinstance(value, WorkerResult)
+        and isinstance(value.ok, bool)
+        and (value.payload is None or isinstance(value.payload, dict))
+        and (value.error is None or isinstance(value.error, str))
+        and _coerce_worker_logs(value.logs) is not None
+    )
+
+
+def _send_worker_result(connection, result: WorkerResult) -> None:
+    if not _valid_worker_result(result):
+        raise ValueError("worker returned an invalid result")
+    payload = json.dumps(
+        asdict(result),
+        allow_nan=False,
+        separators=(",", ":"),
+        sort_keys=True,
+    ).encode("utf-8")
+    if len(payload) > WORKER_RESULT_LIMIT_BYTES:
+        raise ValueError("worker result exceeded output limit")
+    connection.send_bytes(payload)
+
+
+def _receive_worker_result(connection) -> WorkerResult:
+    payload = json.loads(
+        connection.recv_bytes(maxlength=WORKER_RESULT_LIMIT_BYTES).decode("utf-8")
+    )
+    if not isinstance(payload, dict) or set(payload) != {"ok", "payload", "error", "logs"}:
+        raise ValueError("worker returned an invalid result envelope")
+    logs = _coerce_worker_logs(payload["logs"])
+    result = WorkerResult(
+        ok=payload["ok"],
+        payload=payload["payload"],
+        error=payload["error"],
+        logs=logs if logs is not None else payload["logs"],
+    )
+    if not _valid_worker_result(result):
+        raise ValueError("worker returned an invalid result")
+    return result
 
 
 def _trial_subprocess_env(
@@ -294,17 +361,61 @@ def _reap_trial_process(process) -> None:
             pass
 
 
+class _RunningWorkerProcess:
+    """Serialize termination attempts for one active child."""
+
+    def __init__(self, process, *, grace_seconds: float) -> None:
+        self.process = process
+        self.grace_seconds = float(grace_seconds)
+        self._lock = threading.Lock()
+        self._closed = False
+
+    def terminate(self) -> bool:
+        with self._lock:
+            if self._closed:
+                return True
+            if self.process.pid is None:
+                return True
+            return terminate_process_group(
+                self.process,
+                grace_seconds=self.grace_seconds,
+            )
+
+    def reaped(self) -> bool:
+        with self._lock:
+            if self._closed:
+                return True
+            if self.process.pid is None:
+                return True
+            self.process.join(timeout=0)
+            return not self.process.is_alive()
+
+    def close(self) -> None:
+        with self._lock:
+            if not self._closed:
+                self.process.close()
+                self._closed = True
+
+
 class WorkerExecutionService:
-    def __init__(self) -> None:
+    """Run each trusted worker request in a bounded, killable spawn child."""
+
+    def __init__(
+        self,
+        *,
+        process_target: Callable[[object, str, object], None] = _execute_worker_process,
+    ) -> None:
         settings = get_settings()
-        # "spawn" is safer than the Linux default "fork" for many library stacks.
-        self.executor = ProcessPoolExecutor(
-            max_workers=settings.worker_max_processes,
-            mp_context=multiprocessing.get_context("spawn"),
-        )
-        self.capture_timeout = settings.worker_capture_timeout_seconds
-        self.apply_schema_timeout = settings.worker_apply_schema_timeout_seconds
-        self.memory_limit_mb = settings.worker_memory_limit_mb
+        self.capture_timeout = float(settings.worker_capture_timeout_seconds)
+        self.apply_schema_timeout = float(settings.worker_apply_schema_timeout_seconds)
+        self.memory_limit_mb = int(settings.worker_memory_limit_mb)
+        self.terminate_grace_seconds = float(settings.worker_terminate_grace_seconds)
+        self._context = multiprocessing.get_context("spawn")
+        self._process_target = process_target
+        self._slots = threading.BoundedSemaphore(int(settings.worker_max_processes))
+        self._state_lock = threading.Lock()
+        self._active: set[_RunningWorkerProcess] = set()
+        self._closed = False
 
     def __enter__(self) -> "WorkerExecutionService":
         return self
@@ -312,75 +423,194 @@ class WorkerExecutionService:
     def __exit__(self, exc_type, exc, tb) -> None:
         self.shutdown()
 
-    def shutdown(self, wait: bool = True, cancel_futures: bool = True) -> None:
-        self.executor.shutdown(wait=wait, cancel_futures=cancel_futures)
+    def shutdown(self) -> None:
+        with self._state_lock:
+            self._closed = True
+            active = tuple(self._active)
+        for running in active:
+            if running.terminate():
+                self._retire(running)
 
     def execute_capture(self, request: CaptureRequest) -> WorkerResult:
-        future = self.executor.submit(_execute_capture, request)
-        logs = [
-            _worker_log(
-                "capture",
-                "worker_submitted",
-                "process_pool",
-                timeout_seconds=self.capture_timeout,
-            )
-        ]
-        try:
-            result = future.result(timeout=self.capture_timeout)
-        except TimeoutError:
-            cancel_requested = future.cancel()
-            return WorkerResult(
-                ok=False,
-                error="capture timeout",
-                logs=logs
-                + [
-                    _worker_log(
-                        "capture",
-                        "worker_timeout",
-                        "process_pool",
-                        timeout_seconds=self.capture_timeout,
-                        cancel_requested=cancel_requested,
-                    )
-                ],
-            )
-        return _with_logs(
-            result,
-            prefix=logs,
-            suffix=[_worker_log("capture", "worker_completed", "process_pool", ok=result.ok)],
-        )
+        return self._execute("capture", request, timeout=self.capture_timeout)
 
     def execute_apply_schema(self, request: ApplySchemaRequest) -> WorkerResult:
-        future = self.executor.submit(_execute_apply_schema, request)
+        return self._execute("apply_schema", request, timeout=self.apply_schema_timeout)
+
+    def _execute(
+        self,
+        operation: str,
+        request: CaptureRequest | ApplySchemaRequest,
+        *,
+        timeout: float,
+    ) -> WorkerResult:
+        deadline = time.monotonic() + timeout
         logs = [
             _worker_log(
-                "apply_schema",
+                operation,
                 "worker_submitted",
-                "process_pool",
-                timeout_seconds=self.apply_schema_timeout,
+                "spawn_process",
+                timeout_seconds=timeout,
             )
         ]
+        if not self._slots.acquire(timeout=max(0.0, deadline - time.monotonic())):
+            self._raise_outcome_unknown(
+                operation,
+                "capacity wait timed out before execution",
+                logs,
+                event="worker_capacity_timeout",
+            )
+
+        receive_connection = send_connection = None
+        running: _RunningWorkerProcess | None = None
+        registered = False
         try:
-            result = future.result(timeout=self.apply_schema_timeout)
-        except TimeoutError:
-            cancel_requested = future.cancel()
-            return WorkerResult(
-                ok=False,
-                error="apply_schema timeout",
-                logs=logs
-                + [
+            with self._state_lock:
+                if self._closed:
+                    raise RuntimeError("worker execution service is shut down")
+                receive_connection, send_connection = self._context.Pipe(duplex=False)
+                process = self._context.Process(
+                    target=self._process_target,
+                    args=(send_connection, operation, request),
+                )
+                running = _RunningWorkerProcess(
+                    process,
+                    grace_seconds=self.terminate_grace_seconds,
+                )
+                self._active.add(running)
+                registered = True
+                try:
+                    process.start()
+                except BaseException as exc:
+                    terminated = running.terminate()
+                    self._raise_outcome_unknown(
+                        operation,
+                        f"worker failed to start ({type(exc).__name__})",
+                        logs,
+                        event="worker_start_failed",
+                        error_kind=type(exc).__name__,
+                        terminated=terminated,
+                    )
+            send_connection.close()
+            send_connection = None
+
+            remaining = max(0.0, deadline - time.monotonic())
+            try:
+                result_ready = receive_connection.poll(remaining)
+            except Exception as exc:
+                terminated = running.terminate()
+                self._raise_outcome_unknown(
+                    operation,
+                    f"worker result channel failed ({type(exc).__name__})",
+                    logs,
+                    event="worker_result_channel_failed",
+                    error_kind=type(exc).__name__,
+                    terminated=terminated,
+                )
+            if not result_ready:
+                terminated = running.terminate()
+                self._raise_outcome_unknown(
+                    operation,
+                    "execution timed out after possible durable side effects",
+                    logs,
+                    event="worker_timeout",
+                    timeout_seconds=timeout,
+                    terminated=terminated,
+                )
+            try:
+                result = _receive_worker_result(receive_connection)
+            except Exception as exc:
+                terminated = running.terminate()
+                self._raise_outcome_unknown(
+                    operation,
+                    f"worker exited without a complete result ({type(exc).__name__})",
+                    logs,
+                    event="worker_result_missing",
+                    error_kind=type(exc).__name__,
+                    terminated=terminated,
+                )
+            if not _valid_worker_result(result):
+                terminated = running.terminate()
+                self._raise_outcome_unknown(
+                    operation,
+                    "worker returned an invalid result",
+                    logs,
+                    event="worker_result_invalid",
+                    terminated=terminated,
+                )
+
+            process.join(timeout=1.0)
+            terminated = not process.is_alive() or running.terminate()
+            if not terminated or not running.reaped():
+                self._raise_outcome_unknown(
+                    operation,
+                    "worker result arrived but the child could not be reaped",
+                    logs,
+                    event="worker_reap_failed",
+                    terminated=terminated,
+                )
+            return _with_logs(
+                result,
+                prefix=logs,
+                suffix=[
                     _worker_log(
-                        "apply_schema",
-                        "worker_timeout",
-                        "process_pool",
-                        timeout_seconds=self.apply_schema_timeout,
-                        cancel_requested=cancel_requested,
+                        operation,
+                        "worker_completed",
+                        "spawn_process",
+                        ok=result.ok,
                     )
                 ],
             )
-        return _with_logs(
-            result,
-            prefix=logs,
-            suffix=[_worker_log("apply_schema", "worker_completed", "process_pool", ok=result.ok)],
+        except Exception:
+            raise
+        except BaseException as failure:
+            try:
+                if registered and running is not None:
+                    running.terminate()
+            except BaseException as termination_failure:
+                raise BaseExceptionGroup(
+                    "worker execution interruption and child termination both failed",
+                    [failure, termination_failure],
+                ) from None
+            raise
+        finally:
+            if send_connection is not None:
+                send_connection.close()
+            if receive_connection is not None:
+                receive_connection.close()
+            if registered and running is not None:
+                self._retire(running)
+            else:
+                self._slots.release()
+
+    def _retire(self, running: _RunningWorkerProcess) -> bool:
+        with self._state_lock:
+            if running not in self._active:
+                return True
+            if not running.reaped():
+                return False
+            self._active.remove(running)
+            try:
+                running.close()
+            except Exception:
+                pass
+            finally:
+                self._slots.release()
+        return True
+
+    @staticmethod
+    def _raise_outcome_unknown(
+        operation: str,
+        reason: str,
+        logs: list[dict[str, object]],
+        *,
+        event: str,
+        **fields: object,
+    ) -> None:
+        raise WorkerExecutionOutcomeUnknown(
+            operation,
+            reason,
+            logs=logs + [_worker_log(operation, event, "spawn_process", **fields)],
         )
 
     def execute_trial_capture(self, request: TrialCaptureRequest) -> WorkerResult:

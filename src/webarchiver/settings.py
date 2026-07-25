@@ -73,6 +73,11 @@ class Settings(BaseSettings):
     plan_process_timeout_seconds: float = Field(default=900.0, gt=0)
     plan_process_timeout_min_seconds: float = Field(default=1.0, gt=0)
     plan_process_timeout_max_seconds: float = Field(default=86400.0, gt=0)
+    plan_process_startup_timeout_seconds: float = Field(
+        default=30.0,
+        gt=0,
+        le=300.0,
+    )
     plan_process_no_progress_timeout_seconds: float | None = Field(default=120.0, gt=0)
     plan_process_no_progress_min_seconds: float = Field(default=1.0, gt=0)
     plan_process_no_progress_max_seconds: float = Field(default=86400.0, gt=0)
@@ -82,18 +87,20 @@ class Settings(BaseSettings):
     script_module_cache_entries: int = Field(default=4096, gt=0)
     default_request_timeout_seconds: float = 20.0
     default_playwright_timeout_seconds: float = 30.0
-    # Compatibility setting retained for existing deployments. Apex -> package
-    # routing is now intentionally uncached so committed changes are immediate.
-    route_cache_ttl_seconds: float = 5.0
     script_url_buffer_max_rows: int = Field(default=256, gt=0)
     script_url_buffer_max_bytes: int = Field(default=1024 * 1024, gt=0)
+    script_url_transaction_max_rows: int = Field(default=4096, gt=0)
+    script_url_transaction_max_bytes: int = Field(default=16 * 1024 * 1024, gt=0)
     script_url_buffer_max_delay_ms: int = Field(default=100, gt=0)
     script_url_read_cache_entries: int = Field(default=2048, gt=0)
     script_url_read_cache_max_bytes: int = Field(default=1024 * 1024, gt=0)
     script_url_read_cache_ttl_seconds: float = Field(default=1.0, gt=0)
+    script_capture_transaction_max_rows: int = Field(default=4096, gt=0)
+    script_artifact_trace_max_rows: int = Field(default=16_384, gt=0)
     worker_max_processes: int = Field(default=2, gt=0)
     worker_capture_timeout_seconds: float = Field(default=30.0, gt=0)
     worker_apply_schema_timeout_seconds: float = Field(default=30.0, gt=0)
+    worker_terminate_grace_seconds: float = Field(default=2.0, ge=0)
     worker_memory_limit_mb: int = Field(default=2048, gt=0)
 
     # --- Fetch-escalation / anti-bot pipeline (g5) ---------------------------
@@ -128,6 +135,18 @@ class Settings(BaseSettings):
         if self.plan_process_no_progress_timeout_seconds is not None:
             if not self.plan_process_no_progress_min_seconds <= self.plan_process_no_progress_timeout_seconds <= self.plan_process_no_progress_max_seconds:
                 raise ValueError("plan_process_no_progress_timeout_seconds must be within configured bounds")
+        return self
+
+    @model_validator(mode="after")
+    def _validate_script_url_write_limits(self) -> "Settings":
+        if self.script_url_transaction_max_rows < self.script_url_buffer_max_rows:
+            raise ValueError(
+                "script_url_transaction_max_rows must cover one complete URL batch"
+            )
+        if self.script_url_transaction_max_bytes < self.script_url_buffer_max_bytes:
+            raise ValueError(
+                "script_url_transaction_max_bytes must cover one complete URL batch"
+            )
         return self
 
 

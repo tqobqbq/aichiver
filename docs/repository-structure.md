@@ -59,7 +59,6 @@ WebArchiver 当前目标不是“把所有抓取逻辑收进平台”，而是�
 - `crawl_plans.py` — 主动抓取计划：注册/暂停/到期选取 + PlanRunner 切片执行（BudgetExhausted 自动续跑,连续失败 → degraded 修复信号）
 - `frontier_feedback.py`
 - `frontier_capture_result_evidence.py`
-- `frontier_content_signature.py`
 - `readiness.py`
 - `script_doctor.py`
 - `worker_preflight.py`
@@ -68,7 +67,6 @@ WebArchiver 当前目标不是“把所有抓取逻辑收进平台”，而是�
 - `artifact_storage_inventory.py`
 - `artifact_storage_health.py`
 - `artifact_storage_cleanup.py`
-- `artifact_storage_repair.py`
 - `storage_lifecycle.py`
 - `topic_active_learning.py`
 - `generated_benchmark_payloads.py`
@@ -97,7 +95,7 @@ CLI 边界，只承载 parser、输出脱敏、gate/smoke 与通知 webhook 配�
 - `gate.py` — productization gate、AI provider smoke、secret key 生成
 - `background.py` — background maintenance daemon CLI adapter
 - `output.py` — JSON 输出脱敏和 session close/commit/rollback helpers
-- `notifications.py` — webhook readiness/profile helpers
+- `notifications.py` — 当前无仓内消费者的 webhook readiness/profile 遗留模块；保留在库存中作为待删除 dead debt，不是现行 CLI 能力面
 - `operator_commands.py` — productization gate、storage audit 等 operator 命令实现
 - `workflow_commands.py` — `run-topic` 等三阶段工作流命令实现
 
@@ -109,7 +107,7 @@ CLI 边界，只承载 parser、输出脱敏、gate/smoke 与通知 webhook 配�
 - `models.py` — ORM 聚合入口，确保所有领域模型一次性注册进 `Base.metadata`
 - `model_codes.py` — codebook、crawler script 和 script trial 表
 - `model_captures.py` — artifact、GET/POST capture 和 replay URL key index 表
-- `model_frontier.py` — URL/domain 与 topic review/scorer 表（frontier 状态列直接在 `urls` 上）
+- `model_frontier.py` — `get_urls`/`post_urls`、domain、topic review/scorer、sweep 与 `crawl_plans` 等 frontier 持久化模型
 - `model_site_ai.py` — apex、site-ai package/record、proxy/session/credential 表
 - `enums.py`、`codebooks.py`、`session.py`、`schema_status.py`、`bootstrap.py`
 
@@ -309,7 +307,8 @@ HTTP 参数校验和数据库查询留在 `api/routes_replay.py`；可测试、�
 - `src/webarchiver/cli/gate.py`
 - `src/webarchiver/cli/background.py`
 - `src/webarchiver/cli/output.py`
-- `src/webarchiver/cli/notifications.py`
+
+`src/webarchiver/cli/notifications.py` 文件仍存在但当前无消费者，属于显式记录的 dead debt，不列为规范入口。
 
 ### HTTP 启动与 API 组合
 

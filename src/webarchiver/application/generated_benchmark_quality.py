@@ -40,10 +40,6 @@ def score_quality_expectations(
         elif metric == "min_candidate_content_blocks":
             actual = _actual_candidate_content_block_count(readability)
             passed = readability is not None and _site_structure_metric_passed(str(metric), expected, actual)
-        elif metric == "expected_useful_text_digest":
-            actual = _actual_useful_text_digest(readability)
-            expected_digest = _non_empty_text(expected)
-            passed = expected_digest is not None and actual == expected_digest
         elif metric == "min_browser_trace_steps":
             actual = _browser_trace_step_count(result_payload)
             passed = _site_structure_metric_passed(str(metric), expected, actual)
@@ -231,15 +227,6 @@ def _actual_readability_signal(result_payload: dict[str, object]) -> dict[str, o
     if isinstance(extraction, dict) and isinstance(extraction.get("readability_signal"), dict):
         return extraction["readability_signal"]
     return None
-
-
-def _actual_useful_text_digest(readability: dict[str, object] | None) -> str | None:
-    if readability is None:
-        return None
-    signature = readability.get("useful_text_signature")
-    if not isinstance(signature, dict):
-        return None
-    return _non_empty_text(signature.get("digest"))
 
 
 def _actual_candidate_content_block_count(readability: dict[str, object] | None) -> int | None:

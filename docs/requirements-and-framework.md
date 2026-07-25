@@ -159,7 +159,7 @@ route package trial 写入通过隔离 trial schema 承载；晋升后的脚本�
 
 当前边界：
 
-- `get_urls` 表是唯一 frontier 持久化表：身份三元组（full_domain_id/scheme_code/path）、最新抓取摘要（最近尝试/成功/capture/HTTP/error、连续失败数），加 frontier 列——`score`、`topic_score`、`uncertainty`、`content_signature`、`suppression_reason` 与 seen 时间戳。没有 state 状态机，也没有 claim 租约。
+- `get_urls` 表是唯一 frontier 持久化表：身份三元组（full_domain_id/scheme_code/path）、最新抓取摘要（最近尝试/成功/capture/HTTP/error、连续失败数），加 frontier 列——`score`、`topic_score`、`uncertainty`、`suppression_reason` 与 seen 时间戳。没有 state 状态机、claim 租约或页面内容签名。
 - `post_urls` 是端点注册表（身份含 request_content_type_code），无任何调度语义；POST 由脚本在 capture 会话中 fire-once 显式发起，请求体记录在 `post_captures.request_body_id` 上。
 - `sweep_state` 是单行调度 meta 表（完成水位 cursor、sweep_started_at、round_number），与完成攒批同事务更新。
 - `apex_domains` 表保留域名身份和健康摘要：域名状态、成功/失败计数、crawl count 和人工备注。

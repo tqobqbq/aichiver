@@ -1,23 +1,30 @@
-"""Claude Code CLI agent turn — peer of :mod:`agent_codex`.
+"""Claude Code CLI transport for supervised site-AI turns.
 
-Spawns ``claude -p --output-format json --json-schema <ctrl>`` for one supervised
-turn so the agent's final message is the schema-constrained :class:`ControlEnvelope`.
-Claude has no ``--cd``/``--sandbox`` flag, so the process is rooted at ``cwd`` (its
-write root) and the codex sandbox vocabulary is mapped onto ``--permission-mode``
-(``read-only`` -> ``plan``, ``workspace-write`` -> ``acceptEdits``). Draft confinement
-is enforced backend-agnostically by the supervisor's post-turn symlink/size asserts
-and realpath guards (design §13.7).
+``cwd`` and Claude's permission modes are process/tool configuration, not an OS
+filesystem boundary.  Until an outer Landlock/bubblewrap-style boundary passes a
+write-inside/deny-outside canary, autonomous ``workspace-write`` turns are rejected
+before the CLI starts.  ``read-only``/``plan`` remains available for calls that do
+not attach the mutable autonomous-build MCP surface.
 
 Like :mod:`agent_codex`, the subprocess runs in its own process group (cleaned up
 after each hard permission boundary) and uses the low-privilege agent DB env. Argv
 construction and stdout parsing are unit-tested without spawning a real CLI.
+
+The binary defaults to ``claude`` but honors ``WEBARCHIVER_CLAUDE_BIN`` so an
+operator can point at the ``claude1`` wrapper used by the local ``claudeok``
+alias without shell-alias inheritance. Turn timeouts match the Codex transport:
+``None`` means unbounded; ``WEBARCHIVER_LLM_CLI_TIMEOUT_SECONDS`` is the only
+default override.
 """
 
 from __future__ import annotations
 
 import json
+import math
 import os
-import tempfile
+import subprocess
+import time
+from collections.abc import Mapping
 from pathlib import Path
 from typing import Any
 
@@ -25,16 +32,87 @@ from webarchiver.ai.cli_runtime import (
     build_claude_argv,
     claude_permission_mode,
     parse_claude_result,
+    resolve_claude_binary,
     run_process_tree,
     site_ai_agent_env,
 )
 from webarchiver.site_ai.agent_lease import parse_control_envelope_json
 from webarchiver.site_ai.agent_supervisor import AgentTurnResult
-from webarchiver.site_ai.tool_catalog import SELECT_EVIDENCE_BOOTSTRAP_TOOL_NAME
 
 
 class ClaudeAgentTurnError(RuntimeError):
-    pass
+    def __init__(
+        self,
+        message: str,
+        *,
+        metrics: Mapping[str, object] | None = None,
+        timed_out: bool = False,
+    ) -> None:
+        self.metrics = dict(metrics or {})
+        self.timed_out = bool(timed_out)
+        super().__init__(message)
+
+
+CLAUDE_WORKSPACE_WRITE_PROFILE = "webarchiver-claude-workspace-write-v1"
+
+_CLAUDE_RESULT_SUBTYPES = frozenset(
+    {
+        "success",
+        "error_during_execution",
+        "error_max_budget_usd",
+        "error_max_structured_output_retries",
+        "error_max_turns",
+    }
+)
+_CLAUDE_USAGE_KEYS = (
+    "input_tokens",
+    "cache_creation_input_tokens",
+    "cache_read_input_tokens",
+    "output_tokens",
+)
+_MAX_TELEMETRY_INTEGER = (1 << 63) - 1
+
+
+def claude_workspace_write_status() -> dict[str, object]:
+    """Report the production write capability without implying soft confinement."""
+
+    return {
+        "profile": CLAUDE_WORKSPACE_WRITE_PROFILE,
+        "status": "not_ready",
+        "workspace_write_enabled": False,
+        "os_write_boundary_verified": False,
+        "canary_verified": False,
+        "fail_closed": True,
+        "reason": "verified_os_write_isolation_unavailable",
+    }
+
+
+def _resolve_turn_timeout(value: float | None) -> float | None:
+    """Mirror Codex: explicit value, then env, else unbounded (None)."""
+    source: object = value
+    source_name = "timeout"
+    if source is None:
+        raw = os.environ.get("WEBARCHIVER_LLM_CLI_TIMEOUT_SECONDS", "").strip()
+        if raw:
+            source = raw
+            source_name = "WEBARCHIVER_LLM_CLI_TIMEOUT_SECONDS"
+        else:
+            return None
+    if isinstance(source, bool):
+        raise ClaudeAgentTurnError(
+            f"{source_name} must be a finite number greater than zero"
+        )
+    try:
+        timeout = float(source)
+    except (TypeError, ValueError) as exc:
+        raise ClaudeAgentTurnError(
+            f"{source_name} must be a finite number greater than zero"
+        ) from exc
+    if not math.isfinite(timeout) or timeout <= 0:
+        raise ClaudeAgentTurnError(
+            f"{source_name} must be a finite number greater than zero"
+        )
+    return timeout
 
 
 def claude_agent_turn(
@@ -50,61 +128,210 @@ def claude_agent_turn(
     mcp_env: dict[str, str] | None = None,
     timeout: float | None = None,
 ) -> AgentTurnResult:
-    _ = phase  # informational; permission mode + cwd already encode the phase
-    effective_model = (model if model is not None else os.environ.get("WEBARCHIVER_CLAUDE_MODEL", "")).strip() or None
-    effective_timeout = float(timeout or os.environ.get("WEBARCHIVER_LLM_CLI_TIMEOUT_SECONDS") or 120.0)
-    permission_mode = claude_permission_mode(sandbox)
-    with tempfile.TemporaryDirectory(prefix="wa-siteai-claude-") as tmp:
-        schema_path = Path(tmp) / "control_schema.json"
-        schema_path.write_text(json.dumps(output_schema, ensure_ascii=False), encoding="utf-8")
-        mcp_config_path: str | None = None
-        allowed_tools: list[str] | None = None
-        if mcp_env:
-            import sys
-
-            mcp_path = Path(tmp) / "mcp.json"
-            mcp_path.write_text(
-                json.dumps({"mcpServers": {"webarchiver": {
-                    "command": sys.executable, "args": ["-m", "webarchiver.site_ai.mcp_server"], "env": mcp_env,
-                }}}),
-                encoding="utf-8",
-            )
-            mcp_config_path = str(mcp_path)
-            allowed_tools = [
-                f"mcp__webarchiver__{tool}"
-                for tool in (
-                    SELECT_EVIDENCE_BOOTSTRAP_TOOL_NAME,
-                    "list_tools",
-                    "describe_tool",
-                    "call_tool",
-                )
-            ]
-        argv = build_claude_argv(
-            schema_path=str(schema_path),
-            permission_mode=permission_mode,
-            add_dirs=add_dirs,
-            model=effective_model,
-            resume_session=resume_session,
-            mcp_config_path=mcp_config_path,
-            allowed_tools=allowed_tools,
+    if phase != "build":
+        raise ClaudeAgentTurnError("site-ai Claude phase must be exactly 'build'")
+    _reject_phase_field(output_schema)
+    if sandbox == "workspace-write":
+        status = claude_workspace_write_status()
+        raise ClaudeAgentTurnError(
+            "site-ai Claude workspace-write is disabled because no verified "
+            "OS-level cwd write boundary is implemented",
+            metrics={
+                "provider": "claude",
+                "model_invoked": False,
+                **status,
+            },
         )
-        proc = run_process_tree(argv, input=prompt, timeout=effective_timeout, env=site_ai_agent_env(), cwd=str(cwd))
-        result_json, session_id = parse_claude_result(proc.stdout)
-        if result_json is None and resume_session:
-            fresh_argv = build_claude_argv(
-                schema_path=str(schema_path),
-                permission_mode=permission_mode,
-                add_dirs=add_dirs,
-                model=effective_model,
-                resume_session=None,
-                mcp_config_path=mcp_config_path,
-                allowed_tools=allowed_tools,
-            )
-            proc = run_process_tree(fresh_argv, input=prompt, timeout=effective_timeout, env=site_ai_agent_env(), cwd=str(cwd))
-            result_json, session_id = parse_claude_result(proc.stdout)
+    if sandbox != "read-only":
+        raise ClaudeAgentTurnError(
+            "site-ai Claude sandbox must be exactly 'read-only' or 'workspace-write'",
+            metrics={"provider": "claude", "model_invoked": False},
+        )
+    if mcp_env:
+        raise ClaudeAgentTurnError(
+            "read-only Claude turns cannot attach the mutable autonomous-build MCP surface",
+            metrics={"provider": "claude", "model_invoked": False},
+        )
+    effective_model = (
+        model
+        if model is not None
+        else os.environ.get("WEBARCHIVER_CLAUDE_MODEL", "")
+    ).strip() or None
+    effective_effort = os.environ.get("WEBARCHIVER_CLAUDE_EFFORT", "").strip() or None
+    effective_timeout = _resolve_turn_timeout(timeout)
+    effective_binary = resolve_claude_binary()
+    permission_mode = claude_permission_mode(sandbox)
+    schema_json = json.dumps(output_schema, ensure_ascii=False, separators=(",", ":"))
+    run_env = site_ai_agent_env()
+    started = time.monotonic()
+    argv = build_claude_argv(
+        json_schema=schema_json,
+        permission_mode=permission_mode,
+        add_dirs=add_dirs,
+        model=effective_model,
+        effort=effective_effort,
+        resume_session=resume_session,
+        binary=effective_binary,
+    )
+    try:
+        proc = run_process_tree(
+            argv,
+            input=prompt,
+            timeout=effective_timeout,
+            env=run_env,
+            cwd=str(cwd),
+        )
+    except subprocess.TimeoutExpired as exc:
+        metrics = _claude_turn_metrics(
+            stdout=exc.output,
+            started=started,
+            prompt=prompt,
+            model_invoked=False,
+            timed_out=True,
+            timeout_seconds=effective_timeout,
+        )
+        raise ClaudeAgentTurnError(
+            "claude agent turn timed out",
+            metrics=metrics,
+            timed_out=True,
+        ) from exc
+    except OSError as exc:
+        raise ClaudeAgentTurnError(
+            f"claude agent process could not start ({type(exc).__name__})",
+            metrics=_claude_turn_metrics(
+                started=started,
+                prompt=prompt,
+                model_invoked=False,
+            ),
+        ) from exc
+    result_json, session_id = parse_claude_result(proc.stdout)
+    metrics = _claude_turn_metrics(
+        stdout=proc.stdout,
+        started=started,
+        prompt=prompt,
+        model_invoked=proc.returncode == 0 and result_json is not None,
+        returncode=proc.returncode,
+    )
+    if proc.returncode != 0:
+        raise ClaudeAgentTurnError(
+            f"claude agent turn failed (rc={proc.returncode})",
+            metrics=metrics,
+        )
+    if resume_session and session_id and session_id != resume_session:
+        metrics["session_identity_mismatch"] = True
+        raise ClaudeAgentTurnError(
+            "claude agent continuation changed session identity",
+            metrics=metrics,
+        )
     if result_json is None:
         raise ClaudeAgentTurnError(
-            f"claude agent turn produced no control envelope (rc={proc.returncode}): {proc.stderr.strip()[:500]}"
+            "claude agent turn produced no control envelope",
+            metrics=metrics,
         )
-    envelope = parse_control_envelope_json(result_json)
-    return AgentTurnResult(envelope=envelope, session_id=session_id or resume_session)
+    try:
+        envelope = parse_control_envelope_json(result_json)
+    except Exception as exc:
+        raise ClaudeAgentTurnError(
+            "claude agent turn produced an invalid control envelope",
+            metrics=metrics,
+        ) from exc
+    return AgentTurnResult(
+        envelope=envelope,
+        session_id=session_id or resume_session,
+        metrics=metrics,
+    )
+
+
+def _claude_turn_metrics(
+    *,
+    started: float,
+    prompt: str,
+    model_invoked: bool,
+    stdout: object = "",
+    returncode: int | None = None,
+    timed_out: bool = False,
+    timeout_seconds: float | None = None,
+) -> dict[str, object]:
+    metrics: dict[str, object] = {
+        "provider": "claude",
+        "model_invoked": model_invoked,
+        "prompt_chars": len(prompt),
+        "elapsed_seconds": max(0.0, time.monotonic() - started),
+        "timed_out": timed_out,
+    }
+    if returncode is not None:
+        metrics["returncode"] = int(returncode)
+    if timeout_seconds is not None:
+        metrics["timeout_seconds"] = timeout_seconds
+    envelope = _claude_result_envelope(stdout)
+    if envelope is None:
+        return metrics
+    subtype = envelope.get("subtype")
+    if isinstance(subtype, str):
+        metrics["subtype"] = (
+            subtype if subtype in _CLAUDE_RESULT_SUBTYPES else "unknown"
+        )
+    if isinstance(envelope.get("is_error"), bool):
+        metrics["is_error"] = envelope["is_error"]
+    for name in ("duration_ms", "duration_api_ms", "num_turns"):
+        value = _non_negative_telemetry_int(envelope.get(name))
+        if value is not None:
+            metrics[name] = value
+    raw_usage = envelope.get("usage")
+    if isinstance(raw_usage, Mapping):
+        usage = {
+            name: value
+            for name in _CLAUDE_USAGE_KEYS
+            if (value := _non_negative_telemetry_int(raw_usage.get(name)))
+            is not None
+        }
+        if usage:
+            metrics["usage"] = usage
+            if any(usage.values()):
+                metrics["model_invoked"] = True
+    if int(metrics.get("num_turns") or 0) > 0:
+        metrics["model_invoked"] = True
+    return metrics
+
+
+def _claude_result_envelope(stdout: object) -> Mapping[str, object] | None:
+    if isinstance(stdout, bytes):
+        text = stdout.decode("utf-8", errors="replace")
+    elif isinstance(stdout, str):
+        text = stdout
+    else:
+        return None
+    stripped = text.strip()
+    for candidate in (stripped, *reversed(stripped.splitlines())):
+        if not candidate.lstrip().startswith("{"):
+            continue
+        try:
+            parsed = json.loads(candidate)
+        except json.JSONDecodeError:
+            continue
+        if isinstance(parsed, dict) and (
+            parsed.get("type") == "result" or "result" in parsed
+        ):
+            return parsed
+    return None
+
+
+def _non_negative_telemetry_int(value: object) -> int | None:
+    if (
+        isinstance(value, int)
+        and not isinstance(value, bool)
+        and 0 <= value <= _MAX_TELEMETRY_INTEGER
+    ):
+        return value
+    return None
+
+
+def _reject_phase_field(output_schema: dict[str, Any]) -> None:
+    properties = output_schema.get("properties")
+    required = output_schema.get("required")
+    phase_property = isinstance(properties, dict) and "phase" in properties
+    phase_required = isinstance(required, list) and "phase" in required
+    if phase_property or phase_required:
+        raise ClaudeAgentTurnError(
+            "site-ai Claude output schema must not expose a phase field"
+        )

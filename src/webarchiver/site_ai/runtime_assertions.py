@@ -11,6 +11,7 @@ from webarchiver.site_ai.contracts import (
     RenderResult,
     TemplateContract,
 )
+from webarchiver.site_ai.artifact_refs import iter_artifact_refs
 
 
 class SiteAiAssertionError(AssertionError):
@@ -34,6 +35,7 @@ class UnknownRoute(SiteAiAssertionError):
 _PLATFORM_RECORD_FIELDS = frozenset(
     {
         "source_url",
+        "source_capture_id",
         "crawl_time",
         "form",
         "artifact_refs",
@@ -117,14 +119,13 @@ def assert_record_view(record: dict[str, Any], contract: TemplateContract) -> No
             failure_kind="record_assert_fail",
             evidence={"min_chars": asserts.title_min_chars, "actual_chars": len(title.strip())},
         )
-    if asserts.artifact_refs_must_exist:
-        refs = payload.get("artifact_refs")
-        if refs is not None and not isinstance(refs, (list, tuple, dict)):
-            raise SiteAiAssertionError(
-                "record_view artifact_refs must be a list or object",
-                failure_kind="record_assert_fail",
-                evidence={"record_type": schema.record_type},
-            )
+    refs = payload.get("artifact_refs")
+    if refs is not None and not isinstance(refs, (list, tuple, dict)):
+        raise SiteAiAssertionError(
+            "record_view artifact_refs must be a list or object",
+            failure_kind="record_assert_fail",
+            evidence={"record_type": schema.record_type},
+        )
 
 
 def project_record_view(
@@ -167,15 +168,13 @@ def assert_artifact_refs(
     *,
     artifact_exists: Callable[[object], bool],
 ) -> None:
-    if not contract.runtime_asserts.artifact_refs_must_exist:
-        return
     _schema, payload = _resolve_record(record, contract)
     refs = payload.get("artifact_refs")
     if refs is None:
         return
     missing = [
         ref
-        for ref in _iter_artifact_refs(refs)
+        for ref in iter_artifact_refs(refs)
         if not artifact_exists(ref)
     ]
     if missing:
@@ -184,30 +183,6 @@ def assert_artifact_refs(
             failure_kind="record_assert_fail",
             evidence={"missing_artifact_ref_count": len(missing)},
         )
-
-
-def _iter_artifact_refs(value: object):
-    if isinstance(value, dict):
-        reference_keys = {
-            "artifact_id",
-            "response_artifact_id",
-            "artifact_path",
-            "storage_path",
-        }
-        if reference_keys & {str(key) for key in value}:
-            yield value
-            return
-        for key, item in value.items():
-            if str(key) in reference_keys:
-                continue
-            yield from _iter_artifact_refs(item)
-    elif isinstance(value, (list, tuple)):
-        for item in value:
-            yield from _iter_artifact_refs(item)
-    elif isinstance(value, int) and not isinstance(value, bool) and value > 0:
-        yield value
-    elif isinstance(value, str) and value.startswith("artifact-pack://"):
-        yield value
 
 
 def assert_render_result(result: object, contract: TemplateContract | None = None) -> RenderResult:

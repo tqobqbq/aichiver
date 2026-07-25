@@ -7,6 +7,7 @@ from sqlalchemy import engine_from_config, pool
 
 from webarchiver.db.alembic_version import ensure_alembic_version_table_width
 from webarchiver.db.models import Base
+from webarchiver.db.session import ensure_sqlite_physical_transaction
 from webarchiver.settings import get_settings
 
 config = context.config
@@ -14,7 +15,7 @@ settings = get_settings()
 config.set_main_option("sqlalchemy.url", settings.database_url)
 
 if config.config_file_name is not None:
-    fileConfig(config.config_file_name)
+    fileConfig(config.config_file_name, disable_existing_loggers=False)
 
 target_metadata = Base.metadata
 
@@ -45,6 +46,7 @@ def run_migrations_online() -> None:
         context.configure(connection=connection, target_metadata=target_metadata)
 
         with context.begin_transaction():
+            ensure_sqlite_physical_transaction(connection)
             context.run_migrations()
 
 

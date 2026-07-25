@@ -64,7 +64,7 @@ def test_readability_signal_marks_article_like_html_as_probably_readable() -> No
 
     signal = readable_text.readability_signal(html)
 
-    assert signal["version"] == "2026-07-20.1"
+    assert signal["version"] == "2026-07-26.1"
     assert signal["is_probably_readable"] is True
     assert signal["text_length"] >= 180
     assert signal["paragraph_count"] == 2
@@ -72,28 +72,8 @@ def test_readability_signal_marks_article_like_html_as_probably_readable() -> No
     assert signal["score"] >= 100
     assert signal["template_noise_text_length"] == 0
     assert signal["template_noise_ratio"] == 0.0
-    assert signal["useful_text_signature"] == {
-        "profile": "dragnet-inspired-readable-content-signature-v1",
-        "algorithm": "sha256",
-        "source": "readable_text_preview",
-        "text_length": 262,
-        "digest": "71ec92b15b2d9da062c1e513a61a09557acca6917478345ac33d44f2bcb6d400",
-    }
-    assert signal["near_duplicate_signature"] == {
-        "profile": "simhash-inspired-readable-near-duplicate-signature-v1",
-        "algorithm": "simhash64-token-frequency",
-        "source": "readable_text_preview",
-        "hash_bits": 64,
-        "token_count": 44,
-        "unique_token_count": 41,
-        "fingerprint_hex": "803993989dde8dfb",
-        "hamming_distance_from": None,
-        "limitations": [
-            "near_duplicate_evidence_only",
-            "not_exact_content_hash",
-            "not_deduplication_decision",
-        ],
-    }
+    assert "useful_text_signature" not in signal
+    assert "near_duplicate_signature" not in signal
     assert signal["derived_metadata"] == {"leading_heading": "Useful title"}
 
 
@@ -196,8 +176,7 @@ def test_readability_signal_preserves_surrogate_escaped_input_for_diagnostics() 
     signal = readable_text.readability_signal(html)
 
     assert signal["encoding_repair"] == "surrogateescape-preserved"
-    assert signal["useful_text_signature"]["digest"]
-    assert signal["near_duplicate_signature"]["fingerprint_hex"]
+    assert signal["text_length"] > 0
 
 
 def test_readability_signal_records_template_noise_ratio_for_mixed_html() -> None:
@@ -246,97 +225,21 @@ def test_readability_signal_records_boilerpipe_inspired_text_block_density_witho
         "max_block_text_length": 88,
         "average_block_text_length": 48.5,
         "average_block_word_count": 7.5,
-        "candidate_block_digest_prefixes": [
-            "bc534b076f23caae",
-            "3b9ecf58c235664f",
-        ],
         "limitations": [
             "block_density_evidence_only",
             "not_trained_boilerplate_classifier",
             "raw_block_text_not_returned",
         ],
     }
+    assert "digest" not in repr(signal["text_block_density_profile"])
     assert "first useful paragraph" not in str(signal["text_block_density_profile"])
-
-
-def test_readability_signal_includes_stable_useful_text_signature_ignoring_template_noise() -> None:
-    first = (
-        "<html><body><nav>Home Products Login</nav><main><article>"
-        "<h1>Launch report</h1>"
-        "<p>The same useful article body should hash from readable text, not from page chrome.</p>"
-        "</article></main><footer>Terms Privacy</footer></body></html>"
-    )
-    second = (
-        "<html><body><header>Different masthead and tracking labels</header><main><article>"
-        "<h1>Launch report</h1>"
-        "<p>The same useful article body should hash from readable text, not from page chrome.</p>"
-        "</article></main><aside class='related-links'>Related stories</aside></body></html>"
-    )
-    changed = (
-        "<html><body><main><article>"
-        "<h1>Launch report</h1>"
-        "<p>A changed useful article body should produce a different readable-text hash.</p>"
-        "</article></main></body></html>"
-    )
-
-    first_signal = readable_text.readability_signal(first)
-    second_signal = readable_text.readability_signal(second)
-    changed_signal = readable_text.readability_signal(changed)
-
-    assert first_signal["useful_text_signature"] == {
-        "profile": "dragnet-inspired-readable-content-signature-v1",
-        "algorithm": "sha256",
-        "source": "readable_text_preview",
-        "text_length": 96,
-        "digest": "fc2e31e8dda9c64f53caaa27a4434b712ba75396da5eb00ac77194a917fedbca",
-    }
-    assert second_signal["useful_text_signature"] == first_signal["useful_text_signature"]
-    assert changed_signal["useful_text_signature"]["digest"] != first_signal["useful_text_signature"]["digest"]
-
-
-def test_readability_signal_includes_compact_near_duplicate_signature() -> None:
-    first = (
-        "<html><body><main><article>"
-        "<h1>Launch report</h1>"
-        "<p>The solar battery field report measured charge time, inverter efficiency, and overnight storage "
-        "losses across repeated tests in cloudy weather.</p>"
-        "</article></main></body></html>"
-    )
-    near_duplicate = (
-        "<html><body><header>Updated masthead</header><main><article>"
-        "<h1>Launch report updated</h1>"
-        "<p>The solar battery field report measured charge time, inverter efficiency, and overnight storage "
-        "losses across repeated tests during cloudy weather.</p>"
-        "</article></main></body></html>"
-    )
-
-    first_signature = readable_text.readability_signal(first)["near_duplicate_signature"]
-    near_signature = readable_text.readability_signal(near_duplicate)["near_duplicate_signature"]
-
-    assert first_signature["profile"] == "simhash-inspired-readable-near-duplicate-signature-v1"
-    assert first_signature["algorithm"] == "simhash64-token-frequency"
-    assert first_signature["source"] == "readable_text_preview"
-    assert first_signature["token_count"] >= 15
-    assert isinstance(first_signature["fingerprint_hex"], str)
-    assert len(first_signature["fingerprint_hex"]) == 16
-    assert first_signature["hash_bits"] == 64
-    assert first_signature["limitations"] == [
-        "near_duplicate_evidence_only",
-        "not_exact_content_hash",
-        "not_deduplication_decision",
-    ]
-    assert near_signature["fingerprint_hex"] != first_signature["fingerprint_hex"]
-    assert near_signature["hamming_distance_from"] is None
-    assert (
-        int(first_signature["fingerprint_hex"], 16) ^ int(near_signature["fingerprint_hex"], 16)
-    ).bit_count() <= 8
 
 
 def test_readable_text_extraction_descriptor_is_versioned() -> None:
     assert READABLE_TEXT_EXTRACTION_DESCRIPTOR["extractor"] == "webarchiver-readable-html-text-fallback"
-    assert READABLE_TEXT_EXTRACTION_DESCRIPTOR["version"] == "2026-07-20.1"
+    assert READABLE_TEXT_EXTRACTION_DESCRIPTOR["version"] == "2026-07-26.1"
     assert READABLE_TEXT_EXTRACTION_DESCRIPTOR["template_noise_policy"] == (
-        "skip_script_style_noscript_template_head_title_record_basic_meta_language_hash_and_simhash_readable_text"
+        "skip_non_content_tags_and_template_regions"
     )
     assert READABLE_TEXT_EXTRACTION_DESCRIPTOR["retention_policy"] == "diagnostic_response_only"
     assert READABLE_TEXT_EXTRACTION_DESCRIPTOR["content_indexing"] == "disabled"

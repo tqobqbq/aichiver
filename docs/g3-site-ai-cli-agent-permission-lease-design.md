@@ -52,21 +52,16 @@ agent 可以产候选文件、候选 spec、测试数据、change plan 和解释
 ### 4.1 默认 CLI agent(codex 或 Claude Code),本机配置可覆盖
 
 **CLI agent backend 是唯一后端**(mainline-3 重构后 HTTP Responses provider 与通用 generated-scripts 写入路由已删除;`WEBARCHIVER_LLM_BACKEND` 不再被读取)。
-`WEBARCHIVER_LLM_CLI_PROVIDER=codex|claude` 选择 transport,**两者都已实现为对等后端**(`site_ai/agent_codex.py` 与 `site_ai/agent_claude.py`),走同一 supervisor/lease/控制信封流程。
+`WEBARCHIVER_LLM_CLI_PROVIDER=codex|claude` 选择 transport，两者共用 supervisor/lease/控制信封协议，但当前能力不对等：Codex 可执行经验证的 autonomous workspace-write，Claude 只保留非可变的 read-only transport，选中 Claude 的生产 build preflight 会明确 not-ready。
 默认用本机 `~/.codex/config.toml`(model / provider / token 全由它决定)。需要覆盖时显式传 flag/env:
 `-m/--model`、`-p/--profile`、`-c key=value`(见 §14)。
 
 已验证可用 flag:codex-cli 0.137.0 —— `codex exec [PROMPT|-]`、`--cd <dir>`、`--sandbox read-only|workspace-write`、`--add-dir <dir>`、`--output-schema <FILE>`、`-o/--output-last-message <FILE>`、`--json`、`-c/-m/-p`、`resume <id>`;
-Claude Code 2.1.162 —— `claude -p`、`--output-format json`、`--json-schema <FILE>`、`--add-dir <dir>`、`--model`、`-n/--name`、`--permission-mode`、`--resume <id>`/`--session-id`。codex 用 OS `--sandbox` 锁写;claude 无该 flag,改用 cwd + `--permission-mode`(read-only→`plan`,write→`acceptEdits`)+ `--add-dir`,**draft 写边界由程序侧 per-turn symlink/字节断言 + realpath 兜底**(§13.7)。
+Claude Code 2.1.162 —— `claude -p`、`--output-format json`、`--json-schema <JSON>`、`--add-dir <dir>`、`--model`、`-n/--name`、`--permission-mode`、`--resume <id>`/`--session-id`。Claude 没有可验证的 OS 写沙盒；`cwd`、`acceptEdits`、realpath 检查和事后 symlink/字节断言都不是物理边界，也不能撤销越界写。因此当前只保留 `read-only`→`plan` 的无可变 build MCP 调用；生产 `workspace-write` 在 Landlock/bubblewrap 等外层边界通过“目录内可写/目录外拒绝” canary 前 fail-closed（§13.7）。
 
 ### 4.2 保留 session,重启用 resume
 
-保留 CLI 会话:codex 用 `codex exec resume <session_id>`,claude 用 `claude --resume <session_id>`。
-权限变更仍需重启进程(沙箱/cwd 启动时锁定),但用 resume **保留 agent 的探索上下文**,不必每次从零开始。
-程序持久化 session id(§11),并在 resume(write 回合)的 prompt 里**已实际附上**一条紧凑的 handoff:绝对 draft 路径(= 唯一可写范围)+ 当前 lease(folder_key/apex/state)+ 只读 evidence 路径。**切换(§9.4)时重置 session 走 fresh 重启**。不使用 `--ephemeral`。
-
-实现把 `--cd`/`--sandbox` 放在 `resume` 前作为 top-level exec 选项;如果 resume 回合没有产出控制信封,
-程序用同一 `cwd`/sandbox fresh 重试一次,等价于"提权重启 fresh + handoff"。
+保留 CLI 会话：Codex 用 `codex exec resume <session_id>`；Claude read-only transport 可解析 `--resume <session_id>`，但不具备生产 autonomous write 能力。当前单一 build 主线仅在已持久化的同一 session 内继续；resume 失败直接 fail-closed，不新建 fresh session 伪装继续。
 
 ### 4.3 结构化输出 = 唯一**控制**信道;MCP = 证据/工具信道
 
@@ -147,7 +142,7 @@ REVOKE CREATE ON SCHEMA public FROM site_ai_agent;                              
 1. **声明而非裸 SQL**:脚本调用 `script_runtime/custom_tables.py::ensure_custom_table(name, {col: 逻辑类型})` /
    `write_custom_rows(...)`。逻辑类型只能取白名单(`text/int/float/bool/json/timestamp` → 固定 PG 类型),
    平台生成固定形状 `CREATE TABLE IF NOT EXISTS "<名>"(id BIGSERIAL PRIMARY KEY, ...)`。
-   **脚本无法写裸 SQL,也无法注入任意类型文本。** 相关声明在 GeneratedSpecV1 里的位置:`custom_tables`(仅描述性名字列表)在 `change_plan.data_policy` 下,`migration_policy` / `rollback_plan` 在 `change_plan` 下;真正喂受限 DDL 标识符校验的是平台在 `compile_generated_spec_to_script_plan` 派生出的 `script_tables`(经 `generated_policy.py` 安全标识符校验),**非 LLM 在 spec 里直接声明**。
+   **脚本无法写裸 SQL,也无法注入任意类型文本。** CLI agent 直接编写受治理的 Python 脚本；模块级 `script_tables` 只是审查清单，真正执行 DDL 时仍必须调用平台的 `ensure_custom_table`，由 `custom_tables.py` 校验安全标识符和逻辑类型白名单。不存在 GeneratedSpec 编译层或 HTTP 生成后端。
 2. **两道执行授权**(`custom_tables.py::_authorize_ddl`):
    - trial sandbox 内(`current_trial_schema() ≠ None`):无条件允许 —— `db/session.py` 引擎监听器把 `search_path`
      锁在 trial schema(`after_begin` 每次事务开始从 ContextVar 重 pin,**跨 trial 内 commit 不回退**),并对显式写 `public.*` 直接抛错。
@@ -213,7 +208,7 @@ REVOKE CREATE ON SCHEMA public FROM site_ai_agent;                              
 3. 记 active lease,重启 agent:`--cd <draft> --sandbox workspace-write`,handoff 带决定 + 可写范围 + lease 摘要。
 
 ### 9.3 agent 自由修改(active lease 内)
-编辑 draft 文件、跑测试、读只读证据、建临时表实验、产 GeneratedSpec、起草 change_plan —— 程序不逐条代理,外层硬边界兜底。
+编辑 draft 中的 crawler/router/plans/codec 文件、跑测试、读只读证据、建临时表实验、起草 change plan —— 程序不逐条代理,外层硬边界兜底。
 
 ### 9.4 中途切换
 agent 输出 `request_switch`。程序:标记旧 lease revoked(记 `revoked_at`)→ 释放旧 folder 锁 → **discard 旧 draft(避免泄漏)** → **重置 session_id** → 建/激活新 lease → fresh 重启(带新 handoff)。**不在同进程内动态改沙箱。** 旧 agent 子进程无需单独 kill —— 每个回合都是一次性子进程,由 `run_process_tree` 在回合末按进程组清理(§13.4)。
@@ -250,7 +245,7 @@ active → revoked        # 切换/撤回
 ```
 
 - **session 保留**:程序把 codex/claude 返回的 session id 存进 `sessions/<provider>.json`,重启用 resume(§4.2);`~/.codex/sessions` 正常落盘(不 `--ephemeral`)。run 目录仍是程序侧真源(lease/draft/审计)。
-- HTTP backend(`=http`)的候选包改写到 repo 内非生产 staging(`<scripts>/.site_ai_staging/<run_id>/`,§12);CLI agent backend 用上面的 repo-外 draft。两者生产目录都只在人审 approve 时由程序 promote。
+- 生成只有 CLI agent 路径，候选文件写入上面的 repo-外 draft；生产 package 目录只在人审 approve 时由程序 promote，不保留 HTTP 生成后端或 repo 内双 staging 语义。
 - **命名**:`wa-siteai-<apex-slug>-<stage>-<yyyymmddThhmmssZ>-<run8>`,作为 **run 目录名 + prompt 首行 label**
   (codex 无 `--name`,会话主键用它返回的 session id;claude 可 `--name` / `--session-id`)。例:`wa-siteai-example-com-select-20260606T120000Z-a1b2c3d4`。
 
@@ -277,20 +272,19 @@ LLM 改完后是一条**线性**流程:
 
 ## 13. 安全约束
 
-1. CLI agent 及其子进程共用同一沙箱;draft 是唯一 rw 路径,`realpath` 防 symlink 逃逸。
+1. Codex agent 及其子进程必须通过物理 canary 验证 draft 是唯一 rw 路径；`realpath`/symlink 检查只是附加不变式。Claude workspace-write 因无此边界而 fail-closed。
 2. agent DB 角色只读 + 临时表(§6);生产表写不动。
 3. 生产 DDL 由程序在 trial → `reviewed_at` 门后执行(§7),agent 从不直接执行。
 4. 切换租约必须杀旧 agent 进程及子进程。
 5. 不给 agent docker socket / 宿主 `/` / SSH key / 云凭据写权限 / sudo。
 6. 最终 promote 前必须:diff + schema validate + trial + render/assert。
-7. 外层 OS 沙箱(容器/bubblewrap)**v1 不启用**(信任本机):codex 自带沙箱已限"写";外层仅用于额外限"读"(host secrets),
-   而本机本就以 danger-full-access 跑 codex,读限制不在 v1 威胁模型内。需要时作为后续加固项。
+7. 通用外层 OS 沙箱（容器/bubblewrap）尚未实现；不得因此将 Claude `acceptEdits` 当作写边界。未支持的 outer-sandbox provider 配置会 fail-closed。
 
 ## 14. 配置项
 
 ```text
 # WEBARCHIVER_LLM_BACKEND 已删除:CLI agent 是唯一后端,该变量不再被读取
-WEBARCHIVER_LLM_CLI_PROVIDER=codex     # codex | claude —— 两者都已实现为对等 CLI agent
+WEBARCHIVER_LLM_CLI_PROVIDER=codex     # codex | claude；Claude autonomous workspace-write 当前 fail-closed
 WEBARCHIVER_CLAUDE_MODEL=              # 可选:claude transport 的 --model
 WEBARCHIVER_LLM_CLI_TIMEOUT_SECONDS=120
 WEBARCHIVER_LLM_CLI_SANDBOX_PROVIDER=none     # v1 仅支持 none(信任,§13.7);container/bubblewrap 设了会 fail-closed 报错;未知值也报错
@@ -318,17 +312,18 @@ DB 角色装配(§6):一次性运维命令 `python3 -m webarchiver.main provisio
 | 信封畸形 / 缺字段 | 解析失败 → 当作无决定,**不授权** |
 | 本地 provider 未强制 schema | 程序自行 parse+validate → 不合法即拒 |
 | agent 幻觉请求越权 folder | 语义校验拒绝 |
-| agent 试图写 draft 外 / 现有表 | 沙箱 / DB 角色直接拦截(与输出无关) |
+| Codex agent 试图写 draft 外 / 现有表 | 经 canary 验证的沙箱 / DB 角色直接拦截（与输出无关） |
+| Claude agent 请求 autonomous workspace-write | 启动模型前 fail-closed；preflight not-ready |
 | 进程残留 | supervisor 杀净 |
 
 ## 16. 实现阶段
 
 顺序:**先**融合两套系统、重构生命周期,**再**上 CLI agent。大幅重构,不为兼容留垃圾。
 
-**实现状态(2026-06-07,gap-closure 后)**:P1–P8 已实现,并补齐了一次对抗式审计找到的缺口。CLI agent backend **现为唯一后端**(HTTP provider 已随 mainline-3 重构删除),codex 与 Claude Code **两个 CLI transport 对等**(`WEBARCHIVER_LLM_CLI_PROVIDER`)。候选包**先写 repo-外 draft**,生产 `scripts/site_packages/<apex_id>/` 只在人审 approve 时由程序 promote —— 因此"生产从未在审批前被写,reject 是真 no-op"。CLI 子进程强制低权限 DB DSN(未配置 fail-closed);进程按进程组清理。folder 锁在 **finish 即释放**(等待人审由 DB pending-package 守卫),switch 会 discard 旧 draft + 重置 session;lease 带 `created_at/revoked_at`,审计事件带 `ts`,run 目录写 `output/decision.json`+`final.json` 与 `audit/supervisor_events.jsonl`。
+**实现状态修正（2026-07-25）**：Codex 与 Claude 共用 transport 协议，但不具备对等写能力。Codex 是当前可用的 autonomous build provider；Claude 只保留 read-only transport，workspace-write 和生产 build preflight 均 fail-closed。下文 P1–P8 是历史实施记录，与当前单一 autonomous build 主线冲突的 select/write/switch 叙述不再代表现行生产 surface。
 
 gap-closure 增量(均带测试):
-- **后端 = CLI agent,Claude Code 对等 transport**:`site_ai/agent_claude.py`(`claude -p --output-format json --json-schema` + 程序侧 ControlEnvelope 校验 + fresh-retry);(实现更新)`ai/provider_factory` 与 `ai/cli_provider` 已删除,production_review 改为注入 `review_runner`(`production_review.py`)。
+- **Claude transport 当前边界**：`site_ai/agent_claude.py` 仅允许无可变 build MCP 的 read-only/plan 调用；workspace-write 在进程启动前拒绝，resume 失败不 fresh-retry。
 - **生产不变式**:两种后端统一到非生产 staging root;`promote_site_package_files` 是唯一写生产的路径,并在 promote 后补齐生产全局资产。
 - **租约/审计**:finish 释放锁、switch discard 旧 draft + 重置 session、`created_at/revoked_at`、带 `ts` 的 `leases.jsonl` + `supervisor_events.jsonl`、`output/decision.json`+`final.json`。
 - **校验恢复**:folder 校验接入跨 run 锁集合 + `MAX_DRAFTS` 配额;被拒 → 带原因 `MAX_REPICKS` 次重选;handoff prompt + 绝对 evidence 路径 + `--add-dir` 让 evidence 对 agent 可达。
@@ -384,7 +379,7 @@ gap-closure 增量(均带测试):
 采用:
 
 ```text
-CLI agent(默认 codex,本机配置;codex/claude 均保留 session,重启用 resume)
+CLI agent（默认 Codex；Claude 仅 read-only，autonomous workspace-write fail-closed）
 + codex 自带沙箱(写边界,repo 外 draft)
 + site_ai_agent 只读角色 + 临时表(agent 设计期 DB 能力)
 + 复用已有自定义表 DDL 流水线(ensure_custom_table + trial schema + reviewed_at 门)

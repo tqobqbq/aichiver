@@ -1,15 +1,31 @@
 from __future__ import annotations
 
-from webarchiver.capture.playwright_capture import capture_with_playwright
-from scripts.system.script_base import ScriptBase
+from scripts.system.script_base import ScriptBase, ScriptRequestSpec
+from webarchiver.capture.base import CaptureResult
+from webarchiver.script_runtime.request_transport import execute_browser_get
 
 
 class PlaywrightBaselineScript(ScriptBase):
     script_tables = ["playwright_baseline_records"]
     codec_records = False
 
-    def capture_transport(self, url: str):
-        return capture_with_playwright(url)
+    def request_spec(self, url: str, **kwargs: object) -> ScriptRequestSpec:
+        request_spec = super().request_spec(url, **kwargs)
+        self._validate_request(request_spec)
+        return request_spec
+
+    def request_transport(self, request_spec: ScriptRequestSpec) -> CaptureResult:
+        self._validate_request(request_spec)
+        return execute_browser_get(request_spec.url)
+
+    @staticmethod
+    def _validate_request(request_spec: ScriptRequestSpec) -> None:
+        if request_spec.method != "get":
+            raise ValueError("Playwright baseline transport supports GET only")
+        if request_spec.extra:
+            raise ValueError(
+                "Playwright baseline transport does not support request options"
+            )
 
 
 _SCRIPT = PlaywrightBaselineScript()

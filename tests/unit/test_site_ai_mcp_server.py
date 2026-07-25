@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+from types import SimpleNamespace
 
 import pytest
 from sqlalchemy import create_engine
@@ -25,19 +26,13 @@ from webarchiver.db.session import Base
 from webarchiver.site_ai.mcp_meta import (
     BUILD_EVIDENCE_BOOTSTRAP_TOOL_DEFINITION,
     META_TOOL_DEFINITIONS,
-    SELECT_EVIDENCE_BOOTSTRAP_TOOL_DEFINITION,
-    WRITE_EVIDENCE_BOOTSTRAP_TOOL_DEFINITION,
     SiteAiMetaTools,
     dispatch_meta_tool,
 )
 from webarchiver.site_ai.mcp_server import build_context_from_env, handle_request, serve
 from webarchiver.site_ai.tool_catalog import (
-    AUTHOR_DIRECT_TOOL_NAMES,
     BUILD_DIRECT_TOOL_NAMES,
     BUILD_EVIDENCE_BOOTSTRAP_TOOL_NAME,
-    SELECT_EVIDENCE_BOOTSTRAP_TOOL_NAME,
-    WRITE_DIRECT_TOOL_NAMES,
-    WRITE_EVIDENCE_BOOTSTRAP_TOOL_NAME,
     autonomous_tool_prompt_hint,
 )
 from webarchiver.site_ai.tools import (
@@ -49,7 +44,7 @@ from webarchiver.site_ai.tools import (
 )
 
 
-def _context(*, phase: str | None = "write") -> SiteAiToolContext:
+def _context(*, phase: str | None = "build") -> SiteAiToolContext:
     engine = create_engine("sqlite+pysqlite:///:memory:", future=True)
     Base.metadata.create_all(engine)
     session = sessionmaker(bind=engine, future=True)()
@@ -59,7 +54,7 @@ def _context(*, phase: str | None = "write") -> SiteAiToolContext:
     )
 
 
-def _meta(*, phase: str = "write") -> SiteAiMetaTools:
+def _meta(*, phase: str = "build") -> SiteAiMetaTools:
     return SiteAiMetaTools(_context(phase=phase))
 
 
@@ -102,12 +97,12 @@ def test_meta_list_describe_call_progressive_disclosure() -> None:
     listing = meta.list_tools()
     names = {t["name"] for t in listing["tools"]}
     assert {"query_apex_urls", "count_apex_evidence"} <= names
-    assert set(WRITE_DIRECT_TOOL_NAMES).isdisjoint(names)
+    assert set(BUILD_DIRECT_TOOL_NAMES).isdisjoint(names)
     assert all(set(t) == {"name", "summary"} for t in listing["tools"])  # cheap menu, no schemas
 
     guide = meta.call_tool("read_generation_guide", {"topic": "codec"})
     assert guide["status"] == "ok"
-    assert guide["version"] == "site-ai-generation-guide-v43"
+    assert guide["version"] == "site-ai-generation-guide-v48"
     assert "common_shape" in guide["content"]
     index = meta.call_tool(
         "read_generation_guide", {"topic": "index"}
@@ -115,7 +110,8 @@ def test_meta_list_describe_call_progressive_disclosure() -> None:
     assert "Use tools in whatever order the evidence requires" in index["content"]
     knowledge = meta.call_tool("read_generation_guide", {"topic": "knowledge"})
     assert "progressive global prompt library" in knowledge["content"]
-    assert "current-apex candidate" in knowledge["content"]
+    assert "Only approved topics are generation input" in knowledge["content"]
+    assert "never input from a prior run" in knowledge["content"]
     package = meta.call_tool("read_generation_guide", {"topic": "package"})
     assert "scripts.system.site_script_base" in package["content"]
     assert "Keep distinct semantic structures" in package["content"]
@@ -153,9 +149,17 @@ def test_meta_list_describe_call_progressive_disclosure() -> None:
     described = meta.describe_tool("count_apex_evidence")
     assert described["parameters"]["type"] == "object"
     validate = meta.describe_tool("validate_codec")
-    assert {"codec_path", "codec_html", "capture_ids", "detail"} <= set(validate["parameters"]["properties"])
+    assert set(validate["parameters"]["properties"]) == {
+        "codec_path",
+        "capture_ids",
+        "contract_offset",
+        "contract_limit",
+    }
     induce = meta.describe_tool("induce_page_codec")
-    assert {"output_path", "overwrite"} <= set(induce["parameters"]["properties"])
+    assert set(induce["parameters"]["properties"]) == {
+        "capture_ids",
+        "output_path",
+    }
     profile = meta.describe_tool("profile_codec_holes")
     assert profile["parameters"]["properties"]["fields"]["maxItems"] == 12
     assert meta.call_tool("validate_codec", {})["error"] == "ValueError"
@@ -165,213 +169,6 @@ def test_meta_list_describe_call_progressive_disclosure() -> None:
     assert called["status"] == "ok"
     assert called["url_count"] == 0
     assert meta.call_tool("nope", {})["error"] == "unknown_tool"
-
-
-def test_select_phase_exposes_only_evidence_and_blocks_authoring_tools() -> None:
-    context = _context(phase="select")
-    meta = SiteAiMetaTools(context)
-    expected = {
-        "read_generation_guide",
-        "query_apex_urls",
-        "count_apex_evidence",
-        "query_captures",
-        "query_artifacts",
-        "query_system_table",
-        "query_script_table",
-        "fetch_artifact_content",
-        "fetch_capture_summary",
-        "read_notes",
-        "list_knowledge",
-        "read_knowledge",
-        "update_notes",
-        "list_fetch_routes",
-        "fetch_live_url",
-    }
-    assert {item["name"] for item in meta.list_tools()["tools"]} == expected
-    assert [item["name"] for item in meta.mcp_tool_definitions()] == [
-        SELECT_EVIDENCE_BOOTSTRAP_TOOL_NAME,
-        *[item["name"] for item in META_TOOL_DEFINITIONS],
-    ]
-    assert SELECT_EVIDENCE_BOOTSTRAP_TOOL_DEFINITION["inputSchema"] == {
-        "type": "object",
-        "additionalProperties": False,
-        "properties": {},
-    }
-    guide_schema = meta.describe_tool("read_generation_guide")["parameters"]
-    assert guide_schema["properties"]["topic"]["enum"] == ["evidence"]
-    routes_schema = meta.describe_tool("list_fetch_routes")["parameters"]
-    assert routes_schema["type"] == "object"
-    assert routes_schema["additionalProperties"] is False
-    assert routes_schema["properties"] == {}
-    fetch_schema = meta.describe_tool("fetch_live_url")["parameters"]
-    assert fetch_schema["properties"]["route_id"]["default"] == "pool:auto"
-    transport_schema = fetch_schema["properties"]["transport"]
-    assert transport_schema["enum"] == ["http", "browser", "playwright"]
-    assert "output transport is canonicalized to browser" in transport_schema["description"]
-    knowledge_schema = meta.describe_tool("list_knowledge")["parameters"]
-    assert knowledge_schema["properties"]["scope"]["enum"] == [
-        "approved",
-        "candidate",
-        "all",
-    ]
-    assert meta.describe_tool("read_knowledge")["parameters"]["properties"][
-        "max_chars"
-    ]["maximum"] == 50000
-
-    assert meta.call_tool("read_generation_guide", {"topic": "evidence"})["status"] == "ok"
-    for topic in ("package", "codec", "plans", "finish"):
-        assert meta.call_tool("read_generation_guide", {"topic": topic}) == {
-            "status": "error",
-            "error": "phase_blocked",
-            "phase": "select",
-            "tool": "read_generation_guide",
-            "topic": topic,
-        }
-    assert meta.call_tool("read_generation_guide", {"topic": "write"})[
-        "error"
-    ] == "unknown_topic"
-
-    for name in (
-        "induce_page_codec",
-        "assert_codec",
-        "validate_codec",
-        "render_codec_preview",
-        "merge_page_codecs",
-        "profile_codec_holes",
-        "scan_codec_relations",
-    ):
-        blocked = {"status": "error", "error": "phase_blocked", "phase": "select", "tool": name}
-        assert meta.describe_tool(name) == blocked
-        assert meta.call_tool(name, {}) == blocked
-
-    execute = build_site_ai_tool_executor(context)
-    assert execute is not None
-    assert execute("validate_codec", {}) == {
-        "status": "error",
-        "error": "phase_blocked",
-        "phase": "select",
-        "tool": "validate_codec",
-    }
-
-
-def test_write_phase_exposes_full_tool_surface() -> None:
-    meta = _meta(phase="write")
-    expected = {str(item["name"]) for item in site_ai_tool_definitions()}
-
-    assert {item["name"] for item in meta.list_tools()["tools"]} == expected - set(WRITE_DIRECT_TOOL_NAMES)
-    assert all(meta.describe_tool(name).get("error") != "phase_blocked" for name in expected)
-    definitions = meta.mcp_tool_definitions()
-    assert [item["name"] for item in definitions] == [
-        WRITE_EVIDENCE_BOOTSTRAP_TOOL_NAME,
-        *WRITE_DIRECT_TOOL_NAMES,
-        *[item["name"] for item in META_TOOL_DEFINITIONS],
-    ]
-    assert [item["name"] for item in definitions[:8]] == [
-        "inspect_write_evidence",
-        "induce_page_codec",
-        "read_generation_guide",
-        "profile_codec_holes",
-        "scan_codec_relations",
-        "canonicalize_codec",
-        "edit_codec_contract",
-        "validate_codec",
-    ]
-    assert WRITE_EVIDENCE_BOOTSTRAP_TOOL_DEFINITION["inputSchema"] == {
-        "type": "object",
-        "additionalProperties": False,
-        "properties": {},
-    }
-    direct = {item["name"]: item for item in definitions}
-    assert "at least two different capture IDs" in definitions[0]["description"]
-    assert "same-structure" in direct["induce_page_codec"]["description"]
-    assert all("WRITE " not in item["description"] for item in definitions[:7])
-    assert all("Escape hatch" in item["description"] for item in definitions[-3:])
-    assert set(direct["read_generation_guide"]["inputSchema"]["properties"]["topic"]["enum"]) == {
-        "codec",
-        "package",
-        "plans",
-        "finish",
-        "crawler",
-        "maximal_templates",
-        "validation",
-    }
-    assert direct["read_generation_guide"]["inputSchema"]["required"] == []
-    induce_schema = direct["induce_page_codec"]["inputSchema"]
-    assert set(induce_schema["properties"]) == {"capture_ids", "output_path"}
-    assert induce_schema["required"] == ["capture_ids", "output_path"]
-    assert "overwrite" not in induce_schema["properties"]
-    assert "detail" not in induce_schema["properties"]
-    assert set(direct["validate_codec"]["inputSchema"]["properties"]) == {
-        "codec_path",
-        "capture_ids",
-        "contract_offset",
-        "contract_limit",
-    }
-    assert set(direct["canonicalize_codec"]["inputSchema"]["properties"]) == {
-        "codec_path",
-    }
-    profile_schema = direct["profile_codec_holes"]["inputSchema"]
-    assert set(profile_schema["properties"]) == {
-        "codec_path",
-        "capture_ids",
-        "fields",
-        "markup_offset",
-    }
-    assert profile_schema["required"] == ["codec_path", "capture_ids"]
-    assert {"codec_html", "limit", "detail"}.isdisjoint(profile_schema["properties"])
-    relation_schema = direct["scan_codec_relations"]["inputSchema"]
-    assert set(relation_schema["properties"]) == {
-        "codec_path",
-        "capture_ids",
-        "fields",
-        "relation_offset",
-        "relation_limit",
-    }
-    assert relation_schema["required"] == ["codec_path", "capture_ids"]
-    meta._execute = lambda name, arguments: {"name": name, "arguments": arguments}
-    profiled = meta.call_direct_tool(
-        "profile_codec_holes",
-        {"codec_path": "0.codec.html", "capture_ids": [1], "fields": ["title"]},
-    )
-    assert profiled["arguments"]["detail"] == "compact"
-    scanned = meta.call_direct_tool(
-        "scan_codec_relations",
-        {"codec_path": "0.codec.html", "capture_ids": [1, 2]},
-    )
-    assert scanned["arguments"]["detail"] == "compact"
-    assert meta.call_direct_tool(
-        "profile_codec_holes",
-        {"codec_path": "0.codec.html", "capture_ids": [1], "detail": "full"},
-    )["error"] == "invalid_direct_arguments"
-    paged = meta.call_direct_tool(
-        "validate_codec",
-        {
-            "codec_path": "0.codec.html",
-            "capture_ids": [1],
-            "contract_offset": 64,
-            "contract_limit": 32,
-        },
-    )
-    assert paged["arguments"] == {
-        "codec_path": "0.codec.html",
-        "capture_ids": [1],
-        "contract_offset": 64,
-        "contract_limit": 32,
-        "detail": "compact",
-    }
-    rejected = meta.call_direct_tool(
-        "induce_page_codec",
-        {"capture_ids": [1, 2]},
-    )
-    assert rejected["error"] == "invalid_direct_arguments"
-    assert "output_path" in rejected["message"]
-    assert "codec_html" not in json.dumps(rejected)
-    assert meta.inspect_select_evidence() == {
-        "status": "error",
-        "error": "phase_blocked",
-        "phase": "write",
-        "tool": SELECT_EVIDENCE_BOOTSTRAP_TOOL_NAME,
-    }
 
 
 def test_build_phase_exposes_one_autonomous_progressive_tool_surface() -> None:
@@ -473,7 +270,8 @@ def test_build_phase_exposes_one_autonomous_progressive_tool_surface() -> None:
     } == set(direct["scan_codec_relations"]["inputSchema"]["properties"])
     original_execute = meta._execute
     meta._execute = lambda name, arguments: {"name": name, "arguments": arguments}
-    focused_relations = meta.call_direct_tool(
+    focused_relations = dispatch_meta_tool(
+        meta,
         "scan_codec_relations",
         {
             "codec_path": "0.codec.html",
@@ -484,7 +282,7 @@ def test_build_phase_exposes_one_autonomous_progressive_tool_surface() -> None:
     )
     assert focused_relations["arguments"]["fields"] == ["title"]
     assert focused_relations["arguments"]["relation_offset"] == 12
-    assert focused_relations["arguments"]["detail"] == "compact"
+    assert "detail" not in focused_relations["arguments"]
     meta._execute = original_execute
     artifacts_schema = direct["validate_draft"]["inputSchema"]["properties"][
         "artifacts"
@@ -494,7 +292,25 @@ def test_build_phase_exposes_one_autonomous_progressive_tool_surface() -> None:
         "codecs",
         "router",
         "live_checks",
+        "knowledge",
     ]
+    knowledge_schema = artifacts_schema["properties"]["knowledge"]
+    assert knowledge_schema["oneOf"] == [
+        {"required": ["updated_topics"]},
+        {"required": ["no_candidate_reason"]},
+    ]
+    assert knowledge_schema["properties"]["updated_topics"]["minItems"] == 1
+    assert knowledge_schema["properties"]["updated_topics"]["uniqueItems"] is True
+    assert knowledge_schema["properties"]["no_candidate_reason"]["minLength"] == 1
+    assert "default" not in knowledge_schema["properties"]["updated_topics"]
+    assert "default" not in knowledge_schema["properties"]["no_candidate_reason"]
+    check_schema = artifacts_schema["properties"]["live_checks"]["items"]
+    assert "reason" in check_schema["required"]
+    assert check_schema["properties"]["reason"]["minLength"] == 1
+    assert "default" not in check_schema["properties"]["reason"]
+    update_schema = direct["update_notes"]["inputSchema"]
+    assert update_schema["required"] == ["path", "content"]
+    assert "default" not in update_schema["properties"]["path"]
 
     evidence = dispatch_meta_tool(
         meta,
@@ -612,6 +428,7 @@ def test_build_validate_draft_returns_actionable_report_without_throwing(
                 "required_fields": ["source_url", "title"],
             }
         ],
+        "knowledge": {"no_candidate_reason": "no reusable lesson"},
     }
     seen: dict[str, object] = {}
 
@@ -677,8 +494,8 @@ def test_build_validate_draft_rejects_invalid_finish_artifacts(tmp_path) -> None
 
 def test_build_reference_tools_are_read_only_relative_and_paged(tmp_path) -> None:
     reference = tmp_path / "reference"
-    (reference / "src").mkdir(parents=True)
-    (reference / "src" / "contract.py").write_text(
+    (reference / "docs").mkdir(parents=True)
+    (reference / "docs" / "script-runtime.md").write_text(
         "first\nsecond\n",
         encoding="utf-8",
     )
@@ -689,7 +506,7 @@ def test_build_reference_tools_are_read_only_relative_and_paged(tmp_path) -> Non
     listing = dispatch_meta_tool(
         meta,
         "list_reference_files",
-        {"prefix": "src", "limit": 10, "offset": 0},
+        {"prefix": "docs", "limit": 10, "offset": 0},
     )
     root_listing = dispatch_meta_tool(
         meta,
@@ -699,97 +516,35 @@ def test_build_reference_tools_are_read_only_relative_and_paged(tmp_path) -> Non
     page = dispatch_meta_tool(
         meta,
         "read_reference_file",
-        {"path": "src/contract.py", "offset": 0, "max_chars": 5},
+        {"path": "docs/script-runtime.md", "offset": 0, "max_chars": 5},
     )
 
-    assert listing["items"] == [{"path": "src/contract.py", "bytes": 13}]
+    assert listing["profile"] == "webarchiver-site-ai-agent-reference-v9"
+    assert listing["items"] == [
+        {"path": "docs/script-runtime.md", "bytes": 13}
+    ]
     assert root_listing["reference_workflow"]["strategy"] == "progressive"
-    assert "Full source access remains available" in root_listing[
+    assert "implementation-source reads are unavailable" in root_listing[
         "reference_workflow"
     ]["instruction"]
     assert page["text"] == "first"
     assert page["next_offset"] == 5
     assert str(reference) not in json.dumps([listing, page])
-    assert SiteAiMetaTools(_context(phase="select")).call_tool(
-        "read_reference_file",
-        {"path": "src/contract.py"},
-    )["error"] == "phase_blocked"
 
 
-def test_repair_phase_exposes_only_focused_codec_repair_tools() -> None:
-    context = _context(phase="repair")
-    meta = SiteAiMetaTools(context)
-    assert meta.list_tools()["tools"] == []
-    assert meta.mcp_tool_definitions() == []
+@pytest.mark.parametrize(
+    "context",
+    [
+        None,
+        SimpleNamespace(),
+        *(SimpleNamespace(phase=phase) for phase in (None, "", "select", "write", "author", "repair", "unknown")),
+    ],
+)
+def test_missing_or_non_build_context_is_rejected(context: object | None) -> None:
+    with pytest.raises(ValueError, match="autonomous build context"):
+        SiteAiMetaTools(context)
 
-    execute = build_site_ai_tool_executor(context)
-    assert execute is not None
-    for name in (
-        "fetch_artifact_content",
-        "induce_page_codec",
-        "profile_codec_holes",
-        "scan_codec_relations",
-        "validate_codec",
-    ):
-        blocked = {"status": "error", "error": "phase_blocked", "phase": "repair", "tool": name}
-        assert meta.describe_tool(name) == blocked
-        assert meta.call_tool(name, {}) == blocked
-        assert execute(name, {}) == blocked
-
-
-def test_author_phase_exposes_no_mcp_tools_or_meta_escape_hatch() -> None:
-    context = _context(phase="author")
-    meta = SiteAiMetaTools(context)
-    definitions = meta.mcp_tool_definitions()
-    names = [item["name"] for item in definitions]
-
-    assert AUTHOR_DIRECT_TOOL_NAMES == ()
-    assert names == []
-    assert meta.list_tools()["tools"] == []
-
-    execute = build_site_ai_tool_executor(context)
-    assert execute is not None
-    for name in (
-        "read_generation_guide",
-        "query_artifacts",
-        "fetch_artifact_content",
-        "assert_codec",
-        "profile_codec_holes",
-        "scan_codec_relations",
-        "validate_codec",
-        "induce_page_codec",
-        "merge_page_codecs",
-    ):
-        blocked = {"status": "error", "error": "phase_blocked", "phase": "author", "tool": name}
-        assert meta.describe_tool(name) == blocked
-        assert meta.call_tool(name, {}) == blocked
-        assert execute(name, {}) == blocked
-    for name in ("list_tools", "describe_tool", "call_tool"):
-        assert dispatch_meta_tool(meta, name, {}) == {
-            "status": "error",
-            "error": "phase_blocked",
-            "phase": "author",
-            "tool": name,
-        }
-
-
-@pytest.mark.parametrize("phase", [None, "", "unknown"])
-def test_missing_empty_or_unknown_phase_never_grants_tool_access(phase: str | None) -> None:
-    assert tool_available_in_phase("validate_codec", phase) is False
-    assert tool_available_in_phase("count_apex_evidence", phase) is False
-    assert guide_topic_available_in_phase("codec", phase) is False
-    assert guide_topic_available_in_phase("evidence", phase) is False
-
-    context = _context(phase=phase)
-    meta = SiteAiMetaTools(context)
-    assert meta.list_tools() == {"tools": []}
-    assert meta.call_tool("validate_codec", {})["error"] == "phase_blocked"
-    execute = build_site_ai_tool_executor(context)
-    assert execute is not None
-    assert execute("count_apex_evidence", {})["error"] == "phase_blocked"
-
-
-def test_build_context_from_env_reads_phase(monkeypatch) -> None:
+def test_build_context_from_env_is_always_build_scoped(monkeypatch) -> None:
     import webarchiver.application.archive_service as archive_service
     import webarchiver.db.session as db_session
     import webarchiver.storage.factory as storage_factory
@@ -802,8 +557,11 @@ def test_build_context_from_env_reads_phase(monkeypatch) -> None:
     monkeypatch.setattr(archive_service, "ArchiveService", lambda: archive)
     monkeypatch.setenv("WEBARCHIVER_SITE_AI_MCP_APEX_ID", "7")
     monkeypatch.setenv("WEBARCHIVER_SITE_AI_MCP_APEX_HOSTNAME", "example.com")
-    monkeypatch.setenv("WEBARCHIVER_SITE_AI_MCP_PHASE", "SELECT")
     monkeypatch.setenv("WEBARCHIVER_SITE_AI_MCP_REFERENCE_ROOT", "/safe/reference")
+    monkeypatch.setenv(
+        "WEBARCHIVER_SITE_AI_MCP_CANDIDATE_KNOWLEDGE_BASELINE",
+        '{"candidate/principles/retries.md":"digest-before-session"}',
+    )
 
     context = build_context_from_env()
 
@@ -812,20 +570,35 @@ def test_build_context_from_env_reads_phase(monkeypatch) -> None:
     assert context.archive_service is archive
     assert context.apex_domain_id == 7
     assert context.apex_hostname == "example.com"
-    assert context.phase == "select"
+    assert context.phase == "build"
     assert context.reference_root == "/safe/reference"
+    assert context.candidate_knowledge_baseline == {
+        "candidate/principles/retries.md": "digest-before-session"
+    }
 
 
-@pytest.mark.parametrize("phase", [None, "", "not-a-phase"], ids=["missing", "empty", "invalid"])
-def test_build_context_from_env_rejects_missing_empty_or_invalid_phase(
-    monkeypatch, phase: str | None
+@pytest.mark.parametrize("legacy_phase", ["", "build", "select"])
+def test_build_context_rejects_legacy_phase_before_initializing_services(
+    monkeypatch,
+    legacy_phase: str,
 ) -> None:
-    if phase is None:
-        monkeypatch.delenv("WEBARCHIVER_SITE_AI_MCP_PHASE", raising=False)
-    else:
-        monkeypatch.setenv("WEBARCHIVER_SITE_AI_MCP_PHASE", phase)
+    import webarchiver.application.archive_service as archive_service
+    import webarchiver.db.session as db_session
+    import webarchiver.storage.factory as storage_factory
 
-    with pytest.raises(ValueError, match="phase must be 'build', 'select', 'write', 'author', or 'repair'"):
+    def unexpected_initialization():
+        raise AssertionError("legacy phase must fail before service initialization")
+
+    monkeypatch.setattr(db_session, "SessionLocal", unexpected_initialization)
+    monkeypatch.setattr(
+        storage_factory,
+        "build_artifact_storage",
+        unexpected_initialization,
+    )
+    monkeypatch.setattr(archive_service, "ArchiveService", unexpected_initialization)
+    monkeypatch.setenv("WEBARCHIVER_SITE_AI_MCP_PHASE", legacy_phase)
+
+    with pytest.raises(ValueError, match="MCP_PHASE is no longer supported"):
         build_context_from_env()
 
 
@@ -838,10 +611,10 @@ def test_dispatch_meta_tool_routes_by_name() -> None:
         "read_generation_guide",
         {"topic": "package"},
     )["status"] == "ok"
-    assert dispatch_meta_tool(meta, "bogus", {})["error"] == "unknown_meta_tool"
+    assert dispatch_meta_tool(meta, "bogus", {})["error"] == "unknown_tool"
 
 
-def test_direct_select_evidence_is_bounded_and_never_returns_html() -> None:
+def test_direct_build_evidence_is_bounded_and_never_returns_html() -> None:
     engine = create_engine("sqlite+pysqlite:///:memory:", future=True)
     Base.metadata.create_all(engine)
     session = sessionmaker(bind=engine, future=True)()
@@ -875,13 +648,13 @@ def test_direct_select_evidence_is_bounded_and_never_returns_html() -> None:
                 db=session,
                 apex_domain_id=apex.id,
                 apex_hostname=apex.apex_hostname,
-                phase="select",
+                phase="build",
             )
         )
 
         result = dispatch_meta_tool(
             meta,
-            SELECT_EVIDENCE_BOOTSTRAP_TOOL_NAME,
+            BUILD_EVIDENCE_BOOTSTRAP_TOOL_NAME,
             {},
         )
 
@@ -921,7 +694,7 @@ def test_direct_select_evidence_is_bounded_and_never_returns_html() -> None:
         engine.dispose()
 
 
-def test_direct_write_evidence_returns_induction_ready_capture_ids() -> None:
+def test_direct_build_evidence_returns_induction_ready_capture_ids() -> None:
     class Storage:
         def get_bytes(self, key: str) -> bytes:
             if key != "artifact-pack://1/0/31":
@@ -1036,18 +809,18 @@ def test_direct_write_evidence_returns_induction_ready_capture_ids() -> None:
                 apex_domain_id=apex.id,
                 apex_hostname=apex.apex_hostname,
                 storage=Storage(),
-                phase="write",
+                phase="build",
             )
         )
 
         result = dispatch_meta_tool(
             meta,
-            WRITE_EVIDENCE_BOOTSTRAP_TOOL_NAME,
+            BUILD_EVIDENCE_BOOTSTRAP_TOOL_NAME,
             {},
         )
 
         assert result["status"] == "ok"
-        assert result["capture_ids"] == expected
+        assert result["html_capture_ids"] == expected
         assert result["ready_for_induction"] is True
         assert all(
             len(group["capture_ids"]) == len(set(group["capture_ids"]))
@@ -1056,41 +829,10 @@ def test_direct_write_evidence_returns_induction_ready_capture_ids() -> None:
         assert sorted(
             len(group["capture_ids"]) for group in result["induction_groups"]
         ) == [2, 3]
-        assert result["next_tool"] == "induce_page_codec"
-        assert len(result["captures"]) == 3
+        assert len(result["html_captures"]) == 3
         encoded = json.dumps(result)
         assert len(encoded) < 8_000
         assert "preview" not in encoded
-        assert meta.inspect_select_evidence()["error"] == "phase_blocked"
-    finally:
-        session.close()
-        engine.dispose()
-
-
-def test_query_table_supports_explicit_database_walk() -> None:
-    engine = create_engine("sqlite+pysqlite:///:memory:", future=True)
-    Base.metadata.create_all(engine)
-    session = sessionmaker(bind=engine, future=True)()
-    try:
-        session.add(ApexDomain(apex_hostname="example.com", success_count=11, failure_count=2))
-        session.commit()
-        meta = SiteAiMetaTools(
-            SiteAiToolContext(db=session, apex_domain_id=1, apex_hostname="example.com", phase="write")
-        )
-
-        result = meta.call_tool(
-            "query_table",
-            {
-                "table": "apex_domains",
-                "columns": ["id", "apex_hostname", "success_count", "failure_count"],
-                "where": {"apex_hostname": "example.com"},
-                "order_by": "id",
-            },
-        )
-
-        assert result["status"] == "ok"
-        assert result["items"][0]["apex_hostname"] == "example.com"
-        assert result["items"][0]["success_count"] == 11
     finally:
         session.close()
         engine.dispose()
@@ -1116,7 +858,7 @@ def test_fetch_artifact_content_reads_stored_payload_by_artifact_id() -> None:
                 apex_domain_id=1,
                 apex_hostname="example.com",
                 storage=Storage(),
-                phase="write",
+                phase="build",
             )
         )
 
@@ -1428,8 +1170,8 @@ def test_handle_request_initialize_list_and_call() -> None:
 
     listed = handle_request(meta, {"jsonrpc": "2.0", "id": 2, "method": "tools/list"})
     assert [t["name"] for t in listed["result"]["tools"]] == [
-        WRITE_EVIDENCE_BOOTSTRAP_TOOL_NAME,
-        *WRITE_DIRECT_TOOL_NAMES,
+        BUILD_EVIDENCE_BOOTSTRAP_TOOL_NAME,
+        *BUILD_DIRECT_TOOL_NAMES,
         *[d["name"] for d in META_TOOL_DEFINITIONS],
     ]
 
@@ -1442,23 +1184,27 @@ def test_handle_request_initialize_list_and_call() -> None:
     assert unknown["error"]["code"] == -32601
 
 
-def test_handle_request_exposes_phase_specific_direct_bootstraps() -> None:
-    select_meta = _meta(phase="select")
+def test_handle_request_exposes_build_bootstrap() -> None:
+    meta = _meta()
     listed = handle_request(
-        select_meta,
+        meta,
         {"jsonrpc": "2.0", "id": 1, "method": "tools/list"},
     )
     names = [item["name"] for item in listed["result"]["tools"]]
-    assert names[0] == SELECT_EVIDENCE_BOOTSTRAP_TOOL_NAME
+    assert names == [
+        BUILD_EVIDENCE_BOOTSTRAP_TOOL_NAME,
+        *BUILD_DIRECT_TOOL_NAMES,
+        *[item["name"] for item in META_TOOL_DEFINITIONS],
+    ]
 
     called = handle_request(
-        select_meta,
+        meta,
         {
             "jsonrpc": "2.0",
             "id": 2,
             "method": "tools/call",
             "params": {
-                "name": SELECT_EVIDENCE_BOOTSTRAP_TOOL_NAME,
+                "name": BUILD_EVIDENCE_BOOTSTRAP_TOOL_NAME,
                 "arguments": {},
             },
         },
@@ -1469,36 +1215,11 @@ def test_handle_request_exposes_phase_specific_direct_bootstraps() -> None:
         "status",
         "count_apex_evidence",
         "query_captures",
+        "html_capture_ids",
+        "html_captures",
+        "induction_groups",
+        "ready_for_induction",
     }
-
-    write_names = [
-        item["name"]
-        for item in handle_request(
-            _meta(phase="write"),
-            {"jsonrpc": "2.0", "id": 3, "method": "tools/list"},
-        )["result"]["tools"]
-    ]
-    assert SELECT_EVIDENCE_BOOTSTRAP_TOOL_NAME not in write_names
-    assert write_names[: 1 + len(WRITE_DIRECT_TOOL_NAMES)] == [
-        WRITE_EVIDENCE_BOOTSTRAP_TOOL_NAME,
-        *WRITE_DIRECT_TOOL_NAMES,
-    ]
-
-    blocked = handle_request(
-        _meta(phase="write"),
-        {
-            "jsonrpc": "2.0",
-            "id": 4,
-            "method": "tools/call",
-            "params": {
-                "name": SELECT_EVIDENCE_BOOTSTRAP_TOOL_NAME,
-                "arguments": {},
-            },
-        },
-    )
-    assert blocked["result"]["isError"] is True
-    blocked_payload = json.loads(blocked["result"]["content"][0]["text"])
-    assert blocked_payload["error"] == "phase_blocked"
 
 
 def test_serve_loop_processes_lines_until_eof() -> None:
@@ -1532,7 +1253,7 @@ def test_codex_mcp_config_flags_register_stdio_server() -> None:
 
 def test_build_claude_argv_registers_mcp_config_and_allowed_tools() -> None:
     argv = build_claude_argv(
-        schema_path="/tmp/s.json", permission_mode="plan",
+        json_schema='{"type":"object"}', permission_mode="plan",
         mcp_config_path="/tmp/mcp.json", allowed_tools=["mcp__webarchiver__list_tools"],
     )
     assert "--mcp-config" in argv and "/tmp/mcp.json" in argv

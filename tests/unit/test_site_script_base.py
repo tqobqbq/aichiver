@@ -197,13 +197,12 @@ def test_request_spec_rejects_url_userinfo_before_capture() -> None:
         )
 
 
-def test_request_spec_rejects_conflicting_method_aliases() -> None:
+def test_request_spec_rejects_removed_method_field() -> None:
     import pytest
 
-    with pytest.raises(ValueError, match="request_method conflicts with method"):
+    with pytest.raises(ValueError, match="use request_method"):
         SiteScript().request_spec(
             "https://example.com/api",
-            request_method="get",
             method="post",
         )
 
@@ -343,6 +342,15 @@ def test_site_script_fetch_uses_same_provider_pipeline_for_post_and_preserves_ex
 
 def test_site_script_defaults_to_codec_record_extraction() -> None:
     assert SiteScript.codec_records is True
+
+
+def test_site_script_rejects_legacy_url_only_transport_at_class_definition() -> None:
+    import pytest
+
+    with pytest.raises(TypeError, match="override typed request_transport"):
+        class LegacyTransportScript(SiteScript):
+            def capture_transport(self, url: str):
+                return url
 
 
 def test_site_script_record_lookup_uses_canonical_get_identity_without_crossing_ports() -> None:
@@ -516,7 +524,7 @@ def test_post_baseline_capture_does_not_require_a_site_ai_codec(monkeypatch) -> 
         assert db.query(PostCapture).count() == 1
         assert db.query(RequestBody).count() == 1
     assert result.kind == "post"
-    assert result.record_view is None
+    assert "record_view" not in result.result
     engine.dispose()
 
 
@@ -528,6 +536,7 @@ def test_post_capture_uses_canonical_request_body_and_shared_save_semantics(monk
 
     import scripts.system.baseline_script_base as baseline_module
     import webarchiver.db.session as db_session_module
+    import webarchiver.storage.factory as storage_factory
     import webarchiver.storage.shared as shared_storage
     from webarchiver.db.models import Artifact, ArtifactFile, PostCapture, PostUrl, RequestBody
     from webarchiver.db.session import Base
@@ -542,13 +551,29 @@ def test_post_capture_uses_canonical_request_body_and_shared_save_semantics(monk
     class PackStorage:
         def __init__(self) -> None:
             self.offset = 0
+            self.payloads: dict[str, bytes] = {}
 
         def put_bytes(self, data: bytes, *, db, content_hash: str, content_type: str | None):
-            _ = db, content_hash, content_type
+            _ = content_hash, content_type
             self.offset += max(1, len(data))
+            key = f"artifact-pack://1/{self.offset}/{len(data)}"
+            self.payloads[key] = data
+            file_row = db.get(ArtifactFile, 1)
+            file_row.written_bytes = max(
+                int(file_row.written_bytes or 0),
+                self.offset + len(data),
+            )
             return SimpleNamespace(file_id=1, offset=self.offset)
 
-    monkeypatch.setattr(shared_storage, "build_artifact_storage", lambda: PackStorage())
+        def matches_bytes(self, key: str, expected: bytes) -> bool:
+            return self.payloads.get(key) == expected
+
+        def get_bytes(self, key: str) -> bytes:
+            return self.payloads[key]
+
+    storage = PackStorage()
+    monkeypatch.setattr(shared_storage, "build_artifact_storage", lambda: storage)
+    monkeypatch.setattr(storage_factory, "build_artifact_storage", lambda: storage)
     monkeypatch.setattr(baseline_module, "SessionLocal", Session)
     monkeypatch.setattr(db_session_module, "SessionLocal", Session)
 
@@ -594,14 +619,36 @@ def test_post_capture_uses_canonical_request_body_and_shared_save_semantics(monk
             )
 
     script = Script()
-    result = script.capture_url(
-        99,
-        "https://example.com/api",
-        request_method="post",
-        request_body=b"",
-        request_content_type="application/x-www-form-urlencoded",
-        params={"source": "test"},
+    from webarchiver.application.script_execution import ScriptExecutionService
+    from webarchiver.script_runtime.binding import CaptureRecordWriteReceipt
+
+    def write_record(request):
+        assert request.record_view["title"] == "Saved"
+        return CaptureRecordWriteReceipt(
+            evidence=dict(request.evidence),
+            record_count=1,
+            saved_record_count=0,
+            record_identities=(),
+        )
+
+    service = ScriptExecutionService(
+        load_script_module_fn=lambda _path: SimpleNamespace(
+            __file__="/tmp/site-script-post.py",
+            capture_url=script.capture_url,
+        )
     )
+    with Session() as execution_db:
+        result = service.execute_with_script(
+            execution_db,
+            url="https://example.com/api",
+            script_id=99,
+            script_path="/tmp/site-script-post.py",
+            capture_record_writer=write_record,
+            request_method="post",
+            request_body=b"",
+            request_content_type="application/x-www-form-urlencoded",
+            params={"source": "test"},
+        )
 
     with Session() as db:
         capture = db.query(PostCapture).one()
@@ -612,7 +659,7 @@ def test_post_capture_uses_canonical_request_body_and_shared_save_semantics(monk
         # POST endpoint identity carries the request content type, not the body.
         assert url_row.request_content_type_code == request_body.request_content_type_code
         assert capture.response_artifact_id == result.result["response_artifact_id"]
-        assert capture.artifact_processor_script_id == 99
+        assert capture.artifact_processor_script_id == 0
         assert db.get(Artifact, request_body.artifact_id).size_bytes == 0
         # POST is fire-once: no retry/idempotency machinery on the persisted rows.
         assert not hasattr(capture, "retry_safe")
@@ -620,12 +667,142 @@ def test_post_capture_uses_canonical_request_body_and_shared_save_semantics(monk
 
     assert script.saved_request_spec.method == "post"
     assert not hasattr(script.saved_request_spec, "retry_safe")
-    assert result.kind == "post"
+    assert result.capture_kind == "post"
     assert result.result["request_body_id"] == request_body.id
     assert result.result["artifact_id"] == result.result["response_artifact_id"]
-    assert result.record_view["title"] == "Saved"
-    assert "request_artifact_id" not in result.result
-    assert "request_content_type_code" not in result.result
+    assert "record_view" not in result.result
+    assert result.saved_record_count == 0
+    assert result.result["request_artifact_id"] == request_body.artifact_id
+    assert (
+        result.result["request_content_type_code"]
+        == request_body.request_content_type_code
+    )
+    engine.dispose()
+
+
+def test_site_ai_repeated_url_fetches_fresh_inside_capture_ttl(monkeypatch) -> None:
+    from sqlalchemy import create_engine
+    from sqlalchemy.orm import sessionmaker
+
+    import scripts.system.baseline_script_base as baseline_module
+    import webarchiver.db.session as db_session_module
+    import webarchiver.storage.factory as storage_factory
+    import webarchiver.storage.shared as shared_storage
+    from webarchiver.application.script_execution import ScriptExecutionService
+    from webarchiver.db.models import ArtifactFile, GetCapture
+    from webarchiver.db.session import Base
+    from webarchiver.script_runtime.binding import CaptureRecordWriteReceipt
+
+    engine = create_engine("sqlite+pysqlite:///:memory:", future=True)
+    Base.metadata.create_all(engine)
+    Session = sessionmaker(bind=engine, future=True)
+    with Session() as setup:
+        setup.add(ArtifactFile(id=1, written_bytes=0))
+        setup.commit()
+
+    class PackStorage:
+        def __init__(self) -> None:
+            self.offset = 0
+            self.payloads: dict[str, bytes] = {}
+
+        def put_bytes(
+            self,
+            data: bytes,
+            *,
+            db,
+            content_hash: str,
+            content_type: str | None,
+        ):
+            _ = content_hash, content_type
+            self.offset += max(1, len(data))
+            key = f"artifact-pack://1/{self.offset}/{len(data)}"
+            self.payloads[key] = data
+            file_row = db.get(ArtifactFile, 1)
+            file_row.written_bytes = max(
+                int(file_row.written_bytes or 0),
+                self.offset + len(data),
+            )
+            return SimpleNamespace(file_id=1, offset=self.offset)
+
+        def matches_bytes(self, key: str, expected: bytes) -> bool:
+            return self.payloads.get(key) == expected
+
+        def get_bytes(self, key: str) -> bytes:
+            return self.payloads[key]
+
+    storage = PackStorage()
+    monkeypatch.setattr(shared_storage, "build_artifact_storage", lambda: storage)
+    monkeypatch.setattr(storage_factory, "build_artifact_storage", lambda: storage)
+    monkeypatch.setattr(baseline_module, "SessionLocal", Session)
+    monkeypatch.setattr(db_session_module, "SessionLocal", Session)
+
+    fetch_count = 0
+    record_views: list[dict[str, object]] = []
+
+    class Provider:
+        def capture(self, request_spec, *, requests_transport, db=None):
+            nonlocal fetch_count
+            _ = requests_transport, db
+            fetch_count += 1
+            return CaptureResult(
+                request_url=request_spec.url,
+                final_url=request_spec.url,
+                status_code=200,
+                content_type="text/html",
+                html="<main>healthy</main>",
+                raw_bytes=b"<main>healthy</main>",
+            )
+
+    class Script(SiteScript):
+        codec_records = False
+
+        def capture_providers(self):
+            return (Provider(),)
+
+        def site_ai_record_view(
+            self,
+            *,
+            script_id,
+            url,
+            capture_result,
+            artifact_id,
+        ):
+            _ = script_id, capture_result, artifact_id
+            return {"source_url": url, "body": "healthy"}
+
+    script = Script()
+
+    def write_record(request):
+        if request.record_view is None:
+            raise RuntimeError("record_assert_fail: missing fresh record_view")
+        record_views.append(request.record_view)
+        return CaptureRecordWriteReceipt(
+            evidence=dict(request.evidence),
+            record_count=1,
+            saved_record_count=0,
+            record_identities=(),
+        )
+
+    service = ScriptExecutionService(
+        load_script_module_fn=lambda _path: SimpleNamespace(
+            __file__="/tmp/site-ai-get.py",
+            capture_url=script.capture_url,
+        )
+    )
+    with Session() as execution_db:
+        for _ in range(2):
+            service.execute_with_script(
+                execution_db,
+                url="https://example.com/article",
+                script_id=99,
+                script_path="/tmp/site-ai-get.py",
+                capture_record_writer=write_record,
+            )
+
+    with Session() as db:
+        assert db.query(GetCapture).count() == 2
+    assert fetch_count == 2
+    assert [view["body"] for view in record_views] == ["healthy", "healthy"]
     engine.dispose()
 
 
@@ -686,13 +863,20 @@ def test_store_capture_persists_proxy_endpoint_id_from_capture_metadata(monkeypa
     class PackStorage:
         def __init__(self) -> None:
             self.offset = 0
+            self.payloads: dict[str, bytes] = {}
 
         def put_bytes(self, data: bytes, *, db, content_hash: str, content_type: str | None):
             _ = db, content_hash, content_type
             self.offset += max(1, len(data))
+            key = f"artifact-pack://1/{self.offset}/{len(data)}"
+            self.payloads[key] = data
             return SimpleNamespace(file_id=1, offset=self.offset)
 
-    monkeypatch.setattr(shared_storage, "build_artifact_storage", lambda: PackStorage())
+        def matches_bytes(self, key: str, expected: bytes) -> bool:
+            return self.payloads.get(key) == expected
+
+    storage = PackStorage()
+    monkeypatch.setattr(shared_storage, "build_artifact_storage", lambda: storage)
     monkeypatch.setattr(baseline_module, "SessionLocal", Session)
     monkeypatch.setattr(db_session_module, "SessionLocal", Session)
 

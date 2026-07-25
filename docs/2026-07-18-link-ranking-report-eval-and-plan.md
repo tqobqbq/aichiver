@@ -17,6 +17,11 @@
 > 新计划的前置条件。本文的 below-floor admission exploration 与新计划的 uncertainty
 > weighting 不是同一个开关，必须分别评估。
 
+> **2026-07-26 范围取代注**：页面正文 SHA/SimHash、exact/near-duplicate 窗口、
+> duplicate reward gate 与 `get_urls.content_signature` 已按最终决定删除。下文关于这些
+> 能力“已接通”或待 rollout 的文字只描述旧实验分支，不再是现行实现或待办。Artifact
+> `(size_bytes, content_hash)` 的字节身份与完整性校验不受影响。
+
 > 版本说明:v1 经复审发现五处实质错误(漏掉 g2-dataset-benchmark 实证、
 > 误判签名数据流已接通、"delta 训练"表述错误、未声明推翻多跳拒绝决策、
 > 对报告过度反驳)。v2 修正后再次复审,又发现一处关键问题:

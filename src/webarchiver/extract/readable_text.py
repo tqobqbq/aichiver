@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-import hashlib
 from html.parser import HTMLParser
 
 from webarchiver.scoring.text_tokens import text_tokens
@@ -8,20 +7,16 @@ from webarchiver.scoring.text_tokens import text_tokens
 
 READABLE_TEXT_EXTRACTION_DESCRIPTOR = {
     "extractor": "webarchiver-readable-html-text-fallback",
-    "version": "2026-07-20.1",
+    "version": "2026-07-26.1",
     "input": "artifact_preview",
-    "template_noise_policy": (
-        "skip_script_style_noscript_template_head_title_record_basic_meta_language_hash_and_simhash_readable_text"
-    ),
+    "template_noise_policy": "skip_non_content_tags_and_template_regions",
     "retention_policy": "diagnostic_response_only",
     "content_indexing": "disabled",
     "search_surface": "metadata_only_not_body_index",
 }
 
 
-READABILITY_SIGNAL_VERSION = "2026-07-20.1"
-USEFUL_TEXT_SIGNATURE_PROFILE = "dragnet-inspired-readable-content-signature-v1"
-NEAR_DUPLICATE_SIGNATURE_PROFILE = "simhash-inspired-readable-near-duplicate-signature-v1"
+READABILITY_SIGNAL_VERSION = "2026-07-26.1"
 TEXT_BLOCK_DENSITY_PROFILE = "boilerpipe-inspired-readable-text-block-density-v1"
 
 
@@ -78,12 +73,6 @@ def readability_signal(value: str) -> dict[str, object]:
             "template_noise_text_length": 0,
             "template_noise_ratio": 0.0,
         }
-        signature = _useful_text_signature(text)
-        if signature is not None:
-            signal["useful_text_signature"] = signature
-        near_duplicate_signature = _near_duplicate_signature(text)
-        if near_duplicate_signature is not None:
-            signal["near_duplicate_signature"] = near_duplicate_signature
         signal["text_block_density_profile"] = _text_block_density_profile([text], [])
         if has_surrogate_input:
             signal["encoding_repair"] = "surrogateescape-preserved"
@@ -272,12 +261,6 @@ class _ReadabilitySignalParser(HTMLParser):
             "template_noise_text_length": template_noise_text_length,
             "template_noise_ratio": _template_noise_ratio(text_length, template_noise_text_length),
         }
-        signature = _useful_text_signature(text)
-        if signature is not None:
-            signal["useful_text_signature"] = signature
-        near_duplicate_signature = _near_duplicate_signature(text)
-        if near_duplicate_signature is not None:
-            signal["near_duplicate_signature"] = near_duplicate_signature
         signal["text_block_density_profile"] = _text_block_density_profile(
             self._content_blocks,
             self._template_noise_blocks,
@@ -333,56 +316,6 @@ def _template_noise_ratio(text_length: int, template_noise_text_length: int) -> 
     return round(template_noise_text_length / total_visible_text_length, 3)
 
 
-def _useful_text_signature(text: str) -> dict[str, object] | None:
-    normalized = " ".join(text.split())
-    if not normalized:
-        return None
-    return {
-        "profile": USEFUL_TEXT_SIGNATURE_PROFILE,
-        "algorithm": "sha256",
-        "source": "readable_text_preview",
-        "text_length": len(normalized),
-        "digest": hashlib.sha256(_utf8_bytes(normalized)).hexdigest(),
-    }
-
-
-def _near_duplicate_signature(text: str) -> dict[str, object] | None:
-    tokens = _readable_tokens(text)
-    if not tokens:
-        return None
-    weights: dict[str, int] = {}
-    for token in tokens:
-        weights[token] = weights.get(token, 0) + 1
-    vector = [0] * 64
-    for token, weight in weights.items():
-        digest = hashlib.sha256(_utf8_bytes(token)).digest()
-        value = int.from_bytes(digest[:8], "big")
-        for bit in range(64):
-            if value & (1 << bit):
-                vector[bit] += weight
-            else:
-                vector[bit] -= weight
-    fingerprint = 0
-    for bit, score in enumerate(vector):
-        if score >= 0:
-            fingerprint |= 1 << bit
-    return {
-        "profile": NEAR_DUPLICATE_SIGNATURE_PROFILE,
-        "algorithm": "simhash64-token-frequency",
-        "source": "readable_text_preview",
-        "hash_bits": 64,
-        "token_count": len(tokens),
-        "unique_token_count": len(weights),
-        "fingerprint_hex": f"{fingerprint:016x}",
-        "hamming_distance_from": None,
-        "limitations": [
-            "near_duplicate_evidence_only",
-            "not_exact_content_hash",
-            "not_deduplication_decision",
-        ],
-    }
-
-
 def _text_block_density_profile(content_blocks: list[str], template_noise_blocks: list[str]) -> dict[str, object]:
     normalized_blocks = [_normalize_block_text(block) for block in content_blocks]
     normalized_blocks = [block for block in normalized_blocks if block]
@@ -410,9 +343,6 @@ def _text_block_density_profile(content_blocks: list[str], template_noise_blocks
         "max_block_text_length": max((int(profile["text_length"]) for profile in block_profiles), default=0),
         "average_block_text_length": _rounded_average([int(profile["text_length"]) for profile in block_profiles]),
         "average_block_word_count": _rounded_average([int(profile["word_count"]) for profile in block_profiles]),
-        "candidate_block_digest_prefixes": [
-            str(profile["digest_prefix"]) for profile in candidate_profiles[:5]
-        ],
         "limitations": [
             "block_density_evidence_only",
             "not_trained_boilerplate_classifier",
@@ -426,7 +356,6 @@ def _block_profile(text: str) -> dict[str, object]:
     return {
         "text_length": len(text),
         "word_count": len(tokens),
-        "digest_prefix": hashlib.sha256(_utf8_bytes(text)).hexdigest()[:16],
     }
 
 
@@ -446,17 +375,6 @@ def _readable_tokens(text: str) -> list[str]:
 
 def _has_surrogate_code_point(text: str) -> bool:
     return any(0xD800 <= ord(char) <= 0xDFFF for char in text)
-
-
-def _utf8_bytes(text: str) -> bytes:
-    """Encode text without letting surrogate-escaped capture bytes abort scoring."""
-
-    try:
-        return text.encode("utf-8", errors="surrogateescape")
-    except UnicodeEncodeError:
-        # Isolated high surrogates are not surrogateescape bytes.  They remain
-        # malformed input, but diagnostic hashing must still fail closed.
-        return text.encode("utf-8", errors="replace")
 
 
 def _normalize_language_tag(value: str) -> str | None:

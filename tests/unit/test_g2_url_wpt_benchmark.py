@@ -197,10 +197,10 @@ def test_download_wpt_dataset_uses_explicit_proxy(monkeypatch) -> None:
         return _Opener()
 
     monkeypatch.setattr("webarchiver.g2_benchmarks.url_wpt.build_opener", fake_build_opener)
-    dataset = download_wpt_dataset(url="https://example.invalid/wpt.json", proxy="http://127.0.0.1:20171")
+    dataset = download_wpt_dataset(url="https://example.invalid/wpt.json", proxy="http://127.0.0.1:10808")
     assert dataset.success_count == 3
     assert seen["url"] == "https://example.invalid/wpt.json"
-    assert seen["proxies"] == {"http": "http://127.0.0.1:20171", "https": "http://127.0.0.1:20171"}
+    assert seen["proxies"] == {"http": "http://127.0.0.1:10808", "https": "http://127.0.0.1:10808"}
 
 
 def test_cli_writes_report_for_local_dataset(tmp_path: Path, capsys) -> None:

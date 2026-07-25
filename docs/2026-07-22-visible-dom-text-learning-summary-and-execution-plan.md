@@ -1,6 +1,6 @@
 # 可见 DOM 与文本学习：讨论结论及执行方案
 
-日期：2026-07-22
+日期：2026-07-24
 适用项目：`webarchiver`
 
 本文把此前关于主题相关性、链接调度、文本表示、多语言词表、冷启动置信度和
@@ -40,10 +40,14 @@
     └─ 提取每个可见 <a> 链接
           └─ 对每个 link occurrence 计算规则分和预期收益（在线 FTRL）
                 └─ URL 安全/身份门独立决定是否进入 get_urls 调度
+                      └─ 以本批 INSERT 前持久历史分为三类：
+                           EXISTING_UNFETCHED > NEW > EXISTING_FETCHED
+                            └─ 只对最高非空可训练类做一次概率门；失败不降级
+                                 └─ 同类内抽样，每页最多一个 fast-feedback ticket
 
-链接被抓取并产生新网页
+fast-feedback ticket 立即抓取目标并产生新网页
     └─ 新网页的 page_topic_score / 质量 / 可见子链接反馈
-          └─ 形成该链接的弱监督 reward，更新 FTRL
+          └─ 与 prediction-time attempt snapshot 配对形成 reward，更新 FTRL
 ```
 
 因此：
@@ -131,6 +135,7 @@ confidence-weighted topic priority
 | `Page Topic Scorer` | 确定性规则 | 对已抓取正文给出 0–100 分 | 不在线训练；词表人工审批演进 |
 | `Visible Link Prior` | 确定性规则 | 结合 anchor/context/DOM 给链接先验分 | 不训练 |
 | `Hashed FTRL` | 唯一在线可训练模型 | 预测链接 fetch 后 reward | fast-feedback 单样本更新 |
+| `Fast-Feedback Selector` | 三类硬优先随机策略 | 从已准入链接中选择每页最多一个即时抓取目标 | 不训练；三类概率按 generation 原子热更新 |
 | `Term Miner` | 离线统计学习器 | 从正负正文提出候选词 | 批处理；不自动批准 |
 
 因此当前系统不是三个或四个互相投票的黑盒模型。区域桶是局部结构事实，不是
@@ -165,6 +170,8 @@ confidence-weighted topic priority
 | `topic lexicon` | 已实现生命周期和候选报告，线上收益待验证 | 可解释、人工治理的字符串词表 |
 | `hashed text features` | 已实现（`FEATURE_SCHEMA_VERSION=4`） | 不可逆的模型输入表示，不是词表 |
 | DOM region | 已实现 | 有界结构桶，不是 `page-role` 模型 |
+| `FastFeedbackClass` | 已实现 | 本批 INSERT 前持久 URL 历史，只控制采样，不是模型特征 |
+| fast-feedback probability generation | 已实现 | 三类概率的不可变运行时快照；一次页面决策只读一个 generation |
 | 抓取 `state` | 已实现 | 请求/调度事实，不是 `content-state` 预测 |
 | page-role / content-state / site-type / cluster | 未建立 | 本方案明确不进入核心评分链路 |
 
@@ -288,6 +295,29 @@ term miner 统计证据和 FTRL `confidence` 不能合并成一个总置信度�
 sidecar 自己有 `FORMAT_VERSION=2`，因此按 confidence 分桶的计数、ECE/Brier 和 reward
 MAE/MSE 不依赖 WAFT 全局计数，也不要求为了校准立刻提升 WAFT `_FORMAT_VERSION`。
 
+### 4.4 Fast-feedback 硬优先级与运行时快照
+
+链接入表时，URL pool 在本批持久 INSERT 之前保存 canonical identity 的历史快照：
+
+```text
+EXISTING_UNFETCHED  (持久行已存在，last_success_at 为空)
+        > NEW       (本批 INSERT 前没有持久行)
+        > EXISTING_FETCHED (持久行已存在，last_success_at 非空)
+```
+
+仅已准入、普通 `a[href]`、具有正数持久 URL id 且 feature vector 非空的候选进入
+可训练池。选择器先取最高非空类，再读取一份三类概率的不可变 generation snapshot，
+只对该类做一次概率门；门失败立即结束当前页面的 fast-feedback 决策，不向下一类
+降级。同类候选才使用加权蓄水池，且每个来源页面最多发布一个 ticket。历史类只
+影响调度，不进入 rule score、FTRL 特征、reward 或 calibration 标签。
+
+三类概率通过 `/api/frontier/fast-feedback-policy` 的 PATCH 原子替换：controller
+在锁内校验并合并完整配置、递增 `generation`，然后一次性发布不可变 snapshot。并发
+读取者只能看到完整旧代或完整新代；一个页面及其诊断始终绑定同一 generation。热更新
+只改变后续采样门，不重建模型、不追补 pending，也不改变已经发布 ticket 的服务快照。
+当前控制面是单进程易失状态，API 明确返回 `scope=single_process_memory`、
+`persistent=false`；不承诺跨进程广播或重启保留，多进程部署需更新实际 crawler 进程。
+
 ---
 
 ## 5. 词表如何学习
@@ -336,9 +366,9 @@ MAE/MSE 不依赖 WAFT 全局计数，也不要求为了校准立刻提升 WAFT 
 语料治理和运行证据已经在 `application/topic_term_mining.py` 落地：
 
 - 人工 `STRONG/IRRELEVANT` 优先于规则分，`WEAK` 和中间分数进入灰区；
-- 先按规范化 readable-text digest 合并完全相同正文，再决定正/背景标签；冲突标签
-  整组进入灰区并记录冲突；`corpus_ready=false` 时显式返回且不追加 pending run；
-- run identity 同时摘要 lexicon snapshot、内容 digest、正/背景 bucket、标签来源、
+- 每个不可变 URL/capture 关系独立进入语料，不做跨 capture 正文去重；人工标签只约束
+  对应 URL；`corpus_ready=false` 时显式返回且不追加 pending run；
+- run identity 同时摘要 lexicon snapshot、capture identity、正/背景 bucket、标签来源、
   scorer/generator 版本、完整参数和 `per_corpus_limit`；相同 URL/capture 在人工重标后
   不会误复用旧 run；
 - 每个 pending 候选在可运行的窗口中记录 selected、qualified、not-observed/缺席、
@@ -348,8 +378,8 @@ MAE/MSE 不依赖 WAFT 全局计数，也不要求为了校准立刻提升 WAFT 
   `independent_windows` review-ready；当窗口重叠过高但 deterministic fixed folds
   稳定时，才使用显式 `fixed_folds` fallback；overlap、稳定性和 fallback 只能读取相同
   `contract_digest` 的历史，不能把不同词表代次或参数的 run 混成独立证据；
-- SimHash 近重复目前只生成 `shadow_only` 指标，不丢文档、不改变候选资格、不作为
-  reward hard gate；只有 benchmark 证明收益后才讨论启用。
+- 页面正文 SHA/SimHash、跨 capture exact/near-duplicate 分组和 duplicate reward gate
+  均已按范围决定删除；它们不是后续 rollout 待办。
 
 `MiningReport` 为既有和新候选返回 reason-coded outcome（包括 `not_observed`、
 `corpus_not_ready`、DF/rate/lift/boundary/cohesion/log-odds 拒绝及 `outside_top_k`），
@@ -374,7 +404,7 @@ MAE/MSE 不依赖 WAFT 全局计数，也不要求为了校准立刻提升 WAFT 
 ```text
 人工初始主题词/页面标签
   -> Page Topic Scorer 生成弱标签
-  -> 成功抓取结果生成 LinkReward FTRL reward
+  -> fast-feedback 立即抓取目标的真实结果生成 LinkReward FTRL reward
   -> Term Miner 对比正文提出候选词
   -> 人工 APPROVED
   -> 新词进入下一代规则 profile
@@ -383,6 +413,10 @@ MAE/MSE 不依赖 WAFT 全局计数，也不要求为了校准立刻提升 WAFT 
 FTRL 不能自动批准词；term miner 的候选不能影响生成同一代正负标签；同一个 capture
 window 不能重复计为独立证据。这样可以协同利用页面结果、链接上下文和词表，但不会
 形成自我证明的闭环。
+
+fast-feedback 的 `EXISTING_UNFETCHED > NEW > EXISTING_FETCHED` 只是一条硬调度顺序，
+不是额外监督信号。历史 capture reward 不回放到新的链接上下文，旧/新预测也不平均
+成伪标签；没有立即目标抓取结果就没有 FTRL update，也没有 calibration evidence。
 
 这里的“协同”不是多个同目标模型投票，也不保证准确度必然上升。它的可验证收益是
 让不同来源的证据互补：规则提供高精度冷启动先验，FTRL 学习链接上下文与实际抓取
@@ -394,13 +428,15 @@ window 不能重复计为独立证据。这样可以协同利用页面结果、�
 训练样本只在以下条件全部满足时产生：
 
 1. 候选是从可见 `<a>` 提取的链接；
-2. 被 fast-feedback 选中，且 pending 中有抓取前 feature vector；
-3. 抓取成功并得到 HTML；
-4. 目标页面有可计算的 readable text/page score；
-5. reward 由 page score、可读性和可见子链接 hub credit 组成，并限制在 `[0,1]`。
+2. 它属于本批最高非空的可训练历史类，并通过该类唯一一次概率门；
+3. 被 fast-feedback 发布，且 pending 中有该 attempt 的抓取前 feature vector 与 served snapshot；
+4. 该 ticket 立即抓取成功并得到 HTML；
+5. 目标页面有可计算的 readable text/page score；
+6. reward 由这次目标结果的 page score、可读性和可见子链接 hub credit 组成，并限制在 `[0,1]`。
 
 失败、超时、challenge、非 HTML、pending miss 或过期样本丢弃，不自动转成主题负例。
-这避免把网络传输失败错误地教给相关性模型。
+这避免把网络传输失败错误地教给相关性模型；历史 reward replay 和预测伪标签也不在
+训练路径中。
 
 ### 6.3 是否需要页面级可训练模型
 
@@ -458,17 +494,15 @@ normalization/matcher/candidate-generator 版本；没有另建 `GroupedFeatureV
 - word unigram、2–3 word phrase、2–8 no-space grapheme n-gram；
 - 两遍候选流程、DF/rate/lift/log-odds、split PMI/internal cohesion、边界熵和
   reason-coded `MiningReport`；
-- STRONG/IRRELEVANT 优先、WEAK/灰区抑制、`corpus_ready=false`、exact content digest
-  去重和冲突组隔离；
+- STRONG/IRRELEVANT 优先、WEAK/灰区抑制和 `corpus_ready=false`；每个 URL/capture
+  identity 独立投票，不做正文签名分组；
 - 每个 pending term 的 selected/qualified/缺席 run、窗口样本/overlap、最近两条
   独立 qualified run 的 log-odds 稳定性，以及高重叠时的 deterministic fixed-fold
   fallback；
-- content-addressed `LexiconSnapshot`（generation、digest、版本字段）和 SimHash
-  `shadow_only` 报告。
+- content-addressed `LexiconSnapshot`（generation、digest、版本字段）。
 
-未完成的是效果和策略决策：评估 2–8 的内存/CPU、SimHash shadow 的误杀/漏检指标、
-exact-dedup 的代表性偏差，以及真实 review/promotion 后的词表增益。SimHash 仍不得在
-没有 benchmark 证据时变成丢票或 reward hard gate。
+未完成的是效果和策略决策：评估 2–8 的内存/CPU、重复 capture 对语料分布的影响，
+以及真实 review/promotion 后的词表增益。页面内容去重不在本轮范围内。
 
 ### Phase 5：置信度和主动学习（启发式与 sidecar 已实现，校准仍待验证）
 
@@ -478,6 +512,13 @@ exact-dedup 的代表性偏差，以及真实 review/promotion 后的词表增�
 uncertainty-weighted fast-feedback。当前 `confidence` 仍是保守 reliability proxy，
 不是 held-out 概率校准；below-floor admission exploration、样本量阈值和主动学习策略
 要在 replay/消融后单独决定。
+
+fast-feedback 已实现三类持久历史 `EXISTING_UNFETCHED > NEW > EXISTING_FETCHED` 的
+硬优先选择：只对最高非空可训练类使用该类概率，单次失败不降级，每页最多一个。
+`FastFeedbackProbabilityController` 用不可变 generation snapshot 原子热更新三类概率，
+页面决策诊断记录 class counts、命中类、概率、reason 和 generation；该控制面不产生
+训练标签。在线更新仍只接受 ticket 立即抓取后的真实 HTML reward，不执行历史 reward
+回放或预测自蒸馏。
 
 fast-feedback 队列项携带不可复用的 attempt token；普通 sweep 不从全局 pending 自动
 认领 token。exclude、抑制/删除、ghost 超时、重排失败、抓取终止和 runtime queue clear
@@ -490,10 +531,10 @@ fast-feedback 队列项携带不可复用的 attempt token；普通 sweep 不从
 - 运行 targeted tests、全量测试（区分已有无关失败）、`compileall` 和 `git diff --check`；
 - 在 WebKB/本地多语言 fixture 上报告 visible-DOM-only 的规则-only、FTRL-only、联合
   消融，并按 script、anchor/context、页面位置分层；
-- 建立 deterministic replay，检查 schema v4、calibration sidecar、pending miss 和
-  reward 采样的可重放性；
-- 评估碰撞、bottom-k 固定采样偏差、采集成功偏差和 SimHash shadow 后，设置 production
-  rollout gate，先 shadow 再逐步启用；
+- 建立 deterministic replay，检查 schema v4、calibration sidecar、pending miss、三类
+  hard-priority/generation 决策和 reward 采样的可重放性；replay 只重放评估轨迹，不能
+  把历史 outcome 再写成在线训练更新；
+- 评估碰撞、bottom-k 固定采样偏差和采集成功偏差后，设置 production rollout gate；
 - 清理旧 WAFT/pending 运行状态并验证 review API 不泄露 URL 主题证据。
 
 ### 阶段与文件映射
@@ -516,7 +557,7 @@ candidate-generator 版本计算出的不可变运行时对象及 digest，并�
 ### 与 2026-07-18 计划的归并关系
 
 - 旧计划 P3 的 CJK run+bigram、P4 的 post-fetch 标签和 PENDING evidence，以及本计划的
-  grapheme、namespace/预算、phrase/2–8/PMI、fixed-fold/SimHash shadow 和 snapshot 均已
+  grapheme、namespace/预算、phrase/2–8/PMI、fixed-fold 和 snapshot 均已
   在当前代码落地；旧计划中的对应施工段落不再作为待办；
 - 旧计划 P0/P1 的 benchmark parity、replay trace 仍是 rollout 前置，不被本计划替代；
 - 旧计划的 below-floor admission exploration 与现有 uncertainty weighting 分开，前者
@@ -552,8 +593,8 @@ matcher semantics / page scorer weights
 ```
 
 当前实际版本为：`FEATURE_SCHEMA_VERSION=4`、WAFT `_FORMAT_VERSION=3`、
-`TOPIC_PAGE_SCORER_VERSION="topic-page-rule-v2"`、`_EVIDENCE_PROFILE="content-term-mining-v4"`、
-`_LEXICAL_VERSION="shared-lexical-v1"`、`_CANDIDATE_GENERATOR_VERSION="contrastive-miner-v4"`，
+`TOPIC_PAGE_SCORER_VERSION="topic-page-rule-v2"`、`_EVIDENCE_PROFILE="content-term-mining-v5"`、
+`_LEXICAL_VERSION="shared-lexical-v1"`、`_CANDIDATE_GENERATOR_VERSION="contrastive-miner-v5"`，
 以及 calibration sidecar `FORMAT_VERSION=2`。Phase 1–3 的特征变化已经合并成一次 v4
 cutover；未来若同时改多个特征维度，也只做一次 schema bump，不按历史 phase 重复清零。
 页面 reward 语义和 miner 语义使用各自的 scorer/evidence/candidate-generator 版本字段
@@ -588,8 +629,14 @@ cutover；未来若同时改多个特征维度，也只做一次 schema bump，�
 
 - 零更新时 `expected_reward=0.5`、`confidence=0`、`estimated_accuracy=0`、
   `uncertainty=100`；
+- 三类齐全时 `EXISTING_UNFETCHED` 胜出，缺少它时 `NEW` 胜
+  `EXISTING_FETCHED`；跨类 priority weight 不能越级；
+- 只对最高非空可训练类使用一次概率门，失败后不选择低类；每页最多发布一个 ticket；
+- 三类概率热更新时 reader 只能观察完整旧/新 generation，一次页面决策不能混代；
 - 失败/超时/非 HTML 不会生成主题负例；
 - 训练前缓存的链接特征与训练更新使用同一向量；
+- 历史 capture reward 不会被重新训练，旧/新预测不会生成伪标签；只有 ticket 立即抓取
+  目标的真实 reward 调用 FTRL update；
 - 置信度随有效证据和 prequential 可靠性增长，而不是随规则分增长；
 - 连续 reward 和 confidence 使用不同的 prediction-time 事件与指标；按 confidence
   分桶的 ECE/Brier 不能由现有全局计数恢复；没有足够样本时明确标注“启发式可靠性
@@ -599,8 +646,7 @@ cutover；未来若同时改多个特征维度，也只做一次 schema bump，�
 ### 9.4 词表学习
 
 - 正例高频但背景高频的词被拒绝；
-- exact content duplicate 不按页面数重复投票；near duplicate 目前只产生 SimHash
-  shadow 指标，不能宣称已经完成近重复限票；
+- 每个 URL/capture identity 独立投票，不按正文相同与否合并；
 - 没有足够正负语料时不产生高置信候选；
 - 独立窗口、缺席、reason-coded 失败和负向结果都可审计，`outside_top_k` 不被当成负
   证据；高重叠窗口只有 fixed-fold 稳定时才可走显式 fallback；
@@ -640,7 +686,7 @@ cutover；未来若同时改多个特征维度，也只做一次 schema bump，�
 ### 10.4 已接受的工程风险
 
 - 简单 DOM 可见性会保留部分 CSS 隐藏或模板文本；当前约束选择接受该误差，并通过
-  标签级排除、document presence、内容去重和正负对比缓解；
+  标签级排除、document presence 和正负对比缓解；
 - 只从成功 HTML 生成 reward 会产生采集成功偏差，benchmark 必须分别报告“未获得
   标签”和“得到低 reward”，不能把两者混合；链接模型只能学习成功抓取页面中的
   主题收益，无法学习超时、challenge 或不可达原因，这些继续由安全/调度事实处理；
@@ -652,11 +698,12 @@ cutover；未来若同时改多个特征维度，也只做一次 schema bump，�
 - miner 的 2–8 n-gram 会放大 CJK 长 run 的候选和邻接内存；当前两遍法先做便宜的
   DF/rate 门控后才为 survivors 分配边界邻接表，但第一遍仍保留候选和 cohesion 计数，
   真实语料的 CPU/内存峰值仍未完成测量；
-- exact digest 会把 readable text 完全相同但布局/链接图不同的页面合并为一票；这是
-  当前只从文本学习的明确取舍，不能把 SimHash shadow 当作已解决的近重复治理；
+- 相同正文的不同 capture 会独立进入 term-mining 语料，重复采集可能改变样本分布；
+  当前不以页面签名纠正这一偏差，必须在语料采集与 benchmark 中单独观测；
 - 弱 page score 不是校准概率，不能直接作为“页面模型准确率”展示；
-- fast-feedback 若只探索当前高分链接会形成选择偏差，必须保留有界随机探索和低
-  置信度样本预算；
+- fast-feedback 的硬优先级会改变三类样本的观测分布；长期未成功的 URL 可能持续
+  占据 `EXISTING_UNFETCHED` 高类。当前用每类独立概率、同类加权随机和每页一个上限
+  控制采样，必须按 class/reason/generation 监控并通过消融调参，不能把该分布误当总体；
 - URL 安全门、robots 或网络策略变化可能改变哪些样本能被观察到，但不能改变已经
   提取出的主题特征或把未观察结果写成负例。
 
@@ -665,8 +712,9 @@ cutover；未来若同时改多个特征维度，也只做一次 schema bump，�
 ## 11. 当前状态与下一步
 
 已经完成的代码改造包括：DOM/context-only 链接证据、独立 URL 安全门、共享 UAX #29
-lexical 层、schema v4 namespace/bottom-k 在线特征、topic-page-rule-v2 matcher、2–8
-多语言 term miner 与完整运行证据、content-addressed `LexiconSnapshot`、SimHash shadow、
+lexical 层、schema v4 namespace/bottom-k 在线特征、topic-page-rule-v2 matcher、三类
+hard-priority fast-feedback 与 generation 热更新、2–8
+多语言 term miner 与完整运行证据、content-addressed `LexiconSnapshot`、
 WAFT 冷启动置信度与 prediction-time calibration sidecar，以及人工批准词表门控和删除
 site-type/旧 URL-aware 主题分支。
 
@@ -676,9 +724,9 @@ site-type/旧 URL-aware 主题分支。
    分层的 precision/recall、ranking 和 coverage；
 2. 用 deterministic replay 验证 schema v4、prediction-time calibration、pending
    miss、reward shaping 和 bottom-k 的可重放性；
-3. 进行规则-only/FTRL-only/joint、不同 n-gram 范围、SimHash shadow、固定 folds 和
-   channel budget 的消融，决定哪些 shadow/探索策略可以进入生产；
-4. 评估 exact dedup/采集成功偏差和真实人工 APPROVED 后的词表增益，再设置 production
+3. 进行规则-only/FTRL-only/joint、不同 n-gram 范围、固定 folds 和 channel budget
+   的消融；
+4. 评估重复 capture/采集成功偏差和真实人工 APPROVED 后的词表增益，再设置 production
    rollout gate。
 
 在这些验证完成前，不增加 `content-state`、显式 `page-role`、`site-type` 或生产

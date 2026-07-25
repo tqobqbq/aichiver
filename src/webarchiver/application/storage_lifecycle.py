@@ -7,7 +7,6 @@ from webarchiver.application.artifact_storage_inventory import (
     ArtifactStorageAudit,
     audit_artifact_storage,
 )
-from webarchiver.application.artifact_storage_repair import repair_missing_artifact_storage_references
 
 
 __all__ = [
@@ -16,5 +15,4 @@ __all__ = [
     "audit_artifact_storage",
     "build_artifact_storage_health",
     "cleanup_orphan_artifacts",
-    "repair_missing_artifact_storage_references",
 ]

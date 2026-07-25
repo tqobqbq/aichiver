@@ -2,8 +2,8 @@
 
 Run as ``python -m webarchiver.site_ai.mcp_server``. The CLI agent registers this as an MCP
 server (see :func:`webarchiver.ai.cli_runtime.codex_mcp_config_flags` /
-:func:`build_claude_argv`). It serves the autonomous ``build`` surface plus legacy phase surfaces
-from :mod:`webarchiver.site_ai.mcp_meta`, reconstructing a scoped :class:`SiteAiToolContext`
+:func:`build_claude_argv`). It serves one autonomous build surface from
+:mod:`webarchiver.site_ai.mcp_meta`, reconstructing a scoped :class:`SiteAiToolContext`
 from per-run environment variables. The DB session uses whatever ``WEBARCHIVER_DATABASE_URL``
 the agent env carries — the low-privilege ``site_ai_agent`` role when provisioned, else a
 deliberately-unreachable DSN (queries then fail closed).
@@ -17,6 +17,7 @@ from __future__ import annotations
 import json
 import os
 import sys
+from collections.abc import Mapping
 from typing import Any, Callable
 
 from webarchiver.runtime_safety import disable_sqlalchemy_cext_runtime
@@ -30,6 +31,15 @@ from webarchiver.site_ai.mcp_meta import SiteAiMetaTools, dispatch_meta_tool
 
 PROTOCOL_VERSION = "2024-11-05"
 SERVER_INFO = {"name": "webarchiver-site-ai", "version": "1"}
+LEGACY_MCP_PHASE_ENV = "WEBARCHIVER_SITE_AI_MCP_PHASE"
+
+
+def validate_mcp_environment(environ: Mapping[str, str]) -> None:
+    """Reject the removed staged-phase protocol instead of silently widening it."""
+    if LEGACY_MCP_PHASE_ENV in environ:
+        raise ValueError(
+            f"{LEGACY_MCP_PHASE_ENV} is no longer supported; the MCP surface is build-only"
+        )
 
 
 def handle_request(meta: SiteAiMetaTools, request: dict[str, Any]) -> dict[str, Any] | None:
@@ -79,25 +89,37 @@ def serve(meta: SiteAiMetaTools, *, read_line: Callable[[], str] | None = None, 
 
 
 def build_context_from_env() -> Any:
-    """Reconstruct a phase-scoped :class:`SiteAiToolContext` from the per-turn agent env."""
+    """Reconstruct the scoped autonomous :class:`SiteAiToolContext`."""
+    validate_mcp_environment(os.environ)
     from webarchiver.application.archive_service import ArchiveService
     from webarchiver.db.session import SessionLocal
-    from webarchiver.site_ai.tools import SiteAiToolContext, require_site_ai_tool_phase
+    from webarchiver.site_ai.tools import SiteAiToolContext
+    from webarchiver.site_ai.review_assets import CANDIDATE_KNOWLEDGE_BASELINE_ENV
     from webarchiver.storage.factory import build_artifact_storage
 
-    phase = require_site_ai_tool_phase(os.environ.get("WEBARCHIVER_SITE_AI_MCP_PHASE"))
     apex_id = int(os.environ.get("WEBARCHIVER_SITE_AI_MCP_APEX_ID", "0") or 0)
     script_tables = tuple(t for t in (os.environ.get("WEBARCHIVER_SITE_AI_MCP_SCRIPT_TABLES", "") or "").split(",") if t.strip())
+    raw_candidate_baseline = os.environ.get(CANDIDATE_KNOWLEDGE_BASELINE_ENV)
+    candidate_baseline = None
+    if raw_candidate_baseline is not None:
+        parsed_baseline = json.loads(raw_candidate_baseline)
+        if not isinstance(parsed_baseline, dict):
+            raise ValueError("candidate knowledge baseline must be a JSON object")
+        candidate_baseline = {
+            str(path): str(digest)
+            for path, digest in parsed_baseline.items()
+        }
     return SiteAiToolContext(
         db=SessionLocal(),
         apex_domain_id=apex_id,
         apex_hostname=os.environ.get("WEBARCHIVER_SITE_AI_MCP_APEX_HOSTNAME", ""),
-        phase=phase,
+        phase="build",
         storage=build_artifact_storage(),
         archive_service=ArchiveService(),
         package_path=os.environ.get("WEBARCHIVER_SITE_AI_MCP_PACKAGE_PATH") or None,
         reference_root=os.environ.get("WEBARCHIVER_SITE_AI_MCP_REFERENCE_ROOT") or None,
         script_table_names=script_tables,
+        candidate_knowledge_baseline=candidate_baseline,
     )
 
 

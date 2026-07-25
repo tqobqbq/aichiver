@@ -121,6 +121,236 @@ _LIVE_PROVENANCE_FIELDS = frozenset(
         "updated_at",
     }
 )
+_OVERMASK_PAGE_RATIO = 0.95
+_MAX_OVERMASK_FIELD_EVIDENCE = 4
+_GENERATED_CODE_POLICY_PROFILE = "webarchiver-generated-code-capabilities-v2"
+_FORBIDDEN_IMPORT_ROOTS = frozenset(
+    {
+        "builtins",
+        "ctypes",
+        "ftplib",
+        "httpx",
+        "importlib",
+        "inspect",
+        "multiprocessing",
+        "os",
+        "requests",
+        "resource",
+        "shutil",
+        "signal",
+        "smtplib",
+        "socket",
+        "sqlite3",
+        "sqlalchemy",
+        "subprocess",
+        "sys",
+        "telnetlib",
+        "tempfile",
+        "webbrowser",
+    }
+)
+_FORBIDDEN_CALL_NAMES = frozenset(
+    {
+        "__import__",
+        "breakpoint",
+        "compile",
+        "delattr",
+        "eval",
+        "exec",
+        "getattr",
+        "globals",
+        "input",
+        "locals",
+        "open",
+        "setattr",
+        "vars",
+    }
+)
+_FORBIDDEN_ATTRIBUTE_NAMES = frozenset(
+    {
+        "__bases__",
+        "__code__",
+        "__globals__",
+        "__mro__",
+        "__subclasses__",
+        "connect",
+        "connection",
+        "db",
+        "environ",
+        "execute",
+        "exists",
+        "expanduser",
+        "getenv",
+        "glob",
+        "group",
+        "hardlink_to",
+        "is_block_device",
+        "is_char_device",
+        "is_dir",
+        "is_fifo",
+        "is_file",
+        "is_mount",
+        "is_socket",
+        "is_symlink",
+        "iterdir",
+        "lchmod",
+        "link_to",
+        "lstat",
+        "mkdir",
+        "open",
+        "owner",
+        "popen",
+        "query",
+        "read_bytes",
+        "readlink",
+        "read_text",
+        "rename",
+        "replace",
+        "rglob",
+        "rmdir",
+        "runtime",
+        "samefile",
+        "session",
+        "stat",
+        "symlink_to",
+        "system",
+        "touch",
+        "unlink",
+        "walk",
+        "write_bytes",
+        "write_text",
+    }
+)
+
+# Generated modules are imported into a process that owns an isolated database
+# and artifact store.  A blacklist alone is not a capability boundary: an
+# otherwise innocent-looking project helper can re-export a session, filesystem
+# handle, or networking client under any alias.  Keep imports default-deny and
+# expose only the deterministic helpers each generated role actually needs.
+_GENERATED_CODE_ROLES = frozenset({"crawler", "router", "plans"})
+_CRAWLER_AND_PLAN_MODULE_IMPORTS = frozenset(
+    {
+        "base64",
+        "hashlib",
+        "html",
+        "json",
+        "math",
+        "re",
+    }
+)
+_COMMON_GENERATED_FROM_IMPORTS: dict[str, frozenset[str]] = {
+    "__future__": frozenset({"annotations"}),
+    "re": frozenset(
+        {
+            "compile",
+            "escape",
+            "findall",
+            "finditer",
+            "fullmatch",
+            "match",
+            "search",
+            "split",
+            "sub",
+        }
+    ),
+    "typing": frozenset(
+        {
+            "Any",
+            "Iterable",
+            "Mapping",
+            "Sequence",
+        }
+    ),
+    "urllib.parse": frozenset(
+        {
+            "parse_qs",
+            "parse_qsl",
+            "quote",
+            "quote_plus",
+            "unquote",
+            "unquote_plus",
+            "urlencode",
+            "urljoin",
+            "urlsplit",
+            "urlunsplit",
+        }
+    ),
+}
+_CRAWLER_AND_PLAN_FROM_IMPORTS: dict[str, frozenset[str]] = {
+    **_COMMON_GENERATED_FROM_IMPORTS,
+    "collections": frozenset({"Counter", "OrderedDict", "defaultdict", "deque"}),
+    "datetime": frozenset(
+        {"UTC", "date", "datetime", "time", "timedelta", "timezone"}
+    ),
+    "hashlib": frozenset({"md5", "sha1", "sha256", "sha512"}),
+    "html": frozenset({"escape", "unescape"}),
+    "json": frozenset({"JSONDecodeError", "dumps", "loads"}),
+    "math": frozenset(
+        {
+            "ceil",
+            "floor",
+            "isfinite",
+            "isnan",
+            "log",
+            "log10",
+            "sqrt",
+        }
+    ),
+    "webarchiver.script_api": frozenset(
+        {
+            "BudgetExhausted",
+            "FetchResponse",
+            "RateLimitDecision",
+            "capture_routed_url",
+            "database_pool_status",
+            "fetch_http",
+            "fetch_playwright",
+            "flush_database_writes",
+            "lookup_url",
+            "plan_progress",
+            "render_routed_url",
+            "require_rate_limit",
+            "reserve_rate_limit",
+            "store_artifact",
+            "submit_url",
+            "submit_urls",
+            "table_delete",
+            "table_ensure",
+            "table_insert",
+            "table_select",
+            "table_update",
+        }
+    ),
+}
+_ALLOWED_GENERATED_MODULE_IMPORTS_BY_ROLE: dict[str, frozenset[str]] = {
+    "crawler": _CRAWLER_AND_PLAN_MODULE_IMPORTS,
+    "plans": _CRAWLER_AND_PLAN_MODULE_IMPORTS,
+    # A router is a pure URL-to-relative-script decision. Regex and URL parsing
+    # cover that job without exposing storage, filesystem, or runtime helpers.
+    "router": frozenset({"re"}),
+}
+_ALLOWED_GENERATED_FROM_IMPORTS_BY_ROLE: dict[
+    str, dict[str, frozenset[str]]
+] = {
+    "crawler": {
+        **_CRAWLER_AND_PLAN_FROM_IMPORTS,
+        "pathlib": frozenset({"Path"}),
+        "scripts.system.script_base": frozenset({"ScriptBase", "ScriptRequestSpec"}),
+        "scripts.system.site_script_base": frozenset(
+            {"ScriptBase", "ScriptRequestSpec", "SiteScript"}
+        ),
+    },
+    "plans": _CRAWLER_AND_PLAN_FROM_IMPORTS,
+    "router": _COMMON_GENERATED_FROM_IMPORTS,
+}
+_FORBIDDEN_NAME_REFERENCES = frozenset(
+    {
+        *_FORBIDDEN_CALL_NAMES,
+        *_FORBIDDEN_IMPORT_ROOTS,
+        "__builtins__",
+        "builtins",
+    }
+)
 
 
 class DraftValidationError(RuntimeError):
@@ -165,13 +395,42 @@ def validate_agent_draft(
     if script_stems != codec_stems:
         issues.append("numbered crawler/codec stems must form an exact bijection")
 
+    declared_python_files = _declared_python_files(
+        root,
+        scripts=scripts,
+        router=router,
+        plans=plans,
+    )
+    undeclared_python_files = _undeclared_python_files(
+        root,
+        declared=declared_python_files,
+    )
+    generated_code_path_issues = [
+        "undeclared Python file in agent draft is not allowed: " + relative
+        for relative in undeclared_python_files
+    ]
+    issues.extend(generated_code_path_issues)
+
+    generated_code_capability_issues: dict[str, list[str]] = {}
     for path in scripts:
         issues.extend(_validate_crawler_script(path))
+        policy_issues = validate_generated_code_capabilities(path, role="crawler")
+        if policy_issues:
+            generated_code_capability_issues[path.name] = policy_issues
+            issues.extend(policy_issues)
     if router is not None:
         issues.extend(_validate_module_exports(router, {"route_url"}, label="router"))
+        policy_issues = validate_generated_code_capabilities(router, role="router")
+        if policy_issues:
+            generated_code_capability_issues[router.name] = policy_issues
+            issues.extend(policy_issues)
     if plans is not None:
         required_plans = {entry.split(":", 1)[1] for entry in artifacts.plans}
         issues.extend(_validate_module_exports(plans, required_plans, label="plans"))
+        policy_issues = validate_generated_code_capabilities(plans, role="plans")
+        if policy_issues:
+            generated_code_capability_issues[plans.name] = policy_issues
+            issues.extend(policy_issues)
 
     plans_by_codec: dict[str, Plan] = {}
     templates_by_codec: dict[str, Template] = {}
@@ -226,6 +485,8 @@ def validate_agent_draft(
     historical_round_trip_failures: dict[str, list[dict[str, object]]] = {}
     runtime_contract_checks: list[dict[str, object]] = []
     runtime_contract_issues: list[dict[str, object]] = []
+    overmask_issues: list[str] = []
+    overmask_evidence: dict[str, dict[str, object]] = {}
     router_repair_targets: list[dict[str, object]] = []
     primary_content_evidence: list[dict[str, object]] = []
     primary_content_issues: list[str] = []
@@ -234,6 +495,11 @@ def validate_agent_draft(
         and isinstance(apex_domain_id, int)
         and apex_domain_id > 0
         and storage_factory is not None
+        # Never import or execute a generated router after its capability
+        # policy failed.  Continue the data-only codec checks so the model gets
+        # a useful combined report, but make this branch a real pre-import gate.
+        and not generated_code_capability_issues
+        and not generated_code_path_issues
         and router is not None
         and codecs
         and len(plans_by_codec) == len(codecs)
@@ -300,6 +566,17 @@ def validate_agent_draft(
                     continue
 
                 if strict_live_contract:
+                    overmask_issue, overmask_row = _overmask_audit(
+                        codec_name,
+                        templates_by_codec[codec_name],
+                        plans_by_codec[codec_name],
+                        codec_samples,
+                    )
+                    overmask_evidence[codec_name] = overmask_row
+                    if overmask_issue:
+                        overmask_issues.append(overmask_issue)
+                        issues.append(overmask_issue)
+
                     contract_checks, contract_failures = (
                         _validate_runtime_contract_samples(
                             codec_name,
@@ -448,6 +725,8 @@ def validate_agent_draft(
         "historical_round_trip_failures": historical_round_trip_failures,
         "runtime_contract_checks": runtime_contract_checks,
         "runtime_contract_issues": runtime_contract_issues,
+        "overmask_issues": overmask_issues,
+        "overmask_evidence": overmask_evidence,
         "semantic_review_targets": review_targets,
         "semantic_review_evidence": semantic_review_evidence,
         "shared_markup_targets": shared_markup_targets,
@@ -468,6 +747,23 @@ def validate_agent_draft(
         "live_check_contract_issues": live_check_contract_issues,
         "primary_content_evidence": primary_content_evidence,
         "primary_content_issues": primary_content_issues,
+        "generated_code_capability_policy": {
+            "profile": _GENERATED_CODE_POLICY_PROFILE,
+            "passed": not generated_code_capability_issues
+            and not generated_code_path_issues,
+            "inspected_files": [
+                path.name
+                for path in (
+                    *scripts,
+                    *([router] if router is not None else []),
+                    *([plans] if plans is not None else []),
+                )
+            ],
+            "declared_python_files": declared_python_files,
+            "undeclared_python_files": undeclared_python_files,
+            "path_issues": generated_code_path_issues,
+            "issues": generated_code_capability_issues,
+        },
         "artifact_sha256": {
             path.name: _sha256(path)
             for path in (
@@ -703,6 +999,21 @@ def _validate_primary_content_samples(
             row["runtime_enrichment_fields_deferred_to_live"] = (
                 deferred_primary_fields
             )
+        if check.primary_content_fields and not codec_primary_fields:
+            # Every declared primary field is deferred to runtime enrichment,
+            # so historical evidence proves nothing about detail content and
+            # the static gate would pass on extraction that never happens
+            # (the r104 overmask false positive). Primary detail content must
+            # be owned by the codec data path.
+            issue = (
+                f"live check {crawler}: every primary_content_field is deferred "
+                "to runtime_enrichment; the codec itself must extract at least "
+                "one primary content field from page evidence"
+            )
+            issues.append(issue)
+            row["issues"] = [issue]
+            evidence.append(row)
+            continue
         if plan is None or not samples:
             issue = (
                 f"live check {crawler}: detail primary content has no routed "
@@ -766,6 +1077,103 @@ def _validate_primary_content_samples(
             row["issues"] = []
         evidence.append(row)
     return issues, evidence
+
+
+def _overmask_audit(
+    codec_name: str,
+    template: Template,
+    plan: Plan,
+    samples: Sequence[dict | str],
+) -> tuple[str | None, dict[str, object]]:
+    """Reject codecs whose round-trip success hides structural overmasking.
+
+    A codec can pass byte round-trip while extracting nothing: every subtree
+    behind ``assert-depth=none``/``self``/``opaque`` masks the page instead of
+    proving it. This audit fails deterministically when routed samples yield an
+    empty stored record or when declared masks cover nearly the whole page, so
+    static validation can no longer report success on extraction that never
+    happened (the r104 false positive).
+    """
+
+    stored_fields = {
+        hole.field
+        for hole in template.walk_holes()
+        if hole.stored and not hole.opaque and hole.extract
+    }
+    per_sample: list[dict[str, object]] = []
+    empty_samples = 0
+    overmasked_samples = 0
+    for index, sample in enumerate(samples):
+        html = sample_html(sample)
+        page_bytes = len(html.encode("utf-8"))
+        try:
+            result = assert_extract(plan, html)
+        except Exception:
+            # Extraction errors surface through the round-trip gate already.
+            continue
+        field_keys = [
+            key
+            for key, value in _flatten_record(result.extracted).items()
+            if key.rsplit(".", 1)[-1] not in _LIVE_PROVENANCE_FIELDS
+            and any(str(item).strip() for item in value)
+        ]
+        masked_bytes = sum(
+            max(0, int(mask.page_end) - int(mask.page_start))
+            for mask in result.masks
+        )
+        masked_ratio = (masked_bytes / page_bytes) if page_bytes else 0.0
+        sample_row: dict[str, object] = {
+            "sample_index": index,
+            "capture_id": (
+                sample.get("capture_id") if isinstance(sample, dict) else None
+            ),
+            "extracted_field_key_count": len(field_keys),
+            "masked_bytes": masked_bytes,
+            "page_bytes": page_bytes,
+            "masked_ratio": round(masked_ratio, 4),
+        }
+        if not field_keys:
+            empty_samples += 1
+            sample_row["extracted_field_keys"] = []
+        if masked_ratio >= _OVERMASK_PAGE_RATIO:
+            overmasked_samples += 1
+            sample_row["overmasked"] = True
+            sample_row["mask_fields"] = sorted(
+                {str(mask.field) for mask in result.masks}
+            )[:_MAX_OVERMASK_FIELD_EVIDENCE]
+        per_sample.append(sample_row)
+    evidence: dict[str, object] = {
+        "codec": codec_name,
+        "stored_field_count": len(stored_fields),
+        "sample_count": len(per_sample),
+        "empty_record_samples": empty_samples,
+        "overmasked_samples": overmasked_samples,
+        "samples": per_sample,
+    }
+    if per_sample and empty_samples == len(per_sample):
+        return (
+            f"{codec_name}: extraction is empty on every routed sample "
+            "(field_key_count=0 beyond provenance); round-trip success came "
+            "from masking, not extraction — narrow assert-depth=none/opaque "
+            "scopes and declare real data holes",
+            evidence,
+        )
+    if per_sample and overmasked_samples == len(per_sample):
+        return (
+            f"{codec_name}: declared masks cover >="
+            f"{int(_OVERMASK_PAGE_RATIO * 100)}% of every routed page; "
+            "the codec asserts almost nothing — replace broad "
+            "assert-depth=none/self/opaque scopes with structural assertions "
+            "and extracted fields",
+            evidence,
+        )
+    if not stored_fields:
+        return (
+            f"{codec_name}: codec declares no stored extractable fields; "
+            "every hole is opaque, derived, default, or extract=false",
+            evidence,
+        )
+    return None, evidence
 
 
 def _validate_runtime_contract_samples(
@@ -1534,6 +1942,49 @@ def _paths(root: Path, names: list[str], label: str, issues: list[str]) -> list[
     return paths
 
 
+def _declared_python_files(
+    root: Path,
+    *,
+    scripts: Sequence[Path],
+    router: Path | None,
+    plans: Path | None,
+) -> list[str]:
+    """Return the exact Python path set eligible for package promotion."""
+
+    resolved_root = root.expanduser().resolve(strict=False)
+    declared: set[str] = set()
+    declared_paths = (
+        *scripts,
+        *([router] if router is not None else []),
+        *([plans] if plans is not None else []),
+    )
+    for path in declared_paths:
+        try:
+            relative = path.relative_to(resolved_root).as_posix()
+        except ValueError:
+            # ``_path`` already reports an escaping declaration. Do not turn it
+            # into an allowed lexical name while checking the rest of the tree.
+            continue
+        if relative.endswith(".py"):
+            declared.add(relative)
+    return sorted(declared)
+
+
+def _undeclared_python_files(root: Path, *, declared: Sequence[str]) -> list[str]:
+    """Find every promotable Python file outside the finish declaration."""
+
+    resolved_root = root.expanduser().resolve(strict=False)
+    if not resolved_root.is_dir():
+        return []
+    declared_set = set(declared)
+    found = {
+        path.relative_to(resolved_root).as_posix()
+        for path in resolved_root.rglob("*.py")
+        if path.is_file() or path.is_symlink()
+    }
+    return sorted(found - declared_set)
+
+
 def _path(root: Path, name: str, label: str, issues: list[str]) -> Path | None:
     try:
         path = resolve_under(root, name, label=f"agent draft {label}")
@@ -1567,6 +2018,179 @@ def _validate_crawler_script(path: Path) -> list[str]:
     if not subclasses:
         issues.append(f"{path.name}: crawler must subclass ScriptBase or SiteScript")
     return issues
+
+
+def validate_generated_code_capabilities(
+    path: str | Path,
+    *,
+    role: str | None = None,
+) -> list[str]:
+    """Reject generated code that bypasses the public, host-scoped script API.
+
+    Draft modules execute inside a process that owns the isolated database and
+    proxy pool.  Prompt instructions are not a security boundary, so reject
+    direct filesystem, process, environment, database, and network capabilities
+    before importing any generated crawler, router, or plan.
+    """
+
+    path = Path(path)
+    generated_role = _generated_code_role(path, role)
+    if generated_role not in _GENERATED_CODE_ROLES:
+        return [
+            f"{path.name}: generated-code capability policy: unknown generated "
+            f"code role {generated_role!r}"
+        ]
+    try:
+        tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
+    except (OSError, SyntaxError, UnicodeError) as exc:
+        return [
+            f"{path.name}: generated-code capability policy: Python source "
+            f"could not be inspected ({type(exc).__name__})"
+        ]
+
+    findings: set[str] = set()
+    pathlib_aliases = {
+        str(alias.asname or alias.name)
+        for node in ast.walk(tree)
+        if isinstance(node, ast.ImportFrom)
+        and node.level == 0
+        and node.module == "pathlib"
+        for alias in node.names
+        if alias.name == "Path"
+    }
+    parents = {
+        child: parent
+        for parent in ast.walk(tree)
+        for child in ast.iter_child_nodes(parent)
+    }
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            for alias in node.names:
+                _check_generated_import(
+                    alias.name,
+                    None,
+                    findings,
+                    role=generated_role,
+                )
+        elif isinstance(node, ast.ImportFrom):
+            module = str(node.module or "")
+            if node.level:
+                findings.add("relative imports are not allowed")
+            for alias in node.names:
+                _check_generated_import(
+                    module,
+                    alias.name,
+                    findings,
+                    role=generated_role,
+                )
+        elif isinstance(node, ast.Call):
+            if isinstance(node.func, ast.Name) and node.func.id in _FORBIDDEN_CALL_NAMES:
+                findings.add(f"call to {node.func.id} is not allowed")
+            if (
+                isinstance(node.func, ast.Name)
+                and node.func.id in {"Path", "_Path"}
+                and node.args
+                and isinstance(node.args[0], ast.Constant)
+                and isinstance(node.args[0].value, str)
+                and node.args[0].value.startswith("/")
+            ):
+                findings.add("absolute filesystem paths are not allowed")
+            if isinstance(node.func, ast.Name) and node.func.id in pathlib_aliases:
+                if not (
+                    len(node.args) == 1
+                    and isinstance(node.args[0], ast.Name)
+                    and node.args[0].id == "__file__"
+                    and not node.keywords
+                ):
+                    findings.add(
+                        "pathlib.Path is allowed only for the standard "
+                        "Path(__file__) package scaffold"
+                    )
+        if isinstance(node, ast.Name):
+            if node.id in _FORBIDDEN_NAME_REFERENCES:
+                findings.add(f"name {node.id} is not allowed")
+            elif (
+                node.id.startswith("__")
+                and node.id.endswith("__")
+                and node.id != "__file__"
+            ):
+                findings.add(f"dunder name {node.id} is not allowed")
+            if node.id in pathlib_aliases and isinstance(node.ctx, ast.Load):
+                parent = parents.get(node)
+                if not (
+                    isinstance(parent, ast.Call)
+                    and parent.func is node
+                ):
+                    findings.add(
+                        "pathlib.Path may not be aliased or passed as a value"
+                    )
+        if isinstance(node, ast.Attribute):
+            if node.attr in _FORBIDDEN_ATTRIBUTE_NAMES:
+                findings.add(f"attribute {node.attr} is not allowed")
+            elif node.attr.startswith("_"):
+                findings.add(f"private attribute {node.attr} is not allowed")
+
+    return [
+        f"{path.name}: generated-code capability policy: {finding}"
+        for finding in sorted(findings)
+    ]
+
+
+def _generated_code_role(path: Path, role: str | None) -> str:
+    if role is not None:
+        return str(role).strip().lower()
+    if path.name == "router.py":
+        return "router"
+    if path.name == "plans.py":
+        return "plans"
+    # Standalone capability checks historically used arbitrary filenames for
+    # crawler snippets. Full draft validation always supplies the role.
+    return "crawler"
+
+
+def _check_generated_import(
+    module: str,
+    imported_name: str | None,
+    findings: set[str],
+    *,
+    role: str,
+) -> None:
+    normalized = str(module or "").strip()
+    if not normalized:
+        findings.add("import with no absolute module is not allowed")
+        return
+    if imported_name is None:
+        if normalized in _ALLOWED_GENERATED_MODULE_IMPORTS_BY_ROLE[role]:
+            return
+        if normalized.split(".", 1)[0] in _FORBIDDEN_IMPORT_ROOTS:
+            findings.add(f"import {normalized} is not allowed")
+            return
+        findings.add(
+            f"import {normalized} is not in the generated-code allowlist"
+        )
+        return
+    allowed_names = _ALLOWED_GENERATED_FROM_IMPORTS_BY_ROLE[role].get(normalized)
+    if allowed_names is None:
+        if normalized.split(".", 1)[0] in _FORBIDDEN_IMPORT_ROOTS:
+            findings.add(f"import {normalized} is not allowed")
+            return
+        if normalized == "webarchiver" or normalized.startswith("webarchiver."):
+            findings.add(
+                f"internal import {normalized} is not allowed; use "
+                "webarchiver.script_api"
+            )
+            return
+        findings.add(
+            f"import from {normalized} is not in the generated-code allowlist"
+        )
+        return
+    name = str(imported_name or "").strip()
+    if name == "*":
+        findings.add(f"wildcard import from {normalized} is not allowed")
+    elif name not in allowed_names:
+        findings.add(
+            f"import {name} from {normalized} is not in the generated-code allowlist"
+        )
 
 
 def _semantic_review_issue(
@@ -1815,5 +2439,6 @@ def _sha256(path: Path) -> str:
 __all__ = [
     "DraftValidationError",
     "REQUIRED_CRAWLER_EXPORTS",
+    "validate_generated_code_capabilities",
     "validate_agent_draft",
 ]

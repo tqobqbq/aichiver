@@ -106,7 +106,7 @@ def run_replay_capture(args: object, *, archive_service: object) -> None:
 
 _RESET_URLS_SQL = (
     "UPDATE get_urls SET score=0, topic_score=0, uncertainty=100, "
-    "content_signature=NULL, suppression_reason=NULL, last_attempted_at=NULL, "
+    "suppression_reason=NULL, last_attempted_at=NULL, "
     "last_success_at=NULL, last_capture_id=NULL, last_http_status=NULL, "
     "last_error_kind=NULL, consecutive_failures=0"
 )

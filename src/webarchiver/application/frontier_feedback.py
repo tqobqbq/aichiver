@@ -61,25 +61,20 @@ def shaped_training_reward(
     page_topic_score: int,
     page_quality: object,
     relevant_child_count: object,
-    duplicate: bool = False,
 ) -> tuple[float, dict[str, object]]:
     """Map page evidence to the bounded FTRL reward scale.
 
     Quality discounts only the topic term-count reward — hub credit already
     presumes a low-content page, discounting it twice would erase it.
-    Duplicate content is an explicit negative signal when supplied by a
-    caller that has an exact-content duplicate decision; the default keeps
-    the reward path fail-open while that evidence remains shadow-only.
     """
     topic_reward = training_reward(page_topic_score)
     factor = quality_factor(page_quality)
     credit = hub_credit(relevant_child_count)
-    reward = 0.0 if duplicate else max(topic_reward * factor, credit)
+    reward = max(topic_reward * factor, credit)
     components: dict[str, object] = {
         "topic_reward": topic_reward,
         "quality_factor": factor,
         "hub_credit": credit,
-        "duplicate": duplicate,
     }
     return round(reward, 4), components
 

@@ -398,8 +398,8 @@ host_count、min_hosts、max_host_fraction 及其 evidence 字段全部删除。
 - `extract/readable_text.py` 不检查 CSS、`hidden` 或 ARIA 可见性；正文只按标签排除
   非正文节点，class/id/role/aria 不再删除主题文本；
 - `scoring/term_mining.py` 与 `application/topic_term_mining.py` 使用文档 presence、
-  正负文档率、lift、weighted log-odds、无空格字符边界熵、exact-content 去重和
-  低重叠 run 稳定性；人工 APPROVED 后才回流运行时词表；
+  正负文档率、lift、weighted log-odds、无空格字符边界熵和低重叠 run 稳定性；
+  每个 URL/capture identity 独立投票，人工 APPROVED 后才回流运行时词表；
 - `parsing/page_classifier.py`、site-type 字段、URL/path term miner、host evidence 和
   旧 asset suffix relevance 分支已删除。
 

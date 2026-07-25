@@ -7,8 +7,8 @@ only spawns and parses the CLI process.
 
 The process is launched through ``run_process_tree`` so child processes are in a
 separate process group and can be cleaned up after each hard permission boundary.
-Argv construction is unit-tested; top-level ``--cd``/``--sandbox`` flags are placed
-before ``resume`` so the CLI applies them to the resumed process.
+Argv construction is unit-tested.  A named Codex permission profile supplies the
+filesystem and direct-network boundary for both fresh and resumed processes.
 """
 
 from __future__ import annotations
@@ -17,13 +17,19 @@ import hashlib
 import json
 import math
 import os
+import platform
 import re
+import secrets
+import shutil
+import stat
 import subprocess
 import tempfile
 import time
+import tomllib
 from collections import Counter
 from pathlib import Path
 from typing import Any
+from uuid import UUID
 
 from webarchiver.ai.cli_runtime import (
     _session_id_from_events,
@@ -39,6 +45,14 @@ from webarchiver.ai.cli_runtime import (
 from webarchiver.runtime_safety import sqlalchemy_cext_disabled_env
 from webarchiver.site_ai.agent_lease import parse_control_envelope_json
 from webarchiver.site_ai.agent_supervisor import AgentTurnResult
+from webarchiver.site_ai.model_visibility import (
+    ModelVisibleLeakageError,
+    audit_codex_rollout,
+    audit_model_visible_value,
+    merge_model_visibility_audits,
+    model_boundary_forbidden_values,
+)
+from webarchiver.site_ai.mcp_runtime import site_ai_mcp_pythonpath
 
 
 class CodexAgentTurnError(RuntimeError):
@@ -48,9 +62,13 @@ class CodexAgentTurnError(RuntimeError):
         *,
         metrics: dict[str, object] | None = None,
         timed_out: bool = False,
+        budget_exhausted: bool = False,
+        inconclusive: bool = False,
     ) -> None:
         self.metrics = dict(metrics or {})
         self.timed_out = bool(timed_out)
+        self.budget_exhausted = bool(budget_exhausted)
+        self.inconclusive = bool(inconclusive)
         super().__init__(message)
 
 
@@ -63,10 +81,39 @@ SITE_AI_CODEX_ALLOWED_MODELS = (
 )
 SITE_AI_CODEX_MODEL_ENV = "WEBARCHIVER_SITE_AI_CODEX_MODEL"
 SITE_AI_CODEX_FALLBACK_MODE = "explicit_new_run_only"
-SITE_AI_CODEX_REASONING_EFFORT = "xhigh"
+SITE_AI_CODEX_DEFAULT_REASONING_EFFORT = "xhigh"
+SITE_AI_CODEX_ALLOWED_REASONING_EFFORTS = (
+    "low",
+    "medium",
+    "high",
+    SITE_AI_CODEX_DEFAULT_REASONING_EFFORT,
+    "max",
+    "ultra",
+)
+# Provider capability is a model/effort pair, not two independent allowlists.
+# Luna currently rejects ``ultra``; Terra and Sol expose the complete effort
+# vocabulary.  Keep the union above for CLI parsing and report schemas, while
+# every launch is validated against this model-specific matrix.
+SITE_AI_CODEX_REASONING_EFFORTS_BY_MODEL = {
+    SITE_AI_CODEX_DEFAULT_MODEL: SITE_AI_CODEX_ALLOWED_REASONING_EFFORTS[:-1],
+    "gpt-5.6-terra": SITE_AI_CODEX_ALLOWED_REASONING_EFFORTS,
+    "gpt-5.6-sol": SITE_AI_CODEX_ALLOWED_REASONING_EFFORTS,
+}
+SITE_AI_CODEX_REASONING_EFFORT_ENV = "WEBARCHIVER_SITE_AI_CODEX_REASONING_EFFORT"
 SITE_AI_CODEX_TIMEOUT_SECONDS: float | None = None
-SITE_AI_CODEX_SELECT_TIMEOUT_SECONDS = 180.0
-SITE_AI_CODEX_SELECT_TIMEOUT_ENV = "WEBARCHIVER_SITE_AI_SELECT_TIMEOUT_SECONDS"
+SITE_AI_CODEX_STREAM_BUDGET_PROFILE = "webarchiver-codex-stream-budget-v1"
+SITE_AI_CODEX_STREAM_MAX_TOOL_CALLS = 160
+SITE_AI_CODEX_STREAM_MAX_CUMULATIVE_TOTAL_TOKENS = 12_000_000
+SITE_AI_CODEX_STREAM_MAX_UNCACHED_INPUT_OUTPUT_TOKENS = 1_000_000
+SITE_AI_CODEX_STREAM_MAX_TOOL_CALLS_ENV = (
+    "WEBARCHIVER_SITE_AI_CODEX_STREAM_MAX_TOOL_CALLS"
+)
+SITE_AI_CODEX_STREAM_MAX_CUMULATIVE_TOTAL_TOKENS_ENV = (
+    "WEBARCHIVER_SITE_AI_CODEX_STREAM_MAX_CUMULATIVE_TOTAL_TOKENS"
+)
+SITE_AI_CODEX_STREAM_MAX_UNCACHED_INPUT_OUTPUT_TOKENS_ENV = (
+    "WEBARCHIVER_SITE_AI_CODEX_STREAM_MAX_UNCACHED_INPUT_OUTPUT_TOKENS"
+)
 SITE_AI_CODEX_UNIFIED_EXEC = True
 SITE_AI_CODEX_SHELL_SNAPSHOT = False
 # A provider can finish a useful tool turn without writing the structured
@@ -78,11 +125,45 @@ SITE_AI_CODEX_INCOMPLETE_RESUME_LIMIT_ENV = (
 )
 SITE_AI_CODEX_PROTOCOL_RECOVERY_LIMIT = 1
 SITE_AI_CODEX_INVALID_ENVELOPE_RECOVERY_LIMIT = 1
+SITE_AI_CODEX_PERMISSION_PROFILE = "webarchiver_site_ai_isolated"
+SITE_AI_CODEX_PERMISSION_RUNTIME = "minimal_runtime_plus_workspace"
+SITE_AI_CODEX_MCP_SERVER = "webarchiver"
+SITE_AI_CODEX_HOME_ENV = "WEBARCHIVER_SITE_AI_CODEX_HOME"
+SITE_AI_CODEX_HOME_MARKER = ".webarchiver-site-ai-codex-home.json"
+SITE_AI_CODEX_HOME_PROFILE = "webarchiver-site-ai-codex-home-v1"
+SITE_AI_CODEX_STREAM_BUDGET_STATE = ".webarchiver-site-ai-stream-budget.json"
+SITE_AI_CODEX_DISABLED_FEATURES = (
+    "apps",
+    "browser_use",
+    "browser_use_external",
+    "browser_use_full_cdp_access",
+    "computer_use",
+    "enable_mcp_apps",
+    "goals",
+    "hooks",
+    "image_generation",
+    "in_app_browser",
+    "multi_agent",
+    "multi_agent_v2",
+    "network_proxy",
+    "plugin_sharing",
+    "plugins",
+    "remote_plugin",
+    "skill_mcp_dependency_install",
+    "skill_search",
+    "standalone_web_search",
+    "web_search_cached",
+    "web_search_request",
+    "workspace_dependencies",
+)
 _PROVIDER_CONTINUE_ACTION = "continue"
 
 
-def site_ai_codex_model_policy(model: str | None = None) -> dict[str, object]:
-    """Describe the selected model and the deliberately non-automatic fallback policy."""
+def site_ai_codex_model_policy(
+    model: str | None = None,
+    reasoning_effort: str | None = None,
+) -> dict[str, object]:
+    """Describe the fixed model/effort pair and non-automatic fallback policy."""
     if model is not None:
         selected = model.strip()
         source = "argument"
@@ -92,9 +173,35 @@ def site_ai_codex_model_policy(model: str | None = None) -> dict[str, object]:
     if not selected:
         selected = SITE_AI_CODEX_DEFAULT_MODEL
     valid = selected in SITE_AI_CODEX_ALLOWED_MODELS
+    if reasoning_effort is not None:
+        selected_effort = reasoning_effort.strip()
+        effort_source = "argument"
+    else:
+        selected_effort = os.environ.get(
+            SITE_AI_CODEX_REASONING_EFFORT_ENV,
+            "",
+        ).strip()
+        effort_source = "environment" if selected_effort else "default"
+    if not selected_effort:
+        selected_effort = SITE_AI_CODEX_DEFAULT_REASONING_EFFORT
+    allowed_efforts = (
+        SITE_AI_CODEX_REASONING_EFFORTS_BY_MODEL[selected]
+        if valid
+        else ()
+    )
+    effort_valid = selected_effort in allowed_efforts
     allowed_fallbacks = (
         list(SITE_AI_CODEX_ALLOWED_MODELS[SITE_AI_CODEX_ALLOWED_MODELS.index(selected) + 1 :])
         if valid
+        else []
+    )
+    allowed_effort_fallbacks = (
+        list(
+            allowed_efforts[
+                allowed_efforts.index(selected_effort) + 1 :
+            ]
+        )
+        if effort_valid
         else []
     )
     return {
@@ -103,7 +210,17 @@ def site_ai_codex_model_policy(model: str | None = None) -> dict[str, object]:
         "selection_valid": valid,
         "default_model": SITE_AI_CODEX_DEFAULT_MODEL,
         "allowed_models": list(SITE_AI_CODEX_ALLOWED_MODELS),
-        "reasoning_effort": SITE_AI_CODEX_REASONING_EFFORT,
+        "reasoning_effort": selected_effort,
+        "reasoning_effort_selection_source": effort_source,
+        "reasoning_effort_selection_valid": effort_valid,
+        "default_reasoning_effort": SITE_AI_CODEX_DEFAULT_REASONING_EFFORT,
+        "allowed_reasoning_efforts": list(allowed_efforts),
+        "reasoning_effort_policy": {
+            "mode": SITE_AI_CODEX_FALLBACK_MODE,
+            "fixed_for_run": True,
+            "automatic_retry": False,
+            "allowed_alternatives": allowed_effort_fallbacks,
+        },
         "fallback_policy": {
             "mode": SITE_AI_CODEX_FALLBACK_MODE,
             "automatic_retry": False,
@@ -113,17 +230,30 @@ def site_ai_codex_model_policy(model: str | None = None) -> dict[str, object]:
 
 
 def resolve_site_ai_codex_model(model: str | None = None) -> tuple[str, str]:
-    policy = _validated_model_policy(model)
+    policy = _validated_model_policy(model, None)
     return str(policy["model"]), str(policy["selection_source"])
 
 
-def _validated_model_policy(model: str | None) -> dict[str, object]:
-    policy = site_ai_codex_model_policy(model)
+def _validated_model_policy(
+    model: str | None,
+    reasoning_effort: str | None = None,
+) -> dict[str, object]:
+    policy = site_ai_codex_model_policy(model, reasoning_effort)
     selected = str(policy["model"])
     if not policy["selection_valid"]:
         allowed = ", ".join(SITE_AI_CODEX_ALLOWED_MODELS)
         raise CodexAgentTurnError(
             f"unsupported site-ai Codex model {selected!r}; allowed models: {allowed}"
+        )
+    selected_effort = str(policy["reasoning_effort"])
+    if not policy["reasoning_effort_selection_valid"]:
+        allowed_efforts = ", ".join(
+            str(item) for item in policy["allowed_reasoning_efforts"]
+        )
+        raise CodexAgentTurnError(
+            "unsupported site-ai Codex reasoning effort "
+            f"{selected_effort!r} for model {selected!r}; "
+            f"allowed efforts: {allowed_efforts or 'none'}"
         )
     return policy
 
@@ -177,6 +307,910 @@ def _resolve_turn_timeout(value: float | None) -> float | None:
     return timeout
 
 
+_STREAM_BUDGET_LIMIT_SPECS = (
+    (
+        "completed_tool_calls",
+        SITE_AI_CODEX_STREAM_MAX_TOOL_CALLS_ENV,
+        SITE_AI_CODEX_STREAM_MAX_TOOL_CALLS,
+    ),
+    (
+        "cumulative_total_tokens",
+        SITE_AI_CODEX_STREAM_MAX_CUMULATIVE_TOTAL_TOKENS_ENV,
+        SITE_AI_CODEX_STREAM_MAX_CUMULATIVE_TOTAL_TOKENS,
+    ),
+    (
+        "uncached_input_plus_output_tokens",
+        SITE_AI_CODEX_STREAM_MAX_UNCACHED_INPUT_OUTPUT_TOKENS_ENV,
+        SITE_AI_CODEX_STREAM_MAX_UNCACHED_INPUT_OUTPUT_TOKENS,
+    ),
+)
+
+
+def site_ai_codex_stream_budget_status() -> dict[str, object]:
+    """Return the bounded, non-secret streaming watchdog configuration."""
+
+    limits: dict[str, int] = {}
+    sources: dict[str, str] = {}
+    invalid_fields: list[str] = []
+    for name, env_name, default in _STREAM_BUDGET_LIMIT_SPECS:
+        raw = os.environ.get(env_name, "").strip()
+        source = "environment" if raw else "default"
+        try:
+            value = int(raw) if raw else default
+        except ValueError:
+            invalid_fields.append(name)
+            continue
+        if value <= 0:
+            invalid_fields.append(name)
+            continue
+        limits[name] = value
+        sources[name] = source
+    valid = not invalid_fields and len(limits) == len(_STREAM_BUDGET_LIMIT_SPECS)
+    return {
+        "profile": SITE_AI_CODEX_STREAM_BUDGET_PROFILE,
+        "status": "configured" if valid else "not_ready",
+        "configured": valid,
+        "limits": limits,
+        "selection_sources": sources,
+        "invalid_fields": sorted(invalid_fields),
+    }
+
+
+def _validated_stream_budget() -> dict[str, object]:
+    status = site_ai_codex_stream_budget_status()
+    if status["configured"] is not True:
+        reasons = list(status.get("invalid_fields") or ())
+        raise CodexAgentTurnError(
+            "site-ai Codex stream budget is not ready: "
+            + ", ".join(str(item) for item in reasons)
+        )
+    return status
+
+
+class _CodexStreamBudgetExceeded(RuntimeError):
+    def __init__(self, limit: str) -> None:
+        self.limit = limit
+        super().__init__(f"site-ai Codex stream budget exhausted: {limit}")
+
+
+class _CodexStreamBudgetWatchdog:
+    """Consume only bounded counters from live Codex JSONL lines.
+
+    Token counters are cumulative for a Codex session. A turn can contain a
+    strict-config retry and same-session resumes, so usage is keyed internally
+    by opaque session identity and summed once per distinct session. No session
+    ID, prompt, argument, or tool result is retained in the report-facing
+    snapshot.
+    """
+
+    _MAX_STATE_BYTES = 1_048_576
+    _MAX_ROLLOUT_LINE_BYTES = 65_536
+
+    def __init__(
+        self,
+        configuration: dict[str, object],
+        *,
+        codex_home: Path,
+    ) -> None:
+        raw_limits = configuration.get("limits")
+        if not isinstance(raw_limits, dict):
+            raise CodexAgentTurnError("site-ai Codex stream budget limits are unavailable")
+        self._configuration = dict(configuration)
+        self._limits = {
+            str(key): int(value)
+            for key, value in raw_limits.items()
+            if isinstance(value, int) and not isinstance(value, bool)
+        }
+        self._attempt_count = 0
+        self._observer_attempt_count = 0
+        self._current_session_key = "attempt:0"
+        self._current_raw_session: str | None = None
+        self._usage_by_session: dict[str, dict[str, int]] = {}
+        self._completed_tool_items: set[tuple[str, str]] = set()
+        self._completed_tool_calls = 0
+        self._exhausted_limit: str | None = None
+        self._codex_home = codex_home.expanduser().resolve(strict=False)
+        self._state_path = self._codex_home / SITE_AI_CODEX_STREAM_BUDGET_STATE
+        self._state_enabled = self._codex_home.is_dir() and not self._codex_home.is_symlink()
+        self._rollout_paths: dict[str, Path] = {}
+        self._rollout_offsets: dict[str, int] = {}
+        if self._state_enabled:
+            self._load_state()
+
+    def begin_attempt(self, resume_session: str | None) -> None:
+        self._attempt_count += 1
+        self._current_raw_session = None
+        self._current_session_key = f"attempt:{self._attempt_count}"
+        if resume_session:
+            self.prepare_session(resume_session)
+        self._enforce()
+
+    def mark_observer_attached(self) -> None:
+        self._observer_attempt_count += 1
+
+    def observe(self, line: str) -> None:
+        try:
+            event = json.loads(line)
+        except json.JSONDecodeError:
+            return
+        if not isinstance(event, dict):
+            return
+        event_type = str(event.get("type") or "")
+        if event_type == "thread.started":
+            raw_session = event.get("thread_id") or event.get("session_id")
+            if isinstance(raw_session, str) and raw_session:
+                self._select_session(raw_session)
+        if self._current_raw_session is not None:
+            # Real ``codex exec --json`` stdout omits event_msg/token_count.
+            # Tail only this run's isolated rollout whenever stdout makes
+            # progress; offsets make this O(new bytes) across continuations.
+            self._drain_rollout(self._current_raw_session)
+        if event_type == "event_msg":
+            payload = event.get("payload")
+            if isinstance(payload, dict) and payload.get("type") == "token_count":
+                info = payload.get("info")
+                raw_usage = (
+                    info.get("total_token_usage")
+                    if isinstance(info, dict)
+                    else None
+                )
+                usage = self._normalized_usage(raw_usage)
+                if usage is not None:
+                    self._record_usage(self._current_session_key, usage)
+                    self._enforce()
+        if event_type != "item.completed":
+            return
+        item = event.get("item")
+        if not isinstance(item, dict):
+            return
+        item_type = str(item.get("type") or "unknown")
+        if "tool" not in item_type and item_type not in {
+            "command_execution",
+            "file_change",
+        }:
+            return
+        item_id = str(item.get("id") or "")
+        if item_id:
+            identity = (self._current_session_key, item_id)
+            if identity in self._completed_tool_items:
+                return
+            self._completed_tool_items.add(identity)
+        self._completed_tool_calls += 1
+        self._enforce()
+
+    def prepare_session(self, raw_session: str) -> None:
+        self._select_session(raw_session)
+        self._drain_rollout(raw_session)
+        self._enforce()
+
+    def refresh(self) -> None:
+        if self._current_raw_session is not None:
+            self._drain_rollout(self._current_raw_session)
+        self._enforce()
+
+    @staticmethod
+    def _session_key(raw_session: str) -> str:
+        return hashlib.sha256(raw_session.encode("utf-8")).hexdigest()
+
+    def _select_session(self, raw_session: str) -> None:
+        previous_key = self._current_session_key
+        session_key = self._session_key(raw_session)
+        if previous_key.startswith("attempt:") and previous_key in self._usage_by_session:
+            previous_usage = self._usage_by_session.pop(previous_key)
+            self._record_usage(session_key, previous_usage)
+        self._current_raw_session = raw_session
+        self._current_session_key = session_key
+
+    def _load_state(self) -> None:
+        path = self._state_path
+        if not path.exists():
+            return
+        if path.is_symlink() or not path.is_file():
+            raise CodexAgentTurnError("site-ai Codex stream budget state is invalid")
+        try:
+            if path.stat().st_size > self._MAX_STATE_BYTES:
+                raise CodexAgentTurnError(
+                    "site-ai Codex stream budget state is oversized"
+                )
+            payload = json.loads(path.read_text(encoding="utf-8"))
+        except CodexAgentTurnError:
+            raise
+        except (OSError, UnicodeError, ValueError) as exc:
+            raise CodexAgentTurnError(
+                "site-ai Codex stream budget state is unreadable"
+            ) from exc
+        if not isinstance(payload, dict) or payload.get("profile") != SITE_AI_CODEX_STREAM_BUDGET_PROFILE:
+            raise CodexAgentTurnError("site-ai Codex stream budget state is invalid")
+        completed = payload.get("completed_tool_calls")
+        if (
+            not isinstance(completed, int)
+            or isinstance(completed, bool)
+            or completed < 0
+        ):
+            raise CodexAgentTurnError("site-ai Codex stream budget state is invalid")
+        self._completed_tool_calls = completed
+        raw_usage = payload.get("usage_by_session")
+        raw_offsets = payload.get("rollout_offsets")
+        if not isinstance(raw_usage, dict) or not isinstance(raw_offsets, dict):
+            raise CodexAgentTurnError("site-ai Codex stream budget state is invalid")
+        for key, value in raw_usage.items():
+            usage = self._normalized_usage(value)
+            if not self._valid_session_key(key) or usage is None:
+                raise CodexAgentTurnError("site-ai Codex stream budget state is invalid")
+            self._usage_by_session[str(key)] = usage
+        for key, value in raw_offsets.items():
+            if (
+                not self._valid_session_key(key)
+                or not isinstance(value, int)
+                or isinstance(value, bool)
+                or value < 0
+            ):
+                raise CodexAgentTurnError("site-ai Codex stream budget state is invalid")
+            self._rollout_offsets[str(key)] = value
+
+    @staticmethod
+    def _valid_session_key(value: object) -> bool:
+        return isinstance(value, str) and re.fullmatch(r"[0-9a-f]{64}", value) is not None
+
+    def checkpoint(self) -> None:
+        if not self._state_enabled:
+            return
+        payload = {
+            "profile": SITE_AI_CODEX_STREAM_BUDGET_PROFILE,
+            "completed_tool_calls": self._completed_tool_calls,
+            "usage_by_session": {
+                key: value
+                for key, value in self._usage_by_session.items()
+                if self._valid_session_key(key)
+            },
+            "rollout_offsets": self._rollout_offsets,
+        }
+        _atomic_private_write(
+            self._state_path,
+            json.dumps(
+                payload,
+                sort_keys=True,
+                separators=(",", ":"),
+            ).encode("utf-8"),
+        )
+
+    def _rollout_path(self, raw_session: str) -> Path | None:
+        session_key = self._session_key(raw_session)
+        cached = self._rollout_paths.get(session_key)
+        if cached is not None:
+            return cached
+        try:
+            normalized = str(UUID(raw_session.strip().casefold()))
+        except (ValueError, AttributeError):
+            return None
+        if raw_session.strip().casefold() != normalized:
+            return None
+        sessions_root = (self._codex_home / "sessions").resolve(strict=False)
+        if not sessions_root.is_dir() or sessions_root.is_symlink():
+            return None
+        candidates: list[Path] = []
+        for candidate in sessions_root.rglob(f"*-{normalized}.jsonl"):
+            if candidate.is_symlink():
+                continue
+            try:
+                resolved = candidate.resolve(strict=True)
+                resolved.relative_to(sessions_root)
+            except (OSError, ValueError):
+                continue
+            if resolved.is_file():
+                candidates.append(resolved)
+                if len(candidates) > 1:
+                    raise CodexAgentTurnError(
+                        "site-ai Codex session rollout identity is ambiguous"
+                    )
+        if len(candidates) != 1:
+            return None
+        self._rollout_paths[session_key] = candidates[0]
+        return candidates[0]
+
+    def _drain_rollout(self, raw_session: str) -> None:
+        path = self._rollout_path(raw_session)
+        if path is None:
+            return
+        session_key = self._session_key(raw_session)
+        offset = int(self._rollout_offsets.get(session_key, 0))
+        try:
+            size = path.stat().st_size
+            if size < offset:
+                offset = 0
+            with path.open("rb") as stream:
+                stream.seek(offset)
+                while True:
+                    line_start = stream.tell()
+                    raw_line = stream.readline(self._MAX_ROLLOUT_LINE_BYTES + 1)
+                    if not raw_line:
+                        break
+                    if not raw_line.endswith(b"\n"):
+                        if len(raw_line) <= self._MAX_ROLLOUT_LINE_BYTES:
+                            # The writer has not committed this JSONL record yet.
+                            stream.seek(line_start)
+                            break
+                        # Skip an oversized non-token record in bounded chunks.
+                        while raw_line and not raw_line.endswith(b"\n"):
+                            raw_line = stream.readline(
+                                self._MAX_ROLLOUT_LINE_BYTES + 1
+                            )
+                        self._rollout_offsets[session_key] = stream.tell()
+                        continue
+                    self._rollout_offsets[session_key] = stream.tell()
+                    if (
+                        b'"token_count"' not in raw_line
+                        or b'"total_token_usage"' not in raw_line
+                    ):
+                        continue
+                    try:
+                        event = json.loads(raw_line)
+                    except (UnicodeError, json.JSONDecodeError):
+                        continue
+                    if not isinstance(event, dict):
+                        continue
+                    payload = event.get("payload")
+                    info = payload.get("info") if isinstance(payload, dict) else None
+                    usage = self._normalized_usage(
+                        info.get("total_token_usage")
+                        if isinstance(info, dict)
+                        and payload.get("type") == "token_count"
+                        else None
+                    )
+                    if usage is not None:
+                        self._record_usage(session_key, usage)
+                        self._enforce()
+        except _CodexStreamBudgetExceeded:
+            raise
+        except OSError:
+            # The rollout may be created or atomically moved while a fresh
+            # thread starts. A later stdout event retries from the last offset.
+            self._rollout_paths.pop(session_key, None)
+
+    def _record_usage(self, session_key: str, usage: dict[str, int]) -> None:
+        previous = self._usage_by_session.get(session_key)
+        previous_total = self._usage_total(previous)
+        if previous is None or self._usage_total(usage) >= previous_total:
+            self._usage_by_session[session_key] = usage
+
+    @staticmethod
+    def _normalized_usage(value: object) -> dict[str, int] | None:
+        if not isinstance(value, dict):
+            return None
+        usage = {
+            key: count
+            for key in (
+                "input_tokens",
+                "cached_input_tokens",
+                "output_tokens",
+                "reasoning_output_tokens",
+            )
+            if isinstance((count := value.get(key)), int)
+            and not isinstance(count, bool)
+            and count >= 0
+        }
+        return usage or None
+
+    @staticmethod
+    def _usage_total(usage: dict[str, int] | None) -> int:
+        if usage is None:
+            return 0
+        return int(usage.get("input_tokens", 0) + usage.get("output_tokens", 0))
+
+    def _observed(self) -> dict[str, int]:
+        total_tokens = sum(
+            self._usage_total(usage) for usage in self._usage_by_session.values()
+        )
+        uncached_plus_output = sum(
+            max(
+                0,
+                int(usage.get("input_tokens", 0))
+                - int(usage.get("cached_input_tokens", 0)),
+            )
+            + int(usage.get("output_tokens", 0))
+            for usage in self._usage_by_session.values()
+        )
+        return {
+            "completed_tool_calls": self._completed_tool_calls,
+            "cumulative_total_tokens": total_tokens,
+            "uncached_input_plus_output_tokens": uncached_plus_output,
+        }
+
+    def _enforce(self) -> None:
+        observed = self._observed()
+        for name in (
+            "completed_tool_calls",
+            "cumulative_total_tokens",
+            "uncached_input_plus_output_tokens",
+        ):
+            if observed[name] >= self._limits[name]:
+                self._exhausted_limit = name
+                raise _CodexStreamBudgetExceeded(name)
+
+    def snapshot(self) -> dict[str, object]:
+        return {
+            "profile": SITE_AI_CODEX_STREAM_BUDGET_PROFILE,
+            "configured": True,
+            "observer_attached": (
+                self._attempt_count > 0
+                and self._observer_attempt_count == self._attempt_count
+            ),
+            "limits": dict(self._limits),
+            "observed": self._observed(),
+            "exhausted": self._exhausted_limit is not None,
+            "exhausted_limit": self._exhausted_limit,
+            "stop_reason": (
+                "budget_exhausted"
+                if self._exhausted_limit is not None
+                else "within_budget"
+            ),
+            "evaluation_classification": (
+                "inconclusive"
+                if self._exhausted_limit is not None
+                else "not_applicable"
+            ),
+        }
+
+
+def _is_executable_elf(path: Path) -> bool:
+    """Return whether *path* is a regular executable ELF without exposing it."""
+    try:
+        info = path.stat()
+        if not stat.S_ISREG(info.st_mode) or not os.access(path, os.X_OK):
+            return False
+        with path.open("rb") as handle:
+            return handle.read(4) == b"\x7fELF"
+    except OSError:
+        return False
+
+
+def _resolve_native_codex_helper(
+    codex_binary: str | os.PathLike[str] | None = None,
+) -> Path:
+    """Resolve the native Codex ELF that must be readable inside its sandbox.
+
+    The npm launcher re-execs this helper when it enters the Linux sandbox.  We
+    allow exactly that executable in the named permission profile.  Resolution
+    is deliberately fail-closed so a missing or surprising installation cannot
+    silently widen filesystem access.
+    """
+    raw_binary = os.fspath(codex_binary) if codex_binary is not None else shutil.which("codex")
+    if not raw_binary:
+        raise CodexAgentTurnError("site-ai Codex native sandbox helper is unavailable")
+    lexical = Path(raw_binary).expanduser()
+    if not lexical.is_absolute():
+        raise CodexAgentTurnError("site-ai Codex native sandbox helper path must be absolute")
+    try:
+        resolved_binary = lexical.resolve(strict=True)
+    except OSError as exc:
+        raise CodexAgentTurnError(
+            "site-ai Codex native sandbox helper is unavailable"
+        ) from exc
+    if _is_executable_elf(resolved_binary):
+        return resolved_binary
+
+    system = platform.system().casefold()
+    machine = platform.machine().casefold()
+    targets = {
+        ("linux", "x86_64"): (
+            "@openai/codex-linux-x64",
+            "x86_64-unknown-linux-musl",
+        ),
+        ("linux", "amd64"): (
+            "@openai/codex-linux-x64",
+            "x86_64-unknown-linux-musl",
+        ),
+        ("linux", "aarch64"): (
+            "@openai/codex-linux-arm64",
+            "aarch64-unknown-linux-musl",
+        ),
+        ("linux", "arm64"): (
+            "@openai/codex-linux-arm64",
+            "aarch64-unknown-linux-musl",
+        ),
+    }
+    target = targets.get((system, machine))
+    if target is None:
+        raise CodexAgentTurnError(
+            "site-ai Codex native sandbox helper is unsupported on this platform"
+        )
+    platform_package, target_triple = target
+
+    package_roots: list[Path] = []
+    if resolved_binary.name == "codex.js" and resolved_binary.parent.name == "bin":
+        package_roots.append(resolved_binary.parent.parent)
+    managed_root = os.environ.get("CODEX_MANAGED_PACKAGE_ROOT", "").strip()
+    if managed_root:
+        managed_candidate = Path(managed_root).expanduser()
+        if managed_candidate.is_absolute():
+            try:
+                resolved_managed = managed_candidate.resolve(strict=True)
+            except OSError:
+                resolved_managed = None
+            if resolved_managed is not None and resolved_managed.is_dir():
+                package_roots.append(resolved_managed)
+
+    package_parts = tuple(platform_package.split("/"))
+    seen: set[Path] = set()
+    for root in package_roots:
+        for candidate in (
+            root
+            / "node_modules"
+            / Path(*package_parts)
+            / "vendor"
+            / target_triple
+            / "bin"
+            / "codex",
+            root / "vendor" / target_triple / "bin" / "codex",
+        ):
+            try:
+                resolved = candidate.resolve(strict=True)
+            except OSError:
+                continue
+            if resolved in seen:
+                continue
+            seen.add(resolved)
+            if resolved.is_absolute() and _is_executable_elf(resolved):
+                return resolved
+    raise CodexAgentTurnError("site-ai Codex native sandbox helper is unavailable")
+
+
+def _resolve_site_ai_codex_rtk_path() -> Path | None:
+    """Return the canonical RTK guide path when the single file is available."""
+    raw_home = os.environ.get("CODEX_HOME", "").strip()
+    codex_home = Path(raw_home).expanduser() if raw_home else Path.home() / ".codex"
+    if not codex_home.is_absolute():
+        return None
+    candidate = codex_home / "RTK.md"
+    if candidate.is_symlink():
+        return None
+    try:
+        resolved = candidate.resolve(strict=True)
+        info = resolved.stat()
+    except OSError:
+        return None
+    return resolved if stat.S_ISREG(info.st_mode) else None
+
+
+def _toml_literal(value: object) -> str:
+    if isinstance(value, str):
+        return json.dumps(value, ensure_ascii=False)
+    if isinstance(value, bool):
+        return "true" if value else "false"
+    if isinstance(value, int) and not isinstance(value, bool):
+        return str(value)
+    if isinstance(value, float):
+        if not math.isfinite(value):
+            raise CodexAgentTurnError("unsupported non-finite Codex provider setting")
+        return repr(value)
+    if isinstance(value, list):
+        return "[" + ",".join(_toml_literal(item) for item in value) + "]"
+    if isinstance(value, dict):
+        entries: list[str] = []
+        if not all(isinstance(raw_key, str) for raw_key in value):
+            raise CodexAgentTurnError("Codex provider setting keys must be strings")
+        for raw_key in sorted(value):
+            entries.append(
+                f"{json.dumps(raw_key, ensure_ascii=False)}={_toml_literal(value[raw_key])}"
+            )
+        return "{" + ",".join(entries) + "}"
+    raise CodexAgentTurnError(
+        f"unsupported Codex provider setting type: {type(value).__name__}"
+    )
+
+
+def _source_codex_home(path: str | os.PathLike[str] | None = None) -> Path:
+    raw = (
+        os.fspath(path)
+        if path is not None
+        else os.environ.get("CODEX_HOME", "").strip()
+        or os.fspath(Path.home() / ".codex")
+    )
+    candidate = Path(raw).expanduser()
+    if not candidate.is_absolute():
+        raise CodexAgentTurnError("source Codex home path must be absolute")
+    return candidate.resolve(strict=False)
+
+
+def _read_source_provider_config(source_home: Path) -> dict[str, object]:
+    """Read only the selected provider definition from the user's config."""
+    config_path = source_home / "config.toml"
+    if not config_path.exists():
+        return {}
+    if config_path.is_symlink():
+        raise CodexAgentTurnError("source Codex config must be a regular file")
+    try:
+        info = config_path.stat()
+        if not stat.S_ISREG(info.st_mode):
+            raise CodexAgentTurnError("source Codex config must be a regular file")
+        with config_path.open("rb") as handle:
+            source = tomllib.load(handle)
+    except (OSError, tomllib.TOMLDecodeError) as exc:
+        raise CodexAgentTurnError("source Codex provider config is unreadable") from exc
+    selected = source.get("model_provider")
+    if selected is None:
+        return {}
+    if not isinstance(selected, str) or not selected.strip():
+        raise CodexAgentTurnError("source Codex model_provider must be a non-empty string")
+    selected = selected.strip()
+    sanitized: dict[str, object] = {"model_provider": selected}
+    providers = source.get("model_providers")
+    if providers is not None:
+        if not isinstance(providers, dict):
+            raise CodexAgentTurnError("source Codex model_providers must be a table")
+        provider = providers.get(selected)
+        if provider is not None:
+            if not isinstance(provider, dict):
+                raise CodexAgentTurnError(
+                    "selected Codex model provider definition must be a table"
+                )
+            sanitized["model_providers"] = {selected: provider}
+    return sanitized
+
+
+def _encode_isolated_provider_config(payload: dict[str, object]) -> str:
+    lines: list[str] = []
+    selected = payload.get("model_provider")
+    if isinstance(selected, str):
+        lines.append(f"model_provider = {_toml_literal(selected)}")
+    providers = payload.get("model_providers")
+    if isinstance(providers, dict):
+        lines.append(f"model_providers = {_toml_literal(providers)}")
+    encoded = "\n".join(lines) + ("\n" if lines else "")
+    try:
+        decoded = tomllib.loads(encoded)
+    except tomllib.TOMLDecodeError as exc:
+        raise CodexAgentTurnError("failed to encode isolated Codex provider config") from exc
+    if decoded != payload:
+        raise CodexAgentTurnError("isolated Codex provider config did not round-trip")
+    return encoded
+
+
+def _validate_isolated_provider_config(config_path: Path) -> dict[str, object]:
+    if config_path.is_symlink():
+        raise CodexAgentTurnError("isolated Codex config must be a regular file")
+    try:
+        info = config_path.stat()
+        if not stat.S_ISREG(info.st_mode):
+            raise CodexAgentTurnError("isolated Codex config must be a regular file")
+        with config_path.open("rb") as handle:
+            payload = tomllib.load(handle)
+    except (OSError, tomllib.TOMLDecodeError) as exc:
+        raise CodexAgentTurnError("isolated Codex provider config is unreadable") from exc
+    if set(payload) - {"model_provider", "model_providers"}:
+        raise CodexAgentTurnError("isolated Codex config contains non-provider settings")
+    selected = payload.get("model_provider")
+    providers = payload.get("model_providers")
+    if selected is None:
+        if providers is not None:
+            raise CodexAgentTurnError("isolated Codex provider table has no selection")
+        return payload
+    if not isinstance(selected, str) or not selected:
+        raise CodexAgentTurnError("isolated Codex model_provider is invalid")
+    if providers is not None:
+        if not isinstance(providers, dict) or set(providers) != {selected}:
+            raise CodexAgentTurnError(
+                "isolated Codex config must contain only the selected provider"
+            )
+        if not isinstance(providers[selected], dict):
+            raise CodexAgentTurnError("isolated Codex provider definition is invalid")
+    return payload
+
+
+def _atomic_private_write(path: Path, payload: bytes) -> None:
+    descriptor, raw_tmp = tempfile.mkstemp(
+        prefix=f".{path.name}.",
+        dir=path.parent,
+    )
+    tmp_path = Path(raw_tmp)
+    try:
+        os.fchmod(descriptor, 0o600)
+        with os.fdopen(descriptor, "wb") as handle:
+            descriptor = -1
+            handle.write(payload)
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.replace(tmp_path, path)
+        path.chmod(0o600)
+    except Exception:
+        if descriptor >= 0:
+            os.close(descriptor)
+        tmp_path.unlink(missing_ok=True)
+        raise
+
+
+def _copy_source_auth(source_home: Path, target: Path) -> bool:
+    source = source_home / "auth.json"
+    if not source.exists():
+        return False
+    if source.is_symlink():
+        raise CodexAgentTurnError("source Codex auth must be a regular file")
+    try:
+        info = source.stat()
+        if not stat.S_ISREG(info.st_mode):
+            raise CodexAgentTurnError("source Codex auth must be a regular file")
+        payload = source.read_bytes()
+    except OSError as exc:
+        raise CodexAgentTurnError("source Codex auth is unreadable") from exc
+    _atomic_private_write(target, payload)
+    return True
+
+
+def prepare_site_ai_codex_home(
+    codex_home: str | os.PathLike[str],
+    *,
+    source_codex_home: str | os.PathLike[str] | None = None,
+) -> dict[str, object]:
+    """Create or validate one run-scoped Codex home with provider/auth only."""
+    target_lexical = Path(codex_home).expanduser()
+    if not target_lexical.is_absolute():
+        raise CodexAgentTurnError("isolated Codex home path must be absolute")
+    if target_lexical.is_symlink():
+        raise CodexAgentTurnError("isolated Codex home must not be a symlink")
+    target = target_lexical.resolve(strict=False)
+    source = _source_codex_home(source_codex_home)
+    if _paths_overlap(target, source):
+        raise CodexAgentTurnError("isolated Codex home must be separate from source home")
+    marker = target / SITE_AI_CODEX_HOME_MARKER
+    config_path = target / "config.toml"
+    auth_path = target / "auth.json"
+    if marker.exists():
+        if marker.is_symlink() or not marker.is_file():
+            raise CodexAgentTurnError("isolated Codex home marker is invalid")
+        try:
+            marker_payload = json.loads(marker.read_text(encoding="utf-8"))
+        except (OSError, ValueError) as exc:
+            raise CodexAgentTurnError("isolated Codex home marker is unreadable") from exc
+        if marker_payload != {"profile": SITE_AI_CODEX_HOME_PROFILE}:
+            raise CodexAgentTurnError("isolated Codex home marker is invalid")
+        provider = _validate_isolated_provider_config(config_path)
+        if auth_path.exists() and (auth_path.is_symlink() or not auth_path.is_file()):
+            raise CodexAgentTurnError("isolated Codex auth must be a regular file")
+        return {
+            "isolated_codex_home": True,
+            "provider_selected": "model_provider" in provider,
+            "provider_table_copied": "model_providers" in provider,
+            "auth_copied": auth_path.is_file(),
+        }
+    if target.exists() and any(target.iterdir()):
+        raise CodexAgentTurnError("uninitialized isolated Codex home is not empty")
+    target.mkdir(mode=0o700, parents=True, exist_ok=True)
+    target.chmod(0o700)
+    try:
+        provider = _read_source_provider_config(source)
+        _atomic_private_write(
+            config_path,
+            _encode_isolated_provider_config(provider).encode("utf-8"),
+        )
+        auth_copied = _copy_source_auth(source, auth_path)
+        _atomic_private_write(
+            marker,
+            json.dumps(
+                {"profile": SITE_AI_CODEX_HOME_PROFILE},
+                sort_keys=True,
+                separators=(",", ":"),
+            ).encode("utf-8"),
+        )
+    except Exception:
+        for partial_path in (config_path, auth_path, marker):
+            partial_path.unlink(missing_ok=True)
+        raise
+    return {
+        "isolated_codex_home": True,
+        "provider_selected": "model_provider" in provider,
+        "provider_table_copied": "model_providers" in provider,
+        "auth_copied": auth_copied,
+    }
+
+
+def cleanup_site_ai_codex_home(codex_home: str | os.PathLike[str]) -> None:
+    """Remove only run-scoped provider/auth copies after all resumes finish."""
+    target = Path(codex_home).expanduser()
+    if not target.is_absolute() or target.is_symlink():
+        raise CodexAgentTurnError("isolated Codex home cleanup target is invalid")
+    marker = target / SITE_AI_CODEX_HOME_MARKER
+    if marker.is_symlink() or not marker.is_file():
+        raise CodexAgentTurnError("isolated Codex home cleanup marker is invalid")
+    try:
+        marker_payload = json.loads(marker.read_text(encoding="utf-8"))
+    except (OSError, ValueError) as exc:
+        raise CodexAgentTurnError("isolated Codex home cleanup marker is unreadable") from exc
+    if marker_payload != {"profile": SITE_AI_CODEX_HOME_PROFILE}:
+        raise CodexAgentTurnError("isolated Codex home cleanup marker is invalid")
+    for name in ("config.toml", "auth.json"):
+        path = target / name
+        if path.exists() and (path.is_symlink() or not path.is_file()):
+            raise CodexAgentTurnError("isolated Codex home secret copy is invalid")
+        path.unlink(missing_ok=True)
+
+
+def _new_site_ai_codex_permission_profile() -> str:
+    return f"{SITE_AI_CODEX_PERMISSION_PROFILE}_{secrets.token_hex(16)}"
+
+
+def _site_ai_codex_permission_profile_config(
+    *,
+    sandbox: str,
+    native_helper: Path | None = None,
+    rtk_path: Path | None = None,
+    discover_rtk: bool = True,
+    profile_name: str | None = None,
+) -> tuple[str, dict[str, object]]:
+    """Build the inline named profile and a path-free audit description."""
+    workspace_access = {
+        "read-only": "read",
+        "workspace-write": "write",
+    }.get(str(sandbox))
+    if workspace_access is None:
+        raise CodexAgentTurnError(
+            "site-ai Codex sandbox must be read-only or workspace-write"
+        )
+    helper = native_helper or _resolve_native_codex_helper()
+    if not helper.is_absolute():
+        raise CodexAgentTurnError("site-ai Codex native sandbox helper path must be absolute")
+    guide = _resolve_site_ai_codex_rtk_path() if discover_rtk and rtk_path is None else rtk_path
+    filesystem: list[tuple[str, str]] = [
+        (":minimal", "read"),
+        (":workspace_roots", workspace_access),
+        ("/etc", "deny"),
+        (str(helper), "read"),
+    ]
+    if guide is not None:
+        if not guide.is_absolute():
+            raise CodexAgentTurnError("site-ai Codex RTK guide path must be absolute")
+        filesystem.append((str(guide), "read"))
+    encoded_filesystem = ",".join(
+        f"{json.dumps(path)}={json.dumps(access)}"
+        for path, access in filesystem
+    )
+    selected_profile = profile_name or _new_site_ai_codex_permission_profile()
+    if not re.fullmatch(r"[a-z][a-z0-9_]{15,96}", selected_profile):
+        raise CodexAgentTurnError("site-ai Codex permission profile name is invalid")
+    config = (
+        f"permissions.{selected_profile}="
+        f"{{filesystem={{{encoded_filesystem}}},network={{enabled=false}}}}"
+    )
+    audit = {
+        "permission_profile": SITE_AI_CODEX_PERMISSION_PROFILE,
+        "permission_profile_instance_randomized": selected_profile
+        != SITE_AI_CODEX_PERMISSION_PROFILE,
+        "permission_runtime": SITE_AI_CODEX_PERMISSION_RUNTIME,
+        "workspace_access": workspace_access,
+        "direct_network_enabled": False,
+        "native_codex_helper_readable": True,
+        "rtk_guide_readable": guide is not None,
+        "additional_workspace_roots": 0,
+        "inherited_user_mcp_config_loaded": False,
+        "effective_mcp_surface_verified": True,
+        "registered_mcp_servers": [SITE_AI_CODEX_MCP_SERVER],
+        "web_search_enabled": False,
+        "disabled_optional_features": list(SITE_AI_CODEX_DISABLED_FEATURES),
+    }
+    return config, audit
+
+
+def _site_ai_codex_permission_flags(
+    *,
+    sandbox: str,
+    native_helper: Path | None = None,
+) -> tuple[list[str], dict[str, object]]:
+    selected_profile = _new_site_ai_codex_permission_profile()
+    config, audit = _site_ai_codex_permission_profile_config(
+        sandbox=sandbox,
+        native_helper=native_helper,
+        profile_name=selected_profile,
+    )
+    return (
+        [
+            "-c",
+            f'default_permissions="{selected_profile}"',
+            "-c",
+            config,
+        ],
+        audit,
+    )
+
+
 def codex_agent_turn(
     *,
     phase: str,
@@ -186,30 +1220,85 @@ def codex_agent_turn(
     prompt: str,
     output_schema: dict[str, Any],
     model: str | None = None,
+    reasoning_effort: str | None = None,
     profile: str | None = None,
+    codex_home: str | Path | None = None,
     config_overrides: list[str] | None = None,
     add_dirs: list[str] | None = None,
     mcp_env: dict[str, str] | None = None,
     timeout: float | None = None,
-    allow_fresh_fallback: bool = True,
+    deadline_monotonic: float | None = None,
     allow_incomplete_resume: bool = False,
     incomplete_resume_limit: int | None = None,
 ) -> AgentTurnResult:
-    model_policy = _validated_model_policy(model)
+    if phase != "build":
+        raise CodexAgentTurnError("site-ai Codex phase must be exactly 'build'")
+    _reject_phase_field(output_schema)
+    if add_dirs:
+        raise CodexAgentTurnError(
+            "site-ai Codex additional workspace roots are forbidden"
+        )
+    if profile is not None and profile.strip():
+        raise CodexAgentTurnError(
+            "site-ai Codex config profiles are forbidden; provider config is run-isolated"
+        )
+    raw_isolated_home = (
+        os.fspath(codex_home)
+        if codex_home is not None
+        else os.environ.get(SITE_AI_CODEX_HOME_ENV, "").strip()
+    )
+    if not raw_isolated_home:
+        raise CodexAgentTurnError("site-ai isolated Codex home is required")
+    isolated_home = Path(raw_isolated_home).expanduser()
+    if not isolated_home.is_absolute():
+        raise CodexAgentTurnError("site-ai isolated Codex home path must be absolute")
+    workspace = Path(cwd).expanduser().resolve(strict=True)
+    resolved_isolated_home = isolated_home.resolve(strict=False)
+    if _paths_overlap(workspace, resolved_isolated_home):
+        raise CodexAgentTurnError(
+            "site-ai isolated Codex home must be outside the agent workspace"
+        )
+    home_audit = prepare_site_ai_codex_home(resolved_isolated_home)
+    native_helper = _resolve_native_codex_helper()
+    model_policy = _validated_model_policy(model, reasoning_effort)
     effective_model = str(model_policy["model"])
+    effective_reasoning_effort = str(model_policy["reasoning_effort"])
     model_audit = {
         "model": effective_model,
-        "reasoning_effort": SITE_AI_CODEX_REASONING_EFFORT,
+        "reasoning_effort": effective_reasoning_effort,
+        "reasoning_effort_selection_source": str(
+            model_policy["reasoning_effort_selection_source"]
+        ),
         "model_selection_source": str(model_policy["selection_source"]),
         "model_policy": model_policy,
     }
-    effective_profile = (profile or "").strip() or None
+    effective_profile = None
     effective_timeout = _resolve_turn_timeout(timeout)
+    stream_watchdog = _CodexStreamBudgetWatchdog(
+        _validated_stream_budget(),
+        codex_home=resolved_isolated_home,
+    )
+    if deadline_monotonic is not None:
+        if isinstance(deadline_monotonic, bool):
+            raise CodexAgentTurnError(
+                "deadline_monotonic must be a finite monotonic timestamp"
+            )
+        try:
+            shared_deadline = float(deadline_monotonic)
+        except (TypeError, ValueError) as exc:
+            raise CodexAgentTurnError(
+                "deadline_monotonic must be a finite monotonic timestamp"
+            ) from exc
+        if not math.isfinite(shared_deadline):
+            raise CodexAgentTurnError(
+                "deadline_monotonic must be a finite monotonic timestamp"
+            )
+    else:
+        shared_deadline = None
     effective_incomplete_resume_limit = _resolve_incomplete_resume_limit(
         incomplete_resume_limit
     ) if allow_incomplete_resume else 0
     provider_output_schema = _provider_output_schema(
-        phase=phase,
         output_schema=output_schema,
         allow_incomplete_resume=allow_incomplete_resume,
     )
@@ -217,9 +1306,23 @@ def codex_agent_turn(
         config_overrides if config_overrides is not None else codex_config_overrides()
     )
     _reject_reserved_overrides(overrides)
+    permission_flags, permission_audit = _site_ai_codex_permission_flags(
+        sandbox=sandbox,
+        native_helper=native_helper,
+    )
+    model_audit.update(permission_audit)
+    model_audit.update(home_audit)
     effective_mcp_env = sqlalchemy_cext_disabled_env(mcp_env) if mcp_env else None
+    if effective_mcp_env is not None:
+        # Every MCP entry point, including direct diagnostics, must resolve
+        # this checkout from a draft/reference cwd. Never trust a relative
+        # inherited PYTHONPATH such as ``src:.`` for the broker process.
+        effective_mcp_env["PYTHONPATH"] = site_ai_mcp_pythonpath(
+            scripts_root=effective_mcp_env.get("WEBARCHIVER_SCRIPTS_ROOT")
+        )
     run_env = site_ai_agent_env()
-    # The MCP broker receives an explicit, phase-scoped environment below.
+    run_env["CODEX_HOME"] = str(resolved_isolated_home)
+    # The MCP broker receives an explicit, build-scoped environment below.
     # Keep repository/evaluation control paths out of the agent shell so a
     # normal exploration cannot discover the harness by inspecting ``env``.
     for hidden_name in (
@@ -230,18 +1333,99 @@ def codex_agent_turn(
         "WEBARCHIVER_GENERATED_SCRIPTS_DIR",
         "WEBARCHIVER_CODEX_CONFIG_OVERRIDES_JSON",
         SITE_AI_CODEX_INCOMPLETE_RESUME_LIMIT_ENV,
+        SITE_AI_CODEX_HOME_ENV,
         "PWD",
         "OLDPWD",
     ):
         run_env.pop(hidden_name, None)
     run_env.update(effective_mcp_env or {})
+    model_visibility_forbidden = model_boundary_forbidden_values(
+        run_env,
+        effective_mcp_env,
+    )
+    allowed_model_literals = tuple(
+        value
+        for key, value in (effective_mcp_env or {}).items()
+        if key in {
+            "WEBARCHIVER_SITE_AI_MCP_APEX_HOSTNAME",
+            "WEBARCHIVER_SITE_AI_MCP_SUBJECT",
+        }
+        and isinstance(value, str)
+        and value
+    )
+    prompt_visibility_audit = audit_model_visible_value(
+        prompt,
+        forbidden_values=model_visibility_forbidden,
+        allowed_literals=allowed_model_literals,
+    )
+    model_audit["model_visible_prompt_audit"] = prompt_visibility_audit
+    if prompt_visibility_audit["passed"] is not True:
+        failure = ModelVisibleLeakageError(
+            "prompt",
+            prompt_visibility_audit,
+        )
+        raise CodexAgentTurnError(
+            str(failure),
+            metrics={
+                "profile": "webarchiver-codex-turn-v3",
+                **model_audit,
+                "model_invoked": False,
+                "model_visible_leakage_audit": prompt_visibility_audit,
+            },
+        ) from failure
     attempts: list[dict[str, object]] = []
-    strict_config_ignored_fields: list[str] = []
     session_id = resume_session
     continuation_stop_reason = (
         "pending" if allow_incomplete_resume else "not_enabled"
     )
     usage_session_groups: dict[str, int] = {}
+    # ``timeout`` is a total adapter-turn budget, not a fresh allowance for
+    # every strict-config retry or same-session continuation.  When the
+    # supervisor supplies its absolute deadline, all adapter invocations and
+    # validation resumes share exactly that same monotonic boundary.
+    adapter_deadline = shared_deadline
+    timeout_deadline: float | None = None
+
+    def remaining_attempt_timeout() -> float | None:
+        nonlocal adapter_deadline, timeout_deadline
+        now = time.monotonic()
+        first_timeout_attempt = False
+        if effective_timeout is not None and timeout_deadline is None:
+            first_timeout_attempt = True
+            timeout_deadline = now + effective_timeout
+            adapter_deadline = (
+                min(adapter_deadline, timeout_deadline)
+                if adapter_deadline is not None
+                else timeout_deadline
+            )
+            if shared_deadline is None:
+                # Preserve the exact configured value for the first legacy
+                # timeout-only attempt; later attempts use the deadline.
+                return effective_timeout
+        if adapter_deadline is None:
+            return None
+        if first_timeout_attempt and timeout_deadline == adapter_deadline:
+            return effective_timeout
+        remaining = max(0.0, adapter_deadline - now)
+        return remaining
+
+    def attach_deadline_metrics(metrics: dict[str, object]) -> None:
+        metrics["timeout_scope"] = (
+            "shared_autonomous_session_deadline"
+            if shared_deadline is not None
+            else "adapter_total"
+            if effective_timeout is not None
+            else "unlimited"
+        )
+        metrics["deadline_exhausted"] = bool(
+            adapter_deadline is not None
+            and time.monotonic() >= adapter_deadline
+        )
+        metrics["deadline_remaining_seconds"] = (
+            round(max(0.0, adapter_deadline - time.monotonic()), 6)
+            if adapter_deadline is not None
+            else None
+        )
 
     def attach_session_usage(
         attempt_metrics: dict[str, object],
@@ -282,19 +1466,129 @@ def codex_agent_turn(
     ) -> Any:
         nonlocal session_id
         # Every CLI attempt shares this output path. Clear it before launch so
-        # a compatibility retry cannot accept an envelope left by a failure.
+        # a resumed attempt cannot accept an envelope left by a failure.
         out_path.unlink(missing_ok=True)
         started = time.perf_counter()
+        attempt_timeout = remaining_attempt_timeout()
         try:
-            proc = run_process_tree(
-                attempt_argv,
-                input=attempt_prompt,
-                timeout=effective_timeout,
-                env=run_env,
-                cwd=str(cwd),
+            if attempt_timeout is not None and attempt_timeout <= 0:
+                raise subprocess.TimeoutExpired(
+                    attempt_argv,
+                    attempt_timeout,
+                    output="",
+                    stderr="",
+                )
+            stream_watchdog.begin_attempt(session_id)
+            run_kwargs: dict[str, object] = {
+                "input": attempt_prompt,
+                "timeout": attempt_timeout,
+                "env": run_env,
+                "cwd": str(cwd),
+            }
+            stream_watchdog.mark_observer_attached()
+            run_kwargs["stdout_line_observer"] = stream_watchdog.observe
+            proc = run_process_tree(attempt_argv, **run_kwargs)
+            # Catch a final token_count appended after the last stdout item but
+            # before the CLI process exits.
+            stream_watchdog.refresh()
+        except _CodexStreamBudgetExceeded as exc:
+            stream_watchdog.checkpoint()
+            partial_stdout = _subprocess_text(getattr(exc, "output", ""))
+            partial_stderr = _subprocess_text(getattr(exc, "stderr", ""))
+            budget_attempt = {
+                "kind": kind,
+                "returncode": None,
+                "elapsed_seconds": time.perf_counter() - started,
+                **_stderr_telemetry(partial_stderr),
+                **parse_codex_jsonl_telemetry(
+                    partial_stdout,
+                    reference_root=cwd,
+                ),
+            }
+            budget_attempt["timeout_seconds"] = attempt_timeout
+            budget_attempt["budget_exhausted"] = True
+            budget_attempt["inconclusive"] = True
+            budget_attempt["stream_budget"] = stream_watchdog.snapshot()
+            observed_session_id = _session_id_from_events(partial_stdout)
+            if observed_session_id:
+                if session_id is None:
+                    session_id = observed_session_id
+                elif observed_session_id != session_id:
+                    budget_attempt["session_identity_mismatch"] = True
+            attach_session_usage(
+                budget_attempt,
+                observed_session_id or session_id,
+                force=True,
             )
+            budget_attempt["model_visible_leakage_audit"] = (
+                merge_model_visibility_audits(
+                    audit_model_visible_value(
+                        partial_stdout,
+                        forbidden_values=model_visibility_forbidden,
+                        allowed_literals=allowed_model_literals,
+                    ),
+                    audit_codex_rollout(
+                        run_env.get("CODEX_HOME"),
+                        observed_session_id or session_id,
+                        forbidden_values=model_visibility_forbidden,
+                        allowed_literals=allowed_model_literals,
+                    ),
+                )
+            )
+            attempts.append(budget_attempt)
+            budget_metrics = _codex_turn_metrics(
+                model_audit=model_audit,
+                prompt=prompt,
+                output_schema=provider_output_schema,
+                final="",
+                effective_model=effective_model,
+                effective_reasoning_effort=effective_reasoning_effort,
+                effective_profile=effective_profile,
+                overrides=overrides,
+                effective_mcp_env=effective_mcp_env,
+                sandbox=sandbox,
+                effective_timeout=effective_timeout,
+                same_session_continuation_limit=effective_incomplete_resume_limit,
+                same_session_continuation_stop_reason="budget_exhausted",
+                protocol_recovery_count=0,
+                invalid_envelope_recovery_count=0,
+                attempts=attempts,
+            )
+            budget_metrics.update(
+                {
+                    "budget_exhausted": True,
+                    "inconclusive": True,
+                    "evaluation_classification": "inconclusive",
+                    "quality_failure": False,
+                    "stop_reason": "budget_exhausted",
+                    "stream_budget": stream_watchdog.snapshot(),
+                }
+            )
+            attach_deadline_metrics(budget_metrics)
+            budget_leakage = budget_metrics.get("model_visible_leakage_audit")
+            if (
+                isinstance(budget_leakage, dict)
+                and budget_leakage.get("passed") is not True
+            ):
+                failure = ModelVisibleLeakageError(
+                    "rollout_jsonl",
+                    budget_leakage,
+                )
+                raise CodexAgentTurnError(
+                    str(failure),
+                    metrics=budget_metrics,
+                ) from failure
+            raise CodexAgentTurnError(
+                "codex agent turn stream budget exhausted",
+                metrics=budget_metrics,
+                budget_exhausted=True,
+                inconclusive=True,
+            ) from exc
         except subprocess.TimeoutExpired as exc:
+            stream_watchdog.checkpoint()
             timeout_attempt = _timeout_attempt_metrics(kind, exc, started, cwd=cwd)
+            timeout_attempt["timeout_seconds"] = attempt_timeout
+            timeout_attempt["stream_budget"] = stream_watchdog.snapshot()
             observed_session_id = _session_id_from_events(
                 _subprocess_text(exc.stdout if exc.stdout is not None else exc.output)
             )
@@ -308,6 +1602,23 @@ def codex_agent_turn(
                 observed_session_id or session_id,
                 force=True,
             )
+            timeout_attempt["model_visible_leakage_audit"] = (
+                merge_model_visibility_audits(
+                    audit_model_visible_value(
+                        _subprocess_text(
+                            exc.stdout if exc.stdout is not None else exc.output
+                        ),
+                        forbidden_values=model_visibility_forbidden,
+                        allowed_literals=allowed_model_literals,
+                    ),
+                    audit_codex_rollout(
+                        run_env.get("CODEX_HOME"),
+                        observed_session_id or session_id,
+                        forbidden_values=model_visibility_forbidden,
+                        allowed_literals=allowed_model_literals,
+                    ),
+                )
+            )
             attempts.append(timeout_attempt)
             timeout_metrics = _codex_turn_metrics(
                 model_audit=model_audit,
@@ -315,11 +1626,11 @@ def codex_agent_turn(
                 output_schema=provider_output_schema,
                 final="",
                 effective_model=effective_model,
+                effective_reasoning_effort=effective_reasoning_effort,
                 effective_profile=effective_profile,
                 overrides=overrides,
                 effective_mcp_env=effective_mcp_env,
                 sandbox=sandbox,
-                strict_config_ignored_fields=strict_config_ignored_fields,
                 effective_timeout=effective_timeout,
                 same_session_continuation_limit=effective_incomplete_resume_limit,
                 same_session_continuation_stop_reason=continuation_stop_reason,
@@ -328,9 +1639,26 @@ def codex_agent_turn(
                 attempts=attempts,
             )
             timeout_metrics["timed_out"] = True
+            timeout_metrics["attempt_timeout_seconds"] = attempt_timeout
+            timeout_metrics["stream_budget"] = stream_watchdog.snapshot()
+            attach_deadline_metrics(timeout_metrics)
+            timeout_leakage = timeout_metrics.get("model_visible_leakage_audit")
+            if (
+                isinstance(timeout_leakage, dict)
+                and timeout_leakage.get("passed") is not True
+            ):
+                failure = ModelVisibleLeakageError(
+                    "rollout_jsonl",
+                    timeout_leakage,
+                )
+                raise CodexAgentTurnError(
+                    str(failure),
+                    metrics=timeout_metrics,
+                    timed_out=True,
+                ) from failure
             timeout_suffix = (
-                f" after {effective_timeout:g}s"
-                if effective_timeout is not None
+                f" after {attempt_timeout:g}s"
+                if attempt_timeout is not None
                 else ""
             )
             raise CodexAgentTurnError(
@@ -338,7 +1666,10 @@ def codex_agent_turn(
                 metrics=timeout_metrics,
                 timed_out=True,
             ) from exc
+        stream_watchdog.checkpoint()
         attempt_metrics = _attempt_metrics(kind, proc, started, cwd=cwd)
+        attempt_metrics["timeout_seconds"] = attempt_timeout
+        attempt_metrics["stream_budget"] = stream_watchdog.snapshot()
         observed_session_id = _session_id_from_events(proc.stdout)
         if observed_session_id:
             if session_id is None:
@@ -353,7 +1684,47 @@ def codex_agent_turn(
             observed_session_id or session_id,
             force=False,
         )
+        attempt_metrics["model_visible_leakage_audit"] = (
+            merge_model_visibility_audits(
+                audit_model_visible_value(
+                    proc.stdout,
+                    forbidden_values=model_visibility_forbidden,
+                    allowed_literals=allowed_model_literals,
+                ),
+                audit_codex_rollout(
+                    run_env.get("CODEX_HOME"),
+                    observed_session_id or session_id,
+                    forbidden_values=model_visibility_forbidden,
+                    allowed_literals=allowed_model_literals,
+                ),
+            )
+        )
         attempts.append(attempt_metrics)
+        attempt_leakage = attempt_metrics["model_visible_leakage_audit"]
+        if (
+            attempt_leakage["passed"] is not True
+            and int(
+                attempt_metrics.get("filesystem_boundary_violation_count") or 0
+            )
+            == 0
+        ):
+            failure = ModelVisibleLeakageError(
+                "rollout_jsonl",
+                attempt_leakage,
+            )
+            raise CodexAgentTurnError(
+                str(failure),
+                metrics={
+                    "profile": "webarchiver-codex-turn-v3",
+                    **model_audit,
+                    "model_invoked": True,
+                    "model_visible_leakage_audit": merge_model_visibility_audits(
+                        prompt_visibility_audit,
+                        attempt_leakage,
+                    ),
+                    "attempts": attempts,
+                },
+            ) from failure
         return proc
 
     with tempfile.TemporaryDirectory(prefix="wa-siteai-turn-") as tmp:
@@ -368,23 +1739,21 @@ def codex_agent_turn(
             "exec",
             "--strict-config",
             "--cd", str(cwd),
-            "--sandbox", sandbox,
             "--output-schema", str(schema_path),
             "--output-last-message", str(out_path),
             "--json",
             "--enable", "unified_exec",
             "--disable", "shell_snapshot",
-            "-c", 'approval_policy="never"',
         ]
-        # Reference and draft roots are intentionally not git repositories.
-        # Skip the repository check for every phase; the supervisor owns the
-        # write boundary and the select root is an allowlisted copy.
+        for disabled_feature in SITE_AI_CODEX_DISABLED_FEATURES:
+            argv += ["--disable", disabled_feature]
+        # The draft root is intentionally not a git repository. The supervisor
+        # owns its write boundary.
         argv.append("--skip-git-repo-check")
-        for directory in add_dirs or []:
-            argv += ["--add-dir", directory]
-        if effective_profile:
-            argv += ["-p", effective_profile]
         append_codex_config_flags(argv, overrides)
+        argv += ["-c", 'approval_policy="never"']
+        argv += ["-c", 'web_search="disabled"']
+        argv += permission_flags
         # Keep broker/runtime values available to the Codex and MCP processes,
         # while exposing only a minimal non-secret shell environment.  The
         # exclusion contains names, never values; the MCP receives its explicit
@@ -402,30 +1771,37 @@ def codex_agent_turn(
             "-m",
             effective_model,
             "-c",
-            f'model_reasoning_effort="{SITE_AI_CODEX_REASONING_EFFORT}"',
+            f'model_reasoning_effort="{effective_reasoning_effort}"',
         ]
-        if effective_mcp_env:
-            import sys
+        # The run-scoped CODEX_HOME contains no user MCP definitions.  Keep an
+        # empty-table override as defense in depth, register the one broker, and
+        # verify the resulting effective surface before any model request.
+        argv += ["-c", "mcp_servers={}"]
+        import sys
 
-            argv += codex_mcp_config_flags(
-                "webarchiver",
-                command=sys.executable,
-                args=["-m", "webarchiver.site_ai.mcp_server"],
-                env_vars=tuple(effective_mcp_env),
-                default_tools_approval_mode="approve",
-                required=True,
-            )
+        argv += codex_mcp_config_flags(
+            SITE_AI_CODEX_MCP_SERVER,
+            command=sys.executable,
+            args=["-m", "webarchiver.site_ai.mcp_server"],
+            env_vars=tuple(effective_mcp_env or {}),
+            default_tools_approval_mode="approve",
+            required=True,
+        )
+        argv += ["-c", f"mcp_servers.{SITE_AI_CODEX_MCP_SERVER}.enabled=true"]
+        _assert_effective_site_ai_mcp_surface(
+            native_helper=native_helper,
+            exec_argv=argv,
+            run_env=run_env,
+            expected_command=sys.executable,
+            expected_args=["-m", "webarchiver.site_ai.mcp_server"],
+            expected_env_names=sorted(effective_mcp_env or {}),
+        )
         if resume_session:
             argv += ["resume", resume_session, "-"]
         else:
             argv += ["-"]
         proc = run_attempt("resume" if resume_session else "fresh", argv)
         active_argv = argv
-        if _strict_config_compatibility_failure(proc):
-            strict_config_ignored_fields = _unknown_config_fields(proc.stderr)
-            active_argv = list(argv)
-            active_argv.remove("--strict-config")
-            proc = run_attempt("local_config_compat", active_argv)
         final = out_path.read_text(encoding="utf-8") if out_path.exists() else ""
         final_is_valid = _is_valid_control_envelope(final)
         final_is_continue = _is_provider_continue_envelope(final)
@@ -559,38 +1935,17 @@ def codex_agent_turn(
                 provider_continue_count += int(final_is_continue)
             if final_is_valid:
                 continuation_stop_reason = "envelope_emitted"
-        # Autonomous validation continuations must remain in the original
-        # conversation. Fresh fallback is retained only for explicit legacy
-        # callers; the production supervisor disables it.
-        aggregate = _aggregate_attempts(attempts)
-        if (
-            not final.strip()
-            and resume_session
-            and allow_fresh_fallback
-            and not allow_incomplete_resume
-            and int(aggregate.get("filesystem_boundary_violation_count") or 0) == 0
-            and int(aggregate.get("session_identity_mismatch_count") or 0) == 0
-        ):
-            fresh_argv = _argv_for_fresh(active_argv)
-            if fresh_argv is not None:
-                session_id = None
-                proc = run_attempt("fresh_fallback", fresh_argv)
-                final = (
-                    out_path.read_text(encoding="utf-8")
-                    if out_path.exists()
-                    else ""
-                )
     turn_metrics = _codex_turn_metrics(
         model_audit=model_audit,
         prompt=prompt,
         output_schema=provider_output_schema,
         final=final,
         effective_model=effective_model,
+        effective_reasoning_effort=effective_reasoning_effort,
         effective_profile=effective_profile,
         overrides=overrides,
         effective_mcp_env=effective_mcp_env,
         sandbox=sandbox,
-        strict_config_ignored_fields=strict_config_ignored_fields,
         effective_timeout=effective_timeout,
         same_session_continuation_limit=effective_incomplete_resume_limit,
         same_session_continuation_stop_reason=continuation_stop_reason,
@@ -603,6 +1958,10 @@ def codex_agent_turn(
         in _schema_action_values(provider_output_schema)
     )
     turn_metrics["provider_continue_count"] = provider_continue_count
+    turn_metrics["budget_exhausted"] = False
+    turn_metrics["inconclusive"] = False
+    turn_metrics["stream_budget"] = stream_watchdog.snapshot()
+    attach_deadline_metrics(turn_metrics)
     if int(turn_metrics.get("filesystem_boundary_violation_count") or 0) > 0:
         raise CodexAgentTurnError(
             "codex agent turn crossed the permitted filesystem reference boundary",
@@ -637,18 +1996,100 @@ def codex_agent_turn(
     )
 
 
-_UNKNOWN_CONFIG_FIELD_RE = re.compile(r"unknown configuration field `([^`]+)`")
-
-
-def _unknown_config_fields(stderr: str) -> list[str]:
-    return sorted(set(_UNKNOWN_CONFIG_FIELD_RE.findall(stderr or "")))
-
-
-def _strict_config_compatibility_failure(proc: Any) -> bool:
-    if int(proc.returncode) == 0 or not _unknown_config_fields(str(proc.stderr or "")):
+def _paths_overlap(first: Path, second: Path) -> bool:
+    try:
+        first.relative_to(second)
+        return True
+    except ValueError:
+        pass
+    try:
+        second.relative_to(first)
+        return True
+    except ValueError:
         return False
-    telemetry = parse_codex_jsonl_telemetry(str(proc.stdout or ""))
-    return int(telemetry.get("event_count") or 0) == 0
+
+
+def _assert_effective_site_ai_mcp_surface(
+    *,
+    native_helper: Path,
+    exec_argv: list[str],
+    run_env: dict[str, str],
+    expected_command: str,
+    expected_args: list[str],
+    expected_env_names: list[str],
+    runner=subprocess.run,
+) -> None:
+    """Fail before model launch unless effective MCP config is exactly ours."""
+    config_values = [
+        exec_argv[index + 1]
+        for index, item in enumerate(exec_argv[:-1])
+        if item == "-c"
+    ]
+    probe_argv = [str(native_helper)]
+    for value in config_values:
+        probe_argv += ["-c", value]
+    list_argv = [*probe_argv, "mcp", "list", "--json"]
+    get_argv = [
+        *probe_argv,
+        "mcp",
+        "get",
+        SITE_AI_CODEX_MCP_SERVER,
+        "--json",
+    ]
+    try:
+        list_proc = runner(
+            list_argv,
+            capture_output=True,
+            text=True,
+            timeout=10,
+            check=False,
+            env=run_env,
+        )
+        get_proc = runner(
+            get_argv,
+            capture_output=True,
+            text=True,
+            timeout=10,
+            check=False,
+            env=run_env,
+        )
+    except (OSError, subprocess.SubprocessError) as exc:
+        raise CodexAgentTurnError("site-ai effective MCP isolation probe failed") from exc
+    try:
+        payload = json.loads(str(list_proc.stdout or ""))
+        effective = json.loads(str(get_proc.stdout or ""))
+    except (TypeError, json.JSONDecodeError) as exc:
+        raise CodexAgentTurnError("site-ai effective MCP isolation probe failed") from exc
+    names = (
+        [item.get("name") for item in payload if isinstance(item, dict)]
+        if isinstance(payload, list)
+        else None
+    )
+    expected_transport = {
+        "type": "stdio",
+        "command": expected_command,
+        "args": expected_args,
+        "env": None,
+        "env_vars": expected_env_names,
+        "cwd": None,
+    }
+    expected_entry = {
+        "name": SITE_AI_CODEX_MCP_SERVER,
+        "enabled": True,
+        "disabled_reason": None,
+        "transport": expected_transport,
+        "enabled_tools": None,
+        "disabled_tools": None,
+        "startup_timeout_sec": None,
+        "tool_timeout_sec": None,
+    }
+    if (
+        list_proc.returncode != 0
+        or get_proc.returncode != 0
+        or names != [SITE_AI_CODEX_MCP_SERVER]
+        or effective != expected_entry
+    ):
+        raise CodexAgentTurnError("site-ai effective MCP surface is not isolated")
 
 
 def _is_valid_control_envelope(value: str) -> bool:
@@ -670,9 +2111,19 @@ def _schema_action_values(schema: dict[str, Any]) -> tuple[str, ...]:
     return tuple(str(value) for value in values)
 
 
+def _reject_phase_field(output_schema: dict[str, Any]) -> None:
+    properties = output_schema.get("properties")
+    required = output_schema.get("required")
+    phase_property = isinstance(properties, dict) and "phase" in properties
+    phase_required = isinstance(required, list) and "phase" in required
+    if phase_property or phase_required:
+        raise CodexAgentTurnError(
+            "site-ai Codex output schema must not expose a phase field"
+        )
+
+
 def _provider_output_schema(
     *,
-    phase: str,
     output_schema: dict[str, Any],
     allow_incomplete_resume: bool,
 ) -> dict[str, Any]:
@@ -682,7 +2133,7 @@ def _provider_output_schema(
     never a business decision and is consumed only by this Codex adapter to
     resume the same provider session after useful tool progress.
     """
-    if phase != "build" or not allow_incomplete_resume:
+    if not allow_incomplete_resume:
         return output_schema
     schema = json.loads(json.dumps(output_schema, ensure_ascii=False))
     properties = schema.get("properties")
@@ -692,11 +2143,7 @@ def _provider_output_schema(
     if not isinstance(action, dict):
         return output_schema
     values = action.get("enum")
-    if (
-        "phase" in properties
-        or values != ["finish"]
-        or _PROVIDER_CONTINUE_ACTION in values
-    ):
+    if values != ["finish"] or _PROVIDER_CONTINUE_ACTION in values:
         return schema
     action["enum"] = [_PROVIDER_CONTINUE_ACTION, *values]
     payload = properties.get("payload_json")
@@ -742,13 +2189,6 @@ def _argv_for_resume(argv: list[str], session_id: str) -> list[str] | None:
     else:
         return None
     return [*prefix, "resume", session_id, "-"]
-
-
-def _argv_for_fresh(argv: list[str]) -> list[str] | None:
-    """Drop only a trailing Codex resume suffix, preserving launch flags."""
-    if len(argv) < 3 or argv[-3] != "resume" or argv[-1] != "-":
-        return None
-    return [*argv[:-3], "-"]
 
 
 def _attempt_has_substantive_progress(attempt: dict[str, object]) -> bool:
@@ -818,11 +2258,11 @@ def _codex_turn_metrics(
     output_schema: dict[str, Any],
     final: str,
     effective_model: str,
+    effective_reasoning_effort: str,
     effective_profile: str | None,
     overrides: list[str],
     effective_mcp_env: dict[str, str] | None,
     sandbox: str,
-    strict_config_ignored_fields: list[str],
     effective_timeout: float | None,
     same_session_continuation_limit: int | None,
     same_session_continuation_stop_reason: str,
@@ -831,6 +2271,12 @@ def _codex_turn_metrics(
     attempts: list[dict[str, object]],
 ) -> dict[str, object]:
     aggregate = _aggregate_attempts(attempts)
+    prompt_visibility = model_audit.get("model_visible_prompt_audit")
+    rollout_visibility = aggregate.get("model_visible_rollout_audit")
+    model_visible_leakage_audit = merge_model_visibility_audits(
+        prompt_visibility if isinstance(prompt_visibility, dict) else {},
+        rollout_visibility if isinstance(rollout_visibility, dict) else {},
+    )
     prompt_bytes = prompt.encode("utf-8")
     schema_bytes = json.dumps(
         output_schema,
@@ -857,18 +2303,13 @@ def _codex_turn_metrics(
         ),
         "launch_config_fingerprint_sha256": _config_fingerprint(
             model=effective_model,
-            reasoning_effort=SITE_AI_CODEX_REASONING_EFFORT,
+            reasoning_effort=effective_reasoning_effort,
             profile=effective_profile,
             overrides=overrides,
             mcp_env=effective_mcp_env,
             sandbox=sandbox,
         ),
-        "strict_config_requested": True,
-        "strict_config_effective": not strict_config_ignored_fields,
-        "strict_config_compatibility_reason": (
-            "unknown_local_config_field" if strict_config_ignored_fields else None
-        ),
-        "ignored_local_config_field_count": len(strict_config_ignored_fields),
+        "strict_config_enabled": True,
         "unified_exec_enabled": SITE_AI_CODEX_UNIFIED_EXEC,
         "shell_snapshot_enabled": SITE_AI_CODEX_SHELL_SNAPSHOT,
         "mcp_tool_transport": "unified_exec",
@@ -880,22 +2321,46 @@ def _codex_turn_metrics(
         ),
         "protocol_recovery_count": protocol_recovery_count,
         "invalid_envelope_recovery_count": invalid_envelope_recovery_count,
+        "model_visible_leakage_audit": model_visible_leakage_audit,
         **aggregate,
         "attempts": attempts,
     }
 
 
 def _reject_reserved_overrides(overrides: list[str]) -> None:
-    reserved = {
+    allowed = {"service_tier"}
+    reserved_exact = {
+        "approval_policy",
+        "default_permissions",
+        "features.unified_exec",
         "model",
         "model_reasoning_effort",
+        "permissions",
+        "sandbox_mode",
+        "sandbox_workspace_write",
         "features.shell_snapshot",
+        "features.use_legacy_landlock",
+        "use_legacy_landlock",
+        "mcp_servers",
         "shell_environment_policy.exclude",
+        "web_search",
     }
+    reserved_prefixes = (
+        "mcp_servers.",
+        "permissions.",
+        "sandbox_workspace_write.",
+    )
+    reserved_exact.update(
+        f"features.{feature}" for feature in SITE_AI_CODEX_DISABLED_FEATURES
+    )
     conflicts = sorted(
-        item.split("=", 1)[0].strip()
+        key
         for item in overrides
-        if item.split("=", 1)[0].strip() in reserved
+        if (
+            (key := item.split("=", 1)[0].strip()) not in allowed
+            or key in reserved_exact
+            or key.startswith(reserved_prefixes)
+        )
     )
     if conflicts:
         raise CodexAgentTurnError(
@@ -990,6 +2455,7 @@ def _aggregate_attempts(attempts: list[dict[str, object]]) -> dict[str, object]:
     elapsed = 0.0
     incremental_usage_by_session: dict[int, Counter[str]] = {}
     cumulative_usage_by_session: dict[int, dict[str, int]] = {}
+    visibility_audits: list[dict[str, object]] = []
     for attempt in attempts:
         elapsed += float(attempt.get("elapsed_seconds") or 0.0)
         event_count += int(attempt.get("event_count") or 0)
@@ -1005,6 +2471,9 @@ def _aggregate_attempts(attempts: list[dict[str, object]]) -> dict[str, object]:
         simulated_tool_call_message_count += int(
             attempt.get("simulated_tool_call_message_count") or 0
         )
+        raw_visibility = attempt.get("model_visible_leakage_audit")
+        if isinstance(raw_visibility, dict):
+            visibility_audits.append(raw_visibility)
         raw_usage = attempt.get("usage")
         if isinstance(raw_usage, dict):
             raw_group = attempt.get("_usage_session_group")
@@ -1064,7 +2533,6 @@ def _aggregate_attempts(attempts: list[dict[str, object]]) -> dict[str, object]:
         "same_session_continuation_count": sum(
             item.get("kind") == "incomplete_resume" for item in attempts
         ),
-        "fresh_fallback": any(item.get("kind") == "fresh_fallback" for item in attempts),
         "elapsed_seconds": elapsed,
         "event_count": event_count,
         "event_type_counts": dict(sorted(event_types.items())),
@@ -1086,6 +2554,9 @@ def _aggregate_attempts(attempts: list[dict[str, object]]) -> dict[str, object]:
         ),
         "session_identity_mismatch_count": session_identity_mismatch_count,
         "simulated_tool_call_message_count": simulated_tool_call_message_count,
+        "model_visible_rollout_audit": merge_model_visibility_audits(
+            *visibility_audits
+        ),
         "usage": {
             **{key: int(usage[key]) for key in sorted(usage)},
             "uncached_input_tokens": max(0, input_tokens - cached_tokens),

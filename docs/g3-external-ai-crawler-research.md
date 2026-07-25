@@ -462,7 +462,7 @@ diff `<lastmod>`（及 Atom `atom:updated`/`atom:id`）对比上次状态；只�
 | 概念 | 现状 | 说明（符号/位置） |
 |---|---|---|
 | `save_policy.useful_information` / `template_noise` / `evidence_requirements` / `raw_capture_policy` | **已存在** | `GeneratedSpecV1.save_policy`（`ai/generated_spec.py`），即第 7 节“只保存有用信息”的契约字段 |
-| evaluation 计算模板噪声 / 可读性 | **已存在** | `benchmark_quality` 含 `max_template_noise_ratio`、`require_probably_readable`、`min_readability_score`、`expected_useful_text_digest`（`generated_workflow.py`） |
+| evaluation 计算模板噪声 / 可读性 | **已存在** | `benchmark_quality` 含 `max_template_noise_ratio`、`require_probably_readable`、`min_readability_score` 和候选正文块计数；不生成页面正文 digest（`generated_workflow.py`） |
 | `selector_artifacts`（primary/fallback/relocation_strategy/confidence_threshold/fingerprint） | **已存在** | `ExtractionSpec.selector_artifacts`（`generated_spec.py`） |
 | `field_quality_expectations` / `incremental_cursor_field` | **已存在** | 字段级质量期望 + evidence_selectors；增量游标字段 |
 | selector 漂移证据 + 三层 repair（spec / eval / drift） | **已存在但为“反馈式”** | `selector_relocation_evidence`（decision/field/similarity）+ `build_evaluation_repair_feedback()`；均为 compact feedback，**未自动 relocate/promote** |

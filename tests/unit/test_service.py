@@ -1,14 +1,15 @@
 from unittest.mock import MagicMock, patch
 
 import pytest
-from sqlalchemy.exc import SQLAlchemyError
 
 from webarchiver.application.archive_service import ArchiveService
 from webarchiver.application.script_execution_types import (
+    ScriptExecutionResult,
     TrialBlockedResult,
     TrialCapturedResult,
     TrialExecutionError,
 )
+from webarchiver.replay.urlkey_index import ReplayUrlkeyIndexPersistenceError
 from webarchiver.storage.factory import build_artifact_storage
 
 
@@ -64,56 +65,45 @@ def test_run_next_frontier_forwards_excluded_urls() -> None:
 
 def test_capture_url_uses_script_execution() -> None:
     db = MagicMock()
-    execution_result = type(
-        "ExecutionResult",
-        (),
-        {
-            "script_path": "/tmp/script.py",
-            "script_id": 4,
-            "capture_id": 12,
-            "capture_kind": "get",
-            "result": {"ok": True},
-        },
-    )()
+    execution_result = ScriptExecutionResult(
+        script_path="/tmp/script.py",
+        script_id=4,
+        capture_id=12,
+        capture_kind="get",
+        result={"ok": True},
+    )
     service = ArchiveService()
     service.script_execution = MagicMock()
     service.script_execution.execute_url.return_value = execution_result
 
-    with patch("webarchiver.application.archive_service.upsert_replay_urlkey_capture_index") as mock_replay_index:
-        result = service.capture_url(db, url="https://example.com")
+    result = service.capture_url(db, url="https://example.com")
 
     service.script_execution.execute_url.assert_called_once_with(db, url="https://example.com")
-    mock_replay_index.assert_called_once_with(db, capture_kind="get", capture_id=12)
     assert result == {
         "url": "https://example.com",
         "script_path": "/tmp/script.py",
         "script_id": 4,
         "capture_id": 12,
         "capture_kind": "get",
-        "result": {"ok": True},
+        "result": {},
     }
 
 
 def test_capture_url_can_disable_discovery_without_changing_default_call() -> None:
     db = MagicMock()
-    execution_result = type(
-        "ExecutionResult",
-        (),
-        {
-            "script_path": "/tmp/script.py",
-            "script_id": 4,
-            "capture_id": 12,
-            "capture_kind": "get",
-            "result": {"ok": True},
-        },
-    )()
+    execution_result = ScriptExecutionResult(
+        script_path="/tmp/script.py",
+        script_id=4,
+        capture_id=12,
+        capture_kind="get",
+        result={"ok": True},
+    )
     service = ArchiveService()
     service.site_ai_generation = None
     service.script_execution = MagicMock()
     service.script_execution.execute_url.return_value = execution_result
 
-    with patch("webarchiver.application.archive_service.upsert_replay_urlkey_capture_index"):
-        service.capture_url(db, url="https://example.com", discover=False)
+    service.capture_url(db, url="https://example.com", discover=False)
 
     service.script_execution.execute_url.assert_called_once_with(
         db,
@@ -122,74 +112,95 @@ def test_capture_url_can_disable_discovery_without_changing_default_call() -> No
     )
 
 
-def test_capture_url_does_not_hide_replay_index_database_failure() -> None:
+def test_capture_url_propagates_execution_boundary_persistence_failure() -> None:
     db = MagicMock()
-    execution_result = type(
-        "ExecutionResult",
-        (),
-        {
-            "script_path": "/tmp/script.py",
-            "script_id": 4,
-            "capture_id": 12,
-            "capture_kind": "get",
-            "result": {"ok": True},
-        },
-    )()
     service = ArchiveService()
     service.script_execution = MagicMock()
-    service.script_execution.execute_url.return_value = execution_result
+    service.script_execution.execute_url.side_effect = ReplayUrlkeyIndexPersistenceError(
+        "index unavailable"
+    )
 
-    with patch(
-        "webarchiver.application.archive_service.upsert_replay_urlkey_capture_index",
-        side_effect=SQLAlchemyError("index unavailable"),
-    ):
-        with pytest.raises(SQLAlchemyError, match="index unavailable"):
-            service.capture_url(db, url="https://example.com")
+    with pytest.raises(ReplayUrlkeyIndexPersistenceError, match="index unavailable"):
+        service.capture_url(db, url="https://example.com")
 
 
 def test_capture_url_respects_site_ai_generation_policy() -> None:
     db = MagicMock()
-    execution_result = type(
-        "ExecutionResult",
-        (),
-        {
-            "script_path": "/tmp/script.py",
-            "script_id": 4,
-            "capture_id": 12,
-            "capture_kind": "get",
-            "result": {"ok": True},
-        },
-    )()
+    execution_result = ScriptExecutionResult(
+        script_path="/tmp/script.py",
+        script_id=4,
+        capture_id=12,
+        capture_kind="get",
+        result={"ok": True},
+    )
     generation = MagicMock()
     service = ArchiveService(site_ai_generation=generation, site_ai_generation_policy=lambda payload, url: False)
     service.script_execution = MagicMock()
     service.script_execution.execute_url.return_value = execution_result
 
-    with patch("webarchiver.application.archive_service.upsert_replay_urlkey_capture_index"):
-        result = service.capture_url(db, url="https://example.com")
+    result = service.capture_url(db, url="https://example.com")
 
     generation.maybe_generate_after_capture_result.assert_not_called()
     assert "site_ai_generation" not in result
 
 
+def test_capture_url_projects_auto_generation_before_attaching_to_archive_payload() -> None:
+    db = MagicMock()
+    huge = "generation-marker-" + ("x" * 1_000_000)
+    execution_result = ScriptExecutionResult(
+        script_path="/tmp/script.py",
+        script_id=4,
+        capture_id=12,
+        capture_kind="get",
+        result={},
+    )
+    generation = MagicMock()
+    generation.maybe_generate_after_capture_result.return_value = {
+        "status": "staging",
+        "apex_domain_id": 3,
+        "route_script_id": 0,
+        "script_id": 7,
+        "site_package_id": 8,
+        "trial_run_id": 9,
+        "signal": {"eligible": True, "reason": "threshold", "raw": huge},
+        "agent": {"turns": [huge]},
+        "validation": {"html": huge},
+        "script_folder": {"source": huge},
+    }
+    service = ArchiveService(site_ai_generation=generation)
+    service.script_execution = MagicMock()
+    service.script_execution.execute_url.return_value = execution_result
+
+    result = service.capture_url(db, url="https://example.com")
+
+    assert result["site_ai_generation"] == {
+        "status": "staging",
+        "apex_domain_id": 3,
+        "route_script_id": 0,
+        "script_id": 7,
+        "site_package_id": 8,
+        "trial_run_id": 9,
+        "signal": {"eligible": True, "reason": "threshold"},
+    }
+    assert "generation-marker" not in repr(result)
+
+
 def test_capture_url_sets_selected_proxy_context() -> None:
     db = MagicMock()
-    execution_result = type(
-        "ExecutionResult",
-        (),
-        {
-            "script_path": "/tmp/script.py",
-            "script_id": 4,
-            "capture_id": 12,
-            "capture_kind": "get",
-            "result": {"ok": True},
-        },
-    )()
+    execution_result = ScriptExecutionResult(
+        script_path="/tmp/script.py",
+        script_id=4,
+        capture_id=12,
+        capture_kind="get",
+        result={"ok": True},
+    )
     service = ArchiveService()
     service.script_execution = MagicMock()
     service.script_execution.execute_url.return_value = execution_result
 
-    with patch("webarchiver.application.archive_service.use_capture_proxy") as mock_proxy_context:
+    with patch(
+        "webarchiver.application.archive_service.use_capture_proxy"
+    ) as mock_proxy_context:
         mock_proxy_context.return_value.__enter__.return_value = None
         mock_proxy_context.return_value.__exit__.return_value = None
         result = service.capture_url(db, url="https://example.com", proxy_url="http://proxy.local:8080")
@@ -200,23 +211,22 @@ def test_capture_url_sets_selected_proxy_context() -> None:
 
 def test_capture_url_with_script_uses_script_execution() -> None:
     db = MagicMock()
-    execution_result = type(
-        "ExecutionResult",
-        (),
-        {
-            "script_path": "/tmp/script.py",
-            "script_id": 9,
-            "capture_id": 15,
-            "capture_kind": "post",
-            "result": None,
-        },
-    )()
+    execution_result = ScriptExecutionResult(
+        script_path="/tmp/script.py",
+        script_id=9,
+        capture_id=15,
+        capture_kind="post",
+        result=None,
+    )
     service = ArchiveService()
     service.script_execution = MagicMock()
     service.script_execution.execute_with_script.return_value = execution_result
 
-    with patch("webarchiver.application.archive_service.upsert_replay_urlkey_capture_index") as mock_replay_index:
-        result = service.capture_url_with_script(db, url="https://example.com", script_id=9)
+    result = service.capture_url_with_script(
+        db,
+        url="https://example.com",
+        script_id=9,
+    )
 
     service.script_execution.execute_with_script.assert_called_once_with(
         db,
@@ -224,7 +234,6 @@ def test_capture_url_with_script_uses_script_execution() -> None:
         script_id=9,
         use_worker=False,
     )
-    mock_replay_index.assert_called_once_with(db, capture_kind="post", capture_id=15)
     assert result == {
         "url": "https://example.com",
         "script_path": "/tmp/script.py",

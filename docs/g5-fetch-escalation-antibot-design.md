@@ -44,15 +44,17 @@ for existing flows, respecting the 2026-05 simplification mandate.
 
 ## Architecture: one insertion point
 
-Every script (seed, AI-generated, baseline) overrides only `capture_transport()`.
-`fetch()` is defined **exactly once** (`scripts/system/baseline_script_base.py:120`)
-and never overridden. So we insert the pipeline there — once — and every capture
-path (single-URL `capture_url` **and** frontier `run_next`) gets it for free:
+Every routed script normalizes GET and POST inputs into one
+`ScriptRequestSpec`. `ScriptBase.request_transport(spec)` is the sole transport
+extension point; generated and requests-baseline scripts inherit the platform HTTP
+implementation, while the Playwright baseline overrides that same typed contract and
+rejects non-GET requests. Every capture path therefore enters the same provider pipeline:
 
 ```
-script.capture_url            # baseline_script_base.py (unchanged)
-  └ self.fetch(url, db=ctx.db)   # MODIFIED: delegate to orchestrator, pass session + transport
-     └ CaptureOrchestrator.capture(url, requests_transport=self.capture_transport, db=ctx.db)
+script.capture_url
+  └ request_spec(url, **capture_options)
+     └ fetch_request(spec, db=ctx.db)
+        └ CaptureOrchestrator.capture(spec, requests_transport=self.request_transport, db=ctx.db)
         ├ load ApexSession (cookies, sticky proxy, UA, learned flags) on the caller's session
         ├ pick/rotate proxy + bind cookies/UA via use_capture_session(...)
         ├ run escalation LADDER (tiers below)
@@ -62,7 +64,8 @@ script.capture_url            # baseline_script_base.py (unchanged)
 ```
 
 - Engages only for a real SQLAlchemy `Session` (`isinstance` gate) and when
-  `escalation_enabled`; otherwise `fetch()` calls `self.capture_transport(url)` directly.
+  `escalation_enabled`; otherwise the orchestrator performs exactly one call to the
+  typed requests transport. Trial-schema execution also takes this single-fetch path.
 - Apex-session learning runs on the **caller's** session; the bookkeeping tail is wrapped
   best-effort so it never loses a capture (it is not rollback-isolated — accepted, since
   learning is idempotent and re-derived next capture; see *Resolution* #2).
@@ -220,8 +223,8 @@ outcomes); `api/app.py`; `pyproject.toml` (pin `cryptography`).
   proxy rotation, **adapter gating (noop → tiers 2/3 never entered, no network)**, login
   + credential encryption round-trip, and the handoff API contract (claim/submit/re-queue).
   **All external services, real proxies, the browser, and the codex LLM are mocked/stubbed.**
-- Inert-by-default check: with no new env set, a normal capture must behave exactly as
-  today (assert `fetch()` falls through to `capture_transport`).
+- Inert-by-default check: with no new env set, a normal capture performs exactly one
+  typed HTTP transport call and does not enter an escalation tier.
 - Manual e2e (optional, off by default): set `WEBARCHIVER_escalation_enabled` + a proxy +
   `human_handoff_token`, capture a JS-only page (→ browser escalation) and a captcha page
   (→ pending_human → extension solve → resume).

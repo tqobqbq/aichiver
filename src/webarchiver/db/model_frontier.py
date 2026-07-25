@@ -2,7 +2,18 @@ from __future__ import annotations
 
 from datetime import datetime
 
-from sqlalchemy import DateTime, Enum, ForeignKey, Index, Integer, String, Text, UniqueConstraint, text
+from sqlalchemy import (
+    CheckConstraint,
+    DateTime,
+    Enum,
+    ForeignKey,
+    Index,
+    Integer,
+    String,
+    Text,
+    UniqueConstraint,
+    text,
+)
 from sqlalchemy.orm import Mapped, mapped_column
 
 from webarchiver.db.enums import TopicPageLabel, TopicTermStatus
@@ -21,6 +32,15 @@ class GetUrl(TimestampMixin, SoftDeleteMixin, Base):
     __tablename__ = "get_urls"
     __table_args__ = (
         UniqueConstraint("full_domain_id", "scheme_code", "path", name="uq_get_urls_identity"),
+        CheckConstraint("score BETWEEN 0 AND 100", name="ck_get_urls_score_range"),
+        CheckConstraint(
+            "topic_score BETWEEN 0 AND 100",
+            name="ck_get_urls_topic_score_range",
+        ),
+        CheckConstraint(
+            "uncertainty BETWEEN 0 AND 100",
+            name="ck_get_urls_uncertainty_range",
+        ),
         Index("ix_get_urls_sweep", "id", "last_attempted_at"),
     )
 
@@ -32,7 +52,6 @@ class GetUrl(TimestampMixin, SoftDeleteMixin, Base):
     score: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
     topic_score: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
     uncertainty: Mapped[int] = mapped_column(Integer, default=100, nullable=False)
-    content_signature: Mapped[str | None] = mapped_column(String(64), nullable=True)
     suppression_reason: Mapped[str | None] = mapped_column(String(120), nullable=True)
     first_seen_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     last_seen_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)

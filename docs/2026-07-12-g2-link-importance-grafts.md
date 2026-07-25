@@ -7,9 +7,14 @@
 > `docs/2026-07-20-visible-dom-topic-learning-design.md`，下文保留用于说明
 > 决策演进，不再是待恢复功能清单。
 
-> **实施状态（2026-07-12 当日）**：P1+A、P1′、P2（含 C）、P3、P4、P5（含 B）已全部实现并通过测试（1476 unit + 4 integration 绿）。P6 仍按计划挂起待 P2 效果评估。下文各节的"现状/复杂度"保留评估时的"未实现"措辞作为决策记录；以本注为准。
-> 落地位置：P1/P3 = `candidate_discovery/features.py` + `parsing/links.py`（title/aria）；P1′ = `topic_link_scorer.py` trap_penalty=-25；P2+C = `application/frontier_feedback.py`（shaped_training_reward + RecentContentSignatureWindow）+ `frontier.py::_train_if_pending`（profile 升级为 fast-feedback-training-v2）+ `baseline_script_base.py`（page_quality / relevant_child_count）+ `extract/readable_text.py::page_quality_evidence`；P4 = `fast_feedback.py::fast_feedback_weight` + policy 键 `fast_feedback_uncertainty_weighting`（默认 false）；P5+B = `scoring/term_mining.py`（纯核心）+ `application/topic_term_mining.py`（作业）+ CLI `mine-topic-terms-content`。
+> **2026-07-26 最终范围决定**：页面内容去重不实施，正文 SHA/SimHash、
+> `content_signature` 持久列、duplicate reward gate 和相关 stub 已全部删除。下文 P2
+> 中关于重复内容的设计与容量估算仅保留为历史提案，不是未完成工作；Artifact
+> `(size_bytes, content_hash)` 仍是唯一字节内容身份。
 
+> **实施状态（2026-07-12 当日；2026-07-26 修订）**：P1+A、P1′、P2 中的 **quality_factor / hub_credit**、P3、P4、P5（含 B）已实现并通过测试；P2 的页面重复分支已否决并删除。P6 仍按计划挂起。下文各节的"现状/复杂度"保留评估时的措辞作为决策记录；以本注为准。
+> 落地位置：P1/P3 = `candidate_discovery/features.py` + `parsing/links.py`（title/aria）；P1′ = `topic_link_scorer.py` trap_penalty=-25；P2 quality/hub = `application/frontier_feedback.py`（shaped_training_reward）+ `frontier.py::_train_if_pending` + `baseline_script_base.py`（page_quality / relevant_child_count）+ `extract/readable_text.py::page_quality_evidence`；P4 = `fast_feedback.py::fast_feedback_weight` + policy 键 `fast_feedback_uncertainty_weighting`（默认 false）；P5+B = `scoring/term_mining.py`（纯核心）+ `application/topic_term_mining.py`（作业）+ CLI `mine-topic-terms-content`。
+>
 来源：对 `docs/Optimizing Webarchiver Link Importance and Topical Relevance Without Per-Page LLMs.md`（外部调研文档）的逐条嫁接评估，全部现状描述以当日代码核查为准（file:line 均已验证）。**同日增补**：并入对 `docs/mainline2-link-learning.md`（零引文设计草案，三成已建成/四成与定稿冲突，评估结论见 §6）的四条净新增——A（title/aria 通道，并入 P1）、B（词条准入判据，并入 P5）、C（expander credit，列为 P2 子项 3）、D（站点局部页型原则，见 §3 注）。本文是 `docs/g2-topic-frontier-loop.md` 的增量改进提案，不取代任何既有定稿；与 2026-07-10 GET/POST 分离 + 轮转扫描架构完全兼容——**所有"重要性"只作用于三个合法杠杆：准入概率、fast lane、reward，不引入选取时排序**。
 
 ## 0. 优先级总表
@@ -72,12 +77,12 @@ names.update(f"title_token={t}" for t in _text_tokens(candidate.title_text)[:8])
 **方案**：现 reward 只看词频（`application/frontier_feedback.py:11-17`：page_topic_score ≥70→1.0、≥40→0.4、否则 0），而 `score_topic_page`（`scoring/topic_page_scorer.py:18-33`）是纯词表计数——一个塞满主题词的搜索结果页、tag 聚合页或镜像页拿满额 reward，把 FTRL 往陷阱方向训练。三个子改动：
 
 1. **质量因子**：baseline 脚本在组装 result 时（`baseline_script_base.py:312-313` 附近）额外附 `page_quality` 字段，取自 `readability_signal`（`extract/readable_text.py`——已实现，含 `template_noise_ratio`、`content_block_count`、`is_probably_readable`；现只在 `save_useful_information_only` 路径算，`baseline_script_base.py:109`）。`_train_if_pending`（`frontier.py:279`）改为 `reward = training_reward(score) × quality_factor`，其中噪声占比高/不可读页 factor 压到 0.3–0.5。
-2. **重复零奖励**：训练前查该页 `content_signature`（`frontier_content_signature.py` 已算，`frontier.py:191` 已传）是否近期见过——用**进程内有界 LRU**（10^5 条 × 64B ≈ 6MB），命中则 reward=0（照常训练，重复内容就是负信号）。不建 DB 索引、不加表，符合 persistence-principles。
+2. **重复零奖励**：训练前查该页 `content_signature` 是否近期见过——用**进程内有界 LRU**（10^5 条 × 64B ≈ 6MB），命中则 reward=0（照常训练，重复内容就是负信号）。不建 DB 索引、不加表，符合 persistence-principles。**2026-07-24 现码**：`frontier_content_signature.py` 仍是 stub（未算）；`_record_success` 不写 `SweepOutcome.content_signature`；`_train_if_pending` 不传 `duplicate`——本子项未接线，施工见 W1。
 3. **C: expander credit（来自 mainline2-link-learning §7，修复真实缺陷）**：现行 reward 下纯 hub/目录页几乎必然 <40 → reward 0，**FTRL 正在被系统性训练成"回避 hub"**，长期饿死发现能力。修法（不存边）：训练 payload 已带 `discovered_count` 与本页准入候选分数（`frontier.py:166` 合并 `capture_result_evidence`）；`_train_if_pending` 改为 `reward = max(topic_reward, hub_credit) × quality × dup_gate`，`hub_credit` 由"本页准入子链中**规则相关分**（relevance_score，非 ml_score）≥阈值的条数"分档并**封顶 0.4**（永远低于真主题命中的 1.0）。风险与缓解（诚实声明）：用自己打的链接分奖励源页存在自证回路——只认规则分量（锚/URL 词表命中，模型影响不到）、封顶 0.4、且质量因子/重复门在乘法链上压制刷链接农场。
 
 **收益**：reward 正确性 gate 住模型学到的一切——特征再好，奖励被搜索页污染就全白搭。1+2 落实调研文档"主题相关 ≠ 好抓取目标"和"重复簇惩罚传播"；3 是"自身价值低但扩展价值高的页面仍值得抓"在 sweep 架构下唯一合法落点（作用于 reward 而非队列排序）。合并为训练侧优先级最高的修正。
 
-**现状/复杂度**：未实现；所有原料（readability_signal、content_signature、discovered 证据、训练入口单点）都已在。改动：`baseline_script_base.py`（~30 行）、`frontier.py`/`frontier_feedback.py`（~60 行）、LRU 小模块（~30 行）、测试（~80 行）。合计 ~180 行。
+**现状/复杂度（2026-07-24）**：**quality_factor / hub_credit 已接线**；**content_signature + LRU + `duplicate` 未接线**（API/列/reward 分支原料在，生产提取与传参断路）。剩余改动量仍约：`baseline_script_base.py`（挂 digest）、`frontier_content_signature.py`+LRU、`frontier.py` 写库与 `duplicate=`、测试——见 W1。
 
 **运行时成本**：
 - CPU：`readability_signal` 是独立一遍 `html.parser` 扫描；非 save_useful 路径每**训练候选页**（每页 ≤1 个，fast_feedback_probability=0.9 → 实际每源页 ≤1 次）+1 次解析。若嫌多，可重构 `score_topic_page` 与 readability 共用一遍解析（+30 行），净增 CPU → 0。

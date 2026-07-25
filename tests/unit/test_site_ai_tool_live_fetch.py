@@ -2,15 +2,30 @@
 
 from __future__ import annotations
 
+from concurrent.futures import ThreadPoolExecutor
 import hashlib
+import threading
 from datetime import UTC, datetime
+from ipaddress import ip_address
 from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import MagicMock
 
 import pytest
+from sqlalchemy import event
+from sqlalchemy.orm import sessionmaker
 
+from webarchiver.application.script_execution import ScriptExecutionService
 from webarchiver.capture.base import CaptureResult
 from webarchiver.db.enums import CaptureStatus, ScriptStatus, TriggerType
-from webarchiver.db.models import ApexDomain, CrawlerScript, GetCapture, GetUrl
+from webarchiver.db.models import (
+    ApexDomain,
+    Artifact,
+    CrawlerScript,
+    GetCapture,
+    GetUrl,
+    ReplayUrlkeyCaptureIndex,
+)
 from webarchiver.db.session import Base, build_session_factory
 from webarchiver.site_ai import tool_live_fetch
 from webarchiver.site_ai.mcp_meta import SiteAiMetaTools, dispatch_meta_tool
@@ -32,7 +47,11 @@ from webarchiver.site_ai.tools import SiteAiToolContext, build_site_ai_tool_exec
 
 
 @pytest.fixture()
-def db(tmp_path):
+def db(tmp_path, monkeypatch):
+    monkeypatch.setattr(
+        "webarchiver.capture.network_policy._resolve_host_addresses",
+        lambda _host, _port: (ip_address("93.184.216.34"),),
+    )
     engine, factory = build_session_factory(f"sqlite+pysqlite:///{tmp_path}/live.sqlite3")
     Base.metadata.create_all(engine)
     session = factory()
@@ -51,7 +70,7 @@ def _context(db, **kwargs):
         db=db,
         apex_domain_id=1,
         apex_hostname="example.test",
-        phase="select",
+        phase="build",
         **kwargs,
     )
 
@@ -149,6 +168,92 @@ def test_cross_origin_urls_are_allowed_and_url_validation_remains(db, monkeypatc
     assert result["error"] == "invalid_transport"
 
 
+@pytest.mark.parametrize(
+    "url",
+    [
+        "http://localhost/admin",
+        "http://127.0.0.1/admin",
+        "http://10.1.2.3/admin",
+        "http://169.254.169.254/latest/meta-data/",
+        "http://[::1]/admin",
+    ],
+)
+def test_live_fetch_blocks_non_public_targets_without_transport_or_echo(
+    db,
+    monkeypatch,
+    url,
+):
+    _enable_live(monkeypatch)
+    monkeypatch.setattr(
+        "webarchiver.capture.requests_capture.fetch_url",
+        lambda *_args, **_kwargs: pytest.fail("blocked target reached transport"),
+    )
+
+    result = _fetch(_context(db), url)
+
+    assert result == {
+        "status": "error",
+        "error": "network_target_blocked",
+        "reason": "non_public_target",
+    }
+    assert "secret" not in repr(result)
+    assert db.query(GetCapture).count() == 0
+
+
+def test_live_fetch_rejects_public_url_userinfo_without_echo(db, monkeypatch):
+    _enable_live(monkeypatch)
+    monkeypatch.setattr(
+        "webarchiver.capture.requests_capture.fetch_url",
+        lambda *_args, **_kwargs: pytest.fail("credential-bearing URL reached transport"),
+    )
+
+    result = _fetch(_context(db), "https://user:secret@8.8.8.8/path")
+
+    assert result == {"status": "error", "error": "invalid_url"}
+    assert "user" not in repr(result)
+    assert "secret" not in repr(result)
+    assert db.query(GetCapture).count() == 0
+
+
+def test_live_fetch_blocks_hostname_resolving_to_private_address(db, monkeypatch):
+    _enable_live(monkeypatch)
+    monkeypatch.setattr(
+        "webarchiver.capture.network_policy._resolve_host_addresses",
+        lambda _host, _port: (ip_address("192.168.50.2"),),
+    )
+    monkeypatch.setattr(
+        "webarchiver.capture.requests_capture.fetch_url",
+        lambda *_args, **_kwargs: pytest.fail("private DNS target reached transport"),
+    )
+
+    result = _fetch(_context(db), "https://public-looking.example/admin")
+
+    assert result["error"] == "network_target_blocked"
+    assert result["reason"] == "non_public_target"
+    assert db.query(GetCapture).count() == 0
+
+
+def test_live_fetch_rejects_private_final_url_before_persisting_body(db, monkeypatch):
+    _enable_live(monkeypatch)
+    monkeypatch.setattr(
+        "webarchiver.capture.requests_capture.fetch_url",
+        lambda url, **_kwargs: _fake_capture(
+            url,
+            final_url="http://169.254.169.254/latest/meta-data/",
+            raw_bytes=b"must-not-be-stored",
+        ),
+    )
+
+    result = _fetch(_context(db), "https://example.test/redirect")
+
+    assert result == {
+        "status": "error",
+        "error": "network_target_blocked",
+        "reason": "non_public_target",
+    }
+    assert db.query(GetCapture).count() == 0
+
+
 def test_list_fetch_routes_exposes_direct_and_opaque_pool_choices(db, monkeypatch):
     _enable_live(monkeypatch)
     result = list_fetch_routes(_context(db))
@@ -162,7 +267,7 @@ def test_list_fetch_routes_exposes_direct_and_opaque_pool_choices(db, monkeypatc
         "availability": "unprobed",
         "observed_apex_success_count": 0,
     }
-    assert "20171" not in repr(result)
+    assert "10808" not in repr(result)
 
 
 def test_capture_structure_summary_exposes_compact_discovery_hints_without_secrets():
@@ -280,7 +385,11 @@ def test_successful_http_fetch_stores_real_capture(db, monkeypatch):
     assert result["status"] == "ok"
     assert result["stored_artifact"] is True
     assert result["title"] == "Example Page"
-    assert result["budget"] == {"used": 1, "limit": DEFAULT_LIVE_MAX_FETCHES}
+    assert result["budget"] == {
+        "used": 1,
+        "limit": DEFAULT_LIVE_MAX_FETCHES,
+        "remaining": None,
+    }
     assert "fetched_at" in result
 
     capture = db.query(GetCapture).one()
@@ -292,6 +401,112 @@ def test_successful_http_fetch_stores_real_capture(db, monkeypatch):
     assert url_row.last_capture_id == capture.id
     assert url_row.last_http_status == 200
     assert url_row.last_success_at is not None
+    replay = db.query(ReplayUrlkeyCaptureIndex).one()
+    assert replay.capture_kind == "get"
+    assert replay.capture_id == capture.id
+    assert replay.url_id == url_row.id
+    assert tool_live_fetch.replay_urlkey_capture_index_is_persisted(
+        db,
+        capture_kind="get",
+        capture_id=int(capture.id),
+        expected_url_id=int(url_row.id),
+        expected_url="https://example.test/page/1",
+    )
+
+
+def test_live_fetch_replay_upsert_failure_rolls_back_without_commit(db, monkeypatch):
+    _enable_live(monkeypatch)
+    monkeypatch.setattr(
+        "webarchiver.capture.requests_capture.fetch_url",
+        lambda url, **_kwargs: _fake_capture(url),
+    )
+
+    def fail_upsert(*_args, **_kwargs):
+        raise tool_live_fetch.ReplayUrlkeyIndexPersistenceError("forced upsert failure")
+
+    monkeypatch.setattr(tool_live_fetch, "upsert_replay_urlkey_capture_index", fail_upsert)
+    commit = MagicMock(wraps=db.commit)
+    rollback = MagicMock(wraps=db.rollback)
+    monkeypatch.setattr(db, "commit", commit)
+    monkeypatch.setattr(db, "rollback", rollback)
+
+    with pytest.raises(
+        tool_live_fetch.ReplayUrlkeyIndexPersistenceError,
+        match="forced upsert failure",
+    ):
+        _fetch(_context(db), "https://example.test/upsert-fails")
+
+    commit.assert_not_called()
+    rollback.assert_called_once_with()
+    assert db.query(GetCapture).count() == 0
+    assert db.query(ReplayUrlkeyCaptureIndex).count() == 0
+    assert db.query(GetUrl).count() == 0
+    assert db.query(Artifact).count() == 0
+
+
+def test_live_fetch_replay_verify_failure_rolls_back_without_commit(db, monkeypatch):
+    _enable_live(monkeypatch)
+    monkeypatch.setattr(
+        "webarchiver.capture.requests_capture.fetch_url",
+        lambda url, **_kwargs: _fake_capture(url),
+    )
+    monkeypatch.setattr(
+        tool_live_fetch,
+        "replay_urlkey_capture_index_is_persisted",
+        lambda *_args, **_kwargs: False,
+    )
+    commit = MagicMock(wraps=db.commit)
+    rollback = MagicMock(wraps=db.rollback)
+    monkeypatch.setattr(db, "commit", commit)
+    monkeypatch.setattr(db, "rollback", rollback)
+
+    with pytest.raises(
+        tool_live_fetch.ReplayUrlkeyIndexPersistenceError,
+        match="missing its Replay identity",
+    ):
+        _fetch(_context(db), "https://example.test/verify-fails")
+
+    commit.assert_not_called()
+    rollback.assert_called_once_with()
+    assert db.query(GetCapture).count() == 0
+    assert db.query(ReplayUrlkeyCaptureIndex).count() == 0
+    assert db.query(GetUrl).count() == 0
+    assert db.query(Artifact).count() == 0
+
+
+def test_live_fetch_does_not_trust_forged_replay_upsert_return(db, monkeypatch):
+    _enable_live(monkeypatch)
+    monkeypatch.setattr(
+        "webarchiver.capture.requests_capture.fetch_url",
+        lambda url, **_kwargs: _fake_capture(url),
+    )
+    forged = ReplayUrlkeyCaptureIndex(
+        capture_kind="get",
+        capture_id=999,
+        urlkey_hash_prefix="0" * 16,
+        urlkey="com,example)/forged",
+        timestamp="19700101000000",
+    )
+    monkeypatch.setattr(
+        tool_live_fetch,
+        "upsert_replay_urlkey_capture_index",
+        lambda *_args, **_kwargs: forged,
+    )
+    commit = MagicMock(wraps=db.commit)
+    rollback = MagicMock(wraps=db.rollback)
+    monkeypatch.setattr(db, "commit", commit)
+    monkeypatch.setattr(db, "rollback", rollback)
+
+    with pytest.raises(
+        tool_live_fetch.ReplayUrlkeyIndexPersistenceError,
+        match="missing its Replay identity",
+    ):
+        _fetch(_context(db), "https://example.test/forged-replay")
+
+    commit.assert_not_called()
+    rollback.assert_called_once_with()
+    assert db.query(GetCapture).count() == 0
+    assert db.query(ReplayUrlkeyCaptureIndex).count() == 0
 
 
 def test_failed_fetch_stores_failed_capture_row(db, monkeypatch):
@@ -312,7 +527,35 @@ def test_failed_fetch_stores_failed_capture_row(db, monkeypatch):
     assert url_row.last_error_kind is not None
 
 
-def test_budget_counts_database_rows_not_process_state(db, monkeypatch):
+def test_empty_success_response_stores_zero_byte_artifact_and_replay(db, monkeypatch):
+    _enable_live(monkeypatch)
+    monkeypatch.setattr(
+        "webarchiver.capture.requests_capture.fetch_url",
+        lambda url, **_kwargs: _fake_capture(
+            url,
+            status_code=204,
+            content_type="application/octet-stream",
+            html=None,
+            raw_bytes=b"",
+        ),
+    )
+
+    result = _fetch(_context(db), "https://example.test/empty")
+
+    assert result["status"] == "ok"
+    assert result["stored_artifact"] is True
+    assert result["body_bytes"] == 0
+    capture = db.get(GetCapture, result["capture_id"])
+    artifact = db.get(Artifact, result["artifact_id"])
+    url_row = db.get(GetUrl, result["url_id"])
+    assert capture.status == CaptureStatus.COMPLETED
+    assert capture.artifact_id == artifact.id
+    assert artifact.size_bytes == 0
+    assert url_row.last_capture_id == capture.id
+    assert db.query(ReplayUrlkeyCaptureIndex).count() == 1
+
+
+def test_budget_uses_the_durable_live_capture_ledger(db, monkeypatch):
     _enable_live(monkeypatch, budget=2)
     monkeypatch.setattr(
         "webarchiver.capture.requests_capture.fetch_url",
@@ -323,7 +566,29 @@ def test_budget_counts_database_rows_not_process_state(db, monkeypatch):
     assert _fetch(context, "https://example.test/2")["status"] == "ok"
     third = _fetch(context, "https://example.test/3")
     assert third["error"] == "live_fetch_budget_exhausted"
-    assert third["budget"] == {"used": 2, "limit": 2}
+    assert third["budget"] == {"used": 2, "limit": 2, "remaining": 0}
+
+
+def test_untracked_manual_capture_does_not_backfill_the_live_budget(db, monkeypatch):
+    _enable_live(monkeypatch, budget=1)
+    untracked = _store_passive_seed(
+        db,
+        "https://example.test/untracked",
+        html="<html><body>untracked manual capture</body></html>",
+    )
+    untracked.trigger_type = TriggerType.MANUAL
+    db.commit()
+    monkeypatch.setattr(
+        "webarchiver.capture.requests_capture.fetch_url",
+        lambda url, **_kwargs: _fake_capture(url),
+    )
+
+    first = _fetch(_context(db), "https://example.test/tracked")
+    assert first["status"] == "ok"
+    assert first["budget"] == {"used": 1, "limit": 1, "remaining": 0}
+    assert _fetch(_context(db), "https://example.test/exhausted")["error"] == (
+        "live_fetch_budget_exhausted"
+    )
 
 
 def test_optional_budget_counts_live_calls_not_passive_seed_rows(db, monkeypatch):
@@ -340,7 +605,7 @@ def test_optional_budget_counts_live_calls_not_passive_seed_rows(db, monkeypatch
     context = _context(db)
     first = _fetch(context, "https://example.test/live")
     assert first["status"] == "ok"
-    assert first["budget"] == {"used": 1, "limit": 1}
+    assert first["budget"] == {"used": 1, "limit": 1, "remaining": 0}
     second = _fetch(context, "https://example.test/live-2")
     assert second["error"] == "live_fetch_budget_exhausted"
 
@@ -365,12 +630,129 @@ def test_refetch_supersedes_previous_capture_but_spends_budget(db, monkeypatch):
 
     live_rows = db.query(GetCapture).filter(GetCapture.is_deleted.is_(False)).all()
     assert [int(row.id) for row in live_rows] == [second["capture_id"]]
-    assert second["budget"] == {"used": 2, "limit": 3}
+    replay_rows = db.query(ReplayUrlkeyCaptureIndex).all()
+    assert [int(row.capture_id) for row in replay_rows] == [second["capture_id"]]
+    assert second["budget"] == {"used": 2, "limit": 3, "remaining": 1}
     third = _fetch(context, "https://example.test/page")
     assert third["status"] == "ok"
-    assert third["budget"] == {"used": 3, "limit": 3}
+    assert third["budget"] == {"used": 3, "limit": 3, "remaining": 0}
     exhausted = _fetch(context, "https://example.test/other")
     assert exhausted["error"] == "live_fetch_budget_exhausted"
+
+
+def test_reuse_proof_blocks_pair_supersession_until_root_settlement(
+    db,
+    monkeypatch,
+) -> None:
+    from scripts.system.script_base import ScriptBase
+
+    _enable_live(monkeypatch)
+    url = "https://example.test/concurrent-reuse"
+    monkeypatch.setattr(
+        "webarchiver.capture.requests_capture.fetch_url",
+        lambda requested_url, **_kwargs: _fake_capture(requested_url),
+    )
+    first = _fetch(_context(db), url)
+    old_capture_id = int(first["capture_id"])
+    db.rollback()  # close the post-response budget read transaction
+
+    engine = db.get_bind()
+    Session = sessionmaker(bind=engine, future=True)
+    refresh_write_attempted = threading.Event()
+    refresh_finished = threading.Event()
+    refresh_thread_id: list[int] = []
+
+    def observe_refresh_write(
+        _connection,
+        _cursor,
+        statement,
+        _parameters,
+        _context,
+        _executemany,
+    ) -> None:
+        if (
+            refresh_thread_id
+            and threading.get_ident() == refresh_thread_id[0]
+            and statement.lstrip().upper().startswith(
+                ("BEGIN IMMEDIATE", "INSERT", "UPDATE", "DELETE")
+            )
+        ):
+            refresh_write_attempted.set()
+
+    def refresh() -> dict[str, object]:
+        refresh_thread_id.append(threading.get_ident())
+        try:
+            with Session() as refresh_db:
+                return _fetch(_context(refresh_db), url)
+        finally:
+            refresh_finished.set()
+
+    decision = SimpleNamespace(
+        capture_id=old_capture_id,
+        action="reuse",
+        reason="fresh",
+    )
+    module = SimpleNamespace(
+        __file__="/tmp/concurrent-reuse.py",
+        capture_url=lambda *, script_id, **_kwargs: (
+            ScriptBase()._record_reused_capture(script_id, decision)
+        ),
+    )
+    service = ScriptExecutionService(load_script_module_fn=lambda _path: module)
+    future_holder = []
+    blocked_before_settlement: list[bool] = []
+
+    from webarchiver.application import script_execution as script_execution_module
+
+    commit_runtime_unit_of_work = (
+        script_execution_module.commit_runtime_unit_of_work
+    )
+
+    def settle_after_observing_blocked_refresh(settlement_db, runtime, **kwargs):
+        future_holder.append(executor.submit(refresh))
+        assert refresh_write_attempted.wait(2)
+        blocked_before_settlement.append(not refresh_finished.wait(0.2))
+        return commit_runtime_unit_of_work(settlement_db, runtime, **kwargs)
+
+    monkeypatch.setattr(
+        script_execution_module,
+        "commit_runtime_unit_of_work",
+        settle_after_observing_blocked_refresh,
+    )
+
+    event.listen(engine, "before_cursor_execute", observe_refresh_write)
+    try:
+        with Session() as proof_db, ThreadPoolExecutor(max_workers=1) as executor:
+            result = service.execute_with_script(
+                proof_db,
+                url=url,
+                script_id=0,
+                script_path=module.__file__,
+            )
+            refreshed = future_holder[0].result(timeout=5)
+    finally:
+        event.remove(engine, "before_cursor_execute", observe_refresh_write)
+
+    assert blocked_before_settlement == [True]
+    assert result.capture_id == old_capture_id
+    assert result.result["reused"] is True
+    assert refreshed["status"] == "ok"
+    assert refreshed["superseded_previous_captures"] == 1
+    new_capture_id = int(refreshed["capture_id"])
+
+    with Session() as verify:
+        captures = verify.query(GetCapture).order_by(GetCapture.id.asc()).all()
+        assert [(int(row.id), bool(row.is_deleted)) for row in captures] == [
+            (old_capture_id, True),
+            (new_capture_id, False),
+        ]
+        assert [
+            int(row.capture_id)
+            for row in verify.query(ReplayUrlkeyCaptureIndex).all()
+        ] == [new_capture_id]
+        assert verify.get(GetUrl, int(refreshed["url_id"])).last_capture_id == (
+            new_capture_id
+        )
 
 
 def test_failed_refetch_preserves_last_successful_live_evidence(db, monkeypatch):
@@ -395,6 +777,34 @@ def test_failed_refetch_preserves_last_successful_live_evidence(db, monkeypatch)
     assert rows[0].is_deleted is False
     assert rows[0].status == CaptureStatus.COMPLETED
     assert rows[1].status == CaptureStatus.FAILED
+    url_row = db.query(GetUrl).filter(GetUrl.original_url == "https://example.test/page").one()
+    assert url_row.last_capture_id == first["capture_id"]
+
+
+def test_refetch_refuses_to_supersede_capture_missing_replay(db, monkeypatch):
+    _enable_live(monkeypatch)
+    monkeypatch.setattr(
+        "webarchiver.capture.requests_capture.fetch_url",
+        lambda url, **_kwargs: _fake_capture(url),
+    )
+    context = _context(db)
+    first = _fetch(context, "https://example.test/page")
+    db.query(ReplayUrlkeyCaptureIndex).filter(
+        ReplayUrlkeyCaptureIndex.capture_id == first["capture_id"]
+    ).delete(synchronize_session=False)
+    db.commit()
+
+    with pytest.raises(
+        tool_live_fetch.ReplayUrlkeyIndexPersistenceError,
+        match="incomplete Replay identity set",
+    ):
+        _fetch(context, "https://example.test/page")
+
+    captures = db.query(GetCapture).all()
+    assert [int(row.id) for row in captures] == [first["capture_id"]]
+    assert captures[0].is_deleted is False
+    url_row = db.query(GetUrl).filter(GetUrl.original_url == "https://example.test/page").one()
+    assert url_row.last_capture_id == first["capture_id"]
 
     from webarchiver.storage.factory import build_artifact_storage
     from webarchiver.site_ai.tools import write_capture_candidates
@@ -403,7 +813,7 @@ def test_failed_refetch_preserves_last_successful_live_evidence(db, monkeypatch)
         db=db,
         apex_domain_id=1,
         apex_hostname="example.test",
-        phase="write",
+        phase="build",
         storage=build_artifact_storage(),
     )
     assert write_capture_candidates(write_context, limit=10) == [
@@ -448,14 +858,13 @@ def test_passive_seed_and_latest_live_capture_share_one_evidence_chain(
     assert replaced.is_deleted is False
 
     from webarchiver.storage.factory import build_artifact_storage
-    from webarchiver.site_ai.agent_generation import _exploration_write_bootstrap
     from webarchiver.site_ai.tools import write_capture_candidates
 
     write_context = SiteAiToolContext(
         db=db,
         apex_domain_id=1,
         apex_hostname="example.test",
-        phase="write",
+        phase="build",
         storage=build_artifact_storage(),
     )
     candidates = write_capture_candidates(write_context, limit=10)
@@ -463,22 +872,6 @@ def test_passive_seed_and_latest_live_capture_share_one_evidence_chain(
         refreshed["capture_id"],
         int(untouched.id),
     ]
-
-    apex = db.query(ApexDomain).filter(ApexDomain.id == 1).one()
-    dossier = _exploration_write_bootstrap(db, apex=apex)
-    assert dossier is not None
-    # One latest successful row per URL: untouched passive seed, refreshed
-    # live row (not its older seed), and the tracked cross-origin API row.
-    assert dossier["capture_summary"]["capture_count"] == 3
-    assert dossier["capture_summary"]["sampled_capture_count"] == 3
-    assert dossier["capture_summary"]["sampled_content_types"] == {
-        "text/html": 2,
-        "application/json": 1,
-    }
-    assert dossier["api_endpoints"] == [
-        "https://api.other.test/items?page=1"
-    ]
-
 
 def test_browser_transport_uses_playwright(db, monkeypatch):
     _enable_live(monkeypatch)
@@ -488,6 +881,7 @@ def test_browser_transport_uses_playwright(db, monkeypatch):
         seen["url"] = url
         seen["fallback"] = fallback_to_requests
         seen["ignore_capture_proxy"] = kwargs.get("ignore_capture_proxy")
+        seen["url_validator"] = kwargs.get("url_validator")
         return _fake_capture(url, html="<html><title>Rendered</title><body>dom</body></html>")
 
     monkeypatch.setattr("webarchiver.capture.playwright_capture.capture_with_playwright", fake_browser)
@@ -497,41 +891,28 @@ def test_browser_transport_uses_playwright(db, monkeypatch):
         "url": "https://example.test/app",
         "fallback": False,
         "ignore_capture_proxy": True,
+        "url_validator": tool_live_fetch.require_public_http_url,
     }
 
 
-def test_playwright_transport_alias_uses_browser_and_returns_canonical_name(
-    db,
-    monkeypatch,
-):
+def test_playwright_transport_name_is_rejected(db, monkeypatch):
     _enable_live(monkeypatch)
-    seen = {}
-
-    def fake_browser(url, **kwargs):
-        seen.update(url=url, fallback=kwargs.get("fallback_to_requests"))
-        return _fake_capture(url)
-
-    monkeypatch.setattr(
-        "webarchiver.capture.playwright_capture.capture_with_playwright",
-        fake_browser,
-    )
     result = _fetch(
         _context(db),
         "https://example.test/app",
         transport="playwright",
     )
 
-    assert result["status"] == "ok"
-    assert result["transport"] == "browser"
-    assert seen == {
-        "url": "https://example.test/app",
-        "fallback": False,
+    assert result == {
+        "status": "error",
+        "error": "invalid_transport",
+        "transport": "playwright",
     }
 
 
 def test_direct_route_ignores_environment_proxy(db, monkeypatch):
     _enable_live(monkeypatch)
-    monkeypatch.setenv("HTTPS_PROXY", "http://127.0.0.1:20171")
+    monkeypatch.setenv("HTTPS_PROXY", "http://127.0.0.1:10808")
     seen = {}
 
     def fake_fetch(url, **kwargs):
@@ -540,6 +921,7 @@ def test_direct_route_ignores_environment_proxy(db, monkeypatch):
 
     monkeypatch.setattr("webarchiver.capture.requests_capture.fetch_url", fake_fetch)
     assert _fetch(_context(db), "https://example.test/p")["status"] == "ok"
+    assert seen.pop("url_validator") is tool_live_fetch.require_public_http_url
     assert seen == {
         "proxy": None,
         "trust_env": False,
@@ -554,28 +936,56 @@ def test_update_notes_round_trip(db, tmp_path, monkeypatch):
     get_settings.cache_clear()
     executor = build_site_ai_tool_executor(_context(db))
     content = "# Site generation lessons\n- SPA content often lives in embedded JSON."
-    written = executor("update_notes", {"content": content})
+    path = "candidate/principles/embedded-state.md"
+    written = executor("update_notes", {"path": path, "content": content})
     assert written["status"] == "ok"
     assert written["bytes"] == len(content.encode("utf-8"))
     assert written["sha256"] == hashlib.sha256(content.encode("utf-8")).hexdigest()
-    assert written["path"] == "candidate/general.md"
+    assert written["path"] == path
 
     read_back = executor("read_notes", {})
     assert "knowledge_index" in read_back
-    assert executor("read_knowledge", {"path": "candidate/general.md"})["content"] == content
+    assert executor("read_knowledge", {"path": path})["content"] == content
 
-    too_large = executor("update_notes", {"path": "candidate/large.md", "content": "x" * 4001})
+    apex = db.get(ApexDomain, 1)
+    assert apex is not None
+    apex.notes_json = {"site_ai_subject_term": "private-theme-term"}
+    db.commit()
+    rejected = executor(
+        "update_notes",
+        {
+            "path": "candidate/site-types/search/content.md",
+            "content": "Search private-theme-term through a literal current-site topic.",
+        },
+    )
+    assert rejected["error"] == "candidate_knowledge_noise"
+    assert rejected["issues"] == ["current_site_term"]
+
+    too_large = executor(
+        "update_notes",
+        {"path": "candidate/principles/large.md", "content": "x" * 4001},
+    )
     assert too_large["status"] == "ok"
     empty = executor("update_notes", {"content": "  "})
     assert empty["error"] == "content_required"
+    missing_path = executor("update_notes", {"content": content})
+    assert missing_path["error"] == "path_required"
     get_settings.cache_clear()
 
 
-def test_select_phase_mcp_definitions_gated_by_env(db, monkeypatch):
+def test_build_mcp_live_fetch_dispatch_is_gated_by_env(db, monkeypatch):
     monkeypatch.delenv(tool_live_fetch.LIVE_EXPLORE_ENV, raising=False)
     meta = SiteAiMetaTools(_context(db))
     names = [item["name"] for item in meta.mcp_tool_definitions()]
-    assert "fetch_live_url" not in names
+    assert names[0] == "inspect_apex_evidence"
+    assert "fetch_live_url" in names
+    fetch_definition = next(
+        item for item in meta.mcp_tool_definitions() if item["name"] == "fetch_live_url"
+    )
+    assert fetch_definition["inputSchema"]["properties"]["transport"]["enum"] == [
+        "http",
+        "browser",
+    ]
     assert dispatch_meta_tool(meta, "fetch_live_url", {"url": "https://example.test/x"}) == {
         "status": "error",
         "error": "live_exploration_disabled",
@@ -584,7 +994,7 @@ def test_select_phase_mcp_definitions_gated_by_env(db, monkeypatch):
 
     monkeypatch.setenv(tool_live_fetch.LIVE_EXPLORE_ENV, "1")
     names = [item["name"] for item in meta.mcp_tool_definitions()]
-    assert names[0] == "inspect_select_evidence"
+    assert names[0] == "inspect_apex_evidence"
     for tool in (
         "list_fetch_routes",
         "fetch_live_url",
@@ -598,8 +1008,8 @@ def test_select_phase_mcp_definitions_gated_by_env(db, monkeypatch):
         assert tool in names
 
 
-def test_live_capture_feeds_write_candidates(db, monkeypatch):
-    """A live-stored HTML capture must satisfy the write-phase induction loader."""
+def test_live_capture_feeds_build_candidates(db, monkeypatch):
+    """A live-stored HTML capture must satisfy the build induction loader."""
     _enable_live(monkeypatch)
     monkeypatch.setattr(
         "webarchiver.capture.requests_capture.fetch_url",
@@ -617,7 +1027,7 @@ def test_live_capture_feeds_write_candidates(db, monkeypatch):
         db=db,
         apex_domain_id=1,
         apex_hostname="example.test",
-        phase="write",
+        phase="build",
         storage=build_artifact_storage(),
     )
     candidates = write_capture_candidates(write_context, limit=10)
@@ -627,7 +1037,7 @@ def test_live_capture_feeds_write_candidates(db, monkeypatch):
     ]
 
 
-def test_write_candidates_prioritize_latest_live_html_beyond_first_thirty(
+def test_build_candidates_prioritize_latest_live_html_beyond_first_thirty(
     db,
     monkeypatch,
 ):
@@ -649,169 +1059,10 @@ def test_write_candidates_prioritize_latest_live_html_beyond_first_thirty(
         db=db,
         apex_domain_id=1,
         apex_hostname="example.test",
-        phase="write",
+        phase="build",
         storage=build_artifact_storage(),
     )
     candidates = write_capture_candidates(write_context, limit=10)
     assert [item["capture_id"] for item in candidates] == list(
         reversed(capture_ids[-10:])
     )
-
-
-def test_exploration_bootstrap_preserves_structured_dossier_within_budget(
-    db,
-    monkeypatch,
-    tmp_path,
-):
-    """AUTHOR keeps API, capture, timestamp, media, and note signals without
-    allowing long multi-byte evidence to overrun its prompt sub-budget."""
-    _enable_live(monkeypatch)
-    monkeypatch.setenv("WEBARCHIVER_SCRIPTS_ROOT", str(tmp_path / "scripts"))
-    from webarchiver.settings import get_settings
-
-    get_settings.cache_clear()
-
-    def fake_fetch(url, **_kwargs):
-        if url.endswith(".jpg"):
-            return _fake_capture(
-                url,
-                content_type="image/jpeg",
-                html=None,
-                raw_bytes=b"jpeg-binary",
-            )
-        content_type = "application/json; charset=utf-8" if "/ajax/" in url else "text/html; charset=utf-8"
-        return _fake_capture(url, content_type=content_type)
-
-    monkeypatch.setattr("webarchiver.capture.requests_capture.fetch_url", fake_fetch)
-    context = _context(db)
-    for url in (
-        "https://example.test/tags/%E3%83%9E%E3%83%AA%E3%82%A2/novels",
-        "https://example.test/ajax/search/novels/%E3%83%9E%E3%83%AA%E3%82%A2?p=1",
-        "https://example.test/ajax/search/novels/%E3%83%9E%E3%83%AA%E3%82%A2?p=2",
-        "https://example.test/ajax/search/manga/%E3%83%9E%E3%83%AA%E3%82%A2?p=1",
-        # Same path on another API origin is a distinct endpoint shape.
-        "https://api.other.test/ajax/search/novels/%E3%83%9E%E3%83%AA%E3%82%A2?p=1",
-        "https://cdn.example.test/media/work-1.jpg",
-    ):
-        assert _fetch(context, url)["status"] == "ok"
-    executor = build_site_ai_tool_executor(context)
-    assert executor("read_notes", {})["status"] == "ok"
-    assert executor("update_notes", {"content": "- lesson: " + "x" * 1600})["status"] == "ok"
-
-    from webarchiver.db.models import ApexDomain
-    from webarchiver.site_ai.agent_generation import (
-        _author_brief_exploration,
-        _bootstrap_json,
-        _exploration_write_bootstrap,
-    )
-
-    apex = db.query(ApexDomain).filter(ApexDomain.id == 1).one()
-    apex.notes_json = {
-        **dict(apex.notes_json or {}),
-        "site_ai_subject_term": "マリア",
-    }
-    db.flush()
-    exploration = _exploration_write_bootstrap(db, apex=apex)
-    assert exploration is not None
-    endpoints = exploration["api_endpoints"]
-    # Same path with different query dedupes to the newest capture; HTML pages
-    # never appear; URLs decode; another origin remains distinct.
-    assert endpoints == [
-        "https://api.other.test/ajax/search/novels/マリア?p=1",
-        "https://example.test/ajax/search/manga/マリア?p=1",
-        "https://example.test/ajax/search/novels/マリア?p=2",
-    ]
-    summary = exploration["capture_summary"]
-    assert summary["capture_count"] == 6
-    assert summary["sampled_capture_count"] == 6
-    assert summary["captures_truncated"] is False
-    assert summary["sampled_content_types"] == {
-        "application/json": 4,
-        "text/html": 1,
-        "image/jpeg": 1,
-    }
-    assert summary["sampled_api_count"] == 4
-    assert summary["sampled_media_count"] == 1
-    assert summary["sampled_stored_bytes"] > 0
-    assert summary["first_fetched_at"]
-    assert summary["last_fetched_at"]
-    assert exploration["media_examples"] == [
-        {
-            "url": "https://cdn.example.test/media/work-1.jpg",
-            "content_type": "image/jpeg",
-            "size_bytes": len(b"jpeg-binary"),
-        }
-    ]
-    assert exploration["notes"].startswith("[candidate/general.md]")
-    assert "lesson:" in exploration["notes"]
-    assert exploration["subject_term"] == "マリア"
-
-    brief = _author_brief_exploration(exploration)
-    assert brief is not None
-    assert brief["api_endpoints"]
-    assert brief["api_endpoints"][0] == endpoints[0]
-    assert brief["capture_summary"]["capture_count"] == 6
-    assert brief["capture_summary"]["sampled_media_count"] == 1
-    assert brief["capture_summary"]["sampled_content_types"] == summary[
-        "sampled_content_types"
-    ]
-    assert brief["capture_summary"]["sampled_stored_bytes"] == summary[
-        "sampled_stored_bytes"
-    ]
-    assert brief["media_examples"][0]["content_type"] == "image/jpeg"
-    assert brief["subject_term"] == "マリア"
-    assert len(_bootstrap_json(brief)) <= 1000
-    assert brief["notes"].startswith("[candidate/general.md]")
-    oversized = _author_brief_exploration({**exploration, "notes": "x" * 1600})
-    assert oversized is not None
-    assert len(_bootstrap_json(oversized)) <= 1000
-    assert len(oversized["notes"]) < 1600
-    assert _author_brief_exploration(None) is None
-    assert _author_brief_exploration({}) is None
-    get_settings.cache_clear()
-
-
-def test_author_brief_exploration_hard_budget_handles_long_multibyte_urls() -> None:
-    from webarchiver.site_ai.agent_generation import (
-        _author_brief_exploration,
-        _bootstrap_json,
-    )
-
-    long_url = "https://api.example.test/items/" + "項目" * 180
-    brief = _author_brief_exploration(
-        {
-            "subject_term": "主題" * 200,
-            "capture_summary": {
-                "capture_count": 500,
-                "sampled_capture_count": 120,
-                "captures_truncated": True,
-                "sampled_content_types": {
-                    f"application/x-long-type-{index}-" + "種" * 40: index + 1
-                    for index in range(20)
-                },
-                "sampled_stored_bytes": 999_999,
-                "sampled_api_count": 100,
-                "sampled_media_count": 20,
-                "first_fetched_at": "2026-07-19T00:00:00+00:00",
-                "last_fetched_at": "2026-07-19T01:00:00+00:00",
-            },
-            "api_endpoints": [f"{long_url}?page={index}" for index in range(20)],
-            "media_examples": [
-                {
-                    "url": f"{long_url}/image-{index}.jpg",
-                    "content_type": "image/jpeg",
-                    "size_bytes": 1000 + index,
-                }
-                for index in range(10)
-            ],
-            "notes": "schema and freshness evidence " * 300,
-        }
-    )
-
-    assert brief is not None
-    assert len(_bootstrap_json(brief)) <= 1000
-    assert brief["subject_term"]
-    assert brief["capture_summary"]["captures_truncated"] is True
-    assert brief["api_endpoints"]
-    assert brief["media_examples"]
-    assert brief["notes"]

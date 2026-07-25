@@ -7,10 +7,6 @@ import pytest
 
 from webarchiver.site_ai.agent_prompts import (
     AUTONOMOUS_BUILD_PROMPT,
-    DEFAULT_SELECT_PROMPT,
-    DEFAULT_WRITE_PROMPT,
-    FINISH_PAYLOAD_EXAMPLE,
-    LIVE_EXPLORE_SELECT_PROMPT,
     PROMPT_PROFILE,
     build_autonomous_prompt,
 )
@@ -37,10 +33,7 @@ def _all_guide_text() -> tuple[list[str], str]:
 
 
 def test_prompt_is_one_autonomous_tool_loop() -> None:
-    assert PROMPT_PROFILE == "site-ai-agent-autonomous-v51"
-    assert DEFAULT_SELECT_PROMPT is AUTONOMOUS_BUILD_PROMPT
-    assert LIVE_EXPLORE_SELECT_PROMPT is AUTONOMOUS_BUILD_PROMPT
-    assert DEFAULT_WRITE_PROMPT is AUTONOMOUS_BUILD_PROMPT
+    assert PROMPT_PROFILE == "site-ai-agent-autonomous-v55"
 
     required = (
         "one uninterrupted autonomous session",
@@ -49,6 +42,8 @@ def test_prompt_is_one_autonomous_tool_loop() -> None:
         "available whenever they are useful",
         "load only the topic or evidence fragment needed for a named uncertainty",
         "For live requests, use a route supplied by list_fetch_routes",
+        "safe used/limit/remaining values returned by list_fetch_routes and fetch_live_url",
+        "A request budget limits fetches, not the required semantic coverage",
         "at least one detail instance for every distinct entity/schema",
         "primary_content_fields",
         "document metadata is not primary detail content",
@@ -71,11 +66,15 @@ def test_prompt_is_one_autonomous_tool_loop() -> None:
         "action=finish",
         "transport is http or browser",
         "Do not run pwd",
-        "Every `tools.exec_command` command must begin with `rtk` or `rtk proxy`",
+        "Every `tools.exec_command` command you initiate must begin with `rtk` or `rtk proxy`",
+        "host action is the sole shell-protocol exception",
         "Manual edits use `tools.apply_patch` only",
         "MCP calls are already scoped to the code-supplied target",
         "pass only properties declared by each tool schema",
         "interleave further exploration",
+        "Copy every supplied entry URL and subject string exactly",
+        "Never turn the supplied subject into a router literal",
+        "submit the verified actions together in one edit_codec_contract call",
     )
     assert all(item in AUTONOMOUS_BUILD_PROMPT for item in required)
     assert "request_folder" not in AUTONOMOUS_BUILD_PROMPT
@@ -88,6 +87,8 @@ def test_prompt_is_one_autonomous_tool_loop() -> None:
     assert "Inspect the stored passive captures before fetching more" not in AUTONOMOUS_BUILD_PROMPT
     assert "Before any live fetch call" not in AUTONOMOUS_BUILD_PROMPT
     assert "before expanding exploration" not in AUTONOMOUS_BUILD_PROMPT
+    assert "without an arbitrary request" not in AUTONOMOUS_BUILD_PROMPT
+    assert "count or content-type ceiling" not in AUTONOMOUS_BUILD_PROMPT
 
 
 def test_prompt_is_site_neutral_and_has_no_role_boundaries() -> None:
@@ -107,7 +108,7 @@ def test_prompt_is_site_neutral_and_has_no_role_boundaries() -> None:
     assert "pixiv" not in combined.casefold()
     assert "マリア様がみてる" not in combined
     assert "beachaudio" not in combined.casefold()
-    assert "20171" not in combined
+    assert "10808" not in combined
     assert "proxy URL" not in combined
     assert "subject_term" in AUTONOMOUS_BUILD_PROMPT
     assert "only a content relevance key" in AUTONOMOUS_BUILD_PROMPT
@@ -168,14 +169,18 @@ def test_progressive_index_is_small_and_routes_to_complete_topics() -> None:
     index = read_generation_guide("index")
     assert index == {
         "status": "ok",
-        "version": "site-ai-generation-guide-v43",
+        "version": "site-ai-generation-guide-v48",
         "topic": "index",
         "content": index["content"],
     }
-    assert GENERATION_GUIDE_VERSION == "site-ai-generation-guide-v43"
+    assert GENERATION_GUIDE_VERSION == "site-ai-generation-guide-v48"
     assert "N.py/N.codec.html" not in str(index["content"])
     assert "fetch_http" not in str(index["content"])
-    assert "list_reference_files and read_reference_file" in str(index["content"])
+    assert "list_reference_files for the small catalog" in str(index["content"])
+    assert "read_reference_file for only the smallest relevant range" in str(
+        index["content"]
+    )
+    assert "guide source itself are unavailable" in str(index["content"])
 
     evidence = str(read_generation_guide("evidence")["content"])
     knowledge = str(read_generation_guide("knowledge")["content"])
@@ -186,6 +191,8 @@ def test_progressive_index_is_small_and_routes_to_complete_topics() -> None:
 
     assert len(str(index["content"]).encode("utf-8")) < len(codec.encode("utf-8"))
     assert "list_fetch_routes supplies the valid" in evidence
+    assert "safe used/limit/remaining values" in evidence
+    assert "budget limits request count, not the required semantic coverage" in evidence
     assert "never arbitrary offset sampling or whole-page reconstruction" in evidence
     assert "Start with" not in str(index["content"])
     assert "captures first" not in evidence
@@ -198,8 +205,15 @@ def test_progressive_index_is_small_and_routes_to_complete_topics() -> None:
     assert "missing, failed, or mismatched capture is not valid provenance" in evidence
     assert "Only a real unified-exec tool call counts as execution" in evidence
     assert "progressive global prompt library" in knowledge
-    assert "update_notes fully replaces" in knowledge
+    assert "update_notes requires an explicit categorized candidate path" in knowledge
     assert "reusable cross-site lessons separate from site-specific" in knowledge
+    assert "Only approved topics are generation input" in knowledge
+    assert "never input from a prior run" in knowledge
+    assert "human review, de-noising, generalization" in knowledge
+    assert "Before refining a topic, list and read its current candidate" not in knowledge
+    assert "site-types/<type>" in knowledge
+    assert "never record current-site URLs/hosts/paths" in knowledge
+    assert "no_candidate_reason" in knowledge
     assert "one N.codec.html per semantically coherent HTML page structure" in codec
     assert "capture_ids from one group exposed by inspect_apex_evidence" in codec
     assert "keep JSON/API contracts in plans or custom storage" in codec
@@ -209,9 +223,12 @@ def test_progressive_index_is_small_and_routes_to_complete_topics() -> None:
     assert "shared_markup=false" in codec
     assert "entire page or content region stored as one rich variable" in codec
     assert "mechanical round-trip draft" in codec
+    assert "Batch independent verified field_actions" in codec
     assert "do not expand the whole report" in codec
     assert "render_capture=_SCRIPT.render_capture" in package
     assert "Keep distinct semantic structures" in package
+    assert "never make the subject term a router literal" in package
+    assert "neutral value with the same path shape" in package
     assert "real capture and its fetched_at value" in package
     assert "never invent crawl timestamps" in package
     assert "runtime-only fields" in package
@@ -225,9 +242,11 @@ def test_progressive_index_is_small_and_routes_to_complete_topics() -> None:
     assert "required media binaries" in finish
     assert "page_role (listing, detail, or other)" in finish
     assert "primary_content_fields" in finish
+    assert "media_fields, and a short reason" in finish
     assert "metadata-only fields fail" in finish
     assert "validate_codec.live_contract declarations" in finish
     assert "extraction paths and undeclared nested paths are invalid" in finish
+    assert "identical full artifacts object passed to the latest validate_draft call" in finish
 
 
 def test_generation_guide_accepts_natural_aliases_without_changing_topics() -> None:
@@ -256,34 +275,20 @@ def test_autonomous_prompt_and_guides_do_not_prescribe_a_stage_order() -> None:
         assert forbidden.casefold() not in combined.casefold()
 
 
-def test_finish_payload_example_is_exact_and_machine_decodable() -> None:
-    documented = json.loads(FINISH_PAYLOAD_EXAMPLE)
+def test_finish_reuses_the_validated_artifacts_without_a_fake_value_example() -> None:
+    assert "identical artifacts object passed to the latest validate_draft call whose result status is ok" in (
+        AUTONOMOUS_BUILD_PROMPT
+    )
+    assert "https://h/x" not in AUTONOMOUS_BUILD_PROMPT
+    assert '"scripts":["N.py"]' not in AUTONOMOUS_BUILD_PROMPT
+    assert "candidate/general.md" not in AUTONOMOUS_BUILD_PROMPT
 
-    assert set(documented) == {
-        "scripts",
-        "codecs",
-        "router",
-        "supersedes",
-        "plans",
-        "live_checks",
-    }
-    assert documented["scripts"] == ["N.py"]
-    assert documented["codecs"] == ["N.codec.html"]
-    assert set(documented["live_checks"][0]) == {
-        "url",
-        "page_type",
-        "page_role",
-        "crawler",
-        "source_capture_ids",
-        "record_types",
-        "required_fields",
-        "primary_content_fields",
-        "min_records",
-        "expect_media",
-        "media_fields",
-        "reason",
-    }
-    assert FINISH_PAYLOAD_EXAMPLE in AUTONOMOUS_BUILD_PROMPT
+
+def test_rtk_exception_is_host_owned_and_has_no_hard_coded_absolute_path() -> None:
+    assert "host-required shell-guide read" in AUTONOMOUS_BUILD_PROMPT
+    assert "you initiate must begin with `rtk` or `rtk proxy`" in AUTONOMOUS_BUILD_PROMPT
+    assert "/root/" not in AUTONOMOUS_BUILD_PROMPT
+    assert "/tmp" not in AUTONOMOUS_BUILD_PROMPT
 
 
 def test_initial_prompt_defers_interface_details_to_guides() -> None:

@@ -1,7 +1,5 @@
 from __future__ import annotations
 
-import hashlib
-import json
 import subprocess
 from datetime import UTC, datetime
 from pathlib import Path
@@ -11,20 +9,21 @@ import pytest
 from sqlalchemy import create_engine
 from sqlalchemy.orm import sessionmaker
 
+from scripts.system.baseline_script_base import BaselineCrawlerScript
 from webarchiver.application.script_execution import ScriptExecutionService
-from webarchiver.db.enums import ScriptStatus
+from webarchiver.capture.base import CaptureResult
 from webarchiver.db.models import (
     ApexDomain,
     Artifact,
-    ArtifactFile,
-    CrawlerScript,
-    FullDomain,
     GetCapture,
+    GetUrl,
+    ReplayUrlkeyCaptureIndex,
     SiteAiPackage,
     SiteAiRecordView,
-    GetUrl,
 )
 from webarchiver.db.session import Base
+from webarchiver.script_runtime.binding import current_runtime
+from webarchiver.script_runtime.context import ScriptContext
 from webarchiver.site_ai.agent_lease import ControlEnvelope, FinishArtifacts, FolderRequest
 from webarchiver.site_ai.agent_run import AgentRun
 from webarchiver.site_ai.agent_supervisor import AgentTurnResult, ResolvedTarget, SiteAiAgentSupervisor
@@ -32,9 +31,11 @@ from webarchiver.site_ai.package_governance import approve_candidate_package
 from webarchiver.site_ai.policy import ApexGenerationSignal
 from webarchiver.site_ai.records import PRODUCTION_STAGE, STAGING_STAGE
 from webarchiver.site_ai.review_governance import record_human_instruction
+from webarchiver.site_ai.script_generation import register_generated_script
 from webarchiver.site_ai.service import SiteAiCrawlerGenerationService
 from webarchiver.site_ai.template_tree.codec import to_codec_html
 from webarchiver.site_ai.template_tree.model import Hole, Template
+from webarchiver.storage.local_backend import LocalArtifactStorage
 
 
 pytestmark = pytest.mark.integration
@@ -45,7 +46,6 @@ def test_site_ai_agent_dry_run_materialize_trial_approve_and_rewrite(tmp_path, m
     _init_git_repo(repo)
     script_root = tmp_path / "scripts"
     run_root = tmp_path / "runs"
-    review_root = tmp_path / "review-packages"
     monkeypatch.setenv("WEBARCHIVER_LLM_CLI_ROOT", str(repo))
     monkeypatch.setenv("WEBARCHIVER_SITE_AI_RUN_ROOT", str(run_root))
     monkeypatch.setattr("webarchiver.site_ai.package_paths.get_script_root", lambda: script_root)
@@ -53,25 +53,46 @@ def test_site_ai_agent_dry_run_materialize_trial_approve_and_rewrite(tmp_path, m
 
     db, engine = _db()
     try:
+        artifact_storage = LocalArtifactStorage(
+            str(tmp_path / "artifacts"),
+            packfile_max_bytes=1024 * 1024,
+        )
+        monkeypatch.setattr(
+            "webarchiver.storage.shared.build_artifact_storage",
+            lambda: artifact_storage,
+        )
+        monkeypatch.setattr(
+            "webarchiver.storage.factory.build_artifact_storage",
+            lambda: artifact_storage,
+        )
         apex = ApexDomain(apex_hostname="example.com", status="active", success_count=20, route_script_id=0)
         db.add(apex)
         db.flush()
         sample_html = _matching_codec_html("https://example.com/sample")
-        artifact = _add_html_capture_for_apex(db, apex, sample_html, url="https://example.com/sample", content_hash="sample")
-        payloads = {artifact.storage_path: sample_html.encode("utf-8")}
+        _add_html_capture_for_apex(
+            db,
+            apex,
+            sample_html,
+            url="https://example.com/sample",
+        )
         generation_service = SiteAiCrawlerGenerationService(
             now_fn=lambda: datetime(2026, 1, 1, tzinfo=UTC),
-            agent_generation_fn=_agent_fn(db, repo=repo, script_root=script_root, review_root=review_root),
-            storage_factory=_artifact_storage_factory(payloads),
+            agent_generation_fn=_agent_fn(db, repo=repo),
+            storage_factory=lambda: artifact_storage,
         )
 
         generated = generation_service.generate_for_apex(db, apex, _manual_signal(apex))
         assert generated["status"] == "staging", generated
         package = db.query(SiteAiPackage).filter(SiteAiPackage.id == generated["site_package_id"]).one()
-        execution = _execution_service(Path(generated["script_path"]), db=db, payloads=payloads)
+        execution = _execution_service(
+            Path(generated["script_path"]),
+            artifact_storage=artifact_storage,
+        )
 
         for index in range(10):
-            execution.execute_url(db, f"https://example.com/trial-{index}")
+            url = f"https://example.com/trial-{index}"
+            execution.execute_url(db, url)
+            _assert_complete_capture_bundle(db, url=url, storage=artifact_storage)
         db.refresh(package)
         assert package.status == "candidate"
         assert db.query(SiteAiRecordView).filter(SiteAiRecordView.stage == STAGING_STAGE).count() == 10
@@ -89,8 +110,12 @@ def test_site_ai_agent_dry_run_materialize_trial_approve_and_rewrite(tmp_path, m
         assert package.failure_summary_json["raw_html_included"] is False
 
         rewrite_html = _matching_codec_html("https://example.com/rewrite-sample")
-        rewrite_artifact = _add_html_capture_for_apex(db, apex, rewrite_html, url="https://example.com/rewrite-sample", content_hash="rewrite")
-        payloads[rewrite_artifact.storage_path] = rewrite_html.encode("utf-8")
+        _add_html_capture_for_apex(
+            db,
+            apex,
+            rewrite_html,
+            url="https://example.com/rewrite-sample",
+        )
         rewritten = generation_service.rewrite_frozen_package(db, package_id=package.id, instruction="fix body selector")
         new_package = db.query(SiteAiPackage).filter(SiteAiPackage.id == rewritten["site_package_id"]).one()
         db.refresh(package)
@@ -106,22 +131,31 @@ def test_site_ai_agent_dry_run_materialize_trial_approve_and_rewrite(tmp_path, m
         engine.dispose()
 
 
-def _agent_fn(db, *, repo: Path, script_root: Path, review_root: Path):
+def _agent_fn(db, *, repo: Path):
     counter = {"value": 0}
 
     def run_agent(*_args, **kwargs):
         counter["value"] += 1
+        is_rewrite = counter["value"] > 1
+        target_script_id = (
+            int(kwargs["apex"].route_script_id) if is_rewrite else None
+        )
         draft = _finished_agent_draft(
             db,
             repo=repo,
-            script_root=script_root,
             run_root=kwargs["run_root"],
             run_id=kwargs["run_id"],
-            generation_index=counter["value"],
+            script_number=counter["value"] - 1,
+            target_script_id=target_script_id,
         )
         return {
             "status": "agent_authored",
             "script_id": draft.script_id,
+            **(
+                {"target_script_id": target_script_id}
+                if target_script_id is not None
+                else {}
+            ),
             "script_path": str(draft.script_path),
             "authored": {
                 "scripts": [str(draft.script_path)],
@@ -130,7 +164,11 @@ def _agent_fn(db, *, repo: Path, script_root: Path, review_root: Path):
                 "supersedes": {},
             },
             "lease": {"folder_key": "new", "draft_root": str(draft.draft_root)},
-            "generated_spec": {"change_plan": {"decision": "rewrite" if counter["value"] > 1 else "generate"}},
+            "generated_spec": {
+                "change_plan": {
+                    "decision": "rewrite" if is_rewrite else "generate"
+                }
+            },
         }
 
     return run_agent
@@ -140,31 +178,39 @@ def _finished_agent_draft(
     db,
     *,
     repo: Path,
-    script_root: Path,
     run_root: str | Path,
     run_id: str,
-    generation_index: int,
+    script_number: int,
+    target_script_id: int | None,
 ):
-    agent = _FakeAgent()
+    script_name = f"{script_number}.py"
+    codec_name = f"{script_number}.codec.html"
+    agent = _FakeAgent(script_name=script_name, codec_name=codec_name)
     supervisor = SiteAiAgentSupervisor(
         run=AgentRun(run_root, run_id, repo_root=repo),
         repo_root=repo,
         apex_domain_id=1,
         apex_hostname="example.com",
         agent_turn=agent,
-        validate_target=lambda _request: ResolvedTarget(folder_key="new", source_dir=None),
+        validate_target=lambda _request: ResolvedTarget(
+            folder_key="new",
+            source_dir=None,
+            target_script_id=target_script_id,
+        ),
     )
-    envelope = supervisor.select(prompt="select")
-    lease = supervisor.grant(envelope)
+    lease = supervisor.grant(
+        FolderRequest(choice="new", new_folder_name="example_com")
+    )
     draft = Path(lease.draft_root)
-    script_path = draft / "0.py"
-    codec_path = draft / "0.codec.html"
+    script_path = draft / script_name
+    codec_path = draft / codec_name
     router_path = draft / "router.py"
     _write_package_files(script_path=script_path, codec_path=codec_path, router_path=router_path)
-    supervisor.write(prompt="write")
+    envelope = supervisor.build(prompt="build")
+    assert envelope.action == "finish"
     supervisor.finish()
     supervisor.approve()
-    registered = _register_script(db, script_root=script_root, source=script_path, generation_index=generation_index)
+    registered = register_generated_script(db, str(script_path))
     return SimpleNamespace(
         draft_root=draft,
         script_id=registered.id,
@@ -175,38 +221,30 @@ def _finished_agent_draft(
 
 
 class _FakeAgent:
-    def __init__(self) -> None:
-        self.calls = 0
+    def __init__(self, *, script_name: str, codec_name: str) -> None:
+        self._script_name = script_name
+        self._codec_name = codec_name
 
     def __call__(self, **_kwargs) -> AgentTurnResult:
-        self.calls += 1
-        if self.calls == 1:
-            envelope = ControlEnvelope(
-                phase="select",
-                action="request_folder",
-                reason="new package",
-                folder=FolderRequest(choice="new", new_folder_name="example_com"),
-            )
-        else:
-            envelope = ControlEnvelope(
-                phase="write",
-                action="finish",
-                reason="authored",
-                artifacts=FinishArtifacts(
-                    scripts=["0.py"],
-                    codecs=["0.codec.html"],
-                    router="router.py",
-                    live_checks=[{
-                        "url": "https://example.com/",
-                        "page_type": "page",
-                        "crawler": "0.py",
-                        "source_capture_ids": [1],
-                        "record_types": ["page"],
-                        "required_fields": ["source_url", "title"],
-                        "min_records": 1,
-                    }],
-                ),
-            )
+        envelope = ControlEnvelope(
+            action="finish",
+            reason="authored",
+            artifacts=FinishArtifacts(
+                scripts=[self._script_name],
+                codecs=[self._codec_name],
+                router="router.py",
+                live_checks=[{
+                    "url": "https://example.com/",
+                    "page_type": "page",
+                    "crawler": self._script_name,
+                    "source_capture_ids": [1],
+                    "record_types": ["page"],
+                    "required_fields": ["source_url", "title"],
+                    "min_records": 1,
+                }],
+                knowledge={"no_candidate_reason": "test fixture produced no reusable cross-site lesson"},
+            ),
+        )
         return AgentTurnResult(envelope=envelope, session_id="dry-run")
 
 
@@ -227,45 +265,47 @@ def _write_package_files(*, script_path: Path, codec_path: Path, router_path: Pa
         ),
         encoding="utf-8",
     )
-    router_path.write_text("def route_url(url):\n    return '0.py'\n", encoding="utf-8")
+    router_path.write_text(
+        f"def route_url(url):\n    return {script_path.name!r}\n",
+        encoding="utf-8",
+    )
     codec_path.write_text(to_codec_html(_template()), encoding="utf-8")
 
 
-def _execution_service(crawler_path: Path, *, db, payloads: dict[str, bytes]) -> ScriptExecutionService:
+def _execution_service(
+    crawler_path: Path,
+    *,
+    artifact_storage: LocalArtifactStorage,
+) -> ScriptExecutionService:
+    capture_pipeline = BaselineCrawlerScript()
+    capture_pipeline.codec_records = True
+
     def load_module(path: str):
         if path.endswith("router.py"):
             return SimpleNamespace(route_url=lambda _url: "0.py")
 
         def capture_url(*, script_id: int, url: str):
             html = _matching_codec_html(url)
-            artifact = _add_html_capture_for_apex(db, _apex(db), html, url=url, content_hash=_hash(url))
-            payloads[artifact.storage_path] = html.encode("utf-8")
-            capture_id = db.query(GetCapture).filter(GetCapture.artifact_id == artifact.id).one().id
-            return {
-                "capture_kind": "get",
-                "capture_id": capture_id,
-                "record_view": {
-                    "source_url": url,
-                    "title": "Title",
-                    "body": f"Body text for {url}",
-                    "_field_sources": {"title": "h1", "body": "article"},
-                },
-                "_site_ai_assert_html": html,
-            }
+            capture_pipeline.store_capture(
+                ScriptContext(db=current_runtime().db, script_id=script_id),
+                url,
+                CaptureResult(
+                    request_url=url,
+                    final_url=url,
+                    status_code=200,
+                    content_type="text/html; charset=utf-8",
+                    html=html,
+                    raw_bytes=html.encode("utf-8"),
+                ),
+            )
+            return {"authored_return_is_ignored": True}
 
         return SimpleNamespace(capture_url=capture_url, __file__=str(crawler_path))
 
-    return ScriptExecutionService(load_script_module_fn=load_module, artifact_storage_factory=_artifact_storage_factory(payloads))
-
-
-def _register_script(db, *, script_root: Path, source: Path, generation_index: int) -> CrawlerScript:
-    dest = script_root / "generated" / f"site_ai_smoke_{generation_index}.py"
-    dest.parent.mkdir(parents=True, exist_ok=True)
-    dest.write_text(source.read_text(encoding="utf-8"), encoding="utf-8")
-    script = CrawlerScript(script_path=str(dest), status=ScriptStatus.TRIAL, is_active=False)
-    db.add(script)
-    db.flush()
-    return script
+    return ScriptExecutionService(
+        load_script_module_fn=load_module,
+        artifact_storage_factory=lambda: artifact_storage,
+    )
 
 
 def _db():
@@ -274,42 +314,70 @@ def _db():
     return sessionmaker(bind=engine, future=True)(), engine
 
 
-def _artifact_storage_factory(payloads: dict[str, bytes]):
-    class Storage:
-        def get_bytes(self, key):
-            return payloads[key]
-
-    return lambda: Storage()
-
-
-def _add_html_capture_for_apex(db, apex: ApexDomain, html: str, *, url: str, content_hash: str) -> Artifact:
-    data = html.encode("utf-8")
-    artifact_file = ArtifactFile(written_bytes=len(data))
-    db.add(artifact_file)
-    db.flush()
-    artifact = Artifact(file_id=artifact_file.id, offset=0, size_bytes=len(data), content_hash=content_hash)
-    db.add(artifact)
-    db.flush()
-    full_domain = db.query(FullDomain).filter(FullDomain.apex_domain_id == apex.id, FullDomain.subdomain.is_(None)).one_or_none()
-    if full_domain is None:
-        full_domain = FullDomain(apex_domain_id=apex.id, subdomain=None)
-        db.add(full_domain)
-        db.flush()
-    path = "/" + url.split("://", 1)[-1].split("/", 1)[1]
-    url_row = GetUrl(full_domain_id=full_domain.id, scheme_code=2, path=path, original_url=url)
-    db.add(url_row)
-    db.flush()
-    db.add(GetCapture(url_id=url_row.id, script_id=0, artifact_id=artifact.id, http_status=200, final_url=url))
-    db.flush()
+def _add_html_capture_for_apex(
+    db,
+    apex: ApexDomain,
+    html: str,
+    *,
+    url: str,
+) -> Artifact:
+    assert apex.apex_hostname == "example.com"
+    recorded = BaselineCrawlerScript().store_capture(
+        ScriptContext(db=db, script_id=0),
+        url,
+        CaptureResult(
+            request_url=url,
+            final_url=url,
+            status_code=200,
+            content_type="text/html; charset=utf-8",
+            html=html,
+            raw_bytes=html.encode("utf-8"),
+        ),
+    )
+    capture = db.get(GetCapture, recorded.id)
+    assert capture is not None and capture.artifact_id is not None
+    artifact = db.get(Artifact, capture.artifact_id)
+    assert artifact is not None
     return artifact
+
+
+def _assert_complete_capture_bundle(
+    db,
+    *,
+    url: str,
+    storage: LocalArtifactStorage,
+) -> None:
+    url_row = db.query(GetUrl).filter(GetUrl.original_url == url).one()
+    assert url_row.last_capture_id is not None
+    assert url_row.last_attempted_at is not None
+    assert url_row.last_success_at is not None
+    assert url_row.last_http_status == 200
+    assert url_row.last_error_kind is None
+    assert url_row.consecutive_failures == 0
+
+    capture = db.get(GetCapture, url_row.last_capture_id)
+    assert capture is not None
+    assert capture.url_id == url_row.id
+    assert capture.final_url == url
+    assert capture.http_status == 200
+    assert capture.artifact_id is not None
+
+    artifact = db.get(Artifact, capture.artifact_id)
+    assert artifact is not None
+    assert storage.get_bytes(artifact.storage_path) == _matching_codec_html(url).encode("utf-8")
+    replay = (
+        db.query(ReplayUrlkeyCaptureIndex)
+        .filter(
+            ReplayUrlkeyCaptureIndex.capture_kind == "get",
+            ReplayUrlkeyCaptureIndex.capture_id == capture.id,
+        )
+        .one()
+    )
+    assert replay.url_id == url_row.id
 
 
 def _manual_signal(apex: ApexDomain) -> ApexGenerationSignal:
     return ApexGenerationSignal(True, "manual_request", "manual_request", apex.success_count, 0, 200, 0, 100, 0)
-
-
-def _apex(db) -> ApexDomain:
-    return db.query(ApexDomain).filter(ApexDomain.apex_hostname == "example.com").one()
 
 
 def _template() -> Template:
@@ -335,10 +403,6 @@ def _template() -> Template:
 
 def _matching_codec_html(url: str) -> str:
     return f'<main><article><h1 class="title">Title</h1><div class="body">Body text for {url}</div></article></main>'
-
-
-def _hash(value: str) -> str:
-    return hashlib.md5(value.encode("utf-8")).hexdigest()
 
 
 def _init_git_repo(root: Path) -> None:

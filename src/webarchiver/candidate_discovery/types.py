@@ -1,6 +1,7 @@
 from __future__ import annotations
 
-from dataclasses import dataclass, field
+from dataclasses import InitVar, dataclass, field
+from enum import StrEnum
 from typing import TYPE_CHECKING, Any
 
 from webarchiver.scoring.link_context import LinkDomContext
@@ -14,6 +15,34 @@ if TYPE_CHECKING:
 
 SparseFeatureVector = tuple[int, ...]
 """Sorted hashed feature ids; every present feature has implicit value 1.0."""
+
+
+class FastFeedbackClass(StrEnum):
+    """Target history at the instant before the current URL batch is inserted."""
+
+    EXISTING_UNFETCHED = "existing_unfetched"
+    NEW = "new"
+    EXISTING_FETCHED = "existing_fetched"
+
+
+@dataclass(frozen=True, slots=True)
+class DiscoveredUrlStage:
+    """One routed URL accepted for this discovery batch before its final flush."""
+
+    accepted: bool
+    canonical_url: str
+    url_id: int | None = None
+    fast_feedback_class: FastFeedbackClass | None = None
+
+    def __post_init__(self) -> None:
+        if not isinstance(self.canonical_url, str) or not self.canonical_url:
+            raise ValueError("canonical_url must be a non-empty string")
+        if self.url_id is not None and (
+            not isinstance(self.url_id, int)
+            or isinstance(self.url_id, bool)
+            or self.url_id <= 0
+        ):
+            raise ValueError("url_id must be a positive integer when present")
 
 
 @dataclass(slots=True)
@@ -31,7 +60,11 @@ class HtmlDiscoveryContext:
     source_page_score: int
     topic_profile: "TopicProfile | None"
     policy: "UrlFilterPolicy"
+    preparsed_document: InitVar["HTMLParser | None"] = None
     _document: "HTMLParser | None" = field(default=None, init=False, repr=False)
+
+    def __post_init__(self, preparsed_document: "HTMLParser | None") -> None:
+        self._document = preparsed_document
 
     @property
     def document(self) -> "HTMLParser":
@@ -75,6 +108,7 @@ class UrlCandidate:
     reject_reason: str | None = None
     admission_reason: str | None = None
     url_id: int | None = None
+    fast_feedback_class: FastFeedbackClass | None = None
     score: CandidateScore = field(default_factory=CandidateScore)
 
     @property

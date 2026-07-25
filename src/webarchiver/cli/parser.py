@@ -279,7 +279,6 @@ def build_parser() -> argparse.ArgumentParser:
     storage_audit_parser.add_argument("--prefix", default=None)
     storage_audit_parser.add_argument("--limit", type=int, default=100)
     storage_audit_parser.add_argument("--delete", action="store_true")
-    storage_audit_parser.add_argument("--min-age-seconds", type=int, default=0)
     storage_health_parser = subparsers.add_parser(
         "storage-health",
         help="Print a bounded artifact storage health snapshot",
@@ -294,25 +293,4 @@ def build_parser() -> argparse.ArgumentParser:
         "site-ai-agent-preflight",
         help="Check CLI-agent, MCP, draft-root, git, and quota prerequisites for site-AI generation",
     )
-    artifact_missing_reference_repair_parser = subparsers.add_parser(
-        "artifact-storage-missing-reference-repair",
-        help="Repair missing artifact objects from an existing duplicate content-addressed source object",
-    )
-    artifact_missing_reference_repair_parser.add_argument(
-        "--prefix",
-        default=None,
-        help="Only inspect and repair missing artifact storage references under this prefix",
-    )
-    artifact_missing_reference_repair_parser.add_argument(
-        "--limit",
-        type=int,
-        default=100,
-        help="Maximum repair candidates to inspect",
-    )
-    artifact_missing_reference_repair_parser.add_argument(
-        "--apply",
-        action="store_true",
-        help="Actually copy verified duplicate payload bytes to missing target keys",
-    )
-
     return parser

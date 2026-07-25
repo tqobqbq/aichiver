@@ -5,19 +5,23 @@ from pathlib import Path
 from typing import Any, Callable
 from uuid import uuid4
 
+import xxhash
+from sqlalchemy import text
 from sqlalchemy.orm import Session
 
-from webarchiver.capture.base import is_html_content_type
 from webarchiver.db.models import Artifact, GetCapture, PostCapture, SiteAiPackage
 from webarchiver.replay.render_interpretation import _decode_with_charset_detection
 from webarchiver.site_ai.codec_loader import load_codec
 from webarchiver.site_ai.contracts import TemplateContract
+from webarchiver.site_ai.artifact_refs import artifact_reference_identity
 from webarchiver.site_ai.drift_hints import drift_hint
+from webarchiver.site_ai.errors import SiteAiArtifactIntegrityError
 from webarchiver.site_ai.runtime_assertions import (
     SiteAiAssertionError,
     project_record_view,
 )
 from webarchiver.site_ai.template_tree import assert_extract
+from webarchiver.storage.local_backend import PackfileLocation
 
 
 _DRIFT_INLINE_LIMIT = 200   # size fuse: decides *where* the full list lives, never whether the LLM gets it
@@ -66,6 +70,7 @@ def records_with_codec_extraction(
     records: list[dict[str, Any]],
     codec_assert: dict[str, object],
     *,
+    db: Session | None,
     payload: dict[str, object],
     url: str,
     script_id: int,
@@ -124,7 +129,7 @@ def records_with_codec_extraction(
             },
         )
     out = records or [{"source_url": url}]
-    artifact_id = artifact_id_from_ref(payload.get("artifact_id"))
+    artifact_id = artifact_id_from_ref(payload.get("artifact_id"), db=db)
     for index, record in enumerate(out):
         record.setdefault("source_url", url)
         # The script may return its first-pass codec record, but the platform's
@@ -161,44 +166,23 @@ def assert_codec_capture(
     capture_id: int,
     script_path: str,
     artifact_storage_factory: Callable[[], Any],
-    fallback_payload: dict[str, object] | None = None,
-    fallback_html: str | None = None,
 ) -> dict[str, object] | None:
     if not isinstance(db, Session):
-        if fallback_payload is not None:
-            return fallback_payload
-        if fallback_html and fallback_html.strip():
-            assert_codec_structure(package, fallback_html, url=url, script_path=script_path)
-        return None
+        raise TypeError("site AI codec capture validation requires a database Session")
     _capture, artifact_id, content_type = capture_artifact_ref(db, capture_kind=capture_kind, capture_id=capture_id)
-    # Codec-backed crawlers may intentionally store a compact useful JSON
-    # artifact while retaining the raw response HTML in the execution payload.
-    # The codec asserts the raw page shape, never the derived useful artifact.
-    use_fallback_html = bool(
-        fallback_html
-        and fallback_html.strip()
-        and content_type
-        and not is_html_content_type(content_type)
-    )
-    html = (
-        fallback_html
-        if use_fallback_html
-        else _decoded_artifact_html(
-            db,
-            artifact_id=artifact_id,
-            content_type=content_type,
-            capture_kind=capture_kind,
-            capture_id=capture_id,
-            url=url,
-            package=package,
-            artifact_storage_factory=artifact_storage_factory,
-            required=True,
-        )
+    html = _decoded_artifact_html(
+        db,
+        artifact_id=artifact_id,
+        content_type=content_type,
+        capture_kind=capture_kind,
+        capture_id=capture_id,
+        url=url,
+        package=package,
+        artifact_storage_factory=artifact_storage_factory,
+        required=True,
     )
     if html is None:
-        if fallback_html and fallback_html.strip():
-            assert_codec_structure(package, fallback_html, url=url, script_path=script_path)
-        return fallback_payload
+        return None
     payload = assert_extract(load_codec(Path(package.package_path), script_path=script_path), html).to_json()
     assert_codec_result(
         payload,
@@ -259,28 +243,38 @@ def _decoded_artifact_html(
                 "status": "codec_artifact_missing",
             },
         )
-    artifact = db.query(Artifact).filter(Artifact.id == artifact_id, Artifact.is_deleted.is_(False)).one_or_none()
+    artifact = _locked_active_row(db, Artifact, artifact_id)
     if artifact is None:
-        raise SiteAiAssertionError(
-            "site AI codec capture artifact is missing",
-            failure_kind="structure_assert_fail",
-            evidence={"url": url, "package_id": package.id, "artifact_id": artifact_id, "status": "codec_artifact_missing"},
+        raise SiteAiArtifactIntegrityError(
+            "site AI codec capture points to a missing or inactive Artifact: "
+            f"artifact_id={artifact_id}"
         )
     try:
-        raw = artifact_storage_factory().get_bytes(artifact.storage_path)
-    except FileNotFoundError as exc:
-        raise SiteAiAssertionError(
-            "site AI codec capture artifact bytes are missing",
-            failure_kind="structure_assert_fail",
-            evidence={
-                "url": url,
-                "package_id": package.id,
-                "artifact_id": artifact_id,
-                "storage_path": artifact.storage_path,
-                "status": "codec_artifact_missing",
-            },
+        storage = artifact_storage_factory()
+        raw = storage.get_bytes(artifact.storage_path)
+    except Exception as exc:
+        raise SiteAiArtifactIntegrityError(
+            "site AI codec capture Artifact bytes are unavailable: "
+            f"artifact_id={artifact_id}"
         ) from exc
-    html, ok, error = _decode_with_charset_detection(raw, content_type=content_type or "text/html")
+    try:
+        bytes_match = (
+            isinstance(raw, bytes)
+            and len(raw) == int(artifact.size_bytes)
+            and xxhash.xxh3_128_hexdigest(raw)
+            == str(artifact.content_hash).casefold()
+        )
+    except (TypeError, ValueError, OverflowError):
+        bytes_match = False
+    if not bytes_match:
+        raise SiteAiArtifactIntegrityError(
+            "site AI codec capture Artifact bytes failed integrity validation: "
+            f"artifact_id={artifact_id}"
+        )
+    html, ok, error = _decode_with_charset_detection(
+        raw,
+        content_type=content_type or "text/html",
+    )
     if not ok or html is None:
         raise SiteAiAssertionError(
             "site AI codec capture artifact cannot be decoded",
@@ -303,12 +297,40 @@ def capture_artifact_ref(
     capture_id: int,
 ) -> tuple[object | None, int | None, str | None]:
     if capture_kind == "get":
-        capture = db.query(GetCapture).filter(GetCapture.id == capture_id, GetCapture.is_deleted.is_(False)).one_or_none()
-        return capture, getattr(capture, "artifact_id", None) if capture is not None else None, capture_content_type(db, capture)
+        capture = _locked_active_row(db, GetCapture, capture_id)
+        artifact_id = (
+            getattr(capture, "artifact_id", None)
+            if capture is not None
+            else None
+        )
+        return capture, artifact_id, capture_content_type(db, capture)
     if capture_kind == "post":
-        capture = db.query(PostCapture).filter(PostCapture.id == capture_id, PostCapture.is_deleted.is_(False)).one_or_none()
-        return capture, getattr(capture, "response_artifact_id", None) if capture is not None else None, capture_content_type(db, capture)
+        capture = _locked_active_row(db, PostCapture, capture_id)
+        artifact_id = (
+            getattr(capture, "response_artifact_id", None)
+            if capture is not None
+            else None
+        )
+        return capture, artifact_id, capture_content_type(db, capture)
     return None, None, None
+
+
+def _locked_active_row(db: Session, model: type, row_id: int) -> object | None:
+    """Keep capture provenance stable through the caller's root transaction."""
+
+    bind = db.get_bind()
+    dialect = bind.dialect.name if bind is not None else ""
+    if dialect == "sqlite":
+        # SQLite ignores FOR UPDATE; entering its single-writer mode prevents
+        # a concurrent soft-delete until the root transaction settles.
+        db.execute(text("UPDATE artifacts SET id = id WHERE 0"))
+    query = db.query(model).filter(
+        model.id == row_id,
+        model.is_deleted.is_(False),
+    )
+    if dialect != "sqlite":
+        query = query.with_for_update(read=True)
+    return query.one_or_none()
 
 
 def capture_content_type(db: Session, capture: object | None) -> str | None:
@@ -379,29 +401,95 @@ def assert_codec_result(
         )
 
 
-def artifact_exists(db: Session, ref: object) -> bool:
-    artifact_id = artifact_id_from_ref(ref)
-    if artifact_id is None:
+def artifact_exists(
+    db: Session,
+    ref: object,
+    *,
+    artifact_storage_factory: Callable[[], Any] | None = None,
+) -> bool:
+    """Prove that a reference names one active row and its exact bytes.
+
+    A pack URI encodes physical coordinates, not an ``Artifact.id``. When a
+    mapping supplies both forms, filtering by both identities makes a stale or
+    forged pairing fail closed. Existence alone is insufficient: the referenced
+    range must still have the row's declared size and xxh3-128 digest.
+    """
+
+    artifact = _artifact_row_from_ref(db, ref)
+    if artifact is None:
         return False
-    return db.query(Artifact).filter(Artifact.id == artifact_id, Artifact.is_deleted.is_(False)).one_or_none() is not None
+    if artifact_storage_factory is None:
+        from webarchiver.storage.factory import build_artifact_storage
+
+        artifact_storage_factory = build_artifact_storage
+    try:
+        raw = artifact_storage_factory().get_bytes(artifact.storage_path)
+    except Exception:
+        return False
+    return (
+        isinstance(raw, bytes)
+        and len(raw) == int(artifact.size_bytes)
+        and xxhash.xxh3_128_hexdigest(raw) == str(artifact.content_hash).casefold()
+    )
 
 
-def artifact_id_from_ref(ref: object) -> int | None:
-    if isinstance(ref, bool):
+def artifact_id_from_ref(
+    ref: object,
+    *,
+    db: Session | None = None,
+) -> int | None:
+    """Return an artifact primary key without mistaking a pack file id for it.
+
+    Numeric-only references need no database lookup. Pack coordinates (alone
+    or paired with an id) require ``db`` so they can be resolved against one
+    active Artifact row.
+    """
+
+    identity = artifact_reference_identity(ref)
+    if identity is None:
         return None
-    if isinstance(ref, int) and ref > 0:
-        return ref
-    if isinstance(ref, dict):
-        return artifact_id_from_ref(
-            ref.get("artifact_id", ref.get("response_artifact_id"))
+    artifact_id, location = identity
+    if location is None and artifact_id is not None:
+        return artifact_id
+    if db is None:
+        return None
+    artifact = _artifact_row_from_identity(
+        db,
+        artifact_id=artifact_id,
+        location=location,
+    )
+    return int(artifact.id) if artifact is not None else None
+
+
+def _artifact_row_from_ref(db: Session, ref: object) -> Artifact | None:
+    identity = artifact_reference_identity(ref)
+    if identity is None:
+        return None
+    artifact_id, location = identity
+    return _artifact_row_from_identity(
+        db,
+        artifact_id=artifact_id,
+        location=location,
+    )
+
+
+def _artifact_row_from_identity(
+    db: Session,
+    *,
+    artifact_id: int | None,
+    location: PackfileLocation | None,
+) -> Artifact | None:
+    query = db.query(Artifact).filter(Artifact.is_deleted.is_(False))
+    if artifact_id is not None:
+        query = query.filter(Artifact.id == artifact_id)
+    if location is not None:
+        query = query.filter(
+            Artifact.file_id == location.file_id,
+            Artifact.offset == location.offset,
+            Artifact.size_bytes == location.size_bytes,
         )
-    if isinstance(ref, str) and ref.startswith("artifact-pack://"):
-        parts = ref.removeprefix("artifact-pack://").split("/", 1)
-        try:
-            return int(parts[0])
-        except (TypeError, ValueError):
-            return None
-    return None
+    rows = query.limit(2).all()
+    return rows[0] if len(rows) == 1 else None
 
 
 __all__ = [

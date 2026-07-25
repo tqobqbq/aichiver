@@ -101,7 +101,11 @@ def _valid_policy_payload() -> dict[str, object]:
         "page_admit_safety_limit": 300,
         "asset_cost_penalty": 10,
         "ml_priority_scale": 40.0,
-        "fast_feedback_probability": 0.9,
+        "fast_feedback_probabilities": {
+            "existing_unfetched": 0.9,
+            "new": 0.9,
+            "existing_fetched": 0.9,
+        },
         "max_pending_training_features": 1024,
         "pending_training_ttl_seconds": 300,
     }
@@ -113,7 +117,7 @@ def test_validate_config_rejects_inverted_admission_band(tmp_path) -> None:
     topic_path.write_text(json.dumps(_valid_topic_payload()), encoding="utf-8")
     policy_payload = _valid_policy_payload()
     policy_payload["admit_floor"] = 60
-    policy_payload["fast_feedback_probability"] = 1.5
+    policy_payload["fast_feedback_probabilities"]["new"] = 1.5
     policy_path.write_text(json.dumps(policy_payload), encoding="utf-8")
 
     result = validate_config(
@@ -123,7 +127,7 @@ def test_validate_config_rejects_inverted_admission_band(tmp_path) -> None:
 
     assert result["status"] == "invalid"
     fields = {error["field"] for error in result["errors"]}
-    assert {"admit_floor", "fast_feedback_probability"} <= fields
+    assert {"admit_floor", "fast_feedback_probabilities.new"} <= fields
 
 
 def test_validate_config_rejects_removed_url_suffix_policy(tmp_path) -> None:

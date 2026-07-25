@@ -136,9 +136,7 @@ def test_package_runtime_renders_via_site_script_extractor_entrypoint(tmp_path) 
         "from scripts.system.site_script_base import SiteScript\n\n\n"
         "class CrawlerScript(SiteScript):\n"
         "    package_dir = str(_Path(__file__).resolve().parent)\n"
-        "    script_provenance_path = str(_Path(__file__).resolve())\n\n"
-        "    def capture_transport(self, url):\n"
-        "        raise NotImplementedError\n\n\n"
+        "    script_provenance_path = str(_Path(__file__).resolve())\n\n\n"
         "_SCRIPT = CrawlerScript()\n"
         "render_url = _SCRIPT.render_url\n"
         "get_record_by_url = _SCRIPT.get_record_by_url\n",
@@ -184,7 +182,133 @@ def test_package_runtime_renders_via_site_script_extractor_entrypoint(tmp_path) 
         engine.dispose()
 
 
-def test_site_script_artifact_payload_uses_real_crawler_script_id(tmp_path) -> None:
+def test_package_runtime_render_sees_root_records_but_discards_all_authored_writes(
+    tmp_path,
+    monkeypatch,
+) -> None:
+    from sqlalchemy import create_engine, text
+    from sqlalchemy.orm import Session
+
+    from webarchiver.db.models import (
+        ApexDomain,
+        Artifact,
+        ArtifactFile,
+        SiteAiPackage,
+        SiteAiRecordView,
+    )
+    from webarchiver.db.session import Base
+
+    engine = create_engine("sqlite+pysqlite:///:memory:", future=True)
+    Base.metadata.create_all(engine)
+    with Session(engine, expire_on_commit=False) as db:
+        db.add(ApexDomain(id=1, apex_hostname="example.com"))
+        package = SiteAiPackage(
+            id=1,
+            apex_domain_id=1,
+            script_id=None,
+            apex_hostname="example.com",
+            package_path=str(tmp_path),
+            package_version="v1",
+            status="approved",
+        )
+        artifact = Artifact(
+            id=1,
+            file_id=1,
+            offset=7,
+            size_bytes=3,
+            content_hash="original-hash",
+        )
+        stored = SiteAiRecordView(
+            id=1,
+            apex_domain_id=1,
+            site_package_id=1,
+            script_id=None,
+            source_url="https://example.com/stored",
+            record_key="stored",
+            record_type="article",
+            stage="production",
+            staging_run_id="",
+            record_json={"title": "stored"},
+        )
+        db.add_all([ArtifactFile(id=1, written_bytes=10), artifact, package, stored])
+        db.commit()
+
+        pending = SiteAiRecordView(
+            id=2,
+            apex_domain_id=1,
+            site_package_id=1,
+            script_id=None,
+            source_url="https://example.com/pending",
+            record_key="pending",
+            record_type="article",
+            stage="production",
+            staging_run_id="",
+            record_json={"title": "pending"},
+        )
+        db.add(pending)
+        db.flush()
+        observed: list[str] = []
+
+        def authored_render(url, *, db=None, stage=None):
+            assert stage == "production"
+            visible = db.get(SiteAiRecordView, 2)
+            assert visible is not None
+            observed.append(visible.record_json["title"])
+
+            db.get(SiteAiRecordView, 1).record_json = {"title": "corrupt"}
+            db.get(SiteAiRecordView, 1).is_deleted = True
+            visible.record_json = {"title": "corrupt pending"}
+            db.get(Artifact, 1).offset = 999
+            db.get(Artifact, 1).is_deleted = True
+            db.get(SiteAiPackage, 1).status = "frozen"
+            db.flush()
+            db.execute(
+                text(
+                    "UPDATE site_ai_packages "
+                    "SET package_version = 'raw-sql-write' WHERE id = 1"
+                )
+            )
+            return {
+                "html": f"<main>{url}</main>",
+                "record_keys": ["pending"],
+            }
+
+        monkeypatch.setattr(
+            "webarchiver.site_ai.package_runtime._load_routed_module",
+            lambda *_args, **_kwargs: (
+                SimpleNamespace(render_url=authored_render),
+                None,
+                tmp_path / "0.py",
+            ),
+        )
+
+        rendered = render_url(
+            tmp_path,
+            "https://example.com/pending",
+            db=db,
+            stage="production",
+        )
+
+        assert rendered.record_keys == ["pending"]
+        assert observed == ["pending"]
+        db.expire_all()
+        assert db.get(SiteAiRecordView, 1).record_json == {"title": "stored"}
+        assert db.get(SiteAiRecordView, 1).is_deleted is False
+        assert db.get(SiteAiRecordView, 2).record_json == {"title": "pending"}
+        assert db.get(Artifact, 1).offset == 7
+        assert db.get(Artifact, 1).is_deleted is False
+        assert db.get(SiteAiPackage, 1).status == "approved"
+        assert db.get(SiteAiPackage, 1).package_version == "v1"
+
+        db.commit()
+        db.expire_all()
+        assert db.get(SiteAiRecordView, 2).record_json == {"title": "pending"}
+        assert db.get(Artifact, 1).offset == 7
+        assert db.get(SiteAiPackage, 1).package_version == "v1"
+    engine.dispose()
+
+
+def test_site_script_capture_artifact_is_always_the_raw_response(tmp_path) -> None:
     from scripts.system.site_script_base import SiteScript
     from webarchiver.capture.base import CaptureResult
 
@@ -196,11 +320,8 @@ def test_site_script_artifact_payload_uses_real_crawler_script_id(tmp_path) -> N
         script_provenance_path = str(script_path)
         codec_records = True
 
-        def capture_transport(self, url):
-            raise NotImplementedError
-
     html = "<html><body><main><h1>Title</h1><p>Useful body text.</p></main></body></html>"
-    _payload, _content_type, processor_script_id = NumberedScript().artifact_payload(
+    payload, content_type, processor_script_id = NumberedScript().artifact_payload(
         script_id=99,
         url="https://example.com/a",
         capture_result=CaptureResult(
@@ -213,7 +334,9 @@ def test_site_script_artifact_payload_uses_real_crawler_script_id(tmp_path) -> N
         ),
     )
 
-    assert processor_script_id == 99
+    assert payload == html.encode("utf-8")
+    assert content_type == "text/html"
+    assert processor_script_id == 0
 
 
 def test_script_execution_renders_site_ai_url_from_apex_package(tmp_path) -> None:

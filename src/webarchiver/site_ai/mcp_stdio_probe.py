@@ -12,15 +12,14 @@ import os
 import subprocess
 import sys
 import tempfile
-from collections.abc import Mapping, Sequence
+from collections.abc import Mapping
 from types import SimpleNamespace
 from typing import Any
 
 from webarchiver.runtime_safety import sqlalchemy_cext_disabled_env
+from webarchiver.site_ai.mcp_runtime import site_ai_mcp_pythonpath
 
 _PROFILE = "webarchiver-site-ai-mcp-stdio-probe-v1"
-_SUPPORTED_PHASES = ("build", "select", "write", "author", "repair")
-_DEFAULT_PHASES = ("build",)
 
 
 def _requests() -> str:
@@ -52,10 +51,10 @@ def _requests() -> str:
     )
 
 
-def _expected_tool_names(phase: str) -> tuple[str, ...]:
+def _expected_tool_names() -> tuple[str, ...]:
     from webarchiver.site_ai.mcp_meta import SiteAiMetaTools
 
-    definitions = SiteAiMetaTools(SimpleNamespace(phase=phase)).mcp_tool_definitions()
+    definitions = SiteAiMetaTools(SimpleNamespace(phase="build")).mcp_tool_definitions()
     return tuple(sorted(str(item.get("name") or "") for item in definitions))
 
 
@@ -80,82 +79,62 @@ def _parse_tools(stdout: str) -> tuple[str, ...]:
 
 def probe_mcp_stdio(
     *,
-    phases: Sequence[str] = _DEFAULT_PHASES,
     runner: Any = subprocess.run,
     env: Mapping[str, str] | None = None,
-    timeout_seconds: float = 8.0,
+    timeout_seconds: float = 30.0,
 ) -> dict[str, object]:
-    """Run a no-LLM initialize/tools-list probe for each requested phase."""
-
-    requested = tuple(dict.fromkeys(str(phase).strip().lower() for phase in phases))
-    invalid = sorted(set(requested) - set(_SUPPORTED_PHASES))
-    if invalid:
-        raise ValueError(f"unsupported MCP probe phase(s): {', '.join(invalid)}")
+    """Probe the only MCP surface without invoking an LLM."""
 
     base_env = sqlalchemy_cext_disabled_env(env or os.environ)
     base_env.setdefault("WEBARCHIVER_DATABASE_URL", "sqlite:///:memory:")
-    rows: list[dict[str, object]] = []
+    base_env["PYTHONPATH"] = site_ai_mcp_pythonpath(
+        scripts_root=base_env.get("WEBARCHIVER_SCRIPTS_ROOT")
+    )
     # The MCP context initializes artifact storage even for tools/list. Keep that
     # implementation detail outside the caller's workspace so preflight is read-only.
     with tempfile.TemporaryDirectory(prefix="webarchiver-mcp-stdio-") as probe_root:
-        for phase in requested:
-            phase_env = dict(base_env)
-            phase_env.update(
-                {
-                    "WEBARCHIVER_LOCAL_ARTIFACT_ROOT": probe_root,
-                    "WEBARCHIVER_SITE_AI_MCP_PHASE": phase,
-                    "WEBARCHIVER_SITE_AI_MCP_APEX_ID": "1",
-                    "WEBARCHIVER_SITE_AI_MCP_APEX_HOSTNAME": "stdio-probe.invalid",
-                }
+        probe_env = dict(base_env)
+        probe_env.update(
+            {
+                "WEBARCHIVER_LOCAL_ARTIFACT_ROOT": probe_root,
+                "WEBARCHIVER_SITE_AI_MCP_APEX_ID": "1",
+                "WEBARCHIVER_SITE_AI_MCP_APEX_HOSTNAME": "stdio-probe.invalid",
+            }
+        )
+        probe_env.pop("WEBARCHIVER_SITE_AI_MCP_PACKAGE_PATH", None)
+        expected = _expected_tool_names()
+        try:
+            completed = runner(
+                [sys.executable, "-m", "webarchiver.site_ai.mcp_server"],
+                input=_requests(),
+                text=True,
+                capture_output=True,
+                timeout=timeout_seconds,
+                env=probe_env,
+                cwd=probe_root,
             )
-            phase_env.pop("WEBARCHIVER_SITE_AI_MCP_PACKAGE_PATH", None)
-            expected = _expected_tool_names(phase)
-            try:
-                completed = runner(
-                    [sys.executable, "-m", "webarchiver.site_ai.mcp_server"],
-                    input=_requests(),
-                    text=True,
-                    capture_output=True,
-                    timeout=timeout_seconds,
-                    env=phase_env,
-                )
-                actual = _parse_tools(str(getattr(completed, "stdout", "") or ""))
-                returncode = int(getattr(completed, "returncode", 0))
-                passed = returncode == 0 and actual == expected
-                rows.append(
-                    {
-                        "phase": phase,
-                        "status": "ok" if passed else "failed",
-                        "returncode": returncode,
-                        "tool_count": len(actual),
-                        "tool_names": list(actual),
-                        "expected_tool_names": list(expected),
-                        "exact_surface": actual == expected,
-                    }
-                )
-            except subprocess.TimeoutExpired:
-                rows.append(
-                    {
-                        "phase": phase,
-                        "status": "failed",
-                        "error": "timeout",
-                    }
-                )
-            except Exception as exc:
-                rows.append(
-                    {
-                        "phase": phase,
-                        "status": "failed",
-                        "error": type(exc).__name__,
-                    }
-                )
+            actual = _parse_tools(str(getattr(completed, "stdout", "") or ""))
+            returncode = int(getattr(completed, "returncode", 0))
+            passed = returncode == 0 and actual == expected
+            surface: dict[str, object] = {
+                "status": "ok" if passed else "failed",
+                "returncode": returncode,
+                "tool_count": len(actual),
+                "tool_names": list(actual),
+                "expected_tool_names": list(expected),
+                "exact_surface": actual == expected,
+            }
+        except subprocess.TimeoutExpired:
+            surface = {"status": "failed", "error": "timeout"}
+        except Exception as exc:
+            surface = {"status": "failed", "error": type(exc).__name__}
 
     return {
         "profile": _PROFILE,
-        "status": "ok" if rows and all(row["status"] == "ok" for row in rows) else "failed",
+        "status": surface["status"],
         "uses_real_llm": False,
         "transport": "stdio",
-        "phases": rows,
+        "surface": surface,
     }
 
 

@@ -8,7 +8,6 @@ from webarchiver.script_runtime.templates import render_script_template
 def test_render_script_template_contains_class_name() -> None:
     content = render_script_template(
         class_name='MyGeneratedScript',
-        module_capture_transport='webarchiver.capture.requests_capture.fetch_url',
         script_tables=['generated_records'],
     )
     assert 'from scripts.system.script_base import ScriptBase' in content
@@ -19,12 +18,13 @@ def test_render_script_template_contains_class_name() -> None:
     assert 'render_capture = _SCRIPT.render_capture' in content
     assert 'run = _SCRIPT.run' in content
     assert 'render_record' not in content
+    assert 'capture_transport' not in content
+    assert 'requests_capture' not in content
 
 
 def test_render_script_template_exposes_extraction_schema_metadata() -> None:
     content = render_script_template(
         class_name='MyGeneratedScript',
-        module_capture_transport='webarchiver.capture.requests_capture.fetch_url',
         script_tables=['generated_records'],
         extra_logic={
             'extraction_schema': {
@@ -44,7 +44,6 @@ def test_render_script_template_exposes_extraction_schema_metadata() -> None:
 def test_render_script_template_exposes_capability_policy_metadata() -> None:
     content = render_script_template(
         class_name='MyGeneratedScript',
-        module_capture_transport='webarchiver.capture.requests_capture.fetch_url',
         script_tables=['generated_records'],
         extra_logic={
             'capability_policy': {
@@ -62,7 +61,6 @@ def test_render_script_template_exposes_capability_policy_metadata() -> None:
 def test_render_script_template_exposes_generated_spec_save_policy_metadata() -> None:
     content = render_script_template(
         class_name='MyGeneratedScript',
-        module_capture_transport='webarchiver.capture.requests_capture.fetch_url',
         script_tables=['generated_records'],
         extra_logic={
             'generated_spec_save_policy': {
@@ -81,7 +79,6 @@ def test_render_script_template_exposes_generated_spec_save_policy_metadata() ->
 def test_render_script_template_exposes_generated_spec_field_quality_expectations_metadata() -> None:
     content = render_script_template(
         class_name='MyGeneratedScript',
-        module_capture_transport='webarchiver.capture.requests_capture.fetch_url',
         script_tables=['generated_records'],
         extra_logic={
             'generated_spec_field_quality_expectations': [
@@ -102,7 +99,6 @@ def test_render_script_template_exposes_generated_spec_field_quality_expectation
 def test_render_script_template_escapes_render_label_as_source_and_html_literal() -> None:
     content = render_script_template(
         class_name='MyGeneratedScript',
-        module_capture_transport='webarchiver.capture.requests_capture.fetch_url',
         script_tables=['generated_records'],
         extra_logic={'render_label': 'generated:"bad"<script>alert(1)</script>'},
     )
@@ -116,7 +112,6 @@ def test_render_script_template_rejects_url_path_bias_hints() -> None:
     with pytest.raises(ValueError, match="URL path bias template hints"):
         render_script_template(
             class_name="MyGeneratedScript",
-            module_capture_transport="webarchiver.capture.requests_capture.fetch_url",
             script_tables=["generated_records"],
             extra_logic={"thread_bias": True},
         )

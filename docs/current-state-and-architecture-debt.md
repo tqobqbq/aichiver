@@ -177,7 +177,7 @@ Frontier 调度按发现序轮转扫描 `get_urls`(sweep):补批查询在 `id > 
 ### 当前实现
 
 - `SweepFrontier`(`application/sweep_frontier.py`)维护内存 `scan_id` 前沿与单行 `sweep_state`(`cursor` 完成水位 + `sweep_started_at` + `round_number`);`FrontierRunner.run_next()` 先消费 fast lane(`_fast_lane_item` 对同一 `get_urls` 行与 apex 状态门重新校验),再弹 sweep 下一项
-- `urls` 单表已拆为 `get_urls` / `post_urls`(`db/model_frontier.py`);`get_urls` 带 score/topic_score/uncertainty/content_signature/suppression_reason 与 attempt/success 时间戳,无 state 列、无 claim 列;所有 id 列为 BIGINT
+- `urls` 单表已拆为 `get_urls` / `post_urls`(`db/model_frontier.py`);`get_urls` 带 score/topic_score/uncertainty/suppression_reason 与 attempt/success 时间戳,无 state、claim 或页面内容签名列;所有 id 列为 BIGINT
 - `CrawlPool` 本身是单进程 + 线程池(`application/crawl_pool.py`):选取在协调线程串行进行,执行 fan-out 到 worker(各持独立 Session);被动 capture 按 apex id 使用进程内多 fixed-window LRU。policy 是一组 `(duration_seconds, capacity)` windows；document/未知意图 cost=10，已知非 document cost=1。实际 routed script 的 transport 前 reserve 是权威判断，协调器不做全局 policy peek；拒绝 URL 回进程内 FIFO 队尾，同一 admission cycle 每 URL 最多派发一次，等待全部在飞结果后只有整圈全拒才等最早 retry。淘汰/重启/新 plan 子进程会重置状态，主动 gateway 仅在脚本显式调用时消费
 - `topic_frontier_states` / `frontier_attempts` / `topic_scorer_versions` 表与 `TopicLearningService`、`topic_scorer_training.py`、`frontier_projection_service.py`、`frontier_revisit_policy.py`、`RuntimeFrontierQueue` 均已删除;topic review / active-learning 直接读 `get_urls` 列与 topic labels(`application/topic_review.py`、`topic_active_learning.py`)
 - scorer 版本机制删除:规则打分权重/阈值回归代码常量,FTRL 权重持久化为单个 WAFT 文件,没有 scorer-version 元数据表或盖章查询;`/api/topic-review/scorer-versions*` 路由已下线
@@ -188,7 +188,7 @@ Frontier 调度按发现序轮转扫描 `get_urls`(sweep):补批查询在 `id > 
 - 历史超配控制面已成批删除且不应回流:preservation event log、search/AI notification lifecycle、站点级 AI crawler registry / payload store / LSH 相似度 / selector patch 控制面、schedule worker / planner / recorder、AI billing reconciliation、benchmark dataset 表族(`generated_script_benchmark_datasets` 等)。已删除表名只作为 schema/test 词汇出现,runtime 不返回其兼容契约;AI 生成后的持久事实只使用 script registration、script trials、captures、route packages 和 artifacts
 - selector drift 的真实修复闭环走 production_review:包累计 10 次成功试跑触发 finalize 审查(`PRODUCTION_FINALIZE_THRESHOLD`),决策为 continue / freeze_and_rewrite / request_human_review / update_notes,由此驱动冻结重写;不会维护站点 crawler 侧 standalone selector patch 控制面
 - AI crawler 评估保留 inline `benchmark_cases`,用于字段级 expected values 和 useful-content quality;生成入口(CLI agent loop)把生成与评估证据作为即时结果返回,不再有 run service、run route、run dataclass 或 fake persistence
-- 当前 artifact storage 运行面保留 `audit_artifact_storage()`、`cleanup_orphan_artifacts()` 和 `repair_missing_artifact_storage_references()`
+- 当前 artifact storage 运行面保留 `audit_artifact_storage()`、`build_artifact_storage_health()` 和 `cleanup_orphan_artifacts()`；local-pack 的数据库元数据、物理 pack 与 live byte ranges 一致性由 inventory/health 联合检查，cleanup 只报告候选并 fail-closed，不提供不可工作的 duplicate-object repair 命令
 - 用户已明确要求不追求旧数据兼容,过往数据可以删除;`webarchiver.db.models` 不再 re-export 已删除表旧类名,`webarchiver.db.compat` 等兼容模块已删除
 
 ### 偏差说明

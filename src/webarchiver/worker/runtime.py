@@ -2,48 +2,110 @@ from __future__ import annotations
 
 from pathlib import Path
 
+from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.orm import Session
 
 from webarchiver.db.models import CrawlerScript
 from webarchiver.db.session import SessionLocal, bind_trial_schema, reset_trial_schema
 from webarchiver.paths import site_package_dir_in
-from webarchiver.script_runtime.binding import RecordedCapture, ScriptRuntime, bind_runtime
+from webarchiver.replay.urlkey_index import (
+    ReplayCaptureIdentityMismatchError,
+    ReplayUrlkeyIndexPersistenceError,
+    replay_urlkey_capture_index_is_persisted,
+)
+from webarchiver.script_runtime.binding import (
+    PLATFORM_STORE_RECEIPT,
+    ScriptRuntime,
+    bind_runtime,
+    commit_runtime_unit_of_work,
+    normalize_capture_id,
+)
 from webarchiver.script_runtime.loader import ScriptNotFoundError, get_script_root, load_script_module
+from webarchiver.script_runtime.result_envelope import project_capture_result
 from webarchiver.script_runtime.routing import RouteResolver
 from webarchiver.worker.contracts import ApplySchemaRequest, CaptureRequest, TrialCaptureRequest, WorkerResult
 
 
 _CAPTURE_RESERVED_KEYS = {"script_id", "url", "discover"}
+_CAPTURE_SCHEMA_VERSION = 1
+_CAPTURE_IDENTITY_ERROR_PREFIX = "capture_identity_mismatch:"
+_CAPTURE_PERSISTENCE_ERROR_PREFIX = "replay_persistence_failed:"
 
 
-def _capture_payload(runtime: ScriptRuntime, returned: object) -> dict:
-    """The capture outcome crosses the worker process boundary as a dict.
+def _capture_payload(
+    runtime: ScriptRuntime,
+    *,
+    expected_url: str,
+) -> dict:
+    """Build the single versioned worker envelope from the runtime channel."""
 
-    Preference order matches execute_with_script: the runtime's RecordedCapture
-    channel first, then a legacy dict return, else empty (stored nothing).
-    """
     recorded = runtime.primary_capture()
-    if recorded is not None:
-        return dict(recorded.result)
-    if isinstance(returned, RecordedCapture):
-        payload = dict(returned.result)
-        payload.setdefault("capture_kind", returned.kind)
-        payload.setdefault("capture_id", returned.id)
-        return payload
-    if isinstance(returned, dict) and returned.get("capture_id") is not None:
-        return returned
-    return {}
+    if recorded is None:
+        return {"schema_version": _CAPTURE_SCHEMA_VERSION, "capture": None}
+    if recorded.persistence_receipt != PLATFORM_STORE_RECEIPT:
+        raise ReplayUrlkeyIndexPersistenceError(
+            "runtime capture is missing its platform store receipt"
+        )
+    capture_kind = recorded.kind
+    capture_id = normalize_capture_id(recorded.id)
+    if (
+        not isinstance(capture_kind, str)
+        or capture_kind not in {"get", "post"}
+        or capture_id is None
+    ):
+        raise ReplayCaptureIdentityMismatchError(
+            "runtime capture returned an invalid capture identity"
+        )
 
+    is_platform_store = runtime.persistence_uow.contains_platform_store(
+        capture_kind,
+        capture_id,
+    )
+    try:
+        is_persisted = replay_urlkey_capture_index_is_persisted(
+            runtime.db,
+            capture_kind=capture_kind,
+            capture_id=capture_id,
+            expected_url=expected_url,
+        )
+    except ReplayCaptureIdentityMismatchError:
+        raise
+    except ReplayUrlkeyIndexPersistenceError:
+        raise
+    except SQLAlchemyError as exc:
+        raise ReplayUrlkeyIndexPersistenceError(
+            "runtime capture persistence verification failed"
+        ) from exc
+    if not is_persisted:
+        persistence_mode = "store" if is_platform_store else "reuse"
+        raise ReplayUrlkeyIndexPersistenceError(
+            f"runtime {persistence_mode} capture is missing its Capture+Replay proof: "
+            f"{capture_kind}:{capture_id}"
+        )
 
-def _validate_capture_identity(result: object) -> None:
-    if not isinstance(result, dict):
-        raise ValueError("trial capture returned invalid result")
-    if not result.get("capture_kind") or result.get("capture_id") is None:
-        raise ValueError("trial capture returned invalid result")
+    evidence_source = dict(recorded.result) if isinstance(recorded.result, dict) else {}
+    evidence_source["reused"] = not is_platform_store
+    evidence = project_capture_result(
+        evidence_source,
+        trusted_capture_kind=capture_kind,
+        trusted_capture_id=capture_id,
+        trusted_saved_record_count=None,
+    )
+    evidence.pop("capture_kind", None)
+    evidence.pop("capture_id", None)
+    return {
+        "schema_version": _CAPTURE_SCHEMA_VERSION,
+        "capture": {
+            "kind": capture_kind,
+            "id": capture_id,
+            "evidence": evidence,
+        },
+    }
 
 
 def run_capture(db: Session, request: CaptureRequest) -> WorkerResult:
     filtered_extra = {k: v for k, v in request.extra.items() if k not in _CAPTURE_RESERVED_KEYS}
+    root_settlement_started = False
     try:
         script = db.query(CrawlerScript).filter(CrawlerScript.id == request.script_id).one()
         module = load_script_module(script.script_path)
@@ -57,16 +119,43 @@ def run_capture(db: Session, request: CaptureRequest) -> WorkerResult:
             discovery_enabled=bool(request.discover),
         )
         with bind_runtime(runtime):
-            returned = capture_fn(
+            capture_fn(
                 script_id=request.script_id,
                 url=request.url,
                 **filtered_extra,
             )
-            if runtime.url_pool.flush(db):
-                db.commit()
-        return WorkerResult(ok=True, payload=_capture_payload(runtime, returned))
+            runtime.url_pool.flush(db)
+            payload = _capture_payload(runtime, expected_url=request.url)
+            root_settlement_started = True
+            commit_runtime_unit_of_work(db, runtime)
+        return WorkerResult(ok=True, payload=payload)
+    except ReplayCaptureIdentityMismatchError as exc:
+        rollback = getattr(db, "rollback", None)
+        if not root_settlement_started and callable(rollback):
+            rollback()
+        return WorkerResult(
+            ok=False,
+            error=(
+                _CAPTURE_IDENTITY_ERROR_PREFIX
+                + (str(exc) or type(exc).__name__)
+            )[:1000],
+        )
+    except (ReplayUrlkeyIndexPersistenceError, SQLAlchemyError) as exc:
+        rollback = getattr(db, "rollback", None)
+        if not root_settlement_started and callable(rollback):
+            rollback()
+        return WorkerResult(
+            ok=False,
+            error=(
+                _CAPTURE_PERSISTENCE_ERROR_PREFIX
+                + (str(exc) or type(exc).__name__)
+            )[:1000],
+        )
     except Exception as exc:
-        return WorkerResult(ok=False, error=str(exc))
+        rollback = getattr(db, "rollback", None)
+        if not root_settlement_started and callable(rollback):
+            rollback()
+        return WorkerResult(ok=False, error=(str(exc) or type(exc).__name__)[:1000])
 
 
 def run_trial_capture(request: TrialCaptureRequest) -> WorkerResult:
@@ -101,14 +190,16 @@ def run_trial_capture(request: TrialCaptureRequest) -> WorkerResult:
             discovery_enabled=bool(request.discover),
         )
         with bind_runtime(runtime):
-            returned = capture_fn(
+            capture_fn(
                 script_id=script_id,
                 url=request.url,
                 **filtered_extra,
             )
-            if runtime.url_pool.flush(db):
-                db.commit()
-        _validate_capture_identity(_capture_payload(runtime, returned))
+            runtime.url_pool.flush(db)
+            payload = _capture_payload(runtime, expected_url=request.url)
+            if payload["capture"] is None:
+                raise ValueError("trial capture did not record a runtime capture")
+            commit_runtime_unit_of_work(db, runtime)
         return WorkerResult(ok=True, payload={})
     except Exception:
         return WorkerResult(ok=False, error="trial capture failed")
@@ -132,4 +223,4 @@ def run_apply_schema(db: Session, request: ApplySchemaRequest) -> WorkerResult:
         result = apply_fn(script_id=request.script_id)
         return WorkerResult(ok=True, payload=result)
     except Exception as exc:
-        return WorkerResult(ok=False, error=str(exc))
+        return WorkerResult(ok=False, error=(str(exc) or type(exc).__name__)[:1000])

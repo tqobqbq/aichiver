@@ -5,7 +5,13 @@ from contextlib import nullcontext
 from pathlib import Path
 from typing import Any
 
+from sqlalchemy.orm import Session
+
 from webarchiver.db.enums import ScriptStatus
+from webarchiver.db.session import (
+    bind_script_controlled_session,
+    rollback_only_savepoint,
+)
 from webarchiver.script_runtime.binding import ScriptRuntime, bind_runtime
 from webarchiver.script_runtime.loader import get_script_root
 from webarchiver.script_runtime.loader import load_script_module
@@ -48,9 +54,23 @@ def render_url(package_dir: str | Path, url: str, *, db: Any | None = None, stag
     fn = getattr(module, "render_url", None)
     if not callable(fn):
         raise SitePackageRuntimeError("routed site package script must define render_url")
-    return RenderResult.model_validate(
-        _call_bound(fn, url, db=db, stage=stage, registered=registered, routed_path=routed_path)
+    boundary = rollback_only_savepoint(db) if isinstance(db, Session) else nullcontext()
+    commit_guard = (
+        bind_script_controlled_session(db)
+        if isinstance(db, Session)
+        else nullcontext()
     )
+    with boundary, commit_guard:
+        return RenderResult.model_validate(
+            _call_bound(
+                fn,
+                url,
+                db=db,
+                stage=stage,
+                registered=registered,
+                routed_path=routed_path,
+            )
+        )
 
 
 def _load_routed_module(

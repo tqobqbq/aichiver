@@ -33,15 +33,10 @@ class RouteResolver:
         *,
         module_loader: Callable[[str], ModuleType] = load_script_module,
         default_script_registrar=ensure_default_route_script_registration,
-        cache_ttl_seconds: float = 5.0,
     ) -> None:
         self.scripts_root = Path(scripts_root).expanduser().resolve(strict=False)
         self.module_loader = module_loader
         self.default_script_registrar = default_script_registrar
-        # Kept as a constructor compatibility argument. Apex -> package routing
-        # is intentionally not cached: a committed route_script_id change must
-        # affect the next routing decision, including on a long-lived resolver.
-        _ = cache_ttl_seconds
 
     def resolve(
         self,

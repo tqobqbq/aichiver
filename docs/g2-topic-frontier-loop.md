@@ -33,7 +33,7 @@ python3 -m webarchiver.main frontier-loop \
 python3 -m webarchiver.main topic-summary   # 或 make local-topic-summary
 ```
 
-`seed-topic --reset` 只把 `get_urls` 的 frontier 列复位（score/topic_score/uncertainty 归默认值、content_signature/suppression_reason 与抓取摘要清空），然后逐个调用 `ArchiveService.capture_url`。URL 身份、domain rows、captures 和 artifact rows 都保留。
+`seed-topic --reset` 只把 `get_urls` 的 frontier 列复位（score/topic_score/uncertainty 归默认值、suppression_reason 与抓取摘要清空），然后逐个调用 `ArchiveService.capture_url`。URL 身份、domain rows、captures 和 artifact rows 都保留。
 
 `frontier-loop` 默认用 `CrawlPool` 线程池爬取（`--workers`，默认取 `WEBARCHIVER_CRAWL_WORKERS`）；当前礼貌层是按 apex id 的进程内多 fixed-window LRU，不再保证同 apex 串行或完成后最小间隔。命令默认常驻且不提供 `--max-seconds`；`--max-iterations` 只是测试/诊断边界。`--workers 0` 退化为单线程循环，每轮调用一次 `archive_service.run_next_frontier(db)`。循环退出时攒批刷库并 `save_model()` 把 FTRL 权重落盘一次。
 
@@ -42,7 +42,7 @@ python3 -m webarchiver.main topic-summary   # 或 make local-topic-summary
 G2 不维护任何持久执行控制表。执行事实整体收敛进 `get_urls` 一张表，**没有 state 列、没有 claim 租约**：
 
 - 身份三元组（full_domain_id, scheme_code, path）+ `score` / `topic_score` / `uncertainty`（准入时写入的分数）。
-- `content_signature` / `suppression_reason`（操作员可写）/ seen 时间戳（first_seen_at/last_seen_at）/ 抓取摘要列（last_attempted_at、last_success_at、last_capture_id、last_http_status、last_error_kind、consecutive_failures）。
+- `suppression_reason`（操作员可写）/ seen 时间戳（first_seen_at/last_seen_at）/ 抓取摘要列（last_attempted_at、last_success_at、last_capture_id、last_http_status、last_error_kind、consecutive_failures）。页面内容不生成或保存去重签名。
 
 调度是轮转扫描（sweep，`application/sweep_frontier.py`）。选取只存在于当前进程的内存队列 + fast lane 里，按 id 升序游标（`id > scan_id`）从 `get_urls` 补批，轮次判据是 `last_attempted_at IS NULL OR last_attempted_at < sweep_started_at`——本轮没碰过的行才入队，topic_score 只在发现时准入过滤、不参与选取排序。互斥由进程内锁 + 单爬取进程契约承担，网络前不写任何东西。
 

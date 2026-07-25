@@ -1,3 +1,3 @@
 # Site generation knowledge
 
-Read only topic files relevant to the current evidence; use list_knowledge first. Files under candidate/ are private to the current apex and are not approved cross-site guidance.
+Approved topics are frozen cross-site or site-type guidance; list one relevant directory and read only what resolves a current uncertainty. Candidate topics are current-session outputs pending review, never prior-run generation input.

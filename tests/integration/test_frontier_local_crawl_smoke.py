@@ -15,8 +15,14 @@ from sqlalchemy.orm import Session, sessionmaker
 from sqlalchemy.pool import StaticPool
 
 from webarchiver.application.archive_service import ArchiveService
-from webarchiver.candidate_discovery.config import cached_url_filter_policy
+from webarchiver.candidate_discovery.config import (
+    FastFeedbackProbabilities,
+    cached_url_filter_policy,
+)
 from webarchiver.candidate_discovery.fast_feedback import FAST_LANE
+from webarchiver.candidate_discovery.fast_feedback_policy import (
+    FastFeedbackProbabilityController,
+)
 from webarchiver.candidate_discovery.pending import PendingTrainingFeatureCache
 from webarchiver.cli.workflow_commands import run_topic
 from webarchiver.db.models import GetCapture, GetUrl
@@ -59,10 +65,24 @@ def _configure(monkeypatch, tmp_path, *, seed_url: str) -> Settings:
     cached_url_filter_policy.cache_clear()
 
     # deterministic fast feedback: every capture nominates its one admitted link
-    policy = dataclasses.replace(cached_url_filter_policy(), fast_feedback_probability=1.0)
+    policy = dataclasses.replace(
+        cached_url_filter_policy(),
+        fast_feedback_probabilities=FastFeedbackProbabilities(1.0, 1.0, 1.0),
+    )
     monkeypatch.setattr("webarchiver.candidate_discovery.pipeline.cached_url_filter_policy", lambda: policy)
+    monkeypatch.setattr(
+        "webarchiver.candidate_discovery.pipeline.RUNTIME_FAST_FEEDBACK_PROBABILITIES",
+        FastFeedbackProbabilityController(policy.fast_feedback_probabilities),
+    )
     # the fixture site lives on 127.0.0.1, which the production local-address gate rejects
     monkeypatch.setattr("webarchiver.candidate_discovery.hard_filters._is_local_host", lambda _host: False)
+    # This integration fixture deliberately owns the loopback server. Bypass
+    # the transport SSRF gate only inside this test; production keeps the
+    # fail-closed public-address policy.
+    monkeypatch.setattr(
+        "webarchiver.capture.network_policy.require_public_http_url",
+        lambda _url: None,
+    )
 
     # isolate the process-local training channel per test
     FAST_LANE.clear()
@@ -117,9 +137,8 @@ def test_frontier_small_local_crawl_admits_trains_and_fetches(tmp_path, monkeypa
             assert run["candidate_learning"]["trained"] is True
             assert run["candidate_learning"]["profile"] == "fast-feedback-training-v2"
             assert run["candidate_learning"]["reward"] == 1.0
-            # readable article keeps full quality factor and is not a duplicate
+            # readable article keeps the full quality factor
             assert run["candidate_learning"]["quality_factor"] == 1.0
-            assert run["candidate_learning"]["duplicate"] is False
 
             service.frontier_runner.flush(db)
             db.refresh(candidate)
@@ -161,7 +180,9 @@ def test_run_topic_local_smoke_runs_seed_and_frontier_loop(tmp_path, monkeypatch
             payload = json.loads(capsys.readouterr().out)
             assert payload["phases"]["seed"]["count"] == 1
             assert payload["phases"]["frontier_loop"]["iterations"] == 1
-            assert payload["phases"]["frontier_loop"]["status_counts"] == {"captured": 1}
+            assert payload["phases"]["frontier_loop"]["status_counts"] == {
+                "captured": 1
+            }
             assert payload["phases"]["extractor_generation"] == {"skipped": True, "reason": "no_extractor_flag"}
             assert payload["totals"]["urls"] >= 2
             # both the seed (stamped by its direct capture) and the frontier
@@ -193,7 +214,10 @@ class _NoSiteAiGeneration:
 def _bind_baseline_script_session(monkeypatch, db: Session) -> None:
     class SharedSession:
         def __enter__(self):
-            return self
+            # Return the real SQLAlchemy Session so production-only bulk proof
+            # paths are exercised; the wrapper merely keeps this fixture's
+            # shared Session open across workflow context-manager boundaries.
+            return db
 
         def __exit__(self, *_args):
             return None
@@ -205,7 +229,14 @@ def _bind_baseline_script_session(monkeypatch, db: Session) -> None:
             pass
 
     monkeypatch.setattr("webarchiver.db.session.SessionLocal", lambda *args, **kwargs: SharedSession())
-    monkeypatch.setattr("webarchiver.cli.workflow_commands.SessionLocal", lambda *args, **kwargs: SharedSession())
+    monkeypatch.setattr(
+        "webarchiver.cli.workflow_commands.SessionLocal",
+        lambda *args, **kwargs: db,
+    )
+    monkeypatch.setattr(
+        "webarchiver.cli.workflow_commands._close_session",
+        lambda _db: None,
+    )
     monkeypatch.setattr("scripts.system.baseline_script_base.SessionLocal", lambda *args, **kwargs: SharedSession())
 
 

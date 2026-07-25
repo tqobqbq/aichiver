@@ -1,7 +1,16 @@
 from __future__ import annotations
 
+from collections.abc import Callable
+from urllib.parse import urlsplit
+
 from webarchiver.capture.base import CaptureResult, is_html_content_type
-from webarchiver.capture.network_policy import NetworkRouteAction, decide_network_route
+from webarchiver.capture.network_policy import (
+    NetworkRouteAction,
+    NetworkRouteDecision,
+    NetworkTargetBlocked,
+    decide_network_route,
+)
+from webarchiver.capture.playwright_navigation import navigate_once
 from webarchiver.capture.proxy_context import (
     current_capture_proxy,
     current_capture_storage_state,
@@ -19,6 +28,7 @@ def capture_with_playwright(
     user_agent: str | None = None,
     fallback_to_requests: bool = True,
     ignore_capture_proxy: bool = False,
+    url_validator: Callable[[str], None] | None = None,
 ) -> CaptureResult:
     """Render ``url`` in headless Chromium.
 
@@ -40,6 +50,8 @@ def capture_with_playwright(
         }
         if ignore_capture_proxy:
             fetch_kwargs.update(trust_env=False, ignore_capture_proxy=True)
+        if url_validator is not None:
+            fetch_kwargs["url_validator"] = url_validator
         result = fetch_url(url, **fetch_kwargs)
         result.metadata.update(
             {
@@ -58,24 +70,50 @@ def capture_with_playwright(
     resource_urls: list[str] = []
     network_requests: list[dict[str, str]] = []
     route_discovered_urls: list[str] = []
+    blocked_network_target = False
     with sync_playwright() as playwright:
         launch_kwargs: dict[str, object] = {"headless": True}
         proxy_url = None if ignore_capture_proxy else proxy or current_capture_proxy()
         if proxy_url:
             launch_kwargs["proxy"] = {"server": proxy_url}
         browser = playwright.chromium.launch(**launch_kwargs)
-        context = browser.new_context(storage_state=storage_state, user_agent=user_agent)
+        context_kwargs: dict[str, object] = {
+            "storage_state": storage_state,
+            "user_agent": user_agent,
+        }
+        if url_validator is not None:
+            # Playwright routing cannot intercept requests already claimed by
+            # a service worker. Disable them for a guarded exploration so all
+            # HTTP(S) navigation and subresource requests cross our route.
+            context_kwargs["service_workers"] = "block"
+        context = browser.new_context(**context_kwargs)
         page = context.new_page()
 
         def route_network_request(route, request) -> None:
-            decision = decide_network_route(
-                request.url,
-                resource_type=getattr(request, "resource_type", "other") or "other",
-                method=getattr(request, "method", "GET") or "GET",
+            nonlocal blocked_network_target
+            request_url = request.url
+            validation_blocked = False
+            if (
+                url_validator is not None
+                and urlsplit(request_url).scheme.casefold() in {"http", "https"}
+            ):
+                try:
+                    url_validator(request_url)
+                except Exception:
+                    validation_blocked = True
+                    blocked_network_target = True
+            decision = (
+                NetworkRouteDecision(NetworkRouteAction.BLOCK, "network_boundary")
+                if validation_blocked
+                else decide_network_route(
+                    request_url,
+                    resource_type=getattr(request, "resource_type", "other") or "other",
+                    method=getattr(request, "method", "GET") or "GET",
+                )
             )
             network_requests.append(
                 {
-                    "url": request.url,
+                    "url": request_url,
                     "method": getattr(request, "method", "GET") or "GET",
                     "resource_type": getattr(request, "resource_type", "other") or "other",
                     "action": decision.action.value,
@@ -85,14 +123,18 @@ def capture_with_playwright(
             if decision.action == NetworkRouteAction.BLOCK:
                 route.abort()
                 return
-            if decision.action == NetworkRouteAction.ROUTE_AS_CRAWL and request.url not in route_discovered_urls:
-                route_discovered_urls.append(request.url)
+            if decision.action == NetworkRouteAction.ROUTE_AS_CRAWL and request_url not in route_discovered_urls:
+                route_discovered_urls.append(request_url)
             route.continue_()
 
         page.route("**/*", route_network_request)
         page.on("response", lambda response: resource_urls.append(response.url))
 
-        response = page.goto(url, wait_until="networkidle", timeout=int(settings.default_playwright_timeout_seconds * 1000))
+        timeout_ms = int(settings.default_playwright_timeout_seconds * 1000)
+        response = navigate_once(page, url, timeout_ms=timeout_ms)
+        if blocked_network_target:
+            browser.close()
+            raise NetworkTargetBlocked("non_public_target")
         rendered = page.content()
         final_url = page.url
         headers: dict[str, str] = {}

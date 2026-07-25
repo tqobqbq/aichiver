@@ -9,7 +9,9 @@ it covers the standard reCAPTCHA/hCaptcha/Turnstile response-field convention.
 from __future__ import annotations
 
 from webarchiver.capture.base import CaptureResult
+from webarchiver.capture.playwright_navigation import navigate_once, settle_page
 from webarchiver.capture.requests_capture import fetch_url
+from webarchiver.settings import get_settings
 
 _RESPONSE_FIELD = {
     "recaptcha": "g-recaptcha-response",
@@ -53,9 +55,10 @@ def apply_captcha_token(
         browser = playwright.chromium.launch(**launch_kwargs)
         context = browser.new_context(storage_state=storage_state, user_agent=user_agent)
         page = context.new_page()
-        page.goto(url, wait_until="domcontentloaded")
+        timeout_ms = int(get_settings().default_playwright_timeout_seconds * 1000)
+        navigate_once(page, url, timeout_ms=timeout_ms)
         page.evaluate(_INJECT_JS, [field, token])
-        page.wait_for_load_state("networkidle")
+        settle_page(page, timeout_ms=timeout_ms)
         html = page.content()
         final_url = page.url
         state = context.storage_state()

@@ -101,13 +101,11 @@ def test_mining_job_buckets_by_topic_score_and_upserts_pending_candidates(db) ->
     assert "marimite" not in terms
     assert terms["rosarium"].status == TopicTermStatus.PENDING
     term_evidence = terms["rosarium"].evidence_json
-    assert term_evidence["profile"] == "content-term-mining-v4"
+    assert term_evidence["profile"] == "content-term-mining-v5"
     assert term_evidence["positive_doc_freq"] == 6
     assert term_evidence["positive_occurrences"] == 6
     assert "host_count" not in term_evidence
     assert all("host_count" not in run for run in term_evidence["runs"])
-    assert evidence["simhash_shadow"]["action"] == "shadow_only"
-    assert evidence["simhash_shadow"]["documents"] == 12
     assert evidence["lexicon_snapshot"]["generation"].startswith("lex-")
     # background-only vocabulary is never proposed
     assert "checkout" not in terms
@@ -261,7 +259,7 @@ def test_mining_job_does_not_count_legacy_host_aware_run_history(db) -> None:
     mine_topic_terms_from_content(db, parameters=_PARAMS, text_loader=_loader(texts))
 
     row = db.query(TopicTermCandidate).filter(TopicTermCandidate.term == "rosarium").one()
-    assert row.evidence_json["profile"] == "content-term-mining-v4"
+    assert row.evidence_json["profile"] == "content-term-mining-v5"
     assert row.evidence_json["run_count"] == 1
     assert row.evidence_json["review_ready"] is False
     assert all("host_count" not in run for run in row.evidence_json["runs"])
@@ -302,7 +300,7 @@ def test_mining_job_decodes_non_utf8_html_before_scoring() -> None:
     assert "マリみて" in (_readable_text_from_artifact_bytes(raw) or "")
 
 
-def test_exact_content_group_with_conflicting_labels_enters_grey_band(db) -> None:
+def test_identical_text_captures_keep_their_independent_human_labels(db) -> None:
     texts: dict[int, str] = {}
     conflict_rows = [
         _seed_url(db, host=f"conflict{i}.example", path="/same", topic_score=50, capture_id=1200 + i)
@@ -326,16 +324,17 @@ def test_exact_content_group_with_conflicting_labels_enters_grey_band(db) -> Non
         text_loader=_loader(texts),
     )
 
-    assert evidence["positive_documents"] == 3
-    assert evidence["background_documents"] == 3
-    assert evidence["duplicate_documents"] == 1
-    assert evidence["label_conflict_groups"] == 1
-    assert evidence["label_conflict_documents"] == 2
+    assert evidence["positive_documents"] == 4
+    assert evidence["background_documents"] == 4
+    assert evidence["human_strong_documents"] == 4
+    assert evidence["human_irrelevant_documents"] == 4
+    assert "duplicate_documents" not in evidence
+    assert "simhash_shadow" not in evidence
 
 
 def test_corpus_not_ready_does_not_append_negative_pending_run(db) -> None:
     original = {
-        "profile": "content-term-mining-v4",
+        "profile": "content-term-mining-v5",
         "runs": [{"run_id": "existing", "qualified": True}],
         "review_ready": False,
     }

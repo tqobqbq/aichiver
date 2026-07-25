@@ -8,11 +8,34 @@ from webarchiver.route_packages.trial_staging import (
     CORE_TRIAL_TABLES,
     RoutePackageTrialStaging,
     TrialExecutionContext,
+    TrialSessionSettlementError,
 )
 
 
 def _postgres_string_literal(value: str) -> str:
     return "'" + value.replace("'", "''") + "'"
+
+
+def _trial_foreign_key_sql(
+    constraint: str,
+    table: str,
+    local_columns: str,
+    target: str,
+) -> str:
+    return (
+        "DO $webarchiver$\n"
+        "BEGIN\n"
+        "    IF NOT EXISTS (\n"
+        "        SELECT 1 FROM pg_constraint\n"
+        f"        WHERE conname = '{constraint}'\n"
+        f"          AND conrelid = '{table}'::regclass\n"
+        "    ) THEN\n"
+        f"        ALTER TABLE {table} ADD CONSTRAINT {constraint} "
+        f"FOREIGN KEY {local_columns} REFERENCES {target};\n"
+        "    END IF;\n"
+        "END;\n"
+        "$webarchiver$"
+    )
 
 
 class FakeDb:
@@ -69,12 +92,29 @@ def test_create_trial_schema_creates_schema_and_core_table_clones() -> None:
     staging.create_trial_schema(db, schema_name="trial_pkg_12_run_34")
 
     executed_sql = "\n".join(sql for sql, _params in db.executed)
-    assert "CREATE SCHEMA IF NOT EXISTS trial_pkg_12_run_34" in executed_sql
+    assert db.executed[0] == (
+        "CREATE SCHEMA IF NOT EXISTS trial_pkg_12_run_34",
+        {},
+    )
     assert (
         "INCLUDING DEFAULTS INCLUDING IDENTITY INCLUDING CONSTRAINTS INCLUDING INDEXES"
         in executed_sql
     )
     assert "INCLUDING ALL" not in executed_sql
+    clone_statements = [
+        statement
+        for statement in db.executed
+        if statement[0].startswith("CREATE TABLE IF NOT EXISTS ")
+    ]
+    assert clone_statements == [
+        (
+            f"CREATE TABLE IF NOT EXISTS trial_pkg_12_run_34.{table_name} "
+            f"(LIKE public.{table_name} INCLUDING DEFAULTS INCLUDING IDENTITY "
+            "INCLUDING CONSTRAINTS INCLUDING INDEXES)",
+            {},
+        )
+        for table_name in CORE_TRIAL_TABLES
+    ]
     for table_name in CORE_TRIAL_TABLES:
         assert f"CREATE TABLE IF NOT EXISTS trial_pkg_12_run_34.{table_name}" in executed_sql
         assert f"LIKE public.{table_name}" in executed_sql
@@ -97,6 +137,11 @@ def test_create_trial_schema_adds_all_idempotent_clone_foreign_keys() -> None:
             "trial_pkg_12_run_34.full_domains",
             "(apex_domain_id)",
             "trial_pkg_12_run_34.apex_domains (id)",
+        ),
+        "fk_trial_script_trials_script": (
+            "trial_pkg_12_run_34.script_trials",
+            "(script_id)",
+            "public.crawler_scripts (id)",
         ),
         "fk_trial_request_bodies_artifact": (
             "trial_pkg_12_run_34.request_bodies",
@@ -138,10 +183,20 @@ def test_create_trial_schema_adds_all_idempotent_clone_foreign_keys() -> None:
             "(url_id)",
             "trial_pkg_12_run_34.get_urls (id)",
         ),
+        "fk_trial_get_captures_script": (
+            "trial_pkg_12_run_34.get_captures",
+            "(script_id)",
+            "public.crawler_scripts (id)",
+        ),
         "fk_trial_get_captures_artifact": (
             "trial_pkg_12_run_34.get_captures",
             "(artifact_id)",
             "trial_pkg_12_run_34.artifacts (id)",
+        ),
+        "fk_trial_get_captures_proxy_endpoint": (
+            "trial_pkg_12_run_34.get_captures",
+            "(proxy_endpoint_id)",
+            "public.proxy_endpoints (id)",
         ),
         "fk_trial_get_captures_content_type": (
             "trial_pkg_12_run_34.get_captures",
@@ -153,6 +208,11 @@ def test_create_trial_schema_adds_all_idempotent_clone_foreign_keys() -> None:
             "(url_id)",
             "trial_pkg_12_run_34.post_urls (id)",
         ),
+        "fk_trial_post_captures_script": (
+            "trial_pkg_12_run_34.post_captures",
+            "(script_id)",
+            "public.crawler_scripts (id)",
+        ),
         "fk_trial_post_captures_request_body": (
             "trial_pkg_12_run_34.post_captures",
             "(request_body_id)",
@@ -163,10 +223,30 @@ def test_create_trial_schema_adds_all_idempotent_clone_foreign_keys() -> None:
             "(response_artifact_id)",
             "trial_pkg_12_run_34.artifacts (id)",
         ),
+        "fk_trial_post_captures_proxy_endpoint": (
+            "trial_pkg_12_run_34.post_captures",
+            "(proxy_endpoint_id)",
+            "public.proxy_endpoints (id)",
+        ),
         "fk_trial_post_captures_content_type": (
             "trial_pkg_12_run_34.post_captures",
             "(content_type_code)",
             "trial_pkg_12_run_34.content_type_codes (id)",
+        ),
+        "fk_trial_site_ai_records_apex": (
+            "trial_pkg_12_run_34.site_ai_record_views",
+            "(apex_domain_id)",
+            "public.apex_domains (id)",
+        ),
+        "fk_trial_site_ai_records_package": (
+            "trial_pkg_12_run_34.site_ai_record_views",
+            "(site_package_id)",
+            "public.site_ai_packages (id)",
+        ),
+        "fk_trial_site_ai_records_script": (
+            "trial_pkg_12_run_34.site_ai_record_views",
+            "(script_id)",
+            "public.crawler_scripts (id)",
         ),
     }
     for constraint, (table, local_columns, target) in expected_constraints.items():
@@ -174,9 +254,23 @@ def test_create_trial_schema_adds_all_idempotent_clone_foreign_keys() -> None:
         assert f"conrelid = '{table}'::regclass" in executed_sql
         assert f"ALTER TABLE {table} ADD CONSTRAINT {constraint}" in executed_sql
         assert f"FOREIGN KEY {local_columns} REFERENCES {target}" in executed_sql
-    assert executed_sql.count("ADD CONSTRAINT fk_trial_") == len(expected_constraints)
+    foreign_key_statements = [
+        statement
+        for statement in db.executed
+        if "ADD CONSTRAINT fk_trial_" in statement[0]
+    ]
+    assert foreign_key_statements == [
+        (
+            _trial_foreign_key_sql(constraint, table, local_columns, target),
+            {},
+        )
+        for constraint, (table, local_columns, target) in expected_constraints.items()
+    ]
     assert executed_sql.count("IF NOT EXISTS") >= len(expected_constraints) + 1
     assert "REFERENCES trial_pkg_12_run_34.crawler_scripts" not in executed_sql
+    assert "REFERENCES trial_pkg_12_run_34.proxy_endpoints" not in executed_sql
+    assert "ON DELETE" not in executed_sql
+    assert "ON UPDATE" not in executed_sql
 
 
 def test_create_trial_schema_rebinds_primary_key_defaults_to_trial_sequences() -> None:
@@ -235,16 +329,22 @@ def test_grant_trial_schema_access_rejects_unsafe_role_name_before_sql_execution
 
 
 def test_core_trial_tables_include_script_writable_platform_tables() -> None:
-    assert "scheme_codes" in CORE_TRIAL_TABLES
-    assert "content_type_codes" in CORE_TRIAL_TABLES
-    assert "script_trials" in CORE_TRIAL_TABLES
-    assert "request_bodies" in CORE_TRIAL_TABLES
-    assert "get_urls" in CORE_TRIAL_TABLES
-    assert "post_urls" in CORE_TRIAL_TABLES
-    assert "urls" not in CORE_TRIAL_TABLES
-    assert "request_method_codes" not in CORE_TRIAL_TABLES
-    assert CORE_TRIAL_TABLES.index("artifacts") < CORE_TRIAL_TABLES.index("request_bodies")
-    assert CORE_TRIAL_TABLES.index("request_bodies") < CORE_TRIAL_TABLES.index("get_urls")
+    assert CORE_TRIAL_TABLES == (
+        "scheme_codes",
+        "content_type_codes",
+        "apex_domains",
+        "full_domains",
+        "script_trials",
+        "artifact_files",
+        "artifacts",
+        "request_bodies",
+        "get_urls",
+        "post_urls",
+        "get_captures",
+        "post_captures",
+        "replay_urlkey_capture_index",
+        "site_ai_record_views",
+    )
 
 
 def test_trial_execution_context_uses_isolated_session_and_commits_success() -> None:
@@ -262,6 +362,48 @@ def test_trial_execution_context_uses_isolated_session_and_commits_success() -> 
     assert caller_db.executed == []
     assert trial_db.info["webarchiver_trial_schema"] == "trial_pkg_12_run_34"
     assert trial_db.lifecycle == ["commit", "close"]
+
+
+def test_trial_execution_context_resets_schema_after_setup_and_close_failures(
+    monkeypatch,
+) -> None:
+    from webarchiver.db.session import current_trial_schema
+    from webarchiver.route_packages import trial_staging
+
+    caller_db = FakeDb()
+    trial_db = FakeDb()
+    setup_error = RuntimeError("setup failed")
+    close_error = RuntimeError("close failed")
+
+    def fail_setup(*_args) -> None:
+        raise setup_error
+
+    def fail_close() -> None:
+        trial_db.lifecycle.append("close")
+        raise close_error
+
+    monkeypatch.setattr(trial_staging, "configure_trial_session", fail_setup)
+    trial_db.close = fail_close
+    context = TrialExecutionContext(
+        caller_db,
+        schema_name="trial_pkg_12_run_34",
+        trial_session_factory=lambda _db: trial_db,
+    )
+
+    with pytest.raises(
+        ExceptionGroup,
+        match="isolated trial setup and session settlement both failed",
+    ) as exc_info:
+        with context:
+            pass
+
+    assert trial_db.lifecycle == ["close"]
+    assert current_trial_schema() is None
+    assert exc_info.value.exceptions[0] is setup_error
+    settlement_error = exc_info.value.exceptions[1]
+    assert isinstance(settlement_error, TrialSessionSettlementError)
+    assert settlement_error.operation == "close"
+    assert settlement_error.settlement_cause is close_error
 
 
 def test_trial_execution_context_binds_schema_to_new_sessionlocal_sessions_without_autobegin(monkeypatch) -> None:
@@ -441,13 +583,15 @@ def test_trial_role_can_write_trial_schema_but_not_public_schema_in_postgres() -
         admin_engine.dispose()
 
 
-def test_trial_execution_context_preserves_original_exception_when_rollback_fails() -> None:
+def test_trial_execution_context_reports_body_and_rollback_failures() -> None:
     caller_db = FakeDb()
     trial_db = FakeDb()
+    body_error = ValueError("boom")
+    rollback_error = RuntimeError("rollback failed")
 
     def fail_rollback() -> None:
         trial_db.lifecycle.append("rollback")
-        raise RuntimeError("cleanup failed")
+        raise rollback_error
 
     trial_db.rollback = fail_rollback
     context = TrialExecutionContext(
@@ -456,11 +600,53 @@ def test_trial_execution_context_preserves_original_exception_when_rollback_fail
         trial_session_factory=lambda _db: trial_db,
     )
 
-    with pytest.raises(ValueError, match="boom"):
+    with pytest.raises(
+        ExceptionGroup,
+        match="isolated trial body and session settlement both failed",
+    ) as exc_info:
         with context:
-            raise ValueError("boom")
+            raise body_error
 
     assert trial_db.lifecycle == ["rollback", "close"]
+    assert exc_info.value.exceptions[0] is body_error
+    settlement_error = exc_info.value.exceptions[1]
+    assert isinstance(settlement_error, TrialSessionSettlementError)
+    assert settlement_error.operation == "rollback"
+    assert settlement_error.settlement_cause is rollback_error
+    assert settlement_error.__cause__ is rollback_error
+
+
+def test_trial_execution_context_reports_body_and_close_failures() -> None:
+    caller_db = FakeDb()
+    trial_db = FakeDb()
+    body_error = ValueError("boom")
+    close_error = RuntimeError("close failed")
+
+    def fail_close() -> None:
+        trial_db.lifecycle.append("close")
+        raise close_error
+
+    trial_db.close = fail_close
+    context = TrialExecutionContext(
+        caller_db,
+        schema_name="trial_pkg_12_run_34",
+        trial_session_factory=lambda _db: trial_db,
+    )
+
+    with pytest.raises(
+        ExceptionGroup,
+        match="isolated trial body and session settlement both failed",
+    ) as exc_info:
+        with context:
+            raise body_error
+
+    assert trial_db.lifecycle == ["rollback", "close"]
+    assert exc_info.value.exceptions[0] is body_error
+    settlement_error = exc_info.value.exceptions[1]
+    assert isinstance(settlement_error, TrialSessionSettlementError)
+    assert settlement_error.operation == "close"
+    assert settlement_error.settlement_cause is close_error
+    assert settlement_error.__cause__ is close_error
 
 
 def test_trial_execution_context_raises_commit_error_after_successful_body() -> None:
@@ -478,11 +664,46 @@ def test_trial_execution_context_raises_commit_error_after_successful_body() -> 
         trial_session_factory=lambda _db: trial_db,
     )
 
-    with pytest.raises(RuntimeError, match="commit failed"):
+    with pytest.raises(
+        TrialSessionSettlementError,
+        match="isolated trial session commit failed",
+    ) as exc_info:
         with context:
             pass
 
     assert trial_db.lifecycle == ["commit", "close"]
+    assert exc_info.value.operation == "commit"
+    assert exc_info.value.settlement_cause is not None
+    assert str(exc_info.value.settlement_cause) == "commit failed"
+
+
+def test_trial_execution_context_raises_close_error_after_successful_body() -> None:
+    caller_db = FakeDb()
+    trial_db = FakeDb()
+    close_error = RuntimeError("close failed")
+
+    def fail_close() -> None:
+        trial_db.lifecycle.append("close")
+        raise close_error
+
+    trial_db.close = fail_close
+    context = TrialExecutionContext(
+        caller_db,
+        schema_name="trial_pkg_12_run_34",
+        trial_session_factory=lambda _db: trial_db,
+    )
+
+    with pytest.raises(
+        TrialSessionSettlementError,
+        match="isolated trial session close failed",
+    ) as exc_info:
+        with context:
+            pass
+
+    assert trial_db.lifecycle == ["commit", "close"]
+    assert exc_info.value.operation == "close"
+    assert exc_info.value.settlement_cause is close_error
+    assert exc_info.value.__cause__ is close_error
 
 
 @pytest.mark.integration

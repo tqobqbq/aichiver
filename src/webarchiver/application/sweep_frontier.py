@@ -41,6 +41,10 @@ from threading import RLock
 
 from webarchiver.db.models import ApexDomain, FullDomain, GetUrl, SweepState
 from webarchiver.scheduler.domain_identity import extract_apex_domain
+from webarchiver.script_runtime.binding import (
+    CaptureSettlementReceipt,
+    verify_capture_settlement_receipts,
+)
 
 
 @dataclass(frozen=True, slots=True)
@@ -81,10 +85,9 @@ class SweepPoll:
 class SweepOutcome:
     """One completed attempt, buffered until the next flush.
 
-    ``durable=False`` releases the selection without stamping the row. The
-    coordinator may settle it for this round (for example trial quota) or use
-    :meth:`SweepFrontier.defer_selected_to_back` to keep it pending in the FIFO
-    (rate-limit deferral).
+    ``durable=False`` is reserved for
+    :meth:`SweepFrontier.defer_selected_to_back`: an unverified result must
+    remain pending in the FIFO and must never settle a completion watermark.
     """
 
     url_id: int
@@ -92,8 +95,26 @@ class SweepOutcome:
     error_kind: str | None = None
     http_status: int | None = None
     capture_id: int | None = None
-    content_signature: str | None = None
     durable: bool = True
+    write_url_state: bool = True
+    capture_receipt: CaptureSettlementReceipt | None = None
+
+    def __post_init__(self) -> None:
+        capture_id = _positive_int(self.capture_id)
+        receipt = self.capture_receipt
+        requires_capture = self.durable and (
+            self.error_kind is None or not self.write_url_state
+        )
+        if self.capture_id is not None and capture_id is None:
+            raise ValueError("capture_id must be a positive integer")
+        if requires_capture and capture_id is None:
+            raise ValueError("a durable successful or reuse outcome requires a GET capture")
+        if capture_id is not None or receipt is not None:
+            if not isinstance(receipt, CaptureSettlementReceipt):
+                raise ValueError("a capture outcome requires a typed settlement receipt")
+            identity = receipt.capture
+            if identity.capture_kind != "get" or identity.capture_id != capture_id:
+                raise ValueError("Sweep outcome and GET Capture receipt do not match")
 
 
 _GET_URLS = GetUrl.__table__
@@ -102,7 +123,11 @@ _GET_URLS = GetUrl.__table__
 # expression-preserving (coalesce / counter increment run in the database).
 _SUCCESS_UPDATE = (
     update(_GET_URLS)
-    .where(_GET_URLS.c.id == bindparam("b_id"))
+    .where(
+        _GET_URLS.c.id == bindparam("b_id"),
+        (_GET_URLS.c.last_attempted_at.is_(None))
+        | (_GET_URLS.c.last_attempted_at < bindparam("b_at")),
+    )
     .values(
         last_attempted_at=bindparam("b_at"),
         last_http_status=bindparam("b_status"),
@@ -110,13 +135,16 @@ _SUCCESS_UPDATE = (
         last_error_kind=None,
         consecutive_failures=0,
         last_capture_id=func.coalesce(bindparam("b_capture"), _GET_URLS.c.last_capture_id),
-        content_signature=func.coalesce(bindparam("b_signature"), _GET_URLS.c.content_signature),
     )
 )
 
 _FAILURE_UPDATE = (
     update(_GET_URLS)
-    .where(_GET_URLS.c.id == bindparam("b_id"))
+    .where(
+        _GET_URLS.c.id == bindparam("b_id"),
+        (_GET_URLS.c.last_attempted_at.is_(None))
+        | (_GET_URLS.c.last_attempted_at < bindparam("b_at")),
+    )
     .values(
         last_attempted_at=bindparam("b_at"),
         last_http_status=bindparam("b_status"),
@@ -237,8 +265,13 @@ class SweepFrontier:
         with self._lock:
             self._ensure_loaded(db)
             url_id = int(item.url_id)
+            # The persisted cursor is the current round's completion proof.
+            # In particular, a verified Capture reuse settles the URL without
+            # rewriting ``last_attempted_at``; that older timestamp must not
+            # let a repeated fast-lane notification select the URL again.
             if (
-                url_id in self._selected
+                url_id <= self._watermark
+                or url_id in self._selected
                 or url_id in self._fast_lane_claims
                 or url_id in self._outcome_ids
             ):
@@ -271,6 +304,10 @@ class SweepFrontier:
     def record_outcome(self, db: Session, outcome: SweepOutcome) -> None:
         """Buffer a completed attempt; flush on the count or age cap."""
 
+        if not outcome.durable:
+            raise ValueError(
+                "a non-durable selection must be deferred to the FIFO tail"
+            )
         with self._lock:
             self._selected.discard(outcome.url_id)
             self._buffer_outcome(db, outcome)
@@ -294,10 +331,15 @@ class SweepFrontier:
         if outcome.durable:
             raise ValueError("a queue deferral must use a non-durable outcome")
         with self._lock:
+            was_selected = item.url_id in self._selected
             self._selected.discard(item.url_id)
-            if not any(queued.url_id == item.url_id for queued in self._queue):
+            already_queued = any(
+                queued.url_id == item.url_id for queued in self._queue
+            )
+            if not already_queued:
                 self._queue.append(item)
-            self._buffer_outcome(db, outcome)
+            if was_selected:
+                self._buffer_outcome(db, outcome)
 
     def _buffer_outcome(self, db: Session, outcome: SweepOutcome) -> None:
         """Buffer one outcome; caller must hold ``_lock``."""
@@ -325,58 +367,58 @@ class SweepFrontier:
         with self._lock:
             if not self._outcomes:
                 return 0
-            if db.get_bind().dialect.name == "postgresql":
-                db.execute(text("SET LOCAL synchronous_commit = off"))
-            successes = []
-            failures = []
-            for outcome in self._outcomes:
-                if not outcome.durable:
-                    continue
-                if outcome.error_kind is None:
-                    successes.append(
-                        {
-                            "b_id": outcome.url_id,
-                            "b_at": outcome.attempted_at,
-                            "b_status": outcome.http_status,
-                            "b_capture": outcome.capture_id,
-                            "b_signature": outcome.content_signature,
-                        }
-                    )
-                else:
-                    failures.append(
-                        {
-                            "b_id": outcome.url_id,
-                            "b_at": outcome.attempted_at,
-                            "b_status": outcome.http_status,
-                            "b_error": outcome.error_kind,
-                        }
-                    )
-            if successes:
-                db.execute(_SUCCESS_UPDATE, successes)
-            if failures:
-                db.execute(_FAILURE_UPDATE, failures)
-            db.expire_all()  # rows were updated below the ORM: drop stale identity-map state
-            # Watermark = highest id with nothing unsettled at or below it.
-            # Unsettled = still queued locally or selected-but-unrecorded;
-            # the scan frontier itself is settled once both are empty.
-            pending_ids = [item.url_id for item in self._queue]
-            pending_ids.extend(self._selected)
-            # A fast-lane selection may sit beyond the scan frontier. Never let
-            # that out-of-order id pull the durable watermark past ``scan_id``.
-            watermark = (
-                min(self._scan_id, min(pending_ids) - 1)
-                if pending_ids
-                else self._scan_id
-            )
-            self._persist_state(db, cursor=watermark)
             try:
+                verify_capture_settlement_receipts(
+                    db,
+                    _distinct_capture_receipts(self._outcomes),
+                )
+                if db.get_bind().dialect.name == "postgresql":
+                    db.execute(text("SET LOCAL synchronous_commit = off"))
+                successes = []
+                failures = []
+                for outcome in self._outcomes:
+                    if not outcome.durable or not outcome.write_url_state:
+                        continue
+                    if outcome.error_kind is None:
+                        successes.append(
+                            {
+                                "b_id": outcome.url_id,
+                                "b_at": outcome.attempted_at,
+                                "b_status": outcome.http_status,
+                                "b_capture": outcome.capture_id,
+                            }
+                        )
+                    else:
+                        failures.append(
+                            {
+                                "b_id": outcome.url_id,
+                                "b_at": outcome.attempted_at,
+                                "b_status": outcome.http_status,
+                                "b_error": outcome.error_kind,
+                            }
+                        )
+                if successes:
+                    db.execute(_SUCCESS_UPDATE, successes)
+                if failures:
+                    db.execute(_FAILURE_UPDATE, failures)
+                db.expire_all()
+                pending_ids = [item.url_id for item in self._queue]
+                pending_ids.extend(self._selected)
+                watermark = (
+                    min(self._scan_id, min(pending_ids) - 1)
+                    if pending_ids
+                    else self._scan_id
+                )
+                self._persist_state(db, cursor=watermark)
                 db.commit()
-            except Exception:
-                # Memory moves only after the commit: on failure the outcomes
-                # stay buffered (the batch re-runs verbatim on the next flush)
-                # and the in-memory watermark stays honest. Roll back so the
-                # session is immediately reusable for that retry.
-                db.rollback()
+            except BaseException as error:
+                try:
+                    db.rollback()
+                except BaseException as rollback_error:
+                    raise BaseExceptionGroup(
+                        "sweep outcome flush and rollback both failed",
+                        [error, rollback_error],
+                    ) from None
                 raise
             flushed = len(self._outcomes)
             self._outcomes.clear()
@@ -485,15 +527,35 @@ class SweepFrontier:
         restart the scan from id 0 with a fresh round timestamp."""
 
         self.flush(db)
-        self._round_number += 1
-        self._sweep_started_at = datetime.now(UTC)
-        self._round_started_monotonic = time.monotonic()
-        self._scan_id = 0
-        self._watermark = 0
-        self._round_tail_id = self._snapshot_round_tail(db)
-        self._fast_lane_claims.clear()
-        self._persist_state(db, cursor=0)
-        db.commit()
+        try:
+            self._round_number += 1
+            self._sweep_started_at = datetime.now(UTC)
+            self._round_started_monotonic = time.monotonic()
+            self._scan_id = 0
+            self._watermark = 0
+            self._round_tail_id = self._snapshot_round_tail(db)
+            self._fast_lane_claims.clear()
+            self._persist_state(db, cursor=0)
+            db.commit()
+        except BaseException as error:
+            recovery_errors: list[BaseException] = []
+            try:
+                db.rollback()
+            except BaseException as rollback_error:
+                recovery_errors.append(rollback_error)
+            self.clear()
+            if not recovery_errors:
+                try:
+                    db.expire_all()
+                    self._ensure_loaded(db)
+                except BaseException as reload_error:
+                    recovery_errors.append(reload_error)
+            if recovery_errors:
+                raise BaseExceptionGroup(
+                    "sweep rollover and state recovery both failed",
+                    [error, *recovery_errors],
+                ) from None
+            raise
 
     @staticmethod
     def _snapshot_round_tail(db: Session) -> int:
@@ -514,6 +576,27 @@ def _as_utc(value: datetime | None) -> datetime | None:
     if value is None:
         return None
     return value.replace(tzinfo=UTC) if value.tzinfo is None else value.astimezone(UTC)
+
+
+def _positive_int(value: object) -> int | None:
+    if isinstance(value, int) and not isinstance(value, bool) and value > 0:
+        return value
+    return None
+
+
+def _distinct_capture_receipts(
+    outcomes: list[SweepOutcome],
+) -> tuple[CaptureSettlementReceipt, ...]:
+    receipts: dict[tuple[str, int], CaptureSettlementReceipt] = {}
+    for outcome in outcomes:
+        receipt = outcome.capture_receipt
+        if receipt is None:
+            continue
+        key = receipt.capture.key
+        previous = receipts.setdefault(key, receipt)
+        if previous != receipt:
+            raise ValueError("conflicting Capture receipts in one sweep flush")
+    return tuple(receipts.values())
 
 
 __all__ = ["SweepFrontier", "SweepItem", "SweepOutcome", "SweepPoll"]

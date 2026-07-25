@@ -1,18 +1,92 @@
 from __future__ import annotations
 
+from datetime import UTC, datetime
+import os
+from pathlib import Path
+import signal
+import time
 from types import SimpleNamespace
+from unittest.mock import MagicMock
 
 import pytest
 from pydantic import ValidationError
 
+from webarchiver.db.models import CrawlerScript, GetCapture
+from webarchiver.db.session import Base, build_session_factory
+from webarchiver.replay.urlkey_index import (
+    CaptureReplayPersistenceIdentity,
+    ReplayCaptureIdentityMismatchError,
+    replay_urlkey_capture_index_is_persisted,
+    upsert_replay_urlkey_capture_index,
+)
+from webarchiver.script_runtime.binding import (
+    PLATFORM_STORE_RECEIPT,
+    CapturePersistenceUnitOfWork,
+    CaptureSettlementReceipt,
+    RecordedCapture,
+    current_runtime,
+)
 from webarchiver.script_runtime.loader import SCRIPT_ROOT
-from webarchiver.script_runtime.binding import RecordedCapture
-from webarchiver.worker.contracts import ApplySchemaRequest, CaptureRequest, TrialCaptureRequest
+from webarchiver.storage.shared import get_or_create_url
+from webarchiver.worker.contracts import (
+    ApplySchemaRequest,
+    CaptureRequest,
+    TrialCaptureRequest,
+    WorkerExecutionOutcomeUnknown,
+    WorkerResult,
+)
 from webarchiver.worker.runtime import _capture_payload, run_apply_schema, run_capture
 
 
 TRIAL_SCRIPT_PATH = str(SCRIPT_ROOT / "site_packages" / "10" / "capture.py")
 TRIAL_ROUTER_PATH = str(SCRIPT_ROOT / "site_packages" / "10" / "router.py")
+
+
+def _start_worker_session() -> None:
+    if os.name == "posix":
+        os.setsid()
+
+
+def _successful_worker(connection, operation: str, request: object) -> None:
+    from webarchiver.worker.service import _send_worker_result
+
+    _start_worker_session()
+    _send_worker_result(
+        connection,
+        WorkerResult(
+            ok=True,
+            payload={"operation": operation, "script_id": request.script_id},
+        ),
+    )
+    connection.close()
+
+
+def _blocking_worker(connection, operation: str, request: CaptureRequest) -> None:
+    _start_worker_session()
+    signal.signal(signal.SIGTERM, signal.SIG_IGN)
+    Path(str(request.extra["started_path"])).write_text(
+        f"{os.getpid()}:{time.monotonic()}",
+        encoding="utf-8",
+    )
+    time.sleep(float(request.extra["late_delay_seconds"]))
+    Path(str(request.extra["late_path"])).write_text(operation, encoding="utf-8")
+    connection.close()
+
+
+def _commit_then_exit_worker(connection, operation: str, request: CaptureRequest) -> None:
+    _start_worker_session()
+    marker = os.open(
+        str(request.extra["commit_path"]),
+        os.O_CREAT | os.O_WRONLY | os.O_TRUNC,
+        0o600,
+    )
+    try:
+        os.write(marker, operation.encode("utf-8"))
+        os.fsync(marker)
+    finally:
+        os.close(marker)
+    connection.close()
+    os._exit(23)
 
 
 def _trial_capture_request(**overrides) -> TrialCaptureRequest:
@@ -52,6 +126,8 @@ class SessionMock:
     def __init__(self, script: SimpleNamespace | None = None, one_exception: Exception | None = None):
         self._script = script
         self._one_exception = one_exception
+        self.commit = MagicMock()
+        self.rollback = MagicMock()
 
     def query(self, model):
         return QueryMock(self._script, self._one_exception)
@@ -61,12 +137,77 @@ def _make_script(path: str = "/tmp/script.py") -> SimpleNamespace:
     return SimpleNamespace(script_path=path)
 
 
-def test_run_capture_success(monkeypatch) -> None:
+def _record_runtime_capture(capture_id: int, *, kind: str = "get") -> RecordedCapture:
+    recorded = RecordedCapture(
+        kind=kind,
+        id=capture_id,
+        persistence_receipt=PLATFORM_STORE_RECEIPT,
+        result={"capture_kind": kind, "capture_id": capture_id},
+    )
+    current_runtime().record_capture(recorded)
+    return recorded
+
+
+def _stage_real_get_capture(db, *, script_id: int, url: str) -> RecordedCapture:
+    url_row = get_or_create_url(db, url)
+    captured_at = datetime.now(UTC)
+    capture = GetCapture(
+        url_id=url_row.id,
+        script_id=script_id,
+        final_url=url,
+        started_at=captured_at,
+        finished_at=captured_at,
+    )
+    db.add(capture)
+    db.flush()
+    upsert_replay_urlkey_capture_index(
+        db,
+        capture_kind="get",
+        capture_id=capture.id,
+    )
+    return RecordedCapture(
+        kind="get",
+        id=capture.id,
+        persistence_receipt=PLATFORM_STORE_RECEIPT,
+    )
+
+
+@pytest.fixture()
+def file_backed_worker_sessions(tmp_path):
+    script_id = 313
+    engine, factory = build_session_factory(
+        f"sqlite+pysqlite:///{tmp_path / 'worker-durability.sqlite3'}"
+    )
+    Base.metadata.create_all(engine)
+    with factory() as seed:
+        seed.add(
+            CrawlerScript(
+                id=script_id,
+                script_path="/tmp/worker-durability.py",
+            )
+        )
+        seed.commit()
+    worker_db = factory()
+    parent_db = factory()
+    try:
+        yield worker_db, parent_db, script_id
+    finally:
+        parent_db.rollback()
+        worker_db.rollback()
+        parent_db.close()
+        worker_db.close()
+        engine.dispose()
+
+
+def test_run_capture_ignores_authored_capture_dict(monkeypatch) -> None:
     captured: list[dict[str, object]] = []
 
     def capture_url(**kwargs: object) -> dict[str, object]:
         captured.append(kwargs)
-        return {"capture_kind": "get", "capture_id": 17}
+        return {
+            "capture_kind": "get",
+            "capture_id": 17,
+        }
 
     monkeypatch.setattr(
         "webarchiver.worker.runtime.load_script_module",
@@ -77,14 +218,13 @@ def test_run_capture_success(monkeypatch) -> None:
     result = run_capture(session, request)
 
     assert result.ok
-    # Legacy dict returns still cross the process boundary as the payload.
-    assert result.payload == {"capture_kind": "get", "capture_id": 17}
+    assert result.payload == {"schema_version": 1, "capture": None}
     assert captured[0]["custom"] == "value"
 
 
 def test_run_capture_free_form_return_yields_empty_payload(monkeypatch) -> None:
     """A script that stores nothing returns free-form data; the platform
-    reads outcomes from the RecordedCapture channel, so the payload is empty."""
+    reads outcomes from the RecordedCapture channel, so the envelope has no capture."""
 
     def capture_url(**kwargs: object) -> dict[str, object]:
         return {"capture": "ok"}
@@ -97,22 +237,346 @@ def test_run_capture_free_form_return_yields_empty_payload(monkeypatch) -> None:
     result = run_capture(session, CaptureRequest(url="https://example.com", script_id=3))
 
     assert result.ok
-    assert result.payload == {}
+    assert result.payload == {"schema_version": 1, "capture": None}
 
 
-def test_capture_payload_accepts_explicit_recorded_child_return() -> None:
-    runtime = SimpleNamespace(primary_capture=lambda: None)
-    returned = RecordedCapture(
+def test_capture_payload_projects_versioned_runtime_capture(monkeypatch) -> None:
+    recorded = RecordedCapture(
+        kind="get",
+        id=19,
+        persistence_receipt=PLATFORM_STORE_RECEIPT,
+        result={
+            "content_type": "text/html",
+            "capture_kind": "post",
+            "capture_id": 999,
+            "html": "<html>must not cross IPC</html>",
+            "raw_bytes": b"must not cross IPC",
+            "saved_records": [{"body": "must not cross IPC"}],
+            "saved_information_summary": {"saved_record_count": 999},
+            "discovered_urls": ["https://example.com/child"],
+        },
+    )
+
+    runtime = SimpleNamespace(
+        primary_capture=lambda: recorded,
+        persistence_uow=CapturePersistenceUnitOfWork(),
+        db=object(),
+    )
+    monkeypatch.setattr(
+        "webarchiver.worker.runtime.replay_urlkey_capture_index_is_persisted",
+        MagicMock(return_value=True),
+    )
+
+    assert _capture_payload(runtime, expected_url="https://example.com") == {
+        "schema_version": 1,
+        "capture": {
+            "kind": "get",
+            "id": 19,
+            "evidence": {
+                "content_type": "text/html",
+                "discovered_count": 1,
+                "saved_information_summary": {
+                    "discovered_count": 1,
+                },
+                "reused": True,
+            },
+        },
+    }
+
+
+def test_capture_payload_allows_reused_primary_with_new_auxiliary_stores(
+    monkeypatch,
+) -> None:
+    recorded = RecordedCapture(
+        kind="get",
+        id=19,
+        persistence_receipt=PLATFORM_STORE_RECEIPT,
+    )
+    uow = CapturePersistenceUnitOfWork()
+    uow.record_platform_store(
+        CaptureSettlementReceipt(
+            CaptureReplayPersistenceIdentity("get", 20, "0" * 64),
+            (),
+        )
+    )
+    runtime = SimpleNamespace(
+        primary_capture=lambda: recorded,
+        persistence_uow=uow,
+        db=object(),
+    )
+    persisted = MagicMock(return_value=True)
+    monkeypatch.setattr(
+        "webarchiver.worker.runtime.replay_urlkey_capture_index_is_persisted",
+        persisted,
+    )
+
+    payload = _capture_payload(runtime, expected_url="https://example.com")
+
+    assert payload["capture"]["id"] == 19
+    assert payload["capture"]["evidence"]["reused"] is True
+    assert [receipt.capture.key for receipt in uow.pending_platform_stores] == [
+        ("get", 20)
+    ]
+    persisted.assert_called_once_with(
+        runtime.db,
+        capture_kind="get",
+        capture_id=19,
+        expected_url="https://example.com",
+    )
+
+
+def test_capture_payload_rejects_runtime_capture_without_platform_receipt() -> None:
+    recorded = RecordedCapture(
         kind="get",
         id=19,
         result={"content_type": "text/html"},
     )
+    runtime = SimpleNamespace(primary_capture=lambda: recorded)
 
-    assert _capture_payload(runtime, returned) == {
-        "content_type": "text/html",
-        "capture_kind": "get",
-        "capture_id": 19,
+    with pytest.raises(Exception, match="platform store receipt"):
+        _capture_payload(runtime, expected_url="https://example.com")
+
+
+def test_capture_payload_rejects_inexact_runtime_capture_id() -> None:
+    recorded = RecordedCapture(
+        kind="get",
+        id=1.9,
+        persistence_receipt=PLATFORM_STORE_RECEIPT,
+    )
+    runtime = SimpleNamespace(primary_capture=lambda: recorded)
+
+    with pytest.raises(Exception, match="invalid capture identity"):
+        _capture_payload(runtime, expected_url="https://example.com")
+
+
+def test_run_capture_commits_platform_recorded_return(monkeypatch) -> None:
+    recorded = RecordedCapture(
+        kind="get",
+        id=19,
+        persistence_receipt=PLATFORM_STORE_RECEIPT,
+        result={"capture_kind": "get", "capture_id": 19},
+    )
+
+    def capture_url(**_kwargs):
+        current_runtime().record_platform_store(recorded)
+        return recorded
+
+    monkeypatch.setattr(
+        "webarchiver.worker.runtime.load_script_module",
+        lambda path: SimpleNamespace(capture_url=capture_url),
+    )
+    monkeypatch.setattr(
+        "webarchiver.script_runtime.binding.replay_urlkey_capture_index_is_persisted",
+        MagicMock(return_value=True),
+    )
+    monkeypatch.setattr(
+        "webarchiver.worker.runtime.replay_urlkey_capture_index_is_persisted",
+        MagicMock(return_value=True),
+    )
+    db = MagicMock()
+    db.query.return_value.filter.return_value.one.return_value = _make_script()
+    db.in_transaction.return_value = True
+
+    result = run_capture(db, CaptureRequest(url="https://example.com", script_id=3))
+
+    assert result.ok is True
+    assert result.payload == {
+        "schema_version": 1,
+        "capture": {
+            "kind": "get",
+            "id": 19,
+            "evidence": {"reused": False},
+        },
     }
+    db.commit.assert_called_once_with()
+
+
+def test_run_capture_commit_is_immediately_verifiable_by_parent_session(
+    monkeypatch,
+    file_backed_worker_sessions,
+) -> None:
+    worker_db, parent_db, script_id = file_backed_worker_sessions
+    requested_url = "https://example.com/worker-durability"
+
+    def capture_url(*, script_id: int, url: str, **_kwargs) -> RecordedCapture:
+        runtime = current_runtime()
+        recorded = _stage_real_get_capture(runtime.db, script_id=script_id, url=url)
+        runtime.record_platform_store(recorded)
+        return recorded
+
+    monkeypatch.setattr(
+        "webarchiver.worker.runtime.load_script_module",
+        lambda _path: SimpleNamespace(capture_url=capture_url),
+    )
+    assert parent_db.query(GetCapture).count() == 0
+
+    result = run_capture(
+        worker_db,
+        CaptureRequest(url=requested_url, script_id=script_id),
+    )
+
+    assert result.ok is True
+    identity = result.payload["capture"]
+    assert replay_urlkey_capture_index_is_persisted(
+        parent_db,
+        capture_kind=identity["kind"],
+        capture_id=identity["id"],
+        expected_url=requested_url,
+    )
+    with pytest.raises(ReplayCaptureIdentityMismatchError):
+        replay_urlkey_capture_index_is_persisted(
+            parent_db,
+            capture_kind=identity["kind"],
+            capture_id=identity["id"],
+            expected_url="https://example.com/a-different-resource",
+        )
+
+
+def test_parent_session_rejects_uncommitted_and_rolled_back_worker_capture(
+    file_backed_worker_sessions,
+) -> None:
+    worker_db, parent_db, script_id = file_backed_worker_sessions
+    requested_url = "https://example.com/uncommitted-worker-capture"
+    recorded = _stage_real_get_capture(
+        worker_db,
+        script_id=script_id,
+        url=requested_url,
+    )
+
+    assert replay_urlkey_capture_index_is_persisted(
+        worker_db,
+        capture_kind=recorded.kind,
+        capture_id=recorded.id,
+        expected_url=requested_url,
+    )
+    assert not replay_urlkey_capture_index_is_persisted(
+        parent_db,
+        capture_kind=recorded.kind,
+        capture_id=recorded.id,
+        expected_url=requested_url,
+    )
+
+    worker_db.rollback()
+
+    assert not replay_urlkey_capture_index_is_persisted(
+        parent_db,
+        capture_kind=recorded.kind,
+        capture_id=recorded.id,
+        expected_url=requested_url,
+    )
+
+
+def test_run_capture_commits_reuse_with_auxiliary_artifact_and_orm_write(
+    monkeypatch,
+) -> None:
+    recorded = RecordedCapture(
+        kind="get",
+        id=19,
+        persistence_receipt=PLATFORM_STORE_RECEIPT,
+    )
+    runtimes = []
+
+    def capture_url(**_kwargs):
+        runtime = current_runtime()
+        runtimes.append(runtime)
+        runtime.db.add(SimpleNamespace(kind="custom-row"))
+        runtime.record_stored_artifact_id(31)
+        runtime.record_capture(recorded)
+        return recorded
+
+    monkeypatch.setattr(
+        "webarchiver.worker.runtime.load_script_module",
+        lambda _path: SimpleNamespace(capture_url=capture_url),
+    )
+    monkeypatch.setattr(
+        "webarchiver.worker.runtime.replay_urlkey_capture_index_is_persisted",
+        MagicMock(return_value=True),
+    )
+    db = MagicMock()
+    db.query.return_value.filter.return_value.one.return_value = _make_script()
+
+    result = run_capture(
+        db,
+        CaptureRequest(url="https://example.com", script_id=3),
+    )
+
+    assert result.ok is True
+    assert result.payload["capture"]["evidence"]["reused"] is True
+    db.add.assert_called_once()
+    db.commit.assert_called_once_with()
+    db.rollback.assert_not_called()
+    assert runtimes[0].stored_artifacts.returned_ids == []
+
+
+def test_run_capture_projects_before_platform_commit(monkeypatch) -> None:
+    recorded = RecordedCapture(
+        kind="get",
+        id=19,
+        persistence_receipt=PLATFORM_STORE_RECEIPT,
+    )
+
+    def capture_url(**_kwargs):
+        current_runtime().record_platform_store(recorded)
+        return recorded
+
+    monkeypatch.setattr(
+        "webarchiver.worker.runtime.load_script_module",
+        lambda _path: SimpleNamespace(capture_url=capture_url),
+    )
+    monkeypatch.setattr(
+        "webarchiver.worker.runtime.replay_urlkey_capture_index_is_persisted",
+        MagicMock(return_value=True),
+    )
+    monkeypatch.setattr(
+        "webarchiver.worker.runtime.project_capture_result",
+        MagicMock(side_effect=RuntimeError("projection failed")),
+    )
+    db = MagicMock()
+    db.query.return_value.filter.return_value.one.return_value = _make_script()
+
+    result = run_capture(
+        db,
+        CaptureRequest(url="https://example.com", script_id=3),
+    )
+
+    assert result.ok is False
+    assert result.error == "projection failed"
+    db.commit.assert_not_called()
+    db.rollback.assert_called_once_with()
+
+
+def test_run_capture_rejects_unverified_platform_store_before_commit(monkeypatch) -> None:
+    recorded = RecordedCapture(
+        kind="get",
+        id=19,
+        persistence_receipt=PLATFORM_STORE_RECEIPT,
+    )
+
+    def capture_url(**_kwargs):
+        current_runtime().record_platform_store(recorded)
+        return recorded
+
+    monkeypatch.setattr(
+        "webarchiver.worker.runtime.load_script_module",
+        lambda path: SimpleNamespace(capture_url=capture_url),
+    )
+    monkeypatch.setattr(
+        "webarchiver.script_runtime.binding.replay_urlkey_capture_index_is_persisted",
+        MagicMock(return_value=False),
+    )
+    monkeypatch.setattr(
+        "webarchiver.worker.runtime.replay_urlkey_capture_index_is_persisted",
+        MagicMock(return_value=False),
+    )
+    db = MagicMock()
+    db.query.return_value.filter.return_value.one.return_value = _make_script()
+
+    result = run_capture(db, CaptureRequest(url="https://example.com", script_id=3))
+
+    assert result.ok is False
+    assert "Capture+Replay proof" in str(result.error)
+    db.commit.assert_not_called()
+    db.rollback.assert_called_once_with()
 
 
 def test_run_capture_reserved_keys_filtered(monkeypatch) -> None:
@@ -207,7 +671,7 @@ def test_run_trial_capture_routes_and_executes_script_inside_worker(monkeypatch)
 
     def capture_url(**kwargs: object) -> dict[str, object]:
         captured.append(kwargs)
-        return {"capture_kind": "get", "capture_id": 17}
+        return _record_runtime_capture(17)
 
     loaded_paths: list[str] = []
     router = SimpleNamespace(route_url=lambda url: TRIAL_SCRIPT_PATH)
@@ -219,6 +683,10 @@ def test_run_trial_capture_routes_and_executes_script_inside_worker(monkeypatch)
         return SimpleNamespace(capture_url=capture_url)
 
     monkeypatch.setattr("webarchiver.worker.runtime.load_script_module", load_script_module)
+    monkeypatch.setattr(
+        "webarchiver.worker.runtime.replay_urlkey_capture_index_is_persisted",
+        MagicMock(return_value=True),
+    )
 
     result = run_trial_capture(_trial_capture_request(extra={"custom": "value"}))
 
@@ -234,6 +702,41 @@ def test_run_trial_capture_routes_and_executes_script_inside_worker(monkeypatch)
     ]
 
 
+def test_run_trial_capture_commits_reused_capture_before_worker_session_close(
+    monkeypatch,
+) -> None:
+    from webarchiver.worker.runtime import run_trial_capture
+
+    events: list[str] = []
+    db = MagicMock()
+    db.commit.side_effect = lambda: events.append("commit")
+    db.close.side_effect = lambda: events.append("close")
+
+    def load_script_module(path: str) -> SimpleNamespace:
+        if path == TRIAL_ROUTER_PATH:
+            return SimpleNamespace(route_url=lambda _url: TRIAL_SCRIPT_PATH)
+
+        def capture_url(**_kwargs):
+            runtime = current_runtime()
+            runtime.db.add(SimpleNamespace(kind="custom-row"))
+            return _record_runtime_capture(17)
+
+        return SimpleNamespace(capture_url=capture_url)
+
+    monkeypatch.setattr("webarchiver.worker.runtime.SessionLocal", lambda: db)
+    monkeypatch.setattr("webarchiver.worker.runtime.load_script_module", load_script_module)
+    monkeypatch.setattr(
+        "webarchiver.worker.runtime.replay_urlkey_capture_index_is_persisted",
+        MagicMock(return_value=True),
+    )
+
+    result = run_trial_capture(_trial_capture_request())
+
+    assert result.ok is True
+    db.add.assert_called_once()
+    assert events == ["commit", "close"]
+
+
 def test_run_trial_capture_resolves_relative_router_script_against_package_root(monkeypatch) -> None:
     from webarchiver.worker.runtime import run_trial_capture
 
@@ -243,9 +746,13 @@ def test_run_trial_capture_resolves_relative_router_script_against_package_root(
         loaded_paths.append(path)
         if path == TRIAL_ROUTER_PATH:
             return SimpleNamespace(route_url=lambda url: "capture.py")
-        return SimpleNamespace(capture_url=lambda **kwargs: {"capture_kind": "get", "capture_id": 19})
+        return SimpleNamespace(capture_url=lambda **kwargs: _record_runtime_capture(19))
 
     monkeypatch.setattr("webarchiver.worker.runtime.load_script_module", load_script_module)
+    monkeypatch.setattr(
+        "webarchiver.worker.runtime.replay_urlkey_capture_index_is_persisted",
+        MagicMock(return_value=True),
+    )
 
     result = run_trial_capture(_trial_capture_request())
 
@@ -270,9 +777,13 @@ def test_run_trial_capture_uses_configured_script_root(monkeypatch, tmp_path) ->
         loaded_paths.append(path)
         if path == package_router_path:
             return SimpleNamespace(route_url=lambda url: package_script_path)
-        return SimpleNamespace(capture_url=lambda **kwargs: {"capture_kind": "get", "capture_id": 18})
+        return SimpleNamespace(capture_url=lambda **kwargs: _record_runtime_capture(18))
 
     monkeypatch.setattr("webarchiver.worker.runtime.load_script_module", load_script_module)
+    monkeypatch.setattr(
+        "webarchiver.worker.runtime.replay_urlkey_capture_index_is_persisted",
+        MagicMock(return_value=True),
+    )
 
     result = run_trial_capture(
         _trial_capture_request(script_id_by_path={package_script_path: 42})
@@ -311,9 +822,13 @@ def test_run_trial_capture_binds_and_resets_trial_schema(monkeypatch) -> None:
     def load_script_module(path: str) -> SimpleNamespace:
         if path == TRIAL_ROUTER_PATH:
             return SimpleNamespace(route_url=lambda url: TRIAL_SCRIPT_PATH)
-        return SimpleNamespace(capture_url=lambda **kwargs: {"capture_kind": "get", "capture_id": 2})
+        return SimpleNamespace(capture_url=lambda **kwargs: _record_runtime_capture(2))
 
     monkeypatch.setattr("webarchiver.worker.runtime.load_script_module", load_script_module)
+    monkeypatch.setattr(
+        "webarchiver.worker.runtime.replay_urlkey_capture_index_is_persisted",
+        MagicMock(return_value=True),
+    )
 
     result = run_trial_capture(_trial_capture_request())
 
@@ -329,9 +844,16 @@ def test_run_trial_capture_filters_reserved_extra_keys(monkeypatch) -> None:
     def load_script_module(path: str) -> SimpleNamespace:
         if path == TRIAL_ROUTER_PATH:
             return SimpleNamespace(route_url=lambda url: TRIAL_SCRIPT_PATH)
-        return SimpleNamespace(capture_url=lambda **kwargs: captured.append(kwargs) or {"capture_kind": "get", "capture_id": 5})
+        return SimpleNamespace(
+            capture_url=lambda **kwargs: captured.append(kwargs)
+            or _record_runtime_capture(5)
+        )
 
     monkeypatch.setattr("webarchiver.worker.runtime.load_script_module", load_script_module)
+    monkeypatch.setattr(
+        "webarchiver.worker.runtime.replay_urlkey_capture_index_is_persisted",
+        MagicMock(return_value=True),
+    )
 
     result = run_trial_capture(_trial_capture_request(extra={"script_id": 100, "url": "https://override", "kept": "yes"}))
 
@@ -593,44 +1115,6 @@ def test_trial_subprocess_result_line_rejects_payload_over_full_line_limit() -> 
     assert len(result_line) <= trial_subprocess.RESULT_OUTPUT_LIMIT_CHARS
 
 
-class FutureFake:
-    def __init__(self, result_obj=None, raise_timeout: bool = False):
-        self._result_obj = result_obj
-        self._raise_timeout = raise_timeout
-        self.cancel_called = False
-        self.result_called_with_timeout = None
-
-    def cancel(self) -> bool:
-        self.cancel_called = True
-        return True
-
-    def result(self, timeout=None):
-        self.result_called_with_timeout = timeout
-        if self._raise_timeout:
-            from concurrent.futures import TimeoutError
-
-            raise TimeoutError()
-        return self._result_obj
-
-
-class ExecutorFake:
-    def __init__(self, **kwargs):
-        self.kwargs = kwargs
-        self.submitted = []
-        self._future = FutureFake()
-        self.shutdown_called_with = None
-
-    def set_future(self, fut: FutureFake) -> None:
-        self._future = fut
-
-    def submit(self, fn, *args, **kwargs):
-        self.submitted.append((fn, args, kwargs))
-        return self._future
-
-    def shutdown(self, wait: bool = True, cancel_futures: bool = True) -> None:
-        self.shutdown_called_with = (wait, cancel_futures)
-
-
 class PopenFake:
     def __init__(
         self,
@@ -710,36 +1194,30 @@ def _patch_trial_popen(monkeypatch, service_mod, popen_fake: PopenFake) -> None:
     monkeypatch.setattr(service_mod.subprocess, "run", fail_run)
 
 
-def test_worker_execution_service_executes_capture_via_executor(monkeypatch) -> None:
-    from webarchiver.worker.contracts import WorkerResult
+def test_worker_execution_service_executes_capture_in_spawn_child() -> None:
     import webarchiver.worker.service as service_mod
 
-    executor = ExecutorFake()
-    executor.set_future(FutureFake(result_obj=WorkerResult(ok=True, payload={"x": 1})))
-    monkeypatch.setattr(service_mod, "ProcessPoolExecutor", lambda **kwargs: executor)
-
-    svc = service_mod.WorkerExecutionService()
+    svc = service_mod.WorkerExecutionService(process_target=_successful_worker)
     req = CaptureRequest(url="https://example.com", script_id=2)
     res = svc.execute_capture(req)
 
     assert res.ok
-    assert res.payload == {"x": 1}
+    assert res.payload == {"operation": "capture", "script_id": 2}
     assert res.logs == [
         {
             "stage": "capture",
             "event": "worker_submitted",
-            "worker": "process_pool",
+            "worker": "spawn_process",
             "timeout_seconds": svc.capture_timeout,
         },
         {
             "stage": "capture",
             "event": "worker_completed",
-            "worker": "process_pool",
+            "worker": "spawn_process",
             "ok": True,
         },
     ]
-    assert executor.submitted[0][0] is service_mod._execute_capture
-    assert executor.submitted[0][1] == (req,)
+    assert svc._active == set()
 
 
 def test_worker_capture_child_applies_configured_memory_budget(monkeypatch) -> None:
@@ -776,12 +1254,12 @@ def test_worker_capture_child_applies_configured_memory_budget(monkeypatch) -> N
     result = service_mod._execute_capture(CaptureRequest(url="https://example.com", script_id=2))
 
     assert result.ok is True
-    assert applied == [("capture", "process_pool", 384)]
+    assert applied == [("capture", "spawn_process", 384)]
     assert result.logs == [
         {
             "stage": "capture",
             "event": "memory_limit_configured",
-            "worker": "process_pool",
+            "worker": "spawn_process",
             "memory_limit_mb": 384,
             "enforced": True,
         }
@@ -789,86 +1267,116 @@ def test_worker_capture_child_applies_configured_memory_budget(monkeypatch) -> N
     assert db.closed is True
 
 
-def test_worker_execution_service_executes_apply_schema_via_executor(monkeypatch) -> None:
-    from webarchiver.worker.contracts import WorkerResult
+def test_worker_execution_service_executes_apply_schema_in_spawn_child() -> None:
     import webarchiver.worker.service as service_mod
 
-    executor = ExecutorFake()
-    executor.set_future(FutureFake(result_obj=WorkerResult(ok=True, payload={"y": 2})))
-    monkeypatch.setattr(service_mod, "ProcessPoolExecutor", lambda **kwargs: executor)
-
-    svc = service_mod.WorkerExecutionService()
+    svc = service_mod.WorkerExecutionService(process_target=_successful_worker)
     req = ApplySchemaRequest(script_id=2)
     res = svc.execute_apply_schema(req)
 
     assert res.ok
-    assert res.payload == {"y": 2}
+    assert res.payload == {"operation": "apply_schema", "script_id": 2}
     assert res.logs == [
         {
             "stage": "apply_schema",
             "event": "worker_submitted",
-            "worker": "process_pool",
+            "worker": "spawn_process",
             "timeout_seconds": svc.apply_schema_timeout,
         },
         {
             "stage": "apply_schema",
             "event": "worker_completed",
-            "worker": "process_pool",
+            "worker": "spawn_process",
             "ok": True,
         },
     ]
-    assert executor.submitted[0][0] is service_mod._execute_apply_schema
-    assert executor.submitted[0][1] == (req,)
+    assert svc._active == set()
 
 
-@pytest.mark.parametrize("method_name", ["execute_capture", "execute_apply_schema"])
-def test_worker_execution_service_timeout_cancels_and_returns_error(monkeypatch, method_name: str) -> None:
+def test_worker_interruption_terminates_child_and_releases_slot(monkeypatch) -> None:
+    from multiprocessing.connection import Connection
+
     import webarchiver.worker.service as service_mod
 
-    executor = ExecutorFake()
-    fut = FutureFake(raise_timeout=True)
-    executor.set_future(fut)
-    monkeypatch.setattr(service_mod, "ProcessPoolExecutor", lambda **kwargs: executor)
+    def interrupt_poll(_connection, _timeout):
+        raise KeyboardInterrupt("caller interrupted")
 
-    svc = service_mod.WorkerExecutionService()
-    if method_name == "execute_capture":
-        req = CaptureRequest(url="https://example.com", script_id=2)
-        res = svc.execute_capture(req)
-    else:
-        req = ApplySchemaRequest(script_id=2)
-        res = svc.execute_apply_schema(req)
+    monkeypatch.setattr(Connection, "poll", interrupt_poll)
+    svc = service_mod.WorkerExecutionService(process_target=_successful_worker)
 
-    assert not res.ok
-    assert res.error is not None
-    assert "timeout" in res.error.lower()
-    assert fut.cancel_called
-    assert res.logs[0]["event"] == "worker_submitted"
-    assert res.logs[-1]["event"] == "worker_timeout"
-    assert res.logs[-1]["cancel_requested"] is True
+    with pytest.raises(KeyboardInterrupt, match="caller interrupted"):
+        svc.execute_capture(CaptureRequest(url="https://example.com", script_id=2))
+
+    assert svc._active == set()
+    assert svc._slots.acquire(blocking=False) is True
+    svc._slots.release()
 
 
-def test_worker_execution_service_shutdown_delegates_to_executor(monkeypatch) -> None:
+def test_worker_execution_timeout_kills_and_reaps_running_child(tmp_path) -> None:
     import webarchiver.worker.service as service_mod
 
-    executor = ExecutorFake()
-    monkeypatch.setattr(service_mod, "ProcessPoolExecutor", lambda **kwargs: executor)
+    started_path = tmp_path / "started"
+    late_path = tmp_path / "late-write"
+    svc = service_mod.WorkerExecutionService(process_target=_blocking_worker)
+    svc.capture_timeout = 2.0
+    svc.terminate_grace_seconds = 0.05
+    request = CaptureRequest(
+        url="https://example.com",
+        script_id=2,
+        extra={
+            "started_path": str(started_path),
+            "late_path": str(late_path),
+            "late_delay_seconds": 2.25,
+        },
+    )
 
-    svc = service_mod.WorkerExecutionService()
-    svc.shutdown(wait=False, cancel_futures=False)
+    started_at = time.monotonic()
+    with pytest.raises(WorkerExecutionOutcomeUnknown) as exc_info:
+        svc.execute_capture(request)
+    elapsed = time.monotonic() - started_at
 
-    assert executor.shutdown_called_with == (False, False)
+    assert started_path.exists()
+    child_pid_text, child_started_text = started_path.read_text(encoding="utf-8").split(":")
+    child_pid = int(child_pid_text)
+    child_started_at = float(child_started_text)
+    assert elapsed < 3.5
+    assert exc_info.value.operation == "capture"
+    assert exc_info.value.logs[-1]["event"] == "worker_timeout"
+    assert exc_info.value.logs[-1]["terminated"] is True
+    assert svc._active == set()
+    with pytest.raises(ChildProcessError):
+        os.waitpid(child_pid, os.WNOHANG)
+    time.sleep(max(0.0, child_started_at + 2.35 - time.monotonic()))
+    assert not late_path.exists()
 
 
-def test_worker_execution_service_context_manager_calls_shutdown(monkeypatch) -> None:
+def test_worker_exit_after_commit_before_result_is_outcome_unknown(tmp_path) -> None:
     import webarchiver.worker.service as service_mod
 
-    executor = ExecutorFake()
-    monkeypatch.setattr(service_mod, "ProcessPoolExecutor", lambda **kwargs: executor)
+    commit_path = tmp_path / "durable-marker"
+    svc = service_mod.WorkerExecutionService(process_target=_commit_then_exit_worker)
 
-    with service_mod.WorkerExecutionService():
+    with pytest.raises(WorkerExecutionOutcomeUnknown) as exc_info:
+        svc.execute_capture(
+            CaptureRequest(
+                url="https://example.com",
+                script_id=2,
+                extra={"commit_path": str(commit_path)},
+            )
+        )
+
+    assert commit_path.read_text(encoding="utf-8") == "capture"
+    assert exc_info.value.logs[-1]["event"] == "worker_result_missing"
+    assert svc._active == set()
+
+
+def test_worker_execution_service_context_manager_closes_service() -> None:
+    import webarchiver.worker.service as service_mod
+
+    with service_mod.WorkerExecutionService(process_target=_successful_worker) as svc:
         pass
 
-    assert executor.shutdown_called_with is not None
+    assert svc._closed is True
 
 
 def test_trial_subprocess_env_includes_database_url_and_result_path() -> None:
@@ -992,8 +1500,6 @@ def test_worker_execution_service_executes_trial_capture_via_sanitized_subproces
 
     monkeypatch.setenv("WEBARCHIVER_DATABASE_URL", "postgresql+psycopg://main@localhost/db")
     _patch_trial_popen(monkeypatch, service_mod, popen_fake)
-    executor = ExecutorFake()
-    monkeypatch.setattr(service_mod, "ProcessPoolExecutor", lambda **kwargs: executor)
 
     svc = service_mod.WorkerExecutionService()
     request = _trial_capture_request()
@@ -1059,7 +1565,6 @@ def test_worker_execution_service_trial_capture_drops_untrusted_payload_fields(m
         },
     )
     _patch_trial_popen(monkeypatch, service_mod, popen_fake)
-    monkeypatch.setattr(service_mod, "ProcessPoolExecutor", lambda **kwargs: ExecutorFake())
 
     svc = service_mod.WorkerExecutionService()
     result = svc.execute_trial_capture(
@@ -1087,7 +1592,6 @@ def test_worker_execution_service_trial_capture_drops_untrusted_capture_kind(mon
         },
     )
     _patch_trial_popen(monkeypatch, service_mod, popen_fake)
-    monkeypatch.setattr(service_mod, "ProcessPoolExecutor", lambda **kwargs: ExecutorFake())
 
     svc = service_mod.WorkerExecutionService()
     result = svc.execute_trial_capture(
@@ -1113,7 +1617,6 @@ def test_worker_execution_service_trial_capture_drops_untrusted_capture_id(monke
         },
     )
     _patch_trial_popen(monkeypatch, service_mod, popen_fake)
-    monkeypatch.setattr(service_mod, "ProcessPoolExecutor", lambda **kwargs: ExecutorFake())
 
     svc = service_mod.WorkerExecutionService()
     result = svc.execute_trial_capture(
@@ -1136,7 +1639,6 @@ def test_worker_execution_service_trial_capture_returns_worker_result_for_unseri
 
     monkeypatch.setattr(service_mod.subprocess, "Popen", fake_process_runner)
     monkeypatch.setattr(service_mod.subprocess, "run", fake_process_runner)
-    monkeypatch.setattr(service_mod, "ProcessPoolExecutor", lambda **kwargs: ExecutorFake())
 
     trial_database_url = "postgresql+psycopg://trial:secret@localhost/db"
     svc = service_mod.WorkerExecutionService()
@@ -1158,7 +1660,6 @@ def test_worker_execution_service_trial_capture_returns_worker_result_for_commun
     calls: list[dict[str, object]] = []
     popen_fake = PopenFake(calls, communicate_exception=BrokenPipeError("closed"))
     _patch_trial_popen(monkeypatch, service_mod, popen_fake)
-    monkeypatch.setattr(service_mod, "ProcessPoolExecutor", lambda **kwargs: ExecutorFake())
 
     svc = service_mod.WorkerExecutionService()
     result = svc.execute_trial_capture(
@@ -1181,7 +1682,6 @@ def test_worker_execution_service_trial_capture_returns_worker_result_for_commun
     calls: list[dict[str, object]] = []
     popen_fake = PopenFake(calls, communicate_exception=OSError("send failed"))
     _patch_trial_popen(monkeypatch, service_mod, popen_fake)
-    monkeypatch.setattr(service_mod, "ProcessPoolExecutor", lambda **kwargs: ExecutorFake())
 
     svc = service_mod.WorkerExecutionService()
     result = svc.execute_trial_capture(
@@ -1213,7 +1713,6 @@ def test_worker_execution_service_trial_capture_returns_worker_result_for_popen_
 
     monkeypatch.setattr(service_mod.subprocess, "Popen", fake_popen)
     monkeypatch.setattr(service_mod.subprocess, "run", fail_run)
-    monkeypatch.setattr(service_mod, "ProcessPoolExecutor", lambda **kwargs: ExecutorFake())
 
     svc = service_mod.WorkerExecutionService()
     result = svc.execute_trial_capture(
@@ -1234,7 +1733,6 @@ def test_worker_execution_service_trial_capture_timeout_returns_error(monkeypatc
     calls: list[dict[str, object]] = []
     popen_fake = PopenFake(calls, raise_timeout=True)
     _patch_trial_popen(monkeypatch, service_mod, popen_fake)
-    monkeypatch.setattr(service_mod, "ProcessPoolExecutor", lambda **kwargs: ExecutorFake())
 
     svc = service_mod.WorkerExecutionService()
     result = svc.execute_trial_capture(_trial_capture_request())
@@ -1264,7 +1762,6 @@ def test_worker_execution_service_trial_capture_timeout_kills_process_group_when
         popen_fake.killed = True
 
     monkeypatch.setattr(service_mod.os, "killpg", fake_killpg)
-    monkeypatch.setattr(service_mod, "ProcessPoolExecutor", lambda **kwargs: ExecutorFake())
 
     svc = service_mod.WorkerExecutionService()
     result = svc.execute_trial_capture(_trial_capture_request())
@@ -1281,7 +1778,6 @@ def test_worker_execution_service_trial_capture_nonzero_exit_returns_generic_err
     calls: list[dict[str, object]] = []
     popen_fake = PopenFake(calls, returncode=2, stderr_text="boom\n")
     _patch_trial_popen(monkeypatch, service_mod, popen_fake)
-    monkeypatch.setattr(service_mod, "ProcessPoolExecutor", lambda **kwargs: ExecutorFake())
 
     svc = service_mod.WorkerExecutionService()
     result = svc.execute_trial_capture(_trial_capture_request())
@@ -1297,7 +1793,6 @@ def test_worker_execution_service_trial_capture_drops_trial_database_url_from_st
     calls: list[dict[str, object]] = []
     popen_fake = PopenFake(calls, returncode=2, stderr_text=f"connection failed for {trial_database_url}\n")
     _patch_trial_popen(monkeypatch, service_mod, popen_fake)
-    monkeypatch.setattr(service_mod, "ProcessPoolExecutor", lambda **kwargs: ExecutorFake())
 
     svc = service_mod.WorkerExecutionService()
     result = svc.execute_trial_capture(
@@ -1320,7 +1815,6 @@ def test_worker_execution_service_trial_capture_nonzero_stderr_is_bounded_and_re
         stderr_text=f"connection failed for {trial_database_url}\n" + "x" * (service_mod.TRIAL_WORKER_OUTPUT_LIMIT_CHARS + 10),
     )
     _patch_trial_popen(monkeypatch, service_mod, popen_fake)
-    monkeypatch.setattr(service_mod, "ProcessPoolExecutor", lambda **kwargs: ExecutorFake())
 
     svc = service_mod.WorkerExecutionService()
     result = svc.execute_trial_capture(
@@ -1346,7 +1840,6 @@ def test_worker_execution_service_trial_capture_redacts_stderr_before_truncating
         stderr_text=prefix + trial_database_url + "\nmore stderr after the secret",
     )
     _patch_trial_popen(monkeypatch, service_mod, popen_fake)
-    monkeypatch.setattr(service_mod, "ProcessPoolExecutor", lambda **kwargs: ExecutorFake())
 
     svc = service_mod.WorkerExecutionService()
     result = svc.execute_trial_capture(
@@ -1428,7 +1921,6 @@ def test_worker_execution_service_trial_capture_drops_trial_database_url_from_wo
     calls: list[dict[str, object]] = []
     popen_fake = PopenFake(calls, result_payload={"ok": False, "payload": None, "error": worker_error})
     _patch_trial_popen(monkeypatch, service_mod, popen_fake)
-    monkeypatch.setattr(service_mod, "ProcessPoolExecutor", lambda **kwargs: ExecutorFake())
 
     svc = service_mod.WorkerExecutionService()
     result = svc.execute_trial_capture(
@@ -1452,7 +1944,6 @@ def test_worker_execution_service_trial_capture_drops_script_controlled_worker_e
         result_payload={"ok": False, "payload": None, "error": f"script failure {encoded_secret}"},
     )
     _patch_trial_popen(monkeypatch, service_mod, popen_fake)
-    monkeypatch.setattr(service_mod, "ProcessPoolExecutor", lambda **kwargs: ExecutorFake())
 
     svc = service_mod.WorkerExecutionService()
     result = svc.execute_trial_capture(
@@ -1473,7 +1964,6 @@ def test_worker_execution_service_trial_capture_drops_script_controlled_stderr(m
     calls: list[dict[str, object]] = []
     popen_fake = PopenFake(calls, returncode=2, stderr_text=f"script stderr {encoded_secret}\n")
     _patch_trial_popen(monkeypatch, service_mod, popen_fake)
-    monkeypatch.setattr(service_mod, "ProcessPoolExecutor", lambda **kwargs: ExecutorFake())
 
     svc = service_mod.WorkerExecutionService()
     result = svc.execute_trial_capture(
@@ -1508,7 +1998,6 @@ def test_worker_execution_service_trial_capture_drops_trial_database_url_from_wo
         },
     )
     _patch_trial_popen(monkeypatch, service_mod, popen_fake)
-    monkeypatch.setattr(service_mod, "ProcessPoolExecutor", lambda **kwargs: ExecutorFake())
 
     svc = service_mod.WorkerExecutionService()
     result = svc.execute_trial_capture(
@@ -1528,7 +2017,6 @@ def test_worker_execution_service_trial_capture_drops_partial_trial_database_url
     calls: list[dict[str, object]] = []
     popen_fake = PopenFake(calls, result_payload={"ok": False, "payload": None, "error": worker_error})
     _patch_trial_popen(monkeypatch, service_mod, popen_fake)
-    monkeypatch.setattr(service_mod, "ProcessPoolExecutor", lambda **kwargs: ExecutorFake())
 
     svc = service_mod.WorkerExecutionService()
     result = svc.execute_trial_capture(
@@ -1561,7 +2049,6 @@ def test_worker_execution_service_trial_capture_drops_scheme_stripped_database_u
         },
     )
     _patch_trial_popen(monkeypatch, service_mod, popen_fake)
-    monkeypatch.setattr(service_mod, "ProcessPoolExecutor", lambda **kwargs: ExecutorFake())
 
     svc = service_mod.WorkerExecutionService()
     result = svc.execute_trial_capture(
@@ -1582,7 +2069,6 @@ def test_worker_execution_service_trial_capture_drops_scheme_stripped_database_u
     calls: list[dict[str, object]] = []
     popen_fake = PopenFake(calls, returncode=2, stderr_text="dsn trial:secret@localhost/db failed\n")
     _patch_trial_popen(monkeypatch, service_mod, popen_fake)
-    monkeypatch.setattr(service_mod, "ProcessPoolExecutor", lambda **kwargs: ExecutorFake())
 
     svc = service_mod.WorkerExecutionService()
     result = svc.execute_trial_capture(
@@ -1617,7 +2103,6 @@ def test_worker_execution_service_trial_capture_drops_decoded_database_url_fragm
         },
     )
     _patch_trial_popen(monkeypatch, service_mod, popen_fake)
-    monkeypatch.setattr(service_mod, "ProcessPoolExecutor", lambda **kwargs: ExecutorFake())
 
     svc = service_mod.WorkerExecutionService()
     result = svc.execute_trial_capture(
@@ -1640,7 +2125,6 @@ def test_worker_execution_service_trial_capture_drops_decoded_database_url_fragm
     calls: list[dict[str, object]] = []
     popen_fake = PopenFake(calls, returncode=2, stderr_text="dsn SUPERSECRET@TAIL@localhost/db failed\n")
     _patch_trial_popen(monkeypatch, service_mod, popen_fake)
-    monkeypatch.setattr(service_mod, "ProcessPoolExecutor", lambda **kwargs: ExecutorFake())
 
     svc = service_mod.WorkerExecutionService()
     result = svc.execute_trial_capture(
@@ -1659,7 +2143,6 @@ def test_worker_execution_service_trial_capture_ignores_noisy_stdout_and_reads_r
     calls: list[dict[str, object]] = []
     popen_fake = PopenFake(calls, result_payload={"ok": True, "payload": {"capture_id": 7}, "error": None})
     _patch_trial_popen(monkeypatch, service_mod, popen_fake)
-    monkeypatch.setattr(service_mod, "ProcessPoolExecutor", lambda **kwargs: ExecutorFake())
 
     svc = service_mod.WorkerExecutionService()
     result = svc.execute_trial_capture(_trial_capture_request())
@@ -1685,7 +2168,6 @@ def test_worker_execution_service_trial_capture_reads_full_prefixed_result_line(
     calls: list[dict[str, object]] = []
     popen_fake = PopenFake(calls, result_payload=result_payload)
     _patch_trial_popen(monkeypatch, service_mod, popen_fake)
-    monkeypatch.setattr(service_mod, "ProcessPoolExecutor", lambda **kwargs: ExecutorFake())
 
     svc = service_mod.WorkerExecutionService()
     result = svc.execute_trial_capture(_trial_capture_request())
@@ -1762,7 +2244,6 @@ def test_worker_execution_service_trial_capture_timeout_returns_error_when_kill_
     popen_fake = RacingKillPopenFake(calls, raise_timeout=True)
     _patch_trial_popen(monkeypatch, service_mod, popen_fake)
     monkeypatch.setattr(service_mod.os, "killpg", lambda pid, sig: (_ for _ in ()).throw(ProcessLookupError("group gone")))
-    monkeypatch.setattr(service_mod, "ProcessPoolExecutor", lambda **kwargs: ExecutorFake())
 
     svc = service_mod.WorkerExecutionService()
     result = svc.execute_trial_capture(_trial_capture_request())
@@ -1780,6 +2261,8 @@ def test_settings_worker_limits_are_positive() -> None:
         Settings(worker_capture_timeout_seconds=0.0)
     with pytest.raises(ValidationError):
         Settings(worker_apply_schema_timeout_seconds=-1.0)
+    with pytest.raises(ValidationError):
+        Settings(worker_terminate_grace_seconds=-1.0)
     with pytest.raises(ValidationError):
         Settings(worker_memory_limit_mb=0)
 

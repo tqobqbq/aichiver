@@ -9,7 +9,10 @@ from sqlalchemy.orm import sessionmaker
 from webarchiver.db.enums import ScriptStatus
 from webarchiver.db.models import ApexDomain, CrawlerScript, SiteAiPackage, SiteAiRecordView
 from webarchiver.db.session import Base
-from webarchiver.site_ai.gitops import snapshot_candidate_package
+from webarchiver.site_ai.gitops import (
+    prepare_approval_package_commit,
+    publish_prepared_package_commit,
+)
 from webarchiver.site_ai.production_review import production_review_summary, run_due_production_review
 from webarchiver.site_ai.records import PRODUCTION_STAGE
 from webarchiver.site_ai.template_tree.codec import to_codec_html
@@ -27,7 +30,14 @@ def test_llm_production_review_opens_human_finalize_gate_without_mutating_files(
         apex = ApexDomain(apex_hostname="example.com", status="active", route_script_id=0)
         db.add_all([script, apex])
         db.flush()
-        approved = snapshot_candidate_package(package_path=str(package_dir), apex_hostname="example.com", package_id=7)
+        apex.route_script_id = script.id
+        approved = prepare_approval_package_commit(
+            package_path=str(package_dir),
+            apex_hostname="example.com",
+            package_id=7,
+        )
+        assert approved is not None
+        publish_prepared_package_commit(approved)
         package = SiteAiPackage(
             id=7,
             apex_domain_id=apex.id,
@@ -36,7 +46,7 @@ def test_llm_production_review_opens_human_finalize_gate_without_mutating_files(
             package_path=str(package_dir),
             package_version="test-v1",
             status="approved",
-            approved_git_commit=str(approved["commit"]),
+            approved_git_commit=approved.commit,
             production_success_count=100,
             review_checkpoint_json={"action": "llm_review_due", "milestone": 100, "raw_html_included": False},
             change_plan_json={"decision": "generate", "reason": "test"},
@@ -84,7 +94,7 @@ def test_llm_production_review_opens_human_finalize_gate_without_mutating_files(
         assert (repo / "site_packages" / "global_notes.md").read_text(encoding="utf-8") == "# Global notes\n"
         history = (package_dir / "reviews" / "review_history.jsonl").read_text(encoding="utf-8")
         assert "production_review_note_update" not in history
-        assert package.approved_git_commit == approved["commit"]
+        assert package.approved_git_commit == approved.commit
     finally:
         db.close()
 

@@ -1,17 +1,23 @@
 from __future__ import annotations
 
+import logging
+import re
 from dataclasses import dataclass, field
 from typing import Any, Callable
 
 from sqlalchemy.orm import Session
 
+from webarchiver.application.failure_payloads import exception_error_kind
 from webarchiver.site_ai.generation_guide import (
     canonical_generation_guide_topic,
     read_generation_guide,
 )
 from webarchiver.site_ai.induction_groups import induction_capture_groups
+from webarchiver.site_ai.model_visibility import (
+    audit_model_visible_value,
+    model_boundary_forbidden_values,
+)
 from webarchiver.site_ai.tool_catalog import (
-    AUTHOR_DIRECT_TOOL_NAMES,
     BUILD_DIRECT_TOOL_NAMES,
     BUILD_EVIDENCE_BOOTSTRAP_TOOL_NAME,
     site_ai_tool_definitions,
@@ -48,29 +54,7 @@ from webarchiver.site_ai.tool_queries_sql import (
 )
 
 
-SELECT_PHASE_TOOL_NAMES = frozenset({
-    "read_generation_guide",
-    "query_apex_urls",
-    "count_apex_evidence",
-    "query_captures",
-    "query_artifacts",
-    "query_system_table",
-    "query_script_table",
-    "fetch_artifact_content",
-    "fetch_capture_summary",
-    "read_notes",
-    "list_knowledge",
-    "read_knowledge",
-    "update_notes",
-    "list_fetch_routes",
-    "fetch_live_url",
-})
-SELECT_PHASE_GUIDE_TOPICS = frozenset({"evidence"})
-AUTHOR_PHASE_GUIDE_TOPICS = frozenset()
-REPAIR_PHASE_TOOL_NAMES = frozenset()
-REPAIR_PHASE_GUIDE_TOPICS = frozenset()
 _SITE_AI_TOOL_NAMES = frozenset(str(item["name"]) for item in site_ai_tool_definitions())
-AUTHOR_PHASE_TOOL_NAMES = frozenset(AUTHOR_DIRECT_TOOL_NAMES)
 _BUILD_DENIED_TOOL_NAMES = frozenset({"query_table"})
 BUILD_PHASE_TOOL_NAMES = (
     frozenset(BUILD_DIRECT_TOOL_NAMES)
@@ -80,7 +64,134 @@ BUILD_PHASE_TOOL_NAMES = (
 BUILD_PHASE_GUIDE_TOPICS = frozenset(
     {"index", "evidence", "knowledge", "codec", "package", "plans", "finish"}
 )
-SITE_AI_TOOL_PHASES = frozenset({"build", "select", "write", "author", "repair"})
+SITE_AI_TOOL_PHASES = frozenset({"build"})
+
+
+_LOGGER = logging.getLogger(__name__)
+_MODEL_ERROR_MESSAGE_MAX_CHARS = 300
+_MODEL_ERROR_CONTEXT_KEYS = frozenset(
+    {
+        "compile_error",
+        "decode_error",
+        "error",
+        "errors",
+        "extraction_errors",
+        "failure",
+        "failures",
+        "governance_error",
+        "issue",
+        "issues",
+        "last_error",
+        "record_schema_error",
+        "repair_error",
+        "runtime_contract_issues",
+    }
+)
+_MODEL_ERROR_STATUSES = frozenset(
+    {"error", "failed", "failure", "invalid", "invalid_codec", "validation_failed"}
+)
+_ENV_CONNECTION_RE = re.compile(
+    r"""(?ix)
+    \b
+    (?P<name>
+        (?:[A-Z][A-Z0-9_]*_)?
+        (?:
+            ALL_PROXY|CONNECTION_STRING|DATABASE_DSN|DATABASE_URL|DB_DSN|DB_URI|
+            DB_URL|HTTP_PROXY|HTTPS_PROXY|MONGODB_URI|NO_PROXY|REDIS_URL|
+            SQLALCHEMY_DATABASE_URI
+        )
+    )
+    \s*=\s*
+    (?:"[^"\r\n]*"|'[^'\r\n]*'|[^\s]+)
+    """
+)
+_DATABASE_DSN_RE = re.compile(
+    r"""(?ix)
+    \b(?:
+        cockroachdb|mariadb|mongodb(?:\+srv)?|mssql|mysql|oracle|
+        postgres(?:ql)?|redis|rediss|sqlite
+    )
+    (?:\+[a-z0-9_.-]+)?://[^\s'"<>]+
+    """
+)
+_URL_USERINFO_RE = re.compile(
+    r"(?i)\b(?P<scheme>[a-z][a-z0-9+.-]*://)[^/\s]+@"
+)
+_URL_QUERY_SECRET_RE = re.compile(
+    r"(?i)(?P<label>[?&](?:access_token|api_key|key|password|passwd|secret|signature|token)=)[^&#\s]+"
+)
+_NAMED_SECRET_RE = re.compile(
+    r"""(?ix)
+    \b(?P<label>authorization|api[_-]?key|password|passwd|secret|token)
+    \s*(?:=|:)\s*
+    (?:"[^"\r\n]*"|'[^'\r\n]*'|[^\s,;]+)
+    """
+)
+_CONNECTION_VALUE_RE = re.compile(
+    r"""(?ix)
+    \b(?P<label>
+        data\s+source|database|dbname|host|hostname|initial\s+catalog|password|
+        passwd|port|pwd|server|uid|user(?:\s+id|name)?
+    )
+    \s*=\s*
+    (?:"[^"\r\n]*"|'[^'\r\n]*'|[^\s,;]+)
+    """
+)
+_PROXY_URL_RE = re.compile(
+    r"""(?ix)
+    (?P<label>\bproxy\b(?:\s+(?:endpoint|host|server|url))?\s*(?:=|:|at|is|via)?\s*)
+    (?:https?|socks4a?|socks5h?)://[^\s'"<>]+
+    """
+)
+_PROXY_SCHEME_AUTHORITY_RE = re.compile(
+    r"(?i)(?P<scheme>(?:https?|socks4a?|socks5h?)://)[^/\s'\"<>]+"
+)
+_PROXY_MESSAGE_RE = re.compile(r"(?i)\bproxy\b")
+_PROXY_ENDPOINT_RE = re.compile(
+    r"""(?ix)
+    (?P<label>\bproxy\b(?:\s+(?:endpoint|host|server))?\s*(?:=|:|at|is|via)?\s*)
+    (?:
+        (?:
+            \[[0-9a-f:.]+\]|localhost|(?:\d{1,3}\.){3}\d{1,3}|
+            [a-z0-9-]+(?:\.[a-z0-9-]+)+
+        )(?::\d{1,5})?
+        |
+        [a-z0-9-]+:\d{1,5}
+    )
+    """
+)
+_SERVER_AT_RE = re.compile(
+    r"""(?ix)
+    (?P<label>\b(?:host|proxy|server)\s+(?:at|is)\s*)
+    (?:"[^"]+"|'[^']+'|\[[0-9a-f:.]+\]|[a-z0-9.-]+)
+    """
+)
+_NETWORK_ENDPOINT_RE = re.compile(
+    r"""(?ix)
+    (?<![\w.])
+    (?:
+        \[[0-9a-f:.]+\]|localhost|(?:\d{1,3}\.){3}\d{1,3}|
+        [a-z0-9-]+(?:\.[a-z0-9-]+)+
+    ):\d{1,5}\b
+    """
+)
+_IP_ADDRESS_RE = re.compile(r"(?<![\w.])(?:\d{1,3}\.){3}\d{1,3}(?![\w.])")
+_LABELED_PORT_RE = re.compile(
+    r"(?i)\b(?P<label>port\s*(?:=|:|is)?\s*)\d{1,5}\b"
+)
+_FILE_URL_RE = re.compile(r"""(?i)\bfile:(?://)?/[^\s'"<>]+""")
+_QUOTED_ABSOLUTE_PATH_RE = re.compile(
+    r"(?P<quote>['\"])(?:/(?!/)[^'\"\r\n]+|[a-zA-Z]:\\[^'\"\r\n]+|\\\\[^'\"\r\n]+)(?P=quote)"
+)
+_WINDOWS_ABSOLUTE_PATH_RE = re.compile(
+    r"(?i)(?<![\w])(?:[a-z]:\\|\\\\)[^\s'\"<>|]+"
+)
+_UNIX_ABSOLUTE_PATH_RE = re.compile(
+    r"(?<![:/a-zA-Z0-9_.-])/(?!/)(?:[a-zA-Z0-9._~+@%=-]+/)*[a-zA-Z0-9._~+@%=-]+"
+)
+_SECRET_TOKEN_RE = re.compile(
+    r"\b(?:sk-[A-Za-z0-9_-]{20,}|xox[baprs]-[A-Za-z0-9-]{10,}|AKIA[0-9A-Z]{16}|AIza[0-9A-Za-z_-]{35})\b"
+)
 
 
 @dataclass(slots=True)
@@ -98,6 +209,9 @@ class SiteAiToolContext:
     # an efficiency guard, not a total exploration budget: callers may request
     # any non-overlapping range when a compact summary is insufficient.
     artifact_read_ranges: dict[int, list[tuple[int, int]]] = field(default_factory=dict)
+    # Host-captured virtual candidate path -> SHA-256 at session start. Knowledge
+    # tools expose only topics whose current digest differs from this baseline.
+    candidate_knowledge_baseline: dict[str, str] | None = None
     phase: str | None = None
 
 
@@ -253,37 +367,17 @@ def _normalize_phase(phase: object) -> str:
 def require_site_ai_tool_phase(phase: object) -> str:
     normalized = _normalize_phase(phase)
     if normalized not in SITE_AI_TOOL_PHASES:
-        raise ValueError(
-            "site-AI MCP phase must be 'build', 'select', 'write', 'author', or 'repair'"
-        )
+        raise ValueError("site-AI MCP phase must be 'build'")
     return normalized
 
 
 def tool_available_in_phase(name: str, phase: object) -> bool:
-    normalized = _normalize_phase(phase)
-    if normalized == "build":
-        return name in BUILD_PHASE_TOOL_NAMES
-    if normalized == "write":
-        return True
-    if normalized == "author":
-        return name in AUTHOR_PHASE_TOOL_NAMES
-    if normalized == "select":
-        return name in SELECT_PHASE_TOOL_NAMES
-    return normalized == "repair" and name in REPAIR_PHASE_TOOL_NAMES
+    return _normalize_phase(phase) == "build" and name in BUILD_PHASE_TOOL_NAMES
 
 
 def guide_topic_available_in_phase(topic: str, phase: object) -> bool:
-    normalized = _normalize_phase(phase)
     topic = canonical_generation_guide_topic(topic)
-    if normalized == "build":
-        return topic in BUILD_PHASE_GUIDE_TOPICS
-    if normalized == "write":
-        return True
-    if normalized == "author":
-        return topic in AUTHOR_PHASE_GUIDE_TOPICS
-    if normalized == "select":
-        return topic in SELECT_PHASE_GUIDE_TOPICS
-    return normalized == "repair" and topic in REPAIR_PHASE_GUIDE_TOPICS
+    return _normalize_phase(phase) == "build" and topic in BUILD_PHASE_GUIDE_TOPICS
 
 
 def generation_guide_phase_error(topic: str, phase: object) -> dict[str, object] | None:
@@ -313,10 +407,237 @@ def phase_blocked_error(phase: object, tool: str, *, topic: str | None = None) -
     return payload
 
 
+def _scrub_model_error_message(
+    value: object,
+    *,
+    max_chars: int = _MODEL_ERROR_MESSAGE_MAX_CHARS,
+) -> str:
+    """Return one bounded diagnostic without host paths or connection material.
+
+    This is strictly the model-facing boundary.  The original exception stays
+    intact for ``logger.exception`` and host diagnostics.  Redaction precedes
+    truncation so a credential or DSN crossing the output boundary cannot leak
+    as a partial value.
+    """
+
+    message = str(value or "")
+    message = _ENV_CONNECTION_RE.sub(
+        lambda match: f"{match.group('name')}=[environment-value-redacted]",
+        message,
+    )
+    message = _DATABASE_DSN_RE.sub("[database-connection-redacted]", message)
+    if _PROXY_MESSAGE_RE.search(message):
+        message = _PROXY_SCHEME_AUTHORITY_RE.sub(
+            lambda match: f"{match.group('scheme')}[proxy-endpoint-redacted]",
+            message,
+        )
+    message = _PROXY_URL_RE.sub(
+        lambda match: f"{match.group('label')}[proxy-endpoint-redacted]",
+        message,
+    )
+    message = _PROXY_ENDPOINT_RE.sub(
+        lambda match: f"{match.group('label')}[proxy-endpoint-redacted]",
+        message,
+    )
+    message = _URL_USERINFO_RE.sub(
+        lambda match: f"{match.group('scheme')}[userinfo-redacted]@",
+        message,
+    )
+    message = _URL_QUERY_SECRET_RE.sub(
+        lambda match: f"{match.group('label')}[redacted]",
+        message,
+    )
+    message = _NAMED_SECRET_RE.sub(
+        lambda match: f"{match.group('label')}=[redacted]",
+        message,
+    )
+    message = _CONNECTION_VALUE_RE.sub(
+        lambda match: f"{match.group('label')}=[connection-value-redacted]",
+        message,
+    )
+    message = _SERVER_AT_RE.sub(
+        lambda match: f"{match.group('label')}[network-endpoint-redacted]",
+        message,
+    )
+    message = _NETWORK_ENDPOINT_RE.sub("[network-endpoint-redacted]", message)
+    message = _IP_ADDRESS_RE.sub("[ip-address-redacted]", message)
+    message = _LABELED_PORT_RE.sub(
+        lambda match: f"{match.group('label')}[redacted]",
+        message,
+    )
+    message = _FILE_URL_RE.sub("[absolute-path-redacted]", message)
+    message = _QUOTED_ABSOLUTE_PATH_RE.sub(
+        lambda match: f"{match.group('quote')}[absolute-path-redacted]{match.group('quote')}",
+        message,
+    )
+    message = _WINDOWS_ABSOLUTE_PATH_RE.sub("[absolute-path-redacted]", message)
+    message = _UNIX_ABSOLUTE_PATH_RE.sub("[absolute-path-redacted]", message)
+    message = _SECRET_TOKEN_RE.sub("[secret-redacted]", message)
+    message = " ".join(message.split())
+    if not message:
+        message = "tool execution failed; inspect the error category and arguments"
+    return message[: max(1, int(max_chars))]
+
+
+def _scrub_model_error_payload(
+    payload: dict[str, object],
+) -> dict[str, object]:
+    """Copy a tool result while scrubbing strings only in error contexts."""
+
+    def scrub(value: object, *, in_error_context: bool) -> object:
+        if isinstance(value, dict):
+            status = str(value.get("status") or "").strip().casefold()
+            node_is_error = (
+                in_error_context
+                or status in _MODEL_ERROR_STATUSES
+                or status.startswith("invalid_")
+                or status.endswith("_failed")
+                or (
+                    "error" in value
+                    and value.get("error") not in (None, "", False)
+                )
+            )
+            return {
+                key: scrub(
+                    item,
+                    in_error_context=(
+                        node_is_error
+                        or str(key).strip().casefold() in _MODEL_ERROR_CONTEXT_KEYS
+                    ),
+                )
+                for key, item in value.items()
+            }
+        if isinstance(value, list):
+            return [scrub(item, in_error_context=in_error_context) for item in value]
+        if isinstance(value, tuple):
+            return tuple(
+                scrub(item, in_error_context=in_error_context) for item in value
+            )
+        if isinstance(value, str) and in_error_context:
+            return _scrub_model_error_message(value)
+        return value
+
+    scrubbed = scrub(payload, in_error_context=False)
+    assert isinstance(scrubbed, dict)
+    return scrubbed
+
+
+def _model_safe_exception_payload(exc: Exception) -> dict[str, object]:
+    return {
+        "status": "error",
+        # Preserve the established deterministic error discriminator while
+        # adding a stable, low-cardinality category for recovery decisions.
+        "error": type(exc).__name__,
+        "category": exception_error_kind(exc),
+        "message": _scrub_model_error_message(exc),
+    }
+
+
+def _invoke_site_ai_tool(
+    context: SiteAiToolContext,
+    name: str,
+    arguments: dict[str, object],
+) -> dict[str, object]:
+    if name == "read_generation_guide":
+        return read_generation_guide(str(arguments.get("topic") or "index"))
+    if name == "query_apex_urls":
+        return _query_apex_urls(context, arguments)
+    if name == "count_apex_evidence":
+        return _count_apex_evidence(context)
+    if name == "query_captures":
+        return _query_captures(context, arguments)
+    if name == "query_artifacts":
+        return _query_artifacts(context, arguments)
+    if name == "query_system_table":
+        return _query_system_table(context, arguments)
+    if name == "query_table":
+        return _query_table(context, arguments)
+    if name == "query_script_table":
+        return _query_script_table(context, arguments)
+    if name == "fetch_artifact_content":
+        return _fetch_artifact_content(context, arguments)
+    if name == "fetch_capture_summary":
+        return _fetch_capture_summary(context, arguments)
+    if name == "read_notes":
+        return _read_notes(context)
+    if name == "list_knowledge":
+        return _list_knowledge(context, arguments)
+    if name == "read_knowledge":
+        return _read_knowledge(context, arguments)
+    if name == "update_notes":
+        return _update_notes(context, arguments)
+    if name == "list_reference_files":
+        return _list_reference_files(context, arguments)
+    if name == "read_reference_file":
+        return _read_reference_file(context, arguments)
+    if name == "list_fetch_routes":
+        return list_fetch_routes(context, arguments)
+    if name == "fetch_live_url":
+        return fetch_live_url(context, arguments)
+    if name == "induce_page_codec":
+        return _induce_page_codec(context, arguments)
+    if name == "assert_codec":
+        return _assert_codec(context, arguments)
+    if name == "canonicalize_codec":
+        return _canonicalize_codec(context, arguments)
+    if name == "edit_codec_contract":
+        return _edit_codec_contract(context, arguments)
+    if name == "validate_codec":
+        return _validate_codec(context, arguments)
+    if name == "render_codec_preview":
+        return _render_codec_preview(arguments)
+    if name == "merge_page_codecs":
+        return _merge_page_codecs(arguments)
+    if name == "profile_codec_holes":
+        return _profile_codec_holes(context, arguments)
+    if name == "scan_codec_relations":
+        return _scan_codec_relations(context, arguments)
+    if name == "validate_draft":
+        return _validate_draft(context, arguments)
+    if name == "execute_live_check":
+        return _execute_live_check(context, arguments)
+    return {"status": "error", "error": "unknown_tool", "tool": name}
+
+
+def _tool_model_visibility_forbidden_values(
+    context: SiteAiToolContext,
+) -> dict[str, tuple[str, ...]]:
+    boundary_values: dict[str, object] = {
+        "WEBARCHIVER_SITE_AI_MCP_PACKAGE_PATH": getattr(
+            context, "package_path", None
+        ),
+        "WEBARCHIVER_SITE_AI_MCP_REFERENCE_ROOT": getattr(
+            context, "reference_root", None
+        ),
+    }
+    try:
+        bind = context.db.get_bind()
+        url = getattr(bind, "url", None)
+        render = getattr(url, "render_as_string", None)
+        boundary_values["WEBARCHIVER_DATABASE_URL"] = (
+            render(hide_password=False) if callable(render) else str(url or "")
+        )
+    except Exception:
+        # Generic DSN/credential patterns remain active even when a test double
+        # or disconnected session cannot expose its bind URL.
+        pass
+    return model_boundary_forbidden_values(boundary_values)
+
+
 def build_site_ai_tool_executor(context: SiteAiToolContext | None) -> ToolExecutor | None:
     if context is None:
         return None
+    if (
+        getattr(context, "candidate_knowledge_baseline", None) is None
+        and hasattr(context, "apex_domain_id")
+    ):
+        from webarchiver.site_ai.review_assets import candidate_knowledge_snapshot
+
+        context.candidate_knowledge_baseline = candidate_knowledge_snapshot(
+            apex_domain_id=int(context.apex_domain_id)
+        )
     phase = getattr(context, "phase", None)
+    model_visibility_forbidden = _tool_model_visibility_forbidden_values(context)
 
     def execute(name: str, arguments: dict[str, object]) -> dict[str, object]:
         if name not in _SITE_AI_TOOL_NAMES:
@@ -331,67 +652,33 @@ def build_site_ai_tool_executor(context: SiteAiToolContext | None) -> ToolExecut
             if guide_error is not None:
                 return guide_error
         try:
-            if name == "read_generation_guide":
-                return read_generation_guide(
-                    str(arguments.get("topic") or "index")
+            payload = _scrub_model_error_payload(
+                _invoke_site_ai_tool(context, name, arguments)
+            )
+            leakage_audit = audit_model_visible_value(
+                payload,
+                forbidden_values=model_visibility_forbidden,
+                allowed_literals=(context.apex_hostname,),
+            )
+            if leakage_audit["passed"] is not True:
+                _LOGGER.error(
+                    "site-AI MCP model-visible leakage blocked: tool=%s categories=%s",
+                    name,
+                    sorted(leakage_audit["category_counts"]),
                 )
-            if name == "query_apex_urls":
-                return _query_apex_urls(context, arguments)
-            if name == "count_apex_evidence":
-                return _count_apex_evidence(context)
-            if name == "query_captures":
-                return _query_captures(context, arguments)
-            if name == "query_artifacts":
-                return _query_artifacts(context, arguments)
-            if name == "query_system_table":
-                return _query_system_table(context, arguments)
-            if name == "query_table":
-                return _query_table(context, arguments)
-            if name == "query_script_table":
-                return _query_script_table(context, arguments)
-            if name == "fetch_artifact_content":
-                return _fetch_artifact_content(context, arguments)
-            if name == "fetch_capture_summary":
-                return _fetch_capture_summary(context, arguments)
-            if name == "read_notes":
-                return _read_notes(context)
-            if name == "list_knowledge":
-                return _list_knowledge(context, arguments)
-            if name == "read_knowledge":
-                return _read_knowledge(context, arguments)
-            if name == "update_notes":
-                return _update_notes(context, arguments)
-            if name == "list_reference_files":
-                return _list_reference_files(context, arguments)
-            if name == "read_reference_file":
-                return _read_reference_file(context, arguments)
-            if name == "list_fetch_routes":
-                return list_fetch_routes(context, arguments)
-            if name == "fetch_live_url":
-                return fetch_live_url(context, arguments)
-            if name == "induce_page_codec":
-                return _induce_page_codec(context, arguments)
-            if name == "assert_codec":
-                return _assert_codec(context, arguments)
-            if name == "canonicalize_codec":
-                return _canonicalize_codec(context, arguments)
-            if name == "edit_codec_contract":
-                return _edit_codec_contract(context, arguments)
-            if name == "validate_codec":
-                return _validate_codec(context, arguments)
-            if name == "render_codec_preview":
-                return _render_codec_preview(arguments)
-            if name == "merge_page_codecs":
-                return _merge_page_codecs(arguments)
-            if name == "profile_codec_holes":
-                return _profile_codec_holes(context, arguments)
-            if name == "scan_codec_relations":
-                return _scan_codec_relations(context, arguments)
-            if name == "validate_draft":
-                return _validate_draft(context, arguments)
-            return {"status": "error", "error": "unknown_tool", "tool": name}
+                return {
+                    "status": "error",
+                    "error": "model_visible_leakage_blocked",
+                    "leakage_audit": leakage_audit,
+                }
+            return payload
         except Exception as exc:
-            return {"status": "error", "error": type(exc).__name__, "message": str(exc)[:300]}
+            _LOGGER.exception(
+                "site-AI MCP tool execution failed: tool=%s phase=%s",
+                name,
+                _normalize_phase(phase),
+            )
+            return _model_safe_exception_payload(exc)
 
     return execute
 
@@ -463,6 +750,7 @@ _DRAFT_VALIDATION_REPORT_KEYS = (
     "router_repair_targets",
     "live_check_contracts",
     "live_check_contract_issues",
+    "generated_code_capability_policy",
     "artifact_sha256",
 )
 
@@ -527,6 +815,64 @@ def _validate_draft(
     except DraftValidationError as exc:
         return _bounded_draft_validation_report(exc.report, status="failed")
     return _bounded_draft_validation_report(report, status="ok")
+
+
+def _execute_live_check(
+    context: SiteAiToolContext,
+    arguments: dict[str, object],
+) -> dict[str, object]:
+    """Execute one declared live check from the current draft, live, and audit
+    the produced records against the full codec contract.  This is the
+    self-check form of the finish-time draft live gate: fix issues here before
+    emitting finish so the final gate passes first try."""
+
+    from pydantic import ValidationError
+
+    from webarchiver.site_ai.contracts import LiveCheck
+    from webarchiver.site_ai.draft_live_gate import run_draft_live_gate
+    from webarchiver.site_ai.tool_live_fetch import live_explore_enabled
+
+    if not live_explore_enabled():
+        return {"status": "error", "error": "live_exploration_disabled"}
+    root = str(context.package_path or "").strip()
+    if not root:
+        return {
+            "status": "error",
+            "error": "draft_unavailable",
+            "message": "execute_live_check requires an active draft package path",
+        }
+    try:
+        check = LiveCheck.model_validate(arguments.get("check"))
+    except ValidationError as exc:
+        return {
+            "status": "error",
+            "error": "invalid_check",
+            "issues": [
+                {
+                    "path": ".".join(str(part) for part in row.get("loc", ())),
+                    "message": str(row.get("msg") or "")[:300],
+                }
+                for row in exc.errors(include_url=False)[:32]
+            ],
+            "expected_shape": {
+                "check": {
+                    "url": "https://...",
+                    "page_type": "...",
+                    "page_role": "listing|detail|other",
+                    "crawler": "N.py",
+                    "source_capture_ids": [1],
+                    "record_types": ["..."],
+                    "required_fields": ["source_url", "..."],
+                }
+            },
+        }
+    report = run_draft_live_gate(
+        context.db,
+        draft_root=root,
+        checks=[check],
+        apex_hostname=context.apex_hostname,
+    )
+    return report
 
 
 def _bounded_draft_validation_report(
@@ -732,14 +1078,8 @@ def _compact_evidence(value: dict[str, object]) -> dict[str, object]:
 
 
 __all__ = [
-    "AUTHOR_PHASE_GUIDE_TOPICS",
-    "AUTHOR_PHASE_TOOL_NAMES",
     "BUILD_PHASE_GUIDE_TOPICS",
     "BUILD_PHASE_TOOL_NAMES",
-    "REPAIR_PHASE_GUIDE_TOPICS",
-    "REPAIR_PHASE_TOOL_NAMES",
-    "SELECT_PHASE_GUIDE_TOPICS",
-    "SELECT_PHASE_TOOL_NAMES",
     "SITE_AI_TOOL_PHASES",
     "SiteAiToolContext",
     "ToolExecutor",

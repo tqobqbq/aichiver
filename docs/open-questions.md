@@ -2,7 +2,7 @@
 
 本文只收录**当前真实未决**的问题和**已明确接受但尚未实现**的目标。已决策事项不再在此保留清单——决策记录见 `docs/review-decisions.md` 与各主文档；历史上本文件中全部划线条目均已落地或被取代（其中"`validated`/`rolled_back` 状态已落地"一条记录有误：实际落地的包状态词汇是 staging/candidate/approved/frozen/refused/autonomous/finalized，见 `route_packages/lifecycle.py`）。
 
-最后整理：2026-07-14（codec 数据集基准与修复轮）。
+最后整理：2026-07-26（页面内容去重已明确排除；全量优化执行方案见 `docs/2026-07-24-project-optimization-audit-and-execution-plan.md`）。
 
 ## A. codec 引擎已接受但仍未实现的一项移植
 
@@ -25,7 +25,6 @@
 原文的分层队列、probe/Thompson 探索、9 项加权公式、robots 门已被 g2 方案明确取代；以下目标仍未被任何现行机制覆盖，保留为远期方向：
 
 - **桥接页价值**：文本不相关但通向高价值页面的链接（tunneling/bridge）当前没有专门信号；与本文附录 A.2（双头架构论证，见《链接选择与优先级研究报告》）同源。
-- **内容级去重阶梯**：当前只有精确/结构化 `content_signature`（`frontier_content_signature.py`）与 readable-text 的 simhash 风格签名；无跨页近似去重驱动的链接扩展抑制。
 - **domain/template 历史统计特征**：host/path 模式的历史产出率、模板簇收益等聚合特征未进入 FTRL 特征向量（当前只有 hashed URL/anchor 特征）。
 - **trap / 无限空间规避**：现有 trap penalty 之外，无日历/无限参数组合的系统性检测。
 

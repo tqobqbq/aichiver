@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import sys
 from unittest.mock import MagicMock, patch
 
 import httpx
@@ -99,3 +100,100 @@ def test_form_post_login_scrapes_and_submits_csrf_token() -> None:
     assert data["password"] == "pw"
     assert result.success
 
+
+def test_browser_login_uses_one_page_navigation_and_one_bounded_form_submission(
+    monkeypatch,
+) -> None:
+    class TimeoutError(Exception):
+        pass
+
+    calls: list[tuple] = []
+
+    class FakePage:
+        def goto(self, url, wait_until, timeout):
+            calls.append(("goto", url, wait_until, timeout))
+            raise TimeoutError("initial DOM timeout")
+
+        def wait_for_load_state(self, state, timeout):
+            calls.append(("wait_for_load_state", state, timeout))
+            raise TimeoutError("bounded settle timeout")
+
+        def wait_for_timeout(self, timeout):
+            calls.append(("wait_for_timeout", timeout))
+
+        def fill(self, selector, value, timeout):
+            calls.append(("fill", selector, value, timeout))
+
+        def click(self, selector, *, timeout, no_wait_after):
+            calls.append(("submit", selector, timeout, no_wait_after))
+
+        def content(self):
+            return "<html><body>Logout</body></html>"
+
+    class FakeContext:
+        def __init__(self):
+            self.page = FakePage()
+
+        def new_page(self):
+            return self.page
+
+        def storage_state(self):
+            return {"cookies": [{"name": "sid", "value": "1"}], "origins": []}
+
+    class FakeBrowser:
+        def new_context(self, **kwargs):
+            calls.append(("new_context", kwargs))
+            return FakeContext()
+
+        def close(self):
+            calls.append(("close",))
+
+    class FakePlaywright:
+        chromium = type(
+            "FakeChromium",
+            (),
+            {"launch": staticmethod(lambda **kwargs: FakeBrowser())},
+        )()
+
+    class FakeSyncPlaywright:
+        def __enter__(self):
+            return FakePlaywright()
+
+        def __exit__(self, exc_type, exc, tb):
+            return None
+
+    monkeypatch.setitem(
+        sys.modules,
+        "playwright.sync_api",
+        type(
+            "FakeModule",
+            (),
+            {"sync_playwright": staticmethod(lambda: FakeSyncPlaywright())},
+        )(),
+    )
+    monkeypatch.setattr(
+        "webarchiver.capture.escalation.login.get_settings",
+        lambda: type("Settings", (), {"default_playwright_timeout_seconds": 0.25})(),
+    )
+    credential = LoginCredential(
+        apex_domain_id=1,
+        login_url="https://example.com/login",
+        username="alice",
+        secret="pw",
+        login_kind="browser",
+        success_markers=["Logout"],
+    )
+
+    result = attempt_login(credential)
+
+    assert result.success is True
+    assert [call for call in calls if call[0] == "goto"] == [
+        ("goto", credential.login_url, "domcontentloaded", 250)
+    ]
+    [submission] = [call for call in calls if call[0] == "submit"]
+    assert submission[2:] == (250, True)
+    assert [call[1] for call in calls if call[0] == "wait_for_load_state"] == [
+        "load",
+        "load",
+    ]
+    assert all("networkidle" not in call for call in calls)

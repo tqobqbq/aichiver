@@ -20,12 +20,10 @@ class ScriptTemplateService:
         db,
         *,
         name: str,
-        module_capture_transport: str,
         script_tables: list[str] | None,
     ) -> dict[str, object]:
         file_path = generate_script_file(
             name=name,
-            module_capture_transport=module_capture_transport,
             script_tables=script_tables,
         )
         script = register_generated_script(db, file_path)

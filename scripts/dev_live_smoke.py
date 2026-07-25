@@ -2,7 +2,7 @@
 
 Drives run_agent_generation with WEBARCHIVER_SITE_AI_LIVE_EXPLORE=1 against one
 scripted autonomous build turn. The turn explores through the real MCP tool
-executor (live fetches through the 20171 proxy land real captures), authors the
+executor (live fetches through the 10808 proxy land real captures), authors the
 codec/package/plan in the host-granted draft, and returns one build envelope.
 The harness then evaluates staging and runs the live execution stage.
 
@@ -27,7 +27,7 @@ from webarchiver.runtime_safety import disable_sqlalchemy_cext_runtime
 disable_sqlalchemy_cext_runtime(os.environ)
 
 WORKSPACE = Path("/tmp/wa-live-smoke")
-PROXY = "http://127.0.0.1:20171"
+PROXY = "http://127.0.0.1:10808"
 ENTRIES = [
     "https://www.pixiv.net/novel/show.php?id=28452591",
     "https://www.pixiv.net/novel/show.php?id=24842095",
@@ -117,6 +117,8 @@ def main() -> int:
         model=None,
     ) -> AgentTurnResult:
         turn_log.append(phase)
+        if resume_session:
+            print(f"  RESUME issues prompt: {str(prompt)[:2000]}")
         if phase != "build":
             raise RuntimeError(f"autonomous smoke expected build, got {phase!r}")
         meta = SiteAiMetaTools(
@@ -200,6 +202,122 @@ def main() -> int:
             {"codec_path": f"{number}.codec.html", "capture_ids": capture_ids},
         )
         print(f"  validate status={validated.get('status')}")
+        # A real model renames fields from evidence; the deterministic smoke
+        # sets the minimal semantic contract through the same structured tool.
+        semantic = dispatch_meta_tool(
+            write_meta,
+            "edit_codec_contract",
+            {
+                "codec_path": f"{number}.codec.html",
+                "page_type": "novel-page",
+                "contract": {
+                    "record_schema": {
+                        "record_type": "novel-page",
+                        "required_fields": ["source_url", "title"],
+                        "optional_fields": [],
+                        "key_fields": ["source_url"],
+                    },
+                    "semantic_policy": {"useful_data": ["title"]},
+                },
+            },
+        )
+        print(f"  semantic contract status={semantic.get('status')} page_type={semantic.get('page_type')}")
+        if semantic.get("status") != "ok":
+            print("  semantic error:", json.dumps(semantic, ensure_ascii=False)[:1200])
+            raise RuntimeError("semantic contract edit failed")
+        validated = dispatch_meta_tool(
+            write_meta,
+            "validate_codec",
+            {"codec_path": f"{number}.codec.html", "capture_ids": capture_ids},
+        )
+        print(f"  revalidate status={validated.get('status')}")
+        # Deterministic stand-in for the model's semantic pass: keep title as
+        # the useful leaf and mark every other reviewable generic leaf as
+        # confirmed boilerplate (non-stored) through the structured tool.
+        artifacts_decl = {
+            "scripts": [f"{number}.py"],
+            "codecs": [f"{number}.codec.html"],
+            "router": "router.py",
+            "supersedes": {},
+            "plans": {},
+            "live_checks": [
+                {
+                    "url": ENTRIES[0],
+                    "page_type": "novel-page",
+                    "page_role": "other",
+                    "crawler": f"{number}.py",
+                    "source_capture_ids": capture_ids,
+                    "record_types": ["novel-page"],
+                    "required_fields": ["source_url", "title"],
+                }
+            ],
+            "knowledge": {"updated_topics": ["candidate/general.md"]},
+        }
+        for _repair_round in range(6):
+            draft_report = dispatch_meta_tool(
+                write_meta, "validate_draft", {"artifacts": artifacts_decl}
+            )
+            targets = draft_report.get("semantic_review_targets") or {}
+            flagged = {
+                str(field)
+                for names in targets.values()
+                for field in (names or [])
+                if str(field) != "title"
+            }
+            if draft_report.get("status") == "ok" or not flagged:
+                break
+            # Hole numbering is positional and shifts after each edit, so
+            # resolve exact paths from the current codec text each round and
+            # opaque every flagged leaf in one atomic call.
+            current = from_codec_html(
+                (lease_root / f"{number}.codec.html").read_text(encoding="utf-8")
+            )
+
+            def hole_paths(template):
+                out = []
+
+                def visit(node, prefix):
+                    for part in node.parts:
+                        if isinstance(part, str):
+                            continue
+                        path = f"{prefix}/{part.field}" if prefix else part.field
+                        out.append((path, part))
+                        for child in (part.item, part.separator, part.body):
+                            if child is not None:
+                                visit(child, path)
+                        for arm_name, arm in part.arms or ():
+                            visit(arm, f"{path}/{arm_name}")
+
+                visit(template, "")
+                return out
+
+            actions = []
+            for path, hole in hole_paths(current):
+                leaf = path.rsplit("/", 1)[-1]
+                base = leaf.rsplit("_", 1)[0] if leaf.rsplit("_", 1)[-1].isdigit() else leaf
+                if (
+                    hole.stored
+                    and not hole.opaque
+                    and hole.field != "title"
+                    and (leaf in flagged or base in {f.rsplit("_", 1)[0] for f in flagged} or leaf.startswith(("meta_content", "link_href", "a_href", "script", "sc-")))
+                ):
+                    actions.append({"action": "opaque", "field": path})
+            if not actions:
+                break
+            edited = dispatch_meta_tool(
+                write_meta,
+                "edit_codec_contract",
+                {
+                    "codec_path": f"{number}.codec.html",
+                    "field_actions": actions[:64],
+                },
+            )
+            print(
+                f"  boilerplate pass: {len(actions[:64])} holes -> {edited.get('status')}"
+            )
+            if edited.get("status") != "ok":
+                print("  edit error:", json.dumps(edited, ensure_ascii=False)[:400])
+                break
         scaffold = (
             "from pathlib import Path as _Path\n"
             "from scripts.system.site_script_base import SiteScript\n"
@@ -260,7 +378,7 @@ def main() -> int:
         plans = (
             "import json\n"
             "from datetime import datetime, timezone\n"
-            "from webarchiver.script_api import fetch_http, plan_progress, reserve_rate_limit, store_artifact, submit_urls\n"
+            "from webarchiver.script_api import fetch_http, plan_progress, reserve_rate_limit, store_artifact, submit_urls, table_ensure, table_insert, table_select\n"
             "TAG = '\\u30de\\u30ea\\u30a2\\u69d8\\u304c\\u307f\\u3066\\u308b'\n"
             "API = 'https://www.pixiv.net/ajax/search/novels/' + TAG + '?word=' + TAG + '&order=date_d&mode=all&p=1&s_mode=s_tag_full&lang=ja'\n"
             "def refresh_novels(ctx):\n"
@@ -276,10 +394,15 @@ def main() -> int:
             "        json.dumps({'fetched_at': now, 'items': items[:10]}, ensure_ascii=False).encode('utf-8'),\n"
             "        'application/json; charset=utf-8',\n"
             "    )\n"
+            "    table_ensure('novel_seen', [('novel_id', 'text'), ('seen_at', 'text')])\n"
+            "    known = {row.get('novel_id') for row in table_select('novel_seen', limit=1000)}\n"
+            "    fresh = [str(item.get('id')) for item in items[:10] if str(item.get('id')) not in known]\n"
+            "    if fresh:\n"
+            "        table_insert('novel_seen', [{'novel_id': novel_id, 'seen_at': now} for novel_id in fresh])\n"
             "    submitted = submit_urls(\n"
-            "        ['https://www.pixiv.net/novel/show.php?id=' + str(item.get('id')) for item in items[:5]]\n"
+            "        ['https://www.pixiv.net/novel/show.php?id=' + novel_id for novel_id in fresh[:5]]\n"
             "    )\n"
-            "    return {'status': 'ok', 'artifact_id': artifact_id, 'submitted': len(submitted), 'total_seen': len(items)}\n"
+            "    return {'status': 'ok', 'artifact_id': artifact_id, 'new_ids': len(fresh), 'submitted': len(submitted), 'total_seen': len(items)}\n"
         )
         (lease_root / "plans.py").write_text(plans, encoding="utf-8")
         envelope = ControlEnvelope(
@@ -304,6 +427,7 @@ def main() -> int:
                         reason="representative generated-contract detail capture",
                     )
                 ],
+                knowledge={"updated_topics": ["candidate/general.md"]},
             ),
         )
         return AgentTurnResult(
@@ -357,26 +481,13 @@ def main() -> int:
     import benchmark_site_ai_codex as benchmark
 
     exec_args = argparse.Namespace(proxy=PROXY, live_execution_url=[])
-    entry_capture_ids = [
-        int(capture_id)
-        for (capture_id,) in (
-            db.query(GetCapture.id)
-            .join(GetUrl, GetUrl.id == GetCapture.url_id)
-            .filter(
-                GetUrl.original_url.in_(ENTRIES),
-                GetCapture.is_deleted.is_(False),
-            )
-            .order_by(GetCapture.id.asc())
-            .all()
-        )
-    ]
     live_execution = benchmark.run_live_execution(
         db,
         paths=None,
         apex_hostname="pixiv.net",
         service_result=service_result,
         args=exec_args,
-        bootstrap_capture_ids=entry_capture_ids,
+        passive_entry_capture_ids=(),
     )
     print("live_execution:")
     print(
@@ -386,6 +497,10 @@ def main() -> int:
                 for k in (
                     "status",
                     "passed",
+                    "reason",
+                    "issues",
+                    "error_kind",
+                    "message",
                     "execution_urls",
                     "captures",
                     "plan_runs",

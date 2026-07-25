@@ -7,6 +7,7 @@ from webarchiver.site_ai.contracts import (
     LiveCheck,
     PlanRegistration,
     RecordSchemaContract,
+    RuntimeRecordAsserts,
     RuntimeEnrichmentContract,
     SemanticPolicyContract,
     SiteAiPackageManifest,
@@ -40,6 +41,11 @@ def _contract() -> TemplateContract:
         ),
     )
     return TemplateContract(meta=meta)
+
+
+def test_artifact_reference_existence_cannot_be_disabled_by_contract() -> None:
+    with pytest.raises(ValidationError, match="artifact_refs_must_exist"):
+        RuntimeRecordAsserts(artifact_refs_must_exist=False)
 
 
 def test_site_ai_manifest_declares_package_freedom() -> None:
@@ -139,6 +145,8 @@ def test_live_check_requires_meaningful_data_or_declared_media_fields() -> None:
 
     with pytest.raises(ValidationError, match="content/metadata field"):
         LiveCheck(**base)
+    with pytest.raises(ValidationError, match="content/metadata field"):
+        LiveCheck(**{**base, "required_fields": ["source_url", "source_capture_id"]})
     with pytest.raises(ValidationError, match="must declare media_fields"):
         LiveCheck(**base, expect_media=True)
 
@@ -327,6 +335,7 @@ def test_record_projection_keeps_only_semantic_platform_and_private_fields() -> 
     projected = project_record_view(
         {
             "source_url": "https://example.com/a",
+            "source_capture_id": 17,
             "title": "A",
             "body": "Article body",
             "author": "Writer",
@@ -340,6 +349,7 @@ def test_record_projection_keeps_only_semantic_platform_and_private_fields() -> 
 
     assert projected == {
         "source_url": "https://example.com/a",
+        "source_capture_id": 17,
         "title": "A",
         "body": "Article body",
         "author": "Writer",

@@ -3,6 +3,27 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 
 
+_OUTCOME_UNKNOWN_OPERATION_LIMIT = 64
+_OUTCOME_UNKNOWN_REASON_LIMIT = 500
+_OUTCOME_UNKNOWN_LOG_LIMIT = 16
+
+
+class WorkerExecutionOutcomeUnknown(RuntimeError):
+    """The child may have committed, but no trustworthy result was received."""
+
+    def __init__(
+        self,
+        operation: str,
+        reason: str,
+        *,
+        logs: list[dict[str, object]] | None = None,
+    ) -> None:
+        self.operation = str(operation)[:_OUTCOME_UNKNOWN_OPERATION_LIMIT]
+        self.reason = str(reason)[:_OUTCOME_UNKNOWN_REASON_LIMIT]
+        self.logs = [dict(entry) for entry in (logs or [])[:_OUTCOME_UNKNOWN_LOG_LIMIT]]
+        super().__init__(f"{self.operation} worker outcome unknown: {self.reason}")
+
+
 @dataclass(slots=True)
 class CaptureRequest:
     url: str

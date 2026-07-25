@@ -5,6 +5,13 @@ from pathlib import Path
 
 
 _URL_PATH_BIAS_HINTS = frozenset({"thread_bias", "article_bias", "tag_bias", "archive_bias"})
+_TEMPLATE_METADATA_FIELDS = (
+    ("extraction_schema", dict),
+    ("capability_policy", dict),
+    ("generated_spec_save_policy", dict),
+    ("generated_spec_browser_action_plan", list),
+    ("generated_spec_field_quality_expectations", list),
+)
 
 
 def validate_script_template_logic(extra_logic: dict | None) -> None:
@@ -15,48 +22,79 @@ def validate_script_template_logic(extra_logic: dict | None) -> None:
         )
 
 
-def render_script_template(class_name: str, module_capture_transport: str, script_tables: list[str], extra_logic: dict | None = None) -> str:
+def _render_metadata(extra_logic: dict) -> str:
+    lines: list[str] = []
+    for name, kind in _TEMPLATE_METADATA_FIELDS:
+        value = extra_logic.get(name)
+        literal = repr(value) if isinstance(value, kind) else "None"
+        lines.append(f"    {name} = {literal}")
+    return "\n".join(lines)
+
+
+def render_script_template(
+    class_name: str,
+    script_tables: list[str],
+    extra_logic: dict | None = None,
+) -> str:
     extra_logic = extra_logic or {}
     validate_script_template_logic(extra_logic)
-    table_literal = repr(script_tables)
-    extraction_schema = extra_logic.get('extraction_schema')
-    extraction_schema_literal = repr(extraction_schema) if isinstance(extraction_schema, dict) else 'None'
-    capability_policy = extra_logic.get('capability_policy')
-    capability_policy_literal = repr(capability_policy) if isinstance(capability_policy, dict) else 'None'
-    generated_spec_save_policy = extra_logic.get('generated_spec_save_policy')
-    generated_spec_save_policy_literal = repr(generated_spec_save_policy) if isinstance(generated_spec_save_policy, dict) else 'None'
-    generated_spec_browser_action_plan = extra_logic.get('generated_spec_browser_action_plan')
-    generated_spec_browser_action_plan_literal = (
-        repr(generated_spec_browser_action_plan) if isinstance(generated_spec_browser_action_plan, list) else 'None'
-    )
-    generated_spec_field_quality_expectations = extra_logic.get('generated_spec_field_quality_expectations')
-    generated_spec_field_quality_expectations_literal = (
-        repr(generated_spec_field_quality_expectations)
-        if isinstance(generated_spec_field_quality_expectations, list)
-        else 'None'
-    )
-    codec_records = bool(extra_logic.get('codec_records', True))
-    render_label = str(extra_logic.get('render_label') or class_name)
+    metadata_block = _render_metadata(extra_logic)
+    codec_records = bool(extra_logic.get("codec_records", True))
+    render_label = str(extra_logic.get("render_label") or class_name)
     banner_html = (
         "<div style='background:#14324a;color:#fff;padding:8px;font-family:sans-serif'>"
         f"{escape(render_label, quote=True)}</div>"
     )
-    banner_literal = repr(banner_html)
     methods_block = f'''
     def render_view(self, capture_id: int) -> str:
         html = super().render_view(capture_id)
-        banner = {banner_literal}
-        return html.replace('<html><body>', f'<html><body>{{banner}}', 1) if '<html><body>' in html else html
+        banner = {banner_html!r}
+        if '<html><body>' not in html:
+            return html
+        return html.replace('<html><body>', f'<html><body>{{banner}}', 1)
 '''
-    return f'''from __future__ import annotations\n\nfrom pathlib import Path as _Path\n\nfrom scripts.system.script_base import ScriptBase\nfrom {module_capture_transport.rsplit('.', 1)[0]} import {module_capture_transport.rsplit('.', 1)[1]}\n\n\nclass {class_name}(ScriptBase):\n    package_dir = str(_Path(__file__).resolve().parent)\n    script_provenance_path = str(_Path(__file__).resolve())\n    script_tables = {table_literal}\n    extraction_schema = {extraction_schema_literal}\n    capability_policy = {capability_policy_literal}\n    generated_spec_save_policy = {generated_spec_save_policy_literal}\n    generated_spec_browser_action_plan = {generated_spec_browser_action_plan_literal}\n    generated_spec_field_quality_expectations = {generated_spec_field_quality_expectations_literal}\n    codec_records = {codec_records!r}\n\n    def capture_transport(self, url: str):\n        return {module_capture_transport.rsplit('.', 1)[1]}(url)\n{methods_block}\n\n_SCRIPT = {class_name}()\n\nrun = _SCRIPT.run\nsimulate_schema = _SCRIPT.simulate_schema\napply_schema = _SCRIPT.apply_schema\ncapture_url = _SCRIPT.capture_url\nanalyze_html = _SCRIPT.analyze_html\nrender_view = _SCRIPT.render_view\nrender_capture = _SCRIPT.render_capture\nrender = _SCRIPT.render\nrender_url = _SCRIPT.render_url\nget_record_by_url = _SCRIPT.get_record_by_url\ndiscover_urls = _SCRIPT.discover_urls\nreceive_url = _SCRIPT.receive_url\n'''
+    return f'''from __future__ import annotations
+
+from pathlib import Path as _Path
+
+from scripts.system.script_base import ScriptBase
 
 
-def write_script_template(file_path: str, class_name: str, module_capture_transport: str, script_tables: list[str], extra_logic: dict | None = None) -> str:
+class {class_name}(ScriptBase):
+    package_dir = str(_Path(__file__).resolve().parent)
+    script_provenance_path = str(_Path(__file__).resolve())
+    script_tables = {script_tables!r}
+{metadata_block}
+    codec_records = {codec_records!r}
+{methods_block}
+
+_SCRIPT = {class_name}()
+
+run = _SCRIPT.run
+simulate_schema = _SCRIPT.simulate_schema
+apply_schema = _SCRIPT.apply_schema
+capture_url = _SCRIPT.capture_url
+analyze_html = _SCRIPT.analyze_html
+render_view = _SCRIPT.render_view
+render_capture = _SCRIPT.render_capture
+render = _SCRIPT.render
+render_url = _SCRIPT.render_url
+get_record_by_url = _SCRIPT.get_record_by_url
+discover_urls = _SCRIPT.discover_urls
+receive_url = _SCRIPT.receive_url
+'''
+
+
+def write_script_template(
+    file_path: str,
+    class_name: str,
+    script_tables: list[str],
+    extra_logic: dict | None = None,
+) -> str:
     path = Path(file_path)
     path.parent.mkdir(parents=True, exist_ok=True)
     content = render_script_template(
         class_name=class_name,
-        module_capture_transport=module_capture_transport,
         script_tables=script_tables,
         extra_logic=extra_logic or {},
     )

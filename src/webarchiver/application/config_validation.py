@@ -40,6 +40,11 @@ _POLICY_NONNEGATIVE_INTS = (
     "probabilistic_admit_per_page",
     "asset_cost_penalty",
 )
+_FAST_FEEDBACK_PROBABILITY_FIELDS = (
+    "existing_unfetched",
+    "new",
+    "existing_fetched",
+)
 def validate_config(settings: Settings | None = None, *, url_filter_policy_path: str | Path | None = None) -> dict[str, object]:
     settings = settings or get_settings()
     topic_path = Path(settings.topic_profile_path)
@@ -153,8 +158,34 @@ def _validate_policy_payload(payload: dict[str, Any]) -> list[dict[str, str]]:
     for key in _POLICY_NONNEGATIVE_INTS:
         if not _is_nonnegative_int(payload.get(key)):
             errors.append({"scope": "url_filter_policy", "field": key, "message": "must be a non-negative integer"})
-    if not _is_probability(payload.get("fast_feedback_probability")):
-        errors.append({"scope": "url_filter_policy", "field": "fast_feedback_probability", "message": "must be between 0 and 1"})
+    probabilities = payload.get("fast_feedback_probabilities")
+    if not isinstance(probabilities, dict):
+        errors.append(
+            {
+                "scope": "url_filter_policy",
+                "field": "fast_feedback_probabilities",
+                "message": "must be an object",
+            }
+        )
+    else:
+        unknown = sorted(set(probabilities) - set(_FAST_FEEDBACK_PROBABILITY_FIELDS))
+        if unknown:
+            errors.append(
+                {
+                    "scope": "url_filter_policy",
+                    "field": "fast_feedback_probabilities",
+                    "message": "unknown fields: " + ", ".join(unknown),
+                }
+            )
+        for key in _FAST_FEEDBACK_PROBABILITY_FIELDS:
+            if not _is_probability(probabilities.get(key)):
+                errors.append(
+                    {
+                        "scope": "url_filter_policy",
+                        "field": f"fast_feedback_probabilities.{key}",
+                        "message": "must be between 0 and 1",
+                    }
+                )
     if not _is_nonnegative_number(payload.get("ml_priority_scale")):
         errors.append({"scope": "url_filter_policy", "field": "ml_priority_scale", "message": "must be a non-negative number"})
     admit_threshold = payload.get("admit_threshold")

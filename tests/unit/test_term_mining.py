@@ -19,7 +19,7 @@ from webarchiver.scoring.term_mining import (
 
 
 def _doc(text: str, score: int) -> MinedDocument:
-    return MinedDocument(text=text, topic_score=score)
+    return MinedDocument(text=text, topic_score=score, document_key=text)
 
 
 def test_weighted_log_odds_positive_when_term_favors_positive_corpus() -> None:

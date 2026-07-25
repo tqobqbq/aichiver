@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import math
 from dataclasses import dataclass
 from functools import lru_cache
 from pathlib import Path
@@ -29,12 +30,39 @@ URL_FILTER_POLICY_FIELDS = frozenset(
         "page_admit_safety_limit",
         "asset_cost_penalty",
         "ml_priority_scale",
-        "fast_feedback_probability",
+        "fast_feedback_probabilities",
         "fast_feedback_uncertainty_weighting",
         "max_pending_training_features",
         "pending_training_ttl_seconds",
     }
 )
+
+
+@dataclass(frozen=True, slots=True)
+class FastFeedbackProbabilities:
+    """Per-history-class gates for the hard-priority fast-feedback selector."""
+
+    existing_unfetched: float = 0.9
+    new: float = 0.9
+    existing_fetched: float = 0.9
+
+    def __post_init__(self) -> None:
+        for name, value in self.as_dict().items():
+            if (
+                isinstance(value, bool)
+                or not isinstance(value, (int, float))
+                or not math.isfinite(float(value))
+                or not 0.0 <= float(value) <= 1.0
+            ):
+                raise ValueError(f"{name} must be in [0, 1]")
+            object.__setattr__(self, name, float(value))
+
+    def as_dict(self) -> dict[str, float]:
+        return {
+            "existing_unfetched": self.existing_unfetched,
+            "new": self.new,
+            "existing_fetched": self.existing_fetched,
+        }
 
 
 @dataclass(frozen=True, slots=True)
@@ -57,7 +85,7 @@ class UrlFilterPolicy:
     page_admit_safety_limit: int
     asset_cost_penalty: int
     ml_priority_scale: float
-    fast_feedback_probability: float
+    fast_feedback_probabilities: FastFeedbackProbabilities
     fast_feedback_uncertainty_weighting: bool
     max_pending_training_features: int
     pending_training_ttl_seconds: int
@@ -98,7 +126,7 @@ def policy_from_json(payload: dict[str, Any]) -> UrlFilterPolicy:
         page_admit_safety_limit=_positive_int(payload, "page_admit_safety_limit", 300),
         asset_cost_penalty=_nonnegative_int(payload, "asset_cost_penalty", 10),
         ml_priority_scale=_nonnegative_float(payload, "ml_priority_scale", 40.0),
-        fast_feedback_probability=_probability(payload, "fast_feedback_probability", 0.9),
+        fast_feedback_probabilities=_fast_feedback_probabilities(payload.get("fast_feedback_probabilities")),
         fast_feedback_uncertainty_weighting=_bool(payload, "fast_feedback_uncertainty_weighting", False),
         max_pending_training_features=_positive_int(payload, "max_pending_training_features", 1024),
         pending_training_ttl_seconds=_positive_int(payload, "pending_training_ttl_seconds", 300),
@@ -142,15 +170,28 @@ def _nonnegative_int(payload: dict[str, Any], key: str, fallback: int) -> int:
     return parsed if parsed >= 0 else fallback
 
 
-def _probability(payload: dict[str, Any], key: str, fallback: float) -> float:
-    value = payload.get(key)
-    if isinstance(value, bool):
-        return fallback
-    try:
-        parsed = float(value)
-    except (TypeError, ValueError):
-        return fallback
-    return max(0.0, min(1.0, parsed))
+def _fast_feedback_probabilities(value: object) -> FastFeedbackProbabilities:
+    if value is None:
+        return FastFeedbackProbabilities()
+    if not isinstance(value, dict):
+        raise ValueError("fast_feedback_probabilities must be an object")
+    fields = {"existing_unfetched", "new", "existing_fetched"}
+    unexpected = sorted(set(value) - fields)
+    missing = sorted(fields - set(value))
+    if unexpected or missing:
+        details = []
+        if unexpected:
+            details.append("unknown fields: " + ", ".join(unexpected))
+        if missing:
+            details.append("missing fields: " + ", ".join(missing))
+        raise ValueError(
+            "invalid fast-feedback probabilities (" + "; ".join(details) + ")"
+        )
+    return FastFeedbackProbabilities(
+        existing_unfetched=value["existing_unfetched"],
+        new=value["new"],
+        existing_fetched=value["existing_fetched"],
+    )
 
 
 def _nonnegative_float(payload: dict[str, Any], key: str, fallback: float) -> float:

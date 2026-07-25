@@ -6,6 +6,9 @@ from sqlalchemy.orm import Session
 from webarchiver.api.deps import db_session
 from webarchiver.api.failures import raise_http_failure
 from webarchiver.api.runtime import archive_service
+from webarchiver.candidate_discovery.fast_feedback_policy import (
+    RUNTIME_FAST_FEEDBACK_PROBABILITIES,
+)
 from webarchiver.db.models import GetUrl
 from webarchiver.scheduler.url_identity import frontier_url_seen_filter_key as build_frontier_url_seen_filter_key
 
@@ -66,6 +69,27 @@ def frontier_summary(db: Session = Depends(db_session)) -> dict[str, object]:
 @router.get("/runtime-queue")
 def runtime_frontier_queue() -> dict[str, object]:
     return service.frontier_runner.runtime_frontier_queue_status()
+
+
+@router.get("/fast-feedback-policy")
+def fast_feedback_policy() -> dict[str, object]:
+    return RUNTIME_FAST_FEEDBACK_PROBABILITIES.snapshot().as_dict()
+
+
+@router.patch("/fast-feedback-policy")
+def update_fast_feedback_policy(
+    payload: dict[str, object] = Body(...),
+) -> dict[str, object]:
+    try:
+        return RUNTIME_FAST_FEEDBACK_PROBABILITIES.update(payload).as_dict()
+    except (TypeError, ValueError) as exc:
+        raise_http_failure(
+            400,
+            error_kind="validation_error",
+            reason="invalid_fast_feedback_probabilities",
+            next_action="fix_request",
+            exc=exc,
+        )
 
 
 @router.get("/seen-filter-key")

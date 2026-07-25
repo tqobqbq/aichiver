@@ -22,6 +22,7 @@ import time
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime, timedelta
 from threading import RLock
+from typing import Literal
 
 from sqlalchemy.orm import Session
 
@@ -51,6 +52,15 @@ class ProxyCandidate:
     last_used_at: datetime | None
 
 
+@dataclass(frozen=True, slots=True)
+class ProxySelection:
+    """One immutable pool decision for a capture dispatch."""
+
+    disposition: Literal["proxy", "direct", "deferred"]
+    candidate: ProxyCandidate | None = None
+    retry_at: datetime | None = None
+
+
 def proxy_endpoint_cache_info() -> dict[str, object]:
     with _LOCK:
         return {
@@ -74,16 +84,35 @@ class ProxyPool:
         self.settings = settings or get_settings()
 
     def select_for_apex(self, state: ApexSessionState, *, now: datetime | None = None) -> ProxyCandidate | None:
+        return self.select_for_capture(state, now=now).candidate
+
+    def select_for_capture(
+        self,
+        state: ApexSessionState,
+        *,
+        now: datetime | None = None,
+    ) -> ProxySelection:
+        """Choose proxy/direct/deferred from one candidate-cache snapshot."""
+
         if not self.settings.proxy_pool_enabled:
-            return None
+            return ProxySelection("direct")
         now = _as_utc(now or datetime.now(UTC))
         assert now is not None
-        available = self._available(now)
+        candidates = self._candidates()
+        available = self._available_from(candidates, now)
         if not available:
-            return None
+            retry_at = self._cooldown_retry_at(candidates, now)
+            return (
+                ProxySelection("deferred", retry_at=retry_at)
+                if retry_at is not None
+                else ProxySelection("direct")
+            )
         sticky = next((row for row in available if row.id == state.sticky_proxy_id), None)
         chosen = sticky or self._best(available)
-        return self._pin(state, chosen, now)
+        return ProxySelection(
+            "proxy",
+            candidate=self._pin(state, chosen, now),
+        )
 
     def rotate(self, state: ApexSessionState, *, exclude_id: int | None, now: datetime | None = None) -> ProxyCandidate | None:
         if not self.settings.proxy_pool_enabled:
@@ -92,9 +121,23 @@ class ProxyPool:
         assert now is not None
         available = [row for row in self._available(now) if row.id != exclude_id]
         if not available:
-            state.sticky_proxy_id = None
             return None
         return self._pin(state, self._best(available), now)
+
+    def cooldown_retry_at(self, *, now: datetime | None = None) -> datetime | None:
+        """Return the earliest retry time when every configured route is cooling.
+
+        ``None`` means the pool is disabled, has no active endpoints, or has an
+        endpoint available now.  Callers can therefore distinguish temporary
+        pool exhaustion from the intentional direct-fetch cases without
+        learning endpoint material or clearing process-local cooldown state.
+        """
+
+        if not self.settings.proxy_pool_enabled:
+            return None
+        now = _as_utc(now or datetime.now(UTC))
+        assert now is not None
+        return self._cooldown_retry_at(self._candidates(), now)
 
     def report_success(self, proxy_id: int | None, *, now: datetime | None = None) -> None:
         row = self._row(proxy_id)
@@ -123,12 +166,34 @@ class ProxyPool:
     def _available(self, now: datetime) -> list[ProxyCandidate]:
         now = _as_utc(now)
         assert now is not None
+        return self._available_from(self._candidates(), now)
+
+    @staticmethod
+    def _available_from(
+        candidates: list[ProxyCandidate],
+        now: datetime,
+    ) -> list[ProxyCandidate]:
         return [
             candidate
-            for candidate in self._candidates()
+            for candidate in candidates
             if candidate.health != "dead"
             and (candidate.cooldown_until is None or candidate.cooldown_until <= now)
         ]
+
+    @staticmethod
+    def _cooldown_retry_at(
+        candidates: list[ProxyCandidate],
+        now: datetime,
+    ) -> datetime | None:
+        if not candidates or ProxyPool._available_from(candidates, now):
+            return None
+        retry_times = [
+            cooldown
+            for candidate in candidates
+            if (cooldown := _as_utc(candidate.cooldown_until)) is not None
+            and cooldown > now
+        ]
+        return min(retry_times) if retry_times else None
 
     def _candidates(self) -> list[ProxyCandidate]:
         global _CACHE_EXPIRES_AT

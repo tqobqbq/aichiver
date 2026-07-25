@@ -154,7 +154,7 @@ def download_wpt_dataset(
     """Download a WPT snapshot, optionally through an explicit HTTP proxy.
 
     ``urllib`` honours ``HTTP_PROXY``/``HTTPS_PROXY`` when ``proxy`` is not
-    supplied.  Passing ``http://127.0.0.1:20171`` is therefore sufficient for
+    supplied.  Passing ``http://127.0.0.1:10808`` is therefore sufficient for
     the local proxy convention used by this project.
     """
 

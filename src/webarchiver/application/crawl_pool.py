@@ -164,7 +164,10 @@ class CrawlPool:
             nonlocal admission_cycle_denied
             nonlocal admission_cycle_earliest_retry_at
             admission_cycle_results += 1
-            if payload is None or str(payload.get("status") or "") != "rate_limited":
+            if payload is None or str(payload.get("status") or "") not in {
+                "rate_limited",
+                "capture_deferred",
+            }:
                 return
             admission_cycle_denied += 1
             raw_retry_after = payload.get("retry_after_seconds")
@@ -488,17 +491,11 @@ class CrawlPool:
             db.close()
 
     def _requeue_unattempted(self, db, item: SweepItem) -> None:
-        """Release a selection without a durable attempt stamp.
+        """Return an unverified worker selection to the ordinary FIFO tail."""
 
-        A non-durable outcome unblocks the round barrier and lets the
-        watermark advance; the row stays due and is re-selected next round
-        (or after restart, from the watermark). Coordinator denials are known
-        to be unsent; after an escaped worker error the remote outcome may be
-        unknown, so this method does not claim that no network side effect
-        occurred.
-        """
-        self.runner.sweep.record_outcome(
+        self.runner.sweep.defer_selected_to_back(
             db,
+            item,
             SweepOutcome(url_id=item.url_id, attempted_at=datetime.now(UTC), durable=False),
         )
 

@@ -130,15 +130,18 @@ def build_script_contract_report(module: ModuleType, *, path: Path | None = None
     entrypoints = _group_entrypoints(hooks)
     render = _render_report(hooks)
     ddl = _ddl_report(hooks, script_tables)
-    transport = _transport_report(module)
     issues: list[str] = []
     if not callable_hooks:
         issues.append("no known WebArchiver hooks are callable")
     if missing_required_hooks:
         issues.append(f"missing required {contract_kind} hooks: {', '.join(missing_required_hooks)}")
+    if callable(_extract_script_attribute(module, "capture_transport")):
+        issues.append(
+            "capture_transport is unsupported; override typed request_transport instead"
+        )
     issues.extend(capability_issues)
     return {
-        "profile": "webarchiver-script-contract-report-v1",
+        "profile": "webarchiver-script-contract-report-v2",
         "status": "valid" if not issues else "invalid",
         "contract_kind": contract_kind,
         "path": str(path) if path is not None else None,
@@ -150,7 +153,6 @@ def build_script_contract_report(module: ModuleType, *, path: Path | None = None
         "capabilities": capability_report,
         "capability_policy_present": capability_policy is not None,
         "requested_capabilities": list(capability_report["requested"]),
-        "transport": transport,
         "ddl": ddl,
         "render": render,
         "issues": issues,
@@ -254,14 +256,4 @@ def _render_report(hooks: dict[str, bool]) -> dict[str, object]:
         "primary_hook": primary,
         "available_hooks": available,
         "storage_backed_required": primary in {"render_capture", "render_view"},
-    }
-
-
-def _transport_report(module: ModuleType) -> dict[str, object]:
-    script = getattr(module, "_SCRIPT", None)
-    transport = getattr(script, "capture_transport", None) if script is not None else None
-    script_type = type(script) if script is not None else None
-    return {
-        "capture_transport_present": callable(transport),
-        "script_class": f"{script_type.__module__}.{script_type.__qualname__}" if script_type is not None else None,
     }

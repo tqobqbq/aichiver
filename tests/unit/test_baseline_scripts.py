@@ -10,6 +10,73 @@ def test_playwright_baseline_script_exists() -> None:
     assert (Path(__file__).resolve().parents[2] / "scripts" / "domain" / "playwright_baseline.py").exists()
 
 
+def test_playwright_baseline_transport_accepts_only_typed_plain_get(monkeypatch) -> None:
+    from types import SimpleNamespace
+
+    import pytest
+
+    import scripts.domain.playwright_baseline as playwright_baseline
+    from scripts.system.script_base import ScriptRequestSpec
+
+    urls: list[str] = []
+    monkeypatch.setattr(
+        playwright_baseline,
+        "execute_browser_get",
+        lambda url: urls.append(url) or SimpleNamespace(
+            request_url=url,
+            final_url="https://example.com/final",
+        ),
+    )
+    script = playwright_baseline.PlaywrightBaselineScript()
+
+    result = script.request_transport(
+        ScriptRequestSpec(method="get", url="https://example.com/")
+    )
+
+    assert result.final_url == "https://example.com/final"
+    assert urls == ["https://example.com/"]
+
+    with pytest.raises(ValueError, match="GET only"):
+        script.fetch(
+            "https://example.com/",
+            request_method="post",
+            request_body=b"payload",
+            request_content_type="application/octet-stream",
+        )
+    with pytest.raises(ValueError, match="request options"):
+        script.request_transport(
+            ScriptRequestSpec(
+                method="get",
+                url="https://example.com/",
+                extra={"headers": {"X-Test": "yes"}},
+            )
+        )
+
+
+def test_platform_browser_transport_validates_initial_and_final_urls(monkeypatch) -> None:
+    from types import SimpleNamespace
+
+    from webarchiver.capture import network_policy, playwright_capture
+    from webarchiver.script_runtime.request_transport import execute_browser_get
+
+    validated: list[str] = []
+    monkeypatch.setattr(network_policy, "require_public_http_url", validated.append)
+    monkeypatch.setattr(
+        playwright_capture,
+        "capture_with_playwright",
+        lambda url, **kwargs: SimpleNamespace(
+            request_url=url,
+            final_url="https://example.com/final",
+            kwargs=kwargs,
+        ),
+    )
+
+    result = execute_browser_get("https://example.com/")
+
+    assert validated == ["https://example.com/", "https://example.com/final"]
+    assert result.kwargs == {"url_validator": network_policy.require_public_http_url}
+
+
 def test_post_baseline_script_exists() -> None:
     assert (Path(__file__).resolve().parents[2] / "scripts" / "domain" / "post_baseline.py").exists()
 
@@ -37,7 +104,7 @@ def test_all_route_modules_expose_kind_aware_render_capture() -> None:
         assert "render_capture = _SCRIPT.render_capture" in module.read_text(), module
 
 
-def test_generated_style_script_artifact_payload_keeps_simple_visible_dom_text() -> None:
+def test_generated_style_script_record_artifact_keeps_simple_visible_dom_text() -> None:
     from scripts.system.baseline_script_base import BaselineCrawlerScript
     from webarchiver.capture.base import CaptureResult
 
@@ -47,8 +114,7 @@ def test_generated_style_script_artifact_payload_keeps_simple_visible_dom_text()
         generated_spec_save_policy = {"useful_information": ["article body"], "template_noise": ["nav"]}
 
     html = "<html><body><nav>Home Menu</nav><main><h1>Title</h1><p>Useful body text here.</p></main></body></html>"
-    payload_bytes, content_type, processor_script_id = GeneratedStyleScript().artifact_payload(
-        script_id=17,
+    derived = GeneratedStyleScript().record_artifact_payload(
         url="https://example.com/a",
         capture_result=CaptureResult(
             request_url="https://example.com/a",
@@ -60,9 +126,10 @@ def test_generated_style_script_artifact_payload_keeps_simple_visible_dom_text()
         ),
     )
 
+    assert derived is not None
+    payload_bytes, content_type = derived
     payload = json.loads(payload_bytes.decode("utf-8"))
     assert content_type.startswith("application/json")
-    assert processor_script_id == 17
     assert "Useful body text here." in payload["useful_text"]
     assert "Home Menu" in payload["useful_text"]
 
@@ -190,7 +257,11 @@ def _ingesting_script(script=None):
             "version": "test",
             "admit_threshold": 10,
             "admit_floor": 1,
-            "fast_feedback_probability": 0.0,
+            "fast_feedback_probabilities": {
+                "existing_unfetched": 0.0,
+                "new": 0.0,
+                "existing_fetched": 0.0,
+            },
         }
     )
     ingestor = DiscoveredUrlIngestor(policy=policy, rng=_FixedRandom(0))
@@ -205,12 +276,19 @@ class _IngestContext:
     def __init__(self) -> None:
         self.urls: list[str] = []
 
-    def ingest_discovered_url(self, url: str, method_name: str = "get"):
-        from types import SimpleNamespace
+    def ingest_discovered_url(
+        self,
+        url: str,
+        *,
+        score: int,
+        topic_score: int,
+        uncertainty: int,
+    ):
+        from webarchiver.candidate_discovery.types import DiscoveredUrlStage
 
-        assert method_name == "get"
+        _ = score, topic_score, uncertainty
         self.urls.append(url)
-        return SimpleNamespace(id=len(self.urls), score=0, topic_score=0, uncertainty=100)
+        return DiscoveredUrlStage(True, url, len(self.urls))
 
     def get_or_create_apex_domain(self, url: str):
         from types import SimpleNamespace
@@ -236,6 +314,26 @@ def test_baseline_discovered_url_ingest_skips_non_http_urls() -> None:
 
     assert ctx.urls == ["https://example.com/ok"]
     assert [item["url"] for item in discovered] == ["https://example.com/ok"]
+
+
+def test_baseline_discovered_url_ingest_reuses_preparsed_document(monkeypatch) -> None:
+    from webarchiver.parsing.html import parse_html
+
+    html = '<main><a href="/topic">topic</a></main>'
+    document = parse_html(html)
+
+    def unexpected_parse(_html: str):
+        raise AssertionError("discovery reparsed an already parsed document")
+
+    monkeypatch.setattr("webarchiver.parsing.html.parse_html", unexpected_parse)
+    discovered = _ingesting_script()._record_discovered_urls(
+        _IngestContext(),
+        source_url="https://example.com/page",
+        html=html,
+        document=document,
+    )
+
+    assert [item["url"] for item in discovered] == ["https://example.com/topic"]
 
 
 def test_baseline_ingests_playwright_network_urls_as_routed_crawl_candidates() -> None:
@@ -372,26 +470,31 @@ def test_baseline_capture_fetches_network_resource_again_without_pending_cache(m
         def get_or_create_apex_domain(self, url: str):
             return SimpleNamespace(id=2, crawl_count=0, success_count=0, failure_count=0)
 
-    class Script(BaselineCrawlerScript):
-        def capture_transport(self, url: str):
-            return SimpleNamespace(
-                raw_bytes=b"console.log('refetched')",
-                html=None,
-                text_content=None,
-                content_type="application/javascript",
-                status_code=200,
-                final_url=url,
-                metadata={},
-            )
-
     session_factory = FakeSessionFactory()
     monkeypatch.setattr("scripts.system.baseline_script_base.SessionLocal", session_factory)
     monkeypatch.setattr("scripts.system.baseline_script_base.ScriptContext", FakeContext)
     monkeypatch.setattr(
+        "webarchiver.capture.network_policy.require_public_http_url",
+        lambda _url: None,
+    )
+    monkeypatch.setattr(
+        "webarchiver.capture.requests_capture.request_url",
+        lambda url, **_kwargs: SimpleNamespace(
+            raw_bytes=b"console.log('refetched')",
+            html=None,
+            text_content=None,
+            content_type="application/javascript",
+            status_code=200,
+            final_url=url,
+            request_url=url,
+            metadata={},
+        ),
+    )
+    monkeypatch.setattr(
         "webarchiver.replay.urlkey_index.upsert_replay_urlkey_capture_index",
         lambda *_args, **_kwargs: None,
     )
-    result = Script().capture_url(9, "https://cdn.example.com/app.js")
+    result = BaselineCrawlerScript().capture_url(9, "https://cdn.example.com/app.js")
 
     assert result.kind == "get"
     assert result.result["artifact_id"] == 34
@@ -442,11 +545,12 @@ def test_standard_capture_discovery_policy_controls_all_frontier_side_effects(mo
             )
 
     discovered_urls: list[str] = []
+    capture_results: list[CaptureResult] = []
 
     class Script(BaselineCrawlerScript):
         def fetch(self, url: str, *, db=None, **kwargs):
             html = '<html><body><a href="/child">child</a></body></html>'
-            return CaptureResult(
+            capture_result = CaptureResult(
                 request_url=url,
                 final_url=url,
                 status_code=200,
@@ -455,15 +559,27 @@ def test_standard_capture_discovery_policy_controls_all_frontier_side_effects(mo
                 raw_bytes=html.encode(),
                 metadata={},
             )
+            capture_results.append(capture_result)
+            return capture_result
 
         def store_capture(self, ctx, url, capture_result, *, request_spec=None):
+            assert capture_result.raw_bytes is not None
             return RecordedCapture(
                 kind="get",
                 id=1,
                 result={"capture_kind": "get", "capture_id": 1},
             )
 
-        def discover_urls(self, ctx, url, capture_result, *, page_topic_score=0):
+        def discover_urls(
+            self,
+            ctx,
+            url,
+            capture_result,
+            *,
+            page_topic_score=0,
+            document=None,
+        ):
+            assert document is not None
             child = "https://example.com/child"
             discovered_urls.append(child)
             FAST_LANE.push(321)
@@ -492,6 +608,7 @@ def test_standard_capture_discovery_policy_controls_all_frontier_side_effects(mo
         enabled = Script().standard_capture("https://example.com/", script_id=7)
 
     assert enabled.result["discovered_count"] == 1
+    assert capture_results[0].raw_bytes is None
     assert discovered_urls == ["https://example.com/child"]
     assert FAST_LANE.pop() == 321
 
@@ -501,5 +618,6 @@ def test_standard_capture_discovery_policy_controls_all_frontier_side_effects(mo
         disabled = Script().standard_capture("https://example.com/", script_id=7)
 
     assert disabled.result["discovered_count"] == 0
+    assert capture_results[1].raw_bytes is None
     assert discovered_urls == []
     assert FAST_LANE.pop() is None

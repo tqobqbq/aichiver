@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+from collections.abc import Callable
+
 import httpx
 
 from webarchiver.capture.base import CaptureResult
@@ -23,6 +25,7 @@ def request_url(
     user_agent: str | None = None,
     trust_env: bool = True,
     ignore_capture_proxy: bool = False,
+    url_validator: Callable[[str], None] | None = None,
     **request_kwargs: object,
 ) -> CaptureResult:
     """Capture a GET or POST with the shared httpx session behavior."""
@@ -44,6 +47,13 @@ def request_url(
     # retain their historical constructor contract.
     if not trust_env:
         client_kwargs["trust_env"] = False
+    if url_validator is not None:
+        # httpx runs request hooks for the initial request and for every
+        # automatically followed GET redirect. This keeps the policy check at
+        # the last application boundary before each network hop.
+        client_kwargs["event_hooks"] = {
+            "request": [lambda request: url_validator(str(request.url))]
+        }
     proxy_url = None if ignore_capture_proxy else proxy or current_capture_proxy()
     if proxy_url:
         client_kwargs["proxy"] = proxy_url
@@ -114,6 +124,7 @@ def fetch_url(
     user_agent: str | None = None,
     trust_env: bool = True,
     ignore_capture_proxy: bool = False,
+    url_validator: Callable[[str], None] | None = None,
 ) -> CaptureResult:
     """GET-only compatibility wrapper around :func:`request_url`."""
 
@@ -127,6 +138,8 @@ def fetch_url(
         kwargs["trust_env"] = False
     if ignore_capture_proxy:
         kwargs["ignore_capture_proxy"] = True
+    if url_validator is not None:
+        kwargs["url_validator"] = url_validator
     return request_url(url, **kwargs)
 
 

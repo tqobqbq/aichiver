@@ -1,22 +1,13 @@
-"""Permission-lease state + the agent control envelope.
-
-The CLI agent never changes its own permissions. Each turn ends by emitting a
-schema-validated :class:`ControlEnvelope` (the ``--output-schema`` for the agent);
-the program reads it, validates the request, and performs the hard transition
-(grant a draft folder, switch scope, or finish) by restarting the agent. The lease
-is the single source of truth for what the current agent process may write.
-
-This module is pure: no filesystem, subprocess, or DB. The supervisor composes it.
-"""
+"""Pure lease state and the single autonomous build result envelope."""
 
 from __future__ import annotations
 
 import json
-from collections.abc import Sequence
+from collections.abc import Mapping
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from enum import Enum
-from typing import Literal, Mapping
+from typing import Literal
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
@@ -34,14 +25,17 @@ class LeaseState(str, Enum):
 
 _ALLOWED_TRANSITIONS: dict[LeaseState, frozenset[LeaseState]] = {
     LeaseState.REQUESTED: frozenset({LeaseState.ACTIVE, LeaseState.DISCARDED}),
-    LeaseState.ACTIVE: frozenset({LeaseState.FINISHED, LeaseState.REVOKED, LeaseState.DISCARDED}),
+    LeaseState.ACTIVE: frozenset(
+        {LeaseState.FINISHED, LeaseState.REVOKED, LeaseState.DISCARDED}
+    ),
     LeaseState.FINISHED: frozenset({LeaseState.APPROVED, LeaseState.DISCARDED}),
     LeaseState.APPROVED: frozenset(),
     LeaseState.DISCARDED: frozenset(),
     LeaseState.REVOKED: frozenset(),
 }
-
-TERMINAL_STATES = frozenset({LeaseState.APPROVED, LeaseState.DISCARDED, LeaseState.REVOKED})
+TERMINAL_STATES = frozenset(
+    {LeaseState.APPROVED, LeaseState.DISCARDED, LeaseState.REVOKED}
+)
 
 
 class LeaseTransitionError(RuntimeError):
@@ -49,6 +43,8 @@ class LeaseTransitionError(RuntimeError):
 
 
 class FolderRequest(BaseModel):
+    """Host-owned target request; never part of the model result schema."""
+
     model_config = ConfigDict(extra="forbid")
 
     choice: Literal["existing", "new", "package", "apex"]
@@ -59,43 +55,89 @@ class FolderRequest(BaseModel):
 
     @model_validator(mode="after")
     def _check(self) -> "FolderRequest":
-        if self.choice == "existing" and not (isinstance(self.script_id, int) and self.script_id >= 0):
-            raise ValueError("existing package choice requires a non-negative script_id")
-        if self.choice == "new" and not (self.new_folder_name or "").strip():
-            raise ValueError("new folder choice requires new_folder_name")
-        if self.choice == "package" and not (isinstance(self.package_id, int) and self.package_id > 0):
-            raise ValueError("package folder choice requires a positive package_id")
-        if self.choice == "apex" and not (isinstance(self.apex_domain_id, int) and self.apex_domain_id > 0):
-            raise ValueError("apex folder choice requires a positive apex_domain_id")
+        values = {
+            "existing": self.script_id,
+            "new": self.new_folder_name,
+            "package": self.package_id,
+            "apex": self.apex_domain_id,
+        }
+        valid = {
+            "existing": isinstance(self.script_id, int)
+            and not isinstance(self.script_id, bool)
+            and self.script_id >= 0,
+            "new": bool((self.new_folder_name or "").strip()),
+            "package": isinstance(self.package_id, int)
+            and not isinstance(self.package_id, bool)
+            and self.package_id > 0,
+            "apex": isinstance(self.apex_domain_id, int)
+            and not isinstance(self.apex_domain_id, bool)
+            and self.apex_domain_id > 0,
+        }
+        if not valid[self.choice]:
+            raise ValueError(f"invalid {self.choice} folder request")
+        ambiguous = sorted(
+            name
+            for name, value in values.items()
+            if name != self.choice and value is not None
+        )
+        if ambiguous:
+            raise ValueError(
+                f"{self.choice} folder request contains unrelated targets: {ambiguous}"
+            )
+        if self.choice == "new":
+            self.new_folder_name = str(self.new_folder_name).strip()
+        return self
+
+
+class KnowledgeDeclaration(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    updated_topics: list[str] = Field(
+        default_factory=list,
+        json_schema_extra={"uniqueItems": True},
+    )
+    no_candidate_reason: str = ""
+
+    @model_validator(mode="after")
+    def _exactly_one(self) -> "KnowledgeDeclaration":
+        topics = [str(item).strip() for item in self.updated_topics if str(item).strip()]
+        if len(topics) != len(set(topics)):
+            raise ValueError("knowledge.updated_topics must be unique")
+        reason = str(self.no_candidate_reason or "").strip()
+        if bool(topics) == bool(reason):
+            raise ValueError(
+                "knowledge requires updated_topics or no_candidate_reason, exclusively"
+            )
+        self.updated_topics = topics
+        self.no_candidate_reason = reason
         return self
 
 
 class FinishArtifacts(BaseModel):
-    """The files the agent authored in its draft and is handing off on ``finish``."""
+    """Complete files and live checks handed to the deterministic finish gate."""
 
     model_config = ConfigDict(extra="forbid")
 
-    scripts: list[str] = Field(min_length=1)  # newly authored numbered .py files, primary candidate first
-    codecs: list[str] = Field(min_length=1)   # same-number N.codec.html files, paired with scripts
-    router: str  # router.py defining route_url(url) -> package-relative chosen <n>.py
-    supersedes: dict[str, int] = Field(default_factory=dict)  # new N.py/stem/codec -> previous script_id
-    # Legacy values remain ``int | None``; a mapping may additionally carry
-    # max_run_seconds/no_progress_seconds for the isolated plan supervisor.
+    scripts: list[str] = Field(min_length=1)
+    codecs: list[str] = Field(min_length=1)
+    router: str
+    supersedes: dict[str, int] = Field(default_factory=dict)
     plans: dict[str, int | None | dict[str, object]] = Field(default_factory=dict)
     live_checks: list[LiveCheck] = Field(min_length=1)
+    knowledge: KnowledgeDeclaration
 
     @field_validator("supersedes")
     @classmethod
     def _validate_supersedes(cls, value: dict[str, int]) -> dict[str, int]:
-        out: dict[str, int] = {}
-        for key, script_id in value.items():
-            label = str(key or "").strip()
-            if not label:
-                raise ValueError("supersedes keys must be script names, stems, or codec names")
-            if isinstance(script_id, bool) or int(script_id) < 0:
+        normalized: dict[str, int] = {}
+        for raw_key, raw_id in value.items():
+            key = str(raw_key or "").strip()
+            if not key:
+                raise ValueError("supersedes keys must be non-empty")
+            if isinstance(raw_id, bool) or int(raw_id) < 0:
                 raise ValueError("supersedes values must be non-negative script ids")
-            out[label] = int(script_id)
-        return out
+            normalized[key] = int(raw_id)
+        return normalized
 
     @field_validator("plans")
     @classmethod
@@ -103,218 +145,123 @@ class FinishArtifacts(BaseModel):
         cls,
         value: dict[str, int | None | dict[str, object]],
     ) -> dict[str, int | None | dict[str, object]]:
-        from webarchiver.application.crawl_plans import PlanEntrypointError, parse_entrypoint
+        from webarchiver.application.crawl_plans import (
+            PlanEntrypointError,
+            parse_entrypoint,
+        )
 
-        out: dict[str, int | None | dict[str, object]] = {}
-        for entry, declaration in value.items():
+        normalized: dict[str, int | None | dict[str, object]] = {}
+        for raw_entry, declaration in value.items():
+            entry = str(raw_entry).strip()
             try:
                 parse_entrypoint(entry)
             except PlanEntrypointError as exc:
                 raise ValueError(str(exc)) from exc
-            if isinstance(declaration, Mapping):
-                allowed = {"interval_seconds", "max_run_seconds", "no_progress_seconds"}
-                unknown = set(declaration) - allowed
-                if unknown:
-                    raise ValueError(f"plan declaration has unknown fields: {sorted(unknown)}")
-                interval = declaration.get("interval_seconds")
-                max_run = declaration.get("max_run_seconds")
-                no_progress = declaration.get("no_progress_seconds")
-                if interval is not None and (isinstance(interval, bool) or int(interval) <= 0):
-                    raise ValueError("plan interval_seconds must be positive or null (one-shot)")
-                for name, seconds in (("max_run_seconds", max_run), ("no_progress_seconds", no_progress)):
-                    if seconds is not None and (isinstance(seconds, bool) or float(seconds) <= 0):
-                        raise ValueError(f"plan {name} must be positive or null")
-                normalized: dict[str, object] = {
-                    "interval_seconds": None if interval is None else int(interval),
-                }
-                if max_run is not None:
-                    normalized["max_run_seconds"] = float(max_run)
-                if no_progress is not None:
-                    normalized["no_progress_seconds"] = float(no_progress)
-                out[str(entry).strip()] = normalized
-            else:
-                interval = declaration
-                if interval is not None and (isinstance(interval, bool) or int(interval) <= 0):
-                    raise ValueError("plan interval_seconds must be positive or null (one-shot)")
-                out[str(entry).strip()] = None if interval is None else int(interval)
-        return out
+            if not isinstance(declaration, Mapping):
+                if declaration is not None and (
+                    isinstance(declaration, bool) or int(declaration) <= 0
+                ):
+                    raise ValueError("plan interval_seconds must be positive or null")
+                normalized[entry] = (
+                    None if declaration is None else int(declaration)
+                )
+                continue
+            unknown = set(declaration) - {
+                "interval_seconds",
+                "max_run_seconds",
+                "no_progress_seconds",
+            }
+            if unknown:
+                raise ValueError(
+                    f"plan declaration has unknown fields: {sorted(unknown)}"
+                )
+            interval = declaration.get("interval_seconds")
+            if interval is not None and (
+                isinstance(interval, bool) or int(interval) <= 0
+            ):
+                raise ValueError("plan interval_seconds must be positive or null")
+            row: dict[str, object] = {
+                "interval_seconds": None if interval is None else int(interval)
+            }
+            for name in ("max_run_seconds", "no_progress_seconds"):
+                seconds = declaration.get(name)
+                if seconds is None:
+                    continue
+                if isinstance(seconds, bool) or float(seconds) <= 0:
+                    raise ValueError(f"plan {name} must be positive or null")
+                row[name] = float(seconds)
+            normalized[entry] = row
+        return normalized
 
     @model_validator(mode="after")
     def _validate_live_checks(self) -> "FinishArtifacts":
-        script_names = set(self.scripts)
-        checked_crawlers = {check.crawler for check in self.live_checks}
-        unknown = sorted(
-            check.crawler
-            for check in self.live_checks
-            if check.crawler not in script_names
-        )
+        scripts = set(self.scripts)
+        checked = {check.crawler for check in self.live_checks}
+        unknown = sorted(checked - scripts)
         if unknown:
             raise ValueError(f"live_checks reference unknown crawler(s): {unknown}")
-        uncovered = sorted(script_names - checked_crawlers)
+        uncovered = sorted(scripts - checked)
         if uncovered:
-            raise ValueError(f"live_checks do not cover authored crawler(s): {uncovered}")
+            raise ValueError(f"live_checks do not cover crawler(s): {uncovered}")
         return self
 
 
 class ControlEnvelope(BaseModel):
-    """A validated agent result.
-
-    ``phase`` remains an internal compatibility discriminator for the legacy
-    staged driver.  The autonomous production wire omits it and receives the
-    ``build`` default after parsing.
-    """
+    """Validated finish result; ``phase`` is host-only telemetry."""
 
     model_config = ConfigDict(extra="forbid")
 
-    phase: Literal["select", "write", "build"] = "build"
-    action: Literal[
-        "request_folder",
-        "no_write",
-        "finish",
-        "request_switch",
-        "request_restart",
-    ]
+    phase: Literal["build"] = "build"
+    action: Literal["finish"]
     reason: str
-    folder: FolderRequest | None = None
-    switch_target: FolderRequest | None = None
-    artifacts: FinishArtifacts | None = None
-    draft_summary: str | None = None
-    risks: list[str] = Field(default_factory=list)
-
-    @model_validator(mode="after")
-    def _require_payload_for_action(self) -> "ControlEnvelope":
-        if self.action == "request_folder" and self.folder is None:
-            raise ValueError("request_folder requires a folder")
-        if self.action == "request_switch" and self.switch_target is None:
-            raise ValueError("request_switch requires a switch_target")
-        if self.action == "request_restart":
-            if self.phase != "write":
-                raise ValueError("request_restart is write-phase only")
-            payload_fields = {
-                "folder",
-                "switch_target",
-                "artifacts",
-                "draft_summary",
-                "risks",
-            } & self.model_fields_set
-            if payload_fields:
-                raise ValueError("request_restart payload must be empty")
-        if self.action == "finish" and self.artifacts is None:
-            raise ValueError("finish requires artifacts")
-        return self
+    artifacts: FinishArtifacts
 
 
-_CONTROL_PHASES = ("select", "write", "build")
-_CONTROL_ACTIONS = (
-    "request_folder",
-    "no_write",
-    "finish",
-    "request_switch",
-    "request_restart",
-)
+def control_envelope_schema() -> dict[str, object]:
+    """Compact provider schema; the strict nested gate runs after decoding."""
 
-
-def control_envelope_schema(
-    *,
-    phase: Literal["select", "write", "build"] | None = None,
-    actions: Sequence[
-        Literal[
-            "request_folder",
-            "no_write",
-            "finish",
-            "request_switch",
-            "request_restart",
-        ]
-    ]
-    | None = None,
-    include_phase: bool = True,
-) -> dict[str, object]:
-    """Small provider-facing schema; :class:`ControlEnvelope` remains the strict gate.
-
-    Some structured-output providers exhibit pathological latency on Pydantic's
-    nested nullable schema. The CLI schema constrains the routing discriminator
-    to the current turn when requested; ``ControlEnvelope.model_validate_json``
-    still validates every payload field before the supervisor can act on it.
-    """
-    if phase is not None and phase not in _CONTROL_PHASES:
-        raise ValueError(f"unknown control envelope phase: {phase}")
-    if not include_phase and phase not in (None, "build"):
-        raise ValueError("only the autonomous build wire may omit phase")
-    phases = list(_CONTROL_PHASES if phase is None else (phase,))
-    allowed_actions = list(
-        _CONTROL_ACTIONS if actions is None else dict.fromkeys(actions)
-    )
-    if not allowed_actions:
-        raise ValueError("control envelope actions must not be empty")
-    unknown = sorted(set(allowed_actions) - set(_CONTROL_ACTIONS))
-    if unknown:
-        raise ValueError(f"unknown control envelope action(s): {unknown}")
-    payload_description = "JSON-encoded action payload object."
-    if "finish" in allowed_actions:
-        payload_description += (
-            " Finish uses only scripts, codecs, router, supersedes, plans, and live_checks; "
-            "no wrapper, summary, or risks."
-        )
-    properties: dict[str, object] = {
-        "action": {
-            "type": "string",
-            "enum": allowed_actions,
-        },
-        "reason": {"type": "string", "description": "Concise top-level outcome."},
-        "payload_json": {"type": "string", "description": payload_description},
-    }
-    required = ["action", "reason", "payload_json"]
-    if include_phase:
-        properties = {
-            "phase": {"type": "string", "enum": phases},
-            **properties,
-        }
-        required.insert(0, "phase")
     return {
         "type": "object",
-        "properties": properties,
-        "required": required,
+        "properties": {
+            "action": {"type": "string", "enum": ["finish"]},
+            "reason": {"type": "string", "description": "Concise outcome."},
+            "payload_json": {
+                "type": "string",
+                "description": (
+                    "JSON-encoded artifacts object containing only scripts, codecs, "
+                    "router, supersedes, plans, live_checks, and knowledge."
+                ),
+            },
+        },
+        "required": ["action", "reason", "payload_json"],
         "additionalProperties": False,
     }
 
 
 def parse_control_envelope_json(raw: str) -> ControlEnvelope:
-    """Decode the scalar provider wire format, then apply the full model gate."""
     decoded = json.loads(raw)
     if not isinstance(decoded, dict):
         raise ValueError("control envelope must be a JSON object")
-    if "payload_json" not in decoded:
-        return ControlEnvelope.model_validate(decoded)
-    payload_text = decoded.pop("payload_json")
+    if "phase" in decoded:
+        raise ValueError("control envelope must not expose a phase field")
+    payload_text = decoded.pop("payload_json", None)
     if not isinstance(payload_text, str):
         raise ValueError("control envelope payload_json must be a string")
     payload = json.loads(payload_text)
     if not isinstance(payload, dict):
         raise ValueError("control envelope payload_json must encode an object")
-    conflicts = sorted(set(payload) & {"phase", "action", "reason", "payload_json"})
+    conflicts = sorted(
+        set(payload) & {"phase", "action", "reason", "payload_json", "artifacts"}
+    )
     if conflicts:
-        raise ValueError(f"control envelope payload_json overrides wire field(s): {conflicts}")
-    if decoded.get("action") == "request_restart" and payload:
-        raise ValueError("request_restart payload_json must be exactly '{}'")
-    action_payload_key = {
-        "request_folder": "folder",
-        "request_switch": "switch_target",
-        "finish": "artifacts",
-    }.get(decoded.get("action"))
-    if action_payload_key is not None:
-        if action_payload_key in payload:
-            raise ValueError(
-                f"{decoded.get('action')} payload_json must be the unwrapped "
-                f"{action_payload_key} object"
-            )
-        payload = {action_payload_key: payload}
-    return ControlEnvelope.model_validate({**decoded, **payload})
+        raise ValueError(
+            f"control envelope payload_json overrides wire field(s): {conflicts}"
+        )
+    return ControlEnvelope.model_validate({**decoded, "artifacts": payload})
 
 
 @dataclass(slots=True)
 class Lease:
-    """One folder draft lease. At most one is ``ACTIVE`` per run."""
-
     lease_id: str
     run_id: str
     apex_domain_id: int
@@ -328,9 +275,10 @@ class Lease:
     revoked_at: datetime | None = None
 
     def transition(self, target: LeaseState) -> None:
-        allowed = _ALLOWED_TRANSITIONS[self.state]
-        if target not in allowed:
-            raise LeaseTransitionError(f"cannot move lease from {self.state.value} to {target.value}")
+        if target not in _ALLOWED_TRANSITIONS[self.state]:
+            raise LeaseTransitionError(
+                f"cannot move lease from {self.state.value} to {target.value}"
+            )
         self.state = target
         if target in {LeaseState.REVOKED, LeaseState.DISCARDED}:
             self.revoked_at = datetime.now(UTC)
@@ -342,3 +290,16 @@ class Lease:
     @property
     def writable(self) -> bool:
         return self.state is LeaseState.ACTIVE
+
+
+__all__ = [
+    "ControlEnvelope",
+    "FinishArtifacts",
+    "FolderRequest",
+    "KnowledgeDeclaration",
+    "Lease",
+    "LeaseState",
+    "LeaseTransitionError",
+    "control_envelope_schema",
+    "parse_control_envelope_json",
+]

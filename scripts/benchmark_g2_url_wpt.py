@@ -34,7 +34,7 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--proxy",
         default=None,
-        help="HTTP(S) proxy for download (for example http://127.0.0.1:20171).",
+        help="HTTP(S) proxy for download (for example http://127.0.0.1:10808).",
     )
     parser.add_argument(
         "--policy",

@@ -1,6 +1,6 @@
 # Candidate Discovery Learning
 
-最后更新：2026-07-23
+最后更新：2026-07-24
 
 本文是当前实现的运行契约。主题相关性只读取来源页面的可见 anchor 文本、
 可见上下文和有限 DOM 结构；URL 仍由抓取层保存和规范化，但不进入主题词、
@@ -17,7 +17,10 @@ source HTML captured
   -> URL safety/identity gate and canonical de-duplication
   -> visible-link rule score + DOM discovery score
   -> visible DOM/text hashed FTRL prediction + confidence attenuation
-  -> probability admission into get_urls
+  -> probability admission into get_urls + pre-insert durable-history snapshot
+  -> partition trainable anchors by hard priority:
+       EXISTING_UNFETCHED > NEW > EXISTING_FETCHED
+  -> draw once for the highest non-empty class; rejection never falls through
   -> at most one admitted HTML candidate enters fast-feedback
   -> pending prediction snapshot is registered before the lane id is published
   -> fetch attempt token + feature vector + served prediction stay paired
@@ -99,6 +102,35 @@ SHA-256 digest, and fails closed on mismatch. Rule strength does not lower model
 uncertainty: a cold model reports confidence 0 and uncertainty 100 even when a
 deterministic topic rule matches strongly.
 
+## Fast-Feedback Selection
+
+Fast-feedback history is scheduling metadata, not model evidence. Immediately
+before a URL batch is inserted, the URL pool records whether each canonical
+identity already has a durable `get_urls` row and whether that row has ever
+succeeded. This produces three classes:
+
+1. `EXISTING_UNFETCHED`: the row existed and `last_success_at` was null;
+2. `NEW`: no durable row existed before this batch;
+3. `EXISTING_FETCHED`: the row existed and `last_success_at` was non-null.
+
+Only admitted, accepted `a[href]` candidates with a positive persisted URL id
+and a non-empty feature vector are trainable. The selector chooses the highest
+non-empty trainable class in the strict order above, reads one immutable
+probability snapshot, and makes exactly one gate draw for that class. A rejected
+draw ends the page decision; it never falls through to a lower class. Candidates
+inside the winning class use the bounded weighted reservoir, and the entire
+source page can publish at most one ticket.
+
+The three probabilities are independent runtime policy values. The
+`GET /api/frontier/fast-feedback-policy` endpoint reads them, while
+`PATCH /api/frontier/fast-feedback-policy` atomically replaces the merged
+generation snapshot. One page observes one complete generation—never a mixture
+of old and new class probabilities—and its decision diagnostics retain that
+generation. Updating this sampling policy does not rebuild or update FTRL. This
+controller is intentionally process-local and volatile; the API response reports
+`scope=single_process_memory` and `persistent=false`. It does not broadcast to a
+separate crawler process or survive restart.
+
 ## Labels And Training
 
 There is one online training path. A candidate is eligible only when all of the
@@ -114,6 +146,12 @@ and relevant-child/hub credit. Failure, challenge, timeout, non-HTML responses,
 pending misses and expired entries are discarded rather than turned into topic
 negative labels. This prevents transport failures from teaching the relevance
 model the wrong lesson.
+
+The only label is the reward produced by the immediately fetched target tied to
+that pending attempt. Historical capture rewards are not replayed onto newly
+observed link contexts, and old/current predictions are never averaged into a
+pseudo-label. Discovery, history classification, probability rejection and ticket
+publication alone perform no model update and add no calibration evidence.
 
 ## Term Mining
 
@@ -132,9 +170,9 @@ text, or stores host evidence.
 - Positive document frequency prevents repeated template occurrences on one page
   from masquerading as independent support; explicit positive/background document
   rates and document-rate lift reject terms that are common outside the topic.
-- Exact duplicate readable bodies vote once before label merging; conflicting
-  human labels move the whole digest group to the grey band. Human
-  strong/irrelevant labels override rule buckets, while WEAK remains grey.
+- Each immutable URL/capture identity votes independently; page-body hashes do
+  not merge captures. Human strong/irrelevant labels override rule buckets,
+  while WEAK remains grey.
 - Boundary entropy rejects fixed-context substrings in no-space scripts.
 - A candidate needs positive support and positive contrast; grey-band pages are
   ignored.
@@ -144,8 +182,7 @@ text, or stores host evidence.
   manifest is idempotent.
 - Every existing PENDING term receives a reason-coded qualified, missing or
   rejected outcome. `outside_top_k` is qualified evidence, never a negative run.
-- SimHash currently reports near-duplicate shadow metrics only; it does not drop
-  votes or change qualification.
+- Page-body SHA/SimHash and duplicate reward gates are intentionally absent.
 - Only human `APPROVED` candidates enter the runtime profile; `REJECTED` terms do
   not automatically return.
 
@@ -158,6 +195,9 @@ longer exists, so there is one vocabulary source and no hidden path leakage.
 - Pending cache stores a short-lived visible feature vector, attempt token and
   served expected-reward/confidence snapshot; it stores no source-target edge or
   host profile.
+- The process-local fast-feedback policy stores one immutable generation of the
+  three class probabilities. A hot update swaps the whole snapshot atomically;
+  it is sampling policy, not training data or durable site state.
 - FTRL uses one `frontier-visible-dom-v1.waft` file. Its format and feature schema
   versions are checked before loading; calibration bins live in the digest-bound
   sidecar rather than being reconstructed after training.

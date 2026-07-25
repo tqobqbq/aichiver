@@ -80,7 +80,6 @@ def test_repository_structure_doc_marks_canonical_entrypoints_and_transition_deb
     assert "artifact_storage_inventory.py" in structure
     assert "artifact_storage_health.py" in structure
     assert "artifact_storage_cleanup.py" in structure
-    assert "artifact_storage_repair.py" in structure
     assert "topic_active_learning.py" in structure
     assert "generated_benchmark_payloads.py" in structure
     assert "generated_benchmark_examples.py" in structure

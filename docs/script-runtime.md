@@ -69,7 +69,7 @@ must not import another numbered crawler directly.
 `network_gateway()` is an optional platform-managed network client.
 `fetch_http` performs one plain HTTP GET or POST, while
 `fetch_playwright` explicitly renders one GET in Playwright. Both return the
-same `FetchResponse`: `content` (and its `body` alias) is always `bytes`, while
+same `FetchResponse`: `body` is always `bytes`, while
 `status_code`, `content_type`, and normalized `cookies` expose the common response
 metadata without publishing the full header map. They use an active plan's slice budget, but active fetches are not
 rate limited automatically. A rate-limit policy is a group of AND-ed
@@ -162,6 +162,12 @@ and asset captures use separate freshness windows; recent failures use bounded
 exponential backoff. A script can override `decide_capture`,
 `capture_ttl_seconds`, or `failure_backoff_seconds`, and callers can force a
 network request with `force=True`.
+
+When the runtime supplies a `capture_record_writer` (the SiteAI execution
+path), GET capture reuse is disabled for that execution. The script performs a
+fresh capture and sends its current record view through the writer; an older
+capture may not stand in for the record/capture pair being atomically
+validated and persisted.
 
 ## Rendering
 

@@ -1,5 +1,8 @@
 from __future__ import annotations
 
+from datetime import UTC, datetime, timedelta
+
+import pytest
 from sqlalchemy import create_engine
 from sqlalchemy.orm import sessionmaker
 
@@ -57,7 +60,8 @@ def test_passive_rate_limit_cost_uses_pre_send_kind_not_actual_response() -> Non
     db, engine = _db()
     observed: list[int] = []
 
-    def reserve(apex_id: int, *, cost: int):
+    def reserve(apex_id: int, *, url: str, cost: int):
+        assert url.startswith("https://example.com/")
         observed.append(cost)
         return RateLimitDecision(
             apex_id=apex_id,
@@ -104,7 +108,8 @@ def test_request_spec_kind_and_explicit_cost_override_url_classification() -> No
     db, engine = _db()
     observed: list[int] = []
 
-    def reserve(apex_id: int, *, cost: int):
+    def reserve(apex_id: int, *, url: str, cost: int):
+        assert url.startswith("https://example.com/")
         observed.append(cost)
         return RateLimitDecision(apex_id, True, True, 0.0, cost=cost)
 
@@ -397,6 +402,7 @@ def test_cookies_from_requests_persist_to_apex_session() -> None:
 
 def test_fetch_delegates_through_baseline_script(monkeypatch) -> None:
     from scripts.system.baseline_script_base import BaselineCrawlerScript
+    from webarchiver.script_runtime.request_transport import execute_http_request
 
     captured = {}
 
@@ -404,15 +410,22 @@ def test_fetch_delegates_through_baseline_script(monkeypatch) -> None:
         def __init__(self, **_kwargs):
             pass
 
-        def capture(self, url, *, requests_transport, db=None):
-            captured["url"] = url
+        def capture(self, request_spec, *, requests_transport, db=None):
+            captured["method"] = request_spec.method
+            captured["url"] = request_spec.url
+            captured["transport"] = requests_transport
             captured["db"] = db
             return _result(html="delegated")
 
     monkeypatch.setattr("webarchiver.capture.escalation.CaptureOrchestrator", FakeOrchestrator)
     out = BaselineCrawlerScript.__new__(BaselineCrawlerScript).fetch("https://example.com/", db="sentinel")
     assert out.html == "delegated"
-    assert captured == {"url": "https://example.com/", "db": "sentinel"}
+    assert captured == {
+        "method": "get",
+        "url": "https://example.com/",
+        "transport": execute_http_request,
+        "db": "sentinel",
+    }
 
 
 def test_proxy_failure_cools_down_and_fails_over() -> None:
@@ -439,6 +452,66 @@ def test_proxy_failure_cools_down_and_fails_over() -> None:
         assert len(degraded) == 1  # the failed proxy was cooled down
     finally:
         db.close(); engine.dispose()
+
+
+def test_temporarily_exhausted_proxy_pool_defers_without_direct_fetch() -> None:
+    from webarchiver.capture.escalation.proxy_pool import clear_proxy_endpoint_cache
+    from webarchiver.db.models import ProxyEndpoint
+    from webarchiver.script_runtime.contracts import CaptureDeferred
+
+    db, engine = _db()
+    calls: list[object] = []
+    try:
+        _apex_id(db)
+        retry_at = datetime.now(UTC) + timedelta(minutes=5)
+        db.add(
+            ProxyEndpoint(
+                proxy_url="http://cooling-proxy",
+                weight=100,
+                health="degraded",
+                cooldown_until=retry_at,
+            )
+        )
+        db.commit()
+        clear_proxy_endpoint_cache()
+
+        with pytest.raises(CaptureDeferred) as caught:
+            CaptureOrchestrator(
+                settings=Settings(proxy_pool_enabled=True),
+            ).capture(
+                "https://example.com/",
+                requests_transport=lambda request: calls.append(request) or _result(),
+                db=db,
+            )
+
+        assert caught.value.reason == "proxy_pool_cooldown"
+        assert caught.value.not_before is not None
+        assert caught.value.not_before >= retry_at - timedelta(seconds=1)
+        assert calls == []
+    finally:
+        clear_proxy_endpoint_cache()
+        db.close()
+        engine.dispose()
+
+
+def test_enabled_pool_without_configured_endpoints_may_fetch_directly() -> None:
+    db, engine = _db()
+    calls: list[object] = []
+    try:
+        _apex_id(db)
+        result = CaptureOrchestrator(
+            settings=Settings(proxy_pool_enabled=True),
+        ).capture(
+            "https://example.com/",
+            requests_transport=lambda request: calls.append(request) or _result(),
+            db=db,
+        )
+
+        assert result.status_code == 200
+        assert calls == ["https://example.com/"]
+    finally:
+        db.close()
+        engine.dispose()
 
 
 def test_unsafe_post_proxy_failure_is_not_rotated_or_replayed() -> None:
@@ -664,7 +737,10 @@ def test_passive_capture_rate_limit_denial_happens_before_transport() -> None:
         calls: list[str] = []
         orch = CaptureOrchestrator(
             settings=Settings(escalation_enabled=False),
-            rate_limit_reserve=limiter.reserve,
+            rate_limit_reserve=lambda apex_id, *, url, cost: limiter.reserve(
+                apex_id,
+                cost=cost,
+            ),
         )
 
         with pytest.raises(RateLimitDeferred) as exc_info:
@@ -728,7 +804,10 @@ def test_later_escalation_rate_limit_reports_an_earlier_started_get() -> None:
         orch = CaptureOrchestrator(
             settings=Settings(),
             browser_transport=lambda url: browser_calls.append(url) or _result(),
-            rate_limit_reserve=limiter.reserve,
+            rate_limit_reserve=lambda apex_id, *, url, cost: limiter.reserve(
+                apex_id,
+                cost=cost,
+            ),
         )
 
         with pytest.raises(RateLimitDeferred) as exc_info:

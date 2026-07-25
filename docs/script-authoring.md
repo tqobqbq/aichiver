@@ -27,7 +27,7 @@ trial route package 在信任边界上是例外：worker 会在受限 trial 数�
 
 当前运行时仍然主要依赖 hook 名称约定，因此新增 hook 时必须同步修改文档、模板、helper 和测试。
 
-`load_script_module()` 会在导入后附加 `__webarchiver_contract_report__`，`webarchiver script-doctor <script.py>` 会直接输出同一份契约报告。报告按 `schema`、`capture`、`render`、`discovery`、`router` 分组列出入口点，并包含 capabilities、transport、DDL intent、render hook 和缺失必需 hook。普通 crawler script 必须满足上述 schema、capture 与 kind-aware render hook；route package 的 `router.py` 只要求 `route_url(url)`。新生成的编号脚本必须在模块级绑定 `capture_url` 和 `render_capture`，并继承 `SiteScript`。
+`load_script_module()` 会在导入后附加 `__webarchiver_contract_report__`，`webarchiver script-doctor <script.py>` 会直接输出同一份契约报告。报告按 `schema`、`capture`、`render`、`discovery`、`router` 分组列出入口点，并包含 capabilities、DDL intent、render hook 和缺失必需 hook。普通 crawler script 必须满足上述 schema、capture 与 kind-aware render hook；route package 的 `router.py` 只要求 `route_url(url)`。新生成的编号脚本必须在模块级绑定 `capture_url` 和 `render_capture`，并继承 `SiteScript`。
 
 ## 轻量 route package manifest
 
@@ -150,9 +150,9 @@ Reviewed and promoted packages 会走正常 trusted execution path，而不再�
 
 ### SiteScript 默认抓取与反爬 hook
 
-AI / route package 里的编号脚本默认继承 `scripts.system.site_script_base.SiteScript`。这个基类的默认 `fetch()` 走平台 `CaptureOrchestrator`，先 requests，再按检测结果进入 browser、Cloudflare/captcha 外部 solver、login 或 proxy tier；升级链路无法通过时以 `blocked` 结果收尾（没有人工 handoff tier）。需要定制时可覆盖 provider seam——`capture_settings()`、`capture_orchestrator()`、`capture_providers()`、`capture_postprocessors()`（`scripts/system/site_script_base.py`）。被动限速也属于脚本扩展点：`rate_limit_windows=None` 使用运维默认，显式 tuple 完整替换默认（可以加严或放宽），`()` 表示该 routed script 不限速；需要按 URL 决策时可覆盖 `reserve_rate_limit(apex_id, *, url, cost)`，直接返回 `True` 放行而不消费 LRU。
+AI / route package 里的编号脚本默认继承 `scripts.system.site_script_base.SiteScript`。这个基类先把 GET/POST 归一化为 `ScriptRequestSpec`，再由 `request_transport(request_spec)` 执行平台受网络策略保护的 HTTP 请求；模板不携带 transport module 参数。确需特殊传输的手写脚本只能覆盖这一 typed hook，并对完整 spec 明确支持或拒绝，不能定义 URL-only transport。默认 `fetch()` 走平台 `CaptureOrchestrator`，先 requests，再按检测结果进入 browser、Cloudflare/captcha 外部 solver、login 或 proxy tier；升级链路无法通过时以 `blocked` 结果收尾（没有人工 handoff tier）。需要定制时可覆盖 provider seam——`capture_settings()`、`capture_orchestrator()`、`capture_providers()`、`capture_postprocessors()`（`scripts/system/site_script_base.py`）。被动限速也属于脚本扩展点：`rate_limit_windows=None` 使用运维默认，显式 tuple 完整替换默认（可以加严或放宽），`()` 表示该 routed script 不限速；需要按 URL 决策时可覆盖 `reserve_rate_limit(apex_id, *, url, cost)`，直接返回 `True` 放行而不消费 LRU。
 
-主动计划和自由函数脚本可使用 `webarchiver.script_api.network_gateway()`，或直接调用 `fetch_http` / `fetch_playwright`。`fetch_http` 固定走普通 HTTP GET/POST，`fetch_playwright` 固定走 Playwright 浏览器 GET；两者返回同一种 `FetchResponse`：`content`（以及别名 `body`）始终是原始 `bytes`，另有 `status_code`、`content_type` 和规范化的 `cookies`，不公开完整响应 headers。它们自动计入主动计划的切片预算，但**不自动限速**；需要礼貌限速时，脚本先显式调用 `reserve_rate_limit(url, windows=..., cost=...)`，消费该 plan 子进程内共享的 apex fixed-window LRU。policy 是一组 AND 关系的 `(duration_seconds, capacity)` windows；一次 reserve 的正整数 cost 会在允许后原子加入所有窗口。未显式给 cost 时，主动 API 按发送前 URL 分类：document/HTML 或无法判断的类型 cost=10，明确非 HTML 静态资源、数据或压缩包 cost=1；显式正整数可覆盖分类。若 cost 大于任一窗口 capacity，则该请求永远无法准入，API 会立即抛 `ValueError`，不会返回零等待重试。它们也不建 `get_urls`、capture 或 artifact 行。文本和 JSON 由脚本按站点实际编码自行解码。需要保存时显式调用 `store_artifact`/表 API，需要完整平台捕获时显式调用 `capture_routed_url`，需要被动复扫时显式调用 `submit_url`。长 CPU/DB 循环应只在游标或批次真正推进后调用 `plan_progress()`，供无进展 watchdog 判断。脚本也可直接使用其他网络库；这类请求既不自动计入 gateway 预算，也不自动限速，除非脚本在发送前同样显式 reserve。当前自定义表使用数据库全局表名；schema 相同时可由多个域名共享并用域名/计划键区分，平台不做自动隔离。
+主动计划和自由函数脚本可使用 `webarchiver.script_api.network_gateway()`，或直接调用 `fetch_http` / `fetch_playwright`。`fetch_http` 固定走普通 HTTP GET/POST，`fetch_playwright` 固定走 Playwright 浏览器 GET；两者返回同一种 `FetchResponse`：`body` 始终是原始 `bytes`，另有 `status_code`、`content_type` 和规范化的 `cookies`，不公开完整响应 headers。它们自动计入主动计划的切片预算，但**不自动限速**；需要礼貌限速时，脚本先显式调用 `reserve_rate_limit(url, windows=..., cost=...)`，消费该 plan 子进程内共享的 apex fixed-window LRU。policy 是一组 AND 关系的 `(duration_seconds, capacity)` windows；一次 reserve 的正整数 cost 会在允许后原子加入所有窗口。未显式给 cost 时，主动 API 按发送前 URL 分类：document/HTML 或无法判断的类型 cost=10，明确非 HTML 静态资源、数据或压缩包 cost=1；显式正整数可覆盖分类。若 cost 大于任一窗口 capacity，则该请求永远无法准入，API 会立即抛 `ValueError`，不会返回零等待重试。它们也不建 `get_urls`、capture 或 artifact 行。文本和 JSON 由脚本按站点实际编码自行解码。需要保存时显式调用 `store_artifact`/表 API，需要完整平台捕获时显式调用 `capture_routed_url`，需要被动复扫时显式调用 `submit_url`。长 CPU/DB 循环应只在游标或批次真正推进后调用 `plan_progress()`，供无进展 watchdog 判断。脚本也可直接使用其他网络库；这类请求既不自动计入 gateway 预算，也不自动限速，除非脚本在发送前同样显式 reserve。当前自定义表使用数据库全局表名；schema 相同时可由多个域名共享并用域名/计划键区分，平台不做自动隔离。
 
 ## 脚本模板
 
@@ -163,7 +163,7 @@ AI / route package 里的编号脚本默认继承 `scripts.system.site_script_ba
 模板应优先体现：
 
 - 继承基线脚本基类
-- 绑定 transport
+- 继承平台 typed request transport
 - 导出标准 hook
 
 ## 渲染规则

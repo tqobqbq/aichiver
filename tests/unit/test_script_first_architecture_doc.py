@@ -28,7 +28,8 @@ def test_architecture_describes_platform_kernel_and_script_packages() -> None:
     assert "capability_policy" in architecture
     assert "template generation injects default capability_policy" in architecture
     assert "capability_policy must be allowed" in architecture
-    assert "allowed generated-script transport" in architecture
+    assert "typed HTTP request transport" in architecture
+    assert "不再注入或选择 transport module" in architecture
     assert "轮转扫描" in architecture
     assert "完成水位" in architecture
     assert "`get_urls`" in architecture

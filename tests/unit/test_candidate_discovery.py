@@ -6,8 +6,14 @@ from types import SimpleNamespace
 import pytest
 
 from webarchiver.ai.online_model import HashedFtrlModel, ModelPrediction
-from webarchiver.candidate_discovery.config import policy_from_json
+from webarchiver.candidate_discovery.config import (
+    FastFeedbackProbabilities,
+    policy_from_json,
+)
 from webarchiver.candidate_discovery.fast_feedback import FAST_LANE, FastFeedbackLane, choose_fast_feedback
+from webarchiver.candidate_discovery.fast_feedback_policy import (
+    FastFeedbackProbabilityController,
+)
 from webarchiver.candidate_discovery.hard_filters import apply_hard_filters, normalize_url
 from webarchiver.candidate_discovery.pending import PENDING_TRAINING_FEATURES, PendingTrainingFeatureCache
 from webarchiver.candidate_discovery.priority import fuse_priority, ml_priority_adjustment
@@ -17,7 +23,13 @@ from webarchiver.candidate_discovery.pipeline import (
     evaluate_html_url_candidate,
     extract_html_url_candidates,
 )
-from webarchiver.candidate_discovery.types import CandidateScore, HtmlDiscoveryContext, UrlCandidate
+from webarchiver.candidate_discovery.types import (
+    CandidateScore,
+    DiscoveredUrlStage,
+    FastFeedbackClass,
+    HtmlDiscoveryContext,
+    UrlCandidate,
+)
 from webarchiver.scoring.link_context import LinkDomContext
 from webarchiver.scoring.topic_profile import TopicProfile, TopicSeedUrl
 
@@ -33,6 +45,10 @@ def _policy(**overrides):
         **overrides,
     }
     return policy_from_json(payload)
+
+
+def _feedback_probabilities(value: float) -> dict[str, float]:
+    return FastFeedbackProbabilities(value, value, value).as_dict()
 
 
 def _candidate(url: str, **kwargs) -> UrlCandidate:
@@ -58,17 +74,28 @@ def _profile() -> TopicProfile:
 
 
 class _Context:
-    def __init__(self) -> None:
+    def __init__(self, history_class: FastFeedbackClass = FastFeedbackClass.NEW) -> None:
         self.db = object()
         self.ingested: list[tuple[str, str]] = []
         self.url_rows: list[SimpleNamespace] = []
         self.apex = SimpleNamespace(id=1, status="active")
+        self.history_class = history_class
 
-    def ingest_discovered_url(self, url: str, method_name: str = "get"):
-        self.ingested.append((url, method_name))
-        row = SimpleNamespace(id=len(self.ingested), score=0, topic_score=0, uncertainty=100)
+    def ingest_discovered_url(self, url: str, *, score: int, topic_score: int, uncertainty: int):
+        self.ingested.append((url, "get"))
+        row = SimpleNamespace(
+            id=len(self.ingested),
+            score=score,
+            topic_score=topic_score,
+            uncertainty=uncertainty,
+        )
         self.url_rows.append(row)
-        return row
+        return DiscoveredUrlStage(
+            accepted=True,
+            canonical_url=url,
+            url_id=row.id,
+            fast_feedback_class=self.history_class,
+        )
 
     def get_or_create_apex_domain(self, url: str):
         return self.apex
@@ -324,7 +351,11 @@ def test_banned_domain_never_admits() -> None:
 
 def test_ingest_html_links_admits_scores_and_selects_fast_feedback() -> None:
     FAST_LANE.clear()
-    policy = _policy(admit_threshold=10, admit_floor=1, fast_feedback_probability=1.0)
+    policy = _policy(
+        admit_threshold=10,
+        admit_floor=1,
+        fast_feedback_probabilities=_feedback_probabilities(1.0),
+    )
     ingestor = DiscoveredUrlIngestor(policy=policy, rng=_FixedRandom(0.0))
     ctx = _Context()
     result = ingestor.ingest_html_links(
@@ -340,6 +371,10 @@ def test_ingest_html_links_admits_scores_and_selects_fast_feedback() -> None:
     # the fast-feedback pick is the HTML link, never the asset
     picked = next(item for item in result.discovered if item["url_id"] == result.fast_feedback_url_id)
     assert picked["url"] == "https://example.com/topic/maria"
+    assert picked["fast_feedback_class"] == "new"
+    assert result.fast_feedback["reason"] == "published"
+    assert result.fast_feedback["priority_class"] == "new"
+    assert result.fast_feedback["probability"] == 1.0
     assert FAST_LANE.pop() == result.fast_feedback_url_id
     pending = PENDING_TRAINING_FEATURES.pop(result.fast_feedback_url_id)
     assert pending is not None
@@ -351,7 +386,11 @@ def test_ingest_html_links_admits_scores_and_selects_fast_feedback() -> None:
 
 
 def test_ingest_html_links_deduplicates_canonical_variants() -> None:
-    policy = _policy(admit_threshold=10, admit_floor=1, fast_feedback_probability=0.0)
+    policy = _policy(
+        admit_threshold=10,
+        admit_floor=1,
+        fast_feedback_probabilities=_feedback_probabilities(0.0),
+    )
     ingestor = DiscoveredUrlIngestor(policy=policy, rng=_FixedRandom(0.0))
     ctx = _Context()
     result = ingestor.ingest_html_links(
@@ -367,7 +406,11 @@ def test_ingest_html_links_deduplicates_canonical_variants() -> None:
 
 
 def test_duplicate_url_keeps_strongest_html_structure_evidence() -> None:
-    policy = _policy(admit_threshold=10, admit_floor=1, fast_feedback_probability=0.0)
+    policy = _policy(
+        admit_threshold=10,
+        admit_floor=1,
+        fast_feedback_probabilities=_feedback_probabilities(0.0),
+    )
     ingestor = DiscoveredUrlIngestor(policy=policy, rng=_FixedRandom(0.0))
     ctx = _Context()
 
@@ -397,7 +440,11 @@ def test_duplicate_url_keeps_strongest_html_structure_evidence() -> None:
 
 
 def test_ingest_html_links_exposes_html_context_to_script_hooks() -> None:
-    policy = _policy(admit_threshold=10, admit_floor=1, fast_feedback_probability=0.0)
+    policy = _policy(
+        admit_threshold=10,
+        admit_floor=1,
+        fast_feedback_probabilities=_feedback_probabilities(0.0),
+    )
     ingestor = DiscoveredUrlIngestor(policy=policy, rng=_FixedRandom(0.0))
     ctx = _Context()
     observed: list[tuple[str | None, str | None, bool]] = []
@@ -456,7 +503,11 @@ def test_ingest_network_urls_scores_as_assets_of_source_page() -> None:
 
 
 def test_diagnostics_show_admission_stage() -> None:
-    policy = _policy(admit_threshold=10, admit_floor=1, fast_feedback_probability=0.0)
+    policy = _policy(
+        admit_threshold=10,
+        admit_floor=1,
+        fast_feedback_probabilities=_feedback_probabilities(0.0),
+    )
     ingestor = DiscoveredUrlIngestor(policy=policy, rng=_FixedRandom(0.0))
     ctx = _Context()
     result = ingestor.ingest_html_links(
@@ -543,9 +594,17 @@ def test_anchor_score_and_features_ignore_url_and_link_metadata() -> None:
 # --- fast feedback -------------------------------------------------------------
 
 
-def _admitted(url: str, url_id: int, priority: int, uncertainty: int = 100) -> UrlCandidate:
+def _admitted(
+    url: str,
+    url_id: int,
+    priority: int,
+    uncertainty: int = 100,
+    *,
+    history_class: FastFeedbackClass = FastFeedbackClass.NEW,
+) -> UrlCandidate:
     candidate = _candidate(url)
     candidate.url_id = url_id
+    candidate.fast_feedback_class = history_class
     candidate.score = CandidateScore(
         priority_score=priority,
         uncertainty_score=uncertainty,
@@ -555,19 +614,20 @@ def _admitted(url: str, url_id: int, priority: int, uncertainty: int = 100) -> U
 
 
 def test_choose_fast_feedback_skips_resource_nodes_and_has_no_min_score() -> None:
-    policy = _policy(fast_feedback_probability=1.0)
+    policy = _policy(fast_feedback_probabilities=_feedback_probabilities(1.0))
     anchor_with_asset_suffix = _admitted("https://example.com/app.js", 1, 0)
     resource = _admitted("https://example.com/runtime", 2, 90)
     resource.source_attr = "src"
     resource.source_selector = "script[src]"
 
-    choice = choose_fast_feedback(
+    decision = choose_fast_feedback(
         [anchor_with_asset_suffix, resource],
         policy=policy,
         rng=_FixedRandom(0.0),
     )
 
-    assert choice is anchor_with_asset_suffix
+    assert decision.candidate is anchor_with_asset_suffix
+    assert decision.priority_class == FastFeedbackClass.NEW
 
 
 def test_default_evaluation_exposes_cold_model_confidence(monkeypatch) -> None:
@@ -603,13 +663,91 @@ def test_default_evaluation_exposes_cold_model_confidence(monkeypatch) -> None:
 
 
 def test_choose_fast_feedback_respects_probability_gate() -> None:
-    policy = _policy(fast_feedback_probability=0.5)
+    policy = _policy(fast_feedback_probabilities=_feedback_probabilities(0.5))
     candidate = _admitted("https://example.com/x", 1, 50)
-    assert choose_fast_feedback([candidate], policy=policy, rng=_FixedRandom(0.9)) is None
+    decision = choose_fast_feedback([candidate], policy=policy, rng=_FixedRandom(0.9))
+    assert decision.candidate is None
+    assert decision.reason == "probability_rejected"
+
+
+def test_fast_feedback_uses_strict_history_priority_before_weight() -> None:
+    policy = _policy(fast_feedback_probabilities=_feedback_probabilities(1.0))
+    fetched = _admitted(
+        "https://example.com/fetched",
+        1,
+        100,
+        history_class=FastFeedbackClass.EXISTING_FETCHED,
+    )
+    new = _admitted("https://example.com/new", 2, 100)
+    unfetched = _admitted(
+        "https://example.com/unfetched",
+        3,
+        1,
+        history_class=FastFeedbackClass.EXISTING_UNFETCHED,
+    )
+
+    decision = choose_fast_feedback(
+        [fetched, new, unfetched],
+        policy=policy,
+        rng=_FixedRandom(0.0),
+    )
+
+    assert decision.candidate is unfetched
+    assert decision.priority_class == FastFeedbackClass.EXISTING_UNFETCHED
+    assert dict(decision.eligible_counts) == {
+        FastFeedbackClass.EXISTING_UNFETCHED: 1,
+        FastFeedbackClass.NEW: 1,
+        FastFeedbackClass.EXISTING_FETCHED: 1,
+    }
+
+
+def test_fast_feedback_probability_failure_never_falls_through() -> None:
+    policy = _policy()
+    controller = FastFeedbackProbabilityController(
+        FastFeedbackProbabilities(existing_unfetched=0.0, new=1.0, existing_fetched=1.0)
+    )
+    unfetched = _admitted(
+        "https://example.com/unfetched",
+        1,
+        10,
+        history_class=FastFeedbackClass.EXISTING_UNFETCHED,
+    )
+    new = _admitted("https://example.com/new", 2, 100)
+
+    decision = choose_fast_feedback(
+        [new, unfetched],
+        policy=policy,
+        rng=_FixedRandom(0.0),
+        probabilities=controller.snapshot(),
+    )
+
+    assert decision.candidate is None
+    assert decision.reason == "probability_rejected"
+    assert decision.priority_class == FastFeedbackClass.EXISTING_UNFETCHED
+
+
+def test_ineligible_high_class_does_not_hide_lower_class() -> None:
+    policy = _policy(fast_feedback_probabilities=_feedback_probabilities(1.0))
+    unflushed = _admitted(
+        "https://example.com/unflushed",
+        -1,
+        100,
+        history_class=FastFeedbackClass.EXISTING_UNFETCHED,
+    )
+    new = _admitted("https://example.com/new", 2, 1)
+
+    decision = choose_fast_feedback(
+        [unflushed, new],
+        policy=policy,
+        rng=_FixedRandom(0.0),
+    )
+
+    assert decision.candidate is new
+    assert decision.priority_class == FastFeedbackClass.NEW
 
 
 def test_uncertainty_weighting_defaults_off_and_ignores_uncertainty() -> None:
-    policy = _policy(fast_feedback_probability=1.0)
+    policy = _policy(fast_feedback_probabilities=_feedback_probabilities(1.0))
     assert policy.fast_feedback_uncertainty_weighting is False
     from webarchiver.candidate_discovery.fast_feedback import fast_feedback_weight
 
@@ -621,7 +759,10 @@ def test_uncertainty_weighting_defaults_off_and_ignores_uncertainty() -> None:
 def test_uncertainty_weighting_on_biases_toward_uncertain_candidates() -> None:
     from webarchiver.candidate_discovery.fast_feedback import fast_feedback_weight
 
-    policy = _policy(fast_feedback_probability=1.0, fast_feedback_uncertainty_weighting=True)
+    policy = _policy(
+        fast_feedback_probabilities=_feedback_probabilities(1.0),
+        fast_feedback_uncertainty_weighting=True,
+    )
     certain = _admitted("c", 1, 40, uncertainty=0)
     uncertain = _admitted("u", 2, 40, uncertainty=100)
 
@@ -632,7 +773,10 @@ def test_uncertainty_weighting_on_biases_toward_uncertain_candidates() -> None:
 def test_uncertainty_weighting_weight_floor_holds() -> None:
     from webarchiver.candidate_discovery.fast_feedback import fast_feedback_weight
 
-    policy = _policy(fast_feedback_probability=1.0, fast_feedback_uncertainty_weighting=True)
+    policy = _policy(
+        fast_feedback_probabilities=_feedback_probabilities(1.0),
+        fast_feedback_uncertainty_weighting=True,
+    )
     assert fast_feedback_weight(_admitted("z", 1, 0, uncertainty=0), policy=policy) == 1.0
 
 
@@ -666,7 +810,11 @@ def test_full_fast_lane_means_no_pending_features_are_cached() -> None:
     FAST_LANE.clear()
     while FAST_LANE.push(-(FAST_LANE.size() + 1)):  # fill to capacity with sentinel ids
         pass
-    policy = _policy(admit_threshold=10, admit_floor=1, fast_feedback_probability=1.0)
+    policy = _policy(
+        admit_threshold=10,
+        admit_floor=1,
+        fast_feedback_probabilities=_feedback_probabilities(1.0),
+    )
     ingestor = DiscoveredUrlIngestor(policy=policy, rng=_FixedRandom(0.0))
     ctx = _Context()
 
@@ -768,6 +916,30 @@ def test_policy_rejects_removed_url_learning_fields() -> None:
 
         with pytest.raises(ValueError, match="unknown URL filter policy fields"):
             policy_from_json(payload)
+
+
+@pytest.mark.parametrize("value", [1.5, -0.1, float("nan"), float("inf"), "0.5", True])
+def test_policy_rejects_invalid_fast_feedback_probabilities(value: object) -> None:
+    probabilities: dict[str, object] = {
+        "existing_unfetched": 0.9,
+        "new": value,
+        "existing_fetched": 0.9,
+    }
+
+    with pytest.raises(ValueError, match=r"new must be in \[0, 1\]"):
+        policy_from_json({"fast_feedback_probabilities": probabilities})
+
+
+def test_policy_requires_all_fast_feedback_probability_classes() -> None:
+    with pytest.raises(ValueError, match="missing fields: existing_fetched"):
+        policy_from_json(
+            {
+                "fast_feedback_probabilities": {
+                    "existing_unfetched": 0.9,
+                    "new": 0.9,
+                }
+            }
+        )
 
 
 # --- hashed features ---------------------------------------------------------

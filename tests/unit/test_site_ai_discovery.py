@@ -69,7 +69,7 @@ def test_generated_template_binds_discover_and_receive():
 
     from webarchiver.script_runtime.templates import render_script_template
 
-    content = render_script_template("S", "webarchiver.capture.requests_capture.fetch_url", ["s_records"])
+    content = render_script_template("S", ["s_records"])
     assert "discover_urls = _SCRIPT.discover_urls" in content
     assert "receive_url = _SCRIPT.receive_url" in content
     ast.parse(content)

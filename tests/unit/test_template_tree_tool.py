@@ -197,7 +197,7 @@ def test_codec_tools_are_registered_without_old_template_aliases():
     assert induce_schema["properties"]["overwrite"]["default"] is False
 
 
-def test_executor_dispatches_codec_tools(monkeypatch):
+def test_executor_dispatches_codec_tools(monkeypatch, tmp_path):
     from webarchiver.site_ai import tool_codec
 
     samples = [
@@ -215,14 +215,28 @@ def test_executor_dispatches_codec_tools(monkeypatch):
             ["a", "b", "c"],
         ),
     )
-    execute = tool_surface.build_site_ai_tool_executor(SimpleNamespace(phase="write"))
+    execute = tool_surface.build_site_ai_tool_executor(
+        SimpleNamespace(
+            phase="build",
+            package_path=str(tmp_path),
+            apex_hostname="x.com",
+        )
+    )
 
-    induced = execute("induce_page_codec", {"limit": 2})
+    induced = execute(
+        "induce_page_codec",
+        {"limit": 2, "output_path": "0.codec.html"},
+    )
     assert induced["status"] == "ok"
     assert induced["unified"] is True
-    checked = execute("assert_codec", {"capture_id": 1, "codec_html": induced["codec_html"]})
+    assert "codec_html" not in induced
+    codec_html = (tmp_path / "0.codec.html").read_text(encoding="utf-8")
+    checked = execute("assert_codec", {"capture_id": 1, "codec_html": codec_html})
     assert checked["status"] == "ok"
-    preview = execute("render_codec_preview", {"codec_html": induced["codec_html"], "record": {"h1": "Preview"}})
+    preview = execute(
+        "render_codec_preview",
+        {"codec_html": codec_html, "record": {"h1": "Preview"}},
+    )
     assert preview["status"] == "ok" and "Preview" in preview["html"]
     assert execute("induce_page_template", {})["error"] == "unknown_tool"
 
@@ -374,7 +388,7 @@ def test_relation_scan_uses_unaffected_fields_from_drift_records():
 
 def test_merge_and_relation_tools_are_reachable_through_the_executor():
     context = tool_surface.SiteAiToolContext(
-        db=SimpleNamespace(), apex_domain_id=1, apex_hostname="x.com", phase="write"
+        db=SimpleNamespace(), apex_domain_id=1, apex_hostname="x.com", phase="build"
     )
     execute = tool_surface.build_site_ai_tool_executor(context)
     result = execute("merge_page_codecs", {"codecs": ["x"], "form_names": ["a"]})

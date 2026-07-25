@@ -98,6 +98,7 @@ def _write_valid_draft(root: Path, *, with_plans: bool = False) -> FinishArtifac
         router="router.py",
         plans=plans,
         live_checks=[{"url": "https://example.com/", "page_type": "page", "crawler": "0.py", "source_capture_ids": [1], "record_types": ["page"], "required_fields": ["source_url", "title"], "min_records": 1}],
+        knowledge={"no_candidate_reason": "test fixture produced no reusable cross-site lesson"},
     )
 
 
@@ -163,6 +164,60 @@ def test_validate_agent_draft_accepts_complete_package_and_reports_hashes(
     assert all(len(digest) == 64 for digest in hashes.values())
 
 
+def test_validate_agent_draft_rejects_every_undeclared_python_file(
+    tmp_path,
+) -> None:
+    root = tmp_path / "draft"
+    artifacts = _write_valid_draft(root, with_plans=True)
+    helpers = root / "helpers"
+    helpers.mkdir()
+    (helpers / "__init__.py").write_text("", encoding="utf-8")
+    (helpers / "secret.py").write_text("VALUE = 1\n", encoding="utf-8")
+
+    with pytest.raises(DraftValidationError) as raised:
+        validate_agent_draft(
+            draft_root=root,
+            artifacts=artifacts,
+            apex_hostname="example.com",
+        )
+
+    policy = raised.value.report["generated_code_capability_policy"]
+    assert policy["passed"] is False
+    assert policy["declared_python_files"] == ["0.py", "plans.py", "router.py"]
+    assert policy["undeclared_python_files"] == [
+        "helpers/__init__.py",
+        "helpers/secret.py",
+    ]
+    assert policy["path_issues"] == [
+        "undeclared Python file in agent draft is not allowed: helpers/__init__.py",
+        "undeclared Python file in agent draft is not allowed: helpers/secret.py",
+    ]
+
+
+def test_validate_agent_draft_rejects_unrequested_plans_module(tmp_path) -> None:
+    root = tmp_path / "draft"
+    artifacts = _write_valid_draft(root)
+    (root / "plans.py").write_text(
+        "def incremental(ctx):\n    return None\n",
+        encoding="utf-8",
+    )
+
+    with pytest.raises(DraftValidationError) as raised:
+        validate_agent_draft(
+            draft_root=root,
+            artifacts=artifacts,
+            apex_hostname="example.com",
+        )
+
+    policy = raised.value.report["generated_code_capability_policy"]
+    assert policy["passed"] is False
+    assert policy["declared_python_files"] == ["0.py", "router.py"]
+    assert policy["undeclared_python_files"] == ["plans.py"]
+    assert policy["path_issues"] == [
+        "undeclared Python file in agent draft is not allowed: plans.py"
+    ]
+
+
 def test_validate_agent_draft_accepts_live_check_matching_codec_contract(
     tmp_path,
 ) -> None:
@@ -183,6 +238,7 @@ def test_validate_agent_draft_accepts_live_check_matching_codec_contract(
                 "min_records": 1,
             }
         ],
+        knowledge={"no_candidate_reason": "test fixture produced no reusable cross-site lesson"},
     )
 
     report = validate_agent_draft(
@@ -246,6 +302,7 @@ def test_validate_agent_draft_rejects_unexecutable_live_check_contract(
                 "media_fields": [raw_media_field],
             }
         ],
+        knowledge={"no_candidate_reason": "test fixture produced no reusable cross-site lesson"},
     )
 
     with pytest.raises(DraftValidationError) as raised:
@@ -308,6 +365,255 @@ def test_validate_agent_draft_reports_all_python_contract_failures(tmp_path) -> 
     assert raised.value.report["status"] == "failed"
 
 
+def test_validate_agent_draft_rejects_generated_code_capability_bypasses(
+    tmp_path,
+) -> None:
+    root = tmp_path / "draft"
+    artifacts = _write_valid_draft(root, with_plans=True)
+    (root / "0.py").write_text(
+        "import os\n" + _script_source() + "\nsecret = os.environ.get('TOKEN')\n",
+        encoding="utf-8",
+    )
+    (root / "router.py").write_text(
+        "import requests\ndef route_url(url):\n    return '0.py'\n",
+        encoding="utf-8",
+    )
+    (root / "plans.py").write_text(
+        "from sqlalchemy import text\n"
+        "def incremental(ctx):\n    return ctx.db.execute(text('select 1'))\n",
+        encoding="utf-8",
+    )
+
+    with pytest.raises(DraftValidationError) as raised:
+        validate_agent_draft(
+            draft_root=root,
+            artifacts=artifacts,
+            apex_hostname="example.com",
+        )
+
+    policy = raised.value.report["generated_code_capability_policy"]
+    assert policy["passed"] is False
+    assert set(policy["issues"]) == {"0.py", "router.py", "plans.py"}
+    issues = "\n".join(raised.value.issues)
+    assert "import os is not allowed" in issues
+    assert "attribute environ is not allowed" in issues
+    assert "import requests is not allowed" in issues
+    assert "import sqlalchemy is not allowed" in issues
+    assert "attribute db is not allowed" in issues
+
+
+def test_generated_code_capability_policy_accepts_public_script_interfaces(
+    tmp_path,
+) -> None:
+    source = tmp_path / "crawler.py"
+    source.write_text(
+        "from pathlib import Path as _Path\n"
+        "from urllib.parse import urlsplit\n"
+        "from webarchiver.script_api import fetch_http, store_artifact\n"
+        "package_dir = str(_Path(__file__).resolve().parent)\n"
+        "def fetch(url):\n"
+        "    host = urlsplit(url).hostname\n"
+        "    return fetch_http(url) if host else None\n",
+        encoding="utf-8",
+    )
+
+    assert agent_draft_validation.validate_generated_code_capabilities(source) == []
+
+
+def test_generated_code_capability_policy_is_scoped_by_module_role(
+    tmp_path,
+) -> None:
+    router = tmp_path / "router.py"
+    router.write_text(
+        "from urllib.parse import urlsplit\n"
+        "def route_url(url):\n"
+        "    return '0.py' if urlsplit(url).scheme in {'http', 'https'} else ''\n",
+        encoding="utf-8",
+    )
+    assert agent_draft_validation.validate_generated_code_capabilities(router) == []
+
+    plans = tmp_path / "plans.py"
+    plans.write_text(
+        "import json\n"
+        "from datetime import datetime, timezone\n"
+        "from webarchiver.script_api import plan_progress\n"
+        "def incremental(ctx):\n"
+        "    plan_progress()\n"
+        "    return json.dumps({'at': datetime.now(timezone.utc).isoformat()})\n",
+        encoding="utf-8",
+    )
+    assert agent_draft_validation.validate_generated_code_capabilities(plans) == []
+
+    public_api = tmp_path / "shared.py"
+    public_api.write_text(
+        "from webarchiver.script_api import fetch_http\n"
+        "def fetch(url):\n"
+        "    return fetch_http(url)\n",
+        encoding="utf-8",
+    )
+    assert agent_draft_validation.validate_generated_code_capabilities(
+        public_api,
+        role="crawler",
+    ) == []
+    assert agent_draft_validation.validate_generated_code_capabilities(
+        public_api,
+        role="plans",
+    ) == []
+    assert any(
+        "webarchiver.script_api" in issue
+        for issue in agent_draft_validation.validate_generated_code_capabilities(
+            public_api,
+            role="router",
+        )
+    )
+
+    plan_filesystem = tmp_path / "plan_filesystem.py"
+    plan_filesystem.write_text(
+        "from pathlib import Path\n"
+        "def incremental(ctx):\n"
+        "    return Path(__file__).parent\n",
+        encoding="utf-8",
+    )
+    assert any(
+        "pathlib" in issue
+        for issue in agent_draft_validation.validate_generated_code_capabilities(
+            plan_filesystem,
+            role="plans",
+        )
+    )
+
+
+@pytest.mark.parametrize(
+    ("source", "expected"),
+    [
+        (
+            "from scripts.system.baseline_script_base import SessionLocal as Safe\n",
+            "import from scripts.system.baseline_script_base is not in the generated-code allowlist",
+        ),
+        (
+            "from webarchiver import db as harmless\n",
+            "internal import webarchiver is not allowed",
+        ),
+        ("g = open\ndef run():\n    return g('/tmp/x')\n", "name open is not allowed"),
+        (
+            "def run():\n    return __builtins__['open']('/tmp/x').read()\n",
+            "name __builtins__ is not allowed",
+        ),
+        (
+            "import statistics\ndef run(values):\n    return statistics.mean(values)\n",
+            "import statistics is not in the generated-code allowlist",
+        ),
+        (
+            "from webarchiver.script_api import current_runtime as helper\n",
+            "import current_runtime from webarchiver.script_api is not in the generated-code allowlist",
+        ),
+        (
+            "from pathlib import Path as P\ndef run():\n    return P('relative').stat()\n",
+            "pathlib.Path is allowed only for the standard Path(__file__) package scaffold",
+        ),
+        (
+            "from pathlib import Path as P\nQ = P\n",
+            "pathlib.Path may not be aliased or passed as a value",
+        ),
+    ],
+)
+def test_generated_code_capability_policy_is_default_deny_and_alias_safe(
+    tmp_path,
+    source: str,
+    expected: str,
+) -> None:
+    path = tmp_path / "generated.py"
+    path.write_text(source, encoding="utf-8")
+
+    assert any(
+        expected in issue
+        for issue in agent_draft_validation.validate_generated_code_capabilities(path)
+    )
+
+
+def test_capability_failure_blocks_router_import_during_historical_validation(
+    monkeypatch,
+    tmp_path,
+) -> None:
+    root = tmp_path / "draft"
+    artifacts = _write_valid_draft(root)
+    (root / "router.py").write_text(
+        "from webarchiver import db as hidden\n"
+        "def route_url(url):\n    return '0.py'\n",
+        encoding="utf-8",
+    )
+    monkeypatch.setattr(
+        agent_draft_validation,
+        "historical_html_samples_for_apex",
+        lambda *_args, **_kwargs: pytest.fail(
+            "historical routing must not begin after capability failure"
+        ),
+    )
+
+    with Session() as db, pytest.raises(DraftValidationError) as raised:
+        validate_agent_draft(
+            draft_root=root,
+            artifacts=artifacts,
+            apex_hostname="example.com",
+            db=db,
+            apex_domain_id=7,
+            storage_factory=lambda: object(),
+        )
+
+    assert raised.value.report["historical_sample_count"] == 0
+    assert raised.value.report["generated_code_capability_policy"]["passed"] is False
+
+
+def test_undeclared_python_file_blocks_historical_routing(
+    monkeypatch,
+    tmp_path,
+) -> None:
+    root = tmp_path / "draft"
+    artifacts = _write_valid_draft(root)
+    helpers = root / "helpers"
+    helpers.mkdir()
+    (helpers / "secret.py").write_text("VALUE = 1\n", encoding="utf-8")
+    historical_loader_called = False
+
+    def fake_historical(*_args, **_kwargs):
+        nonlocal historical_loader_called
+        historical_loader_called = True
+        return [
+            {
+                "capture_id": 1,
+                "url": "https://example.com/items/1",
+                "html": "<main><h1>Alpha</h1></main>",
+            }
+        ]
+
+    monkeypatch.setattr(
+        agent_draft_validation,
+        "historical_html_samples_for_apex",
+        fake_historical,
+    )
+    monkeypatch.setattr(
+        agent_draft_validation,
+        "route_samples_to_codecs",
+        lambda *_args, **_kwargs: pytest.fail(
+            "historical routing must not begin with undeclared Python files"
+        ),
+    )
+
+    with Session() as db, pytest.raises(DraftValidationError) as raised:
+        validate_agent_draft(
+            draft_root=root,
+            artifacts=artifacts,
+            apex_hostname="example.com",
+            db=db,
+            apex_domain_id=7,
+            storage_factory=lambda: object(),
+        )
+
+    assert historical_loader_called is False
+    assert raised.value.report["historical_sample_count"] == 0
+    assert raised.value.report["generated_code_capability_policy"]["passed"] is False
+
+
 def test_validate_agent_draft_rejects_unsafe_paths_and_non_bijective_artifacts(
     tmp_path,
 ) -> None:
@@ -319,6 +625,7 @@ def test_validate_agent_draft_rejects_unsafe_paths_and_non_bijective_artifacts(
         codecs=["1.codec.html"],
         router="../router.py",
         live_checks=[{"url": "https://example.com/", "page_type": "page", "crawler": "0.py", "source_capture_ids": [1], "record_types": ["page"], "required_fields": ["source_url", "title"], "min_records": 1}],
+        knowledge={"no_candidate_reason": "test fixture produced no reusable cross-site lesson"},
     )
 
     with pytest.raises(DraftValidationError) as raised:
@@ -1584,6 +1891,7 @@ def _detail_artifacts(*, primary_field: str) -> FinishArtifacts:
                 "primary_content_fields": [primary_field],
             }
         ],
+        knowledge={"no_candidate_reason": "test fixture produced no reusable cross-site lesson"},
     )
 
 
@@ -1702,10 +2010,12 @@ def test_validate_agent_draft_accepts_reader_facing_detail_primary_content(
     assert report["runtime_contract_issues"] == []
 
 
-def test_validate_agent_draft_defers_runtime_only_detail_content_to_live(
+def test_validate_agent_draft_rejects_runtime_only_detail_primary_content(
     monkeypatch,
     tmp_path,
 ) -> None:
+    """Deferring every primary field to runtime enrichment is the r104 false
+    positive: historical validation proves nothing about detail content."""
     root = tmp_path / "draft"
     _write_valid_draft(root)
     runtime_codec = to_codec_html(
@@ -1752,22 +2062,24 @@ def test_validate_agent_draft_defers_runtime_only_detail_content_to_live(
     )
 
     with Session() as db:
-        report = validate_agent_draft(
-            draft_root=root,
-            artifacts=_detail_artifacts(primary_field="body"),
-            apex_hostname="example.com",
-            db=db,
-            apex_domain_id=7,
-            storage_factory=lambda: object(),
-            strict_live_contract=True,
-        )
+        with pytest.raises(DraftValidationError) as excinfo:
+            validate_agent_draft(
+                draft_root=root,
+                artifacts=_detail_artifacts(primary_field="body"),
+                apex_hostname="example.com",
+                db=db,
+                apex_domain_id=7,
+                storage_factory=lambda: object(),
+                strict_live_contract=True,
+            )
 
-    assert report["status"] == "ok"
-    assert report["primary_content_issues"] == []
+    report = excinfo.value.report
+    assert any(
+        "deferred to runtime_enrichment" in issue for issue in excinfo.value.issues
+    )
     assert report["primary_content_evidence"][0][
         "runtime_enrichment_fields_deferred_to_live"
     ] == ["body"]
-    assert report["runtime_contract_issues"] == []
 
 
 def test_runtime_contract_projects_unlisted_codec_fields_before_assertion() -> None:
@@ -1893,3 +2205,96 @@ def test_router_contract_failure_is_a_replace_entire_file_target() -> None:
         ],
         "replace_entire_file": True,
     }
+
+
+def _overmask_template(parts: list) -> tuple:
+    template = Template(
+        page_type="article-detail",
+        meta={
+            "apex_hostname": "example.com",
+            "record_schema": {
+                "record_type": "article",
+                "required_fields": ["source_url"],
+                "optional_fields": [],
+                "key_fields": ["source_url"],
+            },
+        },
+        parts=parts,
+    )
+    # assert_extract accepts the template directly; the audit needs no
+    # governance-normalized contract, so bypass prepare_codec_template.
+    return template, template
+
+
+def test_overmask_audit_rejects_empty_extraction_behind_masks() -> None:
+    """r104 shape: assert-depth=none over the whole page, zero stored fields."""
+    from webarchiver.site_ai.template_tree.model import Hole as ModelHole
+
+    body = Template(parts=["<main>anything</main>"])
+    template, plan = _overmask_template(
+        [
+            "<html><body>",
+            ModelHole(field="page", kind="scope", body=body, assert_depth="none"),
+            "</body></html>",
+        ]
+    )
+    issue, evidence = agent_draft_validation._overmask_audit(
+        "0.codec.html",
+        template,
+        plan,
+        [
+            {
+                "capture_id": 1,
+                "url": "https://example.com/items/1",
+                "html": "<html><body><main>Alpha content</main></body></html>",
+            }
+        ],
+    )
+
+    assert issue is not None
+    assert "masking, not extraction" in issue or "field_key_count=0" in issue
+    assert evidence["empty_record_samples"] == 1
+    assert evidence["samples"][0]["extracted_field_keys"] == []
+
+
+def test_overmask_audit_accepts_real_extraction() -> None:
+    template, plan = _overmask_template(
+        ["<main><h1>", Hole(field="title"), "</h1></main>"]
+    )
+    issue, evidence = agent_draft_validation._overmask_audit(
+        "0.codec.html",
+        template,
+        plan,
+        [
+            {
+                "capture_id": 1,
+                "url": "https://example.com/items/1",
+                "html": "<main><h1>Alpha</h1></main>",
+            }
+        ],
+    )
+
+    assert issue is None
+    assert evidence["empty_record_samples"] == 0
+    assert evidence["samples"][0]["extracted_field_key_count"] >= 1
+
+
+def test_overmask_audit_rejects_codec_without_stored_fields() -> None:
+    from webarchiver.site_ai.template_tree.model import Hole as ModelHole
+
+    template, plan = _overmask_template(
+        [
+            "<main>",
+            ModelHole(field="noise", volatile=True, opaque=True),
+            "</main>",
+        ]
+    )
+    issue, _evidence = agent_draft_validation._overmask_audit(
+        "0.codec.html",
+        template,
+        plan,
+        [],
+    )
+
+    assert issue is not None
+    assert "no stored extractable fields" in issue

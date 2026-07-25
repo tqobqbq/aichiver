@@ -94,6 +94,12 @@ _EDIT_CODEC_CONTRACT_KEYS = frozenset(
 def _induce_page_codec(context: Any, arguments: dict[str, object]) -> dict[str, object]:
     detail = _detail(arguments)
     output = _induction_output(context, arguments)
+    phase = str(getattr(context, "phase", "") or "").strip().lower()
+    if output is None and phase == "build":
+        raise ValueError(
+            "output_path is required during autonomous authoring; write the "
+            "complete codec atomically and use the bounded returned summary"
+        )
     if output is None and "detail" not in arguments:
         detail = "full"
     if detail == "compact" and output is None:
@@ -170,18 +176,15 @@ def _induction_output(
         if "overwrite" in arguments:
             raise ValueError("overwrite requires output_path")
         return None
-    if str(getattr(context, "phase", "") or "").strip().lower() not in {
-        "build",
-        "write",
-    }:
-        raise ValueError("output_path requires an active write draft")
+    if str(getattr(context, "phase", "") or "").strip().lower() != "build":
+        raise ValueError("output_path requires an active build draft")
     root_value = getattr(context, "package_path", None)
     if not isinstance(root_value, str) or not root_value.strip():
-        raise ValueError("output_path requires an active write draft")
+        raise ValueError("output_path requires an active build draft")
 
     relative = Path(_required_text(raw_output, "output_path"))
     if relative.is_absolute():
-        raise ValueError("output_path must be relative to the active write draft")
+        raise ValueError("output_path must be relative to the active build draft")
     if ".." in relative.parts:
         raise ValueError("output_path must not contain '..'")
     if not relative.name.endswith(".codec.html"):
@@ -432,9 +435,18 @@ def _edit_codec_contract(
         if not isinstance(raw_action, dict):
             raise ValueError("each field_actions item must be an object")
         action = str(raw_action.get("action") or "").strip().lower()
-        if action not in {"rename", "opaque", "noextract", "volatile", "derive_identity"}:
+        if action not in {
+            "rename",
+            "opaque",
+            "unopaque",
+            "noextract",
+            "volatile",
+            "derive_identity",
+            "assert_scope",
+        }:
             raise ValueError(
-                "field action must be one of rename, opaque, noextract, volatile, derive_identity"
+                "field action must be one of rename, opaque, unopaque, noextract, "
+                "volatile, derive_identity, assert_scope"
             )
         requested = _required_text(raw_action.get("field"), "field_actions.field")
         paths = _codec_hole_paths(template)
@@ -460,6 +472,58 @@ def _edit_codec_contract(
             hole.volatile = False
             hole.derive = None
             applied.append({"action": action, "path": path, "field": old_field})
+            # An identity-derived copy carries the same value as its source:
+            # confirmed-boilerplate source means the copy is boilerplate too.
+            # Cascade so opaque never strands a dangling derive reference.
+            for dependent_path, dependent in _codec_hole_paths(template).items():
+                if (
+                    dependent is not hole
+                    and isinstance(dependent.derive, list)
+                    and len(dependent.derive) == 2
+                    and dependent.derive[0] == "identity"
+                    and isinstance(dependent.derive[1], dict)
+                    and dependent.derive[1].get("field") == old_field
+                ):
+                    dependent.opaque = True
+                    dependent.default = False
+                    dependent.volatile = False
+                    dependent.derive = None
+                    applied.append(
+                        {
+                            "action": "opaque",
+                            "path": dependent_path,
+                            "field": dependent.field,
+                            "cascaded_from": old_field,
+                        }
+                    )
+        elif action == "unopaque":
+            # Anti-overmask remedy: restore assertion/extraction on a hole
+            # previously hidden behind opaque so validation sees real data.
+            hole.opaque = False
+            applied.append({"action": action, "path": path, "field": old_field})
+        elif action == "assert_scope":
+            depth = str(raw_action.get("assert_depth") or "").strip().lower()
+            if depth not in {"deep", "structure", "self", "none"}:
+                raise ValueError(
+                    "field_actions.assert_depth must be one of deep, structure, self, none"
+                )
+            if hole.kind != "scope":
+                raise ValueError(
+                    f"field {requested!r} is not a scope; assert_scope requires a scope node"
+                )
+            old_depth = hole.assert_depth
+            hole.assert_depth = depth
+            if depth in {"deep", "structure"}:
+                hole.extract = True
+            applied.append(
+                {
+                    "action": action,
+                    "path": path,
+                    "field": old_field,
+                    "old_assert_depth": old_depth,
+                    "assert_depth": depth,
+                }
+            )
         elif action == "noextract":
             if hole.kind != "scope":
                 raise ValueError(
@@ -575,6 +639,7 @@ def _edit_codec_contract(
                 raise ValueError(f"contract.{key} must be an object or list")
             template.meta[key] = value
 
+    _prune_dangling_derive_rules(template)
     prepared = prepare_codec_template(
         template,
         apex_hostname=str(getattr(context, "apex_hostname", "") or "") or None,
@@ -609,6 +674,21 @@ def _edit_codec_contract(
         ),
         "next_tool": "validate_codec",
     }
+
+
+def _prune_dangling_derive_rules(template: Any) -> None:
+    """Drop meta.derives rules whose hole no longer derives (opaque cascade)."""
+    meta = template.meta if isinstance(template.meta, dict) else None
+    rules = meta.get("derives") if meta else None
+    if not isinstance(rules, dict):
+        return
+    derived_fields = {
+        hole.field for hole in template.walk_holes() if hole.derive is not None
+    }
+    for target in [key for key in rules if key not in derived_fields]:
+        rules.pop(target)
+    if not rules:
+        meta.pop("derives", None)
 
 
 def _codec_hole_paths(template: Any) -> dict[str, Any]:

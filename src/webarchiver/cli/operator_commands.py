@@ -13,17 +13,13 @@ from webarchiver.application.storage_lifecycle import (
     audit_artifact_storage,
     build_artifact_storage_health,
     cleanup_orphan_artifacts,
-    repair_missing_artifact_storage_references,
 )
 from webarchiver.application.worker_preflight import build_worker_preflight
 from webarchiver.cli.background import run_background_maintenance_daemon
 from webarchiver.cli.gate import build_ai_provider_smoke, build_productization_gate, generate_secret_key
 from webarchiver.cli.output import (
-    _close_session,
-    _commit_session,
     _public_settings_payload,
     _redact_secret_values,
-    _rollback_session,
 )
 from webarchiver.db.schema_status import build_schema_status, reset_schema
 from webarchiver.db.session import SessionLocal
@@ -175,7 +171,6 @@ def run_storage_audit(args: object) -> None:
                 db,
                 prefix=getattr(args, "prefix"),
                 limit=getattr(args, "limit"),
-                min_age_seconds=getattr(args, "min_age_seconds"),
             )
         else:
             result = audit_artifact_storage(db, prefix=getattr(args, "prefix"), limit=getattr(args, "limit"))
@@ -205,27 +200,6 @@ def run_site_ai_agent_preflight() -> None:
     print(json.dumps(result, indent=2, sort_keys=True))
     if result.get("status") != "ready":
         raise SystemExit(1)
-
-
-def run_artifact_missing_reference_repair(args: object, parser: object) -> None:
-    db = SessionLocal()
-    try:
-        result = repair_missing_artifact_storage_references(
-            db,
-            prefix=getattr(args, "prefix"),
-            limit=getattr(args, "limit"),
-            apply_repairs=getattr(args, "apply"),
-        )
-        _commit_session(db)
-    except ValueError as exc:
-        _rollback_session(db)
-        parser.error(str(exc))
-    except Exception:
-        _rollback_session(db)
-        raise
-    finally:
-        _close_session(db)
-    print(json.dumps(result, indent=2, sort_keys=True))
 
 
 def run_background_maintenance(args: object, parser: object) -> None:

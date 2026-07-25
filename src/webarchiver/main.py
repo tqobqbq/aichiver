@@ -9,7 +9,6 @@ from webarchiver.cli.operator_commands import (
     run_ai_provider_status,
     run_ai_response_cache_clear,
     run_ai_response_cache_maintenance,
-    run_artifact_missing_reference_repair,
     run_background_maintenance,
     run_codec_hot_path_profile,
     run_generate_secret_key,
@@ -80,7 +79,6 @@ def main() -> None:
         "storage-health": lambda: run_storage_health(args),
         "worker-preflight": lambda: run_worker_preflight(args, settings),
         "site-ai-agent-preflight": run_site_ai_agent_preflight,
-        "artifact-storage-missing-reference-repair": lambda: run_artifact_missing_reference_repair(args, parser),
         "serve": lambda: uvicorn.run(app, host=args.host or settings.host, port=args.port or settings.port),
     }
     handler = command_handlers.get(args.command)

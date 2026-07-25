@@ -1434,8 +1434,8 @@ LLM 的执行阶段。
 
 ### 18.1 固定参数（用户 2026-07-18 拍板）
 
-- 模型 `gpt-5.6-luna`，reasoning effort **xhigh**（生产钉死值从 high 改为 xhigh；`exact_reasoning_effort`
-  预检同步）。luna 无 ultra；terra/sol 具备 low–ultra 全档（后续对比矩阵用）。
+- 模型 `gpt-5.6-luna`，reasoning effort **xhigh**（生产钉死值从 high 改为 xhigh；
+  `selected_reasoning_effort_allowed` 预检同步）。luna 无 ultra；terra/sol 具备 low–ultra 全档（后续对比矩阵用）。
 - 站点流量走 `http://127.0.0.1:20171`；匿名抓取（无登录态，无 R-18）。
 - 目标：pixiv `tags/マリア様がみてる` 的 novels/manga/illustrations 三入口。
 - 归档层级：小说全文完整保存；漫画/插画第一阶段完整元数据+原图 URL，第二阶段补原图二进制。
@@ -2011,3 +2011,154 @@ rtk proxy pytest -q \
 
 上述指定测试文件全部通过；随后执行 `rtk git diff --check`，无 whitespace/error 输出。工作区仍保留此前已有的其他修改，
 本轮只追加了本文档的结果记录，没有撤销或重写其他文件。
+
+### 18.22 claudeok/xhigh r2：自主构建与 draft gate 全绿，live_execution 败于 host 绑定缺陷
+
+本轮把真实 LLM 传输切到 `claudeok` 语义（`claude1` binary、`grok-4.5`、`effort=xhigh`），代理池种子
+`172.27.176.1:10808`，主题词与入口 URL 由代码注入。目标仍是 **单管道先绿**，再做多模型矩阵。
+
+#### 运行标识
+
+| 字段 | 值 |
+| --- | --- |
+| evaluation_id | `pixiv-claudeok-xhigh-20260724T105152Z` |
+| report | `/tmp/pixiv-claudeok-xhigh-20260724T105152Z-run.json` |
+| runtime | `/root/projects/.webarchiver-site-ai-runtime/dc2fc93719b946088df7d9326c2dfc50/` |
+| agent run | `wa-siteai-pixiv-net-build-20260724T105203Z-111a0fad` |
+| model | grok-4.5 / xhigh / claude-cli (`claude1`) |
+| prompt | `site-ai-agent-autonomous-v53` / guide `site-ai-generation-guide-v44` |
+| wall | ~7576 s（agent_wall ~7073 s） |
+| overall status | **failed**（staging_gate passed；live_execution failed） |
+
+#### 成功部分
+
+1. **探索与作者**：4 个 build turn；最终 draft 含 `0–4.py` + codecs + `router.py` + `plans.py:tag_search_incremental`；
+   multi-entity（artwork / novel / 三个 tag listing）。
+2. **draft live gate 全绿**（5/5 checks，含 artwork 的 ~4.7MB PNG `store_artifact` 字节探针）。此前 turn 2–3 因
+   `RateLimitDeferred` 被 draft gate 当硬失败；已在 `draft_live_gate.py` 加 sleep/retry
+   （`RATE_LIMIT_MAX_RETRIES_PER_CHECK=4`，`RATE_LIMIT_MAX_SLEEP_SECONDS=30`）。
+3. **staging_gate passed**；visible structural / codec governance / route specificity 均 true。
+4. **knowledge candidate** 已 harvest：`pixiv-architecture.md`（1781 B），记录 Next.js shell + AJAX 主内容路径
+   （`/ajax/novel/{id}`、`/ajax/illust/{id}`、tag search JSON）。approved 全局 notes 未改。
+5. **live 主 URL 捕获**：5 个 declared live-check URL 均 `TrialCapturedResult` success（capture 47–51）。
+
+#### live_execution 失败根因（host，非 package 空抓）
+
+post-staging 审计比 draft gate 更严。失败拆成两类 **host 绑定/持久化 bug**（本轮已修代码 + 单测）：
+
+**A. media coverage 拒收有效 PNG（artwork）**
+
+- 记录侧：`image_urls=[{artifact_id, source_url, content_type, page_index}]`，
+  `artifact_refs.image_0={artifact_id, source_url, ...}`。
+- 解析出 unit：`artifact_id=24`，`binary_valid=true`，`signature_valid=true`，但 **`url=null`**
+  （旧逻辑不认 `source_url`）、**`_ref_group=image_0`** vs claim group **`image_urls`**、
+  且 field 值未参与 unit 解析 → URL 分配失败 → `covered=false` / `media_binary_present=false`。
+- draft gate 只做字节探针，故 gate 绿而 post-staging 红。
+
+修复（`scripts/benchmark_site_ai_codex.py`）：
+
+- `_media_entry_declared_url` / `_media_reference_entries` 接受 `source_url`；
+- `_media_coverage_for_record` 同时从 `artifact_refs` **与** 声明 media field 值解析 units，
+  并把 field group 写回 field-derived units。
+
+**B. multi-type listing 共用 `tag|page` key 导致 upsert 互踩**
+
+- draft gate 时 novels/illustrations/manga 各 1 条 record 通过。
+- 持久化后 SQLite 仅 3 行：`artwork`、`novel`、`tag_manga_listing`；novels/illustrations 的
+  `record_key=マリア様がみてる | 1` 被 manga 覆盖。
+- post-staging 对 novels/illustrations：`record_count=0`，`required_fields_missing=['works','tag','total']`。
+
+修复：
+
+- `store_record_views` upsert 条件加入 `record_type`；
+- `_record_key` 在有 type 时前缀为 `{record_type}::{key}`；
+- `SiteAiRecordView` 唯一约束 `uq_site_ai_record_stage_key` 加入 `record_type`。
+
+#### 其他观察（未当本轮硬 blocker）
+
+- **plan_run** `plans.py:tag_search_incremental`：`status=rate_limited`，发现了 URL 但无 archival capture
+  （`evidence_ok=false`）。属于礼貌层/配额，不是 package 作者失败。
+- **novel + manga listing** 的 live_check 在 post-staging 为 passed（与 media/key 碰撞无关的类型）。
+- **泄露审计**：agent drafts/prompts 未命中 `10808` / `172.27.176.1` / 代理 URL；host report 的
+  `configuration.proxy` 含主机端口（预期，不对模型暴露）。模型侧只见 opaque route id。
+
+#### 聚焦回归测试（本轮）
+
+```text
+PYTHONPATH=src:. python3 -m pytest -q \
+  tests/unit/test_site_ai_records.py \
+  tests/unit/test_site_ai_codex_benchmark.py::test_live_check_accepts_image_urls_list_with_source_url_store_artifact \
+  tests/unit/test_site_ai_codex_benchmark.py::test_media_entry_declared_url_accepts_source_url \
+  tests/unit/test_site_ai_codex_benchmark.py::test_live_check_accepts_r102_artifact_mime_and_sibling_url_structure \
+  tests/unit/test_site_ai_codex_benchmark.py::test_direct_store_artifact_requires_media_signature \
+  tests/unit/test_site_ai_draft_live_gate.py
+```
+
+全部通过。新增：
+
+- `tests/unit/test_site_ai_records.py`：多 `record_type` 共享 key_fields 不互踩 + 同 type upsert；
+- codex benchmark：`image_urls` + `source_url` + `image_N` refs 的 store_artifact 覆盖。
+
+#### 状态与下一步
+
+- r2 定性为：**自主探索 + 多实体 package + draft gate 成功**；live_execution 失败可归因于已修复的 host 缺陷。
+- **尚未** 在修复后重跑完整 claudeok/xhigh 管道；多模型/effort 矩阵仍阻塞在“单管道全绿 + 人工完整性判断”之后。
+- 全局 approved notes 保留；apex candidate knowledge 可按轮次清理策略处理。未做 git commit。
+
+### 18.23 Luna/high r3–r6：先修 host 可观测性与代理恢复语义，不把零模型轮次计入 prompt 成绩
+
+本节接续 §18.22，固定使用真实本机 Codex CLI 配置，只覆盖
+`model=gpt-5.6-luna`、`effort=high`。三个入口 URL、`pixiv.net` 的主题词和代理池种子仍由 host 代码注入；
+模型可见面只包含 `direct`、`pool:auto` 和 opaque route ID。r3–r6 使用同一
+`site-ai-agent-autonomous-v55` / `site-ai-generation-guide-v48` 基线：build prompt 9497 B、
+SHA256 `4393f8c5…80ba`，guide canonical content 17890 B、SHA256 `084e90f5…3017`。
+
+#### 各轮简记
+
+| 轮次 | 产物 | 模型/工具 | 结论 |
+| --- | --- | --- | --- |
+| r3 | `pixiv-luna-high-v55-20260725T051900Z-r3-run.json` | 0 token、0 tool、`model_invoked=false` | passive 3/3；Codex strict 尝试先遇到未知本机 config，兼容重试保留 MCP 配置后在 initialize 前断开。根因是仓库外 cwd 的 MCP 子进程没有获得当前项目的绝对 `PYTHONPATH`，不是 prompt 或模型失败。 |
+| r4 | preflight `…T053800Z-r4-preflight.json`；真实 runtime `cf05f8c…`，无完整 run report | 33 次真实 outer `exec`；累计约 1,574,702 tokens，其中 cached 约 1,401,088；留下 3 个 codec | 模型与 MCP 已真实工作，但 host rollout auditor 将 Codex 自带的当前轮 developer/system/user envelope 误判为泄露，因此主动中止。没有 scripts/router/finish，不能评价脚本质量。修复后仅跳过 Codex-owned input envelope；assistant、tool call 和 tool result 仍全量审核。 |
+| r5 | 没有独立 r5 report/runtime | 0 个可证明的新模型样本 | 仅作为并发 writer/审计修复检查点记录，不虚构运行结果。 |
+| r6 | `pixiv-luna-high-v55-20260725T060300Z-r6-run.json` | `model_invoked=false` | preflight ready、MCP 23/23；passive 0/3。第一次为 TLS handshake timeout，之后因唯一代理进入进程内 cooldown 而被错误解释为 direct，出现 5 次 `Network is unreachable`。这是 host 代理选择语义缺陷，不是 prompt、模型或 MCP 质量。 |
+
+r3 的 MCP 修复把当前仓库 `src` 与隔离 scripts 根绝对化，只通过 MCP broker env 传递，并从仓库外临时 cwd 做
+initialize/tools-list gate。路径值不进入 CLI argv，环境变量名仍在模型 shell exclusion 中。r4 的修复经 assistant/tool
+rollout 重放后泄露命中为 0；未发现代理主机、端口、凭据、evaluation ID、旧轮输出或仓库路径进入模型可见输出。
+
+#### r6 后的通用结构/代码修复
+
+问题不是“清缓存再试”，而是 `select_for_apex() -> None` 同时表示 pool disabled、无 active endpoint 和全部 endpoint
+cooldown，orchestrator 无法安全区分。现已把整条链改为显式、可调度的语义：
+
+1. `ProxyPool.select_for_capture()` 从一个候选快照返回原子的 `ProxySelection`：`proxy`、`direct` 或
+   `deferred(retry_at)`，消除先 select、再查询 cooldown 的 TOCTOU 直连竞态。
+2. 单代理失败且无替代节点时保留 sticky；同一次 capture 传播原 transport 异常，绝不切 direct。下一请求在 cooldown
+   内抛 `CaptureDeferred(reason="proxy_pool_cooldown", not_before=...)`。
+3. Frontier 将该结果非持久 rollback/requeue，并保留 `retry_after_seconds`；CrawlPool 把它与 rate-limit denial 一样 park，
+   避免全队列热循环。
+4. passive harness 将实际发送次数和 scheduler deferral 次数分开。零发送 `capture_deferred`、以及
+   `rate_limited(sent_count=0)` 不消耗 `max_rounds`；评估专用代理 cooldown 为 5 秒，总等待上限 30 秒，超额立即失败且不调用模型。
+5. pool disabled 或没有 active endpoint 仍允许既有 direct 契约；因此每次 live round 都必须先断言
+   `proxy_pool_seeded=true` 且存在一个 active endpoint。
+
+聚焦回归中，代理池/orchestrator/Frontier/CrawlPool 的新边界测试 46 项通过；benchmark 的 prompt-free passive
+重试、零发送计数与 wait-budget 三项通过。随后执行两层无模型 canary：三个入口经代理分别返回 HTTP 200（约 3.6–3.9 秒）；
+项目自身 baseline → orchestrator → Frontier → capture persistence 链也为 3/3 captured，各 URL 仅一次发送，0 deferral、
+0 秒等待。canary workspace 为 `/tmp/aichiver-r7-passive-canary.36jts0`。
+
+#### 本轮四层复盘
+
+1. **笔记**：r3、r5、r6 没有模型生成；r4 未完成 package，也未产生可审核的通用候选。approved snapshot 始终 frozen，
+   不从旧 candidate 或残缺 draft 回灌内容；本轮无笔记去噪改动。
+2. **结构/流程**：MCP broker 环境、仓库外 handshake、rollout 输入/输出边界、代理 selection disposition、scheduler
+   deferral 与 passive 等待预算已经贯通。另一个活跃用户 Codex 会话同期进行 W10 build-only 重构；其工作区改动单列为
+   host 并发 writer，绝不解释成 isolated 评测模型越界或泄露。
+3. **代码**：本轮修复集中在 `mcp_runtime.py`、`agent_codex.py`、`agent_supervisor.py`、`mcp_stdio_probe.py`、
+   `model_visibility.py`、`proxy_pool.py`、`orchestrator.py`、`frontier.py`、`crawl_pool.py` 和本 benchmark 及测试。
+4. **prompt/guide**：r3–r6 的失败均已由 host 缺陷充分解释，没有证据支持为了这些失败增加 prompt token；因此不对
+   v55/v48 做站点特化补丁，也不把 r4 残缺输出写入下一轮 prompt。W10 稳定后重新计算唯一 build-only surface 的 fingerprint，
+   再用全新 UUID workspace 启动 r7。
+
+结论：r3–r6 都不能计入最终脚本生成质量或模型成本矩阵。下一步先冻结 W10 后的源文件 hash，执行新的 r7 preflight；
+只有 passive 3/3、MCP exact、泄露审计和 fresh approved-only 注入同时通过，才启动 Luna/high 的真实单会话生成。

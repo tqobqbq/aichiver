@@ -14,6 +14,7 @@ from dataclasses import dataclass, field
 import httpx
 
 from webarchiver.capture.escalation.credentials import LoginCredential
+from webarchiver.capture.playwright_navigation import navigate_once, settle_page
 from webarchiver.capture.requests_capture import cookie_jar_to_list
 from webarchiver.parsing.html import parse_html
 from webarchiver.settings import get_settings
@@ -113,11 +114,24 @@ def _browser_login(credential: LoginCredential, *, proxy_url: str | None, storag
         browser = playwright.chromium.launch(**launch_kwargs)
         context = browser.new_context(storage_state=storage_state, user_agent=user_agent)
         page = context.new_page()
-        page.goto(credential.login_url, wait_until="networkidle")
-        page.fill(credential.username_field or 'input[type="email"], input[name="username"]', credential.username)
-        page.fill(credential.password_field or 'input[type="password"]', credential.secret)
-        page.click('button[type="submit"], input[type="submit"]')
-        page.wait_for_load_state("networkidle")
+        timeout_ms = int(get_settings().default_playwright_timeout_seconds * 1000)
+        navigate_once(page, credential.login_url, timeout_ms=timeout_ms)
+        page.fill(
+            credential.username_field or 'input[type="email"], input[name="username"]',
+            credential.username,
+            timeout=timeout_ms,
+        )
+        page.fill(
+            credential.password_field or 'input[type="password"]',
+            credential.secret,
+            timeout=timeout_ms,
+        )
+        page.click(
+            'button[type="submit"], input[type="submit"]',
+            timeout=timeout_ms,
+            no_wait_after=True,
+        )
+        settle_page(page, timeout_ms=timeout_ms)
         body = page.content()
         state = context.storage_state()
         browser.close()

@@ -234,7 +234,7 @@ def test_store_artifact_revives_soft_deleted_content_without_rewriting_packfile(
 
 
 @pytest.mark.parametrize("damage", ["missing", "corrupt"])
-def test_store_artifact_repairs_soft_deleted_missing_or_corrupt_packfile_slice(
+def test_store_artifact_rejects_soft_deleted_missing_or_corrupt_packfile_slice(
     request_identity_db,
     damage,
 ) -> None:
@@ -243,7 +243,6 @@ def test_store_artifact_repairs_soft_deleted_missing_or_corrupt_packfile_slice(
 
     artifact = shared_storage.store_artifact(db, payload, "application/octet-stream")
     db.flush()
-    original_id = artifact.id
     original_location = artifact.storage_path
     artifact.is_deleted = True
     artifact.deleted_at = datetime.now(UTC)
@@ -253,18 +252,16 @@ def test_store_artifact_repairs_soft_deleted_missing_or_corrupt_packfile_slice(
         storage.payloads[original_location] = b"corrupt"
     db.flush()
 
-    revived = shared_storage.store_artifact(db, payload, "application/octet-stream")
-    db.flush()
+    with pytest.raises(
+        shared_storage.ArtifactReuseIntegrityError,
+        match="unavailable|do not match",
+    ):
+        shared_storage.store_artifact(db, payload, "application/octet-stream")
 
-    assert revived.id == original_id
-    assert revived.is_deleted is False
-    assert revived.deleted_at is None
-    assert revived.storage_path != original_location
-    assert storage.get_bytes(revived.storage_path) == payload
-    assert storage.writes == [
-        (payload, "application/octet-stream"),
-        (payload, "application/octet-stream"),
-    ]
+    assert artifact.is_deleted is True
+    assert artifact.deleted_at is not None
+    assert artifact.storage_path == original_location
+    assert storage.writes == [(payload, "application/octet-stream")]
 
 
 def test_request_content_type_rejects_unpersistable_values_before_artifact_write(

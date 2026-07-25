@@ -5,4 +5,16 @@ class SitePackageError(RuntimeError):
     pass
 
 
-__all__ = ["SitePackageError"]
+class SiteAiPlatformPersistenceError(RuntimeError):
+    """Site-AI could not prove or complete a platform-owned durable action."""
+
+
+class SiteAiArtifactIntegrityError(SiteAiPlatformPersistenceError):
+    """Artifact bytes changed, disappeared, or failed their stored identity."""
+
+
+__all__ = [
+    "SiteAiArtifactIntegrityError",
+    "SiteAiPlatformPersistenceError",
+    "SitePackageError",
+]

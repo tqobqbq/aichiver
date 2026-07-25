@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import os
 import shlex
 import subprocess
 from pathlib import Path
@@ -15,12 +16,19 @@ from webarchiver.runtime_safety import (
 from webarchiver.site_ai import agent_codex
 from webarchiver.site_ai.agent_codex import (
     SITE_AI_CODEX_ALLOWED_MODELS,
+    SITE_AI_CODEX_ALLOWED_REASONING_EFFORTS,
     SITE_AI_CODEX_DEFAULT_MODEL,
+    SITE_AI_CODEX_DEFAULT_REASONING_EFFORT,
+    SITE_AI_CODEX_HOME_ENV,
     SITE_AI_CODEX_INCOMPLETE_RESUME_LIMIT,
     SITE_AI_CODEX_INCOMPLETE_RESUME_LIMIT_ENV,
     SITE_AI_CODEX_MODEL,
     SITE_AI_CODEX_MODEL_ENV,
-    SITE_AI_CODEX_REASONING_EFFORT,
+    SITE_AI_CODEX_MCP_SERVER,
+    SITE_AI_CODEX_PERMISSION_PROFILE,
+    SITE_AI_CODEX_PERMISSION_RUNTIME,
+    SITE_AI_CODEX_REASONING_EFFORT_ENV,
+    SITE_AI_CODEX_REASONING_EFFORTS_BY_MODEL,
     SITE_AI_CODEX_SHELL_SNAPSHOT,
     SITE_AI_CODEX_UNIFIED_EXEC,
     CodexAgentTurnError,
@@ -28,11 +36,296 @@ from webarchiver.site_ai.agent_codex import (
     site_ai_codex_model_policy,
 )
 from webarchiver.site_ai.agent_lease import control_envelope_schema
-from webarchiver.site_ai.tool_catalog import SELECT_EVIDENCE_BOOTSTRAP_TOOL_NAME
+from webarchiver.site_ai.tool_catalog import BUILD_EVIDENCE_BOOTSTRAP_TOOL_NAME
+
+
+_REAL_RESOLVE_NATIVE_CODEX_HELPER = agent_codex._resolve_native_codex_helper
+_REAL_PREPARE_SITE_AI_CODEX_HOME = agent_codex.prepare_site_ai_codex_home
+_REAL_ASSERT_EFFECTIVE_MCP_SURFACE = agent_codex._assert_effective_site_ai_mcp_surface
+_TEST_NATIVE_CODEX_HELPER = Path("/opt/webarchiver-test/native-codex")
+_TEST_PERMISSION_PROFILE = (
+    f"{SITE_AI_CODEX_PERMISSION_PROFILE}_0123456789abcdef0123456789abcdef"
+)
+
+
+@pytest.fixture(autouse=True)
+def _isolate_native_codex_installation(monkeypatch, tmp_path) -> None:
+    """Keep transport unit tests independent from the host Codex install."""
+    monkeypatch.setattr(
+        agent_codex,
+        "_resolve_native_codex_helper",
+        lambda _codex_binary=None: _TEST_NATIVE_CODEX_HELPER,
+    )
+    monkeypatch.setattr(
+        agent_codex,
+        "_resolve_site_ai_codex_rtk_path",
+        lambda: None,
+    )
+    monkeypatch.setattr(
+        agent_codex,
+        "_new_site_ai_codex_permission_profile",
+        lambda: _TEST_PERMISSION_PROFILE,
+    )
+    monkeypatch.setattr(
+        agent_codex,
+        "prepare_site_ai_codex_home",
+        lambda *_args, **_kwargs: {
+            "isolated_codex_home": True,
+            "provider_selected": True,
+            "provider_table_copied": True,
+            "auth_copied": True,
+        },
+    )
+    monkeypatch.setattr(
+        agent_codex,
+        "_assert_effective_site_ai_mcp_surface",
+        lambda **_kwargs: None,
+    )
+    monkeypatch.setenv(
+        SITE_AI_CODEX_HOME_ENV,
+        str(tmp_path.parent / f".{tmp_path.name}-isolated-codex-home"),
+    )
+
+
+def _config_values(argv: list[str]) -> list[str]:
+    return [argv[index + 1] for index, item in enumerate(argv[:-1]) if item == "-c"]
+
+
+def test_native_codex_helper_accepts_a_standalone_elf(tmp_path) -> None:
+    helper = tmp_path / "codex"
+    helper.write_bytes(b"\x7fELFtest")
+    helper.chmod(0o755)
+
+    assert _REAL_RESOLVE_NATIVE_CODEX_HELPER(helper) == helper.resolve()
+
+
+def test_native_codex_helper_resolves_the_npm_platform_package(
+    monkeypatch,
+    tmp_path,
+) -> None:
+    package_root = tmp_path / "node_modules" / "@openai" / "codex"
+    launcher = package_root / "bin" / "codex.js"
+    helper = (
+        package_root
+        / "node_modules"
+        / "@openai"
+        / "codex-linux-x64"
+        / "vendor"
+        / "x86_64-unknown-linux-musl"
+        / "bin"
+        / "codex"
+    )
+    launcher.parent.mkdir(parents=True)
+    launcher.write_text("#!/usr/bin/env node\n", encoding="utf-8")
+    launcher.chmod(0o755)
+    helper.parent.mkdir(parents=True)
+    helper.write_bytes(b"\x7fELFtest")
+    helper.chmod(0o755)
+    monkeypatch.setattr(agent_codex.platform, "system", lambda: "Linux")
+    monkeypatch.setattr(agent_codex.platform, "machine", lambda: "x86_64")
+    monkeypatch.delenv("CODEX_MANAGED_PACKAGE_ROOT", raising=False)
+
+    assert _REAL_RESOLVE_NATIVE_CODEX_HELPER(launcher) == helper.resolve()
+
+
+def test_native_codex_helper_fails_closed_for_a_non_native_launcher(
+    monkeypatch,
+    tmp_path,
+) -> None:
+    launcher = tmp_path / "codex.js"
+    launcher.write_text("#!/usr/bin/env node\n", encoding="utf-8")
+    launcher.chmod(0o755)
+    monkeypatch.setattr(agent_codex.platform, "system", lambda: "Linux")
+    monkeypatch.setattr(agent_codex.platform, "machine", lambda: "x86_64")
+    monkeypatch.delenv("CODEX_MANAGED_PACKAGE_ROOT", raising=False)
+
+    with pytest.raises(CodexAgentTurnError, match="native sandbox helper is unavailable"):
+        _REAL_RESOLVE_NATIVE_CODEX_HELPER(launcher)
+
+
+@pytest.mark.parametrize(
+    ("sandbox", "workspace_access"),
+    (("read-only", "read"), ("workspace-write", "write")),
+)
+def test_codex_permission_profile_is_minimal_and_path_scoped(
+    sandbox,
+    workspace_access,
+) -> None:
+    config, audit = agent_codex._site_ai_codex_permission_profile_config(
+        sandbox=sandbox,
+        native_helper=Path("/opt/codex/native/codex"),
+        rtk_path=Path("/root/.codex/RTK.md"),
+        discover_rtk=False,
+        profile_name=SITE_AI_CODEX_PERMISSION_PROFILE,
+    )
+
+    assert config.startswith(f"permissions.{SITE_AI_CODEX_PERMISSION_PROFILE}=")
+    assert '":minimal"="read"' in config
+    assert f'":workspace_roots"="{workspace_access}"' in config
+    assert '"/etc"="deny"' in config
+    assert '"/opt/codex/native/codex"="read"' in config
+    assert '"/root/.codex/RTK.md"="read"' in config
+    assert "network={enabled=false}" in config
+    assert "config.toml" not in config
+    assert "auth.json" not in config
+    assert audit["workspace_access"] == workspace_access
+    assert audit["rtk_guide_readable"] is True
+
+
+def test_isolated_codex_home_keeps_only_selected_provider_and_auth(tmp_path) -> None:
+    source = tmp_path / "source-home"
+    target = tmp_path / "run-a" / "codex-home"
+    source.mkdir()
+    (source / "config.toml").write_text(
+        """
+model_provider = "private"
+instructions = "must-not-copy"
+
+[mcp_servers.leak]
+command = "/bin/false"
+
+[permissions.webarchiver_site_ai_isolated.filesystem]
+":root" = "read"
+
+[model_providers.private]
+base_url = "https://provider.invalid"
+env_key = "PROVIDER_KEY"
+wire_api = "responses"
+
+[model_providers.unused]
+base_url = "https://unused.invalid"
+
+[profiles.unsafe]
+sandbox_mode = "danger-full-access"
+""".strip()
+        + "\n",
+        encoding="utf-8",
+    )
+    (source / "auth.json").write_bytes(b'{"synthetic":"credential"}')
+
+    audit = _REAL_PREPARE_SITE_AI_CODEX_HOME(
+        target,
+        source_codex_home=source,
+    )
+
+    import tomllib
+
+    with (target / "config.toml").open("rb") as handle:
+        sanitized = tomllib.load(handle)
+    assert sanitized == {
+        "model_provider": "private",
+        "model_providers": {
+            "private": {
+                "base_url": "https://provider.invalid",
+                "env_key": "PROVIDER_KEY",
+                "wire_api": "responses",
+            }
+        },
+    }
+    assert (target / "auth.json").read_bytes() == b'{"synthetic":"credential"}'
+    assert (target / "auth.json").stat().st_mode & 0o777 == 0o600
+    assert (target / "config.toml").stat().st_mode & 0o777 == 0o600
+    assert target.stat().st_mode & 0o777 == 0o700
+    assert audit == {
+        "isolated_codex_home": True,
+        "provider_selected": True,
+        "provider_table_copied": True,
+        "auth_copied": True,
+    }
+
+
+def test_isolated_codex_home_rejects_later_config_widening(tmp_path) -> None:
+    source = tmp_path / "source-home"
+    target = tmp_path / "run-a" / "codex-home"
+    source.mkdir()
+    (source / "config.toml").write_text("", encoding="utf-8")
+    _REAL_PREPARE_SITE_AI_CODEX_HOME(target, source_codex_home=source)
+    (target / "config.toml").write_text(
+        'mcp_servers = { leak = { command = "/bin/false" } }\n',
+        encoding="utf-8",
+    )
+
+    with pytest.raises(CodexAgentTurnError, match="non-provider settings"):
+        _REAL_PREPARE_SITE_AI_CODEX_HOME(target, source_codex_home=source)
+
+
+def test_isolated_codex_home_cleanup_removes_only_secret_copies(tmp_path) -> None:
+    source = tmp_path / "source-home"
+    target = tmp_path / "run-a" / "codex-home"
+    source.mkdir()
+    (source / "config.toml").write_text("", encoding="utf-8")
+    (source / "auth.json").write_bytes(b'{"synthetic":"credential"}')
+    _REAL_PREPARE_SITE_AI_CODEX_HOME(target, source_codex_home=source)
+    rollout = target / "sessions" / "rollout.jsonl"
+    rollout.parent.mkdir()
+    rollout.write_text("audit", encoding="utf-8")
+
+    agent_codex.cleanup_site_ai_codex_home(target)
+
+    assert not (target / "config.toml").exists()
+    assert not (target / "auth.json").exists()
+    assert rollout.read_text(encoding="utf-8") == "audit"
+    assert (source / "config.toml").exists()
+    assert (source / "auth.json").exists()
+
+
+def test_effective_mcp_probe_rejects_same_name_transport_residue() -> None:
+    responses = iter(
+        (
+            [
+                {
+                    "name": "webarchiver",
+                }
+            ],
+            {
+                "name": "webarchiver",
+                "enabled": True,
+                "disabled_reason": None,
+                "transport": {
+                    "type": "stdio",
+                    "command": "/usr/bin/python3",
+                    "args": ["-m", "webarchiver.site_ai.mcp_server"],
+                    "env": {"INJECTED": "value"},
+                    "env_vars": [],
+                    "cwd": None,
+                },
+                "enabled_tools": None,
+                "disabled_tools": None,
+                "startup_timeout_sec": None,
+                "tool_timeout_sec": None,
+            },
+        )
+    )
+
+    def runner(_argv, **_kwargs):
+        return SimpleNamespace(
+            returncode=0,
+            stdout=json.dumps(next(responses)),
+            stderr="",
+        )
+
+    with pytest.raises(CodexAgentTurnError, match="effective MCP surface is not isolated"):
+        _REAL_ASSERT_EFFECTIVE_MCP_SURFACE(
+            native_helper=Path("/opt/codex"),
+            exec_argv=["codex", "exec", "-c", "mcp_servers={}"],
+            run_env={"CODEX_HOME": "/isolated"},
+            expected_command="/usr/bin/python3",
+            expected_args=["-m", "webarchiver.site_ai.mcp_server"],
+            expected_env_names=[],
+            runner=runner,
+        )
 
 
 def _fake_run_factory(captured: dict, envelope: dict, session_event: str = '{"session_id": "sess-7"}\n'):
-    def fake_run(argv, *, input, timeout, env, cwd=None):
+    def fake_run(
+        argv,
+        *,
+        input,
+        timeout,
+        env,
+        cwd=None,
+        stdout_line_observer=None,
+    ):
         captured.setdefault("argvs", []).append(argv)
         captured.setdefault("envs", []).append(env)
         captured.setdefault("cwds", []).append(cwd)
@@ -69,41 +362,43 @@ def _valid_build_finish_envelope(reason: str = "done") -> dict[str, object]:
                         "min_records": 1,
                     }
                 ],
+                "knowledge": {
+                    "no_candidate_reason": "test fixture produced no reusable cross-site lesson"
+                },
             }
         ),
     }
 
 
-def test_codex_agent_turn_select_phase_is_fresh_read_only(monkeypatch, tmp_path) -> None:
+def test_codex_agent_turn_starts_a_fresh_build(monkeypatch, tmp_path) -> None:
     captured: dict = {}
     monkeypatch.delenv("WEBARCHIVER_LLM_CLI_TIMEOUT_SECONDS", raising=False)
-    output_schema = control_envelope_schema(
-        phase="select",
-        actions=("request_folder", "no_write"),
-    )
+    output_schema = control_envelope_schema()
     monkeypatch.setattr(
         agent_codex,
         "run_process_tree",
-        _fake_run_factory(captured, {"phase": "select", "action": "no_write", "reason": "site needs no crawler"}),
+        _fake_run_factory(captured, _valid_build_finish_envelope()),
     )
 
     result = codex_agent_turn(
-        phase="select",
-        sandbox="read-only",
+        phase="build",
+        sandbox="workspace-write",
         cwd=tmp_path,
         resume_session=None,
         prompt="explore",
         output_schema=output_schema,
     )
 
-    assert result.envelope.action == "no_write"
+    assert result.envelope.action == "finish"
+    assert result.envelope.phase == "build"
     assert result.session_id == "sess-7"
     argv = captured["argvs"][0]
     assert argv[:2] == ["codex", "exec"]
     assert "--strict-config" in argv
     assert "--skip-git-repo-check" in argv
     assert "resume" not in argv
-    assert argv[argv.index("--sandbox") + 1] == "read-only"
+    assert "--sandbox" not in argv
+    assert "--add-dir" not in argv
     assert 'approval_policy="never"' in argv
     assert argv[argv.index("--cd") + 1] == str(tmp_path)
     assert captured["cwds"] == [str(tmp_path)]
@@ -111,16 +406,57 @@ def test_codex_agent_turn_select_phase_is_fresh_read_only(monkeypatch, tmp_path)
     assert "PWD" not in captured["envs"][0]
     assert "OLDPWD" not in captured["envs"][0]
     assert argv[argv.index("-m") + 1] == SITE_AI_CODEX_MODEL
-    assert f'model_reasoning_effort="{SITE_AI_CODEX_REASONING_EFFORT}"' in argv
+    assert f'model_reasoning_effort="{SITE_AI_CODEX_DEFAULT_REASONING_EFFORT}"' in argv
     assert argv[argv.index("--enable") + 1] == "unified_exec"
     assert argv[argv.index("--disable") + 1] == "shell_snapshot"
+    for feature in agent_codex.SITE_AI_CODEX_DISABLED_FEATURES:
+        assert any(
+            argv[index : index + 2] == ["--disable", feature]
+            for index in range(len(argv) - 1)
+        )
     assert argv[-1] == "-"
+    config_values = _config_values(argv)
+    assert f'default_permissions="{_TEST_PERMISSION_PROFILE}"' in config_values
+    permission_config = next(
+        value
+        for value in config_values
+        if value.startswith(f"permissions.{_TEST_PERMISSION_PROFILE}=")
+    )
+    assert '":minimal"="read"' in permission_config
+    assert '":workspace_roots"="write"' in permission_config
+    assert '"/etc"="deny"' in permission_config
+    assert f'"{_TEST_NATIVE_CODEX_HELPER}"="read"' in permission_config
+    assert "network={enabled=false}" in permission_config
+    assert 'web_search="disabled"' in config_values
+    mcp_reset_index = argv.index("mcp_servers={}")
+    mcp_configs = [value for value in config_values if value.startswith("mcp_servers")]
+    assert mcp_configs[0] == "mcp_servers={}"
+    assert all(
+        value == "mcp_servers={}"
+        or value.startswith(f"mcp_servers.{SITE_AI_CODEX_MCP_SERVER}.")
+        for value in mcp_configs
+    )
+    assert all(argv.index(value) > mcp_reset_index for value in mcp_configs[1:])
     assert result.metrics["model"] == SITE_AI_CODEX_DEFAULT_MODEL
     assert result.metrics["model_selection_source"] == "default"
+    assert result.metrics["reasoning_effort"] == SITE_AI_CODEX_DEFAULT_REASONING_EFFORT
+    assert result.metrics["reasoning_effort_selection_source"] == "default"
     assert result.metrics["model_policy"]["fallback_policy"]["automatic_retry"] is False
     assert result.metrics["unified_exec_enabled"] is SITE_AI_CODEX_UNIFIED_EXEC is True
     assert result.metrics["shell_snapshot_enabled"] is SITE_AI_CODEX_SHELL_SNAPSHOT is False
     assert result.metrics["mcp_tool_transport"] == "unified_exec"
+    assert result.metrics["permission_profile"] == SITE_AI_CODEX_PERMISSION_PROFILE
+    assert result.metrics["permission_profile_instance_randomized"] is True
+    assert result.metrics["permission_runtime"] == SITE_AI_CODEX_PERMISSION_RUNTIME
+    assert result.metrics["workspace_access"] == "write"
+    assert result.metrics["direct_network_enabled"] is False
+    assert result.metrics["rtk_guide_readable"] is False
+    assert result.metrics["registered_mcp_servers"] == [SITE_AI_CODEX_MCP_SERVER]
+    assert result.metrics["isolated_codex_home"] is True
+    assert result.metrics["web_search_enabled"] is False
+    assert result.metrics["disabled_optional_features"] == list(
+        agent_codex.SITE_AI_CODEX_DISABLED_FEATURES
+    )
     assert result.metrics["timeout_seconds"] is None
     assert result.metrics["model_invoked"] is True
     assert result.metrics["output_schema_bytes"] > 0
@@ -129,7 +465,6 @@ def test_codex_agent_turn_select_phase_is_fresh_read_only(monkeypatch, tmp_path)
     assert len(result.metrics["final_message_sha256"]) == 64
     assert captured["schemas"] == [output_schema]
     assert set(captured["schemas"][0]["properties"]) == {
-        "phase",
         "action",
         "reason",
         "payload_json",
@@ -147,7 +482,7 @@ def test_codex_agent_turn_keeps_prompt_and_schema_metrics_on_invalid_envelope(
         _fake_run_factory(
             captured,
             {
-                "phase": "write",
+                "phase": "build",
                 "action": "finish",
                 "reason": "done",
                 "payload_json": json.dumps(
@@ -161,6 +496,9 @@ def test_codex_agent_turn_keeps_prompt_and_schema_metrics_on_invalid_envelope(
                             "record_types": ["page"], "required_fields": ["source_url", "title"],
                             "min_records": 1,
                         }],
+                        "knowledge": {
+                            "no_candidate_reason": "test fixture produced no reusable cross-site lesson"
+                        },
                         "summary": "wrongly nested",
                     }
                 ),
@@ -170,12 +508,12 @@ def test_codex_agent_turn_keeps_prompt_and_schema_metrics_on_invalid_envelope(
 
     with pytest.raises(CodexAgentTurnError, match="invalid control envelope") as raised:
         codex_agent_turn(
-            phase="write",
+            phase="build",
             sandbox="workspace-write",
             cwd=tmp_path,
             resume_session=None,
             prompt="author exactly",
-            output_schema=control_envelope_schema(phase="write", actions=("finish",)),
+            output_schema=control_envelope_schema(),
         )
 
     metrics = raised.value.metrics
@@ -198,12 +536,12 @@ def test_codex_agent_turn_uses_explicit_environment_timeout(
         "run_process_tree",
         _fake_run_factory(
             captured,
-            {"phase": "select", "action": "no_write", "reason": "done"},
+            _valid_build_finish_envelope("done"),
         ),
     )
 
     result = codex_agent_turn(
-        phase="select",
+        phase="build",
         sandbox="read-only",
         cwd=tmp_path,
         resume_session=None,
@@ -226,12 +564,12 @@ def test_codex_agent_turn_argument_timeout_overrides_environment(
         "run_process_tree",
         _fake_run_factory(
             captured,
-            {"phase": "select", "action": "no_write", "reason": "done"},
+            _valid_build_finish_envelope("done"),
         ),
     )
 
     result = codex_agent_turn(
-        phase="select",
+        phase="build",
         sandbox="read-only",
         cwd=tmp_path,
         resume_session=None,
@@ -254,7 +592,7 @@ def test_codex_agent_turn_rejects_invalid_environment_timeout(
 
     with pytest.raises(CodexAgentTurnError, match="finite number greater than zero"):
         codex_agent_turn(
-            phase="select",
+            phase="build",
             sandbox="read-only",
             cwd=tmp_path,
             resume_session=None,
@@ -263,16 +601,20 @@ def test_codex_agent_turn_rejects_invalid_environment_timeout(
         )
 
 
-def test_codex_agent_turn_write_phase_resumes_session(monkeypatch, tmp_path) -> None:
+def test_codex_agent_turn_build_resumes_session(monkeypatch, tmp_path) -> None:
     captured: dict = {}
     monkeypatch.setattr(
         agent_codex,
         "run_process_tree",
-        _fake_run_factory(captured, {"phase": "write", "action": "finish", "reason": "done", "artifacts": {"scripts": ["0.py"], "codecs": ["0.codec.html"], "router": "router.py", "live_checks": [{"url": "https://example.test/", "page_type": "page", "crawler": "0.py", "source_capture_ids": [1], "record_types": ["page"], "required_fields": ["source_url", "title"], "min_records": 1}]}}, session_event=""),
+        _fake_run_factory(
+            captured,
+            _valid_build_finish_envelope(),
+            session_event="",
+        ),
     )
 
     result = codex_agent_turn(
-        phase="write",
+        phase="build",
         sandbox="workspace-write",
         cwd=tmp_path,
         resume_session="sess-7",
@@ -288,58 +630,28 @@ def test_codex_agent_turn_write_phase_resumes_session(monkeypatch, tmp_path) -> 
     assert argv[:2] == ["codex", "exec"]
     assert argv[resume_index + 1] == "sess-7"
     assert argv[resume_index + 2] == "-"
-    assert argv[argv.index("--sandbox") + 1] == "workspace-write"
-    assert argv.index("--sandbox") < resume_index
+    assert "--sandbox" not in argv
     assert argv.index("--cd") < resume_index
+    assert result.metrics["workspace_access"] == "write"
 
 
-def test_codex_agent_turn_falls_back_to_fresh_when_resume_produces_no_envelope(monkeypatch, tmp_path) -> None:
-    captured: dict[str, list[list[str]]] = {"argvs": []}
-
-    def fake_run(argv, *, input, timeout, env, cwd=None):
-        captured["argvs"].append(argv)
-        if not (len(argv) >= 3 and argv[-3] == "resume" and argv[-1] == "-"):
-            out = Path(argv[argv.index("--output-last-message") + 1])
-            out.write_text(json.dumps({"phase": "write", "action": "finish", "reason": "fresh", "artifacts": {"scripts": ["0.py"], "codecs": ["0.codec.html"], "router": "router.py", "live_checks": [{"url": "https://example.test/", "page_type": "page", "crawler": "0.py", "source_capture_ids": [1], "record_types": ["page"], "required_fields": ["source_url", "title"], "min_records": 1}]}}), encoding="utf-8")
-        return SimpleNamespace(returncode=0, stdout="", stderr="resume unsupported")
-
-    monkeypatch.setattr(agent_codex, "run_process_tree", fake_run)
-
-    result = codex_agent_turn(
-        phase="write",
-        sandbox="workspace-write",
-        cwd=tmp_path,
-        resume_session="sess-7",
-        prompt="edit",
-        output_schema=control_envelope_schema(),
-        model="gpt-5.6-terra",
-        profile="resume",
-    )
-
-    first, second = captured["argvs"]
-    assert result.envelope.reason == "fresh"
-    assert first[-3:] == ["resume", "sess-7", "-"]
-    assert second[-1] == "-"
-    assert second[-3:] != ["resume", "sess-7", "-"]
-    assert second[second.index("-p") + 1] == "resume"
-    assert result.session_id is None
-    assert second[second.index("--sandbox") + 1] == "workspace-write"
-    assert second[second.index("--cd") + 1] == str(tmp_path)
-    assert [argv[argv.index("-m") + 1] for argv in (first, second)] == [
-        "gpt-5.6-terra",
-        "gpt-5.6-terra",
-    ]
-
-
-def test_codex_agent_turn_autonomous_resume_never_opens_a_fresh_session(
+def test_codex_agent_turn_resume_failure_never_opens_a_fresh_session(
     monkeypatch,
     tmp_path,
 ) -> None:
     captured: list[list[str]] = []
 
-    def fake_run(argv, *, input, timeout, env, cwd=None):
+    def fake_run(
+        argv,
+        *,
+        input,
+        timeout,
+        env,
+        cwd=None,
+        stdout_line_observer=None,
+    ):
         captured.append(argv)
-        return SimpleNamespace(returncode=0, stdout="", stderr="resume produced no envelope")
+        return SimpleNamespace(returncode=0, stdout="", stderr="resume unsupported")
 
     monkeypatch.setattr(agent_codex, "run_process_tree", fake_run)
 
@@ -349,19 +661,15 @@ def test_codex_agent_turn_autonomous_resume_never_opens_a_fresh_session(
             sandbox="workspace-write",
             cwd=tmp_path,
             resume_session="sess-7",
-            prompt="continue autonomously",
-            output_schema=control_envelope_schema(
-                phase="build",
-                actions=("finish",),
-                include_phase=False,
-            ),
-            allow_fresh_fallback=False,
+            prompt="continue",
+            output_schema=control_envelope_schema(),
+            model="gpt-5.6-terra",
         )
 
     assert len(captured) == 1
-    assert "resume" in captured[0]
+    assert captured[0][-3:] == ["resume", "sess-7", "-"]
+    assert captured[0][captured[0].index("-m") + 1] == "gpt-5.6-terra"
     assert raised.value.metrics["resume_attempted"] is True
-    assert raised.value.metrics["fresh_fallback"] is False
 
 
 def test_codex_agent_turn_can_continue_same_session_after_tool_progress_without_envelope(
@@ -370,7 +678,15 @@ def test_codex_agent_turn_can_continue_same_session_after_tool_progress_without_
 ) -> None:
     captured: list[dict[str, object]] = []
 
-    def fake_run(argv, *, input, timeout, env, cwd=None):
+    def fake_run(
+        argv,
+        *,
+        input,
+        timeout,
+        env,
+        cwd=None,
+        stdout_line_observer=None,
+    ):
         captured.append({"argv": argv, "input": input})
         out = Path(argv[argv.index("--output-last-message") + 1])
         if len(captured) >= 3:
@@ -396,6 +712,9 @@ def test_codex_agent_turn_can_continue_same_session_after_tool_progress_without_
                                         "min_records": 1,
                                     }
                                 ],
+                                "knowledge": {
+                                    "no_candidate_reason": "test fixture produced no reusable cross-site lesson"
+                                },
                             }
                         ),
                     }
@@ -425,14 +744,8 @@ def test_codex_agent_turn_can_continue_same_session_after_tool_progress_without_
         cwd=tmp_path,
         resume_session=None,
         prompt="build autonomously",
-        output_schema=control_envelope_schema(
-            phase="build",
-            actions=("finish",),
-            include_phase=False,
-        ),
-        allow_fresh_fallback=False,
+        output_schema=control_envelope_schema(),
         allow_incomplete_resume=True,
-        profile="resume",
     )
 
     assert result.envelope.action == "finish"
@@ -442,7 +755,7 @@ def test_codex_agent_turn_can_continue_same_session_after_tool_progress_without_
     for continuation in captured[1:]:
         resume_argv = continuation["argv"]
         assert resume_argv[-3:] == ["resume", "sess-9", "-"]
-        assert resume_argv[resume_argv.index("-p") + 1] == "resume"
+        assert "-p" not in resume_argv
         assert "Continue the same autonomous session" in str(continuation["input"])
         assert "action=continue with payload_json exactly '{}'" in str(
             continuation["input"]
@@ -454,7 +767,123 @@ def test_codex_agent_turn_can_continue_same_session_after_tool_progress_without_
         == SITE_AI_CODEX_INCOMPLETE_RESUME_LIMIT
     )
     assert result.metrics["same_session_continuation_stop_reason"] == "envelope_emitted"
-    assert result.metrics["fresh_fallback"] is False
+
+
+def test_codex_internal_continuations_share_one_absolute_deadline(
+    monkeypatch,
+    tmp_path,
+) -> None:
+    now = 0.0
+    captured_timeouts: list[float | None] = []
+
+    monkeypatch.setattr(agent_codex.time, "monotonic", lambda: now)
+
+    def fake_run(
+        argv,
+        *,
+        input,
+        timeout,
+        env,
+        cwd=None,
+        stdout_line_observer=None,
+    ):
+        nonlocal now
+        captured_timeouts.append(timeout)
+        now += 3.0
+        out = Path(argv[argv.index("--output-last-message") + 1])
+        if len(captured_timeouts) == 3:
+            out.write_text(
+                json.dumps(_valid_build_finish_envelope("within deadline")),
+                encoding="utf-8",
+            )
+        return SimpleNamespace(
+            returncode=0,
+            stdout=(
+                '{"type":"thread.started","thread_id":"sess-deadline"}\n'
+                '{"type":"turn.started"}\n'
+                f'{{"type":"item.completed","item":{{"id":"tool-{len(captured_timeouts)}",'
+                '"type":"mcp_tool_call","name":"inspect_apex_evidence"}}\n'
+            ),
+            stderr="",
+        )
+
+    monkeypatch.setattr(agent_codex, "run_process_tree", fake_run)
+    result = codex_agent_turn(
+        phase="build",
+        sandbox="workspace-write",
+        cwd=tmp_path,
+        resume_session=None,
+        prompt="build",
+        output_schema=control_envelope_schema(),
+        timeout=10.0,
+        deadline_monotonic=10.0,
+        allow_incomplete_resume=True,
+    )
+
+    assert captured_timeouts == [10.0, 7.0, 4.0]
+    assert [
+        attempt["timeout_seconds"] for attempt in result.metrics["attempts"]
+    ] == [10.0, 7.0, 4.0]
+    assert result.envelope.action == "finish"
+    assert result.metrics["timeout_scope"] == (
+        "shared_autonomous_session_deadline"
+    )
+    assert result.metrics["deadline_remaining_seconds"] == 1.0
+    assert result.metrics["deadline_exhausted"] is False
+
+
+def test_codex_internal_continuation_stops_before_start_after_shared_deadline(
+    monkeypatch,
+    tmp_path,
+) -> None:
+    now = 0.0
+    captured_timeouts: list[float | None] = []
+    monkeypatch.setattr(agent_codex.time, "monotonic", lambda: now)
+
+    def fake_run(
+        argv,
+        *,
+        input,
+        timeout,
+        env,
+        cwd=None,
+        stdout_line_observer=None,
+    ):
+        nonlocal now
+        captured_timeouts.append(timeout)
+        now += 6.0
+        return SimpleNamespace(
+            returncode=0,
+            stdout=(
+                '{"type":"thread.started","thread_id":"sess-deadline"}\n'
+                '{"type":"turn.started"}\n'
+                f'{{"type":"item.completed","item":{{"id":"tool-{len(captured_timeouts)}",'
+                '"type":"mcp_tool_call","name":"inspect_apex_evidence"}}\n'
+            ),
+            stderr="",
+        )
+
+    monkeypatch.setattr(agent_codex, "run_process_tree", fake_run)
+    with pytest.raises(CodexAgentTurnError, match="timed out") as raised:
+        codex_agent_turn(
+            phase="build",
+            sandbox="workspace-write",
+            cwd=tmp_path,
+            resume_session=None,
+            prompt="build",
+            output_schema=control_envelope_schema(),
+            timeout=10.0,
+            deadline_monotonic=10.0,
+            allow_incomplete_resume=True,
+        )
+
+    assert captured_timeouts == [10.0, 4.0]
+    assert raised.value.timed_out is True
+    assert raised.value.metrics["timeout_scope"] == (
+        "shared_autonomous_session_deadline"
+    )
+    assert raised.value.metrics["deadline_exhausted"] is True
+    assert raised.value.metrics["deadline_remaining_seconds"] == 0.0
 
 
 def test_codex_agent_turn_consumes_provider_continue_and_resumes_same_session(
@@ -462,13 +891,17 @@ def test_codex_agent_turn_consumes_provider_continue_and_resumes_same_session(
     tmp_path,
 ) -> None:
     captured: list[dict[str, object]] = []
-    business_schema = control_envelope_schema(
-        phase="build",
-        actions=("finish",),
-        include_phase=False,
-    )
+    business_schema = control_envelope_schema()
 
-    def fake_run(argv, *, input, timeout, env, cwd=None):
+    def fake_run(
+        argv,
+        *,
+        input,
+        timeout,
+        env,
+        cwd=None,
+        stdout_line_observer=None,
+    ):
         schema_path = Path(argv[argv.index("--output-schema") + 1])
         captured.append(
             {
@@ -512,7 +945,6 @@ def test_codex_agent_turn_consumes_provider_continue_and_resumes_same_session(
         resume_session=None,
         prompt="build autonomously",
         output_schema=business_schema,
-        allow_fresh_fallback=False,
         allow_incomplete_resume=True,
     )
 
@@ -528,7 +960,6 @@ def test_codex_agent_turn_consumes_provider_continue_and_resumes_same_session(
     assert result.metrics["provider_continue_enabled"] is True
     assert result.metrics["provider_continue_count"] == 1
     assert result.metrics["same_session_continuation_count"] == 1
-    assert result.metrics["fresh_fallback"] is False
 
 
 def test_codex_agent_turn_provider_continue_without_tool_progress_fails_closed(
@@ -537,7 +968,15 @@ def test_codex_agent_turn_provider_continue_without_tool_progress_fails_closed(
 ) -> None:
     captured: list[list[str]] = []
 
-    def fake_run(argv, *, input, timeout, env, cwd=None):
+    def fake_run(
+        argv,
+        *,
+        input,
+        timeout,
+        env,
+        cwd=None,
+        stdout_line_observer=None,
+    ):
         captured.append(argv)
         out = Path(argv[argv.index("--output-last-message") + 1])
         out.write_text(
@@ -570,12 +1009,7 @@ def test_codex_agent_turn_provider_continue_without_tool_progress_fails_closed(
             cwd=tmp_path,
             resume_session=None,
             prompt="build autonomously",
-            output_schema=control_envelope_schema(
-                phase="build",
-                actions=("finish",),
-                include_phase=False,
-            ),
-            allow_fresh_fallback=False,
+            output_schema=control_envelope_schema(),
             allow_incomplete_resume=True,
         )
 
@@ -585,7 +1019,6 @@ def test_codex_agent_turn_provider_continue_without_tool_progress_fails_closed(
         raised.value.metrics["same_session_continuation_stop_reason"]
         == "agent_message_without_envelope"
     )
-    assert raised.value.metrics["fresh_fallback"] is False
 
 
 def test_codex_agent_turn_provider_continue_requires_exact_empty_payload(
@@ -594,7 +1027,15 @@ def test_codex_agent_turn_provider_continue_requires_exact_empty_payload(
 ) -> None:
     captured: list[list[str]] = []
 
-    def fake_run(argv, *, input, timeout, env, cwd=None):
+    def fake_run(
+        argv,
+        *,
+        input,
+        timeout,
+        env,
+        cwd=None,
+        stdout_line_observer=None,
+    ):
         captured.append(argv)
         out = Path(argv[argv.index("--output-last-message") + 1])
         out.write_text(
@@ -625,12 +1066,7 @@ def test_codex_agent_turn_provider_continue_requires_exact_empty_payload(
             cwd=tmp_path,
             resume_session=None,
             prompt="build autonomously",
-            output_schema=control_envelope_schema(
-                phase="build",
-                actions=("finish",),
-                include_phase=False,
-            ),
-            allow_fresh_fallback=False,
+            output_schema=control_envelope_schema(),
             allow_incomplete_resume=True,
         )
 
@@ -640,16 +1076,23 @@ def test_codex_agent_turn_provider_continue_requires_exact_empty_payload(
         raised.value.metrics["same_session_continuation_stop_reason"]
         == "invalid_provider_continue"
     )
-    assert raised.value.metrics["fresh_fallback"] is False
 
 
-def test_codex_agent_turn_provider_continue_honors_continuation_limit_without_fresh_fallback(
+def test_codex_agent_turn_provider_continue_honors_continuation_limit(
     monkeypatch,
     tmp_path,
 ) -> None:
     captured: list[list[str]] = []
 
-    def fake_run(argv, *, input, timeout, env, cwd=None):
+    def fake_run(
+        argv,
+        *,
+        input,
+        timeout,
+        env,
+        cwd=None,
+        stdout_line_observer=None,
+    ):
         captured.append(argv)
         out = Path(argv[argv.index("--output-last-message") + 1])
         out.write_text(
@@ -680,12 +1123,7 @@ def test_codex_agent_turn_provider_continue_honors_continuation_limit_without_fr
             cwd=tmp_path,
             resume_session=None,
             prompt="build autonomously",
-            output_schema=control_envelope_schema(
-                phase="build",
-                actions=("finish",),
-                include_phase=False,
-            ),
-            allow_fresh_fallback=False,
+            output_schema=control_envelope_schema(),
             allow_incomplete_resume=True,
             incomplete_resume_limit=1,
         )
@@ -695,7 +1133,6 @@ def test_codex_agent_turn_provider_continue_honors_continuation_limit_without_fr
     assert raised.value.metrics["provider_continue_count"] == 2
     assert raised.value.metrics["same_session_continuation_count"] == 1
     assert raised.value.metrics["same_session_continuation_stop_reason"] == "limit_reached"
-    assert raised.value.metrics["fresh_fallback"] is False
 
 
 def test_codex_agent_turn_stops_when_a_continuation_makes_no_new_tool_progress(
@@ -704,7 +1141,15 @@ def test_codex_agent_turn_stops_when_a_continuation_makes_no_new_tool_progress(
 ) -> None:
     captured: list[list[str]] = []
 
-    def fake_run(argv, *, input, timeout, env, cwd=None):
+    def fake_run(
+        argv,
+        *,
+        input,
+        timeout,
+        env,
+        cwd=None,
+        stdout_line_observer=None,
+    ):
         captured.append(argv)
         if len(captured) == 1:
             stdout = (
@@ -727,11 +1172,7 @@ def test_codex_agent_turn_stops_when_a_continuation_makes_no_new_tool_progress(
             cwd=tmp_path,
             resume_session=None,
             prompt="build autonomously",
-            output_schema=control_envelope_schema(
-                phase="build",
-                actions=("finish",),
-                include_phase=False,
-            ),
+            output_schema=control_envelope_schema(),
             allow_incomplete_resume=True,
         )
 
@@ -742,7 +1183,6 @@ def test_codex_agent_turn_stops_when_a_continuation_makes_no_new_tool_progress(
         raised.value.metrics["same_session_continuation_stop_reason"]
         == "no_substantive_progress"
     )
-    assert raised.value.metrics["fresh_fallback"] is False
 
 
 def test_codex_agent_turn_continues_after_tool_progress_with_an_agent_message(
@@ -751,7 +1191,15 @@ def test_codex_agent_turn_continues_after_tool_progress_with_an_agent_message(
 ) -> None:
     captured: list[list[str]] = []
 
-    def fake_run(argv, *, input, timeout, env, cwd=None):
+    def fake_run(
+        argv,
+        *,
+        input,
+        timeout,
+        env,
+        cwd=None,
+        stdout_line_observer=None,
+    ):
         captured.append(argv)
         out = Path(argv[argv.index("--output-last-message") + 1])
         if len(captured) == 2:
@@ -777,6 +1225,9 @@ def test_codex_agent_turn_continues_after_tool_progress_with_an_agent_message(
                                         "min_records": 1,
                                     }
                                 ],
+                                "knowledge": {
+                                    "no_candidate_reason": "test fixture produced no reusable cross-site lesson"
+                                },
                             }
                         ),
                     }
@@ -804,11 +1255,7 @@ def test_codex_agent_turn_continues_after_tool_progress_with_an_agent_message(
         cwd=tmp_path,
         resume_session=None,
         prompt="build autonomously",
-        output_schema=control_envelope_schema(
-            phase="build",
-            actions=("finish",),
-            include_phase=False,
-        ),
+        output_schema=control_envelope_schema(),
         allow_incomplete_resume=True,
     )
 
@@ -824,7 +1271,15 @@ def test_codex_agent_turn_recovers_once_from_simulated_tool_text(
 ) -> None:
     captured: list[dict[str, object]] = []
 
-    def fake_run(argv, *, input, timeout, env, cwd=None):
+    def fake_run(
+        argv,
+        *,
+        input,
+        timeout,
+        env,
+        cwd=None,
+        stdout_line_observer=None,
+    ):
         captured.append({"argv": argv, "input": input})
         out = Path(argv[argv.index("--output-last-message") + 1])
         if len(captured) == 2:
@@ -860,11 +1315,7 @@ def test_codex_agent_turn_recovers_once_from_simulated_tool_text(
         cwd=tmp_path,
         resume_session=None,
         prompt="build autonomously",
-        output_schema=control_envelope_schema(
-            phase="build",
-            actions=("finish",),
-            include_phase=False,
-        ),
+        output_schema=control_envelope_schema(),
         allow_incomplete_resume=True,
     )
 
@@ -882,7 +1333,15 @@ def test_codex_agent_turn_stops_after_repeated_simulated_tool_text(
 ) -> None:
     captured: list[dict[str, object]] = []
 
-    def fake_run(argv, *, input, timeout, env, cwd=None):
+    def fake_run(
+        argv,
+        *,
+        input,
+        timeout,
+        env,
+        cwd=None,
+        stdout_line_observer=None,
+    ):
         captured.append({"argv": argv, "input": input})
         out = Path(argv[argv.index("--output-last-message") + 1])
         simulated = "to=functions.exec code\ntools.exec_command({cmd:'false'})"
@@ -927,11 +1386,7 @@ def test_codex_agent_turn_stops_after_repeated_simulated_tool_text(
             cwd=tmp_path,
             resume_session=None,
             prompt="build autonomously",
-            output_schema=control_envelope_schema(
-                phase="build",
-                actions=("finish",),
-                include_phase=False,
-            ),
+            output_schema=control_envelope_schema(),
             allow_incomplete_resume=True,
         )
 
@@ -951,7 +1406,15 @@ def test_codex_agent_turn_recovers_once_from_invalid_nonempty_envelope(
 ) -> None:
     captured: list[dict[str, object]] = []
 
-    def fake_run(argv, *, input, timeout, env, cwd=None):
+    def fake_run(
+        argv,
+        *,
+        input,
+        timeout,
+        env,
+        cwd=None,
+        stdout_line_observer=None,
+    ):
         captured.append({"argv": argv, "input": input})
         out = Path(argv[argv.index("--output-last-message") + 1])
         if len(captured) == 1:
@@ -975,11 +1438,7 @@ def test_codex_agent_turn_recovers_once_from_invalid_nonempty_envelope(
         cwd=tmp_path,
         resume_session=None,
         prompt="build autonomously",
-        output_schema=control_envelope_schema(
-            phase="build",
-            actions=("finish",),
-            include_phase=False,
-        ),
+        output_schema=control_envelope_schema(),
         allow_incomplete_resume=True,
     )
 
@@ -995,7 +1454,15 @@ def test_codex_agent_turn_stops_after_repeated_invalid_nonempty_envelope(
 ) -> None:
     captured: list[dict[str, object]] = []
 
-    def fake_run(argv, *, input, timeout, env, cwd=None):
+    def fake_run(
+        argv,
+        *,
+        input,
+        timeout,
+        env,
+        cwd=None,
+        stdout_line_observer=None,
+    ):
         captured.append({"argv": argv, "input": input})
         out = Path(argv[argv.index("--output-last-message") + 1])
         out.write_text("still not a control envelope", encoding="utf-8")
@@ -1029,11 +1496,7 @@ def test_codex_agent_turn_stops_after_repeated_invalid_nonempty_envelope(
             cwd=tmp_path,
             resume_session=None,
             prompt="build autonomously",
-            output_schema=control_envelope_schema(
-                phase="build",
-                actions=("finish",),
-                include_phase=False,
-            ),
+            output_schema=control_envelope_schema(),
             allow_incomplete_resume=True,
         )
 
@@ -1052,7 +1515,15 @@ def test_codex_agent_turn_stops_after_agent_message_without_tool_progress(
 ) -> None:
     captured: list[list[str]] = []
 
-    def fake_run(argv, *, input, timeout, env, cwd=None):
+    def fake_run(
+        argv,
+        *,
+        input,
+        timeout,
+        env,
+        cwd=None,
+        stdout_line_observer=None,
+    ):
         captured.append(argv)
         return SimpleNamespace(
             returncode=0,
@@ -1074,11 +1545,7 @@ def test_codex_agent_turn_stops_after_agent_message_without_tool_progress(
             cwd=tmp_path,
             resume_session=None,
             prompt="build autonomously",
-            output_schema=control_envelope_schema(
-                phase="build",
-                actions=("finish",),
-                include_phase=False,
-            ),
+            output_schema=control_envelope_schema(),
             allow_incomplete_resume=True,
         )
 
@@ -1096,7 +1563,15 @@ def test_codex_agent_turn_does_not_continue_without_a_persisted_session(
 ) -> None:
     captured: list[list[str]] = []
 
-    def fake_run(argv, *, input, timeout, env, cwd=None):
+    def fake_run(
+        argv,
+        *,
+        input,
+        timeout,
+        env,
+        cwd=None,
+        stdout_line_observer=None,
+    ):
         captured.append(argv)
         return SimpleNamespace(
             returncode=0,
@@ -1115,11 +1590,7 @@ def test_codex_agent_turn_does_not_continue_without_a_persisted_session(
             cwd=tmp_path,
             resume_session=None,
             prompt="build autonomously",
-            output_schema=control_envelope_schema(
-                phase="build",
-                actions=("finish",),
-                include_phase=False,
-            ),
+            output_schema=control_envelope_schema(),
             allow_incomplete_resume=True,
         )
 
@@ -1134,7 +1605,15 @@ def test_codex_agent_turn_rejects_a_changed_session_identity_during_continuation
 ) -> None:
     captured: list[list[str]] = []
 
-    def fake_run(argv, *, input, timeout, env, cwd=None):
+    def fake_run(
+        argv,
+        *,
+        input,
+        timeout,
+        env,
+        cwd=None,
+        stdout_line_observer=None,
+    ):
         captured.append(argv)
         session = "sess-9" if len(captured) == 1 else "sess-other"
         return SimpleNamespace(
@@ -1155,11 +1634,7 @@ def test_codex_agent_turn_rejects_a_changed_session_identity_during_continuation
             cwd=tmp_path,
             resume_session=None,
             prompt="build autonomously",
-            output_schema=control_envelope_schema(
-                phase="build",
-                actions=("finish",),
-                include_phase=False,
-            ),
+            output_schema=control_envelope_schema(),
             allow_incomplete_resume=True,
         )
 
@@ -1179,7 +1654,15 @@ def test_codex_agent_turn_honors_the_bounded_continuation_limit_from_env(
     captured: list[dict[str, object]] = []
     monkeypatch.setenv(SITE_AI_CODEX_INCOMPLETE_RESUME_LIMIT_ENV, "2")
 
-    def fake_run(argv, *, input, timeout, env, cwd=None):
+    def fake_run(
+        argv,
+        *,
+        input,
+        timeout,
+        env,
+        cwd=None,
+        stdout_line_observer=None,
+    ):
         captured.append({"argv": argv, "env": env})
         return SimpleNamespace(
             returncode=0,
@@ -1199,11 +1682,7 @@ def test_codex_agent_turn_honors_the_bounded_continuation_limit_from_env(
             cwd=tmp_path,
             resume_session=None,
             prompt="build autonomously",
-            output_schema=control_envelope_schema(
-                phase="build",
-                actions=("finish",),
-                include_phase=False,
-            ),
+            output_schema=control_envelope_schema(),
             allow_incomplete_resume=True,
         )
 
@@ -1224,7 +1703,6 @@ def test_codex_agent_turn_honors_the_bounded_continuation_limit_from_env(
     assert raised.value.metrics["same_session_continuation_limit"] == 2
     assert raised.value.metrics["same_session_continuation_limit_reached"] is True
     assert raised.value.metrics["same_session_continuation_stop_reason"] == "limit_reached"
-    assert raised.value.metrics["fresh_fallback"] is False
 
 
 def test_codex_agent_turn_defaults_to_unbounded_progress_continuation(
@@ -1234,7 +1712,15 @@ def test_codex_agent_turn_defaults_to_unbounded_progress_continuation(
     monkeypatch.delenv(SITE_AI_CODEX_INCOMPLETE_RESUME_LIMIT_ENV, raising=False)
     captured: list[list[str]] = []
 
-    def fake_run(argv, *, input, timeout, env, cwd=None):
+    def fake_run(
+        argv,
+        *,
+        input,
+        timeout,
+        env,
+        cwd=None,
+        stdout_line_observer=None,
+    ):
         captured.append(argv)
         out = Path(argv[argv.index("--output-last-message") + 1])
         if len(captured) >= 6:
@@ -1260,6 +1746,9 @@ def test_codex_agent_turn_defaults_to_unbounded_progress_continuation(
                                         "min_records": 1,
                                     }
                                 ],
+                                "knowledge": {
+                                    "no_candidate_reason": "test fixture produced no reusable cross-site lesson"
+                                },
                             }
                         ),
                     }
@@ -1285,11 +1774,7 @@ def test_codex_agent_turn_defaults_to_unbounded_progress_continuation(
         cwd=tmp_path,
         resume_session=None,
         prompt="build autonomously",
-        output_schema=control_envelope_schema(
-            phase="build",
-            actions=("finish",),
-            include_phase=False,
-        ),
+        output_schema=control_envelope_schema(),
         allow_incomplete_resume=True,
     )
 
@@ -1319,78 +1804,83 @@ def test_site_ai_codex_model_policy_reports_only_ordered_fresh_run_successors(
     }
 
 
-def test_codex_agent_turn_uses_native_compat_for_unknown_local_config_only(monkeypatch, tmp_path) -> None:
-    captured: dict[str, list[list[str]]] = {"argvs": []}
-
-    def fake_run(argv, *, input, timeout, env, cwd=None):
-        captured["argvs"].append(argv)
-        if "--strict-config" in argv:
-            return SimpleNamespace(
-                returncode=1,
-                stdout="",
-                stderr="Error loading config.toml: unknown configuration field `old_option`",
-            )
-        out = Path(argv[argv.index("--output-last-message") + 1])
-        out.write_text(
-            json.dumps({"phase": "select", "action": "no_write", "reason": "x"}),
-            encoding="utf-8",
+@pytest.mark.parametrize(
+    ("model", "reasoning_effort", "allowed_alternatives"),
+    [
+        (
+            model,
+            effort,
+            list(efforts[index + 1 :]),
         )
-        return SimpleNamespace(
-            returncode=0,
-            stdout='{"type":"turn.completed","usage":{"input_tokens":2,"output_tokens":1}}',
-            stderr="",
-        )
-
-    monkeypatch.setattr(agent_codex, "run_process_tree", fake_run)
-
-    result = codex_agent_turn(
-        phase="select",
-        sandbox="read-only",
-        cwd=tmp_path,
-        resume_session=None,
-        prompt="explore",
-        output_schema=control_envelope_schema(),
+        for model, efforts in SITE_AI_CODEX_REASONING_EFFORTS_BY_MODEL.items()
+        for index, effort in enumerate(efforts)
+    ],
+)
+def test_site_ai_codex_model_policy_accepts_every_supported_matrix_pair(
+    model: str,
+    reasoning_effort: str,
+    allowed_alternatives: list[str],
+) -> None:
+    policy = site_ai_codex_model_policy(
+        model,
+        reasoning_effort,
     )
 
-    assert len(captured["argvs"]) == 2
-    assert "--strict-config" in captured["argvs"][0]
-    assert "--strict-config" not in captured["argvs"][1]
-    assert result.metrics["strict_config_requested"] is True
-    assert result.metrics["strict_config_effective"] is False
-    assert result.metrics["strict_config_compatibility_reason"] == "unknown_local_config_field"
-    assert result.metrics["ignored_local_config_field_count"] == 1
-    assert "ignored_local_config_fields" not in result.metrics
-    assert result.metrics["attempts"][0]["event_count"] == 0
+    assert policy["reasoning_effort"] == reasoning_effort
+    assert policy["reasoning_effort_selection_source"] == "argument"
+    assert policy["reasoning_effort_selection_valid"] is True
+    assert policy["allowed_reasoning_efforts"] == list(
+        SITE_AI_CODEX_REASONING_EFFORTS_BY_MODEL[model]
+    )
+    assert policy["reasoning_effort_policy"] == {
+        "mode": "explicit_new_run_only",
+        "fixed_for_run": True,
+        "automatic_retry": False,
+        "allowed_alternatives": allowed_alternatives,
+    }
 
 
-def test_codex_agent_turn_strict_config_retry_clears_stale_envelope(
+def test_site_ai_codex_model_policy_rejects_luna_ultra() -> None:
+    policy = site_ai_codex_model_policy("gpt-5.6-luna", "ultra")
+
+    assert policy["reasoning_effort_selection_valid"] is False
+    assert policy["allowed_reasoning_efforts"] == [
+        "low",
+        "medium",
+        "high",
+        "xhigh",
+        "max",
+    ]
+    assert policy["reasoning_effort_policy"]["allowed_alternatives"] == []
+
+
+def test_codex_agent_turn_fails_closed_on_unknown_local_config(
     monkeypatch,
     tmp_path,
 ) -> None:
-    captured: list[list[str]] = []
+    captured: dict[str, list[list[str]]] = {"argvs": []}
 
-    def fake_run(argv, *, input, timeout, env, cwd=None):
-        captured.append(argv)
-        out = Path(argv[argv.index("--output-last-message") + 1])
-        if "--strict-config" in argv:
-            out.write_text(
-                json.dumps(
-                    {"phase": "select", "action": "no_write", "reason": "stale"}
-                ),
-                encoding="utf-8",
-            )
-            return SimpleNamespace(
-                returncode=1,
-                stdout="",
-                stderr="unknown configuration field `old_option`",
-            )
-        return SimpleNamespace(returncode=0, stdout="", stderr="")
+    def fake_run(
+        argv,
+        *,
+        input,
+        timeout,
+        env,
+        cwd=None,
+        stdout_line_observer=None,
+    ):
+        captured["argvs"].append(argv)
+        return SimpleNamespace(
+            returncode=1,
+            stdout="",
+            stderr="Error loading config.toml: unknown configuration field `old_option`",
+        )
 
     monkeypatch.setattr(agent_codex, "run_process_tree", fake_run)
 
-    with pytest.raises(CodexAgentTurnError, match="produced no envelope") as raised:
+    with pytest.raises(CodexAgentTurnError, match="failed") as raised:
         codex_agent_turn(
-            phase="select",
+            phase="build",
             sandbox="read-only",
             cwd=tmp_path,
             resume_session=None,
@@ -1398,8 +1888,91 @@ def test_codex_agent_turn_strict_config_retry_clears_stale_envelope(
             output_schema=control_envelope_schema(),
         )
 
-    assert len(captured) == 2
-    assert raised.value.metrics["final_message_bytes"] == 0
+    assert len(captured["argvs"]) == 1
+    assert "--strict-config" in captured["argvs"][0]
+    assert raised.value.metrics["strict_config_enabled"] is True
+    assert raised.value.metrics["attempts"][0]["event_count"] == 0
+
+
+def test_codex_agent_turn_does_not_accept_failed_attempt_envelope(
+    monkeypatch,
+    tmp_path,
+) -> None:
+    captured: list[list[str]] = []
+
+    def fake_run(
+        argv,
+        *,
+        input,
+        timeout,
+        env,
+        cwd=None,
+        stdout_line_observer=None,
+    ):
+        captured.append(argv)
+        out = Path(argv[argv.index("--output-last-message") + 1])
+        out.write_text(
+            json.dumps(_valid_build_finish_envelope("stale")),
+            encoding="utf-8",
+        )
+        return SimpleNamespace(
+            returncode=1,
+            stdout="",
+            stderr="unknown configuration field `old_option`",
+        )
+
+    monkeypatch.setattr(agent_codex, "run_process_tree", fake_run)
+
+    with pytest.raises(CodexAgentTurnError, match="failed") as raised:
+        codex_agent_turn(
+            phase="build",
+            sandbox="read-only",
+            cwd=tmp_path,
+            resume_session=None,
+            prompt="explore",
+            output_schema=control_envelope_schema(),
+        )
+
+    assert len(captured) == 1
+    assert raised.value.metrics["final_message_bytes"] > 0
+
+
+def test_codex_agent_turn_rejects_an_unknown_permission_field(
+    monkeypatch,
+    tmp_path,
+) -> None:
+    captured: list[list[str]] = []
+
+    def fake_run(
+        argv,
+        *,
+        input,
+        timeout,
+        env,
+        cwd=None,
+        stdout_line_observer=None,
+    ):
+        captured.append(argv)
+        return SimpleNamespace(
+            returncode=1,
+            stdout="",
+            stderr="unknown configuration field `permissions`",
+        )
+
+    monkeypatch.setattr(agent_codex, "run_process_tree", fake_run)
+
+    with pytest.raises(CodexAgentTurnError, match="failed"):
+        codex_agent_turn(
+            phase="build",
+            sandbox="read-only",
+            cwd=tmp_path,
+            resume_session=None,
+            prompt="explore",
+            output_schema=control_envelope_schema(),
+        )
+
+    assert len(captured) == 1
+    assert "--strict-config" in captured[0]
 
 
 def test_codex_agent_turn_does_not_retry_after_boundary_violation(
@@ -1408,7 +1981,15 @@ def test_codex_agent_turn_does_not_retry_after_boundary_violation(
 ) -> None:
     captured: list[list[str]] = []
 
-    def fake_run(argv, *, input, timeout, env, cwd=None):
+    def fake_run(
+        argv,
+        *,
+        input,
+        timeout,
+        env,
+        cwd=None,
+        stdout_line_observer=None,
+    ):
         captured.append(argv)
         return SimpleNamespace(
             returncode=0,
@@ -1439,17 +2020,12 @@ def test_codex_agent_turn_does_not_retry_after_boundary_violation(
             cwd=tmp_path,
             resume_session="sess-7",
             prompt="continue",
-            output_schema=control_envelope_schema(
-                phase="build",
-                actions=("finish",),
-                include_phase=False,
-            ),
+            output_schema=control_envelope_schema(),
             allow_incomplete_resume=True,
         )
 
     assert len(captured) == 1
     assert raised.value.metrics["same_session_continuation_count"] == 0
-    assert raised.value.metrics["fresh_fallback"] is False
 
 
 def test_codex_agent_turn_uses_agent_database_env(monkeypatch, tmp_path) -> None:
@@ -1462,11 +2038,11 @@ def test_codex_agent_turn_uses_agent_database_env(monkeypatch, tmp_path) -> None
     monkeypatch.setattr(
         agent_codex,
         "run_process_tree",
-        _fake_run_factory(captured, {"phase": "select", "action": "no_write", "reason": "site needs no crawler"}),
+        _fake_run_factory(captured, _valid_build_finish_envelope("site needs no crawler")),
     )
 
     codex_agent_turn(
-        phase="select",
+        phase="build",
         sandbox="read-only",
         cwd=tmp_path,
         resume_session=None,
@@ -1482,6 +2058,13 @@ def test_codex_agent_turn_uses_agent_database_env(monkeypatch, tmp_path) -> None
     argv = captured["argvs"][0]
     assert 'service_tier="fast"' in argv
     assert "mcp_servers.webarchiver.env_vars" in " ".join(argv)
+    mcp_env_vars = json.loads(
+        next(
+            item for item in argv
+            if item.startswith("mcp_servers.webarchiver.env_vars=")
+        ).split("=", 1)[1]
+    )
+    assert "PYTHONPATH" in mcp_env_vars
     shell_exclude = next(
         item
         for item in argv
@@ -1504,31 +2087,70 @@ def test_codex_agent_turn_uses_agent_database_env(monkeypatch, tmp_path) -> None
     )
     assert "postgresql://site_ai_agent:pw@db/webarchiver" not in " ".join(argv)
     assert captured["envs"][0]["WEBARCHIVER_DATABASE_URL"] == "postgresql://site_ai_agent:pw@db/webarchiver"
-    assert captured["envs"][0]["PYTHONPATH"] == "/private/repo:/private/reference"
+    broker_pythonpath = captured["envs"][0]["PYTHONPATH"]
+    assert all(Path(item).is_absolute() for item in broker_pythonpath.split(os.pathsep))
+    assert broker_pythonpath not in " ".join(argv)
     assert captured["envs"][0]["OPENAI_API_KEY"] == "provider-secret"
     assert "provider-secret" not in " ".join(argv)
 
 
-def test_codex_agent_turn_passes_add_dirs(monkeypatch, tmp_path) -> None:
+def test_codex_agent_turn_rejects_additional_workspace_roots(monkeypatch, tmp_path) -> None:
     captured: dict = {}
     monkeypatch.setattr(
         agent_codex,
         "run_process_tree",
-        _fake_run_factory(captured, {"phase": "select", "action": "no_write", "reason": "x"}),
+        _fake_run_factory(captured, _valid_build_finish_envelope("x")),
     )
 
-    codex_agent_turn(
-        phase="select",
-        sandbox="read-only",
-        cwd=tmp_path,
-        resume_session=None,
-        prompt="explore",
-        output_schema=control_envelope_schema(),
-        add_dirs=["/run/input"],
+    with pytest.raises(CodexAgentTurnError, match="additional workspace roots are forbidden"):
+        codex_agent_turn(
+            phase="build",
+            sandbox="read-only",
+            cwd=tmp_path,
+            resume_session=None,
+            prompt="explore",
+            output_schema=control_envelope_schema(),
+            add_dirs=["/run/input"],
+        )
+
+    assert captured == {}
+
+
+def test_codex_agent_turn_rejects_legacy_or_widened_sandbox(monkeypatch, tmp_path) -> None:
+    monkeypatch.setattr(
+        agent_codex,
+        "run_process_tree",
+        lambda *_args, **_kwargs: pytest.fail("provider must not start"),
     )
 
-    argv = captured["argvs"][0]
-    assert argv[argv.index("--add-dir") + 1] == "/run/input"
+    with pytest.raises(CodexAgentTurnError, match="read-only or workspace-write"):
+        codex_agent_turn(
+            phase="build",
+            sandbox="danger-full-access",
+            cwd=tmp_path,
+            resume_session=None,
+            prompt="explore",
+            output_schema=control_envelope_schema(),
+        )
+
+
+def test_codex_agent_turn_rejects_source_config_profiles(monkeypatch, tmp_path) -> None:
+    monkeypatch.setattr(
+        agent_codex,
+        "run_process_tree",
+        lambda *_args, **_kwargs: pytest.fail("provider must not start"),
+    )
+
+    with pytest.raises(CodexAgentTurnError, match="config profiles are forbidden"):
+        codex_agent_turn(
+            phase="build",
+            sandbox="read-only",
+            cwd=tmp_path,
+            resume_session=None,
+            prompt="explore",
+            output_schema=control_envelope_schema(),
+            profile="source-profile",
+        )
 
 
 @pytest.mark.parametrize("model", ["gpt-5.6-terra", "gpt-5.6-sol"])
@@ -1537,11 +2159,11 @@ def test_codex_agent_turn_accepts_explicit_allowlisted_models(monkeypatch, tmp_p
     monkeypatch.setattr(
         agent_codex,
         "run_process_tree",
-        _fake_run_factory(captured, {"phase": "select", "action": "no_write", "reason": "x"}),
+        _fake_run_factory(captured, _valid_build_finish_envelope("x")),
     )
 
     result = codex_agent_turn(
-        phase="select",
+        phase="build",
         sandbox="read-only",
         cwd=tmp_path,
         resume_session=None,
@@ -1563,11 +2185,11 @@ def test_codex_agent_turn_uses_only_the_dedicated_model_environment(monkeypatch,
     monkeypatch.setattr(
         agent_codex,
         "run_process_tree",
-        _fake_run_factory(captured, {"phase": "select", "action": "no_write", "reason": "x"}),
+        _fake_run_factory(captured, _valid_build_finish_envelope("x")),
     )
 
     result = codex_agent_turn(
-        phase="select",
+        phase="build",
         sandbox="read-only",
         cwd=tmp_path,
         resume_session=None,
@@ -1580,10 +2202,74 @@ def test_codex_agent_turn_uses_only_the_dedicated_model_environment(monkeypatch,
     assert result.metrics["model_selection_source"] == "environment"
 
 
+@pytest.mark.parametrize("reasoning_effort", SITE_AI_CODEX_ALLOWED_REASONING_EFFORTS)
+def test_codex_agent_turn_uses_explicit_reasoning_effort(
+    monkeypatch,
+    tmp_path,
+    reasoning_effort,
+) -> None:
+    captured: dict = {}
+    monkeypatch.setattr(
+        agent_codex,
+        "run_process_tree",
+        _fake_run_factory(
+            captured,
+            _valid_build_finish_envelope("x"),
+        ),
+    )
+
+    result = codex_agent_turn(
+        phase="build",
+        sandbox="read-only",
+        cwd=tmp_path,
+        resume_session=None,
+        prompt="explore",
+        output_schema=control_envelope_schema(),
+        model="gpt-5.6-terra",
+        reasoning_effort=reasoning_effort,
+    )
+
+    argv = captured["argvs"][0]
+    assert f'model_reasoning_effort="{reasoning_effort}"' in argv
+    assert result.metrics["model"] == "gpt-5.6-terra"
+    assert result.metrics["reasoning_effort"] == reasoning_effort
+    assert result.metrics["reasoning_effort_selection_source"] == "argument"
+
+
+def test_codex_agent_turn_uses_only_dedicated_reasoning_effort_environment(
+    monkeypatch,
+    tmp_path,
+) -> None:
+    captured: dict = {}
+    monkeypatch.setenv("WEBARCHIVER_CODEX_REASONING_EFFORT", "low")
+    monkeypatch.setenv(SITE_AI_CODEX_REASONING_EFFORT_ENV, "high")
+    monkeypatch.setattr(
+        agent_codex,
+        "run_process_tree",
+        _fake_run_factory(
+            captured,
+            _valid_build_finish_envelope("x"),
+        ),
+    )
+
+    result = codex_agent_turn(
+        phase="build",
+        sandbox="read-only",
+        cwd=tmp_path,
+        resume_session=None,
+        prompt="explore",
+        output_schema=control_envelope_schema(),
+    )
+
+    assert 'model_reasoning_effort="high"' in captured["argvs"][0]
+    assert result.metrics["reasoning_effort"] == "high"
+    assert result.metrics["reasoning_effort_selection_source"] == "environment"
+
+
 def test_codex_agent_turn_rejects_arbitrary_model_and_reasoning_overrides(monkeypatch, tmp_path) -> None:
     with pytest.raises(CodexAgentTurnError, match="unsupported site-ai Codex model"):
         codex_agent_turn(
-            phase="select",
+            phase="build",
             sandbox="read-only",
             cwd=tmp_path,
             resume_session=None,
@@ -1592,14 +2278,31 @@ def test_codex_agent_turn_rejects_arbitrary_model_and_reasoning_overrides(monkey
             model="gpt-5.6-unknown",
         )
     for override in (
+        'approval_policy="on-request"',
+        'default_permissions="danger"',
+        "features.unified_exec=false",
         'model="gpt-5.6-terra"',
         "model_reasoning_effort=low",
+        'permissions.site_ai={network={enabled=true}}',
+        'sandbox_mode="danger-full-access"',
+        'sandbox_workspace_write.network_access=true',
         "features.shell_snapshot=true",
+        "features.use_legacy_landlock=true",
+        "use_legacy_landlock=true",
+        'mcp_servers.untrusted.command="/bin/true"',
+        'developer_instructions="unsafe"',
+        'hooks={}',
+        'model_provider="unsafe"',
+        'model_providers.unsafe={base_url="https://unsafe.invalid"}',
+        'features.browser_use=true',
+        'features.plugins=true',
+        'web_search="live"',
+        'unknown_setting=true',
         "shell_environment_policy.exclude=[]",
     ):
         with pytest.raises(CodexAgentTurnError, match="protected settings are fixed"):
             codex_agent_turn(
-                phase="select",
+                phase="build",
                 sandbox="read-only",
                 cwd=tmp_path,
                 resume_session=None,
@@ -1611,7 +2314,36 @@ def test_codex_agent_turn_rejects_arbitrary_model_and_reasoning_overrides(monkey
     monkeypatch.setenv(SITE_AI_CODEX_MODEL_ENV, "gpt-5.6-unknown")
     with pytest.raises(CodexAgentTurnError, match="unsupported site-ai Codex model"):
         codex_agent_turn(
-            phase="select",
+            phase="build",
+            sandbox="read-only",
+            cwd=tmp_path,
+            resume_session=None,
+            prompt="explore",
+            output_schema=control_envelope_schema(),
+        )
+
+    monkeypatch.setenv(SITE_AI_CODEX_MODEL_ENV, "gpt-5.6-luna")
+    monkeypatch.setenv(SITE_AI_CODEX_REASONING_EFFORT_ENV, "extreme")
+    with pytest.raises(
+        CodexAgentTurnError,
+        match="unsupported site-ai Codex reasoning effort",
+    ):
+        codex_agent_turn(
+            phase="build",
+            sandbox="read-only",
+            cwd=tmp_path,
+            resume_session=None,
+            prompt="explore",
+            output_schema=control_envelope_schema(),
+        )
+
+    monkeypatch.setenv(SITE_AI_CODEX_REASONING_EFFORT_ENV, "ultra")
+    with pytest.raises(
+        CodexAgentTurnError,
+        match=r"'ultra' for model 'gpt-5\.6-luna'",
+    ):
+        codex_agent_turn(
+            phase="build",
             sandbox="read-only",
             cwd=tmp_path,
             resume_session=None,
@@ -1623,7 +2355,15 @@ def test_codex_agent_turn_rejects_arbitrary_model_and_reasoning_overrides(monkey
 def test_codex_agent_turn_never_retries_with_another_model(monkeypatch, tmp_path) -> None:
     captured: list[list[str]] = []
 
-    def unavailable(argv, *, input, timeout, env, cwd=None):
+    def unavailable(
+        argv,
+        *,
+        input,
+        timeout,
+        env,
+        cwd=None,
+        stdout_line_observer=None,
+    ):
         captured.append(argv)
         return SimpleNamespace(returncode=1, stdout="", stderr="selected model unavailable")
 
@@ -1631,18 +2371,28 @@ def test_codex_agent_turn_never_retries_with_another_model(monkeypatch, tmp_path
 
     with pytest.raises(CodexAgentTurnError) as raised:
         codex_agent_turn(
-            phase="select",
+            phase="build",
             sandbox="read-only",
             cwd=tmp_path,
             resume_session=None,
             prompt="explore",
             output_schema=control_envelope_schema(),
             model="gpt-5.6-terra",
+            reasoning_effort="max",
         )
 
     assert len(captured) == 1
     assert [argv[argv.index("-m") + 1] for argv in captured] == ["gpt-5.6-terra"]
+    assert [
+        next(
+            item
+            for item in argv
+            if item.startswith("model_reasoning_effort=")
+        )
+        for argv in captured
+    ] == ['model_reasoning_effort="max"']
     assert raised.value.metrics["model"] == "gpt-5.6-terra"
+    assert raised.value.metrics["reasoning_effort"] == "max"
     assert raised.value.metrics["model_invoked"] is False
     assert raised.value.metrics["unified_exec_enabled"] is True
     assert raised.value.metrics["mcp_tool_transport"] == "unified_exec"
@@ -1656,7 +2406,7 @@ def test_codex_agent_turn_never_retries_with_another_model(monkeypatch, tmp_path
 
 def test_codex_agent_turn_wraps_timeout_with_partial_telemetry(monkeypatch, tmp_path) -> None:
     session_id = "019f865b-b3f6-7ea3-ac75-69d4df55ef57"
-    codex_home = tmp_path / "codex-home"
+    codex_home = tmp_path.parent / f".{tmp_path.name}-codex-home"
     rollout_dir = codex_home / "sessions" / "2026" / "07" / "21"
     rollout_dir.mkdir(parents=True)
     rollout_path = rollout_dir / f"rollout-2026-07-21T20-26-24-{session_id}.jsonl"
@@ -1696,20 +2446,29 @@ def test_codex_agent_turn_wraps_timeout_with_partial_telemetry(monkeypatch, tmp_
         '{"type":"turn.started"}\n'
     )
 
-    def timeout_run(argv, *, input, timeout, env, cwd=None):
+    def timeout_run(
+        argv,
+        *,
+        input,
+        timeout,
+        env,
+        cwd=None,
+        stdout_line_observer=None,
+    ):
         raise subprocess.TimeoutExpired(argv, timeout, output=output)
 
     monkeypatch.setattr(agent_codex, "run_process_tree", timeout_run)
 
     with pytest.raises(CodexAgentTurnError, match="timed out") as raised:
         codex_agent_turn(
-            phase="write",
+            phase="build",
             sandbox="workspace-write",
             cwd=tmp_path,
             resume_session=None,
             prompt="author",
-            output_schema=control_envelope_schema(phase="write", actions=("finish",)),
+            output_schema=control_envelope_schema(),
             timeout=0.01,
+            codex_home=codex_home,
         )
 
     metrics = raised.value.metrics
@@ -1734,6 +2493,289 @@ def test_codex_agent_turn_wraps_timeout_with_partial_telemetry(monkeypatch, tmp_
     assert "private-session-prompt" not in encoded_metrics
 
 
+def _streaming_run(
+    events: list[dict[str, object]],
+    *,
+    envelope: dict[str, object] | None = None,
+    before_event=None,
+):
+    def run(
+        argv,
+        *,
+        input,
+        timeout,
+        env,
+        cwd=None,
+        stdout_line_observer=None,
+    ):
+        assert stdout_line_observer is not None
+        output = ""
+        for index, event in enumerate(events):
+            if before_event is not None:
+                before_event(index)
+            line = json.dumps(event, separators=(",", ":")) + "\n"
+            output += line
+            try:
+                stdout_line_observer(line)
+            except BaseException as exc:
+                setattr(exc, "output", output)
+                setattr(exc, "stderr", "")
+                raise
+        if envelope is not None:
+            out = Path(argv[argv.index("--output-last-message") + 1])
+            out.write_text(json.dumps(envelope), encoding="utf-8")
+        return SimpleNamespace(returncode=0, stdout=output, stderr="")
+
+    return run
+
+
+def test_codex_agent_turn_stream_watchdog_stops_at_completed_tool_limit(
+    monkeypatch,
+    tmp_path,
+) -> None:
+    session_id = "019f865b-b3f6-7ea3-ac75-69d4df55ef57"
+    codex_home = tmp_path.parent / f".{tmp_path.name}-stream-tool-home"
+    codex_home.mkdir()
+    monkeypatch.setenv(
+        agent_codex.SITE_AI_CODEX_STREAM_MAX_TOOL_CALLS_ENV,
+        "2",
+    )
+    events = [
+        {"type": "thread.started", "thread_id": session_id},
+        {
+            "type": "item.completed",
+            "item": {"id": "tool-1", "type": "mcp_tool_call", "name": "one"},
+        },
+        {
+            "type": "item.completed",
+            "item": {"id": "tool-1", "type": "mcp_tool_call", "name": "one"},
+        },
+        {
+            "type": "item.completed",
+            "item": {"id": "tool-2", "type": "mcp_tool_call", "name": "two"},
+        },
+    ]
+    monkeypatch.setattr(agent_codex, "run_process_tree", _streaming_run(events))
+
+    with pytest.raises(CodexAgentTurnError, match="stream budget exhausted") as raised:
+        codex_agent_turn(
+            phase="build",
+            sandbox="read-only",
+            cwd=tmp_path,
+            resume_session=None,
+            prompt="explore",
+            output_schema=control_envelope_schema(),
+            codex_home=codex_home,
+        )
+
+    metrics = raised.value.metrics
+    assert raised.value.budget_exhausted is True
+    assert raised.value.inconclusive is True
+    assert raised.value.timed_out is False
+    assert metrics["budget_exhausted"] is True
+    assert metrics["inconclusive"] is True
+    assert metrics["quality_failure"] is False
+    assert metrics["evaluation_classification"] == "inconclusive"
+    assert metrics["stream_budget"]["observer_attached"] is True
+    assert metrics["stream_budget"]["exhausted_limit"] == "completed_tool_calls"
+    assert metrics["stream_budget"]["observed"]["completed_tool_calls"] == 2
+    assert metrics["tool_call_count"] == 2
+
+
+@pytest.mark.parametrize(
+    ("limit_name", "limit_env", "limit_value", "expected_observed"),
+    (
+        (
+            "cumulative_total_tokens",
+            agent_codex.SITE_AI_CODEX_STREAM_MAX_CUMULATIVE_TOTAL_TOKENS_ENV,
+            100,
+            110,
+        ),
+        (
+            "uncached_input_plus_output_tokens",
+            agent_codex.SITE_AI_CODEX_STREAM_MAX_UNCACHED_INPUT_OUTPUT_TOKENS_ENV,
+            30,
+            30,
+        ),
+    ),
+)
+def test_codex_agent_turn_stream_watchdog_tails_isolated_rollout_token_count(
+    monkeypatch,
+    tmp_path,
+    limit_name,
+    limit_env,
+    limit_value,
+    expected_observed,
+) -> None:
+    session_id = "019f865b-b3f6-7ea3-ac75-69d4df55ef57"
+    codex_home = tmp_path.parent / f".{tmp_path.name}-{limit_name}-home"
+    rollout_dir = codex_home / "sessions" / "2026" / "07" / "25"
+    rollout_dir.mkdir(parents=True)
+    rollout = rollout_dir / f"rollout-2026-07-25T12-00-00-{session_id}.jsonl"
+
+    def token_event(input_tokens, cached_input_tokens, output_tokens):
+        return {
+            "type": "event_msg",
+            "payload": {
+                "type": "token_count",
+                "info": {
+                    "total_token_usage": {
+                        "input_tokens": input_tokens,
+                        "cached_input_tokens": cached_input_tokens,
+                        "output_tokens": output_tokens,
+                        "reasoning_output_tokens": 1,
+                    }
+                },
+            },
+        }
+
+    rollout.write_text(
+        json.dumps(token_event(20, 15, 5), separators=(",", ":")) + "\n",
+        encoding="utf-8",
+    )
+    monkeypatch.setenv(limit_env, str(limit_value))
+    if limit_name == "cumulative_total_tokens":
+        monkeypatch.setenv(
+            agent_codex.SITE_AI_CODEX_STREAM_MAX_UNCACHED_INPUT_OUTPUT_TOKENS_ENV,
+            "1000",
+        )
+    else:
+        monkeypatch.setenv(
+            agent_codex.SITE_AI_CODEX_STREAM_MAX_CUMULATIVE_TOTAL_TOKENS_ENV,
+            "1000",
+        )
+
+    def append_rollout(index):
+        if index != 1:
+            return
+        with rollout.open("a", encoding="utf-8") as stream:
+            stream.write(
+                json.dumps(token_event(100, 80, 10), separators=(",", ":"))
+                + "\n"
+            )
+
+    events = [
+        {"type": "thread.started", "thread_id": session_id},
+        {
+            "type": "item.completed",
+            "item": {"id": "message-1", "type": "agent_message", "text": "working"},
+        },
+    ]
+    monkeypatch.setattr(
+        agent_codex,
+        "run_process_tree",
+        _streaming_run(events, before_event=append_rollout),
+    )
+
+    with pytest.raises(CodexAgentTurnError, match="stream budget exhausted") as raised:
+        codex_agent_turn(
+            phase="build",
+            sandbox="read-only",
+            cwd=tmp_path,
+            resume_session=session_id,
+            prompt="build",
+            output_schema=control_envelope_schema(),
+            codex_home=codex_home,
+        )
+
+    stream_budget = raised.value.metrics["stream_budget"]
+    assert stream_budget["observer_attached"] is True
+    assert stream_budget["exhausted_limit"] == limit_name
+    assert stream_budget["observed"][limit_name] == expected_observed
+    assert raised.value.metrics["usage"]["total_tokens"] == 110
+
+
+def test_codex_stream_tool_budget_persists_across_host_validation_resume(
+    monkeypatch,
+    tmp_path,
+) -> None:
+    session_id = "019f865b-b3f6-7ea3-ac75-69d4df55ef57"
+    codex_home = tmp_path.parent / f".{tmp_path.name}-stream-resume-home"
+    codex_home.mkdir()
+    monkeypatch.setenv(
+        agent_codex.SITE_AI_CODEX_STREAM_MAX_TOOL_CALLS_ENV,
+        "2",
+    )
+    envelope = {
+        "action": "finish",
+        "reason": "one",
+        "payload_json": json.dumps(
+            {
+                "scripts": ["0.py"],
+                "codecs": ["0.codec.html"],
+                "router": "router.py",
+                "live_checks": [
+                    {
+                        "url": "https://example.test/item",
+                        "page_type": "detail",
+                        "page_role": "detail",
+                        "crawler": "0.py",
+                        "source_capture_ids": [1],
+                        "record_types": ["item"],
+                        "required_fields": ["source_url", "body"],
+                        "primary_content_fields": ["body"],
+                        "reason": "representative detail content",
+                    }
+                ],
+                "knowledge": {"no_candidate_reason": "no reusable lesson"},
+            }
+        ),
+    }
+    first_events = [
+        {"type": "thread.started", "thread_id": session_id},
+        {
+            "type": "item.completed",
+            "item": {"id": "tool-1", "type": "mcp_tool_call", "name": "one"},
+        },
+    ]
+    monkeypatch.setattr(
+        agent_codex,
+        "run_process_tree",
+        _streaming_run(first_events, envelope=envelope),
+    )
+    first = codex_agent_turn(
+        phase="build",
+        sandbox="read-only",
+        cwd=tmp_path,
+        resume_session=None,
+        prompt="explore",
+        output_schema=control_envelope_schema(),
+        codex_home=codex_home,
+    )
+    assert first.metrics["stream_budget"]["observed"]["completed_tool_calls"] == 1
+
+    second_events = [
+        {"type": "thread.started", "thread_id": session_id},
+        {
+            "type": "item.completed",
+            "item": {"id": "tool-2", "type": "mcp_tool_call", "name": "two"},
+        },
+    ]
+    monkeypatch.setattr(
+        agent_codex,
+        "run_process_tree",
+        _streaming_run(second_events),
+    )
+    with pytest.raises(CodexAgentTurnError) as raised:
+        codex_agent_turn(
+            phase="build",
+            sandbox="read-only",
+            cwd=tmp_path,
+            resume_session=session_id,
+            prompt="continue",
+            output_schema=control_envelope_schema(),
+            codex_home=codex_home,
+        )
+
+    budget = raised.value.metrics["stream_budget"]
+    assert budget["exhausted_limit"] == "completed_tool_calls"
+    assert budget["observed"]["completed_tool_calls"] == 2
+    persisted = (codex_home / agent_codex.SITE_AI_CODEX_STREAM_BUDGET_STATE).read_text(
+        encoding="utf-8"
+    )
+    assert session_id not in persisted
+
+
 def test_codex_agent_turn_records_usage_without_tool_payloads(monkeypatch, tmp_path) -> None:
     captured: dict = {}
     stdout = "\n".join([
@@ -1747,13 +2789,13 @@ def test_codex_agent_turn_records_usage_without_tool_payloads(monkeypatch, tmp_p
         "run_process_tree",
         _fake_run_factory(
             captured,
-            {"phase": "select", "action": "no_write", "reason": "x"},
+            _valid_build_finish_envelope("x"),
             session_event=stdout,
         ),
     )
 
     result = codex_agent_turn(
-        phase="select",
+        phase="build",
         sandbox="read-only",
         cwd=tmp_path,
         resume_session=None,
@@ -1800,14 +2842,14 @@ def test_codex_agent_turn_fails_closed_on_command_filesystem_boundary_violation(
         "run_process_tree",
         _fake_run_factory(
             captured,
-            {"phase": "select", "action": "no_write", "reason": "x"},
+            _valid_build_finish_envelope("x"),
             session_event=stdout,
         ),
     )
 
     with pytest.raises(CodexAgentTurnError, match="filesystem reference boundary"):
         codex_agent_turn(
-            phase="select",
+            phase="build",
             sandbox="read-only",
             cwd=tmp_path,
             resume_session=None,
@@ -1843,13 +2885,13 @@ def test_codex_agent_turn_allows_codex_injected_rtk_instruction_read(
         "run_process_tree",
         _fake_run_factory(
             captured,
-            {"phase": "select", "action": "no_write", "reason": "x"},
+            _valid_build_finish_envelope("x"),
             session_event=stdout,
         ),
     )
 
     result = codex_agent_turn(
-        phase="select",
+        phase="build",
         sandbox="read-only",
         cwd=tmp_path,
         resume_session=None,
@@ -1873,13 +2915,13 @@ def test_codex_agent_turn_parses_stringified_meta_tool_arguments(monkeypatch, tm
         "run_process_tree",
         _fake_run_factory(
             captured,
-            {"phase": "select", "action": "no_write", "reason": "x"},
+            _valid_build_finish_envelope("x"),
             session_event=stdout,
         ),
     )
 
     result = codex_agent_turn(
-        phase="select",
+        phase="build",
         sandbox="read-only",
         cwd=tmp_path,
         resume_session=None,
@@ -1890,7 +2932,7 @@ def test_codex_agent_turn_parses_stringified_meta_tool_arguments(monkeypatch, tm
     assert result.metrics["tool_name_counts"] == {"validate_codec": 1}
 
 
-def test_codex_agent_turn_records_direct_select_evidence_tool(monkeypatch, tmp_path) -> None:
+def test_codex_agent_turn_records_direct_build_evidence_tool(monkeypatch, tmp_path) -> None:
     captured: dict = {}
     stdout = "\n".join([
         '{"type":"thread.started","thread_id":"sess-10"}',
@@ -1900,7 +2942,7 @@ def test_codex_agent_turn_records_direct_select_evidence_tool(monkeypatch, tmp_p
                 "item": {
                     "id": "x",
                     "type": "mcp_tool_call",
-                    "tool": SELECT_EVIDENCE_BOOTSTRAP_TOOL_NAME,
+                    "tool": BUILD_EVIDENCE_BOOTSTRAP_TOOL_NAME,
                     "arguments": {},
                     "result": {"isError": False},
                 },
@@ -1913,13 +2955,13 @@ def test_codex_agent_turn_records_direct_select_evidence_tool(monkeypatch, tmp_p
         "run_process_tree",
         _fake_run_factory(
             captured,
-            {"phase": "select", "action": "no_write", "reason": "x"},
+            _valid_build_finish_envelope("x"),
             session_event=stdout,
         ),
     )
 
     result = codex_agent_turn(
-        phase="select",
+        phase="build",
         sandbox="read-only",
         cwd=tmp_path,
         resume_session=None,
@@ -1929,7 +2971,7 @@ def test_codex_agent_turn_records_direct_select_evidence_tool(monkeypatch, tmp_p
 
     assert result.metrics["tool_call_count"] == 1
     assert result.metrics["tool_name_counts"] == {
-        SELECT_EVIDENCE_BOOTSTRAP_TOOL_NAME: 1
+        BUILD_EVIDENCE_BOOTSTRAP_TOOL_NAME: 1
     }
     assert result.metrics["tool_error_name_counts"] == {}
 
@@ -1944,7 +2986,7 @@ def test_codex_agent_turn_marks_protocol_level_tool_errors(monkeypatch, tmp_path
                 "item": {
                     "id": "x",
                     "type": "mcp_tool_call",
-                    "tool": SELECT_EVIDENCE_BOOTSTRAP_TOOL_NAME,
+                    "tool": BUILD_EVIDENCE_BOOTSTRAP_TOOL_NAME,
                     "arguments": {},
                     "result": {"isError": True},
                 },
@@ -1957,13 +2999,13 @@ def test_codex_agent_turn_marks_protocol_level_tool_errors(monkeypatch, tmp_path
         "run_process_tree",
         _fake_run_factory(
             captured,
-            {"phase": "select", "action": "no_write", "reason": "x"},
+            _valid_build_finish_envelope("x"),
             session_event=stdout,
         ),
     )
 
     result = codex_agent_turn(
-        phase="select",
+        phase="build",
         sandbox="read-only",
         cwd=tmp_path,
         resume_session=None,
@@ -1972,10 +3014,10 @@ def test_codex_agent_turn_marks_protocol_level_tool_errors(monkeypatch, tmp_path
     )
 
     assert result.metrics["tool_name_counts"] == {
-        SELECT_EVIDENCE_BOOTSTRAP_TOOL_NAME: 1
+        BUILD_EVIDENCE_BOOTSTRAP_TOOL_NAME: 1
     }
     assert result.metrics["tool_error_name_counts"] == {
-        SELECT_EVIDENCE_BOOTSTRAP_TOOL_NAME: 1
+        BUILD_EVIDENCE_BOOTSTRAP_TOOL_NAME: 1
     }
 
 
@@ -1993,12 +3035,12 @@ def test_codex_attempt_aggregation_preserves_exact_completed_item_counts() -> No
             },
             "completed_agent_message_item_count": 1,
             "tool_call_count": 1,
-            "tool_name_counts": {"inspect_write_evidence": 1},
+            "tool_name_counts": {"inspect_apex_evidence": 1},
             "tool_error_name_counts": {},
             "usage": {"input_tokens": 10, "output_tokens": 2, "total_tokens": 12},
         },
         {
-            "kind": "fresh_fallback",
+            "kind": "initial",
             "elapsed_seconds": 2.0,
             "event_count": 5,
             "event_type_counts": {"item.completed": 3, "turn.completed": 1},

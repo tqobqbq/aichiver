@@ -3,13 +3,14 @@ from __future__ import annotations
 from html import unescape as html_unescape
 from html.parser import HTMLParser
 import json
+from pathlib import PurePosixPath
 import re
 from typing import Any
 from urllib.parse import parse_qsl, urlencode, urljoin, urlsplit, urlunsplit
 
 from webarchiver.db.models import Artifact, ContentTypeCode, FullDomain, GetCapture, GetUrl
 from webarchiver.replay.render_interpretation import _decode_with_charset_detection
-from webarchiver.site_ai.review_assets import read_global_assets, read_package_assets
+from webarchiver.site_ai.review_assets import read_package_assets
 from webarchiver.site_ai.tool_queries_support import _bounded_int, _required_int
 
 
@@ -686,6 +687,8 @@ def _fetch_capture_summary(context: Any, arguments: dict[str, object]) -> dict[s
 
 
 def _read_notes(context: Any) -> dict[str, object]:
+    """Return current local assets plus the approved knowledge entrypoint."""
+
     from webarchiver.site_ai.review_assets import (
         ensure_global_knowledge,
         read_global_knowledge,
@@ -693,39 +696,60 @@ def _read_notes(context: Any) -> dict[str, object]:
 
     ensure_global_knowledge()
     local_assets = read_package_assets(context.package_path) if context.package_path else {}
-    global_assets = read_global_assets()
     payload: dict[str, object] = {
         "status": "ok",
-        "global_prompt": global_assets.get("global_prompt", ""),
         "knowledge_index": read_global_knowledge("index.md"),
         "local_assets": local_assets,
     }
-    legacy_notes = global_assets.get("global_notes", "")
-    if legacy_notes:
-        payload["legacy_global_notes"] = legacy_notes
     return payload
 
 
 def _list_knowledge(context: Any, arguments: dict[str, object]) -> dict[str, object]:
-    from webarchiver.site_ai.review_assets import list_global_knowledge
+    from webarchiver.site_ai.review_assets import (
+        current_session_candidate_paths,
+        list_global_knowledge,
+    )
 
     scope = str(arguments.get("scope") or "approved").strip().lower()
+    prefix = str(arguments.get("prefix") or "").strip()
+    if scope not in {"approved", "candidate", "all"}:
+        return {
+            "status": "error",
+            "error": "invalid_knowledge_scope",
+            "message": "knowledge scope must be approved, candidate, or all",
+        }
     limit = _bounded_int(arguments.get("limit"), default=50, minimum=1, maximum=200)
     offset = _bounded_int(arguments.get("offset"), default=0, maximum=100_000)
     try:
         rows = list_global_knowledge(
             scope=scope,
             candidate_apex_domain_id=int(context.apex_domain_id),
+            prefix=prefix,
         )
+        visible_candidates = (
+            current_session_candidate_paths(
+                apex_domain_id=int(context.apex_domain_id),
+                baseline=getattr(context, "candidate_knowledge_baseline", None),
+            )
+            if scope in {"candidate", "all"}
+            else frozenset()
+        )
+        rows = [
+            row
+            for row in rows
+            if row.get("scope") != "candidate"
+            or str(row.get("path") or "") in visible_candidates
+        ]
     except ValueError as exc:
         return {
             "status": "error",
-            "error": "invalid_knowledge_scope",
+            "error": "invalid_knowledge_request",
             "message": str(exc),
         }
     return {
         "status": "ok",
         "scope": scope,
+        "prefix": prefix,
         "items": rows[offset : offset + limit],
         "limit": limit,
         "offset": offset,
@@ -734,10 +758,27 @@ def _list_knowledge(context: Any, arguments: dict[str, object]) -> dict[str, obj
 
 
 def _read_knowledge(context: Any, arguments: dict[str, object]) -> dict[str, object]:
-    from webarchiver.site_ai.review_assets import read_global_knowledge
+    from webarchiver.site_ai.review_assets import (
+        current_session_candidate_paths,
+        read_global_knowledge,
+    )
 
     path = str(arguments.get("path") or "index.md").strip()
     try:
+        normalized_path = PurePosixPath(path).as_posix()
+        if (
+            PurePosixPath(normalized_path).parts[:1] == ("candidate",)
+            and normalized_path
+            not in current_session_candidate_paths(
+                apex_domain_id=int(context.apex_domain_id),
+                baseline=getattr(context, "candidate_knowledge_baseline", None),
+            )
+        ):
+            return {
+                "status": "error",
+                "error": "knowledge_not_found",
+                "message": "candidate topic is unavailable in this session",
+            }
         offset = int(arguments.get("offset") or 0)
         max_chars = int(arguments.get("max_chars") or 12_000)
         payload = read_global_knowledge(
@@ -756,22 +797,43 @@ def _read_knowledge(context: Any, arguments: dict[str, object]) -> dict[str, obj
 
 
 def _update_notes(context: Any, arguments: dict[str, object]) -> dict[str, object]:
-    """Replace one apex-private candidate topic; storage has no total size cap."""
+    """Replace one apex-private candidate topic within bounded host quotas."""
     import hashlib
 
-    from webarchiver.site_ai.review_assets import write_candidate_knowledge
+    from webarchiver.site_ai.review_assets import (
+        CandidateKnowledgeBudgetError,
+        CandidateKnowledgeNoiseError,
+        write_candidate_knowledge,
+    )
 
     content = arguments.get("content")
     if not isinstance(content, str) or not content.strip():
         return {"status": "error", "error": "content_required"}
-    relative = str(arguments.get("path") or "candidate/general.md").strip()
+    raw_path = arguments.get("path")
+    if not isinstance(raw_path, str) or not raw_path.strip():
+        return {"status": "error", "error": "path_required"}
+    relative = raw_path.strip()
     encoded = content.encode("utf-8")
     try:
         write_candidate_knowledge(
             relative,
             content,
             apex_domain_id=int(context.apex_domain_id),
+            forbidden_terms=_candidate_knowledge_forbidden_terms(context),
         )
+    except CandidateKnowledgeNoiseError as exc:
+        return {
+            "status": "error",
+            "error": "candidate_knowledge_noise",
+            "issues": list(exc.issues),
+            "message": str(exc)[:300],
+        }
+    except CandidateKnowledgeBudgetError as exc:
+        return {
+            "status": "error",
+            "error": "candidate_knowledge_budget",
+            "message": str(exc)[:300],
+        }
     except ValueError as exc:
         return {
             "status": "error",
@@ -785,3 +847,57 @@ def _update_notes(context: Any, arguments: dict[str, object]) -> dict[str, objec
         "bytes": len(encoded),
         "sha256": hashlib.sha256(encoded).hexdigest(),
     }
+
+
+_GENERIC_HOST_LABELS = frozenset(
+    {
+        "api",
+        "app",
+        "blog",
+        "co",
+        "com",
+        "example",
+        "forum",
+        "forums",
+        "io",
+        "localhost",
+        "net",
+        "news",
+        "org",
+        "search",
+        "shop",
+        "site",
+        "store",
+        "test",
+        "web",
+        "www",
+    }
+)
+
+
+def _candidate_knowledge_forbidden_terms(context: Any) -> tuple[str, ...]:
+    """Return current-site terms for leak checks without exposing them in errors."""
+
+    hostname = str(getattr(context, "apex_hostname", "") or "").strip().casefold().strip(".")
+    terms = {hostname} if hostname else set()
+    for label in hostname.split("."):
+        normalized = label.strip()
+        if len(normalized) >= 4 and normalized not in _GENERIC_HOST_LABELS:
+            terms.add(normalized)
+
+    db = getattr(context, "db", None)
+    getter = getattr(db, "get", None)
+    if callable(getter):
+        try:
+            from webarchiver.db.models import ApexDomain
+
+            apex = getter(ApexDomain, int(context.apex_domain_id))
+            notes = apex.notes_json if apex is not None and isinstance(apex.notes_json, dict) else {}
+            subject = notes.get("site_ai_subject_term")
+            if isinstance(subject, str) and subject.strip():
+                terms.add(subject.strip().casefold())
+        except Exception:
+            # This check is defense in depth; a missing/read-only test database
+            # must not turn candidate storage into an unrelated DB dependency.
+            pass
+    return tuple(sorted(terms))

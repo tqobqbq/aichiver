@@ -1,6 +1,9 @@
 from fastapi.testclient import TestClient
 
 from webarchiver.api.app import app, create_app
+from webarchiver.candidate_discovery.fast_feedback_policy import (
+    RUNTIME_FAST_FEEDBACK_PROBABILITIES,
+)
 
 
 class _FakeBackgroundMaintenanceService:
@@ -64,9 +67,31 @@ def test_app_routes_expose_current_frontier_surface() -> None:
     assert "/api/frontier" in paths
     assert "/api/frontier/page" in paths
     assert "/api/frontier/runtime-queue" in paths
+    assert "/api/frontier/fast-feedback-policy" in paths
     assert "/api/frontier/run-next" in paths
     assert "/api/frontier/seen-filter-key" in paths
     assert "/api/frontier/{frontier_id}/suppress" in paths
+
+
+def test_fast_feedback_probabilities_can_be_updated_without_restart() -> None:
+    client = TestClient(app)
+    previous = RUNTIME_FAST_FEEDBACK_PROBABILITIES.snapshot().probabilities
+    try:
+        response = client.patch(
+            "/api/frontier/fast-feedback-policy",
+            json={"existing_unfetched": 0.75, "new": 0.5, "existing_fetched": 0.1},
+        )
+
+        assert response.status_code == 200
+        payload = response.json()
+        assert payload["probabilities"] == {
+            "existing_unfetched": 0.75,
+            "new": 0.5,
+            "existing_fetched": 0.1,
+        }
+        assert client.get("/api/frontier/fast-feedback-policy").json() == payload
+    finally:
+        RUNTIME_FAST_FEEDBACK_PROBABILITIES.replace(previous)
 
 
 def test_app_routes_keep_frontier_runtime_surface_small() -> None:

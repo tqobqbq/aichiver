@@ -18,18 +18,60 @@ class _FakeResponse:
         return self._body
 
 
-def _install_fake_playwright(monkeypatch, *, goto_response, page_html: str) -> None:
+def _install_fake_playwright(
+    monkeypatch,
+    *,
+    goto_response,
+    page_html: str,
+    goto_error: BaseException | None = None,
+    load_error: BaseException | None = None,
+    routed_urls: list[str] | None = None,
+) -> list[tuple]:
+    calls: list[tuple] = []
+
     class FakePage:
         url = "https://example.com/"
+        route_handler = None
 
         def route(self, pattern, handler) -> None:
-            pass
+            self.route_handler = handler
 
         def on(self, event_name, handler) -> None:
             pass
 
         def goto(self, url, wait_until, timeout):
+            calls.append(("goto", url, wait_until, timeout))
+            if goto_error is not None:
+                raise goto_error
+            for routed_url in routed_urls or []:
+                request = type(
+                    "FakeRequest",
+                    (),
+                    {
+                        "url": routed_url,
+                        "resource_type": "document",
+                        "method": "GET",
+                    },
+                )()
+
+                class FakeRoute:
+                    def abort(self):
+                        calls.append(("route_abort", routed_url))
+
+                    def continue_(self):
+                        calls.append(("route_continue", routed_url))
+
+                assert self.route_handler is not None
+                self.route_handler(FakeRoute(), request)
             return goto_response
+
+        def wait_for_load_state(self, state, timeout):
+            calls.append(("wait_for_load_state", state, timeout))
+            if load_error is not None:
+                raise load_error
+
+        def wait_for_timeout(self, timeout):
+            calls.append(("wait_for_timeout", timeout))
 
         def content(self):
             return page_html
@@ -67,6 +109,7 @@ def _install_fake_playwright(monkeypatch, *, goto_response, page_html: str) -> N
         "playwright.sync_api",
         type("FakeModule", (), {"sync_playwright": staticmethod(lambda: FakeSyncPlaywright())})(),
     )
+    return calls
 
 
 def test_playwright_non_html_response_archives_original_bytes(monkeypatch) -> None:
@@ -117,6 +160,32 @@ def test_playwright_rewrites_html_charset_to_match_rendered_utf8_bytes(monkeypat
 
     assert result.content_type == "text/html; charset=utf-8"
     assert result.raw_bytes == "<html><body>日本語</body></html>".encode("utf-8")
+
+
+def test_playwright_navigation_timeout_reads_current_dom_without_second_goto(monkeypatch) -> None:
+    class TimeoutError(Exception):
+        pass
+
+    monkeypatch.setattr(
+        "webarchiver.capture.playwright_capture.get_settings",
+        lambda: type("Settings", (), {"default_playwright_timeout_seconds": 0.25})(),
+    )
+    calls = _install_fake_playwright(
+        monkeypatch,
+        goto_response=None,
+        page_html="<html><body>partially loaded</body></html>",
+        goto_error=TimeoutError("navigation timed out"),
+        load_error=TimeoutError("load settle timed out"),
+    )
+
+    result = capture_with_playwright("https://example.com/slow")
+
+    assert result.html == "<html><body>partially loaded</body></html>"
+    assert [call for call in calls if call[0] == "goto"] == [
+        ("goto", "https://example.com/slow", "domcontentloaded", 250)
+    ]
+    assert ("wait_for_load_state", "load", 250) in calls
+    assert all("networkidle" not in call for call in calls)
 
 
 def test_playwright_capture_callable() -> None:
@@ -170,6 +239,34 @@ def test_playwright_capture_can_require_the_browser_transport(monkeypatch) -> No
             "https://example.com/",
             fallback_to_requests=False,
         )
+
+
+def test_playwright_url_validator_blocks_redirect_navigation(monkeypatch) -> None:
+    from webarchiver.capture.network_policy import NetworkTargetBlocked
+
+    response = _FakeResponse(headers={"content-type": "text/html"})
+    calls = _install_fake_playwright(
+        monkeypatch,
+        goto_response=response,
+        page_html="<html><body>must not be returned</body></html>",
+        routed_urls=[
+            "https://public.example/start",
+            "https://private-dns.example/admin",
+        ],
+    )
+
+    def validate(url: str) -> None:
+        if "private-dns.example" in url:
+            raise NetworkTargetBlocked("non_public_target")
+
+    with pytest.raises(NetworkTargetBlocked, match="non_public_target"):
+        capture_with_playwright(
+            "https://public.example/start",
+            url_validator=validate,
+        )
+
+    assert ("route_continue", "https://public.example/start") in calls
+    assert ("route_abort", "https://private-dns.example/admin") in calls
 
 
 def test_playwright_capture_records_route_discovered_urls_with_temporary_response_bodies(monkeypatch) -> None:
@@ -227,6 +324,7 @@ def test_playwright_capture_records_route_discovered_urls_with_temporary_respons
         def goto(self, url, wait_until, timeout):
             assert self.route_handler is not None
             assert self.response_handler is not None
+            assert wait_until == "domcontentloaded"
             for request in [
                 FakeRequest("https://cdn.example.com/app.js", "script"),
                 FakeRequest("https://tracker.example.com/pixel", "image"),
@@ -245,6 +343,13 @@ def test_playwright_capture_records_route_discovered_urls_with_temporary_respons
                 if request.url == "https://tracker.example.com/pixel":
                     self.response_handler(FakeResponse(request.url, b"pixel", {"content-type": "image/gif"}, 204))
             return FakeResponse()
+
+        def wait_for_load_state(self, state, timeout):
+            assert state == "load"
+            assert timeout <= 2000
+
+        def wait_for_timeout(self, timeout):
+            assert timeout <= 250
 
         def content(self):
             return "<html><body>ok</body></html>"

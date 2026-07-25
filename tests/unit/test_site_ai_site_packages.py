@@ -1,3 +1,4 @@
+import errno
 import json
 from pathlib import Path
 from types import SimpleNamespace
@@ -10,9 +11,16 @@ from sqlalchemy.orm import sessionmaker
 from webarchiver.site_ai.codec_loader import load_template_contract
 from webarchiver.site_ai.errors import SitePackageError
 from webarchiver.site_ai.package_lineage import load_package_manifest, prune_superseded_crawler_artifacts
-from webarchiver.site_ai.package_materialization import materialize_site_package
+from webarchiver.site_ai.package_durability import publish_directory_durably
+from webarchiver.site_ai.package_materialization import (
+    materialize_site_package,
+    prepare_site_package,
+    publish_prepared_site_package,
+)
 from webarchiver.site_ai.package_paths import safe_apex_folder, site_packages_root, staging_packages_root
 from webarchiver.site_ai.package_promotion import discard_review_package_files, promote_site_package_files
+from webarchiver.db.enums import ScriptStatus
+from webarchiver.db.models import ApexDomain, CrawlerScript, SiteAiPackage
 from webarchiver.db.session import Base
 from webarchiver.site_ai.template_tree.codec import to_codec_html
 from webarchiver.site_ai.template_tree.model import Hole, Template
@@ -78,27 +86,419 @@ def _simple_author(tmp_path) -> dict[str, object]:
     return {"scripts": [str(draft / "0.py")], "codecs": [str(draft / "0.codec.html")], "router": str(draft / "router.py")}
 
 
-def _mock_db(script):
-    query = MagicMock()
-    query.filter.return_value.one_or_none.return_value = script
+def _mock_db(script, *, apex_hostname="example.com"):
+    script.status = ScriptStatus.TRIAL
+    script.is_active = False
+    apex = SimpleNamespace(
+        apex_hostname=apex_hostname,
+        is_deleted=False,
+        route_script_id=0,
+    )
+
+    def query(model):
+        row = apex if model is ApexDomain else script if model is CrawlerScript else None
+        result = MagicMock()
+        result.filter.return_value.one_or_none.return_value = row
+        result.filter.return_value.populate_existing.return_value.with_for_update.return_value.one_or_none.return_value = row
+        result.filter.return_value.order_by.return_value.populate_existing.return_value.with_for_update.return_value.all.return_value = []
+        result.filter.return_value.order_by.return_value.first.return_value = None
+        if model is SiteAiPackage:
+            result.filter.return_value.order_by.return_value.populate_existing.return_value.with_for_update.return_value.all.return_value = []
+        return result
+
     db = MagicMock()
-    db.query.return_value = query
+    db.query.side_effect = query
+    db.execute.return_value.first.return_value = None
+    db._primary_script = script
+    next_script_id = int(script.id) + 1
+
+    def add_all(rows):
+        nonlocal next_script_id
+        for row in rows:
+            if isinstance(row, CrawlerScript) and row.id is None:
+                row.id = next_script_id
+                next_script_id += 1
+
+    db.add_all.side_effect = add_all
     return db
 
 
 def _multi_script_db(*scripts):
     db = MagicMock()
-    queries = []
-    for script in scripts:
-        query = MagicMock()
-        query.filter.return_value.one_or_none.return_value = script
-        queries.append(query)
+    primary = MagicMock()
+    primary.filter.return_value.with_for_update.return_value.one_or_none.return_value = scripts[0]
+    secondary = MagicMock()
+    secondary.filter.return_value.with_for_update.return_value.all.return_value = list(
+        scripts[1:]
+    )
+    queries = [primary, secondary]
     db.query.side_effect = queries
     return db
 
 
+def _materialize_for_durability(db, tmp_path):
+    authored = _author(tmp_path)
+    db._primary_script.script_path = authored["scripts"][0]
+    return materialize_site_package(
+        db,
+        script_id=42,
+        scripts=authored["scripts"],
+        codecs=authored["codecs"],
+        router_path=authored["router"],
+        apex_hostname="example.com",
+        apex_domain_id=7,
+        root=tmp_path / "site_packages",
+        round_trip_samples_by_codec=_round_trip_samples(),
+    )
+
+
+def _forbid_package_registration(*_args, **_kwargs):
+    raise AssertionError("package DB registration ran before durable publication")
+
+
+def _durability_paths(tmp_path) -> tuple[Path, Path]:
+    source = tmp_path / "private" / "staging" / "candidate"
+    target = tmp_path / "published" / "packages" / "42"
+    source.mkdir(parents=True)
+    target.parent.mkdir(parents=True)
+    (source / "payload.txt").write_text("complete", encoding="utf-8")
+    return source, target
+
+
 def test_safe_apex_folder_rejects_path_like_values() -> None:
     assert safe_apex_folder("HTTPS://Example.COM:443/path?q=1") == "example.com"
+
+
+def test_durable_directory_publish_syncs_empty_dirs_and_both_rename_parents(
+    tmp_path,
+    monkeypatch,
+) -> None:
+    source, target = _durability_paths(tmp_path)
+    source_parent = source.parent
+    target_parent = target.parent
+    (source / "empty").mkdir()
+    synced: list[Path] = []
+    from webarchiver.site_ai import package_durability
+
+    real_fsync_directory = package_durability._fsync_directory_fd
+
+    def record_sync(descriptor, display):
+        synced.append(Path(display))
+        real_fsync_directory(descriptor, display)
+
+    monkeypatch.setattr(package_durability, "_fsync_directory_fd", record_sync)
+
+    publish_directory_durably(source, target)
+
+    assert (target / "empty").is_dir()
+    assert (target / "payload.txt").read_text(encoding="utf-8") == "complete"
+    assert not source.exists()
+    assert source / "empty" in synced
+    assert source in synced
+    assert target in synced
+    assert source_parent in synced
+    assert target_parent in synced
+    assert source_parent.parent in synced
+    assert target_parent.parent in synced
+
+
+def test_durable_publish_rejects_manifest_symlink_without_touching_target(
+    tmp_path,
+) -> None:
+    source, target = _durability_paths(tmp_path)
+    outside = tmp_path / "outside-manifest.json"
+    outside.write_text("outside", encoding="utf-8")
+    manifest = source / "manifest.json"
+    manifest.symlink_to(outside)
+
+    with pytest.raises(SitePackageError, match="package file already exists"):
+        publish_directory_durably(source, target, manifest_bytes=b'{"safe": true}\n')
+
+    assert manifest.is_symlink()
+    assert outside.read_text(encoding="utf-8") == "outside"
+    assert not target.exists()
+
+
+def test_durable_publish_target_exists_preserves_both_trees(tmp_path) -> None:
+    source, target = _durability_paths(tmp_path)
+    target.mkdir()
+    (target / "existing.txt").write_text("existing", encoding="utf-8")
+
+    with pytest.raises(SitePackageError, match="target already exists"):
+        publish_directory_durably(source, target)
+
+    assert (source / "payload.txt").read_text(encoding="utf-8") == "complete"
+    assert (target / "existing.txt").read_text(encoding="utf-8") == "existing"
+
+
+def test_durable_publish_detects_source_parent_swap(
+    tmp_path,
+    monkeypatch,
+) -> None:
+    source, target = _durability_paths(tmp_path)
+    source_parent = source.parent
+    displaced_parent = source_parent.with_name("displaced-staging")
+    from webarchiver.site_ai import package_durability
+
+    real_rename = package_durability._renameat2_noreplace
+
+    def swap_then_rename(*args):
+        source_parent.rename(displaced_parent)
+        source_parent.mkdir()
+        attacker = source_parent / source.name
+        attacker.mkdir()
+        (attacker / "attacker.txt").write_text("attacker", encoding="utf-8")
+        real_rename(*args)
+
+    monkeypatch.setattr(
+        package_durability,
+        "_renameat2_noreplace",
+        swap_then_rename,
+    )
+
+    with pytest.raises(SitePackageError, match="source parent identity changed"):
+        publish_directory_durably(source, target)
+
+    assert (source / "attacker.txt").read_text(encoding="utf-8") == "attacker"
+    assert (target / "payload.txt").read_text(encoding="utf-8") == "complete"
+
+
+def test_durable_publish_detects_target_parent_swap(
+    tmp_path,
+    monkeypatch,
+) -> None:
+    source, target = _durability_paths(tmp_path)
+    target_parent = target.parent
+    displaced_parent = target_parent.with_name("displaced-packages")
+    from webarchiver.site_ai import package_durability
+
+    real_rename = package_durability._renameat2_noreplace
+
+    def swap_then_rename(*args):
+        target_parent.rename(displaced_parent)
+        target_parent.mkdir()
+        attacker = target_parent / target.name
+        attacker.mkdir()
+        (attacker / "attacker.txt").write_text("attacker", encoding="utf-8")
+        real_rename(*args)
+
+    monkeypatch.setattr(
+        package_durability,
+        "_renameat2_noreplace",
+        swap_then_rename,
+    )
+
+    with pytest.raises(SitePackageError, match="target parent identity changed"):
+        publish_directory_durably(source, target)
+
+    assert (target / "attacker.txt").read_text(encoding="utf-8") == "attacker"
+    assert (displaced_parent / target.name / "payload.txt").read_text(
+        encoding="utf-8"
+    ) == "complete"
+
+
+def test_materialize_manifest_write_failure_rolls_back_before_registration(
+    tmp_path,
+    monkeypatch,
+) -> None:
+    script = SimpleNamespace(id=42, script_path="draft/0.py")
+    db = _mock_db(script)
+    monkeypatch.setattr(
+        "webarchiver.site_ai.package_materialization.create_staging_package",
+        _forbid_package_registration,
+    )
+
+    def fail_write(*_args, **_kwargs):
+        raise OSError("injected manifest write failure")
+
+    monkeypatch.setattr(
+        "webarchiver.site_ai.package_durability._write_new_regular_file",
+        fail_write,
+    )
+
+    with pytest.raises(OSError, match="manifest write failure"):
+        _materialize_for_durability(db, tmp_path)
+
+    assert not (tmp_path / "site_packages" / "42").exists()
+    db.rollback.assert_called_once_with()
+    db.commit.assert_not_called()
+
+
+def test_materialize_registers_db_only_after_final_directory_is_durable(
+    tmp_path,
+    monkeypatch,
+) -> None:
+    script = SimpleNamespace(id=42, script_path="draft/0.py")
+    db = _mock_db(script)
+    target = tmp_path / "site_packages" / "42"
+    events: list[str] = []
+    from webarchiver.site_ai import package_durability
+
+    real_fsync_directory = package_durability._fsync_directory_fd
+
+    def record_sync(descriptor, display):
+        if Path(display) == target:
+            events.append("target_fsync")
+        real_fsync_directory(descriptor, display)
+
+    def register_package(*_args, package_dir, manifest, **_kwargs):
+        events.append("db_register")
+        assert events.index("target_fsync") < events.index("db_register")
+        assert package_dir == target
+        assert load_package_manifest(package_dir) == manifest
+        return SimpleNamespace(id=100), SimpleNamespace(id=200)
+
+    monkeypatch.setattr(package_durability, "_fsync_directory_fd", record_sync)
+    monkeypatch.setattr(
+        "webarchiver.site_ai.package_materialization.create_staging_package",
+        register_package,
+    )
+
+    result = _materialize_for_durability(db, tmp_path)
+
+    assert result["site_package_id"] == 100
+    assert result["trial_run_id"] == 200
+    assert events == ["target_fsync", "db_register"]
+    db.rollback.assert_not_called()
+    db.commit.assert_not_called()
+
+
+def test_materialize_file_fsync_failure_rolls_back_before_registration(
+    tmp_path,
+    monkeypatch,
+) -> None:
+    script = SimpleNamespace(id=42, script_path="draft/0.py")
+    db = _mock_db(script)
+    monkeypatch.setattr(
+        "webarchiver.site_ai.package_materialization.create_staging_package",
+        _forbid_package_registration,
+    )
+
+    def fail_fsync(_descriptor):
+        raise OSError("injected fsync failure")
+
+    monkeypatch.setattr(
+        "webarchiver.site_ai.package_durability.os.fsync",
+        fail_fsync,
+    )
+
+    with pytest.raises(SitePackageError, match="fsync package file"):
+        _materialize_for_durability(db, tmp_path)
+
+    root = tmp_path / "site_packages"
+    staging = next(root.glob(".prepared-*/42"))
+    assert (staging / "manifest.json").is_file()
+    assert not (root / "42").exists()
+    db.rollback.assert_called_once_with()
+    db.commit.assert_not_called()
+
+
+def test_materialize_atomic_rename_failure_rolls_back_before_registration(
+    tmp_path,
+    monkeypatch,
+) -> None:
+    script = SimpleNamespace(id=42, script_path="draft/0.py")
+    db = _mock_db(script)
+    monkeypatch.setattr(
+        "webarchiver.site_ai.package_materialization.create_staging_package",
+        _forbid_package_registration,
+    )
+
+    def fail_rename(
+        _source_parent_fd,
+        _source_name,
+        _target_parent_fd,
+        _target_name,
+    ):
+        raise OSError(errno.EXDEV, "injected cross-filesystem rename")
+
+    monkeypatch.setattr(
+        "webarchiver.site_ai.package_durability._renameat2_noreplace",
+        fail_rename,
+    )
+
+    with pytest.raises(
+        SitePackageError,
+        match="atomic no-replace site package rename failed",
+    ):
+        _materialize_for_durability(db, tmp_path)
+
+    root = tmp_path / "site_packages"
+    assert next(root.glob(".prepared-*/42/manifest.json")).is_file()
+    assert not (root / "42").exists()
+    db.rollback.assert_called_once_with()
+    db.commit.assert_not_called()
+
+
+def test_materialize_post_rename_fsync_failure_leaves_only_final_orphan(
+    tmp_path,
+    monkeypatch,
+) -> None:
+    script = SimpleNamespace(id=42, script_path="draft/0.py")
+    db = _mock_db(script)
+    target = tmp_path / "site_packages" / "42"
+    monkeypatch.setattr(
+        "webarchiver.site_ai.package_materialization.create_staging_package",
+        _forbid_package_registration,
+    )
+    from webarchiver.site_ai import package_durability
+
+    real_fsync_directory = package_durability._fsync_directory_fd
+
+    def fail_target_sync(descriptor, display):
+        if Path(display) == target:
+            raise SitePackageError("injected target directory fsync failure")
+        real_fsync_directory(descriptor, display)
+
+    monkeypatch.setattr(
+        package_durability,
+        "_fsync_directory_fd",
+        fail_target_sync,
+    )
+
+    with pytest.raises(SitePackageError, match="target directory fsync failure"):
+        _materialize_for_durability(db, tmp_path)
+
+    assert load_package_manifest(target).script_id == 42
+    assert not next((tmp_path / "site_packages").glob(".prepared-*/42"), None)
+    db.rollback.assert_called_once_with()
+    db.commit.assert_not_called()
+
+
+def test_materialize_rejects_staging_symlink_before_rename_or_registration(
+    tmp_path,
+    monkeypatch,
+) -> None:
+    authored = _author(tmp_path)
+    root = tmp_path / "site_packages"
+    prepared = prepare_site_package(
+        script_id=42,
+        target_script_id=None,
+        scripts=authored["scripts"],
+        codecs=authored["codecs"],
+        router_path=authored["router"],
+        apex_hostname="example.com",
+        apex_domain_id=7,
+        staging_root=root / ".prepared-token",
+        final_root=root,
+        round_trip_samples_by_codec=_round_trip_samples(),
+    )
+    outside = tmp_path / "outside.txt"
+    outside.write_text("secret", encoding="utf-8")
+    (prepared.staging_package_dir / "leak").symlink_to(outside)
+    db = _mock_db(SimpleNamespace(id=42, script_path=authored["scripts"][0]))
+    monkeypatch.setattr(
+        "webarchiver.site_ai.package_materialization.create_staging_package",
+        _forbid_package_registration,
+    )
+
+    with pytest.raises(SitePackageError, match="symlink or non-regular"):
+        publish_prepared_site_package(db, prepared)
+
+    assert not prepared.final_package_dir.exists()
+    assert outside.read_text(encoding="utf-8") == "secret"
+    db.rollback.assert_called_once_with()
+    db.commit.assert_not_called()
 
 
 def test_materialize_copies_authored_files_and_dissolves_contract_into_template(tmp_path) -> None:
@@ -249,7 +649,7 @@ def test_materialize_rejects_plan_entry_not_referencing_authored_module(tmp_path
         )
 
 
-def test_materialize_records_explicit_multi_crawler_supersedes(tmp_path) -> None:
+def test_materialize_rejects_unproved_supersede_in_multi_crawler_package(tmp_path) -> None:
     draft = tmp_path / "multi-draft"
     draft.mkdir(parents=True, exist_ok=True)
     for stem in ("1", "2"):
@@ -257,23 +657,22 @@ def test_materialize_records_explicit_multi_crawler_supersedes(tmp_path) -> None
         (draft / f"{stem}.codec.html").write_text(to_codec_html(_template()), encoding="utf-8")
     (draft / "router.py").write_text("def route_url(url):\n    return '1.py'\n", encoding="utf-8")
     primary = SimpleNamespace(id=101, script_path=str(draft / "1.py"))
-    secondary = SimpleNamespace(id=102, script_path=str(draft / "2.py"))
 
-    materialize_site_package(
-        _multi_script_db(primary, secondary),
-        script_id=101,
-        scripts=[str(draft / "1.py"), str(draft / "2.py")],
-        codecs=[str(draft / "1.codec.html"), str(draft / "2.codec.html")],
-        router_path=str(draft / "router.py"),
-        apex_hostname="example.com",
-        apex_domain_id=18,
-        root=tmp_path / "site_packages",
-        crawler_supersedes={"1.py": 51, "2": 52},
-        round_trip_samples_by_codec=_round_trip_samples("1", "2"),
-    )
+    with pytest.raises(SitePackageError, match="no deployed predecessor"):
+        materialize_site_package(
+            _mock_db(primary),
+            script_id=101,
+            scripts=[str(draft / "1.py"), str(draft / "2.py")],
+            codecs=[str(draft / "1.codec.html"), str(draft / "2.codec.html")],
+            router_path=str(draft / "router.py"),
+            apex_hostname="example.com",
+            apex_domain_id=18,
+            root=tmp_path / "site_packages",
+            crawler_supersedes={"2": 52},
+            round_trip_samples_by_codec=_round_trip_samples("1", "2"),
+        )
 
-    manifest = load_package_manifest(tmp_path / "site_packages" / "101")
-    assert {row.script: row.supersedes for row in manifest.crawlers} == {"1.py": 51, "2.py": 52}
+    assert not (tmp_path / "site_packages" / "101").exists()
 
 
 def test_materialize_rejects_unknown_crawler_supersedes_key(tmp_path) -> None:
@@ -1243,29 +1642,79 @@ def test_promote_removes_retired_shared_contract_artifacts_from_existing_product
 
 def test_promote_is_append_only_keeps_prior_numbered_scripts(tmp_path, monkeypatch) -> None:
     monkeypatch.setattr("webarchiver.site_ai.package_paths.get_script_root", lambda: tmp_path / "scripts_root")
-    # First version (0.py) -> staging -> production.
-    _r1, staging1 = _materialize_into_staging(tmp_path, apex_domain_id=9, script_id=9)
-    promote_site_package_files(MagicMock(**{"query.return_value.all.return_value": []}), package=SimpleNamespace(package_path=str(staging1 / "9"), apex_domain_id=9, script_id=9))
-    production = site_packages_root() / "9"
-    assert (production / "0.py").exists()
+    engine = create_engine("sqlite+pysqlite:///:memory:", future=True)
+    Base.metadata.create_all(engine)
+    db = sessionmaker(bind=engine, future=True, expire_on_commit=False)()
+    try:
+        authored = _author(tmp_path)
+        apex = ApexDomain(id=9, apex_hostname="example.com", route_script_id=0)
+        route = CrawlerScript(
+            id=9,
+            script_path=str(tmp_path / "route.py"),
+            status=ScriptStatus.ACTIVE,
+            is_active=True,
+        )
+        script1 = CrawlerScript(
+            id=51,
+            script_path=authored["scripts"][0],
+            status=ScriptStatus.TRIAL,
+            is_active=False,
+        )
+        db.add_all([apex, route, script1])
+        db.commit()
+        staging1 = staging_packages_root() / "run-1"
+        first = materialize_site_package(
+            db,
+            script_id=script1.id,
+            target_script_id=route.id,
+            scripts=authored["scripts"],
+            codecs=authored["codecs"],
+            router_path=authored["router"],
+            apex_hostname=apex.apex_hostname,
+            apex_domain_id=apex.id,
+            root=staging1,
+            round_trip_samples_by_codec=_round_trip_samples(),
+        )
+        old_package = db.get(SiteAiPackage, first["site_package_id"])
+        old_package.status = "approved"
+        script1.status = ScriptStatus.ACTIVE
+        script1.is_active = True
+        apex.route_script_id = route.id
+        promote_site_package_files(db, package=old_package)
+        db.commit()
+        production = site_packages_root() / "9"
+        assert (production / "0.py").exists()
 
-    # A "change" is a NEW numbered script + a re-pointed router authored into a fresh staging area.
-    draft2 = tmp_path / "draft2"
-    draft2.mkdir(parents=True, exist_ok=True)
-    (draft2 / "1.py").write_text("def capture_url(**kwargs):\n    return {'capture_kind': 'get', 'capture_id': 2}\n", encoding="utf-8")
-    (draft2 / "router.py").write_text("def route_url(url):\n    return ''  # now points at 1.py\n", encoding="utf-8")
-    (draft2 / "1.codec.html").write_text(to_codec_html(_template()), encoding="utf-8")
-    script2 = SimpleNamespace(id=52, script_path=str(draft2 / "1.py"))
-    staging2 = staging_packages_root() / "run-2"
-    materialize_site_package(
-        _mock_db(script2), script_id=52, target_script_id=9,
-        scripts=[str(draft2 / "1.py")], codecs=[str(draft2 / "1.codec.html")],
-        router_path=str(draft2 / "router.py"), apex_hostname="example.com", apex_domain_id=9, root=staging2,
-        round_trip_samples_by_codec=_round_trip_samples("1"),
-    )
-    staged_manifest = load_package_manifest(staging2 / "9")
-    assert staged_manifest.crawlers[0].supersedes == 51
-    promote_site_package_files(MagicMock(**{"query.return_value.all.return_value": []}), package=SimpleNamespace(package_path=str(staging2 / "9"), apex_domain_id=9, script_id=9))
+        draft2 = tmp_path / "draft2"
+        draft2.mkdir(parents=True, exist_ok=True)
+        (draft2 / "1.py").write_text("def capture_url(**kwargs):\n    return {'capture_kind': 'get', 'capture_id': 2}\n", encoding="utf-8")
+        (draft2 / "router.py").write_text("def route_url(url):\n    return ''  # now points at 1.py\n", encoding="utf-8")
+        (draft2 / "1.codec.html").write_text(to_codec_html(_template()), encoding="utf-8")
+        script2 = CrawlerScript(
+            id=52,
+            script_path=str(draft2 / "1.py"),
+            status=ScriptStatus.TRIAL,
+            is_active=False,
+        )
+        db.add(script2)
+        db.commit()
+        staging2 = staging_packages_root() / "run-2"
+        second = materialize_site_package(
+            db, script_id=52, target_script_id=9,
+            scripts=[str(draft2 / "1.py")], codecs=[str(draft2 / "1.codec.html")],
+            router_path=str(draft2 / "router.py"), apex_hostname="example.com", apex_domain_id=9, root=staging2,
+            round_trip_samples_by_codec=_round_trip_samples("1"),
+        )
+        staged_manifest = load_package_manifest(staging2 / "9")
+        assert staged_manifest.crawlers[0].supersedes == 51
+        promote_site_package_files(
+            db,
+            package=db.get(SiteAiPackage, second["site_package_id"]),
+        )
+        db.commit()
+    finally:
+        db.close()
+        engine.dispose()
 
     # Append-only: both numbered scripts survive in production; router is overwritten (re-pointed).
     assert (production / "0.py").exists()
@@ -1312,33 +1761,62 @@ def test_existing_zero_package_materializes_and_promotes_by_appending(tmp_path, 
     )
     (draft / "1.codec.html").write_text(to_codec_html(_template()), encoding="utf-8")
     (draft / "router.py").write_text("def route_url(url):\n    return '1.py'\n", encoding="utf-8")
-    script = SimpleNamespace(id=52, script_path=str(draft / "1.py"))
     staging_root = staging_packages_root() / "append-zero"
+    engine = create_engine("sqlite+pysqlite:///:memory:", future=True)
+    Base.metadata.create_all(engine)
+    db = sessionmaker(bind=engine, future=True, expire_on_commit=False)()
+    try:
+        apex = ApexDomain(id=7, apex_hostname="example.com", route_script_id=0)
+        old = CrawlerScript(
+            id=0,
+            script_path=str(production / "0.py"),
+            status=ScriptStatus.ACTIVE,
+            is_active=True,
+        )
+        script = CrawlerScript(
+            id=52,
+            script_path=str(draft / "1.py"),
+            status=ScriptStatus.TRIAL,
+            is_active=False,
+        )
+        old_manifest = json.loads(
+            (production / "manifest.json").read_text(encoding="utf-8")
+        )
+        old_package = SiteAiPackage(
+            apex_domain_id=apex.id,
+            apex_hostname=apex.apex_hostname,
+            script_id=old.id,
+            package_path=str(production),
+            status="approved",
+            manifest_json=old_manifest,
+        )
+        db.add_all([apex, old, script, old_package])
+        db.commit()
+        result = materialize_site_package(
+            db,
+            script_id=52,
+            target_script_id=0,
+            scripts=[str(draft / "1.py")],
+            codecs=[str(draft / "1.codec.html")],
+            router_path=str(draft / "router.py"),
+            apex_hostname="example.com",
+            apex_domain_id=7,
+            root=staging_root,
+            round_trip_samples_by_codec=_round_trip_samples("1"),
+        )
 
-    result = materialize_site_package(
-        _mock_db(script),
-        script_id=52,
-        target_script_id=0,
-        scripts=[str(draft / "1.py")],
-        codecs=[str(draft / "1.codec.html")],
-        router_path=str(draft / "router.py"),
-        apex_hostname="example.com",
-        apex_domain_id=7,
-        root=staging_root,
-        round_trip_samples_by_codec=_round_trip_samples("1"),
-    )
-
-    staged = staging_root / "0"
-    staged_manifest = load_package_manifest(staged)
-    assert result["target_script_id"] == 0
-    assert staged_manifest.script_id == 0
-    assert staged_manifest.crawlers[0].supersedes == 0
-    assert not (staged / "0.py").exists()
-    package = SimpleNamespace(package_path=str(staged), apex_domain_id=7, script_id=0)
-    promote_site_package_files(
-        MagicMock(**{"query.return_value.all.return_value": []}),
-        package=package,
-    )
+        staged = staging_root / "0"
+        staged_manifest = load_package_manifest(staged)
+        assert result["target_script_id"] == 0
+        assert staged_manifest.script_id == 0
+        assert staged_manifest.crawlers[0].supersedes == 0
+        assert not (staged / "0.py").exists()
+        package = db.get(SiteAiPackage, result["site_package_id"])
+        promote_site_package_files(db, package=package)
+        db.commit()
+    finally:
+        db.close()
+        engine.dispose()
 
     assert package.package_path == str(production)
     assert (production / "0.py").read_bytes() == original_script
